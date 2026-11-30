@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "vx"
+path = "src/main.rs"
+
 [dependencies]
 clap.workspace = true
 serde.workspace = true

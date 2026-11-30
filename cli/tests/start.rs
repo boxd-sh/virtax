@@ -1,6 +1,6 @@
 use std::process::Command;
 
-const CLI: &str = env!("CARGO_BIN_EXE_virtax-cli");
+const CLI: &str = env!("CARGO_BIN_EXE_vx");
 
 #[test]
 fn starts_and_ends_cleanly_with_nothing_to_do() {
