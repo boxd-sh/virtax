@@ -1421,6 +1421,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
+name = "virtax-client"
+version = "0.0.0"
+dependencies = [
+ "thiserror",
+ "tonic",
+ "virtax-control-api",
+]
+
+[[package]]
 name = "virtax-cluster"
 version = "0.0.0"
 dependencies = [
