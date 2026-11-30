@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const MODULE: &str = "virtax_host";
-const SOURCES: [&str; 3] = ["Kbuild", "module.c", "host.zig"];
+const SOURCES: [&str; 4] = ["Kbuild", "module.c", "host.zig", "abi.zig"];
 const HEADERS: &str = "VIRTAX_KERNEL_HEADERS";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

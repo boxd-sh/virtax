@@ -12,6 +12,11 @@ service Vmm {
   rpc Pause(PauseRequest) returns (Busy);
   rpc Resume(ResumeRequest) returns (Busy);
   rpc Hibernate(HibernateRequest) returns (Busy);
+  rpc Resize(ResizeRequest) returns (Busy);
+  rpc Plug(PlugRequest) returns (Busy);
+  rpc Unplug(UnplugRequest) returns (Busy);
+  rpc Changes(ChangesRequest) returns (stream ChangesAnswer);
+  rpc Console(stream ConsoleRequest) returns (stream Characters);
 }
 
 message HoldingRequest {}
@@ -30,8 +35,39 @@ message HoldingAnswer {
   }
 }
 
+message KernelBoot {
+  string kernel = 1;
+  string command_line = 2;
+  optional string initramfs = 3;
+}
+
+message FirmwareBoot {
+  string firmware = 1;
+}
+
+message Tap {
+  string net = 1;
+  string tap = 2;
+}
+
+message File {
+  string block = 1;
+  string file = 2;
+}
+
+message Fittings {
+  oneof boot {
+    KernelBoot kernel = 1;
+    FirmwareBoot firmware = 2;
+  }
+  repeated Tap taps = 3;
+  optional string memory = 4;
+  repeated File files = 5;
+}
+
 message TakeRequest {
   virtax.machine.Machine machine = 1;
+  Fittings fittings = 2;
 }
 
 message StartRequest {}
@@ -43,6 +79,52 @@ message PauseRequest {}
 message ResumeRequest {}
 
 message HibernateRequest {}
+
+message ResizeRequest {
+  optional uint32 cpus = 1;
+  optional uint64 memory = 2;
+}
+
+message PlugBlock {
+  virtax.machine.Block block = 1;
+  optional string file = 2;
+}
+
+message PlugNet {
+  virtax.machine.Net net = 1;
+  string tap = 2;
+}
+
+message PlugRequest {
+  oneof plug {
+    PlugBlock block = 1;
+    PlugNet net = 2;
+  }
+}
+
+message UnplugRequest {
+  oneof unplug {
+    string block = 1;
+    string net = 2;
+  }
+}
+
+message ChangesRequest {}
+
+message ChangesAnswer {
+  oneof holding {
+    Spare spare = 1;
+    Busy busy = 2;
+  }
+}
+
+message ConsoleRequest {
+  Characters typed = 1;
+}
+
+message Characters {
+  bytes bytes = 1;
+}
 
 message Occupied {}
 

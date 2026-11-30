@@ -1550,6 +1550,11 @@ version = "0.0.0"
 [[package]]
 name = "virtax-host-module"
 version = "0.0.0"
+dependencies = [
+ "nix",
+ "thiserror",
+ "virtax-machine",
+]
 
 [[package]]
 name = "virtax-images"
@@ -1631,6 +1636,7 @@ dependencies = [
  "protox",
  "tempfile",
  "tokio",
+ "tokio-stream",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",

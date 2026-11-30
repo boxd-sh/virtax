@@ -5,5 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[dependencies]
+nix = { workspace = true, features = ["ioctl"] }
+thiserror.workspace = true
+virtax-machine.workspace = true
+
 [lints]
 workspace = true

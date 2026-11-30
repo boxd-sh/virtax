@@ -25,6 +25,11 @@ async fn starts_answers_every_order_unimplemented_and_stops() {
     unimplemented(vmm.pause(PauseRequest::default()).await);
     unimplemented(vmm.resume(ResumeRequest::default()).await);
     unimplemented(vmm.hibernate(HibernateRequest::default()).await);
+    unimplemented(vmm.resize(ResizeRequest::default()).await);
+    unimplemented(vmm.plug(PlugRequest::default()).await);
+    unimplemented(vmm.unplug(UnplugRequest::default()).await);
+    unimplemented(vmm.changes(ChangesRequest::default()).await);
+    unimplemented(vmm.console(tokio_stream::empty()).await);
 
     drop(vmm);
     assert!(running.stop().await.success());

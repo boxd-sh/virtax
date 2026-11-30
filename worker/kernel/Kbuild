@@ -6,7 +6,7 @@ OBJECT_FILES_NON_STANDARD := y
 quiet_cmd_zig = ZIG [M]  $@
       cmd_zig = zig build-obj -target x86_64-linux-none -mcmodel=kernel -mno-red-zone -mcpu=x86_64-sse-sse2-mmx -fno-stack-check -fno-PIC -O ReleaseSmall -fno-emit-bin -femit-llvm-bc=$@ $<
 
-$(obj)/host.o: $(src)/host.zig FORCE
+$(obj)/host.o: $(src)/host.zig $(src)/abi.zig FORCE
 	$(call if_changed,zig)
 
 targets += host.o

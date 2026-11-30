@@ -21,11 +21,24 @@ message Boot {
   string block = 2;
 }
 
+message Most {
+  uint32 cpus = 1;
+  uint64 memory = 2;
+}
+
 message Machine {
   string name = 1;
+  uint32 cpus = 5;
+  uint64 memory = 6;
+  Most most = 7;
   repeated Block blocks = 2;
   Boot boot = 3;
   repeated Net nets = 4;
+}
+
+enum Architecture {
+  ARCHITECTURE_X86_64 = 0;
+  ARCHITECTURE_ARM64 = 1;
 }
 
 enum Phase {
@@ -49,4 +62,26 @@ message NoSuchMachine {
 
 message WrongPhase {
   Phase phase = 1;
+}
+
+message NameInUse {
+  string name = 1;
+}
+
+message NoSuchDevice {
+  string name = 1;
+}
+
+message OverMost {
+  Most most = 1;
+}
+
+message WrongFittings {}
+
+message NoTap {
+  string net = 1;
+}
+
+message BootBlockStays {
+  string block = 1;
 }
