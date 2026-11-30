@@ -11,8 +11,8 @@ use crate::failures::{
     NoSuchLayer, NoSuchRegion, NotShared, RegionInUse, RemoveFailure, Unencodable, unknown,
 };
 use crate::names::{MemoryLayerName, MemoryName, RegionName, decoded};
-use crate::pages::{Listed, Pages, counted, listed, pages};
-use crate::region::{Region, region};
+use crate::pages::{Listed, Pages, counted, listed};
+use crate::region::Region;
 use crate::{CONTROL, PAGE};
 
 fn path(file: &HostFile) -> Result<abi::Path, Unencodable> {
@@ -78,7 +78,7 @@ impl Control {
         // SAFETY: the argument is the struct this ioctl takes, and lives through the call.
         unsafe { abi::create(self.0.as_raw_fd(), &mut *argument) }.map_err(io::Error::from)?;
         Ok(match argument.failure {
-            abi::NONE => Ok(region(&argument.region)?),
+            abi::NONE => Ok(Region::decode(&argument.region)?),
             abi::NO_SUCH_LAYER => Err(CreateFailure::NoSuchLayer(NoSuchLayer {
                 layer: MemoryLayerName(decoded(&argument.missing)),
             })),
@@ -135,7 +135,7 @@ impl Control {
         // SAFETY: the argument is the struct this ioctl takes, and lives through the call.
         unsafe { abi::freeze(self.0.as_raw_fd(), &mut *argument) }?;
         Ok(match argument.failure {
-            abi::NONE => Ok(crate::region::region(&argument.region)?),
+            abi::NONE => Ok(Region::decode(&argument.region)?),
             abi::NO_SUCH_REGION => Err(NoSuchRegion {
                 region: region.clone(),
             }),
@@ -167,7 +167,7 @@ impl Control {
             other => return Err(unknown(other)),
         }
         runs.truncate(usize::try_from(argument.count).map_err(|_| io::ErrorKind::InvalidData)?);
-        Ok(Ok(pages(&runs)))
+        Ok(Ok(runs.iter().map(Pages::decode).collect()))
     }
 
     pub fn receive(

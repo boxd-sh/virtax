@@ -10,13 +10,13 @@ pub struct Pages {
     pub size: Bytes,
 }
 
-pub(crate) fn pages(runs: &[abi::Pages]) -> Vec<Pages> {
-    runs.iter()
-        .map(|run| Pages {
+impl Pages {
+    pub(crate) fn decode(run: &abi::Pages) -> Self {
+        Self {
             from: Bytes(run.from),
             size: Bytes(run.size),
-        })
-        .collect()
+        }
+    }
 }
 
 pub(crate) enum Listed<F> {
@@ -36,7 +36,7 @@ pub(crate) fn listed<F>(
         };
         if count <= capacity {
             runs.truncate(count);
-            return Ok(Listed::Runs(pages(&runs)));
+            return Ok(Listed::Runs(runs.iter().map(Pages::decode).collect()));
         }
         capacity = count + count / 8 + 1;
     }
