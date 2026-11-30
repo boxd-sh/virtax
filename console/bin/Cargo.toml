@@ -1,0 +1,23 @@
+[package]
+name = "virtax-console"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+include_dir.workspace = true
+mime_guess.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+virtax-client.workspace = true
+virtax-program.workspace = true
+
+[dev-dependencies]
+virtax-program = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

@@ -4,6 +4,7 @@ members = [
     "cli",
     "client",
     "cluster",
+    "console/bin",
     "control/api",
     "control/bin",
     "guest/init",
