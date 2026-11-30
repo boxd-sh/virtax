@@ -1414,6 +1414,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-vmm"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "prost",
+ "protox",
+ "tempfile",
+ "tokio",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tracing",
+ "virtax-cluster",
+ "virtax-program",
+ "virtax-storage",
+]
+
+[[package]]
 name = "want"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

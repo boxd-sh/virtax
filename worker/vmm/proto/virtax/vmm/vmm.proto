@@ -1,0 +1,49 @@
+syntax = "proto3";
+
+package virtax.vmm;
+
+import "virtax/cluster/machine.proto";
+
+service Vmm {
+  rpc Holding(HoldingRequest) returns (HoldingAnswer);
+  rpc Take(TakeRequest) returns (Busy);
+  rpc Start(StartRequest) returns (Busy);
+  rpc Stop(StopRequest) returns (Busy);
+  rpc Pause(PauseRequest) returns (Busy);
+  rpc Resume(ResumeRequest) returns (Busy);
+  rpc Hibernate(HibernateRequest) returns (Busy);
+}
+
+message HoldingRequest {}
+
+message Spare {}
+
+message Busy {
+  virtax.cluster.Machine holding = 1;
+  virtax.cluster.Phase phase = 2;
+}
+
+message HoldingAnswer {
+  oneof holding {
+    Spare spare = 1;
+    Busy busy = 2;
+  }
+}
+
+message TakeRequest {
+  virtax.cluster.Machine machine = 1;
+}
+
+message StartRequest {}
+
+message StopRequest {}
+
+message PauseRequest {}
+
+message ResumeRequest {}
+
+message HibernateRequest {}
+
+message Occupied {}
+
+message Unoccupied {}

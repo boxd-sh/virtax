@@ -1,0 +1,29 @@
+[package]
+name = "virtax-vmm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+prost.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+tracing.workspace = true
+virtax-cluster.workspace = true
+virtax-program.workspace = true
+virtax-storage.workspace = true
+
+[build-dependencies]
+protox.workspace = true
+tonic-prost-build.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+virtax-program = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true
