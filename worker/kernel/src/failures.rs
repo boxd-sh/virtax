@@ -53,12 +53,10 @@ pub struct NoSuchMemory {
     pub memory: MemoryName,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum Error<F> {
-    #[error(transparent)]
-    Failed(F),
-    #[error("the host module refused: {0}")]
-    Host(#[from] io::Error),
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the layer's pages are not all there yet")]
+pub struct LayerIncomplete {
+    pub layer: MemoryLayerName,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -67,12 +65,6 @@ pub enum ExportFailure {
     NoSuchLayer(NoSuchLayer),
     #[error(transparent)]
     NotShared(NotShared),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("the layer's pages are not all there yet")]
-pub struct LayerIncomplete {
-    pub layer: MemoryLayerName,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -115,4 +107,12 @@ pub enum Unencodable {
     Path(HostFile),
     #[error("a region has at most 15 layers under it")]
     Deep,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error<F> {
+    #[error(transparent)]
+    Failed(F),
+    #[error("the host module refused: {0}")]
+    Host(#[from] io::Error),
 }
