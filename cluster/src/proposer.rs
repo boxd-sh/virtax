@@ -3,7 +3,7 @@ use tonic::transport::Channel;
 use crate::configuration::Common;
 use crate::node::NodeName;
 use crate::proto::{nodes_client::NodesClient, nodes_server};
-use crate::{Change, NODES_PORT, Position};
+use crate::{Change, Position, ports};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("no control node is leading right now")]
@@ -27,7 +27,7 @@ impl Proposer {
             .controls
             .iter()
             .map(|control| {
-                virtax_program::tcp_channel(control.at.as_str(), NODES_PORT).map(NodesClient::new)
+                virtax_program::tcp_channel(control.at.as_str(), ports::NODES).map(NodesClient::new)
             })
             .collect::<Result<_, _>>()?;
         Ok(Self { from, up })

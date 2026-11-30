@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use tonic::transport::{Channel, Server};
-use virtax_cluster::{Cluster, Configuration, Learner, Node, NodeAddress, REPLICA_PORT, Worker};
+use virtax_cluster::{Cluster, Configuration, Learner, Node, NodeAddress, Worker, ports};
 use virtax_storage::storage_link_client::StorageLinkClient;
 use virtax_vmm::vmm_client::VmmClient;
 
@@ -21,7 +21,6 @@ mod proto {
 use proto::workers_client::WorkersClient;
 use proto::workers_server::{self, WorkersServer};
 
-const PEERS_PORT: u16 = 7403;
 const VMMS: &str = "/run/virtax/vmm";
 
 #[derive(Parser)]
@@ -102,7 +101,7 @@ impl Held {
     }
 
     fn peer(at: &NodeAddress) -> Result<WorkersClient<Channel>, virtax_program::Error> {
-        virtax_program::tcp_channel(at.as_str(), PEERS_PORT).map(WorkersClient::new)
+        virtax_program::tcp_channel(at.as_str(), ports::WORKERS).map(WorkersClient::new)
     }
 }
 
@@ -145,12 +144,12 @@ async fn run(role: Role) -> anyhow::Result<()> {
             tokio::try_join!(
                 virtax_program::serve_tcp(
                     Server::builder().add_service(replica),
-                    SocketAddr::new(own.listen, REPLICA_PORT),
+                    SocketAddr::new(own.listen, ports::REPLICA),
                     stop.clone(),
                 ),
                 virtax_program::serve_tcp(
                     Server::builder().add_service(WorkersServer::new(Peers)),
-                    SocketAddr::new(own.listen, PEERS_PORT),
+                    SocketAddr::new(own.listen, ports::WORKERS),
                     stop,
                 ),
             )?;

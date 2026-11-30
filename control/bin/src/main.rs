@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use tonic::transport::{Channel, Server};
 use virtax_cluster::proto::replica_client::ReplicaClient;
-use virtax_cluster::{Cluster, Configuration, Control, NODES_PORT, Node, REPLICA_PORT};
+use virtax_cluster::{Cluster, Configuration, Control, Node, ports};
 use virtax_control_api::control_server::{self, ControlServer};
 
 #[derive(Parser)]
@@ -46,7 +46,7 @@ async fn run(flags: Flags) -> anyhow::Result<()> {
         .iter()
         .filter(|control| &control.name != cluster.node().name())
         .map(|control| {
-            virtax_program::tcp_channel(control.at.as_str(), REPLICA_PORT).map(ReplicaClient::new)
+            virtax_program::tcp_channel(control.at.as_str(), ports::REPLICA).map(ReplicaClient::new)
         })
         .collect::<Result<_, _>>()?;
     let replica = cluster.replica();
@@ -61,12 +61,12 @@ async fn run(flags: Flags) -> anyhow::Result<()> {
         ),
         virtax_program::serve_tcp(
             Server::builder().add_service(virtax_cluster::proposer::nodes()),
-            SocketAddr::new(own.listen, NODES_PORT),
+            SocketAddr::new(own.listen, ports::NODES),
             stop.clone(),
         ),
         virtax_program::serve_tcp(
             Server::builder().add_service(replica),
-            SocketAddr::new(own.listen, REPLICA_PORT),
+            SocketAddr::new(own.listen, ports::REPLICA),
             stop,
         ),
     )?;

@@ -1,11 +1,11 @@
 use std::net::SocketAddr;
 
+use virtax_cluster::ports;
 use virtax_cluster::proto::nodes_client::NodesClient;
 use virtax_cluster::proto::replica_client::ReplicaClient;
 use virtax_cluster::proto::{
     LearnRequest, ProposeRequest, RestoreRequest, UsageRequest, VoteRequest,
 };
-use virtax_cluster::{NODES_PORT, REPLICA_PORT};
 use virtax_control_api::control_client::ControlClient;
 use virtax_control_api::*;
 use virtax_program::testing::{Running, loopback, tcp, unimplemented};
@@ -55,12 +55,17 @@ async fn starts_answers_every_operation_unimplemented_and_stops() {
     unimplemented(api.migrate(MigrateRequest::default()).await);
 
     let mut nodes =
-        NodesClient::new(tcp(&mut running, SocketAddr::new(address.into(), NODES_PORT)).await);
+        NodesClient::new(tcp(&mut running, SocketAddr::new(address.into(), ports::NODES)).await);
     unimplemented(nodes.propose(ProposeRequest::default()).await);
     unimplemented(nodes.usage(UsageRequest::default()).await);
 
-    let mut replica =
-        ReplicaClient::new(tcp(&mut running, SocketAddr::new(address.into(), REPLICA_PORT)).await);
+    let mut replica = ReplicaClient::new(
+        tcp(
+            &mut running,
+            SocketAddr::new(address.into(), ports::REPLICA),
+        )
+        .await,
+    );
     unimplemented(replica.learn(LearnRequest::default()).await);
     unimplemented(replica.restore(RestoreRequest::default()).await);
     unimplemented(replica.vote(VoteRequest::default()).await);

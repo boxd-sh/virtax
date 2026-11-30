@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use tonic::transport::Server;
-use virtax_cluster::{Cluster, Configuration, Ingress, Learner, Node, REPLICA_PORT};
+use virtax_cluster::{Cluster, Configuration, Ingress, Learner, Node, ports};
 
 #[derive(Parser)]
 struct Flags {
@@ -35,7 +35,7 @@ async fn run(flags: Flags) -> anyhow::Result<()> {
     let stop = virtax_program::stop_on_signals()?;
     virtax_program::serve_tcp(
         Server::builder().add_service(cluster.replica()),
-        SocketAddr::new(own.listen, REPLICA_PORT),
+        SocketAddr::new(own.listen, ports::REPLICA),
         stop,
     )
     .await?;

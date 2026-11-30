@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 
 use tonic::codegen::http::uri::PathAndQuery;
-use virtax_cluster::REPLICA_PORT;
+use virtax_cluster::ports;
 use virtax_cluster::proto::replica_client::ReplicaClient;
 use virtax_cluster::proto::{LearnRequest, RestoreRequest, VoteRequest};
 use virtax_program::testing::{Running, loopback, tcp, unimplemented, unix};
@@ -43,13 +43,22 @@ async fn the_node_starts_answers_every_operation_unimplemented_and_stops() {
         ],
     );
 
-    let mut replica =
-        ReplicaClient::new(tcp(&mut running, SocketAddr::new(address.into(), REPLICA_PORT)).await);
+    let mut replica = ReplicaClient::new(
+        tcp(
+            &mut running,
+            SocketAddr::new(address.into(), ports::REPLICA),
+        )
+        .await,
+    );
     unimplemented(replica.learn(LearnRequest::default()).await);
     unimplemented(replica.restore(RestoreRequest::default()).await);
     unimplemented(replica.vote(VoteRequest::default()).await);
 
-    let peers = tcp(&mut running, SocketAddr::new(address.into(), 7403)).await;
+    let peers = tcp(
+        &mut running,
+        SocketAddr::new(address.into(), ports::WORKERS),
+    )
+    .await;
     let mut grpc = tonic::client::Grpc::new(peers);
     grpc.ready().await.unwrap();
     let answer: Result<tonic::Response<()>, _> = grpc

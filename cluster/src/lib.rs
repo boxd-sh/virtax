@@ -15,8 +15,11 @@ pub mod proto {
     tonic::include_proto!("virtax.cluster");
 }
 
-pub const REPLICA_PORT: u16 = 7402;
-pub const NODES_PORT: u16 = 7401;
+pub mod ports {
+    pub const NODES: u16 = 7401;
+    pub const REPLICA: u16 = 7402;
+    pub const WORKERS: u16 = 7403;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Position(u64);
