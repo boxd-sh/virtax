@@ -1,0 +1,117 @@
+const std = @import("std");
+const abi = @import("abi.zig");
+const kernel = @import("kernel.zig");
+const list = @import("list.zig");
+const names = @import("names.zig");
+const Chain = @import("Chain.zig");
+const Layer = @import("Layer.zig");
+const Memory = @import("Memory.zig");
+
+const Region = @This();
+
+name: abi.Name,
+pages: u64,
+chain: *Chain,
+written: [*]u64,
+writable: [*]u64,
+words: u64,
+table: *kernel.Buckets,
+memory: ?*Memory,
+at: u64,
+next: ?*Region,
+sibling: ?*Region,
+
+pub var all: ?*Region = null;
+
+const bucket_bits = 8;
+pub const buckets = 1 << bucket_bits;
+
+pub fn bucketOfWord(word: u64) u32 {
+    return @intCast((word *% 0x9e3779b97f4a7c15) >> (64 - bucket_bits));
+}
+
+pub fn bucketOf(index: u64) u32 {
+    return bucketOfWord(index / 64);
+}
+
+pub fn find(wanted: *const abi.Name) ?*Region {
+    return list.find(Region, all, wanted);
+}
+
+pub fn create(under: []const *Layer, pages: u64) error{OutOfMemory}!*Region {
+    const words = (pages + 63) / 64;
+    const chain = kernel.heap.make(Chain) orelse return error.OutOfMemory;
+    errdefer kernel.heap.free(chain);
+    const written = kernel.heap.words(2 * words) orelse return error.OutOfMemory;
+    errdefer kernel.heap.free(written);
+    const table = kernel.lock.newBuckets(buckets) orelse return error.OutOfMemory;
+    errdefer kernel.lock.freeBuckets(table);
+    const region = kernel.heap.make(Region) orelse return error.OutOfMemory;
+    errdefer kernel.heap.free(region);
+    const own = Layer.create(names.fresh("own-"), .own, .kept, pages) orelse return error.OutOfMemory;
+    chain.depth = @intCast(under.len + 1);
+    @memcpy(chain.layers[0..under.len], under);
+    chain.layers[under.len] = own;
+    for (chain.layers[0..chain.depth]) |layer| {
+        layer.under += 1;
+        layer.hold();
+    }
+    region.* = .{
+        .name = names.fresh("region-"),
+        .pages = pages,
+        .chain = chain,
+        .written = written,
+        .writable = written + words,
+        .words = words,
+        .table = table,
+        .memory = null,
+        .at = 0,
+        .next = all,
+        .sibling = null,
+    };
+    all = region;
+    return region;
+}
+
+pub fn destroy(region: *Region) void {
+    const chain = region.chain;
+    const own = chain.top();
+    for (chain.layers[0..chain.depth]) |layer| {
+        layer.under -= 1;
+        layer.put();
+    }
+    own.unlist();
+    kernel.heap.free(chain);
+    kernel.lock.freeBuckets(region.table);
+    kernel.heap.free(region.written);
+    kernel.heap.free(region);
+}
+
+pub fn unlist(region: *Region) void {
+    list.unlink(Region, "next", &all, region);
+}
+
+pub fn firstPage(region: *const Region) u64 {
+    return region.at / kernel.page_size;
+}
+
+pub fn describe(region: *const Region, into: *abi.Region) void {
+    const chain = region.chain;
+    into.* = std.mem.zeroes(abi.Region);
+    into.name = region.name;
+    into.size = region.pages * kernel.page_size;
+    into.depth = chain.depth;
+    for (chain.layers[0..chain.depth], 0..) |layer, index| {
+        into.chain[index] = .{ .name = layer.name, .is = layer.is, .reserved = 0 };
+    }
+}
+
+pub fn zap(region: *const Region, first: u64, count: u64) void {
+    if (region.memory) |memory| kernel.inode.zap(memory.inode, region.firstPage() + first, count);
+}
+
+pub fn markWritten(region: *Region, index: u64) void {
+    const bit = @as(u64, 1) << @intCast(index % 64);
+    _ = @atomicRmw(u64, &region.written[index / 64], .Or, bit, .monotonic);
+    _ = @atomicRmw(u64, &region.writable[index / 64], .Or, bit, .monotonic);
+}

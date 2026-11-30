@@ -19,7 +19,7 @@ quiet_cmd_zig = ZIG [M]  $@
 		    -e '/^attributes \#[0-9]* = {.*"target-cpu"/s/ }$$/$(zig-attributes) }/' | \
 		llvm-as$(LLVM) -o $@
 
-$(obj)/host.o: $(src)/host.zig $(src)/abi.zig FORCE
+$(obj)/host.o: $(src)/zig/host.zig $(wildcard $(src)/zig/*.zig) FORCE
 	$(call if_changed,zig)
 
 targets += host.o
