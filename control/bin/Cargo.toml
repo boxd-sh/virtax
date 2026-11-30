@@ -1,0 +1,23 @@
+[package]
+name = "virtax-control"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+virtax-cluster.workspace = true
+virtax-control-api.workspace = true
+virtax-program.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+virtax-program = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

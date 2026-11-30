@@ -1,0 +1,109 @@
+syntax = "proto3";
+
+package virtax.control;
+
+import "virtax/control/cluster.proto";
+
+service Control {
+  rpc Join(JoinRequest) returns (cluster.Member);
+  rpc Drain(DrainRequest) returns (cluster.Member);
+  rpc Leave(LeaveRequest) returns (LeaveAnswer);
+  rpc Nodes(NodesRequest) returns (NodesAnswer);
+  rpc Machines(MachinesRequest) returns (MachinesAnswer);
+  rpc Machine(MachineRequest) returns (cluster.Placed);
+  rpc Leadership(LeadershipRequest) returns (stream LeadershipAnswer);
+  rpc Events(EventsRequest) returns (stream Event);
+  rpc Create(CreateRequest) returns (cluster.Placed);
+  rpc Remove(RemoveRequest) returns (RemoveAnswer);
+  rpc Start(StartRequest) returns (cluster.Wanted);
+  rpc Stop(StopRequest) returns (cluster.Wanted);
+  rpc Pause(PauseRequest) returns (cluster.Wanted);
+  rpc Resume(ResumeRequest) returns (cluster.Wanted);
+  rpc Hibernate(HibernateRequest) returns (cluster.Wanted);
+  rpc Migrate(MigrateRequest) returns (cluster.Placed);
+}
+
+message JoinRequest {
+  cluster.Learner node = 1;
+}
+
+message DrainRequest {
+  string node = 1;
+}
+
+message LeaveRequest {
+  string node = 1;
+}
+
+message LeaveAnswer {
+  string left = 1;
+}
+
+message NodesRequest {}
+
+message NodesAnswer {
+  repeated cluster.Control controls = 1;
+  repeated cluster.Member members = 2;
+}
+
+message MachinesRequest {}
+
+message MachinesAnswer {
+  repeated cluster.Placed machines = 1;
+}
+
+message MachineRequest {
+  string machine = 1;
+}
+
+message LeadershipRequest {}
+
+message LeadershipAnswer {
+  cluster.Control leader = 1;
+}
+
+message EventsRequest {
+  optional uint64 after = 1;
+}
+
+message Event {
+  uint64 at = 1;
+}
+
+message CreateRequest {
+  cluster.Machine machine = 1;
+}
+
+message RemoveRequest {
+  string machine = 1;
+}
+
+message RemoveAnswer {
+  string removed = 1;
+}
+
+message StartRequest {
+  string machine = 1;
+}
+
+message StopRequest {
+  string machine = 1;
+}
+
+message PauseRequest {
+  string machine = 1;
+}
+
+message ResumeRequest {
+  string machine = 1;
+}
+
+message HibernateRequest {
+  string machine = 1;
+}
+
+message MigrateRequest {
+  string machine = 1;
+  optional string to = 2;
+}
+

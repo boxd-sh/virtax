@@ -1,0 +1,107 @@
+syntax = "proto3";
+
+package virtax.control.cluster;
+
+message Control {
+  string name = 1;
+  string at = 2;
+}
+
+message Ingress {
+  string name = 1;
+  string at = 2;
+}
+
+message Worker {
+  string name = 1;
+  string at = 2;
+}
+
+message Learner {
+  oneof kind {
+    Ingress ingress = 1;
+    Worker worker = 2;
+  }
+}
+
+enum Membership {
+  MEMBERSHIP_SERVING = 0;
+  MEMBERSHIP_DRAINING = 1;
+  MEMBERSHIP_DRAINED = 2;
+}
+
+message Member {
+  Learner node = 1;
+  Membership membership = 2;
+}
+
+message Block {
+  string name = 1;
+  string volume = 2;
+}
+
+message Net {
+  string name = 1;
+  string address = 2;
+}
+
+message Boot {
+  enum By {
+    BY_KERNEL = 0;
+    BY_FIRMWARE = 1;
+  }
+  By by = 1;
+  string block = 2;
+}
+
+message Machine {
+  string name = 1;
+  repeated Block blocks = 2;
+  Boot boot = 3;
+  repeated Net nets = 4;
+}
+
+enum Phase {
+  PHASE_STOPPED = 0;
+  PHASE_RUNNING = 1;
+  PHASE_PAUSED = 2;
+  PHASE_HIBERNATED = 3;
+}
+
+message Placed {
+  Machine machine = 1;
+  string on = 2;
+  Phase phase = 3;
+  Phase wanted = 4;
+}
+
+message Wanted {
+  string machine = 1;
+  Phase wanted = 2;
+}
+
+message NoLeader {}
+
+message NoSuchNode {
+  string node = 1;
+}
+
+message NotDrained {
+  string node = 1;
+}
+
+message NoBootBlock {
+  string block = 1;
+}
+
+message NameTaken {
+  string machine = 1;
+}
+
+message NoSuchMachine {
+  string machine = 1;
+}
+
+message WrongPhase {
+  Phase phase = 1;
+}
