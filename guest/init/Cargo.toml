@@ -1,0 +1,26 @@
+[package]
+name = "virtax-init"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "virtax_init"
+crate-type = ["cdylib"]
+
+[[bin]]
+name = "virtax-init"
+path = "src/root.rs"
+
+[dependencies]
+libloading.workspace = true
+nix.workspace = true
+signal-hook.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+virtax-program = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true
