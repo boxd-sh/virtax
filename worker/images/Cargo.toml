@@ -1,0 +1,10 @@
+[package]
+name = "virtax-images"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+links = "virtax_images"
+
+[lints]
+workspace = true

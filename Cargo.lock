@@ -1370,6 +1370,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-images"
+version = "0.0.0"
+
+[[package]]
 name = "virtax-ingress"
 version = "0.0.0"
 dependencies = [

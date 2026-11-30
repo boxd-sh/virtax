@@ -6,6 +6,7 @@ members = [
     "control/bin",
     "ingress/bin",
     "program",
+    "worker/images",
     "worker/storage",
     "worker/vmm",
 ]
