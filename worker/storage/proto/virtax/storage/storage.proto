@@ -3,7 +3,7 @@ syntax = "proto3";
 package virtax.storage;
 
 service StorageLink {
-  rpc Talk(stream FromWorker) returns (stream Question);
+  rpc Talk(stream TalkRequest) returns (stream Question);
 }
 
 service Storage {
@@ -50,7 +50,7 @@ message Warm {
   string warm = 1;
 }
 
-message FromWorker {
+message TalkRequest {
   oneof said {
     Answer answer = 1;
     Warm warm = 2;
