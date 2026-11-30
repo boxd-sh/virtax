@@ -1,0 +1,98 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+
+zig_version=0.17.1
+zig_sha256=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+llvm_major=22
+bpf_linker_version=0.13.0
+bpf_linker_sha256=0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
+bun_version=1.4.4
+bun_sha256=bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c
+
+as_root() {
+    if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
+}
+
+say() {
+    printf 'setup: %s\n' "$*"
+}
+
+channel_of() {
+    sed -n 's/^channel *= *"\(.*\)"/\1/p' "$1"
+}
+
+verified_download() {
+    curl -fsSL --retry 3 -o "$2" "$1"
+    echo "$3  $2" | sha256sum --check --quiet
+}
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+export DEBIAN_FRONTEND=noninteractive
+
+say "packages from Ubuntu"
+as_root apt-get update -qq
+as_root apt-get install -y -qq --no-install-recommends \
+    build-essential ca-certificates curl git gnupg golang-go linux-headers-generic unzip xz-utils zstd \
+    >/dev/null
+
+say "clang, lld and llvm $llvm_major from apt.llvm.org"
+keyring=/usr/share/keyrings/llvm.gpg
+if [ ! -s "$keyring" ]; then
+    curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key | as_root gpg --batch --yes --dearmor -o "$keyring"
+fi
+codename=$(. /etc/os-release && echo "$VERSION_CODENAME")
+source_line="deb [signed-by=$keyring] http://apt.llvm.org/$codename/ llvm-toolchain-$codename-$llvm_major main"
+source_file=/etc/apt/sources.list.d/llvm-$llvm_major.list
+if [ "$(cat "$source_file" 2>/dev/null)" != "$source_line" ]; then
+    echo "$source_line" | as_root tee "$source_file" >/dev/null
+    as_root apt-get update -qq
+fi
+as_root apt-get install -y -qq --no-install-recommends "clang-$llvm_major" "lld-$llvm_major" "llvm-$llvm_major" >/dev/null
+
+say "zig $zig_version"
+if [ "$(zig version 2>/dev/null || true)" != "$zig_version" ]; then
+    archive=zig-x86_64-linux-$zig_version
+    verified_download "https://ziglang.org/download/$zig_version/$archive.tar.xz" "$scratch/zig.tar.xz" "$zig_sha256"
+    as_root rm -rf "/usr/local/lib/$archive"
+    as_root tar -xJf "$scratch/zig.tar.xz" -C /usr/local/lib
+    as_root ln -sfn "/usr/local/lib/$archive/zig" /usr/local/bin/zig
+fi
+zig_clang=$(zig cc --version | sed -n 's/.*clang version \([0-9]*\)\..*/\1/p' | head -n 1)
+if [ "$zig_clang" != "$llvm_major" ]; then
+    say "zig $zig_version builds with LLVM $zig_clang, but llvm $llvm_major is installed; change llvm_major"
+    exit 1
+fi
+
+say "bun $bun_version"
+if [ "$(bun --version 2>/dev/null || true)" != "$bun_version" ]; then
+    verified_download "https://github.com/oven-sh/bun/releases/download/bun-v$bun_version/bun-linux-x64.zip" "$scratch/bun.zip" "$bun_sha256"
+    unzip -q -o "$scratch/bun.zip" -d "$scratch"
+    as_root install -m 755 "$scratch/bun-linux-x64/bun" /usr/local/bin/bun
+fi
+
+say "rustup and the Rust toolchains"
+export PATH="$HOME/.cargo/bin:$PATH"
+if ! command -v rustup >/dev/null; then
+    curl -fsSL --retry 3 https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
+fi
+rustup toolchain install "$(channel_of rust-toolchain.toml)" --profile minimal --component clippy,rustfmt
+rustup toolchain install "$(channel_of worker/ebpf/rust-toolchain.toml)" --profile minimal --component rust-src,clippy,rustfmt
+
+say "bpf-linker $bpf_linker_version"
+if [ "$(bpf-linker --version 2>/dev/null || true)" != "bpf-linker $bpf_linker_version" ]; then
+    verified_download \
+        "https://github.com/aya-rs/bpf-linker/releases/download/v$bpf_linker_version/bpf-linker-x86_64-unknown-linux-musl.tar.zst" \
+        "$scratch/bpf-linker.tar.zst" "$bpf_linker_sha256"
+    tar --zstd -xf "$scratch/bpf-linker.tar.zst" -C "$scratch"
+    install -m 755 "$scratch/bpf-linker" "$HOME/.cargo/bin/bpf-linker"
+fi
+
+profile_line='export PATH="$HOME/.cargo/bin:$PATH"'
+if ! grep -qxF "$profile_line" "$HOME/.profile" 2>/dev/null; then
+    echo "$profile_line" >>"$HOME/.profile"
+fi
+
+say "done; ./check can run in a new login shell"
