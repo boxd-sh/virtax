@@ -1,11 +1,11 @@
 use virtax_host_module::{
     Control, ForgetFailure, Memory, NoSuchLayer, PAGE, Region, RegionName, RemoveFailure, Storage,
-    Under,
 };
 use virtax_machine::Bytes;
 
 use crate::common::{
-    Base, PAGES, base_page, free_memory, layer, mapped, memory, quiet, read_out, removed, stamped,
+    Base, PAGES, base_page, forgotten, free_memory, frozen_layer, layer, mapped, memory, quiet,
+    read_out, removed, stamped,
 };
 use crate::mapping::Mapping;
 
@@ -130,7 +130,7 @@ fn remove_and_forget_give_up_only_what_nothing_uses() {
 fn cycle(control: &Control, storage: &Storage, round: u32) {
     const CYCLED: u64 = 16384;
     let run = std::process::id();
-    let base = Base::imported(control, &format!("cycle{round}"), 64);
+    let base = Base::imported(control, &format!("cycle{round}"), PAGES);
     let made: Vec<(Region, Mapping)> = (0..4)
         .map(|index| {
             mapped(
@@ -146,13 +146,12 @@ fn cycle(control: &Control, storage: &Storage, round: u32) {
             mapping.write(index, 1);
         }
     }
-    let frozen = control
-        .freeze(&made[0].0.name)
-        .expect("the test machine can do this")
-        .expect("the test machine can do this");
-    let Some(Under::Shared(shared)) = frozen.chain.under.last().cloned() else {
-        panic!("a frozen layer is shared")
-    };
+    let shared = frozen_layer(
+        &control
+            .freeze(&made[0].0.name)
+            .expect("the test machine can do this")
+            .expect("the test machine can do this"),
+    );
     let out = read_out(storage, &shared);
     let received = layer(&format!("cycled-{round}-{run}"));
     control
@@ -170,12 +169,7 @@ fn cycle(control: &Control, storage: &Storage, round: u32) {
     }
     incoming.finish().expect("the test machine can do this");
     removed(control, made);
-    for layer in [&received, &shared] {
-        assert_eq!(
-            control.forget(layer).expect("the test machine can do this"),
-            Ok(layer.clone())
-        );
-    }
+    forgotten(control, [&received, &shared]);
     base.forgotten(control);
 }
 

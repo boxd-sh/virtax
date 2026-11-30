@@ -1,10 +1,13 @@
 use virtax_host_module::{
     Control, CreateFailure, ForgetFailure, LayerIncomplete, NoSuchLayer, OutgoingFailure, PAGE,
-    Storage, Under,
+    Storage,
 };
 use virtax_machine::Bytes;
 
-use crate::common::{Base, PAGES, base_page, layer, mapped, pages, read_out, removed, stamped};
+use crate::common::{
+    Base, PAGES, base_page, forgotten, frozen_layer, layer, mapped, pages, read_out, removed,
+    stamped,
+};
 
 #[test]
 #[ignore = "needs root and the host module loaded"]
@@ -95,7 +98,7 @@ fn a_received_layer_comes_in_through_the_storage_device() {
         Err(ForgetFailure::LayerInUse(_))
     ));
     removed(&control, vec![(region, mapping)]);
-    assert_eq!(control.forget(&received).unwrap(), Ok(received.clone()));
+    forgotten(&control, [&received]);
 
     let abandoned = layer(&format!("abandoned-{run}"));
     control
@@ -112,7 +115,7 @@ fn a_received_layer_comes_in_through_the_storage_device() {
         vec![(0, 2)],
         "a writer that went away can be followed by another"
     );
-    assert_eq!(control.forget(&abandoned).unwrap(), Ok(abandoned.clone()));
+    forgotten(&control, [&abandoned]);
     incoming.write(2 * PAGE, &base_page(2)).unwrap();
     drop(incoming);
     base.forgotten(&control);
@@ -131,7 +134,8 @@ fn a_layer_goes_out_through_the_storage_device_and_back_in() {
         std::slice::from_ref(&base.layer),
         &format!("out-{run}"),
     );
-    for index in [0, 1, 5, 6, 7, 40] {
+    let written = [0, 1, 5, 6, 7, 40];
+    for index in written {
         mapping.write(index, 0xe0);
     }
     assert!(matches!(
@@ -142,10 +146,7 @@ fn a_layer_goes_out_through_the_storage_device_and_back_in() {
         storage.outgoing(&layer(&format!("missing-{run}"))).unwrap(),
         Err(OutgoingFailure::NoSuchLayer(_))
     ));
-    let frozen = control.freeze(&region.name).unwrap().unwrap();
-    let Some(Under::Shared(shared)) = frozen.chain.under.last().cloned() else {
-        panic!("a frozen layer is shared")
-    };
+    let shared = frozen_layer(&control.freeze(&region.name).unwrap().unwrap());
     mapping.write(5, 0xe1);
     let outgoing = storage.outgoing(&shared).unwrap().unwrap();
     let runs = outgoing.pages().unwrap();
@@ -200,7 +201,7 @@ fn a_layer_goes_out_through_the_storage_device_and_back_in() {
         &format!("back-{run}"),
     );
     for index in 0..PAGES {
-        let wanted = if [0, 1, 5, 6, 7, 40].contains(&index) {
+        let wanted = if written.contains(&index) {
             stamped(index, 0xe0)
         } else {
             base_page(index)
@@ -210,8 +211,6 @@ fn a_layer_goes_out_through_the_storage_device_and_back_in() {
     println!("virtax-try: and came back in as {back}: a region over it reads what was frozen");
     drop(outgoing);
     removed(&control, vec![(region, mapping), (again, restored)]);
-    for layer in [&back, &shared] {
-        assert_eq!(control.forget(layer).unwrap(), Ok(layer.clone()));
-    }
+    forgotten(&control, [&back, &shared]);
     base.forgotten(&control);
 }

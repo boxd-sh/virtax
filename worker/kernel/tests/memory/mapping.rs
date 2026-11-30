@@ -5,7 +5,7 @@ use std::os::fd::AsRawFd;
 use virtax_host_module::{Memory, PAGE};
 
 pub(crate) struct Mapping {
-    pub(crate) address: *mut u8,
+    address: *mut u8,
     pub(crate) size: usize,
     pub(crate) memory: Memory,
 }
@@ -44,10 +44,12 @@ impl Mapping {
         unsafe { std::slice::from_raw_parts(self.address.add(offset), PAGE as usize) }
     }
 
+    pub(crate) fn address(&self) -> Address {
+        Address(self.address)
+    }
+
     pub(crate) fn write(&self, index: u64, byte: u8) {
-        let offset = usize::try_from(index * PAGE).expect("the test machine can do this") + 100;
-        // SAFETY: the byte lies inside the live, writable mapping.
-        unsafe { self.address.add(offset).write_volatile(byte) };
+        self.address().write(index, byte);
     }
 
     pub(crate) fn frame(&self, index: u64) -> u64 {

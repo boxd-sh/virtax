@@ -1,7 +1,8 @@
-use virtax_host_module::{Control, PAGE, Storage, Under};
+use virtax_host_module::{Control, PAGE, Storage};
 
-use crate::common::{Base, mapped, pages, read_out, removed, stamped, striped, threads};
-use crate::mapping::Address;
+use crate::common::{
+    Base, forgotten, frozen_layer, mapped, pages, read_out, removed, stamped, striped, threads,
+};
 
 #[test]
 #[ignore = "needs root and the host module loaded"]
@@ -24,7 +25,7 @@ fn freeze_and_written_hold_while_threads_write() {
     let passes: Vec<u8> = std::thread::scope(|scope| {
         let writers: Vec<_> = (0..threads)
             .map(|thread| {
-                let memory = Address(mapping.address);
+                let memory = mapping.address();
                 let stop = &stop;
                 scope.spawn(move || {
                     let length = BUSY.div_ceil(threads as u64);
@@ -45,18 +46,7 @@ fn freeze_and_written_hold_while_threads_write() {
             for run in control.written(&region.name, region.size).unwrap().unwrap() {
                 reported.extend(run.from.0 / PAGE..(run.from.0 + run.size.0) / PAGE);
             }
-            let shared = control
-                .freeze(&region.name)
-                .unwrap()
-                .unwrap()
-                .chain
-                .under
-                .last()
-                .cloned()
-                .unwrap();
-            let Under::Shared(shared) = shared else {
-                panic!("a frozen layer is shared")
-            };
+            let shared = frozen_layer(&control.freeze(&region.name).unwrap().unwrap());
             let first = read_out(&storage, &shared);
             let held = control.holds(&shared).unwrap().unwrap();
             frozen.push((shared, first, held));
@@ -108,16 +98,11 @@ fn freeze_and_written_hold_while_threads_write() {
     println!(
         "virtax-try: written saw every page while they were written, and afterwards none was left writable unseen"
     );
-    let last = control.freeze(&region.name).unwrap().unwrap().chain.under;
-    assert_eq!(last.len(), 5);
+    let last = control.freeze(&region.name).unwrap().unwrap();
+    assert_eq!(last.chain.under.len(), 5);
     removed(&control, vec![(region, mapping)]);
-    let Some(Under::Shared(fourth)) = last.last() else {
-        panic!("a frozen layer is shared")
-    };
-    assert_eq!(control.forget(fourth).unwrap(), Ok(fourth.clone()));
-    for (shared, _, _) in frozen {
-        assert_eq!(control.forget(&shared).unwrap(), Ok(shared.clone()));
-    }
+    forgotten(&control, [&frozen_layer(&last)]);
+    forgotten(&control, frozen.iter().map(|(shared, _, _)| shared));
     base.forgotten(&control);
 }
 
@@ -149,9 +134,7 @@ fn freeze_holds_a_running_machine_briefly() {
         let started = std::time::Instant::now();
         let frozen = control.freeze(&region.name).unwrap().unwrap();
         let first = started.elapsed();
-        let Some(Under::Shared(shared)) = frozen.chain.under.last().cloned() else {
-            panic!("a frozen layer is shared")
-        };
+        let shared = frozen_layer(&frozen);
         let held = control.holds(&shared).unwrap().unwrap();
         striped(threads, &[&mapping], total, |memory, index| {
             if index.is_multiple_of(4096) {
@@ -185,12 +168,8 @@ fn freeze_holds_a_running_machine_briefly() {
             "the frozen layer keeps what was written before the freeze"
         );
         drop(outgoing);
-        let Some(Under::Shared(second_shared)) = again.chain.under.last().cloned() else {
-            panic!("a frozen layer is shared")
-        };
+        let second_shared = frozen_layer(&again);
         removed(&control, vec![(again, mapping)]);
-        for layer in [&second_shared, &shared] {
-            assert_eq!(control.forget(layer).unwrap(), Ok(layer.clone()));
-        }
+        forgotten(&control, [&second_shared, &shared]);
     }
 }

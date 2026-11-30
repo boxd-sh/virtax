@@ -1,23 +1,18 @@
-use std::path::PathBuf;
-
 use virtax_host_module::{
-    Control, CreateFailure, ExportFailure, Memory, MemoryLayerName, NoSuchLayer, PAGE, Region,
-    RegionName, Under,
+    Control, CreateFailure, ExportFailure, Memory, NoSuchLayer, PAGE, RegionName, Under,
 };
 use virtax_machine::{Bytes, HostFile};
 
-use crate::common::{Base, PAGES, base_page, layer, mapped, memory, pages, removed, stamped};
+use crate::common::{
+    Base, PAGES, base_page, forgotten, frozen_layer, layer, mapped, memory, pages, removed,
+    stamped, try_directory,
+};
 use crate::mapping::Mapping;
-
-fn own(region: &Region) -> MemoryLayerName {
-    region.chain.own.clone()
-}
 
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn layers_share_reads_and_keep_writes_apart() {
-    let directory =
-        PathBuf::from(std::env::var("VIRTAX_TRY_DIR").unwrap_or_else(|_| "/tmp".into()));
+    let directory = try_directory();
     let run = std::process::id();
     let base_path = directory.join(format!("virtax-base-{run}"));
     let base: Vec<u8> = (0..PAGES).flat_map(base_page).collect();
@@ -48,9 +43,7 @@ fn layers_share_reads_and_keep_writes_apart() {
     assert_eq!(first.chain.under, vec![Under::Provided(base_layer.clone())]);
     println!(
         "virtax-try: region {} is {} over {}",
-        first.name,
-        own(&first),
-        base_layer
+        first.name, first.chain.own, base_layer
     );
     let first_memory = memory(&format!("first-{run}"));
     assert!(
@@ -86,16 +79,12 @@ fn layers_share_reads_and_keep_writes_apart() {
     );
     println!("virtax-try: all {PAGES} pages read from the base, and none is written");
 
-    let second = control
-        .create(Bytes(PAGES * PAGE), std::slice::from_ref(&base_layer))
-        .unwrap()
-        .unwrap();
-    let second_memory = memory(&format!("second-{run}"));
-    control
-        .map(&second.name, &second_memory, Bytes(0))
-        .unwrap()
-        .unwrap();
-    let other = Mapping::of(Memory::take(&second_memory).unwrap().unwrap());
+    let (second, other) = mapped(
+        &control,
+        PAGES,
+        std::slice::from_ref(&base_layer),
+        &format!("second-{run}"),
+    );
     let shared_frame = mapping.frame(3);
     assert_ne!(shared_frame, 0, "pagemap shows frames only to root");
     assert_eq!(shared_frame, other.frame(3));
@@ -107,10 +96,11 @@ fn layers_share_reads_and_keep_writes_apart() {
         mapping.write(index, 0xee);
     }
     for index in 0..PAGES {
-        let mut wanted = base_page(index);
-        if [3, 4, 10].contains(&index) {
-            wanted[100] = 0xee;
-        }
+        let wanted = if [3, 4, 10].contains(&index) {
+            stamped(index, 0xee)
+        } else {
+            base_page(index)
+        };
         assert_eq!(mapping.page(index), wanted, "page {index}");
         assert_eq!(
             other.page(index),
@@ -148,7 +138,7 @@ fn layers_share_reads_and_keep_writes_apart() {
     println!("virtax-try: asked again it says nothing, and after two more writes {written:?}");
 
     let frozen = control.freeze(&first.name).unwrap().unwrap();
-    let shared = own(&first);
+    let shared = first.chain.own.clone();
     assert_eq!(
         frozen.chain.under,
         vec![
@@ -166,8 +156,7 @@ fn layers_share_reads_and_keep_writes_apart() {
     );
     println!(
         "virtax-try: frozen: {} is shared now, writes go to {}",
-        shared,
-        own(&frozen)
+        shared, frozen.chain.own
     );
 
     let exported_path = directory.join(format!("virtax-snapshot-{run}"));
@@ -177,7 +166,7 @@ fn layers_share_reads_and_keep_writes_apart() {
         Ok(shared.clone())
     );
     assert!(matches!(
-        control.export(&own(&frozen), &exported).unwrap(),
+        control.export(&frozen.chain.own, &exported).unwrap(),
         Err(ExportFailure::NotShared(_))
     ));
     assert!(matches!(
@@ -186,23 +175,18 @@ fn layers_share_reads_and_keep_writes_apart() {
     ));
     let snapshot = layer(&format!("snapshot-{run}"));
     control.import(&snapshot, &exported).unwrap().unwrap();
-    let third = control
-        .create(Bytes(PAGES * PAGE), &[base_layer.clone(), snapshot.clone()])
-        .unwrap()
-        .unwrap();
-    let third_memory = memory(&format!("third-{run}"));
-    control
-        .map(&third.name, &third_memory, Bytes(0))
-        .unwrap()
-        .unwrap();
-    let restored = Mapping::of(Memory::take(&third_memory).unwrap().unwrap());
+    let (third, restored) = mapped(
+        &control,
+        PAGES,
+        &[base_layer.clone(), snapshot.clone()],
+        &format!("third-{run}"),
+    );
     for index in 0..PAGES {
-        let mut wanted = base_page(index);
-        match index {
-            3 | 4 => wanted[100] = 0xee,
-            10 | 11 => wanted[100] = 0xdd,
-            _ => {}
-        }
+        let wanted = match index {
+            3 | 4 => stamped(index, 0xee),
+            10 | 11 => stamped(index, 0xdd),
+            _ => base_page(index),
+        };
         assert_eq!(restored.page(index), wanted, "restored page {index}");
     }
     println!(
@@ -212,28 +196,22 @@ fn layers_share_reads_and_keep_writes_apart() {
         snapshot
     );
 
-    let empty = control.create(Bytes(4 * PAGE), &[]).unwrap().unwrap();
-    let empty_memory = memory(&format!("empty-{run}"));
-    control
-        .map(&empty.name, &empty_memory, Bytes(0))
-        .unwrap()
-        .unwrap();
-    let blank = Mapping::of(Memory::take(&empty_memory).unwrap().unwrap());
+    let (empty, blank) = mapped(&control, 4, &[], &format!("empty-{run}"));
     assert!(blank.page(1).iter().all(|byte| *byte == 0));
     blank.write(1, 7);
     assert_eq!(blank.page(1)[100], 7);
     println!("virtax-try: a region over nothing starts empty");
 
-    drop((mapping, other, restored, blank));
-    for region in [&first, &second, &third, &empty] {
-        assert_eq!(
-            control.remove(&region.name).unwrap(),
-            Ok(region.name.clone())
-        );
-    }
-    for layer in [&snapshot, &shared, &base_layer] {
-        assert_eq!(control.forget(layer).unwrap(), Ok(layer.clone()));
-    }
+    removed(
+        &control,
+        vec![
+            (first, mapping),
+            (second, other),
+            (third, restored),
+            (empty, blank),
+        ],
+    );
+    forgotten(&control, [&snapshot, &shared, &base_layer]);
     std::fs::remove_file(&base_path).unwrap();
     std::fs::remove_file(&exported_path).unwrap();
 }
@@ -252,17 +230,7 @@ fn chains_three_and_four_deep_read_through_every_layer() {
     );
     writes.write(1, 0xa1);
     writes.write(2, 0xa1);
-    let Some(Under::Shared(a)) = control
-        .freeze(&first.name)
-        .unwrap()
-        .unwrap()
-        .chain
-        .under
-        .last()
-        .cloned()
-    else {
-        panic!("a frozen layer is shared")
-    };
+    let a = frozen_layer(&control.freeze(&first.name).unwrap().unwrap());
     removed(&control, vec![(first, writes)]);
 
     let (second, writes) = mapped(
@@ -276,21 +244,9 @@ fn chains_three_and_four_deep_read_through_every_layer() {
     writes.write(3, 0xb2);
     let frozen = control.freeze(&second.name).unwrap().unwrap();
     assert_eq!(frozen.chain.under.len(), 3);
-    let Some(Under::Shared(b)) = frozen.chain.under.last().cloned() else {
-        panic!("a frozen layer is shared")
-    };
+    let b = frozen_layer(&frozen);
     writes.write(4, 0xb4);
-    let Some(Under::Shared(c)) = control
-        .freeze(&second.name)
-        .unwrap()
-        .unwrap()
-        .chain
-        .under
-        .last()
-        .cloned()
-    else {
-        panic!("a frozen layer is shared")
-    };
+    let c = frozen_layer(&control.freeze(&second.name).unwrap().unwrap());
 
     let over = [base.layer.clone(), a.clone(), b.clone(), c.clone()];
     let (third, reads) = mapped(&control, PAGES, &over, &format!("deep-c-{run}"));
@@ -348,15 +304,11 @@ fn chains_three_and_four_deep_read_through_every_layer() {
     assert_eq!(fifth.1.page(2), stamped(2, 0xb2));
     fifth.1.write(5, 0xe5);
     fifth.0 = control.freeze(&fifth.0.name).unwrap().unwrap();
-    let Some(Under::Shared(e)) = fifth.0.chain.under.last().cloned() else {
-        panic!("a frozen layer is shared")
-    };
+    let e = frozen_layer(&fifth.0);
     removed(
         &control,
         vec![(third, reads), fourth, fifth, (second, writes)],
     );
-    for layer in [&e, &c, &b, &a] {
-        assert_eq!(control.forget(layer).unwrap(), Ok(layer.clone()));
-    }
+    forgotten(&control, [&e, &c, &b, &a]);
     base.forgotten(&control);
 }

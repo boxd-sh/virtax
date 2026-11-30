@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use virtax_host_module::{
-    Control, Memory, MemoryLayerName, MemoryName, PAGE, Pages, Region, Storage,
+    Control, Memory, MemoryLayerName, MemoryName, PAGE, Pages, Region, Storage, Under,
 };
 use virtax_machine::{Bytes, HostFile};
 
@@ -55,12 +55,7 @@ impl Base {
     }
 
     pub(crate) fn forgotten(self, control: &Control) {
-        assert_eq!(
-            control
-                .forget(&self.layer)
-                .expect("the test machine can do this"),
-            Ok(self.layer.clone())
-        );
+        forgotten(control, [&self.layer]);
         std::fs::remove_file(&self.path).expect("the test machine can do this");
     }
 }
@@ -100,6 +95,25 @@ pub(crate) fn removed(control: &Control, made: Vec<(Region, Mapping)>) {
             Ok(region.name.clone())
         );
     }
+}
+
+pub(crate) fn forgotten<'a>(
+    control: &Control,
+    layers: impl IntoIterator<Item = &'a MemoryLayerName>,
+) {
+    for layer in layers {
+        assert_eq!(
+            control.forget(layer).expect("the test machine can do this"),
+            Ok(layer.clone())
+        );
+    }
+}
+
+pub(crate) fn frozen_layer(region: &Region) -> MemoryLayerName {
+    let Some(Under::Shared(frozen)) = region.chain.under.last() else {
+        panic!("a frozen layer is shared")
+    };
+    frozen.clone()
 }
 
 pub(crate) fn read_out(storage: &Storage, layer: &MemoryLayerName) -> Vec<(u64, Vec<u8>)> {
@@ -169,10 +183,7 @@ pub(crate) fn striped(
     pages: u64,
     each: impl Fn(&Address, u64) + Sync,
 ) {
-    let addresses: Vec<Address> = mappings
-        .iter()
-        .map(|mapping| Address(mapping.address))
-        .collect();
+    let addresses: Vec<Address> = mappings.iter().map(|mapping| mapping.address()).collect();
     std::thread::scope(|scope| {
         for thread in 0..threads {
             let memory = &addresses[thread % addresses.len()];

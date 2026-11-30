@@ -1,10 +1,9 @@
 use std::fs::File;
 
-use virtax_host_module::{Control, Memory, NoSuchLayer, PAGE};
-use virtax_machine::{Bytes, HostFile};
+use virtax_host_module::{Control, NoSuchLayer, PAGE};
+use virtax_machine::HostFile;
 
-use crate::common::{base_page, layer, mapped, memory, pages, removed, try_directory};
-use crate::mapping::Mapping;
+use crate::common::{base_page, forgotten, layer, mapped, pages, removed, try_directory};
 
 #[test]
 #[ignore = "needs root and the host module loaded"]
@@ -49,13 +48,7 @@ fn holds_lists_what_a_layer_has_of_its_own() {
         control.holds(&layer(&format!("missing-{run}"))).unwrap(),
         Err(NoSuchLayer { .. })
     ));
-    let many = control.create(Bytes(4096 * PAGE), &[]).unwrap().unwrap();
-    let many_memory = format!("many-{run}");
-    control
-        .map(&many.name, &memory(&many_memory), Bytes(0))
-        .unwrap()
-        .unwrap();
-    let scattered = Mapping::of(Memory::take(&memory(&many_memory)).unwrap().unwrap());
+    let (many, scattered) = mapped(&control, 4096, &[], &format!("many-{run}"));
     for index in (0..4096).step_by(2) {
         scattered.write(index, 1);
     }
@@ -65,6 +58,6 @@ fn holds_lists_what_a_layer_has_of_its_own() {
         "a long answer comes back whole"
     );
     removed(&control, vec![(region, mapping), (many, scattered)]);
-    assert_eq!(control.forget(&sparse).unwrap(), Ok(sparse.clone()));
+    forgotten(&control, [&sparse]);
     std::fs::remove_file(&path).unwrap();
 }
