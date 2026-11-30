@@ -1,0 +1,34 @@
+[package]
+name = "virtax-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+aya.workspace = true
+clap.workspace = true
+prost.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+tracing.workspace = true
+virtax-cluster.workspace = true
+virtax-images.workspace = true
+virtax-program.workspace = true
+virtax-storage.workspace = true
+virtax-vmm.workspace = true
+
+[build-dependencies]
+protox.workspace = true
+tonic-prost-build.workspace = true
+
+[dev-dependencies]
+aya-obj.workspace = true
+tokio-stream.workspace = true
+tempfile.workspace = true
+virtax-program = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

@@ -6,6 +6,7 @@ members = [
     "control/bin",
     "ingress/bin",
     "program",
+    "worker/bin",
     "worker/images",
     "worker/storage",
     "worker/vmm",
@@ -28,7 +29,7 @@ virtax-storage = { path = "worker/storage" }
 virtax-vmm = { path = "worker/vmm" }
 
 anyhow = "1"
-aya-build = "0.2"
+aya = "0.16"
 aya-obj = "0.6"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 clap = { version = "4", features = ["derive"] }
