@@ -74,15 +74,15 @@ impl Drop for Mapping {
     }
 }
 
-pub(crate) struct Shared(pub(crate) *mut u8);
+pub(crate) struct Address(pub(crate) *mut u8);
 
 // SAFETY: the threads that share the address touch only pages of a live mapping, through volatile reads and writes.
-unsafe impl Sync for Shared {}
+unsafe impl Sync for Address {}
 
 // SAFETY: as for Sync: the address is of a mapping that outlives the threads it is sent to.
-unsafe impl Send for Shared {}
+unsafe impl Send for Address {}
 
-impl Shared {
+impl Address {
     pub(crate) fn read(&self, index: u64) -> u8 {
         let offset = usize::try_from(index * PAGE).expect("the test machine can do this");
         // SAFETY: the page lies inside the live mapping.

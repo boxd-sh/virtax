@@ -3,7 +3,7 @@ use std::os::fd::AsRawFd;
 use virtax_host_module::Control;
 
 use crate::common::{Base, PAGES, base_page, mapped, pages, removed, stamped};
-use crate::mapping::Shared;
+use crate::mapping::Address;
 
 const HANDED: &str = "VIRTAX_TRY_HANDED";
 
@@ -92,7 +92,7 @@ fn handed_memory_is_written() {
         "{}",
         std::io::Error::last_os_error()
     );
-    let memory = Shared(address.cast());
+    let memory = Address(address.cast());
     for index in words {
         assert_eq!(
             memory.read(index),

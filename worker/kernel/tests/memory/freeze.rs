@@ -1,7 +1,7 @@
 use virtax_host_module::{Control, PAGE, Storage, Under};
 
 use crate::common::{Base, mapped, pages, read_out, removed, stamped, striped, threads};
-use crate::mapping::Shared;
+use crate::mapping::Address;
 
 #[test]
 #[ignore = "needs root and the host module loaded"]
@@ -24,7 +24,7 @@ fn freeze_and_written_hold_while_threads_write() {
     let passes: Vec<u8> = std::thread::scope(|scope| {
         let writers: Vec<_> = (0..threads)
             .map(|thread| {
-                let memory = Shared(mapping.address);
+                let memory = Address(mapping.address);
                 let stop = &stop;
                 scope.spawn(move || {
                     let length = BUSY.div_ceil(threads as u64);

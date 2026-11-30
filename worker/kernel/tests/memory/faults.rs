@@ -1,7 +1,7 @@
 use virtax_host_module::{Control, Memory, MemoryLayerName, Region};
 
 use crate::common::{Base, free_memory, mapped, memory, removed, stamped, striped, threads, timed};
-use crate::mapping::{Mapping, Shared};
+use crate::mapping::{Address, Mapping};
 
 #[test]
 #[ignore = "needs root and the host module loaded"]
@@ -105,7 +105,7 @@ fn a_write_through_one_mapping_is_seen_through_every_other() {
         std::thread::scope(|scope| {
             let readers: Vec<_> = (0..threads / 2)
                 .map(|thread| {
-                    let reader = Shared(reader.address);
+                    let reader = Address(reader.address);
                     let stop = &stop;
                     scope.spawn(move || {
                         let mut index = thread as u64;

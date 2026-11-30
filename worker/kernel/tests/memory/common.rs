@@ -5,7 +5,7 @@ use virtax_host_module::{
 };
 use virtax_machine::{Bytes, HostFile};
 
-use crate::mapping::{Mapping, Shared};
+use crate::mapping::{Address, Mapping};
 
 pub(crate) const PAGES: u64 = 64;
 
@@ -167,17 +167,17 @@ pub(crate) fn striped(
     threads: usize,
     mappings: &[&Mapping],
     pages: u64,
-    each: impl Fn(&Shared, u64) + Sync,
+    each: impl Fn(&Address, u64) + Sync,
 ) {
-    let shared: Vec<Shared> = mappings
+    let addresses: Vec<Address> = mappings
         .iter()
-        .map(|mapping| Shared(mapping.address))
+        .map(|mapping| Address(mapping.address))
         .collect();
     std::thread::scope(|scope| {
         for thread in 0..threads {
-            let memory = &shared[thread % shared.len()];
-            let per_memory = threads.div_ceil(shared.len()).max(1) as u64;
-            let stripe = (thread / shared.len()) as u64;
+            let memory = &addresses[thread % addresses.len()];
+            let per_memory = threads.div_ceil(addresses.len()).max(1) as u64;
+            let stripe = (thread / addresses.len()) as u64;
             let length = pages.div_ceil(per_memory);
             let each = &each;
             scope.spawn(move || {
