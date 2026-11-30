@@ -1,12 +1,12 @@
 obj-m := virtax_guest.o
-virtax_guest-y := module.o guest.o
+virtax_guest-y := c/main.o guest.o
 ccflags-y := -flto
 OBJECT_FILES_NON_STANDARD := y
 
 quiet_cmd_zig = ZIG [M]  $@
       cmd_zig = zig build-obj -target x86_64-linux-none -mcmodel=kernel -mno-red-zone -mcpu=x86_64-sse-sse2-mmx -fno-stack-check -fno-PIC -O ReleaseSmall -fno-emit-bin -femit-llvm-bc=$@ $<
 
-$(obj)/guest.o: $(src)/guest.zig FORCE
+$(obj)/guest.o: $(src)/zig/guest.zig $(wildcard $(src)/zig/*.zig) FORCE
 	$(call if_changed,zig)
 
 targets += guest.o
