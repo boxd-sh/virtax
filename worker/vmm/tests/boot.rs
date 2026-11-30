@@ -107,9 +107,7 @@ impl Console {
     fn find(&mut self, wanted: &str) -> Option<String> {
         let seen = self.seen.lock().expect("the console is not poisoned");
         let at = seen[self.cursor..].find(wanted)?;
-        let end = seen[self.cursor + at..]
-            .find('\n')
-            .map_or(seen.len(), |newline| self.cursor + at + newline);
+        let end = self.cursor + at + seen[self.cursor + at..].find('\n')?;
         let line = seen[self.cursor + at..end].to_owned();
         self.cursor = end;
         Some(line)
@@ -173,6 +171,29 @@ async fn boots_a_machine_and_follows_what_it_does() {
         .into_inner();
     changes.message().await.unwrap();
 
+    let layered = optional("VIRTAX_TRY_MODULE").map(|_| {
+        let control = virtax_host_module::Control::open().expect("the host module is loaded");
+        let region = control
+            .create(virtax_machine::Bytes(memory), &[])
+            .unwrap()
+            .unwrap();
+        let name = virtax_host_module::MemoryName::try_from(format!(
+            "virtax-try-{}",
+            std::process::id()
+        ))
+        .unwrap();
+        control
+            .map(&region.name, &name, virtax_machine::Bytes(0))
+            .unwrap()
+            .unwrap();
+        println!(
+            "virtax-try: the machine's memory is {name} in the host module: region {} of {} MiB, own layer {}",
+            region.name,
+            region.size.0 >> 20,
+            region.chain.own
+        );
+        (control, region, name)
+    });
     let mut command_line = String::from("console=ttyS0 root=/dev/vda rw init=/init panic=-1");
     if let Some((_, address, _)) = &network {
         command_line.push_str(&format!(" virtax_address={address}"));
@@ -213,7 +234,7 @@ async fn boots_a_machine_and_follows_what_it_does() {
                         tap: tap.clone(),
                     })
                     .collect(),
-                memory: optional("VIRTAX_TRY_MEMORY"),
+                memory: layered.as_ref().map(|(_, _, name)| name.to_string()),
                 files: vec![File {
                     block: "root".into(),
                     file: root,
@@ -245,6 +266,18 @@ async fn boots_a_machine_and_follows_what_it_does() {
     assert!(up.contains(&format!("with {cpus} processors")), "{up}");
 
     console.run("cat /sys/block/vda/serial; echo", "disk").await;
+    if let Some((control, region, _)) = &layered {
+        let written = control.written(&region.name, region.size).unwrap().unwrap();
+        let pages: u64 = written.iter().map(|run| run.size.0 / 4096).sum();
+        println!(
+            "\nvirtax-try: booting wrote {pages} of the region's {} pages ({} MiB), in {} runs, all into {}",
+            region.size.0 / 4096,
+            (pages * 4096) >> 20,
+            written.len(),
+            region.chain.own
+        );
+        assert!(pages > 0);
+    }
     if let Some(command) = optional("VIRTAX_TRY_COMMAND") {
         console.run(&command, "command").await;
     }
@@ -315,6 +348,13 @@ async fn boots_a_machine_and_follows_what_it_does() {
             .quiet_for("virtax-try: paused-42", Duration::from_secs(2))
             .await;
         println!("\nvirtax-try: paused, and nothing ran for 2 seconds");
+        if let Some((control, region, _)) = &layered {
+            let frozen = control.freeze(&region.name).unwrap().unwrap();
+            println!(
+                "virtax-try: froze the region while paused: {:?} under the new own layer {}",
+                frozen.chain.under, frozen.chain.own
+            );
+        }
         let busy = vmm
             .resume(ResumeRequest::default())
             .await
@@ -323,6 +363,21 @@ async fn boots_a_machine_and_follows_what_it_does() {
         assert_eq!(busy.phase(), machine::Phase::Running);
         assert_eq!(phase(&mut changes).await, machine::Phase::Running);
         console.wait("virtax-try: paused-42", BOOT).await;
+        if let Some((control, region, _)) = &layered {
+            console
+                .run(
+                    "mkdir -p /run/after && mount -t tmpfs after /run/after && dd if=/dev/urandom of=/run/after/random bs=1M count=16",
+                    "after-freeze",
+                )
+                .await;
+            let written = control.written(&region.name, region.size).unwrap().unwrap();
+            let pages: u64 = written.iter().map(|run| run.size.0 / 4096).sum();
+            println!(
+                "virtax-try: after the freeze the machine runs on; it wrote {pages} pages ({} MiB) into its new own layer",
+                (pages * 4096) >> 20
+            );
+            assert!(pages >= 4096);
+        }
         println!("\nvirtax-try: resumed");
     }
 

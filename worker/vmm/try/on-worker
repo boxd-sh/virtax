@@ -2,6 +2,7 @@
 set -euo pipefail
 
 host=${1:-worker-1}
+tree=${2:-}
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../../.." && pwd)
 cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
@@ -17,9 +18,23 @@ cd "$repository"
 cargo build --release --package virtax-vmm
 test=$(cargo test --release --package virtax-vmm --test boot --no-run --message-format=json |
     grep -o '"executable":"[^"]*/boot-[^"]*"' | cut -d'"' -f4)
+host_module=""
+if [ -n "$tree" ]; then
+    tree=$(cd "$tree" && pwd)
+    release=$(cat "$tree/linux/include/config/kernel.release")
+    VIRTAX_KERNEL_HEADERS=$tree/linux cargo build --package virtax-host-module
+    for built in $(ls -t target/*/build/virtax-host-module/*/out/module/virtax_host.ko); do
+        if [ "$(/usr/sbin/modinfo -F vermagic "$built" | cut -d' ' -f1)" = "$release" ]; then
+            host_module=$built
+            break
+        fi
+    done
+    test -n "$host_module" || { echo "no host module was built for $release" >&2; exit 1; }
+    ssh "$host" "test \"\$(uname -r)\" = '$release' && ! grep -q '^virtax_host ' /proc/modules"
+fi
 
 ssh "$host" "if ip link show $bridge >/dev/null 2>&1 || [ -e /var/tmp/virtax/up ]; then echo 'a machine is up; run down first' >&2; exit 1; fi; rm -rf $work && mkdir -p $work"
-scp -q target/release/virtax-vmm "$test" "$cache/vmlinuz" "$cache/root.ext4" "$host:$work/"
+scp -q target/release/virtax-vmm "$test" "$cache/vmlinuz" "$cache/root.ext4" $host_module "$host:$work/"
 ssh "$host" sudo bash -s -- "$(basename "$test")" <<REMOTE
 set -euo pipefail
 if ip -4 addr | grep -q " $network\."; then
@@ -27,6 +42,9 @@ if ip -4 addr | grep -q " $network\."; then
     exit 1
 fi
 cleanup() {
+    if [ -f $work/virtax_host.ko ] && grep -q '^virtax_host ' /proc/modules; then
+        rmmod virtax_host && echo "virtax-try: the host module is unloaded"
+    fi
     ip link del $tap 2>/dev/null || true
     ip link del $bridge 2>/dev/null || true
     rm -rf $work
@@ -41,6 +59,13 @@ ip tuntap add dev $tap mode tap multi_queue vnet_hdr
 ip link set $tap master $bridge
 ip link set $tap up
 cd $work
+module=""
+if [ -f $work/virtax_host.ko ]; then
+    insmod $work/virtax_host.ko
+    echo "virtax-try: the host module is loaded: \$(grep '^virtax_host ' /proc/modules)"
+    module=1
+fi
+VIRTAX_TRY_MODULE=\$module \
 VIRTAX_LOG=info \
 VIRTAX_TRY_VMM=$work/virtax-vmm \
 VIRTAX_TRY_KERNEL=$work/vmlinuz \
