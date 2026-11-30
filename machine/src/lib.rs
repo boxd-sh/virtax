@@ -1,4 +1,6 @@
-use crate::node::NodeName;
+pub mod proto {
+    include!(concat!(env!("OUT_DIR"), "/virtax.machine.rs"));
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MachineName(String);
@@ -59,26 +61,6 @@ pub enum Phase {
     Running,
     Paused,
     Hibernated,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Placed {
-    pub machine: Machine,
-    pub on: NodeName,
-    pub phase: Phase,
-    pub wanted: Phase,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Wanted {
-    pub machine: MachineName,
-    pub wanted: Phase,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Transition {
-    pub machine: MachineName,
-    pub to: Phase,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

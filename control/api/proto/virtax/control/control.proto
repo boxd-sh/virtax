@@ -3,6 +3,7 @@ syntax = "proto3";
 package virtax.control;
 
 import "virtax/control/cluster.proto";
+import "virtax/machine/machine.proto";
 
 service Control {
   rpc Join(JoinRequest) returns (cluster.Member);
@@ -71,7 +72,7 @@ message Event {
 }
 
 message CreateRequest {
-  cluster.Machine machine = 1;
+  virtax.machine.Machine machine = 1;
 }
 
 message RemoveRequest {

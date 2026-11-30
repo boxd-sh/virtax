@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package virtax.vmm;
 
-import "virtax/cluster/machine.proto";
+import "virtax/machine/machine.proto";
 
 service Vmm {
   rpc Holding(HoldingRequest) returns (HoldingAnswer);
@@ -19,8 +19,8 @@ message HoldingRequest {}
 message Spare {}
 
 message Busy {
-  virtax.cluster.Machine holding = 1;
-  virtax.cluster.Phase phase = 2;
+  virtax.machine.Machine holding = 1;
+  virtax.machine.Phase phase = 2;
 }
 
 message HoldingAnswer {
@@ -31,7 +31,7 @@ message HoldingAnswer {
 }
 
 message TakeRequest {
-  virtax.cluster.Machine machine = 1;
+  virtax.machine.Machine machine = 1;
 }
 
 message StartRequest {}

@@ -1,9 +1,10 @@
 pub mod configuration;
-pub mod machine;
 pub mod node;
 pub mod proposer;
 pub mod replica;
 pub mod repository;
+
+use virtax_machine::{Machine, MachineName, Phase};
 
 pub use configuration::{Common, Configuration};
 pub use node::{Control, Ingress, Learner, Member, Node, NodeAddress, NodeName, Worker};
@@ -29,10 +30,30 @@ pub struct Agreed {
     pub at: Position,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placed {
+    pub machine: Machine,
+    pub on: NodeName,
+    pub phase: Phase,
+    pub wanted: Phase,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wanted {
+    pub machine: MachineName,
+    pub wanted: Phase,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transition {
+    pub machine: MachineName,
+    pub to: Phase,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct State {
     pub members: Vec<Member>,
-    pub machines: Vec<machine::Placed>,
+    pub machines: Vec<Placed>,
 }
 
 pub struct Cluster {

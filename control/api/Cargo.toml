@@ -9,6 +9,7 @@ publish.workspace = true
 prost.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
+virtax-machine.workspace = true
 
 [build-dependencies]
 protox.workspace = true

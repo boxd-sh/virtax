@@ -1496,6 +1496,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "virtax-machine",
  "virtax-program",
 ]
 
@@ -1538,6 +1539,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "virtax-machine",
 ]
 
 [[package]]
@@ -1575,6 +1577,16 @@ dependencies = [
  "signal-hook",
  "tokio",
  "virtax-program",
+]
+
+[[package]]
+name = "virtax-machine"
+version = "0.0.0"
+dependencies = [
+ "prost",
+ "protox",
+ "thiserror",
+ "tonic-prost-build",
 ]
 
 [[package]]
@@ -1621,7 +1633,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tracing",
- "virtax-cluster",
+ "virtax-machine",
  "virtax-program",
  "virtax-storage",
 ]

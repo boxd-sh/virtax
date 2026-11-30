@@ -10,6 +10,7 @@ members = [
     "guest/init",
     "guest/kernel",
     "ingress/bin",
+    "machine",
     "program",
     "worker/bin",
     "worker/images",
@@ -30,6 +31,7 @@ virtax-client = { path = "client" }
 virtax-cluster = { path = "cluster" }
 virtax-control-api = { path = "control/api" }
 virtax-images = { path = "worker/images" }
+virtax-machine = { path = "machine" }
 virtax-program = { path = "program" }
 virtax-storage = { path = "worker/storage" }
 virtax-vmm = { path = "worker/vmm" }

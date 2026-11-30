@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package virtax.cluster;
+package virtax.machine;
 
 message Block {
   string name = 1;
@@ -35,15 +35,16 @@ enum Phase {
   PHASE_HIBERNATED = 3;
 }
 
-message Placed {
-  Machine machine = 1;
-  string on = 2;
-  Phase phase = 3;
-  Phase wanted = 4;
-}
-
 message NoBootBlock {
   string block = 1;
+}
+
+message NameTaken {
+  string machine = 1;
+}
+
+message NoSuchMachine {
+  string machine = 1;
 }
 
 message WrongPhase {
