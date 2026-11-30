@@ -7,6 +7,11 @@ use virtax_program::testing::Running;
 async fn the_root_loads_the_library_and_both_stop_cleanly() {
     let root = Path::new(env!("CARGO_BIN_EXE_virtax-init"));
     let library = root.with_file_name("libvirtax_init.so");
+    assert!(
+        library.exists(),
+        "{} is missing: cargo test does not build a cdylib, so run cargo build first",
+        library.display()
+    );
     let mut running = Running::start(
         root.to_str().unwrap(),
         &["--library", library.to_str().unwrap()],
