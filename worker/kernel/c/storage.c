@@ -75,11 +75,11 @@ static long virtax_storage_unlocked_ioctl(struct file *file, unsigned int comman
 	long answer;
 
 	switch (command) {
-	case VIRTAX_OUTGOING:
+	case VIRTAX_STORAGE_OUTGOING:
 		return virtax_storage_bind(file, argument, false);
-	case VIRTAX_INCOMING:
+	case VIRTAX_STORAGE_INCOMING:
 		return virtax_storage_bind(file, argument, true);
-	case VIRTAX_PAGES:
+	case VIRTAX_STORAGE_PAGES:
 		if (!handle || handle->incoming)
 			return -EINVAL;
 		if (copy_from_user(&runs, (void __user *)argument, sizeof(runs)))
@@ -89,7 +89,7 @@ static long virtax_storage_unlocked_ioctl(struct file *file, unsigned int comman
 		    copy_to_user((void __user *)argument, &runs, sizeof(runs)))
 			return -EFAULT;
 		return answer;
-	case VIRTAX_FINISH:
+	case VIRTAX_STORAGE_FINISH:
 		if (!handle || !handle->incoming)
 			return -EINVAL;
 		down_write(&handle->finishing);

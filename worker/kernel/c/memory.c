@@ -9,7 +9,7 @@ static long virtax_memory_unlocked_ioctl(struct file *file, unsigned int command
 	void *inode;
 	void *memory;
 
-	if (command != VIRTAX_TAKE)
+	if (command != VIRTAX_MEMORY_TAKE)
 		return -ENOTTY;
 	if (copy_from_user(&take, (void __user *)argument, sizeof(take)))
 		return -EFAULT;

@@ -43,7 +43,7 @@ vm_fault_t virtax_insert(struct vm_fault *vmf, struct page *page, bool write)
 
 int virtax_pages_init(void)
 {
-	virtax_zero = alloc_page(GFP_HIGHUSER | __GFP_ZERO);
+	virtax_zero = virtax_page_new();
 	return virtax_zero ? 0 : -ENOMEM;
 }
 

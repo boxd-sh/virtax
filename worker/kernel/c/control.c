@@ -1,6 +1,7 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 
+#include "abi.h"
 #include "virtax.h"
 
 static long virtax_control_unlocked_ioctl(struct file *file, unsigned int command, unsigned long argument)
@@ -9,7 +10,7 @@ static long virtax_control_unlocked_ioctl(struct file *file, unsigned int comman
 	void *buffer;
 	long result;
 
-	if (_IOC_TYPE(command) != 'x' || _IOC_DIR(command) != (_IOC_READ | _IOC_WRITE))
+	if (_IOC_TYPE(command) != VIRTAX_KIND || _IOC_DIR(command) != (_IOC_READ | _IOC_WRITE))
 		return -ENOTTY;
 	buffer = kvmalloc(size, GFP_KERNEL);
 	if (!buffer)
