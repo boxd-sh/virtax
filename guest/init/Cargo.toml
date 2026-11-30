@@ -17,6 +17,8 @@ path = "src/root.rs"
 libloading.workspace = true
 nix.workspace = true
 signal-hook.workspace = true
+tracing.workspace = true
+virtax-program.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

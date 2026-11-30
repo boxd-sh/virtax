@@ -13,6 +13,7 @@ path = "src/main.rs"
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+virtax-program.workspace = true
 
 [lints]
 workspace = true

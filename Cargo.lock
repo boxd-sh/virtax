@@ -1472,6 +1472,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "virtax-program",
 ]
 
 [[package]]
@@ -1576,6 +1577,7 @@ dependencies = [
  "nix",
  "signal-hook",
  "tokio",
+ "tracing",
  "virtax-program",
 ]
 

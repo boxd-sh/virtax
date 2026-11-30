@@ -22,6 +22,7 @@ struct Problem {
 }
 
 fn main() -> ExitCode {
+    virtax_program::logs();
     let json = std::env::args().any(|argument| argument == "--json");
     match Cli::try_parse() {
         Ok(_) => ExitCode::SUCCESS,

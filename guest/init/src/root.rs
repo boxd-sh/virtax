@@ -14,21 +14,22 @@ const ENTRY: &[u8] = b"virtax_init_run";
 type Run = unsafe extern "C" fn(c_int, c_int) -> c_int;
 
 fn main() -> ExitCode {
+    virtax_program::logs();
     let library = match library() {
         Ok(library) => library,
         Err(problem) => {
-            eprintln!("virtax-init: {problem}");
+            tracing::error!("{problem}");
             return ExitCode::from(2);
         }
     };
     match run(&library) {
         Ok(0) => ExitCode::SUCCESS,
         Ok(code) => {
-            eprintln!("virtax-init: the library ended with {code}");
+            tracing::error!(code, "the library ended with a failure");
             ExitCode::FAILURE
         }
         Err(problem) => {
-            eprintln!("virtax-init: {problem}");
+            tracing::error!("{problem}");
             ExitCode::FAILURE
         }
     }
