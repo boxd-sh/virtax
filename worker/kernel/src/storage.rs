@@ -1,4 +1,4 @@
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 
 use virtax_machine::Bytes;
 
-use crate::STORAGE;
 use crate::abi::{self, Plain};
 use crate::failures::{NoSuchLayer, NotShared, OutgoingFailure, unknown};
 use crate::names::MemoryLayerName;
 use crate::pages::{Pages, counted, listed};
+use crate::{STORAGE, open_device};
 
 pub struct Storage {
     device: PathBuf,
@@ -22,14 +22,10 @@ impl Storage {
     }
 
     pub fn open_at(device: &Path) -> io::Result<Self> {
-        Self::device(device)?;
+        open_device(device)?;
         Ok(Self {
             device: device.to_path_buf(),
         })
-    }
-
-    fn device(device: &Path) -> io::Result<File> {
-        OpenOptions::new().read(true).write(true).open(device)
     }
 
     fn bind(
@@ -37,7 +33,7 @@ impl Storage {
         layer: &MemoryLayerName,
         how: unsafe fn(i32, *mut abi::Open) -> nix::Result<i32>,
     ) -> io::Result<(File, Box<abi::Open>)> {
-        let file = Self::device(&self.device)?;
+        let file = open_device(&self.device)?;
         let mut argument = abi::Open::zeroed();
         argument.layer = layer.encode();
         // SAFETY: how is one of the storage device's open ioctls, which take this struct; it lives through the call.

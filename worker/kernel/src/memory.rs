@@ -1,14 +1,14 @@
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
 use virtax_machine::Bytes;
 
-use crate::MEMORY;
 use crate::abi::{self, Plain};
 use crate::failures::{NoSuchMemory, unknown};
 use crate::names::MemoryName;
+use crate::{MEMORY, open_device};
 
 pub struct Memory {
     file: File,
@@ -21,7 +21,7 @@ impl Memory {
     }
 
     pub fn take_at(device: &Path, memory: &MemoryName) -> io::Result<Result<Self, NoSuchMemory>> {
-        let file = OpenOptions::new().read(true).write(true).open(device)?;
+        let file = open_device(device)?;
         let mut argument = abi::Take::zeroed();
         argument.memory = memory.encode();
         // SAFETY: the argument is the struct this ioctl takes, and lives through the call.

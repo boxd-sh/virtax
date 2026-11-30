@@ -7,6 +7,10 @@ mod pages;
 mod region;
 mod storage;
 
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::path::Path;
+
 pub use control::Control;
 pub use failures::{
     CreateFailure, Error, ExportFailure, ForgetFailure, LayerExists, LayerInUse, LayerIncomplete,
@@ -23,6 +27,10 @@ pub const CONTROL: &str = "/dev/virtax-control";
 pub const MEMORY: &str = "/dev/virtax-memory";
 pub const STORAGE: &str = "/dev/virtax-storage";
 pub const PAGE: u64 = 4096;
+
+fn open_device(device: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).open(device)
+}
 
 #[cfg(test)]
 mod tests {

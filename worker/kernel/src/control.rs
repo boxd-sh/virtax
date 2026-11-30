@@ -1,4 +1,4 @@
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
@@ -13,7 +13,7 @@ use crate::failures::{
 use crate::names::{MemoryLayerName, MemoryName, RegionName, decoded};
 use crate::pages::{Pages, counted, listed};
 use crate::region::Region;
-use crate::{CONTROL, PAGE};
+use crate::{CONTROL, PAGE, open_device};
 
 fn path(file: &HostFile) -> Result<abi::Path, Unencodable> {
     let bytes = file.as_path().as_os_str().as_encoded_bytes();
@@ -35,11 +35,7 @@ impl Control {
     }
 
     pub fn open_at(device: &Path) -> io::Result<Self> {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(device)
-            .map(Self)
+        open_device(device).map(Self)
     }
 
     pub fn import(
