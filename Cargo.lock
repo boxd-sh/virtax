@@ -1705,6 +1705,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-pool-try"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "thiserror",
+]
+
+[[package]]
 name = "virtax-program"
 version = "0.0.0"
 dependencies = [

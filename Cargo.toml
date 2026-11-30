@@ -16,6 +16,7 @@ members = [
     "worker/images",
     "worker/kernel",
     "worker/storage",
+    "worker/storage/try/pool",
     "worker/vmm",
 ]
 exclude = ["worker/ebpf"]
