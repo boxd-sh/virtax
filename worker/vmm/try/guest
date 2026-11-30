@@ -1,0 +1,43 @@
+#!/bin/bash
+set -euo pipefail
+export PATH="$PATH:/usr/sbin:/sbin"
+
+kernel_url=https://cloud-images.ubuntu.com/noble/20261017/unpacked/noble-server-cloudimg-amd64-vmlinuz-generic
+kernel_sha256=41ba36d860aa0b0cd995f4ca8856d80249b244577e704929b55be13fbd1ebd2f
+root_url=https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-minirootfs-3.24.4-x86_64.tar.gz
+root_sha256=cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
+
+out=${1:?usage: guest DIRECTORY}
+mkdir -p "$out"
+
+fetch() {
+    if ! echo "$2  $3" | sha256sum --check --status 2>/dev/null; then
+        curl -fsSL --retry 3 -o "$3" "$1"
+        echo "$2  $3" | sha256sum --check --quiet
+    fi
+}
+
+fetch "$kernel_url" "$kernel_sha256" "$out/vmlinuz"
+fetch "$root_url" "$root_sha256" "$out/alpine.tar.gz"
+
+tree=$(mktemp -d)
+trap 'rm -rf "$tree"' EXIT
+tar -xzf "$out/alpine.tar.gz" -C "$tree"
+cat >"$tree/init" <<'INIT'
+#!/bin/sh
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+hostname virtax-guest
+ip link set lo up
+if [ -n "${virtax_address:-}" ]; then
+    ip link set eth0 up
+    ip addr add "$virtax_address/24" dev eth0
+fi
+echo "virtax-guest: up with $(nproc) processors and $(awk '/MemTotal/ {print $2}' /proc/meminfo) kB"
+exec setsid sh -c 'exec sh -i </dev/ttyS0 >/dev/ttyS0 2>&1'
+INIT
+chmod 755 "$tree/init"
+rm -f "$out/root.ext4"
+mkfs.ext4 -q -F -L virtax-root -d "$tree" "$out/root.ext4" 256M
+echo "$out/vmlinuz $out/root.ext4"

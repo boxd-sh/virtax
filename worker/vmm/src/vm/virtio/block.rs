@@ -1,0 +1,329 @@
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use virtax_machine::BlockName;
+use virtio_queue::{Queue, QueueT};
+use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
+use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
+
+use super::{
+    Activation, Active, Backend, Interrupt, RING_EVENT_IDX, RING_INDIRECT_DESC, VERSION_1,
+};
+
+const SECTOR: u64 = 512;
+const QUEUE_SIZE: u16 = 256;
+const SEG_MAX: u64 = 1 << 2;
+const BLK_SIZE: u64 = 1 << 6;
+const FLUSH: u64 = 1 << 9;
+const MQ: u64 = 1 << 12;
+const ID_BYTES: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Request {
+    In,
+    Out,
+    Flush,
+    Id,
+    Other,
+}
+
+impl From<u32> for Request {
+    fn from(kind: u32) -> Self {
+        match kind {
+            0 => Self::In,
+            1 => Self::Out,
+            4 => Self::Flush,
+            8 => Self::Id,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Status {
+    Done = 0,
+    Failed = 1,
+    Unsupported = 2,
+}
+
+struct Worker {
+    stop: EventFd,
+    thread: JoinHandle<()>,
+}
+
+pub struct Block {
+    id: [u8; ID_BYTES],
+    file: Arc<File>,
+    sectors: u64,
+    queues: u16,
+    workers: Vec<Worker>,
+}
+
+impl Block {
+    pub fn new(name: &BlockName, file: File, queues: u16) -> std::io::Result<Self> {
+        let sectors = file.metadata()?.len() / SECTOR;
+        let mut id = [0; ID_BYTES];
+        let bytes = name.as_str().as_bytes();
+        let length = bytes.len().min(ID_BYTES);
+        id[..length].copy_from_slice(&bytes[..length]);
+        Ok(Self {
+            id,
+            file: Arc::new(file),
+            sectors,
+            queues: queues.max(1),
+            workers: Vec::new(),
+        })
+    }
+}
+
+impl Backend for Block {
+    fn id(&self) -> u16 {
+        2
+    }
+
+    fn class(&self) -> u32 {
+        0x01_80_00
+    }
+
+    fn features(&self) -> u64 {
+        VERSION_1 | RING_EVENT_IDX | RING_INDIRECT_DESC | SEG_MAX | BLK_SIZE | FLUSH | MQ
+    }
+
+    fn queues(&self) -> u16 {
+        self.queues
+    }
+
+    fn queue_size(&self) -> u16 {
+        QUEUE_SIZE
+    }
+
+    fn read_config(&self, offset: u64, data: &mut [u8]) {
+        let mut config = [0u8; 0x24];
+        config[0..8].copy_from_slice(&self.sectors.to_le_bytes());
+        config[12..16].copy_from_slice(&u32::from(QUEUE_SIZE - 2).to_le_bytes());
+        config[20..24].copy_from_slice(&(SECTOR as u32).to_le_bytes());
+        config[34..36].copy_from_slice(&self.queues.to_le_bytes());
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte = usize::try_from(offset)
+                .ok()
+                .and_then(|offset| config.get(offset + index))
+                .copied()
+                .unwrap_or(0);
+        }
+    }
+
+    fn activate(&mut self, activation: Activation) -> anyhow::Result<()> {
+        self.reset();
+        for active in activation.queues.into_iter().flatten() {
+            let stop = EventFd::new(EFD_NONBLOCK)?;
+            let mut serving = Serving {
+                memory: activation.memory.clone(),
+                file: self.file.clone(),
+                sectors: self.sectors,
+                id: self.id,
+                stop: stop.try_clone()?,
+                active,
+            };
+            let thread = std::thread::Builder::new()
+                .name("virtax-block".into())
+                .spawn(move || serving.run())?;
+            self.workers.push(Worker { stop, thread });
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        for worker in self.workers.drain(..) {
+            let _ = worker.stop.write(1);
+            let _ = worker.thread.join();
+        }
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
+
+struct Serving {
+    memory: GuestMemoryMmap,
+    file: Arc<File>,
+    sectors: u64,
+    id: [u8; ID_BYTES],
+    stop: EventFd,
+    active: Active,
+}
+
+impl Serving {
+    fn run(&mut self) {
+        loop {
+            let mut polled = [
+                libc::pollfd {
+                    fd: self.active.kick.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.stop.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: polled is a valid array of two pollfd that outlives the call.
+            let ready = unsafe { libc::poll(polled.as_mut_ptr(), 2, -1) };
+            if ready < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return;
+            }
+            if polled[1].revents != 0 {
+                return;
+            }
+            if polled[0].revents != 0 {
+                let _ = self.active.kick.read();
+                if let Err(error) = self.serve() {
+                    tracing::warn!(%error, "a block queue failed");
+                    return;
+                }
+            }
+        }
+    }
+
+    fn serve(&mut self) -> Result<(), virtio_queue::Error> {
+        let memory = &self.memory;
+        let queue: &mut Queue = &mut self.active.queue;
+        loop {
+            queue.disable_notification(memory)?;
+            while let Some(chain) = queue.pop_descriptor_chain(memory) {
+                let head = chain.head_index();
+                let descriptors: Vec<_> = chain.collect();
+                let written = handle(memory, &self.file, self.sectors, &self.id, &descriptors);
+                queue.add_used(memory, head, written)?;
+            }
+            if !queue.enable_notification(memory)? {
+                break;
+            }
+        }
+        if queue.needs_notification(memory)? {
+            notify(&self.active.interrupt);
+        }
+        Ok(())
+    }
+}
+
+fn notify(interrupt: &Interrupt) {
+    interrupt.trigger();
+}
+
+fn handle(
+    memory: &GuestMemoryMmap,
+    file: &File,
+    sectors: u64,
+    id: &[u8; ID_BYTES],
+    descriptors: &[virtio_queue::desc::split::Descriptor],
+) -> u32 {
+    let Some((header, rest)) = descriptors.split_first() else {
+        return 0;
+    };
+    let Some((status, data)) = rest.split_last() else {
+        return 0;
+    };
+    let (Ok(kind), Ok(sector)) = (
+        memory.read_obj::<u32>(header.addr()),
+        memory.read_obj::<u64>(header.addr().unchecked_add(8)),
+    ) else {
+        return 0;
+    };
+    let mut written = 0u32;
+    let outcome = match Request::from(kind) {
+        Request::In => transfer(memory, file, sectors, sector, data, Direction::In)
+            .inspect(|count| written = *count),
+        Request::Out => transfer(memory, file, sectors, sector, data, Direction::Out).map(|_| 0),
+        Request::Flush => file.sync_data().map(|()| 0).map_err(|_| Status::Failed),
+        Request::Id => match data.first() {
+            Some(descriptor) => {
+                let length = (descriptor.len() as usize).min(ID_BYTES);
+                memory
+                    .write_slice(&id[..length], descriptor.addr())
+                    .map(|()| {
+                        written = length as u32;
+                        0
+                    })
+                    .map_err(|_| Status::Failed)
+            }
+            None => Err(Status::Failed),
+        },
+        Request::Other => Err(Status::Unsupported),
+    };
+    let code = match outcome {
+        Ok(_) => Status::Done,
+        Err(status) => status,
+    };
+    let at = status
+        .addr()
+        .unchecked_add(u64::from(status.len().saturating_sub(1)));
+    let _ = memory.write_obj(code as u8, at);
+    written + 1
+}
+
+#[derive(Clone, Copy)]
+enum Direction {
+    In,
+    Out,
+}
+
+fn transfer(
+    memory: &GuestMemoryMmap,
+    file: &File,
+    sectors: u64,
+    sector: u64,
+    data: &[virtio_queue::desc::split::Descriptor],
+    direction: Direction,
+) -> Result<u32, Status> {
+    let total: u64 = data
+        .iter()
+        .map(|descriptor| u64::from(descriptor.len()))
+        .sum();
+    let end = sector
+        .checked_mul(SECTOR)
+        .and_then(|start| start.checked_add(total))
+        .ok_or(Status::Failed)?;
+    if end > sectors * SECTOR {
+        return Err(Status::Failed);
+    }
+    let mut position = sector * SECTOR;
+    for descriptor in data {
+        let length = descriptor.len() as usize;
+        let mut done = 0;
+        while done < length {
+            let address: GuestAddress = descriptor.addr().unchecked_add(done as u64);
+            let slice = memory
+                .get_slice(address, length - done)
+                .map_err(|_| Status::Failed)?;
+            let pointer = slice.ptr_guard_mut().as_ptr();
+            let offset = libc::off_t::try_from(position).map_err(|_| Status::Failed)?;
+            // SAFETY: pointer and slice.len() describe guest memory that stays mapped while the machine's memory is held by this worker.
+            let moved = unsafe {
+                match direction {
+                    Direction::In => {
+                        libc::pread(file.as_raw_fd(), pointer.cast(), slice.len(), offset)
+                    }
+                    Direction::Out => {
+                        libc::pwrite(file.as_raw_fd(), pointer.cast(), slice.len(), offset)
+                    }
+                }
+            };
+            let moved = usize::try_from(moved).map_err(|_| Status::Failed)?;
+            if moved == 0 {
+                return Err(Status::Failed);
+            }
+            done += moved;
+            position += moved as u64;
+        }
+    }
+    u32::try_from(total).map_err(|_| Status::Failed)
+}

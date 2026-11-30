@@ -1,0 +1,53 @@
+#!/bin/bash
+set -euo pipefail
+
+host=${1:-worker-1}
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
+work=/var/tmp/virtax
+bridge=virtax-br0
+tap=virtax-tap0
+network=192.168.77
+host_address=$network.1
+machine_address=$network.2
+
+"$here/guest" "$cache" >/dev/null
+cd "$repository"
+cargo build --release --package virtax-vmm
+test=$(cargo test --release --package virtax-vmm --test boot --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/boot-[^"]*"' | cut -d'"' -f4)
+
+ssh "$host" "rm -rf $work && mkdir -p $work"
+scp -q target/release/virtax-vmm "$test" "$cache/vmlinuz" "$cache/root.ext4" "$host:$work/"
+ssh "$host" sudo bash -s -- "$(basename "$test")" <<REMOTE
+set -euo pipefail
+cleanup() {
+    ip link del $tap 2>/dev/null || true
+    ip link del $bridge 2>/dev/null || true
+    rm -rf $work
+}
+trap cleanup EXIT
+if ip -4 addr | grep -q " $network\."; then
+    echo "$network.0/24 is in use on this host" >&2
+    exit 1
+fi
+echo "kvm_amd avic: \$(cat /sys/module/kvm_amd/parameters/avic 2>/dev/null || echo absent)"
+ip link add $bridge type bridge
+ip addr add $host_address/24 dev $bridge
+ip link set $bridge up
+ip tuntap add dev $tap mode tap multi_queue vnet_hdr
+ip link set $tap master $bridge
+ip link set $tap up
+cd $work
+VIRTAX_LOG=info \
+VIRTAX_TRY_VMM=$work/virtax-vmm \
+VIRTAX_TRY_KERNEL=$work/vmlinuz \
+VIRTAX_TRY_ROOT=$work/root.ext4 \
+VIRTAX_TRY_TAP=$tap \
+VIRTAX_TRY_ADDRESS=$machine_address \
+VIRTAX_TRY_HOST=$host_address \
+VIRTAX_TRY_CPUS=${VIRTAX_TRY_CPUS:-4} \
+VIRTAX_TRY_RESTARTS=${VIRTAX_TRY_RESTARTS:-3} \
+    ./"\$1" --ignored --nocapture
+REMOTE

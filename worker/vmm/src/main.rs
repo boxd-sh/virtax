@@ -4,7 +4,8 @@ use std::process::ExitCode;
 use clap::Parser;
 use tonic::transport::{Channel, Server};
 use virtax_storage::storage_client::StorageClient;
-use virtax_vmm::vmm_server::{self, VmmServer};
+use virtax_vmm::orders::Orders;
+use virtax_vmm::vmm_server::VmmServer;
 
 #[derive(Parser)]
 struct Flags {
@@ -13,13 +14,6 @@ struct Flags {
     #[arg(long, default_value = virtax_storage::BLOCKS)]
     blocks: PathBuf,
 }
-
-#[expect(dead_code, reason = "no order is built yet")]
-struct Orders {
-    storage: StorageClient<Channel>,
-}
-
-impl vmm_server::Vmm for Orders {}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -33,11 +27,16 @@ async fn main() -> ExitCode {
     }
 }
 
+#[expect(dead_code, reason = "blocks from the storage server are not built")]
+struct Storage(StorageClient<Channel>);
+
 async fn run(flags: Flags) -> anyhow::Result<()> {
-    let storage = StorageClient::new(virtax_program::unix_channel(flags.blocks));
+    let _storage = Storage(StorageClient::new(virtax_program::unix_channel(
+        flags.blocks,
+    )));
     let stop = virtax_program::stop_on_signals()?;
     virtax_program::serve_unix(
-        Server::builder().add_service(VmmServer::new(Orders { storage })),
+        Server::builder().add_service(VmmServer::new(Orders::new())),
         &flags.orders,
         stop,
     )

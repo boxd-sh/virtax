@@ -30,12 +30,14 @@ publish = false
 virtax-client = { path = "client" }
 virtax-cluster = { path = "cluster" }
 virtax-control-api = { path = "control/api" }
+virtax-host-module = { path = "worker/kernel" }
 virtax-images = { path = "worker/images" }
 virtax-machine = { path = "machine" }
 virtax-program = { path = "program" }
 virtax-storage = { path = "worker/storage" }
 virtax-vmm = { path = "worker/vmm" }
 
+acpi_tables = "0.2"
 anyhow = "1"
 aya = "0.16"
 aya-obj = "0.6"
@@ -43,6 +45,10 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 clap = { version = "4", features = ["derive"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 include_dir = "0.7"
+kvm-bindings = { version = "0.14", features = ["fam-wrappers"] }
+kvm-ioctls = "0.25"
+libc = "0.2"
+linux-loader = { version = "0.14", features = ["bzimage", "elf"] }
 libloading = "0.9"
 mime_guess = "2"
 nix = { version = "0.32", features = ["socket", "fs"] }
@@ -63,6 +69,12 @@ tonic-prost-build = "0.14"
 tower = "0.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+vhost = { version = "0.18", features = ["vhost-net", "vhost-kern"] }
+virtio-bindings = "0.2"
+virtio-queue = "0.18"
+vm-memory = { version = "0.18", features = ["backend-mmap"] }
+vm-superio = "0.8"
+vmm-sys-util = "0.15"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
