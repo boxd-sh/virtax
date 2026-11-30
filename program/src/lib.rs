@@ -1,0 +1,162 @@
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use hyper_util::rt::TokioIo;
+use tokio::net::{TcpListener, UnixListener, UnixStream};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio_stream::wrappers::{TcpListenerStream, UnixListenerStream};
+use tokio_util::sync::CancellationToken;
+use tonic::transport::server::Router;
+use tonic::transport::{Channel, Endpoint, Uri};
+use tracing_subscriber::EnvFilter;
+
+const GRACE: Duration = Duration::from_secs(10);
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("cannot listen on {at}")]
+    Listen {
+        at: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("cannot serve on {at}")]
+    Serve {
+        at: String,
+        #[source]
+        source: tonic::transport::Error,
+    },
+    #[error("cannot wait for signals")]
+    Signals(#[source] io::Error),
+    #[error("not a valid address: {0}")]
+    Address(String),
+}
+
+pub fn logs() {
+    tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+}
+
+pub fn stop_on_signals() -> Result<CancellationToken, Error> {
+    let mut terminate = signal(SignalKind::terminate()).map_err(Error::Signals)?;
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(Error::Signals)?;
+    let stop = CancellationToken::new();
+    let stopping = stop.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        tracing::info!("stopping");
+        stopping.cancel();
+    });
+    Ok(stop)
+}
+
+pub async fn serve_tcp(
+    router: Router,
+    at: SocketAddr,
+    stop: CancellationToken,
+) -> Result<(), Error> {
+    let listener = TcpListener::bind(at)
+        .await
+        .map_err(|source| Error::Listen {
+            at: at.to_string(),
+            source,
+        })?;
+    tracing::info!(%at, "listening");
+    let served = router.serve_with_incoming_shutdown(
+        TcpListenerStream::new(listener),
+        stop.clone().cancelled_owned(),
+    );
+    within_grace(served, &stop)
+        .await
+        .map_err(|source| Error::Serve {
+            at: at.to_string(),
+            source,
+        })
+}
+
+pub async fn serve_unix(router: Router, at: &Path, stop: CancellationToken) -> Result<(), Error> {
+    let listener = bind_unix(at).map_err(|source| Error::Listen {
+        at: at.display().to_string(),
+        source,
+    })?;
+    tracing::info!(at = %at.display(), "listening");
+    let served = router.serve_with_incoming_shutdown(
+        UnixListenerStream::new(listener),
+        stop.clone().cancelled_owned(),
+    );
+    let served = within_grace(served, &stop).await;
+    if let Err(error) = std::fs::remove_file(at) {
+        tracing::warn!(at = %at.display(), %error, "cannot remove socket");
+    }
+    served.map_err(|source| Error::Serve {
+        at: at.display().to_string(),
+        source,
+    })
+}
+
+async fn within_grace<T>(
+    served: impl Future<Output = Result<(), T>>,
+    stop: &CancellationToken,
+) -> Result<(), T> {
+    let deadline = async {
+        stop.cancelled().await;
+        tokio::time::sleep(GRACE).await;
+        tracing::warn!("connections still open after the grace period; closing them");
+    };
+    tokio::select! {
+        served = served => served,
+        () = deadline => Ok(()),
+    }
+}
+
+fn bind_unix(at: &Path) -> io::Result<UnixListener> {
+    if let Some(parent) = at.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match UnixListener::bind(at) {
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+            if std::os::unix::net::UnixStream::connect(at).is_ok() {
+                return Err(error);
+            }
+            std::fs::remove_file(at)?;
+            UnixListener::bind(at)
+        }
+        bound => bound,
+    }
+}
+
+pub fn tcp_channel(host: &str, port: u16) -> Result<Channel, Error> {
+    let uri = format!("http://{}:{port}", bracketed(host));
+    Endpoint::from_shared(uri.clone())
+        .map(|endpoint| endpoint.connect_lazy())
+        .map_err(|_| Error::Address(uri))
+}
+
+fn bracketed(host: &str) -> String {
+    match host.parse::<std::net::Ipv6Addr>() {
+        Ok(_) => format!("[{host}]"),
+        Err(_) => host.to_owned(),
+    }
+}
+
+pub fn unix_channel(at: impl Into<PathBuf>) -> Channel {
+    let at = at.into();
+    Endpoint::from_static("http://localhost").connect_with_connector_lazy(tower::service_fn(
+        move |_: Uri| {
+            let at = at.clone();
+            async move { UnixStream::connect(at).await.map(TokioIo::new) }
+        },
+    ))
+}
+
+#[cfg(feature = "testing")]
+pub mod testing;

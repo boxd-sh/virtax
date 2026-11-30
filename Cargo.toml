@@ -1,0 +1,64 @@
+[workspace]
+resolver = "3"
+members = [
+    "program",
+]
+exclude = ["worker/ebpf"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.dependencies]
+virtax-client = { path = "client" }
+virtax-cluster = { path = "cluster" }
+virtax-control-api = { path = "control/api" }
+virtax-images = { path = "worker/images" }
+virtax-program = { path = "program" }
+virtax-storage = { path = "worker/storage" }
+virtax-vmm = { path = "worker/vmm" }
+
+anyhow = "1"
+aya-build = "0.2"
+aya-obj = "0.6"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+clap = { version = "4", features = ["derive"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+include_dir = "0.7"
+libloading = "0.9"
+mime_guess = "2"
+nix = { version = "0.32", features = ["socket", "fs"] }
+prost = "0.14"
+protox = "0.10"
+serde = { version = "1", features = ["derive"] }
+signal-hook = "0.3"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time", "process"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tokio-util = "0.7"
+toml = "1"
+tonic = "0.14"
+tonic-prost = "0.14"
+tonic-prost-build = "0.14"
+tower = "0.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.cargo]
+unused_dependencies = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
+unwrap_used = "warn"
+dbg_macro = "warn"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
