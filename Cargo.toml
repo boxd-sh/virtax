@@ -4,6 +4,7 @@ members = [
     "cluster",
     "control/api",
     "control/bin",
+    "guest/kernel",
     "ingress/bin",
     "program",
     "worker/bin",
