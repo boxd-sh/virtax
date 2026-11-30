@@ -19,24 +19,19 @@ impl Pages {
     }
 }
 
-pub(crate) enum Listed<F> {
-    Runs(Vec<Pages>),
-    Failed(F),
-}
-
 pub(crate) fn listed<F>(
     mut ask: impl FnMut(&mut [abi::Pages]) -> io::Result<Result<u64, F>>,
-) -> io::Result<Listed<F>> {
+) -> io::Result<Result<Vec<Pages>, F>> {
     let mut capacity = 64;
     loop {
         let mut runs = vec![abi::Pages::default(); capacity];
         let count = match ask(&mut runs)? {
             Ok(count) => usize::try_from(count).map_err(|_| io::ErrorKind::InvalidData)?,
-            Err(failure) => return Ok(Listed::Failed(failure)),
+            Err(failure) => return Ok(Err(failure)),
         };
         if count <= capacity {
             runs.truncate(count);
-            return Ok(Listed::Runs(runs.iter().map(Pages::decode).collect()));
+            return Ok(Ok(runs.iter().map(Pages::decode).collect()));
         }
         capacity = count + count / 8 + 1;
     }

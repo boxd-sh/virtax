@@ -11,7 +11,7 @@ use crate::failures::{
     NoSuchLayer, NoSuchRegion, NotShared, RegionInUse, RemoveFailure, Unencodable, unknown,
 };
 use crate::names::{MemoryLayerName, MemoryName, RegionName, decoded};
-use crate::pages::{Listed, Pages, counted, listed};
+use crate::pages::{Pages, counted, listed};
 use crate::region::Region;
 use crate::{CONTROL, PAGE};
 
@@ -190,7 +190,7 @@ impl Control {
     }
 
     pub fn holds(&self, layer: &MemoryLayerName) -> io::Result<Result<Vec<Pages>, NoSuchLayer>> {
-        let answer = listed(|runs| {
+        listed(|runs| {
             let mut argument = abi::Holds::zeroed();
             argument.layer = layer.encode();
             argument.runs = runs.as_mut_ptr().addr() as u64;
@@ -205,10 +205,6 @@ impl Control {
                 })),
                 other => Err(unknown(other)),
             }
-        })?;
-        Ok(match answer {
-            Listed::Runs(runs) => Ok(runs),
-            Listed::Failed(failure) => Err(failure),
         })
     }
 

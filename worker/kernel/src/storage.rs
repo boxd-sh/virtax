@@ -10,7 +10,7 @@ use crate::STORAGE;
 use crate::abi::{self, Plain};
 use crate::failures::{NoSuchLayer, NotShared, OutgoingFailure, unknown};
 use crate::names::MemoryLayerName;
-use crate::pages::{Listed, Pages, counted, listed};
+use crate::pages::{Pages, counted, listed};
 
 pub struct Storage {
     device: PathBuf,
@@ -86,7 +86,7 @@ impl Outgoing {
     }
 
     pub fn pages(&self) -> io::Result<Vec<Pages>> {
-        let answer = listed(|runs| {
+        let Ok(runs) = listed(|runs| {
             let mut argument = abi::Runs {
                 runs: runs.as_mut_ptr().addr() as u64,
                 capacity: runs.len() as u64,
@@ -96,9 +96,7 @@ impl Outgoing {
             let answer = unsafe { abi::pages(self.file.as_raw_fd(), &raw mut argument) };
             counted(answer, argument.count).map(Ok::<u64, std::convert::Infallible>)
         })?;
-        match answer {
-            Listed::Runs(runs) => Ok(runs),
-        }
+        Ok(runs)
     }
 
     pub fn read(&self, from: u64, into: &mut [u8]) -> io::Result<()> {
