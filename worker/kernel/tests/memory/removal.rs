@@ -127,6 +127,36 @@ fn remove_and_forget_give_up_only_what_nothing_uses() {
     );
 }
 
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn nothing_is_left_once_everything_is_removed() {
+    let control = Control::open().unwrap();
+    let storage = Storage::open().unwrap();
+    cycle(&control, &storage, 0);
+    cycle(&control, &storage, 1);
+    let first = settled_free_memory();
+    let mut last = first;
+    for round in 2..9 {
+        cycle(&control, &storage, round);
+        last = settled_free_memory();
+        println!(
+            "virtax-try: after round {round} free memory is {} MiB",
+            last >> 20
+        );
+    }
+    println!(
+        "virtax-try: 9 rounds of 4 regions of 64 MiB written, frozen, read out, received and removed: free memory {} MiB after the second, {} MiB after the last",
+        first >> 20,
+        last >> 20
+    );
+    if quiet() {
+        assert!(
+            last + (64 << 20) >= first,
+            "nothing is left once everything is removed"
+        );
+    }
+}
+
 fn cycle(control: &Control, storage: &Storage, round: u32) {
     const CYCLED: u64 = 16384;
     let run = std::process::id();
@@ -171,36 +201,6 @@ fn cycle(control: &Control, storage: &Storage, round: u32) {
     removed(control, made);
     forgotten(control, [&received, &shared]);
     base.forgotten(control);
-}
-
-#[test]
-#[ignore = "needs root and the host module loaded"]
-fn nothing_is_left_once_everything_is_removed() {
-    let control = Control::open().unwrap();
-    let storage = Storage::open().unwrap();
-    cycle(&control, &storage, 0);
-    cycle(&control, &storage, 1);
-    let first = settled_free_memory();
-    let mut last = first;
-    for round in 2..9 {
-        cycle(&control, &storage, round);
-        last = settled_free_memory();
-        println!(
-            "virtax-try: after round {round} free memory is {} MiB",
-            last >> 20
-        );
-    }
-    println!(
-        "virtax-try: 9 rounds of 4 regions of 64 MiB written, frozen, read out, received and removed: free memory {} MiB after the second, {} MiB after the last",
-        first >> 20,
-        last >> 20
-    );
-    if quiet() {
-        assert!(
-            last + (64 << 20) >= first,
-            "nothing is left once everything is removed"
-        );
-    }
 }
 
 fn settled_free_memory() -> u64 {
