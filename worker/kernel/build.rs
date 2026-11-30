@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const MODULE: &str = "virtax_host";
-const SOURCES: [&str; 4] = ["Kbuild", "module.c", "host.zig", "abi.zig"];
+const SOURCES: [&str; 4] = ["Kbuild", "c", "host.zig", "abi.zig"];
 const HEADERS: &str = "VIRTAX_KERNEL_HEADERS";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -11,7 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&out)?;
     for source in SOURCES {
         println!("cargo::rerun-if-changed={source}");
-        std::fs::copy(source, out.join(source))?;
+        copy(Path::new(source), &out.join(source))?;
     }
     let headers = headers()?;
     let clang = clang_version()?;
@@ -42,6 +42,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let module = out.join(format!("{MODULE}.ko"));
     if !module.exists() {
         return Err(format!("{} was not built", module.display()).into());
+    }
+    Ok(())
+}
+
+fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    if !from.is_dir() {
+        return std::fs::copy(from, to).map(drop);
+    }
+    if to.exists() {
+        std::fs::remove_dir_all(to)?;
+    }
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        copy(&entry.path(), &to.join(entry.file_name()))?;
     }
     Ok(())
 }

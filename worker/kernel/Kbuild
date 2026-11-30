@@ -1,5 +1,6 @@
 obj-m := virtax_host.o
-virtax_host-y := module.o host.o
+virtax_host-y := c/main.o c/parallel.o c/heap.o c/lock.o c/store.o c/page.o c/file.o c/inode.o \
+		c/fault.o c/control.o c/memory.o c/storage.o host.o
 ccflags-y := -flto
 
 zig-features := x86_64-sse-sse2-mmx-x87
