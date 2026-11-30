@@ -1,0 +1,42 @@
+#!/bin/bash
+set -euo pipefail
+
+tree=${1:?usage: on-worker DIRECTORY-FROM-HEADERS [HOST]}
+host=${2:-worker-1}
+tree=$(cd "$tree" && pwd)
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+work=/var/tmp/virtax/module
+export PATH="$PATH:/usr/sbin:/sbin"
+
+cd "$repository"
+export VIRTAX_KERNEL_HEADERS=$tree/linux
+test=$(cargo test --package virtax-host-module --test memory --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/memory-[^"]*"' | cut -d'"' -f4)
+release=$(cat "$tree/linux/include/config/kernel.release")
+module=""
+for built in $(ls -t target/debug/build/virtax-host-module/*/out/module/virtax_host.ko); do
+    if [ "$(modinfo -F vermagic "$built" | cut -d' ' -f1)" = "$release" ]; then
+        module=$built
+        break
+    fi
+done
+test -n "$module" || { echo "no module was built for $release" >&2; exit 1; }
+
+ssh "$host" "test \"\$(uname -r)\" = '$release' && ! grep -q '^virtax_host ' /proc/modules && rm -rf $work && mkdir -p $work"
+scp -q "$module" "$test" "$host:$work/"
+ssh "$host" sudo bash -s -- "$(basename "$test")" <<REMOTE
+set -euo pipefail
+cleanup() {
+    grep -q '^virtax_host ' /proc/modules && rmmod virtax_host && echo "virtax-try: unloaded"
+    rm -rf $work
+    rmdir /var/tmp/virtax 2>/dev/null || true
+}
+trap cleanup EXIT
+since=\$(date '+%Y-%m-%d %H:%M:%S')
+insmod $work/virtax_host.ko
+echo "virtax-try: loaded: \$(grep '^virtax_host ' /proc/modules)"
+VIRTAX_TRY_DIR=$work $work/"\$1" --ignored --nocapture --test-threads 1
+echo "virtax-try: the test passed"
+journalctl -k --since "\$since" --no-pager | grep -iE "virtax|bug|warn|oops" || true
+REMOTE

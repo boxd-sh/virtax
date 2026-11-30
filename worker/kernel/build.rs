@@ -27,6 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "CONFIG_UBSAN_BOUNDS_STRICT=",
             "CONFIG_FTRACE_MCOUNT_USE_CC=",
             "CONFIG_CC_IMPLICIT_FALLTHROUGH=-Wimplicit-fallthrough",
+            "delay-objtool=y",
         ])
         .arg(format!("CONFIG_CLANG_VERSION={}", clang.number()))
         .arg("modules")

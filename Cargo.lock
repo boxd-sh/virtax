@@ -1658,6 +1658,7 @@ version = "0.0.0"
 name = "virtax-host-module"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "nix",
  "thiserror",
  "virtax-machine",

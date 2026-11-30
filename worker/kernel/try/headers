@@ -1,0 +1,36 @@
+#!/bin/bash
+set -euo pipefail
+
+host=${2:-worker-1}
+out=${1:?usage: headers DIRECTORY [HOST]}
+repository=https://github.com/azin-tech/host-linux.git
+branch=feat/sys-import-cow-v1
+commit=90bffd1a6b142524d92fa2f00eabd8658e2394b7
+release=6.17.0-boxd+
+
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+if [ ! -d "$out/linux/.git" ]; then
+    git clone --quiet --depth 1 --branch "$branch" "$repository" "$out/linux"
+fi
+if [ "$(git -C "$out/linux" rev-parse HEAD)" != "$commit" ]; then
+    echo "$out/linux is not at $commit" >&2
+    exit 1
+fi
+scp -q "$host:/boot/config-$release" "$out/config"
+scp -q "$host:/boot/vmlinuz-$release" "$out/vmlinuz"
+
+docker run --rm -v "$out:/work" -w /work/linux debian:12 bash -c "
+    set -euo pipefail
+    apt-get update -qq
+    apt-get install -y -qq --no-install-recommends build-essential bc bison flex libelf-dev libssl-dev cpio kmod python3 rsync zstd dwarves gawk >/dev/null
+    git config --global --add safe.directory /work/linux 2>/dev/null || true
+    cp /work/config .config
+    make olddefconfig >/dev/null
+    make -j\$(nproc) bzImage >/dev/null
+    make modules_prepare >/dev/null
+    cp vmlinux.symvers Module.symvers
+    test \"\$(cat include/config/kernel.release)\" = '$release'
+    chown -R $(id -u):$(id -g) /work/linux
+"
+echo "VIRTAX_KERNEL_HEADERS=$out/linux"
