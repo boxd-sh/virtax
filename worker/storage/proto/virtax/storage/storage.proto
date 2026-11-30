@@ -1,0 +1,74 @@
+syntax = "proto3";
+
+package virtax.storage;
+
+service StorageLink {
+  rpc Talk(stream FromWorker) returns (stream Question);
+}
+
+service Storage {
+  rpc Attach(AttachRequest) returns (AttachAnswer);
+  rpc Detach(DetachRequest) returns (DetachAnswer);
+}
+
+message Question {
+  string about = 1;
+}
+
+message Frozen {
+  string layer = 1;
+}
+
+message Live {
+  string layer = 1;
+}
+
+message Chain {
+  repeated Frozen frozen = 1;
+  Live live = 2;
+}
+
+message Volume {
+  string name = 1;
+  Chain chain = 2;
+  optional string open = 3;
+}
+
+message NoSuchVolume {
+  string volume = 1;
+}
+
+message Answer {
+  Question to = 1;
+  oneof volume {
+    Volume known = 2;
+    NoSuchVolume no_such_volume = 3;
+  }
+}
+
+message Warm {
+  string warm = 1;
+}
+
+message FromWorker {
+  oneof said {
+    Answer answer = 1;
+    Warm warm = 2;
+  }
+}
+
+message AttachRequest {
+  string volume = 1;
+}
+
+message AttachAnswer {
+  string attached = 1;
+}
+
+message DetachRequest {
+  string volume = 1;
+}
+
+message DetachAnswer {
+  string detached = 1;
+}

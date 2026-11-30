@@ -1400,6 +1400,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-storage"
+version = "0.0.0"
+dependencies = [
+ "prost",
+ "protox",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "virtax-program",
+]
+
+[[package]]
 name = "want"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -6,6 +6,7 @@ members = [
     "control/bin",
     "ingress/bin",
     "program",
+    "worker/storage",
 ]
 exclude = ["worker/ebpf"]
 
