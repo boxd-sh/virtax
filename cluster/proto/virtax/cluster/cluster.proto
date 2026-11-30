@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+package virtax.cluster;
+
+import "virtax/cluster/machine.proto";
+
+message Control {
+  string name = 1;
+  string at = 2;
+}
+
+message Ingress {
+  string name = 1;
+  string at = 2;
+}
+
+message Worker {
+  string name = 1;
+  string at = 2;
+}
+
+message Learner {
+  oneof kind {
+    Ingress ingress = 1;
+    Worker worker = 2;
+  }
+}
+
+enum Membership {
+  MEMBERSHIP_SERVING = 0;
+  MEMBERSHIP_DRAINING = 1;
+  MEMBERSHIP_DRAINED = 2;
+}
+
+message Member {
+  Learner node = 1;
+  Membership membership = 2;
+}
+
+message Change {}
+
+message Agreed {
+  Change change = 1;
+  uint64 at = 2;
+}
+
+message State {
+  repeated Member members = 1;
+  repeated Placed machines = 2;
+}
