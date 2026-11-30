@@ -62,10 +62,10 @@ impl Control {
         size: Bytes,
         over: &[MemoryLayerName],
     ) -> Result<Result<Region, CreateFailure>, Error<Unencodable>> {
-        let mut argument = abi::Create::zeroed();
         if over.len() >= abi::MOST_LAYERS {
             return Err(Error::Failed(Unencodable::Deep));
         }
+        let mut argument = abi::Create::zeroed();
         argument.size = size.0;
         argument.depth = u32::try_from(over.len()).map_err(|_| Error::Failed(Unencodable::Deep))?;
         for (slot, layer) in argument.over.iter_mut().zip(over) {
