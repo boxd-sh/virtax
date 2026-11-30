@@ -4,6 +4,7 @@ members = [
     "cluster",
     "control/api",
     "control/bin",
+    "ingress/bin",
     "program",
 ]
 exclude = ["worker/ebpf"]

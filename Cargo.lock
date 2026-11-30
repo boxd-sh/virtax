@@ -1370,6 +1370,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-ingress"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "tempfile",
+ "tokio",
+ "tonic",
+ "tracing",
+ "virtax-cluster",
+ "virtax-program",
+]
+
+[[package]]
 name = "virtax-program"
 version = "0.0.0"
 dependencies = [
