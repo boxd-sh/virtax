@@ -8,6 +8,7 @@ members = [
     "program",
     "worker/bin",
     "worker/images",
+    "worker/kernel",
     "worker/storage",
     "worker/vmm",
 ]

@@ -1443,6 +1443,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-host-module"
+version = "0.0.0"
+
+[[package]]
 name = "virtax-images"
 version = "0.0.0"
 
