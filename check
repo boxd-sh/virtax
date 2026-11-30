@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+
+export CARGO_BUILD_WARNINGS=deny
+
+cargo fmt --all --check
+zig fmt --check worker/kernel guest/kernel
+test -z "$(gofmt -l worker/images)"
+(cd worker/ebpf && cargo fmt --check && cargo clippy --release)
+(cd console/spa && bun install --frozen-lockfile && bun run check)
+
+cargo clippy --workspace --all-targets
+cargo test --workspace
+cargo test --release --package virtax-console
