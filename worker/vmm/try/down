@@ -1,0 +1,31 @@
+#!/bin/bash
+set -euo pipefail
+
+host=${1:-worker-1}
+work=/var/tmp/virtax/up
+vlan=bond0.2063
+
+ssh "$host" sudo bash -s <<REMOTE
+set -uo pipefail
+for name in console vmm; do
+    if [ -f $work/\$name.pid ]; then
+        pid=\$(cat $work/\$name.pid)
+        if [ "\$(readlink /proc/\$pid/cwd 2>/dev/null)" = "$work" ]; then
+            kill -TERM \$pid
+            for _ in \$(seq 150); do [ -d /proc/\$pid ] || break; sleep 0.1; done
+            [ -d /proc/\$pid ] && kill -KILL \$pid
+        fi
+    fi
+done
+address=\$(cat $work/vlan-address 2>/dev/null)
+ip link del virtax-tap0 2>/dev/null
+ip link set $vlan nomaster 2>/dev/null
+ip link del virtax-br0 2>/dev/null
+if [ -n "\$address" ] && ! ip -4 -o addr show dev $vlan | grep -q " \$address "; then
+    ip addr add "\$address" dev $vlan
+fi
+ip link set $vlan up
+rm -rf $work
+rmdir /var/tmp/virtax 2>/dev/null
+echo "down: nothing of the machine is left; $vlan has \$(ip -4 -o addr show dev $vlan | awk '{print \$4}')"
+REMOTE

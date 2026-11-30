@@ -1,0 +1,66 @@
+#!/bin/bash
+set -euo pipefail
+
+host=${1:-worker-1}
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
+key=${VIRTAX_TRY_KEY:-$HOME/.ssh/boxd_deploy_staging.pub}
+work=/var/tmp/virtax/up
+bridge=virtax-br0
+tap=virtax-tap0
+vlan=bond0.2063
+machine_address=10.20.63.100
+gateway=10.20.63.10
+name_servers=1.1.1.1,8.8.8.8
+
+"$here/guest" "$cache" "$key" >/dev/null
+cd "$repository"
+cargo build --release --package virtax-vmm
+follower=$(cargo test --release --package virtax-vmm --test up --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/up-[^"]*"' | cut -d'"' -f4)
+
+ssh "$host" "if [ -e $work ] || ip link show $bridge >/dev/null 2>&1; then echo 'a machine is up already; run down first' >&2; exit 1; fi; mkdir -p $work"
+scp -q target/release/virtax-vmm "$follower" "$cache/vmlinuz" "$cache/root-ssh.ext4" "$host:$work/"
+ssh "$host" sudo bash -s -- "$(basename "$follower")" <<REMOTE
+set -euo pipefail
+cd $work
+mv "\$1" follower
+address=\$(ip -4 -o addr show dev $vlan | awk '{print \$4}' | head -n 1)
+if [ -z "\$address" ]; then
+    echo "$vlan has no address to move onto the bridge" >&2
+    exit 1
+fi
+echo "\$address" >$work/vlan-address
+ip link add $bridge type bridge
+ip link set $bridge address "\$(cat /sys/class/net/$vlan/address)"
+ip addr del "\$address" dev $vlan
+ip link set $vlan master $bridge
+ip addr add "\$address" dev $bridge
+ip link set $bridge up
+ip tuntap add dev $tap mode tap multi_queue vnet_hdr
+ip link set $tap master $bridge
+ip link set $tap up
+mkfifo $work/console.in
+VIRTAX_LOG=info setsid nohup ./virtax-vmm --orders $work/vmm.sock >$work/vmm.log 2>&1 </dev/null &
+echo \$! >$work/vmm.pid
+for _ in \$(seq 100); do [ -S $work/vmm.sock ] && break; sleep 0.1; done
+VIRTAX_TRY_ORDERS=$work/vmm.sock \
+VIRTAX_TRY_KERNEL=$work/vmlinuz \
+VIRTAX_TRY_ROOT=$work/root-ssh.ext4 \
+VIRTAX_TRY_TAP=$tap \
+VIRTAX_TRY_ADDRESS=$machine_address \
+VIRTAX_TRY_GATEWAY=$gateway \
+VIRTAX_TRY_DNS=$name_servers \
+VIRTAX_TRY_TYPED=$work/console.in \
+VIRTAX_TRY_CPUS=\${VIRTAX_TRY_CPUS:-2} \
+VIRTAX_TRY_MEMORY_MIB=\${VIRTAX_TRY_MEMORY_MIB:-1024} \
+    setsid nohup ./follower --ignored --nocapture --test-threads 1 >$work/console.log 2>&1 </dev/null &
+echo \$! >$work/console.pid
+for _ in \$(seq 300); do grep -q "Server listening on 0.0.0.0 port 22" $work/console.log && break; sleep 0.1; done
+banner=\$(timeout 5 bash -c 'exec 3<>/dev/tcp/$machine_address/22; head -n 1 <&3' || true)
+echo "banner from $machine_address:22: \$banner"
+grep "Server listening" $work/console.log
+case "\$banner" in SSH-2.0-*) ;; *) echo "the machine does not answer on port 22" >&2; exit 1 ;; esac
+REMOTE
+echo "up: ssh -J $host root@$machine_address (type into its serial console by writing to $work/console.in; it writes to $work/console.log)"
