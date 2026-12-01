@@ -1,0 +1,492 @@
+use std::fs::File;
+use std::io::Write;
+use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use nix::dir::Dir;
+use nix::errno::Errno;
+use nix::fcntl::{AtFlags, OFlag, RenameFlags, openat, renameat2};
+use nix::sys::stat::{FchmodatFlags, FileStat, Mode, fchmod, fchmodat, fstat, fstatat, mkdirat};
+use nix::unistd::{Gid, Uid, UnlinkatFlags, fchown, unlinkat};
+use tokio::sync::mpsc;
+use tonic::Status;
+use virtax_init_proto::files::{Chunk, End, Entry, Read, read};
+
+use super::failure::{At, Failure, Kind};
+use super::user::Place;
+use super::walk::{Given, Leaf, Type, entry, joined, leaf, open, permissions, resolve};
+
+pub(crate) const CHUNK: usize = 128 * 1024;
+const NEW_FILE: u32 = 0o644;
+const NEW_DIRECTORY: u32 = 0o755;
+
+pub(crate) enum Arrived {
+    Bytes(Vec<u8>),
+    End,
+    Cut(Status),
+}
+
+pub(crate) type Items<T> = mpsc::Sender<Result<T, Status>>;
+
+pub(crate) fn stat(place: &Place, given: &Given) -> Result<Entry, Failure> {
+    let absolute = given.absolute(place.home());
+    entry(
+        place.root(),
+        &absolute,
+        given.bytes().to_vec(),
+        given.name(),
+    )
+    .at(given.bytes())
+}
+
+pub(crate) fn realpath(place: &Place, given: &Given) -> Result<Vec<u8>, Failure> {
+    let absolute = given.absolute(place.home());
+    resolve(place.root(), &absolute)
+        .map(|parts| joined(&parts))
+        .at(given.bytes())
+}
+
+pub(crate) fn read(
+    place: &Place,
+    given: &Given,
+    offset: u64,
+    length: Option<u64>,
+    items: &Items<Read>,
+) -> Result<(), Failure> {
+    let absolute = given.absolute(place.home());
+    let path = given.bytes();
+    let found = open(place.root(), &absolute, OFlag::O_PATH).at(path)?;
+    let seen = regular(&fstat(&found).at(path)?, path)?;
+    let opened = open(
+        place.root(),
+        &absolute,
+        OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOCTTY,
+    )
+    .at(path)?;
+    let now = regular(&fstat(&opened).at(path)?, path)?;
+    if (now.st_dev, now.st_ino) != (seen.st_dev, seen.st_ino) {
+        return Err(Failure::At(Kind::NotFound, path.to_vec()));
+    }
+    let described = entry(place.root(), &absolute, path.to_vec(), given.name()).at(path)?;
+    if !said(items, piece(read::Read::Entry(described))) {
+        return Ok(());
+    }
+    let file = File::from(opened);
+    let mut at = offset;
+    let mut left = length;
+    let mut sent = 0u64;
+    let mut buffer = vec![0; CHUNK];
+    loop {
+        let wanted = match left {
+            Some(0) => break,
+            Some(left) => usize::try_from(left).map_or(CHUNK, |left| left.min(CHUNK)),
+            None => CHUNK,
+        };
+        let count = match file.read_at(&mut buffer[..wanted], at) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error).at(path),
+        };
+        let moved = count as u64;
+        at = at.saturating_add(moved);
+        sent = sent.saturating_add(moved);
+        left = left.map(|left| left.saturating_sub(moved));
+        let chunk = Chunk {
+            bytes: buffer[..count].to_vec(),
+        };
+        if !said(items, piece(read::Read::Chunk(chunk))) {
+            return Ok(());
+        }
+    }
+    said(items, piece(read::Read::End(End { sent })));
+    Ok(())
+}
+
+fn piece(read: read::Read) -> Read {
+    Read { read: Some(read) }
+}
+
+fn regular(stat: &FileStat, path: &[u8]) -> Result<FileStat, Failure> {
+    match Type::of(stat) {
+        Type::File => Ok(*stat),
+        Type::Directory => Err(Failure::At(Kind::IsDirectory, path.to_vec())),
+        Type::Symlink | Type::Other => Err(Failure::At(Kind::NotRegular, path.to_vec())),
+    }
+}
+
+pub(crate) fn list(place: &Place, given: &Given, items: &Items<Entry>) -> Result<(), Failure> {
+    let absolute = given.absolute(place.home());
+    let path = given.bytes();
+    let opened = open(
+        place.root(),
+        &absolute,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY,
+    )
+    .at(path)?;
+    let mut directory = Dir::from_fd(opened).at(path)?;
+    for found in directory.iter() {
+        let found = found.at(path)?;
+        let name = found.file_name().to_bytes();
+        if matches!(name, b"." | b"..") {
+            continue;
+        }
+        let inside = given.child(name);
+        let described = entry(
+            place.root(),
+            &[&absolute[..], b"/", name].concat(),
+            inside.bytes().to_vec(),
+            name.to_vec(),
+        );
+        let described = match described {
+            Ok(described) => described,
+            Err(Errno::ENOENT) => continue,
+            Err(errno) => return Err(Failure::At(Kind::of(errno), inside.into_bytes())),
+        };
+        if !said(items, described) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn said<T>(items: &Items<T>, item: T) -> bool {
+    items.blocking_send(Ok(item)).is_ok()
+}
+
+pub(crate) fn mkdir(place: &Place, given: &Given, mode: Option<u32>) -> Result<Entry, Failure> {
+    let path = given.bytes();
+    let absolute = given.absolute(place.home());
+    let parts = resolve(place.root(), &absolute).at(path)?;
+    let mode = mode.unwrap_or(NEW_DIRECTORY);
+    directories(place.root(), &parts, mode, Last::Made, path)?;
+    stat(place, given)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Last {
+    Made,
+    OnTheWay,
+}
+
+fn directories(
+    root: BorrowedFd<'_>,
+    parts: &[Vec<u8>],
+    mode: u32,
+    last: Last,
+    path: &[u8],
+) -> Result<OwnedFd, Failure> {
+    let mut directory = open(root, b"/", OFlag::O_PATH | OFlag::O_DIRECTORY).at(path)?;
+    for (index, part) in parts.iter().enumerate() {
+        let wanted = match (last, index + 1 == parts.len()) {
+            (Last::Made, true) => mode,
+            _ => NEW_DIRECTORY,
+        };
+        directory = match step(&directory, part) {
+            Ok(next) => next,
+            Err(Errno::ENOENT) => {
+                match mkdirat(
+                    &directory,
+                    part.as_slice(),
+                    Mode::from_bits_truncate(wanted),
+                ) {
+                    Ok(()) => fchmodat(
+                        &directory,
+                        part.as_slice(),
+                        Mode::from_bits_truncate(wanted),
+                        FchmodatFlags::FollowSymlink,
+                    )
+                    .at(path)?,
+                    Err(Errno::EEXIST) => {}
+                    Err(errno) => return Err(Failure::At(Kind::of(errno), path.to_vec())),
+                }
+                step(&directory, part)
+                    .map_err(|errno| in_the_way(errno, last, index, parts, path))?
+            }
+            Err(errno) => return Err(in_the_way(errno, last, index, parts, path)),
+        };
+    }
+    Ok(directory)
+}
+
+fn step(directory: &OwnedFd, part: &[u8]) -> nix::Result<OwnedFd> {
+    openat(
+        directory,
+        part,
+        OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+fn in_the_way(errno: Errno, last: Last, index: usize, parts: &[Vec<u8>], path: &[u8]) -> Failure {
+    let kind = match (errno, last, index + 1 == parts.len()) {
+        (Errno::ENOTDIR | Errno::ELOOP, Last::Made, true) => Kind::Exists,
+        (Errno::ENOTDIR | Errno::ELOOP, _, _) => Kind::NotDirectory,
+        (errno, _, _) => Kind::of(errno),
+    };
+    Failure::At(kind, path.to_vec())
+}
+
+pub(crate) fn write(
+    place: &Place,
+    given: &Given,
+    mode: Option<u32>,
+    size: Option<u64>,
+    mut arrivals: mpsc::Receiver<Arrived>,
+) -> Result<Entry, Status> {
+    let path = given.bytes();
+    let absolute = given.absolute(place.home());
+    let mut parts = resolve(place.root(), &absolute).at(path)?;
+    let Some(name) = parts.pop() else {
+        return Err(Failure::At(Kind::IsDirectory, path.to_vec()).into());
+    };
+    let directory = directories(place.root(), &parts, NEW_DIRECTORY, Last::OnTheWay, path)?;
+    let existing = match fstatat(&directory, name.as_slice(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(found) => Some(regular(&found, path)?),
+        Err(Errno::ENOENT) => None,
+        Err(errno) => return Err(Failure::At(Kind::of(errno), path.to_vec()).into()),
+    };
+    let temporary = Temporary::make(&directory, path)?;
+    let mut file = File::from(temporary.opened.try_clone().at(path)?);
+    let mut arrived = 0u64;
+    loop {
+        match arrivals.blocking_recv() {
+            Some(Arrived::Bytes(bytes)) => {
+                arrived = arrived.saturating_add(bytes.len() as u64);
+                if let Some(said) = size
+                    && arrived > said
+                {
+                    return Err(Failure::SizeMismatch { said, arrived }.into());
+                }
+                file.write_all(&bytes).at(path)?;
+            }
+            Some(Arrived::End) => break,
+            Some(Arrived::Cut(status)) => return Err(status),
+            None => return Err(Status::cancelled("the write was cut short")),
+        }
+    }
+    if let Some(said) = size
+        && arrived != said
+    {
+        return Err(Failure::SizeMismatch { said, arrived }.into());
+    }
+    let made = fstat(&file).at(path)?;
+    if let Some(existing) = existing
+        && (existing.st_uid, existing.st_gid) != (made.st_uid, made.st_gid)
+    {
+        fchown(
+            &file,
+            Some(Uid::from_raw(existing.st_uid)),
+            Some(Gid::from_raw(existing.st_gid)),
+        )
+        .at(path)?;
+    }
+    let mode = mode.unwrap_or_else(|| existing.as_ref().map_or(NEW_FILE, permissions));
+    fchmod(&file, Mode::from_bits_truncate(mode)).at(path)?;
+    file.sync_all().at(path)?;
+    renameat2(
+        &directory,
+        temporary.name.as_slice(),
+        &directory,
+        name.as_slice(),
+        RenameFlags::empty(),
+    )
+    .at(path)?;
+    temporary.kept();
+    Ok(stat(place, given)?)
+}
+
+struct Temporary<'a> {
+    directory: &'a OwnedFd,
+    name: Vec<u8>,
+    opened: OwnedFd,
+    kept: bool,
+}
+
+static MADE: AtomicU64 = AtomicU64::new(0);
+
+impl<'a> Temporary<'a> {
+    fn make(directory: &'a OwnedFd, path: &[u8]) -> Result<Self, Failure> {
+        loop {
+            let name = format!(
+                ".virtax-write-{}-{}",
+                std::process::id(),
+                MADE.fetch_add(1, Ordering::Relaxed)
+            )
+            .into_bytes();
+            match openat(
+                directory,
+                name.as_slice(),
+                OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC,
+                Mode::from_bits_truncate(0o600),
+            ) {
+                Ok(opened) => {
+                    return Ok(Self {
+                        directory,
+                        name,
+                        opened,
+                        kept: false,
+                    });
+                }
+                Err(Errno::EEXIST) => continue,
+                Err(errno) => return Err(Failure::At(Kind::of(errno), path.to_vec())),
+            }
+        }
+    }
+
+    fn kept(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for Temporary<'_> {
+    fn drop(&mut self) {
+        if !self.kept
+            && let Err(errno) = unlinkat(
+                self.directory,
+                self.name.as_slice(),
+                UnlinkatFlags::NoRemoveDir,
+            )
+        {
+            tracing::warn!(%errno, name = %self.name.escape_ascii(), "cannot remove a write's temporary file");
+        }
+    }
+}
+
+pub(crate) fn remove(place: &Place, given: &Given, recursive: bool) -> Result<Vec<u8>, Failure> {
+    let path = given.bytes();
+    let Leaf { parent, name } = leaf(&given.absolute(place.home()))
+        .ok_or_else(|| Failure::At(Kind::Busy, path.to_vec()))?;
+    let parent = open(place.root(), &parent, OFlag::O_PATH | OFlag::O_DIRECTORY).at(path)?;
+    let found = fstatat(&parent, name.as_slice(), AtFlags::AT_SYMLINK_NOFOLLOW).at(path)?;
+    match (Type::of(&found), recursive) {
+        (Type::Directory, false) => return Err(Failure::At(Kind::IsDirectory, path.to_vec())),
+        (Type::Directory, true) => {
+            empty(&parent, &name, given)?;
+            unlinkat(&parent, name.as_slice(), UnlinkatFlags::RemoveDir).at(path)?;
+        }
+        (Type::File | Type::Symlink | Type::Other, _) => {
+            unlinkat(&parent, name.as_slice(), UnlinkatFlags::NoRemoveDir).at(path)?;
+        }
+    }
+    Ok(given.bytes().to_vec())
+}
+
+struct Level {
+    directory: OwnedFd,
+    name: Vec<u8>,
+    path: Given,
+    left: Vec<Vec<u8>>,
+}
+
+impl Level {
+    fn open(parent: &OwnedFd, name: &[u8], path: Given) -> Result<Self, Failure> {
+        let directory = openat(
+            parent,
+            name,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .at(path.bytes())?;
+        let mut listed = Dir::from_fd(directory.try_clone().at(path.bytes())?).at(path.bytes())?;
+        let mut left = Vec::new();
+        for found in listed.iter() {
+            let found = found.at(path.bytes())?;
+            let name = found.file_name().to_bytes();
+            if !matches!(name, b"." | b"..") {
+                left.push(name.to_vec());
+            }
+        }
+        Ok(Self {
+            directory,
+            name: name.to_vec(),
+            path,
+            left,
+        })
+    }
+}
+
+fn empty(parent: &OwnedFd, name: &[u8], given: &Given) -> Result<(), Failure> {
+    let mut levels = vec![Level::open(parent, name, given.clone())?];
+    while let Some(level) = levels.last_mut() {
+        let Some(next) = level.left.pop() else {
+            let done = levels.pop();
+            if let (Some(done), Some(above)) = (done, levels.last()) {
+                unlinkat(
+                    &above.directory,
+                    done.name.as_slice(),
+                    UnlinkatFlags::RemoveDir,
+                )
+                .at(done.path.bytes())?;
+            }
+            continue;
+        };
+        let inside = level.path.child(&next);
+        let found = match fstatat(
+            &level.directory,
+            next.as_slice(),
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        ) {
+            Ok(found) => found,
+            Err(Errno::ENOENT) => continue,
+            Err(errno) => return Err(Failure::At(Kind::of(errno), inside.into_bytes())),
+        };
+        match Type::of(&found) {
+            Type::Directory => {
+                let deeper = Level::open(&level.directory, &next, inside)?;
+                levels.push(deeper);
+            }
+            Type::File | Type::Symlink | Type::Other => {
+                match unlinkat(
+                    &level.directory,
+                    next.as_slice(),
+                    UnlinkatFlags::NoRemoveDir,
+                ) {
+                    Ok(()) | Err(Errno::ENOENT) => {}
+                    Err(errno) => return Err(Failure::At(Kind::of(errno), inside.into_bytes())),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn rename(
+    place: &Place,
+    from: &Given,
+    to: &Given,
+    overwrite: bool,
+) -> Result<Entry, Failure> {
+    let (from_parent, from_name) = parent(place, from)?;
+    let (to_parent, to_name) = parent(place, to)?;
+    let flags = match overwrite {
+        true => RenameFlags::empty(),
+        false => RenameFlags::RENAME_NOREPLACE,
+    };
+    renameat2(
+        &from_parent,
+        from_name.as_slice(),
+        &to_parent,
+        to_name.as_slice(),
+        flags,
+    )
+    .map_err(|errno| {
+        let (kind, path) = match errno {
+            Errno::EEXIST | Errno::EISDIR => (Kind::Exists, to),
+            Errno::ENOTEMPTY | Errno::ENOTDIR => (Kind::of(errno), to),
+            Errno::EINVAL => (Kind::Busy, from),
+            errno => (Kind::of(errno), from),
+        };
+        Failure::At(kind, path.bytes().to_vec())
+    })?;
+    stat(place, to)
+}
+
+fn parent(place: &Place, given: &Given) -> Result<(OwnedFd, Vec<u8>), Failure> {
+    let path = given.bytes();
+    let Leaf { parent, name } = leaf(&given.absolute(place.home()))
+        .ok_or_else(|| Failure::At(Kind::Busy, path.to_vec()))?;
+    let parent = open(place.root(), &parent, OFlag::O_PATH | OFlag::O_DIRECTORY).at(path)?;
+    Ok((parent, name))
+}

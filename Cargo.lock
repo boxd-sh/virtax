@@ -2138,11 +2138,20 @@ dependencies = [
 name = "virtax-init"
 version = "0.0.0"
 dependencies = [
+ "http-body",
+ "libc",
  "libloading",
  "nix",
+ "prost",
+ "prost-types",
  "signal-hook",
+ "tempfile",
  "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
  "tracing",
+ "virtax-init-proto",
  "virtax-program",
 ]
 

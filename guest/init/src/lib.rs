@@ -1,3 +1,5 @@
+pub mod files;
+
 use std::ffi::c_int;
 use std::fs::File;
 use std::io::Read;
