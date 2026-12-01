@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use tonic::{Request, Response, Status, async_trait};
 use virtax_control_api::disk::disk_server::{Disk, DiskServer};
+use virtax_control_api::machine::machine_server::{Machine, MachineServer};
 use virtax_control_api::secret::secret_server::{Secret, SecretServer};
 
 const CLI: &str = env!("CARGO_BIN_EXE_vx");
@@ -271,6 +272,58 @@ impl Secret for Secrets {
     }
 }
 
+fn placed() -> virtax_cluster::proto::Placed {
+    use virtax_machine::proto::{BlockDevice, Device, NetDevice, Phase, Shape, device};
+    let net = |name: &str| Device {
+        kind: Some(device::Kind::Net(NetDevice {
+            name: name.to_owned(),
+            network: "n-1".to_owned(),
+            ..Default::default()
+        })),
+    };
+    let block = Device {
+        kind: Some(device::Kind::Block(BlockDevice {
+            name: "data".to_owned(),
+            disk: "d-7f3a".to_owned(),
+            mount_at: None,
+        })),
+    };
+    virtax_cluster::proto::Placed {
+        id: "m-5e21".to_owned(),
+        name: "web".to_owned(),
+        phase: Phase::Running.into(),
+        shape: Some(Shape {
+            devices: vec![net("eth0"), net("eth1"), block],
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+struct Machines;
+
+#[async_trait]
+impl Machine for Machines {
+    async fn list(
+        &self,
+        _: Request<virtax_control_api::machine::ListRequest>,
+    ) -> Result<Response<virtax_control_api::machine::ListAnswer>, Status> {
+        Ok(Response::new(virtax_control_api::machine::ListAnswer {
+            machines: vec![placed()],
+        }))
+    }
+
+    async fn get(
+        &self,
+        request: Request<virtax_control_api::machine::GetRequest>,
+    ) -> Result<Response<virtax_cluster::proto::Placed>, Status> {
+        if request.get_ref().machine != "m-5e21" {
+            return Err(Status::not_found("no such machine"));
+        }
+        Ok(Response::new(placed()))
+    }
+}
+
 fn serve(at: Ipv4Addr) -> std::thread::JoinHandle<()> {
     let (ready, serving) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
@@ -287,6 +340,7 @@ fn serve(at: Ipv4Addr) -> std::thread::JoinHandle<()> {
             tonic::transport::Server::builder()
                 .add_service(DiskServer::new(Disks))
                 .add_service(SecretServer::new(Secrets))
+                .add_service(MachineServer::new(Machines))
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
                 .await
                 .expect("the fake API serves");
@@ -357,4 +411,42 @@ fn a_secret_completes_its_store_then_its_name() {
     assert_eq!(offered(Shell::Fish, &api, &store), ["s-12ab/\tregistry"]);
     let secret = [&words[..], &["s-12ab/t"]].concat();
     assert_eq!(offered(Shell::Fish, &api, &secret), ["s-12ab/token"]);
+}
+
+#[test]
+fn a_port_of_a_net_completes_the_machine_then_its_nets() {
+    let api = fake(5);
+    assert_eq!(
+        offered(Shell::Fish, &api, &["port", "route", "p-1", "--to", "we"]),
+        ["m-5e21:\tweb, oci, running"]
+    );
+    assert_eq!(
+        offered(
+            Shell::Fish,
+            &api,
+            &["port", "route", "p-1", "--to", "m-5e21:"]
+        ),
+        ["m-5e21:eth0:", "m-5e21:eth1:"]
+    );
+    assert!(
+        offered(
+            Shell::Fish,
+            &api,
+            &["port", "route", "p-1", "--to", "m-5e21:eth0:"]
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn a_port_of_a_machine_completes_the_machine() {
+    let api = fake(6);
+    assert_eq!(
+        values(offered(
+            Shell::Zsh,
+            &api,
+            &["host", "create", "app.example.com", "m-"]
+        )),
+        ["m-5e21\\::web, oci, running"]
+    );
 }
