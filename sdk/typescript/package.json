@@ -16,7 +16,7 @@
   ],
   "scripts": {
     "check": "tsc",
-    "build": "tsc -p tsconfig.build.json"
+    "build": "tsc -p tsconfig.build.json && ./protos"
   },
   "dependencies": {
     "@grpc/grpc-js": "^1.14.7",

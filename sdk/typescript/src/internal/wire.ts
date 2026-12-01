@@ -2,7 +2,7 @@ import * as grpc from "@grpc/grpc-js";
 import * as loader from "@grpc/proto-loader";
 import protobuf from "protobufjs";
 import { lookup } from "node:dns/promises";
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { VirtaxError, type FailureClass } from "../errors.js";
@@ -28,10 +28,22 @@ export function dialWith(next: Dialer | undefined): void {
   dialer = next ?? dns;
 }
 
-const protoRoot = fileURLToPath(new URL("../../proto/", import.meta.url));
+const packageRoot = fileURLToPath(new URL("../../", import.meta.url));
+const repository = join(packageRoot, "..", "..");
+const protoRoots = [
+  join(repository, "control", "api", "proto"),
+  join(repository, "machine", "proto"),
+  join(repository, "cluster", "proto"),
+  join(packageRoot, "proto"),
+].filter((root) => existsSync(root));
+
+function resolve(target: string): string {
+  const found = protoRoots.map((root) => join(root, target)).find((path) => existsSync(path));
+  return found ?? join(protoRoots[0] ?? packageRoot, target);
+}
 
 function protoFiles(): string[] {
-  const control = join(protoRoot, "virtax", "control");
+  const control = resolve(join("virtax", "control"));
   return readdirSync(control)
     .filter((file) => file.endsWith(".proto"))
     .sort()
@@ -42,7 +54,7 @@ export const conversion = { longs: Number, enums: String, defaults: true, oneofs
 
 function load(): { root: protobuf.Root; definition: loader.PackageDefinition } {
   const root = new protobuf.Root();
-  root.resolvePath = (_origin, target) => join(protoRoot, target);
+  root.resolvePath = (_origin, target) => resolve(target);
   root.loadSync(protoFiles(), { keepCase: true });
   root.resolveAll();
   return { root, definition: loader.fromJSON(root.toJSON(), { keepCase: true, ...conversion }) };
