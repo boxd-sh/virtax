@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use russh::server::{Handle, Msg};
 use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Sig};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -18,6 +19,7 @@ const LOGIN_SHELL: &str =
 const FAILED: u32 = 1;
 const ERRORS: u32 = 1;
 const TYPED_WAITING: usize = 64;
+const SFTP_PIPE: usize = 256 * 1024;
 
 static AGENT_SOCKETS: AtomicU64 = AtomicU64::new(0);
 
@@ -135,7 +137,24 @@ pub async fn run(mut channel: Channel<Msg>, signed: Signed, handle: Handle) {
         }
     };
     match asked {
-        Asked::Subsystem(Subsystem::Sftp) => sftp::serve(signed.init, channel.into_stream()),
+        Asked::Subsystem(Subsystem::Sftp) => {
+            let (ours, theirs) = tokio::io::duplex(SFTP_PIPE);
+            sftp::serve(signed.init, theirs);
+            let (mut reading, writing) = channel.split();
+            let (mut from_sftp, mut to_sftp) = tokio::io::split(ours);
+            let mut from_client = reading.make_reader();
+            let mut to_client = writing.make_writer();
+            let up = async {
+                let _ = tokio::io::copy(&mut from_client, &mut to_sftp).await;
+                let _ = to_sftp.shutdown().await;
+            };
+            let down = async {
+                let _ = tokio::io::copy(&mut from_sftp, &mut to_client).await;
+                let _ = to_client.flush().await;
+            };
+            tokio::join!(up, down);
+            end(&writing, Some(0)).await;
+        }
         Asked::Scp(scp) => {
             let (mut reading, writing) = channel.split();
             let status = scp::serve(&signed.init, scp, reading.make_reader(), writing.make_writer()).await;
