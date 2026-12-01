@@ -63,14 +63,22 @@ export class Nodes$ implements Nodes {
   }
 
   async drain(node: NodeName, options: { wait?: boolean } & Cancel = {}): Promise<Node> {
-    let drained = memberOut(await this.wire.unary("Cluster", "Drain", { node }, options));
-    if (options.wait === false || drained.membership === "drained") return drained;
-    for await (const event of this.wire.stream("Cluster", "Events", { node, follow: true }, options)) {
-      const out = eventOut(event);
-      if (out?.what === "node-membership" && out.node === node && out.to === "drained") break;
+    const draining = memberOut(await this.wire.unary("Cluster", "Drain", { node }, options));
+    if (options.wait === false || draining.membership === "drained") return draining;
+    const stop = new AbortController();
+    const signal = options.signal ? AbortSignal.any([options.signal, stop.signal]) : stop.signal;
+    const events = this.wire.stream("Cluster", "Events", { node, follow: true }, { signal });
+    try {
+      const now = await this.get(node);
+      if (now.membership === "drained") return now;
+      for await (const event of events) {
+        const out = eventOut(event);
+        if (out?.what === "node-membership" && out.node === node && out.to === "drained") break;
+      }
+      return await this.get(node);
+    } finally {
+      stop.abort();
     }
-    drained = await this.get(node);
-    return drained;
   }
 
   async undrain(node: NodeName): Promise<Node> {
