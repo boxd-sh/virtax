@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 aya-ebpf = "0.3"
+virtax-network-maps = { path = "../network/maps" }
 
 [[bin]]
 name = "virtax-worker-ebpf"

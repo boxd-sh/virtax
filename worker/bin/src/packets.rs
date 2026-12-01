@@ -16,6 +16,9 @@ mod tests {
         let object = aya_obj::Object::parse(super::programs()).unwrap();
         let mut names: Vec<&str> = object.programs.keys().map(String::as_str).collect();
         names.sort_unstable();
-        assert_eq!(names, ["at_the_card", "at_the_machine"]);
+        assert_eq!(
+            names,
+            ["at_the_machine", "from_other_hosts", "from_this_host"]
+        );
     }
 }
