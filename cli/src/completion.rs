@@ -1,3 +1,8 @@
+#![expect(
+    dead_code,
+    reason = "the arguments of the groups attach these completers, on their own branches"
+)]
+
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -29,7 +34,7 @@ static STARTED: OnceLock<Instant> = OnceLock::new();
                   fish: vx completion fish | source"
 )]
 pub struct Completion {
-    #[arg(value_enum, help = "bash, zsh or fish")]
+    #[arg(value_enum, hide_possible_values = true, help = "bash, zsh or fish")]
     shell: Shell,
 }
 
@@ -345,8 +350,6 @@ fn lossy(typed: &OsStr) -> String {
 async fn connect() -> Option<Control> {
     let api = crate::api::api().ok()?;
     let proof = crate::api::proof(&api).ok()?;
-    let api: virtax_client::ApiName = api.parse().ok()?;
-    let proof: virtax_client::Proof = proof.parse().ok()?;
     virtax_client::reach(&api, Some(proof)).await.ok()
 }
 
