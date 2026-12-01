@@ -1801,6 +1801,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "jiff",
+ "nix",
  "prost",
  "prost-reflect",
  "protox",
