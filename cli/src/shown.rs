@@ -1,7 +1,4 @@
 #![expect(dead_code, reason = "the command groups being written call these")]
-    not(test),
-    expect(dead_code, reason = "the command groups being written call these")
-)]
 
 use std::collections::BTreeMap;
 
