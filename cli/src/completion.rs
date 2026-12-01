@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -378,19 +378,300 @@ fn known(thing: Thing) -> Vec<Known> {
     ask(async |control: &mut Control| list(thing, control).await).unwrap_or_default()
 }
 
+fn described_by(
+    id: String,
+    name: String,
+    labels: HashMap<String, String>,
+    tags: Vec<String>,
+    beside: Vec<String>,
+) -> Known {
+    Known {
+        id,
+        name: Some(name).filter(|name| !name.is_empty()),
+        labels: labels.into_iter().collect(),
+        tags,
+        beside: beside
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
+fn named(name: String, beside: Vec<String>) -> Known {
+    described_by(name, String::new(), HashMap::new(), Vec::new(), beside)
+}
+
+fn word(enumerated: &str, prefix: &str) -> String {
+    enumerated
+        .strip_prefix(prefix)
+        .unwrap_or(enumerated)
+        .to_lowercase()
+        .replace('_', "-")
+}
+
 async fn list(thing: Thing, control: &mut Control) -> Result<Vec<Known>, Failure> {
-    let _ = (thing, control);
-    Err(Failure::unavailable("not wired to the API yet"))
+    use virtax_control_api as api;
+    Ok(match thing {
+        Thing::Machine => control
+            .machine
+            .list(api::machine::ListRequest::default())
+            .await?
+            .into_inner()
+            .machines
+            .into_iter()
+            .map(|machine| {
+                let kind = machine
+                    .shape
+                    .as_ref()
+                    .map(|shape| word(shape.kind().as_str_name(), "KIND_"))
+                    .unwrap_or_default();
+                let phase = word(machine.phase().as_str_name(), "PHASE_");
+                let beside = vec![machine.name.clone(), kind, phase];
+                described_by(machine.id, machine.name, machine.labels, machine.tags, beside)
+            })
+            .collect(),
+        Thing::Disk => control
+            .disk
+            .list(api::disk::ListRequest::default())
+            .await?
+            .into_inner()
+            .disks
+            .into_iter()
+            .map(|disk| {
+                let beside = vec![disk.name.clone(), crate::shown::bytes(disk.size)];
+                described_by(disk.id, disk.name, disk.labels, disk.tags, beside)
+            })
+            .collect(),
+        Thing::Point => control
+            .point
+            .list(api::point::ListRequest::default())
+            .await?
+            .into_inner()
+            .points
+            .into_iter()
+            .map(|point| {
+                let beside = vec![point.name.clone(), point.of];
+                described_by(point.id, point.name, point.labels, point.tags, beside)
+            })
+            .collect(),
+        Thing::Network => control
+            .network
+            .list(api::network::ListRequest::default())
+            .await?
+            .into_inner()
+            .networks
+            .into_iter()
+            .map(|network| {
+                let beside = vec![network.name.clone()];
+                described_by(network.id, network.name, network.labels, network.tags, beside)
+            })
+            .collect(),
+        Thing::Port => control
+            .port
+            .list(api::port::ListRequest::default())
+            .await?
+            .into_inner()
+            .ports
+            .into_iter()
+            .map(|port| {
+                let protocol = word(port.protocol().as_str_name(), "PROTOCOL_");
+                let at = format!("{}:{}/{protocol}", port.address, port.port);
+                let beside = vec![at, port.name.clone()];
+                described_by(port.id, port.name, port.labels, port.tags, beside)
+            })
+            .collect(),
+        Thing::Gateway => control
+            .gateway
+            .list(api::gateway::ListRequest::default())
+            .await?
+            .into_inner()
+            .gateways
+            .into_iter()
+            .map(|gateway| {
+                let at = format!("{}:{}", gateway.address, gateway.port);
+                let beside = vec![at, gateway.name.clone()];
+                described_by(gateway.id, gateway.name, gateway.labels, gateway.tags, beside)
+            })
+            .collect(),
+        Thing::Host => control
+            .host
+            .list(api::host::ListRequest::default())
+            .await?
+            .into_inner()
+            .hosts
+            .into_iter()
+            .map(|host| {
+                let beside = vec![host.hostname];
+                described_by(host.id, host.name, host.labels, host.tags, beside)
+            })
+            .collect(),
+        Thing::Zone => control
+            .zone
+            .list(api::zone::ListRequest::default())
+            .await?
+            .into_inner()
+            .zones
+            .into_iter()
+            .map(|zone| {
+                let beside = vec![zone.domain];
+                described_by(zone.id, zone.name, zone.labels, zone.tags, beside)
+            })
+            .collect(),
+        Thing::Certificate => control
+            .certificate
+            .list(api::certificate::ListRequest::default())
+            .await?
+            .into_inner()
+            .certificates
+            .into_iter()
+            .map(|certificate| {
+                let mut beside = vec![certificate.name.clone()];
+                beside.extend(certificate.hostnames);
+                described_by(
+                    certificate.id,
+                    certificate.name,
+                    certificate.labels,
+                    certificate.tags,
+                    beside,
+                )
+            })
+            .collect(),
+        Thing::Store => control
+            .secret
+            .list_stores(api::secret::ListStoresRequest::default())
+            .await?
+            .into_inner()
+            .stores
+            .into_iter()
+            .map(|store| {
+                let beside = vec![store.name.clone()];
+                described_by(store.id, store.name, store.labels, store.tags, beside)
+            })
+            .collect(),
+        Thing::Key => control
+            .access
+            .list_keys(api::access::ListKeysRequest::default())
+            .await?
+            .into_inner()
+            .keys
+            .into_iter()
+            .map(|key| {
+                let beside = vec![key.name.clone()];
+                described_by(key.id, key.name, key.labels, key.tags, beside)
+            })
+            .collect(),
+        Thing::Node => {
+            use virtax_cluster::proto::learner::Kind;
+            let nodes = control
+                .cluster
+                .nodes(api::cluster::NodesRequest::default())
+                .await?
+                .into_inner();
+            let controls = nodes
+                .controls
+                .into_iter()
+                .map(|control| named(control.name, vec!["control".to_owned()]));
+            let members = nodes.members.into_iter().filter_map(|member| {
+                let health = word(member.health().as_str_name(), "HEALTH_");
+                let (name, kind) = match member.node?.kind? {
+                    Kind::Ingress(ingress) => (ingress.name, "ingress"),
+                    Kind::Worker(worker) => (worker.name, "worker"),
+                };
+                Some(named(name, vec![kind.to_owned(), health]))
+            });
+            let mut nodes: Vec<Known> = controls.chain(members).collect();
+            nodes.sort_by(|one, other| one.id.cmp(&other.id));
+            nodes
+        }
+        Thing::Range => control
+            .range
+            .list(api::range::ListRequest::default())
+            .await?
+            .into_inner()
+            .ranges
+            .into_iter()
+            .map(|range| {
+                let used = word(range.r#use().as_str_name(), "RANGE_USE_");
+                named(range.name, vec![used])
+            })
+            .collect(),
+        Thing::Issuer => {
+            use virtax_cluster::proto::issuer_seen::Kind;
+            control
+                .issuer
+                .list(api::issuer::ListRequest::default())
+                .await?
+                .into_inner()
+                .issuers
+                .into_iter()
+                .filter_map(|issuer| {
+                    Some(match issuer.kind? {
+                        Kind::Ca(ca) => named(ca.name, vec!["ca".to_owned()]),
+                        Kind::Acme(acme) => named(acme.name, vec!["acme".to_owned()]),
+                    })
+                })
+                .collect()
+        }
+        Thing::HostService => control
+            .host_service
+            .list(api::host_service::ListRequest::default())
+            .await?
+            .into_inner()
+            .host_services
+            .into_iter()
+            .map(|service| named(service.name, Vec::new()))
+            .collect(),
+        Thing::GuestService => control
+            .guest_service
+            .list(api::guest_service::ListRequest::default())
+            .await?
+            .into_inner()
+            .guest_services
+            .into_iter()
+            .map(|service| named(service.name, Vec::new()))
+            .collect(),
+    })
 }
 
 async fn secrets_of(store: &str, control: &mut Control) -> Result<Vec<String>, Failure> {
-    let _ = (store, control);
-    Err(Failure::unavailable("not wired to the API yet"))
+    let store = control
+        .secret
+        .get_store(virtax_control_api::secret::GetStoreRequest {
+            store: store.to_owned(),
+        })
+        .await?
+        .into_inner();
+    Ok(store.secrets)
 }
 
 async fn devices_of(machine: &str, control: &mut Control) -> Result<Vec<Device>, Failure> {
-    let _ = (machine, control);
-    Err(Failure::unavailable("not wired to the API yet"))
+    use virtax_machine::proto::device::Kind;
+    let placed = control
+        .machine
+        .get(virtax_control_api::machine::GetRequest {
+            machine: machine.to_owned(),
+        })
+        .await?
+        .into_inner();
+    Ok(placed
+        .shape
+        .map(|shape| shape.devices)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|device| {
+            Some(match device.kind? {
+                Kind::Block(block) => Device {
+                    name: block.name,
+                    kind: DeviceKind::Block,
+                },
+                Kind::Net(net) => Device {
+                    name: net.name,
+                    kind: DeviceKind::Net,
+                },
+            })
+        })
+        .collect())
 }
 
 fn devices(machine: &str) -> Vec<Device> {
