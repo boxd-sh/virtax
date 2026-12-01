@@ -180,6 +180,23 @@ pub struct Trace {
     pub reason: u32,
 }
 
+pub mod reason {
+    pub const NONE: u32 = 0;
+    pub const SHORT: u32 = 1;
+    pub const NOT_IPV4: u32 = 2;
+    pub const NO_TAP: u32 = 3;
+    pub const SPOOFED: u32 = 4;
+    pub const ARP: u32 = 5;
+    pub const OTHER_NETWORK: u32 = 6;
+    pub const UNKNOWN_SOURCE: u32 = 7;
+    pub const SENT_ON_TWICE: u32 = 8;
+    pub const EGRESS: u32 = 9;
+    pub const NO_ROUTE: u32 = 10;
+    pub const NOT_WRAPPED: u32 = 11;
+    pub const WRAPPING: u32 = 12;
+    pub const DHCP: u32 = 13;
+}
+
 #[cfg(feature = "user")]
 mod user {
     use super::{Back, Config, Egress, Host, Net, PortKey, Public, Reply, Tap, Trace};
