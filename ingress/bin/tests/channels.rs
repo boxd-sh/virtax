@@ -21,6 +21,7 @@ async fn starts_answers_every_operation_unimplemented_and_stops() {
             name = "ingress-0"
             at = "{address}"
             listen = "{address}"
+            addresses = []
             "#
         ),
     )
