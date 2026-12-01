@@ -1,0 +1,172 @@
+#!/bin/bash
+. "$(dirname "$0")/demo/common"
+first=${1:-worker-1}
+second=${2:-}
+control_host=${VIRTAX_CONTROL_HOST:-ctl-0}
+control_at=${VIRTAX_CONTROL_AT:-10.20.63.10}
+control_files=/var/tmp/virtax-control
+image=${VIRTAX_WHOLE_IMAGE:-docker.io/library/alpine:3.20}
+
+declare -A addresses=([worker-0]=10.20.63.20 [worker-1]=10.20.63.21)
+
+from_the_control_node() {
+    mkdir -p "$cache/control"
+    chmod 700 "$cache/control"
+    ssh "$control_host" "awk '/^\[/ { inside = (\$0 ~ /^\[\[?common[].]/) } inside' $control_files/$control_host.toml" >"$cache/control/common.toml"
+    chmod 600 "$cache/control/common.toml"
+    grep -q '^\[common\]' "$cache/control/common.toml" || { echo "no [common] in $control_host:$control_files/$control_host.toml" >&2; exit 1; }
+    scp -q "$control_host:$control_files/grpcurl" "$cache/control/"
+    rm -rf "$cache/control/proto"
+    scp -q -r "$control_host:$control_files/proto" "$cache/control/"
+}
+
+ship_control() {
+    local host=$1
+    tar -C "$cache/control" -czf - common.toml grpcurl proto | ssh "$host" "tar -C $remote/bin -xzf - && chmod 600 $remote/bin/common.toml"
+}
+
+api() {
+    local service=$1 method=$2 body=${3:-"{}"} Service
+    Service="$(tr '[:lower:]' '[:upper:]' <<<"${service:0:1}")${service:1}"
+    "$bin/grpcurl" -plaintext -max-time 600 -import-path "$bin/proto" -proto "virtax/control/$service.proto" \
+        -d "$body" "$control_at:7400" "virtax.control.$service.$Service/$method"
+}
+
+worker_dir() {
+    echo "$remote/run/$1/worker"
+}
+
+stretch() {
+    case "$1" in
+    worker-1) echo "{ on = \"storage-1\", from = 0, to = $((512 * gib)) }" ;;
+    *) echo "{ on = \"storage-2\", from = $((512 * gib)), to = $((1024 * gib)) }" ;;
+    esac
+}
+
+worker_joined_up() {
+    local node=$1 at=$2 directory
+    directory=$(worker_dir "$node")
+    mkdir -p "$directory/vmm" "$directory/keep"
+    {
+        cat "$bin/common.toml"
+        echo
+        echo "[own]"
+        echo "name = \"$node\""
+        echo "at = \"$at\""
+        echo "listen = \"$at\""
+        echo "keep = \"$directory/keep\""
+        echo "spare = 1"
+    } >"$directory/node.toml"
+    chmod 600 "$directory/node.toml"
+    {
+        echo "stretches = [$(stretch "$node")]"
+        echo
+        sed -n '/^\[pools/,$p' "$remote/run/$node/stand-in.toml"
+    } >"$directory/worker.toml"
+    VIRTAX_LOG=${VIRTAX_LOG:-info} setsid "$bin/virtax-worker" --config "$directory/node.toml" \
+        --worker "$directory/worker.toml" \
+        --link "$remote/run/$node/storage/link.sock" --blocks "$remote/run/$node/storage/blocks.sock" \
+        --vmm "$bin/virtax-vmm" --vmms "$directory/vmm" --kernel "$bin/vmlinuz" --taps virtax-x \
+        </dev/null >>"$directory/worker.log" 2>&1 &
+    echo $! >"$directory/worker.pid"
+    started+=("$directory/worker.pid")
+    say "virtax-worker runs $node (pid $!), a learner of the cluster led from $control_at"
+    api cluster Join "{\"node\": {\"worker\": {\"name\": \"$node\", \"at\": \"$at\"}}}" >/dev/null
+    say "$node joined the cluster: $(api cluster Node "{\"node\": \"$node\"}" | jq -c .)"
+}
+
+worker_left() {
+    local node=$1
+    api cluster Leave "{\"node\": \"$node\"}" >/dev/null && say "$node left the cluster" || say "$node could not leave the cluster"
+    ended "$(worker_dir "$node")/worker.pid"
+    for device in $(ip -o link show | grep -o 'virtax-x[0-9a-f]*' | sort -u); do
+        ip link del "$device" 2>/dev/null
+    done
+}
+
+phase_of() {
+    api machine Get "{\"machine\": \"$1\"}" | jq -r '.phase // "PHASE_STOPPED"'
+}
+
+until_phase() {
+    local machine=$1 wanted=$2 now=""
+    for _ in $(seq 600); do
+        now=$(phase_of "$machine")
+        [ "$now" = "$wanted" ] && { say "$machine is $wanted"; return 0; }
+        sleep 0.5
+    done
+    echo "$machine is $now, not $wanted, after 5 minutes" >&2
+    return 1
+}
+
+until_gone() {
+    for _ in $(seq 600); do
+        api machine Get "{\"machine\": \"$1\"}" >/dev/null 2>&1 || { say "$1 is gone"; return 0; }
+        sleep 0.5
+    done
+    echo "$1 is still there after 5 minutes" >&2
+    return 1
+}
+
+inside() {
+    local machine=$1 command=$2
+    if api inside Exec "{\"start\": {\"machine\": \"$machine\", \"command\": [\"/bin/sh\", \"-c\", $(jq -Rn --arg c "$command" '$c')]}}" 2>&1; then
+        return 0
+    fi
+    say "running a command inside $machine is not served by the control node yet"
+}
+
+whole() {
+    local node=$1 at=$2
+    local disk m1 m2 point copy
+    . "$bin/whole.env"
+    module_up
+    identity "$node"
+    storage_up "$node"
+    worker_joined_up "$node" "$at"
+    prepared
+    disk=$(api disk FromImage "{\"image\": \"$image\", \"described\": {\"name\": \"virtax-worker-whole-root\"}}" | jq -r .id)
+    say "disk $disk is made from $image"
+    api disk Ready "{\"disk\": \"$disk\"}" | jq -c '{id, size, ready, failed}'
+    m1=$(api machine Create "{\"start\": {\"oci\": {\"disk\": \"$disk\", \"size\": {\"cpus\": 2, \"memory\": $((memory_mib * mib))}, \"inside\": {\"run\": {\"command\": [\"/bin/sleep\", \"infinity\"]}}}}, \"described\": {\"name\": \"virtax-worker-whole-1\"}, \"on\": \"$node\"}" | jq -r .id)
+    say "machine $m1 is made"
+    until_phase "$m1" PHASE_RUNNING
+    inside "$m1" 'cat /etc/alpine-release; uname -r'
+    point=$(api machine Capture "{\"machine\": \"$m1\"}" | jq -r .id)
+    api point Ready "{\"point\": \"$point\"}" | jq -c '{id, of, ready, disks}'
+    say "point $point of $m1 is ready"
+    copy=$(api point Get "{\"point\": \"$point\"}" | jq -r '.disks[] | select(.name == "boot") | .disk')
+    copy=$(api disk Copy "{\"disk\": \"$copy\"}" | jq -r .id)
+    m2=$(api machine Create "{\"start\": {\"point\": {\"point\": \"$point\", \"disk\": \"$copy\"}}, \"described\": {\"name\": \"virtax-worker-whole-2\"}, \"on\": \"$node\"}" | jq -r .id)
+    say "machine $m2 carries on from $point on the copy $copy"
+    until_phase "$m2" PHASE_RUNNING
+    inside "$m2" 'cat /etc/alpine-release'
+    api machine Hibernate "{\"machine\": \"$m1\"}" >/dev/null
+    until_phase "$m1" PHASE_HIBERNATED
+    api machine Wake "{\"machine\": \"$m1\"}" >/dev/null
+    until_phase "$m1" PHASE_RUNNING
+    inside "$m1" 'echo woken'
+    for machine in "$m1" "$m2"; do
+        api machine Stop "{\"machine\": \"$machine\", \"force\": true}" >/dev/null
+        until_phase "$machine" PHASE_STOPPED
+        api machine Remove "{\"machine\": \"$machine\"}" >/dev/null
+        until_gone "$machine"
+    done
+    api point Remove "{\"point\": \"$point\"}" >/dev/null && say "point $point is removed"
+    for removed in "$copy" "$disk"; do
+        api disk Remove "{\"disk\": \"$removed\"}" >/dev/null && say "disk $removed is removed"
+    done
+    worker_left "$node"
+    storage_down "$node"
+    module_down
+}
+
+helpers="api worker_dir stretch worker_joined_up worker_left phase_of until_phase until_gone inside"
+build
+from_the_control_node
+for host in "$first" $second; do
+    ship "$host"
+    ship_control "$host"
+    echo "control_at=$control_at image=$image" | ssh "$host" "cat >$remote/bin/whole.env"
+    on "$host" whole "$host" "${addresses[$host]}"
+done
