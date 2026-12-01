@@ -13,4 +13,8 @@ test -z "$(gofmt -l worker/images)"
 cargo build --workspace
 cargo clippy --workspace --all-targets
 cargo test --workspace
+built=$(cargo test --package virtax-network --no-run --message-format=json)
+for tests in $(printf '%s\n' "$built" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'); do
+    sudo -n "$tests" --ignored
+done
 cargo test --release --package virtax-console
