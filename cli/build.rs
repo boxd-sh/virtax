@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const ROOTS: [&str; 2] = ["../control/api/proto", "../machine/proto"];
+const ROOTS: [&str; 3] = ["../control/api/proto", "../machine/proto", "../cluster/proto"];
 
 fn protos(directory: &Path, root: &Path, found: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in fs::read_dir(directory)? {

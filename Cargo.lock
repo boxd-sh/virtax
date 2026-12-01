@@ -1803,6 +1803,7 @@ dependencies = [
  "jiff",
  "prost",
  "prost-reflect",
+ "prost-types",
  "protox",
  "serde",
  "serde_json",
@@ -1812,7 +1813,9 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "virtax-client",
+ "virtax-cluster",
  "virtax-control-api",
+ "virtax-machine",
  "virtax-program",
 ]
 
@@ -1825,6 +1828,7 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tracing",
+ "virtax-cluster",
  "virtax-control-api",
 ]
 

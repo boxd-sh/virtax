@@ -52,6 +52,7 @@ services! {
     disk: disk::disk_client::DiskClient,
     machine: machine::machine_client::MachineClient,
     point: point::point_client::PointClient,
+    access: access::access_client::AccessClient,
 }
 
 impl Services {
@@ -59,7 +60,7 @@ impl Services {
         self.route.known()
     }
 
-    pub fn leading(&self) -> Option<api::cluster::Control> {
+    pub fn leading(&self) -> Option<virtax_cluster::proto::Control> {
         self.route.leading()
     }
 }
