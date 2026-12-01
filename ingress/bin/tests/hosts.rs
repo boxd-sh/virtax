@@ -216,6 +216,39 @@ async fn echo_http(at: Ipv4Addr, label: &'static str) -> u16 {
     port
 }
 
+async fn echo_upgraded(at: Ipv4Addr) -> u16 {
+    let listener = TcpListener::bind((at, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let service =
+                    hyper::service::service_fn(|mut request: Request<Incoming>| async move {
+                        let upgrade = hyper::upgrade::on(&mut request);
+                        tokio::spawn(async move {
+                            let upgraded = TokioIo::new(upgrade.await.unwrap());
+                            let (mut read, mut write) = tokio::io::split(upgraded);
+                            let _ = tokio::io::copy(&mut read, &mut write).await;
+                        });
+                        let response = Response::builder()
+                            .status(StatusCode::SWITCHING_PROTOCOLS)
+                            .header("connection", "upgrade")
+                            .header("upgrade", "echo")
+                            .body(Empty::<Bytes>::new())
+                            .unwrap();
+                        Ok::<_, hyper::Error>(response)
+                    });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+    port
+}
+
 async fn echo_raw(at: Ipv4Addr) -> u16 {
     let listener = TcpListener::bind((at, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -452,6 +485,39 @@ async fn an_http_host_speaks_http2_to_a_caller_that_asks() {
         body.contains("x-forwarded-host: a.example.test\n"),
         "{body}"
     );
+    ingress.stop().await;
+}
+
+#[tokio::test]
+async fn an_http_host_passes_an_upgraded_connection_both_ways() {
+    let at = address(19);
+    let made = certificate(&["a.example.test"]);
+    let port = echo_upgraded(at).await;
+    let state = [
+        host("a", "a.example.test", Mode::Http, "running", port, ""),
+        certificate_entry(&made),
+    ]
+    .concat();
+    let ingress = Ingress::start(at, &state).await;
+
+    let stream = tls(at, "a.example.test", &[]).await.unwrap();
+    let (mut send, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(connection.with_upgrades());
+    let request = Request::get("/socket")
+        .header("host", "a.example.test")
+        .header("connection", "upgrade")
+        .header("upgrade", "echo")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let response = send.send_request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let mut upgraded = TokioIo::new(hyper::upgrade::on(response).await.unwrap());
+    upgraded.write_all(b"both ways").await.unwrap();
+    let mut back = [0u8; 9];
+    upgraded.read_exact(&mut back).await.unwrap();
+    assert_eq!(&back, b"both ways");
     ingress.stop().await;
 }
 
