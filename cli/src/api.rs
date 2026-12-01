@@ -4,6 +4,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use virtax_client::{ApiName, Proof};
 
 use crate::failure::{Class, Failure};
 
@@ -95,25 +96,36 @@ pub fn forget() {
     }
 }
 
-pub fn api() -> Result<String, Failure> {
-    variable(API)
-        .or_else(|| remembered().map(|remembered| remembered.api))
-        .ok_or_else(|| Failure::invalid("vx does not know which API to call: sign in with vx login --api NAME, or set VIRTAX_API"))
+pub fn name(word: &str) -> Result<ApiName, String> {
+    word.parse().map_err(|_| {
+        format!("'{word}' is not an API's name in DNS or an IP address, written without a port")
+    })
 }
 
-pub fn proof(to: &str) -> Result<String, Failure> {
+pub fn api() -> Result<ApiName, Failure> {
+    let word = variable(API)
+        .or_else(|| remembered().map(|remembered| remembered.api))
+        .ok_or_else(|| Failure::invalid("vx does not know which API to call: sign in with vx login --api NAME, or set VIRTAX_API"))?;
+    name(&word).map_err(Failure::invalid)
+}
+
+pub fn proof(to: &ApiName) -> Result<Proof, Failure> {
     if let Some(key) = variable(KEY) {
-        return Ok(key);
+        return key.parse().map_err(|_| {
+            Failure::invalid(format!(
+                "the secret in {KEY} is not an API key's secret: it has a character that is not visible ASCII"
+            ))
+        });
     }
     let not_signed_in = || {
         Failure::new(
             Class::Forbidden,
             "nothing proves who is calling: sign in with vx login, or set VIRTAX_API_KEY",
         )
-        .detail("api", to)
+        .detail("api", to.as_str())
     };
     let remembered = remembered().ok_or_else(not_signed_in)?;
-    if remembered.api != to {
+    if remembered.api != to.as_str() {
         return Err(not_signed_in());
     }
     if remembered.session.until <= jiff::Timestamp::now() {
@@ -121,10 +133,14 @@ pub fn proof(to: &str) -> Result<String, Failure> {
             Class::Forbidden,
             "the session has ended: sign in again with vx login",
         )
-        .detail("api", to)
+        .detail("api", to.as_str())
         .detail("person", remembered.session.person.id));
     }
-    Ok(remembered.session.token)
+    remembered
+        .session
+        .token
+        .parse()
+        .map_err(|_| not_signed_in())
 }
 
 #[cfg(test)]
