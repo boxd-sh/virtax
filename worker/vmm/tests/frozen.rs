@@ -232,9 +232,11 @@ fn take(
                 .map(|tap| Tap {
                     net: "eth0".into(),
                     tap: (*tap).to_owned(),
+                    largest: None,
                 })
                 .collect(),
             memory: module.map(ToString::to_string),
+            assets: None,
             files: vec![File {
                 block: "root".into(),
                 file: disk.to_str().expect("a path in UTF-8").to_owned(),

@@ -39,8 +39,10 @@ fn its_fittings() -> Fittings {
         taps: vec![Tap {
             net: "eth0".into(),
             tap: "virtax-tap0".into(),
+            largest: None,
         }],
         memory: None,
+        assets: None,
         files: vec![File {
             block: "root".into(),
             file: "/nowhere/root".into(),

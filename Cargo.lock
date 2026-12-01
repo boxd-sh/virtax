@@ -1782,6 +1782,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-init-proto"
+version = "0.0.0"
+dependencies = [
+ "prost",
+ "prost-types",
+ "protox",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
 name = "virtax-machine"
 version = "0.0.0"
 dependencies = [

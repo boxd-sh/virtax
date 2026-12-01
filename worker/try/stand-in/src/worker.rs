@@ -345,8 +345,10 @@ impl Worker {
                     taps: vec![vmm::Tap {
                         net: "eth0".into(),
                         tap: tap.tap.clone(),
+                        largest: None,
                     }],
                     memory: Some(memory_name(id)),
+                    assets: None,
                     files: Vec::new(),
                     state: state.map(|saved| vmm::Saved {
                         bytes: saved.0.clone(),
