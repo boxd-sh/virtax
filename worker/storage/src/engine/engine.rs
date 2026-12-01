@@ -3,7 +3,7 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::cluster::{AnyLayer, LayerName, Segment, Told, VolumeName};
+use super::cluster::{AnyLayer, Asking, LayerName, Segment, Told, VolumeName};
 use super::disk::{Chain, Disk};
 use super::extents::ExtentMap;
 use super::format::{BLOCK, BLOCK_U64, MapHeader, Pushed, decode_extents, tag};
@@ -278,6 +278,7 @@ impl Engine {
             dirty: BTreeSet::new(),
             pushed: header.log_end,
             failure: None,
+            dropped: false,
         };
         let layer = Layer::new(name.clone(), store, ExtentMap::from_extents(&extents), log);
         layer.set_map_places(found.map.clone());
@@ -323,6 +324,7 @@ impl Engine {
             dirty: BTreeSet::new(),
             pushed,
             failure: None,
+            dropped: false,
         };
         let layer = Layer::new(name.clone(), store, replayed.map, log);
         layer.set_map_places(found.map.clone());
@@ -369,6 +371,7 @@ impl Engine {
             dirty: BTreeSet::new(),
             pushed,
             failure: None,
+            dropped: false,
         };
         let layer = Layer::new(name.clone(), store, replayed.map, log);
         layer.set_map_places(found.map.clone());
@@ -429,6 +432,7 @@ impl Engine {
             dirty: BTreeSet::new(),
             pushed: BLOCK_U64,
             failure: None,
+            dropped: false,
         };
         Ok(Layer::new(name.clone(), store, ExtentMap::default(), log))
     }
@@ -469,6 +473,127 @@ impl Engine {
         });
         old.sealed();
         Ok(())
+    }
+
+    pub fn drop_volume(&self, volume: &VolumeName) -> Result<(), EngineError> {
+        if self.disk(volume).is_none() {
+            let record = match self.shared.cluster.volume(volume) {
+                Ok((record, _)) => record,
+                Err(Asking::No(_)) => {
+                    self.shared.tell(Told::Dropped(volume.clone()));
+                    return Ok(());
+                }
+                Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
+            };
+            let left_here = record
+                .chain
+                .frozen
+                .iter()
+                .chain(&record.chain.live)
+                .any(|layer| LayerStore::exists(&self.shared.layers_root, layer.as_str()));
+            if !left_here {
+                self.shared.tell(Told::Dropped(volume.clone()));
+                return Ok(());
+            }
+            self.warm(volume)?;
+        }
+        let slot = self
+            .volumes
+            .lock()
+            .map_err(|_| EngineError::Stopped)?
+            .remove(volume);
+        let disk = slot.and_then(|slot| slot.lock().ok()?.take());
+        if let Some(disk) = disk {
+            disk.log_chunks();
+            let others = self.layers_in_use();
+            let chain = disk.chain();
+            for layer in chain.live.iter().chain(chain.frozen.iter().rev()) {
+                if !others.contains(&layer.name) {
+                    self.give_up(layer)?;
+                }
+            }
+        }
+        tracing::info!(%volume, "a volume is dropped from this worker");
+        self.shared.tell(Told::Dropped(volume.clone()));
+        Ok(())
+    }
+
+    fn layers_in_use(&self) -> BTreeSet<LayerName> {
+        let slots: Vec<Slot> = self
+            .volumes
+            .lock()
+            .map(|volumes| volumes.values().cloned().collect())
+            .unwrap_or_default();
+        slots
+            .iter()
+            .filter_map(|slot| slot.lock().ok()?.clone())
+            .flat_map(|disk| {
+                let chain = disk.chain();
+                chain
+                    .live
+                    .iter()
+                    .chain(&chain.frozen)
+                    .map(|layer| layer.name.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn give_up(&self, layer: &Arc<Layer>) -> Result<(), EngineError> {
+        let started = Instant::now();
+        while !layer.settled(Instant::now() + Duration::from_secs(1)) {
+            if self.shared.is_stopped() {
+                return Err(EngineError::Stopped);
+            }
+            if started.elapsed() > Duration::from_secs(10)
+                && let Some(failure) = layer.failure()
+            {
+                tracing::warn!(layer = %layer.name, %failure, "a dropped volume's layer is not in the pool yet");
+            }
+        }
+        layer.dropped();
+        if let Ok(mut layers) = self.layers.lock() {
+            layers.remove(&layer.name);
+        }
+        if let Ok(mut pushing) = self.pushing.lock() {
+            pushing.retain(|held| !Arc::ptr_eq(held, layer));
+        }
+        match fs::remove_dir_all(layer.store.dir()) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(EngineError::Io {
+                what: format!("removing layer {} from this worker's disk", layer.name),
+                source,
+            }),
+        }?;
+        tracing::info!(layer = %layer.name, took = ?started.elapsed(), "a layer is in the pool and given up here");
+        Ok(())
+    }
+
+    pub fn write_out(&self) {
+        let layers: Vec<Arc<Layer>> = self
+            .layers
+            .lock()
+            .map(|layers| layers.values().cloned().collect())
+            .unwrap_or_default();
+        for layer in layers {
+            if let Err(error) = layer.sync() {
+                tracing::warn!(layer = %layer.name, %error, "a layer was not written out to this worker's disk");
+            }
+        }
+    }
+
+    pub fn left_to_push(&self) -> Vec<LayerName> {
+        self.pushing
+            .lock()
+            .map(|pushing| {
+                pushing
+                    .iter()
+                    .filter(|layer| !layer.in_the_pool())
+                    .map(|layer| layer.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn settle(&self, timeout: Duration) -> bool {

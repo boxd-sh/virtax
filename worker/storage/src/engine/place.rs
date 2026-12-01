@@ -33,6 +33,7 @@ pub struct Found {
     pub log: BTreeMap<u32, PoolPlace>,
     pub map: BTreeMap<u32, PoolPlace>,
     pub memory: BTreeMap<u32, PoolPlace>,
+    pub state: BTreeMap<u32, PoolPlace>,
     pub held_here: usize,
     pub held_elsewhere: usize,
     pub sealed: usize,
@@ -198,6 +199,7 @@ impl Pools {
                 SegmentKind::Log => &mut found.log,
                 SegmentKind::Map => &mut found.map,
                 SegmentKind::Memory => &mut found.memory,
+                SegmentKind::State => &mut found.state,
             };
             if kind.insert(header.ordinal, place).is_some() {
                 return Err(EngineError::Corrupt(

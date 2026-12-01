@@ -138,6 +138,7 @@ pub enum SegmentKind {
     Log,
     Map,
     Memory,
+    State,
 }
 
 impl SegmentKind {
@@ -146,6 +147,7 @@ impl SegmentKind {
             SegmentKind::Log => 1,
             SegmentKind::Map => 2,
             SegmentKind::Memory => 3,
+            SegmentKind::State => 4,
         }
     }
 
@@ -154,6 +156,7 @@ impl SegmentKind {
             1 => Ok(SegmentKind::Log),
             2 => Ok(SegmentKind::Map),
             3 => Ok(SegmentKind::Memory),
+            4 => Ok(SegmentKind::State),
             _ => Err(FormatError::Invalid("unknown kind of segment")),
         }
     }
@@ -330,6 +333,37 @@ impl Descriptor {
 
 pub fn data_crc(data: &[u8]) -> u32 {
     crc(data)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateHeader {
+    pub tag: u64,
+    pub len: u64,
+    pub crc: u32,
+}
+
+impl StateHeader {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut block = vec![0; BLOCK];
+        let mut put = Put { bytes: &mut block };
+        put.bytes(0, b"VXSV");
+        put.u16(4, VERSION);
+        put.u64(8, self.tag);
+        put.u64(16, self.len);
+        put.u32(24, self.crc);
+        sealed_block(&mut block);
+        block
+    }
+
+    pub fn decode(block: &[u8]) -> Result<Self, FormatError> {
+        opened_block(block, b"VXSV")?;
+        let get = Get { bytes: block };
+        Ok(Self {
+            tag: get.u64(8)?,
+            len: get.u64(16)?,
+            crc: get.u32(24)?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -15,6 +15,7 @@ message AnyLayer {
   oneof kind {
     string disk = 1;
     string memory = 2;
+    string state = 3;
   }
 }
 
@@ -79,12 +80,17 @@ message AskLayer {
   string layer = 1;
 }
 
+message AskState {
+  string point = 1;
+}
+
 message Asked {
   uint64 question = 1;
   oneof ask {
     AskVolume volume = 2;
     AskSegment segment = 3;
     AskLayer layer = 4;
+    AskState state = 5;
   }
 }
 
@@ -106,6 +112,23 @@ message TellFrozen {
   string live = 2;
 }
 
+message TellWarm {
+  string volume = 1;
+}
+
+message TellKept {
+  string point = 1;
+}
+
+message TellFetched {
+  string point = 1;
+  bytes state = 2;
+}
+
+message TellDropped {
+  string volume = 1;
+}
+
 message TellFailed {
   Ordered order = 1;
   string why = 2;
@@ -118,6 +141,10 @@ message Told {
     TellHere here = 3;
     TellFrozen frozen = 4;
     TellFailed failed = 5;
+    TellWarm warm = 6;
+    TellKept kept = 7;
+    TellFetched fetched = 8;
+    TellDropped dropped = 9;
   }
 }
 
@@ -139,6 +166,15 @@ message NoSuchLayer {
   string layer = 1;
 }
 
+message StateAnswer {
+  string point = 1;
+  repeated Segment segments = 2;
+}
+
+message NoSuchPoint {
+  string point = 1;
+}
+
 message Answered {
   uint64 question = 1;
   oneof to {
@@ -148,6 +184,8 @@ message Answered {
     PoolFull none = 5;
     LayerAnswer layer = 6;
     NoSuchLayer missing_layer = 7;
+    StateAnswer state = 8;
+    NoSuchPoint missing_point = 9;
   }
 }
 
@@ -168,12 +206,28 @@ message OrderBring {
   repeated string layers = 1;
 }
 
+message OrderKeep {
+  string point = 1;
+  bytes state = 2;
+}
+
+message OrderFetch {
+  string point = 1;
+}
+
+message OrderDrop {
+  string volume = 1;
+}
+
 message Ordered {
   oneof order {
     OrderWarm warm = 1;
     OrderFreeze freeze = 2;
     OrderSave save = 3;
     OrderBring bring = 4;
+    OrderKeep keep = 5;
+    OrderFetch fetch = 6;
+    OrderDrop drop = 7;
   }
 }
 

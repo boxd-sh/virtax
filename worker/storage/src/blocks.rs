@@ -221,6 +221,14 @@ impl Blocks {
         }
     }
 
+    pub fn let_go(&self, volume: &VolumeName) {
+        let attachment = locked(&self.inner.attached).remove(volume);
+        if let Some(attachment) = attachment {
+            tracing::info!(%volume, pid = %attachment.pid, "the volume is dropped while a vmm has it; it is no longer served");
+            attachment.end();
+        }
+    }
+
     async fn attach(&self, pid: Pid, volume: VolumeName) -> Result<(), Refused> {
         let engine = self.inner.engine.clone();
         let warming = volume.clone();

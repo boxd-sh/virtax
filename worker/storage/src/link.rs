@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -9,8 +9,8 @@ use virtax_host_module::MemoryLayerName;
 use virtax_machine::VolumeName;
 
 use crate::engine::{
-    AnyLayer, Asking, Cluster, LayerName, NoSuchLayer, NoSuchVolume, PoolFull, Segment, Told,
-    Volume,
+    AnyLayer, Asking, Cluster, LayerName, NoSuchLayer, NoSuchPoint, NoSuchVolume, PointId,
+    PoolFull, Segment, Told, Volume,
 };
 use crate::orders::Orders;
 use crate::wire;
@@ -20,8 +20,17 @@ struct Waiting {
     answer: SyncSender<crate::answered::To>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Served {
+    Warm,
+    Dropped,
+}
+
 #[derive(Default)]
 struct Said {
+    served: BTreeMap<VolumeName, Served>,
+    kept: BTreeSet<PointId>,
+    fetched: BTreeMap<PointId, Vec<u8>>,
     frozen: BTreeMap<VolumeName, LayerName>,
     pushed: BTreeMap<LayerName, u64>,
     whole: HashSet<AnyLayer>,
@@ -32,6 +41,18 @@ struct Said {
 impl Said {
     fn remember(&mut self, told: &Told) {
         match told {
+            Told::Warm(volume) => {
+                self.served.insert(volume.clone(), Served::Warm);
+            }
+            Told::Dropped(volume) => {
+                self.served.insert(volume.clone(), Served::Dropped);
+            }
+            Told::Kept(point) => {
+                self.kept.insert(point.clone());
+            }
+            Told::Fetched { point, state } => {
+                self.fetched.insert(point.clone(), state.clone());
+            }
             Told::Frozen { volume, live } => {
                 self.frozen.insert(volume.clone(), live.clone());
             }
@@ -59,13 +80,25 @@ impl Said {
         });
         let whole = self.whole.iter().cloned().map(Told::Whole);
         let here = self.here.iter().cloned().map(Told::Here);
+        let served = self.served.iter().map(|(volume, served)| match served {
+            Served::Warm => Told::Warm(volume.clone()),
+            Served::Dropped => Told::Dropped(volume.clone()),
+        });
+        let kept = self.kept.iter().cloned().map(Told::Kept);
+        let fetched = self.fetched.iter().map(|(point, state)| Told::Fetched {
+            point: point.clone(),
+            state: state.clone(),
+        });
         let failed = self.failed.iter().cloned().map(|failed| crate::Told {
             told: Some(crate::told::Told::Failed(failed)),
         });
-        frozen
+        served
+            .chain(frozen)
             .chain(pushed)
             .chain(whole)
             .chain(here)
+            .chain(kept)
+            .chain(fetched)
             .map(|told| wire::told(&told))
             .chain(failed)
     }
@@ -174,6 +207,11 @@ impl Link {
         }
     }
 
+    pub fn unanswerable(&self) -> bool {
+        let state = self.state();
+        state.stopped || (state.talk.is_none() && !state.waiting.is_empty())
+    }
+
     pub fn stop(&self) {
         let mut state = self.state();
         state.stopped = true;
@@ -265,6 +303,15 @@ impl Cluster for Link {
                 layer: layer.as_str().to_owned(),
             }),
             wire::layer_answer,
+        )
+    }
+
+    fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
+        self.ask_until_read(
+            crate::asked::Ask::State(crate::AskState {
+                point: point.as_str().to_owned(),
+            }),
+            wire::state_answer,
         )
     }
 

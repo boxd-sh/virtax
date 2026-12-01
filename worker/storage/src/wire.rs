@@ -2,8 +2,8 @@ use virtax_host_module::MemoryLayerName;
 use virtax_machine::VolumeName;
 
 use crate::engine::{
-    AnyLayer, Chain, LayerName, NoSuchLayer, NoSuchVolume, NodeName, PoolFull, PoolName, Segment,
-    Told, Use, Volume,
+    AnyLayer, Chain, LayerName, NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PointId,
+    PoolFull, PoolName, Segment, Told, Use, Volume,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -31,6 +31,13 @@ pub fn layer_name(name: String) -> Result<LayerName, Unreadable> {
     }
 }
 
+pub fn point_id(name: String) -> Result<PointId, Unreadable> {
+    match name.is_empty() {
+        true => Err(Unreadable("a point without an id")),
+        false => Ok(PointId::from(name)),
+    }
+}
+
 pub fn memory_layer_name(name: String) -> Result<MemoryLayerName, Unreadable> {
     MemoryLayerName::try_from(name).map_err(|_| Unreadable("a layer of memory with a bad name"))
 }
@@ -39,7 +46,10 @@ fn any_layer(layer: Option<crate::AnyLayer>) -> Result<AnyLayer, Unreadable> {
     match layer.and_then(|layer| layer.kind) {
         Some(crate::any_layer::Kind::Disk(name)) => layer_name(name).map(AnyLayer::Disk),
         Some(crate::any_layer::Kind::Memory(name)) => memory_layer_name(name).map(AnyLayer::Memory),
-        None => Err(Unreadable("a layer that is neither a disk's nor memory")),
+        Some(crate::any_layer::Kind::State(point)) => point_id(point).map(AnyLayer::State),
+        None => Err(Unreadable(
+            "a layer that is neither a disk's, memory nor a point's state",
+        )),
     }
 }
 
@@ -48,6 +58,7 @@ pub fn any_layer_out(layer: &AnyLayer) -> crate::AnyLayer {
         kind: Some(match layer {
             AnyLayer::Disk(name) => crate::any_layer::Kind::Disk(name.as_str().to_owned()),
             AnyLayer::Memory(name) => crate::any_layer::Kind::Memory(name.as_str().to_owned()),
+            AnyLayer::State(point) => crate::any_layer::Kind::State(point.as_str().to_owned()),
         }),
     }
 }
@@ -109,6 +120,7 @@ pub enum Kind {
     Volume,
     Segment,
     Layer,
+    State,
 }
 
 pub fn asked_kind(ask: &crate::asked::Ask) -> Kind {
@@ -116,6 +128,7 @@ pub fn asked_kind(ask: &crate::asked::Ask) -> Kind {
         crate::asked::Ask::Volume(_) => Kind::Volume,
         crate::asked::Ask::Segment(_) => Kind::Segment,
         crate::asked::Ask::Layer(_) => Kind::Layer,
+        crate::asked::Ask::State(_) => Kind::State,
     }
 }
 
@@ -124,6 +137,7 @@ pub fn answered_kind(to: &crate::answered::To) -> Kind {
         crate::answered::To::Volume(_) | crate::answered::To::Missing(_) => Kind::Volume,
         crate::answered::To::Segment(_) | crate::answered::To::None(_) => Kind::Segment,
         crate::answered::To::Layer(_) | crate::answered::To::MissingLayer(_) => Kind::Layer,
+        crate::answered::To::State(_) | crate::answered::To::MissingPoint(_) => Kind::State,
     }
 }
 
@@ -170,9 +184,34 @@ pub fn layer_answer(
     }
 }
 
+pub fn state_answer(
+    to: crate::answered::To,
+) -> Result<Result<Vec<Segment>, NoSuchPoint>, Unreadable> {
+    match to {
+        crate::answered::To::State(answer) => Ok(Ok(segments(answer.segments)?)),
+        crate::answered::To::MissingPoint(missing) => Ok(Err(NoSuchPoint {
+            point: point_id(missing.point)?,
+        })),
+        _ => Err(Unreadable("not an answer about a point's state")),
+    }
+}
+
 pub fn told(told: &Told) -> crate::Told {
     crate::Told {
         told: Some(match told {
+            Told::Warm(volume) => crate::told::Told::Warm(crate::TellWarm {
+                volume: volume.as_str().to_owned(),
+            }),
+            Told::Kept(point) => crate::told::Told::Kept(crate::TellKept {
+                point: point.as_str().to_owned(),
+            }),
+            Told::Fetched { point, state } => crate::told::Told::Fetched(crate::TellFetched {
+                point: point.as_str().to_owned(),
+                state: state.clone(),
+            }),
+            Told::Dropped(volume) => crate::told::Told::Dropped(crate::TellDropped {
+                volume: volume.as_str().to_owned(),
+            }),
             Told::Frozen { volume, live } => crate::told::Told::Frozen(crate::TellFrozen {
                 volume: volume.as_str().to_owned(),
                 live: live.as_str().to_owned(),
@@ -197,6 +236,9 @@ pub enum Order {
     Freeze { volume: VolumeName, live: LayerName },
     Save(MemoryLayerName),
     Bring(Vec<MemoryLayerName>),
+    Keep { point: PointId, state: Vec<u8> },
+    Fetch(PointId),
+    Drop(VolumeName),
 }
 
 pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
@@ -213,6 +255,12 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
             .map(memory_layer_name)
             .collect::<Result<_, _>>()
             .map(Order::Bring),
+        Some(crate::ordered::Order::Keep(keep)) => Ok(Order::Keep {
+            point: point_id(keep.point)?,
+            state: keep.state,
+        }),
+        Some(crate::ordered::Order::Fetch(fetch)) => point_id(fetch.point).map(Order::Fetch),
+        Some(crate::ordered::Order::Drop(drop)) => volume_name(drop.volume).map(Order::Drop),
         None => Err(Unreadable("an order of no kind")),
     }
 }

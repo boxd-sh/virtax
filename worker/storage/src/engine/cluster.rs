@@ -40,12 +40,13 @@ macro_rules! name {
     )*};
 }
 
-name!(LayerName, NodeName, PoolName);
+name!(LayerName, NodeName, PoolName, PointId);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AnyLayer {
     Disk(LayerName),
     Memory(MemoryLayerName),
+    State(PointId),
 }
 
 impl AnyLayer {
@@ -53,6 +54,7 @@ impl AnyLayer {
         match self {
             AnyLayer::Disk(layer) => layer.as_str(),
             AnyLayer::Memory(layer) => layer.as_str(),
+            AnyLayer::State(point) => point.as_str(),
         }
     }
 }
@@ -62,6 +64,7 @@ impl fmt::Display for AnyLayer {
         match self {
             AnyLayer::Disk(layer) => write!(f, "disk layer {layer}"),
             AnyLayer::Memory(layer) => write!(f, "memory layer {layer}"),
+            AnyLayer::State(point) => write!(f, "the state of point {point}"),
         }
     }
 }
@@ -105,10 +108,14 @@ impl Segment {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Told {
+    Warm(VolumeName),
     Frozen { volume: VolumeName, live: LayerName },
     Pushed { layer: LayerName, through: u64 },
     Whole(AnyLayer),
     Here(MemoryLayerName),
+    Kept(PointId),
+    Fetched { point: PointId, state: Vec<u8> },
+    Dropped(VolumeName),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -128,6 +135,12 @@ pub struct NoSuchLayer {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("no such point {point}")]
+pub struct NoSuchPoint {
+    pub point: PointId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Asking<E> {
     #[error(transparent)]
     No(E),
@@ -139,5 +152,6 @@ pub trait Cluster: Send + Sync {
     fn volume(&self, volume: &VolumeName) -> Result<(Volume, Vec<Segment>), Asking<NoSuchVolume>>;
     fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>>;
     fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>>;
+    fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>>;
     fn tell(&self, told: Told);
 }

@@ -74,9 +74,12 @@ impl FakeCluster {
     }
 
     fn heard(&self, told: &told::Told) {
-        let told::Told::Whole(virtax_storage::TellWhole { layer: Some(whole) }) = told else {
-            return;
+        let whole = match told {
+            told::Told::Whole(virtax_storage::TellWhole { layer: Some(whole) }) => whole.clone(),
+            told::Told::Kept(virtax_storage::TellKept { point }) => state(point),
+            _ => return,
         };
+        let whole = &whole;
         for segment in &mut self.0.lock().expect("the record is there").held {
             if let Some(segment::Use::Held(held)) = &segment.r#use
                 && held.layer.as_ref() == Some(whole)
@@ -137,6 +140,10 @@ impl FakeCluster {
             asked::Ask::Layer(virtax_storage::AskLayer { layer }) => {
                 let segments = self.holding(&memory(&layer));
                 answered::To::Layer(LayerAnswer { layer, segments })
+            }
+            asked::Ask::State(virtax_storage::AskState { point }) => {
+                let segments = self.holding(&state(&point));
+                answered::To::State(virtax_storage::StateAnswer { point, segments })
             }
         }
     }
@@ -390,6 +397,12 @@ fn memory(name: &str) -> AnyLayer {
     }
 }
 
+fn state(point: &str) -> AnyLayer {
+    AnyLayer {
+        kind: Some(any_layer::Kind::State(point.to_owned())),
+    }
+}
+
 fn free_segment() -> Segment {
     Segment {
         on: "scratch".to_owned(),
@@ -519,6 +532,10 @@ async fn a_freeze_is_told_frozen_and_what_was_told_is_told_again_on_a_new_link()
         volume: "disk-c".to_owned(),
     }));
     worker.answer_volume("disk-c", 1 << 20).await;
+    let warm = told::Told::Warm(virtax_storage::TellWarm {
+        volume: "disk-c".to_owned(),
+    });
+    assert_eq!(worker.told().await, warm);
     worker.order(ordered::Order::Freeze(virtax_storage::OrderFreeze {
         volume: "disk-c".to_owned(),
         live: "disk-c-live-2".to_owned(),
@@ -531,6 +548,7 @@ async fn a_freeze_is_told_frozen_and_what_was_told_is_told_again_on_a_new_link()
     drop(worker);
 
     let mut again = server.talk().await;
+    assert_eq!(again.told().await, warm);
     assert_eq!(again.told().await, frozen);
     drop(again);
     server.stop().await;
@@ -585,6 +603,117 @@ async fn a_saved_layer_of_memory_is_told_whole_and_a_brought_one_is_handed_in_an
         assert!(kept.brought == pages);
     }
     drop(worker);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_kept_state_is_told_kept_and_another_worker_fetches_it_from_the_pool() {
+    let server = Server::start().await;
+    let saved: Vec<u8> = (0..50_000).map(|byte| (byte % 253) as u8).collect();
+    let mut worker = server.talk().await;
+    worker.order(ordered::Order::Keep(virtax_storage::OrderKeep {
+        point: "p1".to_owned(),
+        state: saved.clone(),
+    }));
+    assert_eq!(
+        worker.told().await,
+        told::Told::Kept(virtax_storage::TellKept {
+            point: "p1".to_owned(),
+        })
+    );
+    assert_eq!(worker.cluster.holding(&state("p1")).len(), 1);
+
+    let pools = format!(
+        "[pools.scratch]\nfile = \"{}\"\nsize = {POOL}\n",
+        server.directory.path().join("pool").display()
+    );
+    let fake = FakeModule::default();
+    let other = Server::start_with(fake.clone(), Arc::new(fake), Some(pools)).await;
+    let mut elsewhere = other.talk().await;
+    elsewhere.cluster = worker.cluster.clone();
+    elsewhere.order(ordered::Order::Fetch(virtax_storage::OrderFetch {
+        point: "p1".to_owned(),
+    }));
+    let fetched = told::Told::Fetched(virtax_storage::TellFetched {
+        point: "p1".to_owned(),
+        state: saved,
+    });
+    assert_eq!(elsewhere.told().await, fetched);
+    elsewhere.order(ordered::Order::Fetch(virtax_storage::OrderFetch {
+        point: "p2".to_owned(),
+    }));
+    let told::Told::Failed(failed) = elsewhere.told().await else {
+        panic!("a point with no state in the pool is told failed");
+    };
+    assert!(matches!(
+        failed.order.and_then(|order| order.order),
+        Some(ordered::Order::Fetch(virtax_storage::OrderFetch { point })) if point == "p2"
+    ));
+    drop(elsewhere);
+    let mut again = other.talk().await;
+    assert_eq!(again.told().await, fetched);
+    drop(again);
+    other.stop().await;
+    drop(worker);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_dropped_volume_is_no_longer_served_and_is_told_dropped() {
+    let server = Server::start().await;
+    let mut worker = server.talk().await;
+    worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
+        volume: "disk-d".to_owned(),
+    }));
+    worker.answer_volume("disk-d", 1 << 20).await;
+    assert!(matches!(worker.told().await, told::Told::Warm(_)));
+    server
+        .storage()
+        .attach(AttachRequest {
+            volume: "disk-d".to_owned(),
+        })
+        .await
+        .unwrap();
+    let socket = virtax_storage::vhost_socket(&server.blocks(), &"disk-d".into());
+    assert!(socket.exists());
+
+    worker.order(ordered::Order::Drop(virtax_storage::OrderDrop {
+        volume: "disk-d".to_owned(),
+    }));
+    let dropped = told::Told::Dropped(virtax_storage::TellDropped {
+        volume: "disk-d".to_owned(),
+    });
+    assert_eq!(worker.told().await, dropped);
+    assert!(!socket.exists());
+    let refused = server
+        .storage()
+        .detach(DetachRequest {
+            volume: "disk-d".to_owned(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::NotFound);
+    drop(worker);
+
+    let mut again = server.talk().await;
+    assert_eq!(again.told().await, dropped);
+    again.order(ordered::Order::Drop(virtax_storage::OrderDrop {
+        volume: "never-here".to_owned(),
+    }));
+    let asked = again.asked().await;
+    again.answer(
+        asked.question,
+        answered::To::Missing(virtax_storage::NoSuchVolume {
+            volume: "never-here".to_owned(),
+        }),
+    );
+    assert_eq!(
+        again.told().await,
+        told::Told::Dropped(virtax_storage::TellDropped {
+            volume: "never-here".to_owned(),
+        })
+    );
+    drop(again);
     server.stop().await;
 }
 

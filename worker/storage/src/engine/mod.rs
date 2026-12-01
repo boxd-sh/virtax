@@ -10,6 +10,7 @@ mod memory;
 mod place;
 mod pool;
 mod shared;
+mod state;
 mod store;
 
 use std::collections::HashMap;
@@ -18,8 +19,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use cluster::{
-    AnyLayer, Asking, Chain, Cluster, LayerName, MemoryLayerName, NoSuchLayer, NoSuchVolume,
-    NodeName, PoolFull, PoolName, Segment, Told, Use, Volume, VolumeName,
+    AnyLayer, Asking, Chain, Cluster, LayerName, MemoryLayerName, NoSuchLayer, NoSuchPoint,
+    NoSuchVolume, NodeName, PointId, PoolFull, PoolName, Segment, Told, Use, Volume, VolumeName,
 };
 pub use disk::{Chunks, Disk};
 pub use engine::Engine;
@@ -46,6 +47,8 @@ pub enum EngineError {
     NoSuchVolume(#[from] NoSuchVolume),
     #[error(transparent)]
     NoSuchLayer(#[from] NoSuchLayer),
+    #[error(transparent)]
+    NoSuchPoint(#[from] NoSuchPoint),
     #[error(transparent)]
     PoolFull(#[from] PoolFull),
     #[error("the worker did not answer: {0}")]

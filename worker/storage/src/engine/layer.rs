@@ -34,6 +34,7 @@ pub struct Log {
     pub dirty: BTreeSet<u32>,
     pub pushed: u64,
     pub failure: Option<String>,
+    pub dropped: bool,
 }
 
 pub struct Layer {
@@ -280,6 +281,11 @@ impl Layer {
         self.changed.notify_all();
     }
 
+    pub fn dropped(&self) {
+        self.log().dropped = true;
+        self.changed.notify_all();
+    }
+
     pub fn settled(&self, until: Instant) -> bool {
         let mut log = self.log();
         loop {
@@ -299,6 +305,15 @@ impl Layer {
                 Ok((log, _)) => log,
                 Err(poisoned) => poisoned.into_inner().0,
             };
+        }
+    }
+
+    pub fn in_the_pool(&self) -> bool {
+        let log = self.log();
+        match log.phase {
+            Phase::Live => log.pushed >= log.end,
+            Phase::Sealing | Phase::Sealed => false,
+            Phase::Whole => true,
         }
     }
 
@@ -415,6 +430,9 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                 }
                 if log.phase == Phase::Sealed {
                     break None;
+                }
+                if log.dropped {
+                    return;
                 }
                 log = match layer.changed.wait_timeout(log, Duration::from_secs(1)) {
                     Ok((log, _)) => log,

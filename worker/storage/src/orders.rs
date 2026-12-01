@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use virtax_host_module::MemoryLayerName;
 use virtax_machine::VolumeName;
 
-use crate::engine::{Engine, EngineError, LayerName, Told};
+use crate::blocks::Blocks;
+use crate::engine::{Engine, EngineError, LayerName, PointId, Told};
 use crate::link::Link;
 use crate::memory::Module;
 use crate::wire::Order;
@@ -13,6 +14,7 @@ use crate::wire::Order;
 enum Subject {
     Volume(VolumeName),
     Memory(MemoryLayerName),
+    Point(PointId),
 }
 
 #[derive(Debug, Clone)]
@@ -21,13 +23,19 @@ enum Job {
     Freeze { volume: VolumeName, live: LayerName },
     Save(MemoryLayerName),
     Bring(MemoryLayerName),
+    Keep { point: PointId, state: Vec<u8> },
+    Fetch(PointId),
+    Drop(VolumeName),
 }
 
 impl Job {
     fn subject(&self) -> Subject {
         match self {
-            Self::Warm(volume) | Self::Freeze { volume, .. } => Subject::Volume(volume.clone()),
+            Self::Warm(volume) | Self::Freeze { volume, .. } | Self::Drop(volume) => {
+                Subject::Volume(volume.clone())
+            }
             Self::Save(layer) | Self::Bring(layer) => Subject::Memory(layer.clone()),
+            Self::Keep { point, .. } | Self::Fetch(point) => Subject::Point(point.clone()),
         }
     }
 
@@ -49,6 +57,16 @@ impl Job {
                 Self::Bring(layer) => crate::ordered::Order::Bring(crate::OrderBring {
                     layers: vec![layer.as_str().to_owned()],
                 }),
+                Self::Keep { point, state } => crate::ordered::Order::Keep(crate::OrderKeep {
+                    point: point.as_str().to_owned(),
+                    state: state.clone(),
+                }),
+                Self::Fetch(point) => crate::ordered::Order::Fetch(crate::OrderFetch {
+                    point: point.as_str().to_owned(),
+                }),
+                Self::Drop(volume) => crate::ordered::Order::Drop(crate::OrderDrop {
+                    volume: volume.as_str().to_owned(),
+                }),
             }),
         }
     }
@@ -66,15 +84,22 @@ pub struct Orders {
     engine: Arc<Engine>,
     link: Arc<Link>,
     module: Arc<dyn Module>,
+    blocks: Arc<Blocks>,
     queues: Mutex<HashMap<Subject, VecDeque<Job>>>,
 }
 
 impl Orders {
-    pub fn new(engine: Arc<Engine>, link: Arc<Link>, module: Arc<dyn Module>) -> Arc<Self> {
+    pub fn new(
+        engine: Arc<Engine>,
+        link: Arc<Link>,
+        module: Arc<dyn Module>,
+        blocks: Arc<Blocks>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             engine,
             link,
             module,
+            blocks,
             queues: Mutex::new(HashMap::new()),
         })
     }
@@ -90,6 +115,9 @@ impl Orders {
             Order::Freeze { volume, live } => vec![Job::Freeze { volume, live }],
             Order::Save(layer) => vec![Job::Save(layer)],
             Order::Bring(layers) => layers.into_iter().map(Job::Bring).collect(),
+            Order::Keep { point, state } => vec![Job::Keep { point, state }],
+            Order::Fetch(point) => vec![Job::Fetch(point)],
+            Order::Drop(volume) => vec![Job::Drop(volume)],
         };
         for job in jobs {
             self.queue(job);
@@ -141,6 +169,17 @@ impl Orders {
         match job {
             Job::Warm(volume) => {
                 self.engine.warm(volume)?;
+                self.link.tell(Told::Warm(volume.clone()));
+            }
+            Job::Keep { point, state } => {
+                self.engine.keep_state(point, state)?;
+            }
+            Job::Fetch(point) => {
+                self.engine.fetch_state(point)?;
+            }
+            Job::Drop(volume) => {
+                self.blocks.let_go(volume);
+                self.engine.drop_volume(volume)?;
             }
             Job::Freeze { volume, live } => {
                 self.engine.freeze(volume, live.clone())?;

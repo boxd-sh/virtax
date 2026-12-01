@@ -314,10 +314,6 @@ impl Disk {
     }
 
     pub fn flush(&self) -> Result<(), DiskError> {
-        let chain = self.chain();
-        for layer in chain.top_down() {
-            layer.sync()?;
-        }
         Ok(())
     }
 

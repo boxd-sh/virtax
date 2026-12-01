@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use virtax_machine::Bytes;
 use virtax_storage::engine::{
     AnyLayer, Asking, Chain, Cluster, Disk, DiskError, Engine, EngineConfig, EngineError, FilePool,
-    LayerName, MemoryLayerName, NoSuchLayer, NoSuchVolume, NodeName, PageSink, PageSource, Pages,
-    PoolFull, PoolIo, PoolName, Segment, Told, Use, Volume, VolumeName,
+    LayerName, MemoryLayerName, NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PageSink,
+    PageSource, Pages, PointId, PoolFull, PoolIo, PoolName, Segment, Told, Use, Volume, VolumeName,
 };
 
 const MIB: u64 = 1 << 20;
@@ -147,9 +147,25 @@ impl Cluster for View {
         Ok(segments)
     }
 
+    fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
+        let state = self.record.state.lock().expect("record");
+        let wanted = AnyLayer::State(point.clone());
+        Ok(state
+            .segments
+            .iter()
+            .filter(|segment| segment.layer() == Some(&wanted))
+            .cloned()
+            .collect())
+    }
+
     fn tell(&self, told: Told) {
         let mut state = self.record.state.lock().expect("record");
-        if let Told::Whole(layer) = &told {
+        let sealing = match &told {
+            Told::Whole(layer) => Some(layer.clone()),
+            Told::Kept(point) => Some(AnyLayer::State(point.clone())),
+            _ => None,
+        };
+        if let Some(layer) = &sealing {
             for segment in &mut state.segments {
                 if segment.layer() == Some(layer) {
                     segment.usage = Use::Sealed {
@@ -749,6 +765,116 @@ fn a_live_layer_opens_on_another_worker_from_the_pool() {
             .warm(&VolumeName::from("copy"))
             .expect("warm the copy"),
     );
+}
+
+#[test]
+fn a_flush_is_answered_while_nothing_has_reached_the_pool() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let pool = Arc::new(FilePool::create(&dir.path().join("pool"), 64 * MIB, 512).expect("a pool"));
+    let record = Record::range("pool-a", 0, 0, 4 * MIB);
+    record.put("v", 8 * MIB, &[], Some("v-0"), None);
+    let engine = Engine::new(EngineConfig {
+        node: NodeName::from("worker-0"),
+        local: dir.path().join("worker-0"),
+        pools: HashMap::from([(PoolName::from("pool-a"), pool as Arc<dyn PoolIo>)]),
+        chunk: 2 * MIB,
+        segment: 4 * MIB,
+        cluster: record.view("worker-0"),
+    })
+    .expect("an engine");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(8 * MIB);
+    scribble(&mut model, &disk, 41, 100);
+    let started = Instant::now();
+    disk.flush().expect("a flush");
+    assert!(started.elapsed() < Duration::from_millis(100));
+    model.check(&disk);
+    assert!(
+        !record
+            .told()
+            .iter()
+            .any(|told| matches!(told, Told::Pushed { .. }))
+    );
+    assert!(!engine.settle(Duration::from_millis(200)));
+}
+
+#[test]
+fn a_dropped_volume_is_pushed_and_given_up_and_warms_again_from_the_pool() {
+    let place = Place::small();
+    let size = 16 * MIB;
+    let volume = VolumeName::from("v");
+    place.record.put("v", size, &[], Some("v-0"), None);
+    place.record.put("w", size, &[], Some("w-0"), None);
+    let mut model = Model::new(size);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm");
+    engine.warm(&VolumeName::from("w")).expect("warm another");
+    scribble(&mut model, &disk, 51, 300);
+    engine
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("freeze");
+    place.record.put("v", size, &["v-0"], Some("v-1"), None);
+    scribble(&mut model, &disk, 52, 300);
+    let layers = place.dir.path().join("worker-0").join("layers");
+    assert!(layers.join("v-0").exists() && layers.join("v-1").exists());
+
+    engine.drop_volume(&volume).expect("drop");
+    assert_eq!(
+        place.record.told().last(),
+        Some(&Told::Dropped(volume.clone()))
+    );
+    assert!(place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))));
+    assert!(engine.disk(&volume).is_none());
+    assert!(!layers.join("v-0").exists() && !layers.join("v-1").exists());
+    assert!(layers.join("w-0").exists());
+    assert!(engine.settle(Duration::from_secs(1)));
+
+    engine.drop_volume(&volume).expect("drop again");
+    assert_eq!(
+        place.record.told().last(),
+        Some(&Told::Dropped(volume.clone()))
+    );
+    engine
+        .drop_volume(&VolumeName::from("nothing"))
+        .expect("drop what is not there");
+
+    model.check(&engine.warm(&volume).expect("warm again on this worker"));
+    engine.drop_volume(&volume).expect("drop");
+    place
+        .record
+        .put("v", size, &["v-0"], Some("v-1"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    model.check(&other.warm(&volume).expect("warm on another worker"));
+}
+
+#[test]
+fn a_kept_state_is_fetched_whole_on_another_worker_and_kept_only_once() {
+    let place = Place::small();
+    let point = PointId::from("p1");
+    let state = pattern(61, 9 * MIB as usize + 77);
+    let engine = place.worker("worker-0");
+    engine.keep_state(&point, &state).expect("keep");
+    assert!(place.record.told().contains(&Told::Kept(point.clone())));
+    assert_eq!(place.record.sealed(&AnyLayer::State(point.clone())), 3);
+    engine
+        .keep_state(&point, &state)
+        .expect("keep the same again");
+    assert_eq!(place.record.sealed(&AnyLayer::State(point.clone())), 3);
+    assert!(matches!(
+        engine.keep_state(&point, b"another"),
+        Err(EngineError::Invalid(_))
+    ));
+
+    let other = place.worker("worker-1");
+    assert_eq!(other.fetch_state(&point).expect("fetch"), state);
+    assert!(place.record.told().contains(&Told::Fetched {
+        point: point.clone(),
+        state: state.clone(),
+    }));
+    assert!(matches!(
+        other.fetch_state(&PointId::from("p2")),
+        Err(EngineError::NotWhole(_))
+    ));
 }
 
 struct Source {

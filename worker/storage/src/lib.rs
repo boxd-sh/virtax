@@ -10,6 +10,7 @@ mod wire;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
@@ -37,6 +38,19 @@ fn vhost_directory(blocks: &Path) -> PathBuf {
         .map_or_else(|| PathBuf::from("vhost"), |parent| parent.join("vhost"))
 }
 
+const LAST_PUSH: Duration = Duration::from_secs(60);
+
+fn push_before_stopping(engine: &engine::Engine, link: &link::Link) {
+    let started = Instant::now();
+    while !engine.settle(Duration::from_secs(1)) {
+        if started.elapsed() > LAST_PUSH || link.unanswerable() {
+            tracing::warn!(left = ?engine.left_to_push(), "stopping with layers not yet in the pool; they are on this worker's disk and are pushed when their volume is warm here again");
+            return;
+        }
+    }
+    tracing::info!(took = ?started.elapsed(), "everything written is in the pool");
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
@@ -62,17 +76,26 @@ pub async fn serve(
         segment: engine::SEGMENT,
         cluster: link.clone(),
     })?;
-    let orders = orders::Orders::new(engine.clone(), link.clone(), module);
     let blocks = Arc::new(blocks::Blocks::new(
         engine.clone(),
         vhost_directory(&sockets.blocks),
         config.queues.get(),
     ));
+    let orders = orders::Orders::new(engine.clone(), link.clone(), module, blocks.clone());
     let ending = tokio::spawn({
         let link = link.clone();
         let stop = stop.clone();
+        let blocks = blocks.clone();
+        let engine = engine.clone();
         async move {
             stop.cancelled().await;
+            let waiting = link.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                blocks.stop();
+                engine.write_out();
+                push_before_stopping(&engine, &waiting);
+            })
+            .await;
             link.stop();
         }
     });
@@ -93,8 +116,13 @@ pub async fn serve(
             stop,
         ),
     );
+    match &served {
+        Ok(_) => {
+            let _ = ending.await;
+        }
+        Err(_) => ending.abort(),
+    }
     link.stop();
-    ending.abort();
     let stopping = blocks.clone();
     let _ = tokio::task::spawn_blocking(move || {
         stopping.stop();
