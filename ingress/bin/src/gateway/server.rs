@@ -31,13 +31,20 @@ pub struct Signed {
     pub init: Init,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resting {
+    Stopped,
+    Paused,
+    Hibernated,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ended {
     GatewayGone,
     PointsElsewhere,
     KeyTaken,
     MachineGone(MachineId),
-    Machine(MachineId, Phase),
+    Machine(MachineId, Resting),
     NodeStopping,
 }
 
@@ -48,12 +55,13 @@ impl fmt::Display for Ended {
             Self::PointsElsewhere => f.write_str("the gateway points elsewhere now"),
             Self::KeyTaken => f.write_str("the key is no longer one of the gateway's keys"),
             Self::MachineGone(machine) => write!(f, "the machine {machine} is gone"),
-            Self::Machine(machine, Phase::Stopped) => write!(f, "the machine {machine} is stopped"),
-            Self::Machine(machine, Phase::Paused) => write!(f, "the machine {machine} is paused"),
-            Self::Machine(machine, Phase::Hibernated) => {
+            Self::Machine(machine, Resting::Stopped) => {
+                write!(f, "the machine {machine} is stopped")
+            }
+            Self::Machine(machine, Resting::Paused) => write!(f, "the machine {machine} is paused"),
+            Self::Machine(machine, Resting::Hibernated) => {
                 write!(f, "the machine {machine} is hibernated")
             }
-            Self::Machine(machine, Phase::Running) => write!(f, "the machine {machine} runs"),
             Self::NodeStopping => f.write_str("the ingress node is stopping"),
         }
     }
@@ -109,10 +117,13 @@ pub fn standing(view: &View, gateway: &GatewayId, signed: &Signed) -> Result<(),
     let machine = view
         .machine(&signed.machine)
         .ok_or_else(|| Ended::MachineGone(signed.machine.clone()))?;
-    match machine.phase {
-        Phase::Running => Ok(()),
-        phase => Err(Ended::Machine(signed.machine.clone(), phase)),
-    }
+    let resting = match machine.phase {
+        Phase::Running => return Ok(()),
+        Phase::Stopped => Resting::Stopped,
+        Phase::Paused => Resting::Paused,
+        Phase::Hibernated => Resting::Hibernated,
+    };
+    Err(Ended::Machine(signed.machine.clone(), resting))
 }
 
 pub async fn connection(
