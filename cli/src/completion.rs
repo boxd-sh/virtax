@@ -126,11 +126,7 @@ impl Line {
     }
 
     fn before(&self) -> impl Iterator<Item = &str> {
-        self.words
-            .iter()
-            .take(self.at)
-            .skip(1)
-            .map(String::as_str)
+        self.words.iter().take(self.at).skip(1).map(String::as_str)
     }
 
     fn after_rest(&self) -> bool {
@@ -349,10 +345,9 @@ fn lossy(typed: &OsStr) -> String {
 async fn connect() -> Option<Control> {
     let api = crate::api::api().ok()?;
     let proof = crate::api::proof(&api).ok()?;
-    let _ = proof;
-    virtax_client::Client::new(&api)
-        .ok()
-        .map(|client| client.reach())
+    let api: virtax_client::ApiName = api.parse().ok()?;
+    let proof: virtax_client::Proof = proof.parse().ok()?;
+    virtax_client::reach(&api, Some(proof)).await.ok()
 }
 
 fn ask<T>(question: impl AsyncFnOnce(&mut Control) -> Result<T, Failure>) -> Option<T> {
@@ -428,7 +423,13 @@ async fn list(thing: Thing, control: &mut Control) -> Result<Vec<Known>, Failure
                     .unwrap_or_default();
                 let phase = word(machine.phase().as_str_name(), "PHASE_");
                 let beside = vec![machine.name.clone(), kind, phase];
-                described_by(machine.id, machine.name, machine.labels, machine.tags, beside)
+                described_by(
+                    machine.id,
+                    machine.name,
+                    machine.labels,
+                    machine.tags,
+                    beside,
+                )
             })
             .collect(),
         Thing::Disk => control
@@ -464,7 +465,13 @@ async fn list(thing: Thing, control: &mut Control) -> Result<Vec<Known>, Failure
             .into_iter()
             .map(|network| {
                 let beside = vec![network.name.clone()];
-                described_by(network.id, network.name, network.labels, network.tags, beside)
+                described_by(
+                    network.id,
+                    network.name,
+                    network.labels,
+                    network.tags,
+                    beside,
+                )
             })
             .collect(),
         Thing::Port => control
@@ -491,7 +498,13 @@ async fn list(thing: Thing, control: &mut Control) -> Result<Vec<Known>, Failure
             .map(|gateway| {
                 let at = format!("{}:{}", gateway.address, gateway.port);
                 let beside = vec![at, gateway.name.clone()];
-                described_by(gateway.id, gateway.name, gateway.labels, gateway.tags, beside)
+                described_by(
+                    gateway.id,
+                    gateway.name,
+                    gateway.labels,
+                    gateway.tags,
+                    beside,
+                )
             })
             .collect(),
         Thing::Host => control
