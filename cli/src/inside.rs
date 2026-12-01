@@ -1,65 +1,37 @@
-#![expect(dead_code, reason = "the calls are wired once the control API lands")]
-
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use clap::Args;
 use nix::sys::termios::{self, SetArg, Termios};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use virtax_client::Link;
+use virtax_client::api::inside as api;
+use virtax_client::api::inside::inside_client::InsideClient;
+use virtax_cluster::proto::Placed;
 
 use crate::Ran;
 use crate::completion::{self, Thing};
 use crate::cx::Cx;
 use crate::failure::Failure;
+use crate::json;
 use crate::making;
+use crate::out::{Out, Status, View};
 use crate::words::{self, Inner, Services};
 
-pub fn unwired() -> Failure {
-    Failure::unavailable("not wired to the API yet")
-}
-
-#[derive(Args)]
-pub struct Exec {
-    #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
-    pub machine: String,
-    #[arg(help = "the command and its arguments; put -- before them when one starts with -")]
-    pub words: Vec<String>,
-    #[arg(long, value_parser = words::pair, help = "a variable for this command, NAME=VALUE, over the machine's own; give it once for each")]
-    pub env: Vec<(String, String)>,
-    #[arg(long, help = "the directory it runs in")]
-    pub cwd: Option<String>,
-    #[arg(long, help = "the user it runs as")]
-    pub user: Option<String>,
-    #[arg(long, value_parser = words::span, help = "kill it when it has not ended by then")]
-    pub timeout: Option<u64>,
-    #[arg(
-        long,
-        help = "give it no terminal; it has one whenever vx's standard input and standard output are both a terminal, unless this is given"
-    )]
-    pub no_terminal: bool,
-}
-
 pub const EXEC_FAILED: u8 = 125;
+pub const INTERRUPTED: u8 = 130;
+const CHUNK: usize = 64 * 1024;
 
-impl Exec {
-    pub async fn run(self, cx: &mut Cx) -> Ran {
-        match self.exec(cx).await {
-            Ok(code) => Ok(code),
-            Err(failure) => {
-                cx.out.problem(&failure);
-                Ok(EXEC_FAILED)
-            }
-        }
-    }
+pub fn lost() -> Failure {
+    Failure::unavailable("the connection to the machine was lost")
+}
 
-    async fn exec(self, cx: &mut Cx) -> Ran {
-        let terminal = (!self.no_terminal).then(window).flatten();
-        if self.words.is_empty() {
-            return Err(Failure::invalid("give the command to run"));
-        }
-        let _ = (terminal, cx);
-        Err(unwired())
-    }
+pub fn listen_for(kind: SignalKind) -> Result<Signal, Failure> {
+    signal(kind).map_err(|_| Failure::unavailable("vx cannot listen for signals"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,14 +57,13 @@ pub struct Raw {
 impl Raw {
     pub fn enter() -> Result<Self, Failure> {
         let stdin = std::io::stdin();
-        let saved = termios::tcgetattr(&stdin).map_err(|error| {
+        let unset = |error: nix::Error| {
             Failure::unavailable(format!("the terminal cannot be set: {error}"))
-        })?;
+        };
+        let saved = termios::tcgetattr(&stdin).map_err(unset)?;
         let mut raw = saved.clone();
         termios::cfmakeraw(&mut raw);
-        termios::tcsetattr(&stdin, SetArg::TCSANOW, &raw).map_err(|error| {
-            Failure::unavailable(format!("the terminal cannot be set: {error}"))
-        })?;
+        termios::tcsetattr(&stdin, SetArg::TCSANOW, &raw).map_err(unset)?;
         Ok(Self { saved })
     }
 }
@@ -107,7 +78,7 @@ pub fn stdin() -> mpsc::Receiver<Vec<u8>> {
     let (sender, receiver) = mpsc::channel(16);
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin();
-        let mut buffer = vec![0; 64 * 1024];
+        let mut buffer = vec![0; CHUNK];
         loop {
             match stdin.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
@@ -123,28 +94,182 @@ pub fn stdin() -> mpsc::Receiver<Vec<u8>> {
     receiver
 }
 
-pub const INTERRUPTED: u8 = 130;
+pub fn stderr(bytes: &[u8]) {
+    let mut stderr = std::io::stderr().lock();
+    let _ = stderr.write_all(bytes);
+    let _ = stderr.flush();
+}
 
 pub fn signalled(name: &str) -> u8 {
     let number = name
         .parse::<i32>()
         .ok()
         .or_else(|| {
-            let full = if name.starts_with("SIG") {
-                name.to_owned()
+            let upper = name.to_uppercase();
+            let full = if upper.starts_with("SIG") {
+                upper
             } else {
-                format!("SIG{}", name.to_uppercase())
+                format!("SIG{upper}")
             };
             full.parse::<nix::sys::signal::Signal>()
                 .ok()
                 .map(|signal| signal as i32)
         })
         .unwrap_or(0);
-    u8::try_from((128 + number).rem_euclid(256)).unwrap_or(u8::MAX)
+    exited(128 + number)
 }
 
 pub fn exited(code: i32) -> u8 {
     u8::try_from(code.rem_euclid(256)).unwrap_or(u8::MAX)
+}
+
+#[derive(Args)]
+pub struct Exec {
+    #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
+    pub machine: String,
+    #[arg(help = "the command and its arguments; put -- before them when one starts with -")]
+    pub words: Vec<String>,
+    #[arg(long, value_parser = words::pair, help = "a variable for this command, NAME=VALUE, over the machine's own; give it once for each")]
+    pub env: Vec<(String, String)>,
+    #[arg(long, help = "the directory it runs in")]
+    pub cwd: Option<String>,
+    #[arg(long, help = "the user it runs as")]
+    pub user: Option<String>,
+    #[arg(long, value_parser = words::span, help = "kill it when it has not ended by then")]
+    pub timeout: Option<u64>,
+    #[arg(
+        long,
+        help = "give it no terminal; it has one whenever vx's standard input and standard output are both a terminal, unless this is given"
+    )]
+    pub no_terminal: bool,
+}
+
+fn typed(typed: api::typed::Typed) -> api::ExecRequest {
+    api::ExecRequest {
+        request: Some(api::exec_request::Request::Typed(api::Typed {
+            typed: Some(typed),
+        })),
+    }
+}
+
+fn sent_signal(signal: api::Signal) -> api::ExecRequest {
+    typed(api::typed::Typed::Signal(signal.into()))
+}
+
+impl Exec {
+    pub async fn run(self, cx: &mut Cx) -> Ran {
+        match self.exec(cx).await {
+            Ok(code) => Ok(code),
+            Err(failure) => {
+                cx.out.problem(&failure);
+                Ok(EXEC_FAILED)
+            }
+        }
+    }
+
+    async fn exec(self, cx: &mut Cx) -> Ran {
+        let window = if self.no_terminal { None } else { window() };
+        if self.words.is_empty() {
+            return Err(Failure::invalid("give the command to run"));
+        }
+        let start = api::ExecRequest {
+            request: Some(api::exec_request::Request::Start(api::ExecStart {
+                machine: self.machine,
+                exec: Some(api::Exec {
+                    command: self.words,
+                    cwd: self.cwd,
+                    env: self.env.into_iter().collect(),
+                    user: self.user,
+                    terminal: window.map(|window| api::Terminal {
+                        columns: window.columns.into(),
+                        rows: window.rows.into(),
+                    }),
+                    timeout: self.timeout,
+                }),
+            })),
+        };
+        let (sender, receiver) = mpsc::channel(16);
+        sender.send(start).await.map_err(|_| lost())?;
+        let mut answers = cx
+            .control()
+            .await?
+            .inside
+            .exec(ReceiverStream::new(receiver))
+            .await?
+            .into_inner();
+        let mut interrupt = listen_for(SignalKind::interrupt())?;
+        let mut terminate = listen_for(SignalKind::terminate())?;
+        let mut hangup = listen_for(SignalKind::hangup())?;
+        let mut resized = listen_for(SignalKind::window_change())?;
+        let raw = window.map(|_| Raw::enter()).transpose()?;
+        let terminal = raw.is_some();
+        let mut keys = stdin();
+        let mut typing = true;
+        loop {
+            tokio::select! {
+                key = keys.recv(), if typing => {
+                    let sent = match key {
+                        Some(bytes) => typed(api::typed::Typed::Bytes(bytes)),
+                        None => {
+                            typing = false;
+                            typed(api::typed::Typed::End(true))
+                        }
+                    };
+                    let _ = sender.send(sent).await;
+                }
+                _ = interrupt.recv() => {
+                    if terminal {
+                        drop(raw);
+                        return Ok(INTERRUPTED);
+                    }
+                    let _ = sender.send(sent_signal(api::Signal::Int)).await;
+                }
+                _ = terminate.recv() => {
+                    if terminal {
+                        drop(raw);
+                        return Ok(signalled("TERM"));
+                    }
+                    let _ = sender.send(sent_signal(api::Signal::Term)).await;
+                }
+                _ = hangup.recv() => {
+                    if terminal {
+                        drop(raw);
+                        return Ok(signalled("HUP"));
+                    }
+                    let _ = sender.send(sent_signal(api::Signal::Hup)).await;
+                }
+                _ = resized.recv(), if terminal => {
+                    if let Some(now) = self::window() {
+                        let resize = api::Resize { columns: now.columns.into(), rows: now.rows.into() };
+                        let _ = sender.send(typed(api::typed::Typed::Resize(resize))).await;
+                    }
+                }
+                answer = answers.message() => {
+                    let written = match answer {
+                        Ok(Some(written)) => written,
+                        Ok(None) => return Err(lost()),
+                        Err(status) => return Err(status.into()),
+                    };
+                    if cx.out.json {
+                        cx.out.item(json::of(&written, "virtax.control.inside.Written"), View::Nothing);
+                    }
+                    match written.written {
+                        Some(api::written::Written::Output(bytes)) if !cx.out.json => cx.out.bytes(&bytes),
+                        Some(api::written::Written::Errors(bytes)) if !cx.out.json => stderr(&bytes),
+                        Some(api::written::Written::Exited(exited)) => {
+                            drop(raw);
+                            return Ok(match exited.exited {
+                                Some(api::exited::Exited::Code(code)) => self::exited(code),
+                                Some(api::exited::Exited::Signal(name)) => signalled(&name),
+                                None => 0,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Args)]
@@ -162,8 +287,29 @@ pub struct Logs {
 
 impl Logs {
     pub async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let request = api::LogsRequest {
+            machine: self.machine,
+            follow: self.follow.then_some(true),
+            tail: self.tail,
+        };
+        let mut interrupt = listen_for(SignalKind::interrupt())?;
+        let mut lines = cx.control().await?.inside.logs(request).await?.into_inner();
+        loop {
+            tokio::select! {
+                line = lines.message() => match line? {
+                    Some(line) if cx.out.json => cx.out.item(json::of(&line, "virtax.control.inside.Line"), View::Nothing),
+                    Some(line) => {
+                        let text = format!("{}\n", line.line);
+                        match line.stream() {
+                            api::line::Stream::Output => cx.out.bytes(text.as_bytes()),
+                            api::line::Stream::Errors => stderr(text.as_bytes()),
+                        }
+                    }
+                    None => return Ok(0),
+                },
+                _ = interrupt.recv() => return Ok(INTERRUPTED),
+            }
+        }
     }
 }
 
@@ -189,10 +335,141 @@ pub struct Tunnel {
     pub listen: Option<SocketAddr>,
 }
 
+fn tunnel_start(machine: &str, port: u16) -> api::TunnelRequest {
+    api::TunnelRequest {
+        request: Some(api::tunnel_request::Request::Start(api::TunnelStart {
+            machine: machine.to_owned(),
+            to: Some(api::tunnel_start::To::Port(api::Port {
+                port: port.into(),
+                address: None,
+            })),
+        })),
+    }
+}
+
+fn tunnel_chunk(bytes: Vec<u8>) -> api::TunnelRequest {
+    api::TunnelRequest {
+        request: Some(api::tunnel_request::Request::Chunk(api::Chunk { bytes })),
+    }
+}
+
+async fn carry(
+    mut client: InsideClient<Link>,
+    machine: String,
+    port: u16,
+    connection: TcpStream,
+) -> Result<(), Failure> {
+    let (mut reader, mut writer) = connection.into_split();
+    let (sender, receiver) = mpsc::channel(16);
+    sender
+        .send(tunnel_start(&machine, port))
+        .await
+        .map_err(|_| lost())?;
+    let mut answers = client
+        .tunnel(ReceiverStream::new(receiver))
+        .await?
+        .into_inner();
+    let up = async move {
+        let mut buffer = vec![0; CHUNK];
+        loop {
+            match reader.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    let chunk = buffer.get(..read).unwrap_or_default().to_vec();
+                    if sender.send(tunnel_chunk(chunk)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+    let down = async move {
+        while let Some(chunk) = answers.message().await? {
+            if writer.write_all(&chunk.bytes).await.is_err() {
+                break;
+            }
+        }
+        let _ = writer.shutdown().await;
+        Ok::<_, Failure>(())
+    };
+    let ((), carried) = tokio::join!(up, down);
+    carried
+}
+
 impl Tunnel {
     pub async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        match self.listen {
+            None => self.connection(cx).await,
+            Some(at) => self.listening(cx, at).await,
+        }
+    }
+
+    async fn connection(self, cx: &mut Cx) -> Ran {
+        let (sender, receiver) = mpsc::channel(16);
+        sender
+            .send(tunnel_start(&self.machine, self.port))
+            .await
+            .map_err(|_| lost())?;
+        let mut interrupt = listen_for(SignalKind::interrupt())?;
+        let mut answers = cx
+            .control()
+            .await?
+            .inside
+            .tunnel(ReceiverStream::new(receiver))
+            .await?
+            .into_inner();
+        let mut sender = Some(sender);
+        let mut keys = stdin();
+        loop {
+            tokio::select! {
+                key = keys.recv(), if sender.is_some() => match (key, &sender) {
+                    (Some(bytes), Some(open)) => {
+                        let _ = open.send(tunnel_chunk(bytes)).await;
+                    }
+                    _ => sender = None,
+                },
+                answer = answers.message() => match answer? {
+                    Some(chunk) if cx.out.json => cx.out.item(json::of(&chunk, "virtax.control.inside.Chunk"), View::Nothing),
+                    Some(chunk) => cx.out.bytes(&chunk.bytes),
+                    None => return Ok(0),
+                },
+                _ = interrupt.recv() => return Ok(INTERRUPTED),
+            }
+        }
+    }
+
+    async fn listening(self, cx: &mut Cx, at: SocketAddr) -> Ran {
+        let listener = TcpListener::bind(at).await.map_err(|error| {
+            Failure::unavailable(format!("vx cannot listen there: {error}"))
+                .detail("listen", at.to_string())
+        })?;
+        let bound = listener.local_addr().unwrap_or(at);
+        let mut interrupt = listen_for(SignalKind::interrupt())?;
+        let client = cx.control().await?.inside.clone();
+        let out: Out = cx.out;
+        out.status(
+            Status::Doing,
+            &format!(
+                "Listening on {bound} for the port {} of the machine {}; Ctrl-C to stop",
+                self.port, self.machine
+            ),
+        );
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => match accepted {
+                    Ok((connection, _)) => {
+                        let (client, machine, port) = (client.clone(), self.machine.clone(), self.port);
+                        tokio::spawn(async move {
+                            if let Err(failure) = carry(client, machine, port, connection).await {
+                                out.status(Status::Warning, &format!("a tunnel failed: {}", failure.reason));
+                            }
+                        });
+                    }
+                    Err(error) => out.status(Status::Warning, &format!("a connection could not be taken: {error}")),
+                },
+                _ = interrupt.recv() => return Ok(INTERRUPTED),
+            }
+        }
     }
 }
 
@@ -206,12 +483,53 @@ pub struct Call {
     pub method: String,
 }
 
-impl Call {
-    pub async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+fn said(bytes: Vec<u8>) -> api::CallRequest {
+    api::CallRequest {
+        request: Some(api::call_request::Request::Chunk(api::Chunk { bytes })),
     }
 }
+
+impl Call {
+    pub async fn run(self, cx: &mut Cx) -> Ran {
+        let start = api::CallRequest {
+            request: Some(api::call_request::Request::Start(api::CallStart {
+                machine: self.machine,
+                service: self.service,
+                method: self.method,
+            })),
+        };
+        let (sender, receiver) = mpsc::channel(16);
+        sender.send(start).await.map_err(|_| lost())?;
+        let mut interrupt = listen_for(SignalKind::interrupt())?;
+        let mut answers = cx
+            .control()
+            .await?
+            .inside
+            .call(ReceiverStream::new(receiver))
+            .await?
+            .into_inner();
+        let mut sender = Some(sender);
+        let mut keys = stdin();
+        loop {
+            tokio::select! {
+                key = keys.recv(), if sender.is_some() => match (key, &sender) {
+                    (Some(bytes), Some(open)) => {
+                        let _ = open.send(said(bytes)).await;
+                    }
+                    _ => sender = None,
+                },
+                answer = answers.message() => match answer? {
+                    Some(chunk) if cx.out.json => cx.out.item(json::of(&chunk, "virtax.control.inside.Chunk"), View::Nothing),
+                    Some(chunk) => cx.out.bytes(&chunk.bytes),
+                    None => return Ok(0),
+                },
+                _ = interrupt.recv() => return Ok(INTERRUPTED),
+            }
+        }
+    }
+}
+
+const PLACED: &str = "virtax.cluster.Placed";
 
 #[derive(Args)]
 pub struct Env {
@@ -221,11 +539,37 @@ pub struct Env {
     pub inner: Inner,
 }
 
+pub fn environment_text(machine: &Placed) -> View {
+    let environment = machine
+        .inside
+        .as_ref()
+        .and_then(|inside| inside.environment.clone())
+        .unwrap_or_default();
+    View::Text(format!(
+        "The machine {} has {} variables, {} stores of variables and {} secret files.",
+        machine.id,
+        environment.env.len(),
+        environment.env_from.len(),
+        environment.files.len()
+    ))
+}
+
 impl Env {
     pub async fn run(self, cx: &mut Cx) -> Ran {
-        let environment = making::environment(&self.inner)?;
-        let _ = (environment, cx);
-        Err(unwired())
+        let request = api::EnvironmentRequest {
+            environment: Some(making::environment(&self.inner)?),
+            machine: self.machine,
+        };
+        let machine = cx
+            .control()
+            .await?
+            .inside
+            .environment(request)
+            .await?
+            .into_inner();
+        cx.out
+            .answer(json::of(&machine, PLACED), environment_text(&machine));
+        Ok(0)
     }
 }
 
@@ -239,10 +583,38 @@ pub struct GuestServices {
     pub services: Services,
 }
 
+pub fn services_text(machine: &Placed) -> View {
+    let names: Vec<&str> = machine
+        .inside
+        .as_ref()
+        .map(|inside| inside.services.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .map(|used| used.service.as_str())
+        .collect();
+    let has = if names.is_empty() {
+        "no guest services".to_owned()
+    } else {
+        format!("the guest services {}", names.join(", "))
+    };
+    View::Text(format!("The machine {} has {has}.", machine.id))
+}
+
 impl GuestServices {
     pub async fn run(self, cx: &mut Cx) -> Ran {
-        let services = making::services(&self.names, &self.services)?;
-        let _ = (services, cx);
-        Err(unwired())
+        let request = api::ServicesRequest {
+            services: making::services(&self.names, &self.services)?,
+            machine: self.machine,
+        };
+        let machine = cx
+            .control()
+            .await?
+            .inside
+            .services(request)
+            .await?
+            .into_inner();
+        cx.out
+            .answer(json::of(&machine, PLACED), services_text(&machine));
+        Ok(0)
     }
 }

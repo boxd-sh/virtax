@@ -52,6 +52,8 @@ services! {
     disk: disk::disk_client::DiskClient,
     machine: machine::machine_client::MachineClient,
     point: point::point_client::PointClient,
+    inside: inside::inside_client::InsideClient,
+    fs: fs::fs_client::FsClient,
 }
 
 impl Services {
