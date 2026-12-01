@@ -1,0 +1,53 @@
+pub mod addresses;
+pub mod configuration;
+pub mod report;
+pub mod state;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use tonic::transport::Server;
+use virtax_cluster::{Cluster, Ingress, Learner, Node, ports};
+
+use crate::configuration::Configuration;
+use crate::state::Source;
+
+pub struct Flags {
+    pub config: PathBuf,
+    pub state: Option<PathBuf>,
+}
+
+pub async fn run(flags: Flags) -> anyhow::Result<()> {
+    let Configuration {
+        cluster: virtax_cluster::Configuration { common, own },
+        ingress,
+        ..
+    } = Configuration::load(&flags.config)?;
+    let node = Node::Learner(Learner::Ingress(Ingress {
+        name: own.name.clone(),
+        at: own.at,
+    }));
+    let controls = common.controls.clone();
+    let cluster = Cluster::new(node, common)?;
+
+    let stop = virtax_program::stop_on_signals()?;
+    let source = match flags.state {
+        Some(path) => Source::File(path),
+        None => Source::Cluster,
+    };
+    let _learned = state::learn(source, stop.clone())?;
+    tokio::spawn(report::report(
+        own.name.clone(),
+        ingress,
+        controls,
+        stop.clone(),
+    ));
+
+    virtax_program::serve_tcp(
+        Server::builder().add_service(cluster.replica()),
+        SocketAddr::new(own.listen, ports::REPLICA),
+        stop,
+    )
+    .await?;
+    Ok(())
+}

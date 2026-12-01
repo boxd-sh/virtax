@@ -1,3 +1,4 @@
+use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -31,14 +32,9 @@ const VRINGS: u64 = VERSION_1 | RING_EVENT_IDX | RING_INDIRECT_DESC | MRG_RXBUF;
 
 pub type Mac = [u8; 6];
 
-pub fn mac(machine: &str, net: &str) -> Mac {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in machine.bytes().chain([0]).chain(net.bytes()) {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    let bytes = hash.to_le_bytes();
-    [0x02, bytes[0], bytes[1], bytes[2], bytes[3], bytes[4]]
+pub fn mac(address: Ipv4Addr) -> Mac {
+    let [a, b, c, d] = address.octets();
+    [0x02, 0x00, a, b, c, d]
 }
 
 struct Control {
@@ -323,10 +319,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_mac_is_local_unicast_and_stays_the_same() {
-        let first = mac("machine", "eth0");
-        assert_eq!(first[0] & 0x03, 0x02);
-        assert_eq!(first, mac("machine", "eth0"));
-        assert_ne!(first, mac("machine", "eth1"));
+    fn the_hardware_address_is_made_from_the_address() {
+        assert_eq!(
+            mac(Ipv4Addr::new(10, 1, 2, 3)),
+            [0x02, 0x00, 0x0a, 0x01, 0x02, 0x03]
+        );
     }
 }

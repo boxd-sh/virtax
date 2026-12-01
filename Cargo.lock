@@ -1921,11 +1921,17 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "serde",
  "tempfile",
+ "thiserror",
  "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "toml",
  "tonic",
  "tracing",
  "virtax-cluster",
+ "virtax-machine",
  "virtax-program",
 ]
 
