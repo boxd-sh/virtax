@@ -424,6 +424,7 @@ async fn a_warm_order_asks_for_the_volume_and_a_vmm_then_attaches_without_asking
         .storage()
         .attach(AttachRequest {
             volume: "disk-a".to_owned(),
+            r#as: "data".to_owned(),
         })
         .await
         .unwrap()
@@ -456,6 +457,7 @@ async fn attaching_a_volume_the_worker_does_not_know_is_no_such_volume() {
             storage
                 .attach(AttachRequest {
                     volume: "nowhere".to_owned(),
+                    r#as: "data".to_owned(),
                 })
                 .await
         }
@@ -494,6 +496,7 @@ async fn a_question_waits_while_the_link_is_down_and_is_asked_again_when_it_open
             storage
                 .attach(AttachRequest {
                     volume: "disk-b".to_owned(),
+                    r#as: "data".to_owned(),
                 })
                 .await
         }
@@ -671,6 +674,7 @@ async fn a_dropped_volume_is_no_longer_served_and_is_told_dropped() {
         .storage()
         .attach(AttachRequest {
             volume: "disk-d".to_owned(),
+            r#as: "data".to_owned(),
         })
         .await
         .unwrap();
@@ -793,7 +797,10 @@ fn helper_attach_then_exec() {
         .unwrap();
     runtime.block_on(async {
         StorageClient::new(virtax_program::unix_channel(PathBuf::from(blocks)))
-            .attach(AttachRequest { volume })
+            .attach(AttachRequest {
+                volume,
+                r#as: "data".to_owned(),
+            })
             .await
             .unwrap();
     });
@@ -813,6 +820,7 @@ async fn the_volume_is_served_only_to_the_process_that_attached_it() {
         .storage()
         .attach(AttachRequest {
             volume: "disk-d".to_owned(),
+            r#as: "data".to_owned(),
         })
         .await
         .unwrap();
@@ -1322,6 +1330,7 @@ async fn attaching_a_volume_that_cannot_be_warmed_here_is_cannot_serve() {
             storage
                 .attach(AttachRequest {
                     volume: "elsewhere".to_owned(),
+                    r#as: "data".to_owned(),
                 })
                 .await
         }
@@ -1357,6 +1366,7 @@ async fn a_volume_of_any_name_is_served_on_a_socket_named_after_a_hash_of_the_na
         .storage()
         .attach(AttachRequest {
             volume: name.clone(),
+            r#as: "data".to_owned(),
         })
         .await
         .unwrap();

@@ -247,6 +247,7 @@ message TalkAnswer {
 
 message AttachRequest {
   string volume = 1;
+  string as = 2;
 }
 
 message AttachAnswer {

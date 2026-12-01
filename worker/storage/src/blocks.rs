@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::unix::AsyncFd;
 use tonic::transport::server::UdsConnectInfo;
 use tonic::{Request, Response, Status};
-use virtax_machine::VolumeName;
+use virtax_machine::{BlockName, VolumeName};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use crate::engine::{Disk, Engine, EngineError};
@@ -229,7 +229,7 @@ impl Blocks {
         }
     }
 
-    async fn attach(&self, pid: Pid, volume: VolumeName) -> Result<(), Refused> {
+    async fn attach(&self, pid: Pid, volume: VolumeName, block: BlockName) -> Result<(), Refused> {
         let engine = self.inner.engine.clone();
         let warming = volume.clone();
         let disk = tokio::task::spawn_blocking(move || engine.warm(&warming))
@@ -278,6 +278,7 @@ impl Blocks {
         let serving = Serving {
             inner: self.inner.clone(),
             volume: volume.clone(),
+            block,
             pid,
             generation,
             disk,
@@ -360,6 +361,7 @@ fn watch(
 struct Serving {
     inner: Arc<Inner>,
     volume: VolumeName,
+    block: BlockName,
     pid: Pid,
     generation: u64,
     disk: Arc<Disk>,
@@ -372,7 +374,7 @@ impl Serving {
     fn run(self) {
         if let Some(stream) = self.accept() {
             tracing::info!(volume = %self.volume, pid = %self.pid, "the vmm connected");
-            let id = vhost::id(self.volume.as_str());
+            let id = vhost::id(self.block.as_str());
             match vhost::serve(stream, self.disk.clone(), id, self.inner.queues) {
                 Ok(()) => tracing::info!(volume = %self.volume, "the vmm disconnected"),
                 Err(error) => {
@@ -453,6 +455,15 @@ impl Serving {
     }
 }
 
+fn block_name(volume: &VolumeName, given: &str) -> BlockName {
+    if given.is_empty() {
+        tracing::warn!(%volume, "the vmm named no block; the volume's name is the serial number");
+        BlockName::from(volume.as_str())
+    } else {
+        BlockName::from(given)
+    }
+}
+
 #[tonic::async_trait]
 impl crate::storage_server::Storage for Blocks {
     async fn attach(
@@ -460,9 +471,10 @@ impl crate::storage_server::Storage for Blocks {
         request: Request<crate::AttachRequest>,
     ) -> Result<Response<crate::AttachAnswer>, Status> {
         let volume = VolumeName::from(request.get_ref().volume.clone());
+        let block = block_name(&volume, &request.get_ref().r#as);
         let attached = async {
             let pid = peer(&request)?;
-            Blocks::attach(self, pid, volume.clone()).await
+            Blocks::attach(self, pid, volume.clone(), block).await
         }
         .await;
         attached.map_err(|refused| refused.status(&volume))?;
@@ -491,6 +503,19 @@ impl crate::storage_server::Storage for Blocks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_serial_number_is_the_block_name_the_vmm_gives() {
+        let volume = VolumeName::from("dsk_a91xz-live-0123456789");
+        assert_eq!(
+            &vhost::id(block_name(&volume, "boot").as_str())[..5],
+            b"boot\0"
+        );
+        assert_eq!(
+            vhost::id(block_name(&volume, "").as_str()),
+            vhost::id(volume.as_str())
+        );
+    }
 
     #[test]
     fn a_caller_without_credentials_is_an_unknown_caller() {
