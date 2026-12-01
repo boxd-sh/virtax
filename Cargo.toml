@@ -48,9 +48,11 @@ aya-obj = "0.6"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
+clap_complete = { version = "4", features = ["unstable-dynamic"] }
 crc32c = "0.6"
 hyper-util = { version = "0.1", features = ["tokio"] }
 include_dir = "0.7"
+jiff = "1"
 kvm-bindings = { version = "0.14", features = ["fam-wrappers"] }
 kvm-ioctls = "0.25"
 libc = "0.2"
@@ -59,12 +61,14 @@ libloading = "0.9"
 mime_guess = "2"
 nix = { version = "0.32", features = ["socket", "fs"] }
 prost = "0.14"
+prost-reflect = { version = "0.16", features = ["serde"] }
 protox = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 signal-hook = "0.3"
 tempfile = "3"
+terminal_size = "0.4"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time", "process"] }
 tokio-stream = { version = "0.1", features = ["net"] }
