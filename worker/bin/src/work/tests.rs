@@ -151,9 +151,11 @@ enum Did {
 type Begun = Arc<Mutex<Vec<init::BeginRequest>>>;
 
 #[derive(Clone, Default)]
-struct FakeVmm(Arc<Mutex<Held>>, Begun, Silent, Stops);
+struct FakeVmm(Arc<Mutex<Held>>, Begun, Silent, Stops, StopTakes);
 
 type Stops = Arc<Mutex<Vec<f64>>>;
+
+type StopTakes = Arc<Mutex<Duration>>;
 
 type Silent = Arc<std::sync::atomic::AtomicBool>;
 
@@ -375,6 +377,8 @@ impl Vmm for FakeVmm {
             let stop = init::StopRequest::decode(said.said.unwrap_or_default().bytes.as_slice())
                 .map_err(|error| Status::invalid_argument(error.to_string()))?;
             self.3.lock().unwrap().push(stop.grace);
+            let takes = *self.4.lock().unwrap();
+            tokio::time::sleep(takes).await;
             let answer = init::StopAnswer { stopped: true };
             return Ok(Response::new(Box::pin(tokio_stream::iter([Ok(
                 vmm::Characters {
@@ -414,6 +418,7 @@ struct FakeProcesses {
     begun: Begun,
     silent: Silent,
     stops: Stops,
+    stop_takes: StopTakes,
     taps: Arc<Mutex<BTreeSet<String>>>,
 }
 
@@ -458,6 +463,7 @@ impl Processes for FakeProcesses {
             self.begun.clone(),
             self.silent.clone(),
             self.stops.clone(),
+            self.stop_takes.clone(),
         );
         self.running
             .lock()
@@ -2289,6 +2295,170 @@ async fn an_oci_machine_is_shut_down_through_init_before_its_vmm_is_stopped() {
         processes.stops.lock().unwrap().len(),
         1,
         "a stop without gently ends the machine at once"
+    );
+
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    let _ = serving.await;
+}
+
+#[tokio::test]
+async fn a_machine_shutting_down_holds_up_no_other_machine() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let serving = {
+        let (at, stop, storage) = (
+            link_at.clone(),
+            stop.clone(),
+            FakeStorage {
+                cluster: local.clone(),
+                kept: Arc::default(),
+                here: Arc::default(),
+                lives: Arc::default(),
+            },
+        );
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        })
+    };
+    let processes = Arc::new(FakeProcesses::default());
+    want(
+        &local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "m".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: eth0("10.64.0.3"),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m.root".into(),
+            }],
+        },
+    )
+    .await;
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.begin = Some(begin_of("m", &[]));
+            }
+        })
+        .unwrap();
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(link_at, local.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: processes.clone(),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 1,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap();
+    let working = tokio::spawn(worker.work(stop.clone()));
+
+    want(&local, phase_of("m", Phase::Running)).await;
+    *processes.stop_takes.lock().unwrap() = Duration::from_secs(30);
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.gently = Some(Duration::from_secs(30));
+            }
+        })
+        .unwrap();
+    want(
+        &local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    for _ in 0..100 {
+        if !processes.stops.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        processes.stops.lock().unwrap().as_slice(),
+        [30.0],
+        "init is asked to shut m down"
+    );
+    want(
+        &local,
+        Want::Volume {
+            volume: "n.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "n".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: eth0("10.64.0.4"),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "n.root".into(),
+            }],
+        },
+    )
+    .await;
+    want(&local, phase_of("n", Phase::Running)).await;
+    assert_eq!(
+        local.state().machines[&MachineId::from("m")].phase,
+        Phase::Running,
+        "n started while init still shuts m down"
     );
 
     stop.cancel();

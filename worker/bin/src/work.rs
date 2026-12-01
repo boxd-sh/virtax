@@ -106,6 +106,14 @@ struct Running {
     given: Given,
     after: After,
     library_checked: Arc<AtomicBool>,
+    shutting: Option<Shutting>,
+}
+
+/// Init shutting a machine down, in a task of its own: the machine's vmm is
+/// stopped once it is done.
+struct Shutting {
+    grace: Duration,
+    task: tokio::task::JoinHandle<()>,
 }
 
 type Given = Arc<Mutex<BTreeSet<String>>>;
@@ -173,6 +181,8 @@ pub struct Worker<C, P> {
     absent: Option<Absent>,
     guests: crate::services::Guests,
     library: Option<crate::services::library::Library>,
+    wake: tokio::sync::mpsc::UnboundedSender<()>,
+    woken: tokio::sync::mpsc::UnboundedReceiver<()>,
 }
 
 struct Absent {
@@ -238,6 +248,7 @@ async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
 impl<C: Cluster, P: Processes> Worker<C, P> {
     pub fn new(parts: Parts<C, P>) -> anyhow::Result<Self> {
         let held = Held::load(&parts.paths.held)?;
+        let (wake, woken) = tokio::sync::mpsc::unbounded_channel();
         Ok(Self {
             parts,
             running: BTreeMap::new(),
@@ -255,6 +266,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             absent: None,
             guests: crate::services::Guests::default(),
             library: None,
+            wake,
+            woken,
         })
     }
 
@@ -305,8 +318,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             changes.mark_unchanged();
             self.pass().await;
             let asking = {
+                let (asked, woken) = (&mut self.asked, &mut self.woken);
                 let asked = async {
-                    match self.asked.as_mut() {
+                    match asked.as_mut() {
                         Some(asked) => asked.recv().await,
                         None => std::future::pending().await,
                     }
@@ -314,6 +328,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 tokio::select! {
                     _ = changes.changed() => None,
                     () = tokio::time::sleep(TICK) => None,
+                    _ = woken.recv() => None,
                     asking = asked => asking,
                     () = stop.cancelled() => return Ok(()),
                 }
@@ -488,6 +503,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                             given: Given::default(),
                             after: After::default(),
                             library_checked: Arc::default(),
+                            shutting: None,
                         },
                     );
                 }
@@ -629,6 +645,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         id: &MachineId,
         wanted: &Machine,
     ) -> anyhow::Result<()> {
+        if wanted.wanted != Phase::Stopped
+            && let Some(running) = self.running.get_mut(id)
+            && running
+                .shutting
+                .as_ref()
+                .is_some_and(|shutting| shutting.task.is_finished())
+        {
+            running.shutting = None;
+        }
         let local = self.running.get(id).map(|running| running.phase);
         match (local, wanted.wanted) {
             (None, Phase::Running | Phase::Paused) => {
@@ -674,8 +699,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 if phase == Phase::Running
                     && wanted.begin.is_some()
                     && let Some(grace) = wanted.gently
+                    && self.shutting_down(id, grace)
                 {
-                    self.shut_down(id, grace).await;
+                    return Ok(());
                 }
                 self.order(id, Steer::Stop).await?;
                 self.give_up_machine(id, Leaving::Stays).await?;
@@ -773,19 +799,38 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         }
     }
 
-    async fn shut_down(&self, id: &MachineId, grace: Duration) {
-        let Some(running) = self.running.get(id) else {
-            return;
+    /// Has init shut `id` down within `grace`, in a task of its own, so that
+    /// nothing else waits for it; says whether that is still under way. The
+    /// work is woken when it is done.
+    fn shutting_down(&mut self, id: &MachineId, grace: Duration) -> bool {
+        let Some(running) = self.running.get_mut(id) else {
+            return false;
         };
-        let started = Instant::now();
-        match crate::inside::stop(&running.socket, grace).await {
-            Ok(()) => {
-                tracing::info!(%id, took_ms = started.elapsed().as_millis(), "init shut the machine down")
+        if let Some(shutting) = &running.shutting {
+            if !shutting.task.is_finished() {
+                return true;
             }
-            Err(error) => {
-                tracing::warn!(%id, "the machine is ended without init having shut it down: {error:#}")
+            if shutting.grace == grace {
+                running.shutting = None;
+                return false;
             }
         }
+        let (id, socket, wake) = (id.clone(), running.socket.clone(), self.wake.clone());
+        tracing::info!(%id, grace_ms = grace.as_millis(), "init is asked to shut the machine down");
+        let task = tokio::spawn(async move {
+            let started = Instant::now();
+            match crate::inside::stop(&socket, grace).await {
+                Ok(()) => {
+                    tracing::info!(%id, took_ms = started.elapsed().as_millis(), "init shut the machine down")
+                }
+                Err(error) => {
+                    tracing::warn!(%id, "the machine is ended without init having shut it down: {error:#}")
+                }
+            }
+            let _ = wake.send(());
+        });
+        running.shutting = Some(Shutting { grace, task });
+        true
     }
 
     fn reached(&self, id: &MachineId, wanted: &Machine) -> bool {
@@ -1263,6 +1308,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 )),
                 after: After::default(),
                 library_checked: Arc::default(),
+                shutting: None,
             }),
             Err(error) => {
                 self.parts.processes.end(&socket).await?;
