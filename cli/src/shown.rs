@@ -1,5 +1,7 @@
-#![expect(dead_code, reason = "the command groups being written call these")]
-
+#![cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the machine commands call these")
+)]
 use std::collections::BTreeMap;
 
 use crate::words::{Action, HostTarget, PortTarget, Ports, Protocol, Rule, SecretRef};
