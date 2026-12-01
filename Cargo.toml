@@ -38,6 +38,7 @@ virtax-cluster = { path = "cluster" }
 virtax-control-api = { path = "control/api" }
 virtax-host-module = { path = "worker/kernel" }
 virtax-images = { path = "worker/images" }
+virtax-init-proto = { path = "guest/init/proto" }
 virtax-network-maps = { path = "worker/network/maps" }
 virtax-machine = { path = "machine" }
 virtax-pool = { path = "worker/storage/pool" }

@@ -2459,6 +2459,7 @@ dependencies = [
  "nix",
  "prost",
  "prost-types",
+ "sha2",
  "signal-hook",
  "tempfile",
  "tokio",
@@ -2466,6 +2467,7 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tracing",
+ "tracing-subscriber",
  "virtax-init-proto",
  "virtax-program",
 ]

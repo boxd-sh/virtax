@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+
+if [ $# -ne 1 ]; then
+    echo "usage: guest/init/try/assets DIRECTORY" >&2
+    exit 2
+fi
+mkdir -p "$1/init/lib"
+out=$(cd "$1" && pwd)
+cd "$(dirname "$0")/../../.."
+
+cargo build --release --package virtax-init --features guest >&2
+built=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/release
+
+install -m 0755 "$built/virtax-init" "$out/init/root"
+name=$(sha256sum "$built/libvirtax_init.so" | cut -d ' ' -f 1)
+install -m 0644 "$built/libvirtax_init.so" "$out/init/$name"
+
+for needed in $(ldd "$built/virtax-init" "$built/libvirtax_init.so" | awk '/=> \// { print $3; next } /^\t\// { print $1 }' | sort -u); do
+    install -m 0755 "$(readlink -f "$needed")" "$out/init/lib/$(basename "$needed")"
+done
+
+echo "$name"

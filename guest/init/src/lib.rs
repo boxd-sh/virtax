@@ -1,27 +1,25 @@
+#[allow(dead_code)]
+mod abi;
+mod channel;
 pub mod files;
+mod handoff;
+mod library;
+mod machine;
+#[allow(dead_code)]
+mod mount;
 
-use std::ffi::c_int;
-use std::fs::File;
-use std::io::Read;
-use std::os::fd::BorrowedFd;
+use std::ffi::c_uint;
+use std::panic::AssertUnwindSafe;
 
 /// # Safety
 ///
-/// `channel` and `stop` are open file descriptors that stay open until this returns.
+/// `root` points to a `Root` whose descriptors, bytes and context stay valid until this returns.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn virtax_init_run(channel: c_int, stop: c_int) -> c_int {
-    // SAFETY: the root keeps both descriptors open while the library runs.
-    let (_channel, stop) = unsafe {
-        (
-            BorrowedFd::borrow_raw(channel),
-            BorrowedFd::borrow_raw(stop),
-        )
-    };
-    match stop.try_clone_to_owned().map(File::from) {
-        Ok(mut stop) => match stop.read(&mut [0]) {
-            Ok(_) => 0,
-            Err(_) => 1,
-        },
-        Err(_) => 1,
+pub unsafe extern "C" fn virtax_init_run(root: *const abi::Root) -> c_uint {
+    // SAFETY: the root passes a valid `Root` that outlives the call.
+    let root = unsafe { library::Root::from_abi(&*root) };
+    match std::panic::catch_unwind(AssertUnwindSafe(|| library::run(root))) {
+        Ok(ended) => ended.code(),
+        Err(_) => abi::Ended::Ended.code(),
     }
 }
