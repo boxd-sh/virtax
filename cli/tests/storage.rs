@@ -103,3 +103,61 @@ fn grow_needs_a_size() {
 fn update_takes_no_unknown_flag() {
     invalid(&["network", "update", "n-1", "--colour", "red"]);
 }
+
+mod fake_control;
+
+use fake_control::{serve, text};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_shows_a_disk() {
+    let fake = serve("127.41.0.1").await;
+    let output = fake.vx(&["disk", "get", "d-1"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "       ID: d-1\n     Name: web\n     Size: 20 GiB\n    State: ready\n    Image: docker.io/library/nginx:1.29\n  Command: nginx -g daemon off;\nVariables: PATH\n   Labels: team=edge\n\n"
+    );
+    let output = fake.vx(&["disk", "get", "d-1", "--json"]).await;
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(answer["id"], "d-1");
+    assert_eq!(answer["says"]["image"], "docker.io/library/nginx:1.29");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_disk_is_missing() {
+    let fake = serve("127.41.0.2").await;
+    let output = fake.vx(&["disk", "get", "d-9"]).await;
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(text(&output.stderr), "error: no such disk\n  disk: d-9\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_fails_when_the_disk_could_not_be_made() {
+    let fake = serve("127.41.0.3").await;
+    let output = fake.vx(&["disk", "wait", "d-3"]).await;
+    assert_eq!(output.status.code(), Some(4));
+    assert!(output.stdout.is_empty());
+    let said = text(&output.stderr);
+    assert!(said.contains("Waiting for the disk d-3…"), "{said}");
+    assert!(said.ends_with(
+        "error: the disk could not be made\n  disk: d-3\n  why: the image does not exist\n"
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_list_says_so() {
+    let fake = serve("127.41.0.4").await;
+    let output = fake.vx(&["disk", "list", "--frozen"]).await;
+    assert_eq!(text(&output.stdout), "No disks.\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_shows_a_point() {
+    let fake = serve("127.41.0.5").await;
+    let output = fake.vx(&["point", "get", "p-1"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "        ID: p-1\n   Machine: m-1\n     Ready: no\n      Kind: oci\nProcessors: 2\n    Memory: 1 GiB\n     Disks: boot  d-7\n      Tags: nightly\n\n"
+    );
+}
