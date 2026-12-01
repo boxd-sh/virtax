@@ -1,4 +1,7 @@
-#![cfg_attr(not(test), expect(dead_code, reason = "the command groups being written call these"))]
+#![cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the command groups being written call these")
+)]
 
 use std::net::{IpAddr, Ipv4Addr};
 
