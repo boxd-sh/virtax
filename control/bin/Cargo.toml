@@ -17,6 +17,7 @@ virtax-program.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio-stream.workspace = true
 virtax-program = { workspace = true, features = ["testing"] }
 
 [lints]

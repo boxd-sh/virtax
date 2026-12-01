@@ -1,0 +1,35 @@
+syntax = "proto3";
+
+package virtax.worker;
+
+service Reach {
+  rpc Console(stream ConsoleRequest) returns (stream Chunk);
+  rpc Call(stream CallRequest) returns (stream Chunk);
+}
+
+message Chunk {
+  bytes bytes = 1;
+}
+
+message ConsoleStart {
+  string machine = 1;
+}
+
+message ConsoleRequest {
+  oneof request {
+    ConsoleStart start = 1;
+    Chunk chunk = 2;
+  }
+}
+
+message CallStart {
+  string machine = 1;
+  string method = 2;
+}
+
+message CallRequest {
+  oneof request {
+    CallStart start = 1;
+    Chunk chunk = 2;
+  }
+}

@@ -4,6 +4,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let files = protox::compile(
         [
             "virtax/cluster/cluster.proto",
+            "virtax/cluster/ingress.proto",
+            "virtax/cluster/services.proto",
+            "virtax/cluster/access.proto",
             "virtax/cluster/replica.proto",
             "virtax/cluster/nodes.proto",
         ],

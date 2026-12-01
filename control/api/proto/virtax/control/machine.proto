@@ -2,43 +2,64 @@ syntax = "proto3";
 
 package virtax.control.machine;
 
-import "virtax/control/cluster.proto";
+import "virtax/cluster/cluster.proto";
 import "virtax/machine/machine.proto";
 import "virtax/machine/model.proto";
 
 service Machine {
-  rpc Create(CreateRequest) returns (virtax.control.cluster.Placed);
-  rpc Get(GetRequest) returns (virtax.control.cluster.Placed);
+  rpc Create(CreateRequest) returns (virtax.cluster.Placed);
+  rpc Get(GetRequest) returns (virtax.cluster.Placed);
   rpc List(ListRequest) returns (ListAnswer);
+  rpc Update(UpdateRequest) returns (virtax.cluster.Placed);
   rpc Remove(RemoveRequest) returns (RemoveAnswer);
-  rpc Start(StartRequest) returns (virtax.control.cluster.Wanted);
-  rpc Stop(StopRequest) returns (virtax.control.cluster.Wanted);
-  rpc Pause(PauseRequest) returns (virtax.control.cluster.Wanted);
-  rpc Resume(ResumeRequest) returns (virtax.control.cluster.Wanted);
-  rpc Hibernate(HibernateRequest) returns (virtax.control.cluster.Wanted);
-  rpc Wake(WakeRequest) returns (virtax.control.cluster.Wanted);
+  rpc Start(StartRequest) returns (virtax.cluster.Wanted);
+  rpc Stop(StopRequest) returns (virtax.cluster.Wanted);
+  rpc Pause(PauseRequest) returns (virtax.cluster.Wanted);
+  rpc Resume(ResumeRequest) returns (virtax.cluster.Wanted);
+  rpc Hibernate(HibernateRequest) returns (virtax.cluster.Wanted);
+  rpc Wake(WakeRequest) returns (virtax.cluster.Wanted);
+  rpc Idle(IdleRequest) returns (virtax.cluster.Placed);
   rpc Capture(CaptureRequest) returns (virtax.machine.Point);
-  rpc Move(MoveRequest) returns (virtax.control.cluster.Placed);
+  rpc Move(MoveRequest) returns (virtax.cluster.Placed);
+  rpc Resize(ResizeRequest) returns (virtax.cluster.Placed);
+  rpc Plug(PlugRequest) returns (virtax.cluster.Placed);
+  rpc Unplug(UnplugRequest) returns (virtax.cluster.Placed);
+  rpc Egress(EgressRequest) returns (virtax.cluster.Placed);
+  rpc Console(stream ConsoleRequest) returns (stream Chunk);
+}
+
+message Chunk {
+  bytes bytes = 1;
 }
 
 message CreateRequest {
-  string label = 1;
-  optional string from = 2;
-  uint32 cpus = 3;
-  uint64 memory = 4;
-  optional virtax.machine.Most most = 5;
-  optional virtax.machine.Shape.BootBy boot = 6;
-  repeated virtax.machine.Device devices = 7;
+  virtax.machine.Start start = 1;
+  virtax.machine.Described described = 2;
+  repeated virtax.machine.Device devices = 3;
+  optional string on = 4;
+  virtax.machine.Idle idle = 5;
 }
 
 message GetRequest {
   string machine = 1;
 }
 
-message ListRequest {}
+message ListRequest {
+  optional string on = 1;
+  optional virtax.machine.Phase phase = 2;
+  optional virtax.machine.Kind kind = 3;
+  optional string network = 4;
+  optional string disk = 5;
+  virtax.machine.Matching matching = 6;
+}
 
 message ListAnswer {
-  repeated virtax.control.cluster.Placed machines = 1;
+  repeated virtax.cluster.Placed machines = 1;
+}
+
+message UpdateRequest {
+  string machine = 1;
+  virtax.machine.Described described = 2;
 }
 
 message RemoveRequest {
@@ -55,6 +76,8 @@ message StartRequest {
 
 message StopRequest {
   string machine = 1;
+  optional bool force = 2;
+  optional uint64 grace = 3;
 }
 
 message PauseRequest {
@@ -73,12 +96,46 @@ message WakeRequest {
   string machine = 1;
 }
 
+message IdleRequest {
+  string machine = 1;
+  virtax.machine.Idle idle = 2;
+}
+
 message CaptureRequest {
   string machine = 1;
-  optional string label = 2;
+  virtax.machine.Described described = 2;
 }
 
 message MoveRequest {
   string machine = 1;
   optional string to = 2;
+}
+
+message ResizeRequest {
+  string machine = 1;
+  optional uint32 cpus = 2;
+  optional uint64 memory = 3;
+}
+
+message PlugRequest {
+  string machine = 1;
+  virtax.machine.Device device = 2;
+}
+
+message UnplugRequest {
+  string machine = 1;
+  string name = 2;
+}
+
+message EgressRequest {
+  string machine = 1;
+  string net = 2;
+  virtax.machine.Egress egress = 3;
+}
+
+message ConsoleRequest {
+  oneof request {
+    string machine = 1;
+    Chunk typed = 2;
+  }
 }

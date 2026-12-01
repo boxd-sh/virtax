@@ -8,21 +8,29 @@ service Network {
   rpc Create(CreateRequest) returns (virtax.machine.Network);
   rpc Get(GetRequest) returns (virtax.machine.Network);
   rpc List(ListRequest) returns (ListAnswer);
+  rpc Update(UpdateRequest) returns (virtax.machine.Network);
   rpc Remove(RemoveRequest) returns (RemoveAnswer);
 }
 
 message CreateRequest {
-  string label = 1;
+  virtax.machine.Described described = 1;
 }
 
 message GetRequest {
   string network = 1;
 }
 
-message ListRequest {}
+message ListRequest {
+  virtax.machine.Matching matching = 1;
+}
 
 message ListAnswer {
   repeated virtax.machine.Network networks = 1;
+}
+
+message UpdateRequest {
+  string network = 1;
+  virtax.machine.Described described = 2;
 }
 
 message RemoveRequest {
