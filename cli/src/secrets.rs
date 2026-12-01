@@ -1,16 +1,19 @@
-#![expect(dead_code, reason = "the views wait for the control API's messages")]
-
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, IsTerminal, Read};
 use std::path::Path;
 
 use clap::{Args, Subcommand, ValueHint};
 use nix::sys::termios::{self, LocalFlags, SetArg};
 
+use virtax_control_api::secret as api;
+use virtax_machine::proto as model;
+
 use crate::Ran;
+use crate::about;
 use crate::completion::{self, Thing};
 use crate::cx::Cx;
 use crate::failure::Failure;
+use crate::json;
 use crate::out::{Item, Status, Table, View};
 use crate::shown;
 use crate::words::{self, Describe, Filter, Redescribe, SecretRef};
@@ -232,8 +235,15 @@ impl Set {
             },
             _ => whole(DASH)?,
         };
-        let _ = value;
-        Err(unwired())
+        let request = api::SetRequest {
+            secret: Some(about::secret_ref(&self.secret)),
+            value,
+        };
+        let control = cx.control().await?;
+        let store = control.secret.set(request).await?.into_inner();
+        cx.out
+            .answer(json::of(&store, STORE), holds(&store_seen(&store)));
+        Ok(0)
     }
 }
 
@@ -247,9 +257,15 @@ pub struct SetAll {
 
 impl SetAll {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let values = self.values.read()?;
-        let _ = (values, cx);
-        Err(unwired())
+        let request = api::SetAllRequest {
+            store: self.store,
+            secrets: unordered(self.values.read()?),
+        };
+        let control = cx.control().await?;
+        let store = control.secret.set_all(request).await?.into_inner();
+        cx.out
+            .answer(json::of(&store, STORE), holds(&store_seen(&store)));
+        Ok(0)
     }
 }
 
@@ -266,8 +282,14 @@ pub struct Remove {
 
 impl Remove {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let request = api::RemoveRequest {
+            secret: Some(about::secret_ref(&self.secret)),
+        };
+        let control = cx.control().await?;
+        let store = control.secret.remove(request).await?.into_inner();
+        cx.out
+            .answer(json::of(&store, STORE), holds(&store_seen(&store)));
+        Ok(0)
     }
 }
 
@@ -281,9 +303,15 @@ pub struct StoreCreate {
 
 impl StoreCreate {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let values = self.values.read()?;
-        let _ = (values, cx);
-        Err(unwired())
+        let request = api::CreateStoreRequest {
+            secrets: unordered(self.values.read()?),
+            described: Some(about::described(&self.describe)),
+        };
+        let control = cx.control().await?;
+        let store = control.secret.create_store(request).await?.into_inner();
+        cx.out
+            .answer(json::of(&store, STORE), store_item(&store_seen(&store)));
+        Ok(0)
     }
 }
 
@@ -295,8 +323,15 @@ pub struct StoreGet {
 
 impl StoreGet {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let control = cx.control().await?;
+        let store = control
+            .secret
+            .get_store(api::GetStoreRequest { store: self.id })
+            .await?
+            .into_inner();
+        cx.out
+            .answer(json::of(&store, STORE), store_item(&store_seen(&store)));
+        Ok(0)
     }
 }
 
@@ -308,8 +343,17 @@ pub struct StoreList {
 
 impl StoreList {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let request = api::ListStoresRequest {
+            matching: Some(about::matching(&self.filter)),
+        };
+        let control = cx.control().await?;
+        let answer = control.secret.list_stores(request).await?.into_inner();
+        let seen: Vec<StoreSeen> = answer.stores.iter().map(store_seen).collect();
+        cx.out.answer(
+            json::of(&answer, "virtax.control.secret.ListStoresAnswer"),
+            store_table(&seen),
+        );
+        Ok(0)
     }
 }
 
@@ -323,8 +367,15 @@ pub struct StoreUpdate {
 
 impl StoreUpdate {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let request = api::UpdateStoreRequest {
+            store: self.id,
+            described: Some(about::redescribed(&self.redescribe)),
+        };
+        let control = cx.control().await?;
+        let store = control.secret.update_store(request).await?.into_inner();
+        cx.out
+            .answer(json::of(&store, STORE), store_item(&store_seen(&store)));
+        Ok(0)
     }
 }
 
@@ -336,13 +387,34 @@ pub struct StoreRemove {
 
 impl StoreRemove {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let control = cx.control().await?;
+        let answer = control
+            .secret
+            .remove_store(api::RemoveStoreRequest { store: self.id })
+            .await?
+            .into_inner();
+        cx.out.answer(
+            json::of(&answer, "virtax.control.secret.RemoveStoreAnswer"),
+            store_removed(&answer.removed),
+        );
+        Ok(0)
     }
 }
 
-fn unwired() -> Failure {
-    Failure::unavailable("not wired to the API yet")
+const STORE: &str = "virtax.machine.SecretStore";
+
+fn unordered(values: BTreeMap<String, Vec<u8>>) -> HashMap<String, Vec<u8>> {
+    values.into_iter().collect()
+}
+
+fn store_seen(store: &model::SecretStore) -> StoreSeen {
+    StoreSeen {
+        id: store.id.clone(),
+        name: about::named(&store.name),
+        secrets: store.secrets.clone(),
+        labels: about::sorted(&store.labels),
+        tags: store.tags.clone(),
+    }
 }
 
 pub struct StoreSeen {

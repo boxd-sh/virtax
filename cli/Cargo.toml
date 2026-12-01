@@ -24,7 +24,9 @@ tokio = { workspace = true, features = ["sync"] }
 tokio-stream.workspace = true
 tonic.workspace = true
 virtax-client.workspace = true
+virtax-cluster.workspace = true
 virtax-control-api.workspace = true
+virtax-machine.workspace = true
 virtax-program.workspace = true
 
 [build-dependencies]

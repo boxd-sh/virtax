@@ -1,3 +1,4 @@
+mod about;
 mod account;
 mod api;
 mod certificates;

@@ -1,14 +1,17 @@
-#![expect(dead_code, reason = "the views wait for the control API's messages")]
-
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand, ValueHint};
 
+use virtax_cluster::proto as cluster;
+use virtax_control_api::gateway as api;
+
 use crate::Ran;
+use crate::about;
 use crate::completion::{self, Thing};
 use crate::cx::Cx;
 use crate::failure::Failure;
+use crate::json;
 use crate::out::{Item, Table, View};
 use crate::shown;
 use crate::words::{self, Describe, Filter, Ports, Redescribe};
@@ -90,10 +93,27 @@ impl Create {
         let keys = self
             .key
             .iter()
-            .map(|file| public_key(file))
+            .map(|file| {
+                public_key(file).map(|key| api::GatewayKey {
+                    key,
+                    users: Vec::new(),
+                    name: None,
+                })
+            })
             .collect::<Result<Vec<_>, _>>()?;
-        let _ = (keys, cx);
-        Err(unwired())
+        let request = api::CreateRequest {
+            range: self.range,
+            address: self.address,
+            port: self.port.map(about::port_or_range),
+            to: self.to,
+            from: about::blocks(self.from),
+            keys,
+            described: Some(about::described(&self.describe)),
+        };
+        let control = cx.control().await?;
+        let gateway = control.gateway.create(request).await?.into_inner();
+        answer_gateway(cx, &gateway);
+        Ok(0)
     }
 }
 
@@ -105,8 +125,14 @@ pub struct Get {
 
 impl Get {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let control = cx.control().await?;
+        let gateway = control
+            .gateway
+            .get(api::GetRequest { gateway: self.id })
+            .await?
+            .into_inner();
+        answer_gateway(cx, &gateway);
+        Ok(0)
     }
 }
 
@@ -126,8 +152,19 @@ pub struct List {
 
 impl List {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let request = api::ListRequest {
+            range: self.range,
+            machine: self.machine,
+            matching: Some(about::matching(&self.filter)),
+        };
+        let control = cx.control().await?;
+        let answer = control.gateway.list(request).await?.into_inner();
+        let seen: Vec<GatewaySeen> = answer.gateways.iter().map(gateway_seen).collect();
+        cx.out.answer(
+            json::of(&answer, "virtax.control.gateway.ListAnswer"),
+            gateway_table(&seen),
+        );
+        Ok(0)
     }
 }
 
@@ -141,8 +178,14 @@ pub struct Update {
 
 impl Update {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let request = api::UpdateRequest {
+            gateway: self.id,
+            described: Some(about::redescribed(&self.redescribe)),
+        };
+        let control = cx.control().await?;
+        let gateway = control.gateway.update(request).await?.into_inner();
+        answer_gateway(cx, &gateway);
+        Ok(0)
     }
 }
 
@@ -160,8 +203,14 @@ pub struct Point {
 
 impl Point {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let request = api::PointRequest {
+            gateway: self.id,
+            to: self.to,
+        };
+        let control = cx.control().await?;
+        let gateway = control.gateway.point(request).await?.into_inner();
+        answer_gateway(cx, &gateway);
+        Ok(0)
     }
 }
 
@@ -179,8 +228,14 @@ pub struct Allow {
 
 impl Allow {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let request = api::AllowRequest {
+            gateway: self.id,
+            from: about::blocks(self.from),
+        };
+        let control = cx.control().await?;
+        let gateway = control.gateway.allow(request).await?.into_inner();
+        answer_gateway(cx, &gateway);
+        Ok(0)
     }
 }
 
@@ -204,9 +259,19 @@ pub struct Authorize {
 
 impl Authorize {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let key = public_key(&self.file)?;
-        let _ = (key, cx);
-        Err(unwired())
+        let request = api::AuthorizeRequest {
+            gateway: self.id,
+            key: public_key(&self.file)?,
+            users: self.user,
+            described: Some(about::described(&self.describe)),
+        };
+        let control = cx.control().await?;
+        let key = control.gateway.authorize(request).await?.into_inner();
+        cx.out.answer(
+            json::of(&key, "virtax.cluster.SshKey"),
+            authorized(&key.id, &key.fingerprint),
+        );
+        Ok(0)
     }
 }
 
@@ -220,8 +285,17 @@ pub struct Revoke {
 
 impl Revoke {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let request = api::RevokeRequest {
+            gateway: self.id,
+            key: self.key,
+        };
+        let control = cx.control().await?;
+        let answer = control.gateway.revoke(request).await?.into_inner();
+        cx.out.answer(
+            json::of(&answer, "virtax.control.gateway.RevokeAnswer"),
+            revoked(&answer.revoked),
+        );
+        Ok(0)
     }
 }
 
@@ -233,13 +307,54 @@ pub struct Remove {
 
 impl Remove {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let control = cx.control().await?;
+        let answer = control
+            .gateway
+            .remove(api::RemoveRequest { gateway: self.id })
+            .await?
+            .into_inner();
+        cx.out.answer(
+            json::of(&answer, "virtax.control.gateway.RemoveAnswer"),
+            removed(&answer.removed),
+        );
+        Ok(0)
     }
 }
 
-fn unwired() -> Failure {
-    Failure::unavailable("not wired to the API yet")
+fn answer_gateway(cx: &Cx, gateway: &cluster::Gateway) {
+    cx.out.answer(
+        json::of(gateway, "virtax.cluster.Gateway"),
+        gateway_item(&gateway_seen(gateway)),
+    );
+}
+
+fn gateway_seen(gateway: &cluster::Gateway) -> GatewaySeen {
+    GatewaySeen {
+        id: gateway.id.clone(),
+        name: about::named(&gateway.name),
+        range: gateway.range.clone(),
+        address: gateway.address.clone(),
+        port: about::port(gateway.port),
+        to: gateway.to.clone(),
+        from: gateway.from.clone(),
+        host_key: gateway
+            .host_key
+            .as_ref()
+            .map(|key| key.fingerprint.clone())
+            .unwrap_or_default(),
+        keys: gateway
+            .keys
+            .iter()
+            .map(|key| KeySeen {
+                id: key.id.clone(),
+                fingerprint: key.fingerprint.clone(),
+                name: about::named(&key.name),
+                users: key.users.clone(),
+            })
+            .collect(),
+        labels: about::sorted(&gateway.labels),
+        tags: gateway.tags.clone(),
+    }
 }
 
 fn here(file: &str) -> PathBuf {

@@ -1,11 +1,13 @@
-#![expect(dead_code, reason = "the views wait for the control API's messages")]
-
 use clap::{Args, Subcommand};
 
+use virtax_cluster::proto as cluster;
+use virtax_control_api::{guest_service as guests, host_service as hosts};
+
 use crate::Ran;
+use crate::about;
 use crate::completion::{self, Thing};
 use crate::cx::Cx;
-use crate::failure::Failure;
+use crate::json;
 use crate::out::{Item, Table, View};
 use crate::shown;
 use crate::words::SecretRef;
@@ -35,8 +37,17 @@ pub struct HostGet {
 
 impl HostGet {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let control = cx.control().await?;
+        let service = control
+            .host_service
+            .get(hosts::GetRequest { service: self.name })
+            .await?
+            .into_inner();
+        cx.out.answer(
+            json::of(&service, "virtax.cluster.HostService"),
+            host_service_item(&host_seen(&service)),
+        );
+        Ok(0)
     }
 }
 
@@ -45,8 +56,18 @@ pub struct HostList {}
 
 impl HostList {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let control = cx.control().await?;
+        let answer = control
+            .host_service
+            .list(hosts::ListRequest {})
+            .await?
+            .into_inner();
+        let seen: Vec<HostServiceSeen> = answer.host_services.iter().map(host_seen).collect();
+        cx.out.answer(
+            json::of(&answer, "virtax.control.host_service.ListAnswer"),
+            host_service_table(&seen),
+        );
+        Ok(0)
     }
 }
 
@@ -75,8 +96,17 @@ pub struct GuestGet {
 
 impl GuestGet {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let control = cx.control().await?;
+        let service = control
+            .guest_service
+            .get(guests::GetRequest { service: self.name })
+            .await?
+            .into_inner();
+        cx.out.answer(
+            json::of(&service, "virtax.cluster.GuestService"),
+            guest_service_item(&guest_seen(&service)),
+        );
+        Ok(0)
     }
 }
 
@@ -85,13 +115,64 @@ pub struct GuestList {}
 
 impl GuestList {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let control = cx.control().await?;
+        let answer = control
+            .guest_service
+            .list(guests::ListRequest {})
+            .await?
+            .into_inner();
+        let seen: Vec<GuestServiceSeen> = answer.guest_services.iter().map(guest_seen).collect();
+        cx.out.answer(
+            json::of(&answer, "virtax.control.guest_service.ListAnswer"),
+            guest_service_table(&seen),
+        );
+        Ok(0)
     }
 }
 
-fn unwired() -> Failure {
-    Failure::unavailable("not wired to the API yet")
+fn host_seen(service: &cluster::HostService) -> HostServiceSeen {
+    use cluster::host_service::variable::Value;
+    let mut variables: Vec<(String, Variable)> = service
+        .variables
+        .iter()
+        .filter_map(|(name, variable)| {
+            let value = match variable.value.as_ref()? {
+                Value::Text(text) => Variable::Value(text.clone()),
+                Value::Secret(secret) => Variable::Secret(about::secret_word(Some(secret))),
+            };
+            Some((name.clone(), value))
+        })
+        .collect();
+    variables.sort_by(|(one, _), (other, _)| one.cmp(other));
+    HostServiceSeen {
+        name: service.name.clone(),
+        at: service.at.clone(),
+        image: service.image.clone(),
+        command: service.command.clone(),
+        args: service.args.clone(),
+        config: service.config.clone(),
+        variables,
+    }
+}
+
+fn guest_seen(service: &cluster::GuestService) -> GuestServiceSeen {
+    GuestServiceSeen {
+        name: service.name.clone(),
+        image: service.image.clone(),
+        command: service.command.clone(),
+        hooks: service
+            .hooks()
+            .map(|hook| {
+                match hook {
+                    cluster::Hook::BeforeCapture => "before-capture",
+                    cluster::Hook::AfterStartFromPoint => "after-start-from-point",
+                    cluster::Hook::AfterWake => "after-wake",
+                }
+                .to_owned()
+            })
+            .collect(),
+        keeps: service.keeps.clone(),
+    }
 }
 
 pub enum Variable {
@@ -105,8 +186,13 @@ pub struct HostServiceSeen {
     pub image: String,
     pub command: Vec<String>,
     pub args: Vec<String>,
-    pub config: Option<serde_json::Value>,
+    pub config: Option<String>,
     pub variables: Vec<(String, Variable)>,
+}
+
+fn one_line(config: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(config)
+        .map_or_else(|_| config.to_owned(), |value| value.to_string())
 }
 
 fn nonempty(text: String) -> Option<String> {
@@ -137,14 +223,7 @@ pub fn host_service_item(service: &HostServiceSeen) -> View {
             ("Address", service.at.clone().into()),
             ("Image", service.image.clone().into()),
             ("Command", command.into()),
-            (
-                "Config",
-                service
-                    .config
-                    .as_ref()
-                    .map(|config| config.to_string())
-                    .into(),
-            ),
+            ("Config", service.config.as_deref().map(one_line).into()),
             ("Variables", variables.into()),
         ],
     })

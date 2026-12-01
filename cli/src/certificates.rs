@@ -1,13 +1,16 @@
-#![expect(dead_code, reason = "the views wait for the control API's messages")]
-
 use std::collections::BTreeMap;
 
 use clap::{Args, Subcommand};
 
+use virtax_cluster::proto as cluster;
+use virtax_control_api::{certificate as api, issuer as issuers};
+
 use crate::Ran;
+use crate::about;
 use crate::completion::{self, Thing};
 use crate::cx::Cx;
 use crate::failure::{Class, Failure};
+use crate::json;
 use crate::out::{Item, Status, Table, View};
 use crate::shown;
 use crate::words::{self, Describe, Filter, Redescribe, SecretRef};
@@ -37,8 +40,18 @@ pub struct IssuerGet {
 
 impl IssuerGet {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let control = cx.control().await?;
+        let answer = control
+            .issuer
+            .get(issuers::GetRequest { issuer: self.name })
+            .await?
+            .into_inner();
+        let issuer = issuer_seen(&answer.issuer.clone().unwrap_or_default());
+        cx.out.answer(
+            json::of(&answer, "virtax.control.issuer.GetAnswer"),
+            issuer_item(&issuer, answer.default),
+        );
+        Ok(0)
     }
 }
 
@@ -47,8 +60,18 @@ pub struct IssuerList {}
 
 impl IssuerList {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let control = cx.control().await?;
+        let answer = control
+            .issuer
+            .list(issuers::ListRequest {})
+            .await?
+            .into_inner();
+        let seen: Vec<IssuerSeen> = answer.issuers.iter().map(issuer_seen).collect();
+        cx.out.answer(
+            json::of(&answer, "virtax.control.issuer.ListAnswer"),
+            issuer_table(&seen, answer.default.as_deref()),
+        );
+        Ok(0)
     }
 }
 
@@ -111,8 +134,18 @@ pub struct Import {
 
 impl Import {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let request = api::GivenRequest {
+            certificate: Some(about::secret_ref(&self.certificate)),
+            key: Some(about::secret_ref(&self.key)),
+            described: Some(about::described(&self.describe)),
+        };
+        let control = cx.control().await?;
+        let certificate = control.certificate.given(request).await?.into_inner();
+        cx.out.answer(
+            json::of(&certificate, CERTIFICATE),
+            certificate_item(&certificate_seen(&certificate)),
+        );
+        Ok(0)
     }
 }
 
@@ -131,8 +164,18 @@ impl Issue {
         if self.hostnames.is_empty() {
             return Err(Failure::invalid("give at least one name in DNS"));
         }
-        let _ = cx;
-        Err(unwired())
+        let request = api::IssueRequest {
+            hostnames: self.hostnames,
+            issuer: self.issuer,
+            described: Some(about::described(&self.describe)),
+        };
+        let control = cx.control().await?;
+        let certificate = control.certificate.issue(request).await?.into_inner();
+        cx.out.answer(
+            json::of(&certificate, CERTIFICATE),
+            certificate_item(&certificate_seen(&certificate)),
+        );
+        Ok(0)
     }
 }
 
@@ -144,8 +187,19 @@ pub struct Get {
 
 impl Get {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let control = cx.control().await?;
+        let certificate = control
+            .certificate
+            .get(api::GetRequest {
+                certificate: self.id,
+            })
+            .await?
+            .into_inner();
+        cx.out.answer(
+            json::of(&certificate, CERTIFICATE),
+            certificate_item(&certificate_seen(&certificate)),
+        );
+        Ok(0)
     }
 }
 
@@ -165,8 +219,19 @@ pub struct List {
 
 impl List {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let request = api::ListRequest {
+            issuer: self.issuer,
+            covering: self.covering,
+            matching: Some(about::matching(&self.filter)),
+        };
+        let control = cx.control().await?;
+        let answer = control.certificate.list(request).await?.into_inner();
+        let seen: Vec<CertificateSeen> = answer.certificates.iter().map(certificate_seen).collect();
+        cx.out.answer(
+            json::of(&answer, "virtax.control.certificate.ListAnswer"),
+            certificate_table(&seen),
+        );
+        Ok(0)
     }
 }
 
@@ -180,8 +245,17 @@ pub struct Update {
 
 impl Update {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let request = api::UpdateRequest {
+            certificate: self.id,
+            described: Some(about::redescribed(&self.redescribe)),
+        };
+        let control = cx.control().await?;
+        let certificate = control.certificate.update(request).await?.into_inner();
+        cx.out.answer(
+            json::of(&certificate, CERTIFICATE),
+            certificate_item(&certificate_seen(&certificate)),
+        );
+        Ok(0)
     }
 }
 
@@ -197,7 +271,21 @@ impl Wait {
             Status::Doing,
             &format!("Waiting for the certificate {}…", self.id),
         );
-        Err(unwired())
+        let control = cx.control().await?;
+        let request = api::ReadyRequest {
+            certificate: self.id,
+        };
+        let certificate = tokio::select! {
+            certificate = control.certificate.ready(request) => certificate?.into_inner(),
+            _ = tokio::signal::ctrl_c() => return Ok(INTERRUPTED),
+        };
+        let seen = certificate_seen(&certificate);
+        if let Some(failure) = not_issued(&seen) {
+            return Err(failure);
+        }
+        cx.out
+            .answer(json::of(&certificate, CERTIFICATE), issued(&seen));
+        Ok(0)
     }
 }
 
@@ -209,8 +297,19 @@ pub struct Renew {
 
 impl Renew {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let control = cx.control().await?;
+        let certificate = control
+            .certificate
+            .renew(api::RenewRequest {
+                certificate: self.id,
+            })
+            .await?
+            .into_inner();
+        cx.out.answer(
+            json::of(&certificate, CERTIFICATE),
+            renewing_of(&certificate_seen(&certificate)),
+        );
+        Ok(0)
     }
 }
 
@@ -222,13 +321,83 @@ pub struct Remove {
 
 impl Remove {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let control = cx.control().await?;
+        let answer = control
+            .certificate
+            .remove(api::RemoveRequest {
+                certificate: self.id,
+            })
+            .await?
+            .into_inner();
+        cx.out.answer(
+            json::of(&answer, "virtax.control.certificate.RemoveAnswer"),
+            removed(&answer.removed),
+        );
+        Ok(0)
     }
 }
 
-fn unwired() -> Failure {
-    Failure::unavailable("not wired to the API yet")
+const CERTIFICATE: &str = "virtax.cluster.Certificate";
+const INTERRUPTED: u8 = 130;
+
+fn issuer_seen(issuer: &cluster::IssuerSeen) -> IssuerSeen {
+    use cluster::issuer_seen::Kind;
+    match &issuer.kind {
+        Some(Kind::Ca(ca)) => IssuerSeen {
+            name: ca.name.clone(),
+            kind: IssuerKind::Ca { days: ca.days },
+        },
+        Some(Kind::Acme(acme)) => IssuerSeen {
+            name: acme.name.clone(),
+            kind: IssuerKind::Acme {
+                directory: acme.directory.clone(),
+                email: acme.email.clone(),
+                challenge: match acme.challenge() {
+                    cluster::Challenge::Http01 => "http-01",
+                    cluster::Challenge::Dns01 => "dns-01",
+                }
+                .to_owned(),
+            },
+        },
+        None => IssuerSeen {
+            name: String::new(),
+            kind: IssuerKind::Ca { days: None },
+        },
+    }
+}
+
+fn certificate_seen(certificate: &cluster::Certificate) -> CertificateSeen {
+    use cluster::certificate::{Source as From, State as Is};
+    CertificateSeen {
+        id: certificate.id.clone(),
+        name: about::named(&certificate.name),
+        hostnames: certificate.hostnames.clone(),
+        source: match &certificate.source {
+            Some(From::Secrets(secrets)) => Source::Secrets {
+                certificate: about::secret_word(secrets.certificate.as_ref()),
+                key: about::secret_word(secrets.key.as_ref()),
+            },
+            Some(From::Issuer(issuer)) => Source::Issuer(issuer.issuer.clone()),
+            None => Source::Issuer(String::new()),
+        },
+        state: match certificate.state() {
+            Is::Pending => State::Pending,
+            Is::Issued => State::Issued,
+            Is::Failed => State::Failed,
+            Is::Expired => State::Expired,
+        },
+        why: certificate.why.clone(),
+        expires: certificate
+            .expires
+            .as_ref()
+            .and_then(|at| jiff::Timestamp::new(at.seconds, at.nanos).ok()),
+        labels: about::sorted(&certificate.labels),
+        tags: certificate.tags.clone(),
+    }
+}
+
+fn renewing_of(certificate: &CertificateSeen) -> View {
+    renewing(&certificate.id)
 }
 
 pub enum IssuerKind {

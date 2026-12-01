@@ -1,13 +1,15 @@
-#![expect(dead_code, reason = "the views wait for the control API's messages")]
-
 use std::collections::BTreeMap;
 
 use clap::{Args, Subcommand, ValueEnum};
 
+use virtax_cluster::proto as cluster;
+use virtax_control_api::{port as api, range as ranges};
+
 use crate::Ran;
+use crate::about;
 use crate::completion::{self, Thing};
 use crate::cx::Cx;
-use crate::failure::Failure;
+use crate::json;
 use crate::out::{Item, Table, View};
 use crate::shown;
 use crate::words::{self, Describe, Filter, PortTarget, Ports, Redescribe};
@@ -37,8 +39,17 @@ pub struct RangeGet {
 
 impl RangeGet {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let control = cx.control().await?;
+        let range = control
+            .range
+            .get(ranges::GetRequest { range: self.name })
+            .await?
+            .into_inner();
+        cx.out.answer(
+            json::of(&range, "virtax.cluster.Range"),
+            range_item(&range_seen(&range)),
+        );
+        Ok(0)
     }
 }
 
@@ -47,8 +58,18 @@ pub struct RangeList {}
 
 impl RangeList {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let control = cx.control().await?;
+        let answer = control
+            .range
+            .list(ranges::ListRequest {})
+            .await?
+            .into_inner();
+        let seen: Vec<RangeSeen> = answer.ranges.iter().map(range_seen).collect();
+        cx.out.answer(
+            json::of(&answer, "virtax.control.range.ListAnswer"),
+            range_table(&seen),
+        );
+        Ok(0)
     }
 }
 
@@ -123,8 +144,23 @@ pub struct Allocate {
 
 impl Allocate {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let request = api::AllocateRequest {
+            range: self.range,
+            protocol: match self.protocol {
+                Protocol::Tcp => cluster::Protocol::Tcp,
+                Protocol::Udp => cluster::Protocol::Udp,
+            }
+            .into(),
+            address: self.address,
+            port: self.port.map(about::port_or_range),
+            to: self.to.as_ref().map(target),
+            from: about::blocks(self.from),
+            described: Some(about::described(&self.describe)),
+        };
+        let control = cx.control().await?;
+        let port = control.port.allocate(request).await?.into_inner();
+        answer_port(cx, &port);
+        Ok(0)
     }
 }
 
@@ -136,8 +172,14 @@ pub struct Get {
 
 impl Get {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let control = cx.control().await?;
+        let port = control
+            .port
+            .get(api::GetRequest { port: self.id })
+            .await?
+            .into_inner();
+        answer_port(cx, &port);
+        Ok(0)
     }
 }
 
@@ -157,8 +199,19 @@ pub struct List {
 
 impl List {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let request = api::ListRequest {
+            range: self.range,
+            machine: self.machine,
+            matching: Some(about::matching(&self.filter)),
+        };
+        let control = cx.control().await?;
+        let answer = control.port.list(request).await?.into_inner();
+        let seen: Vec<PortSeen> = answer.ports.iter().map(port_seen).collect();
+        cx.out.answer(
+            json::of(&answer, "virtax.control.port.ListAnswer"),
+            port_table(&seen),
+        );
+        Ok(0)
     }
 }
 
@@ -172,8 +225,14 @@ pub struct Update {
 
 impl Update {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let request = api::UpdateRequest {
+            port: self.id,
+            described: Some(about::redescribed(&self.redescribe)),
+        };
+        let control = cx.control().await?;
+        let port = control.port.update(request).await?.into_inner();
+        answer_port(cx, &port);
+        Ok(0)
     }
 }
 
@@ -192,8 +251,15 @@ pub struct Route {
 
 impl Route {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let request = api::PointRequest {
+            port: self.id,
+            to: self.to.as_ref().map(target),
+        };
+        let control = cx.control().await?;
+        let port = control.port.point(request).await?.into_inner();
+        cx.out
+            .answer(json::of(&port, PUBLIC_PORT), routed(&port_seen(&port)));
+        Ok(0)
     }
 }
 
@@ -210,8 +276,15 @@ pub struct Allow {
 
 impl Allow {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let request = api::AllowRequest {
+            port: self.id,
+            from: about::blocks(self.from),
+        };
+        let control = cx.control().await?;
+        let port = control.port.allow(request).await?.into_inner();
+        cx.out
+            .answer(json::of(&port, PUBLIC_PORT), allowed(&port_seen(&port)));
+        Ok(0)
     }
 }
 
@@ -223,13 +296,76 @@ pub struct Release {
 
 impl Release {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx;
-        Err(unwired())
+        let control = cx.control().await?;
+        let answer = control
+            .port
+            .release(api::ReleaseRequest { port: self.id })
+            .await?
+            .into_inner();
+        cx.out.answer(
+            json::of(&answer, "virtax.control.port.ReleaseAnswer"),
+            released(&answer.released),
+        );
+        Ok(0)
     }
 }
 
-fn unwired() -> Failure {
-    Failure::unavailable("not wired to the API yet")
+const PUBLIC_PORT: &str = "virtax.cluster.PublicPort";
+
+fn answer_port(cx: &Cx, port: &cluster::PublicPort) {
+    cx.out
+        .answer(json::of(port, PUBLIC_PORT), port_item(&port_seen(port)));
+}
+
+fn target(to: &PortTarget) -> cluster::Target {
+    cluster::Target {
+        machine: to.machine.clone(),
+        net: to.net.clone(),
+        port: u32::from(to.port),
+    }
+}
+
+fn range_seen(range: &cluster::Range) -> RangeSeen {
+    RangeSeen {
+        name: range.name.clone(),
+        used_for: match range.r#use() {
+            cluster::RangeUse::Ports => "ports",
+            cluster::RangeUse::Hosts => "hosts",
+        }
+        .to_owned(),
+        blocks: range.blocks.clone(),
+        held: range
+            .held
+            .iter()
+            .map(|one| Held {
+                address: one.address.clone(),
+                by: one.by.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn port_seen(port: &cluster::PublicPort) -> PortSeen {
+    PortSeen {
+        id: port.id.clone(),
+        name: about::named(&port.name),
+        range: port.range.clone(),
+        address: port.address.clone(),
+        port: about::port(port.port),
+        protocol: match port.protocol() {
+            cluster::Protocol::Tcp => "tcp",
+            cluster::Protocol::Udp => "udp",
+        }
+        .to_owned(),
+        to: port.to.as_ref().map(|to| PortTarget {
+            machine: to.machine.clone(),
+            net: to.net.clone(),
+            port: about::port(to.port),
+        }),
+        from: port.from.clone(),
+        labels: about::sorted(&port.labels),
+        tags: port.tags.clone(),
+    }
 }
 
 pub struct Held {
