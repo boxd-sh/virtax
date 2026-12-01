@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, CommandFactory, ValueEnum};
 use clap_complete::engine::{ArgValueCompleter, CompletionCandidate};
-use clap_complete::env::{Bash, CompleteEnv, EnvCompleter, Fish, Zsh};
+use clap_complete::env::{Bash, CompleteEnv, EnvCompleter, Fish, Shells, Zsh};
 use serde_json::json;
 
 use crate::Ran;
@@ -24,6 +24,46 @@ const INDEX: &str = "_CLAP_COMPLETE_INDEX";
 const PATIENCE: Duration = Duration::from_secs(1);
 
 static STARTED: OnceLock<Instant> = OnceLock::new();
+
+const SHELLS: Shells<'static> = Shells(&[&Bash, &Keeping, &Fish]);
+
+struct Keeping;
+
+impl EnvCompleter for Keeping {
+    fn name(&self) -> &'static str {
+        Zsh.name()
+    }
+
+    fn is(&self, name: &str) -> bool {
+        Zsh.is(name)
+    }
+
+    fn write_registration(
+        &self,
+        var: &str,
+        name: &str,
+        bin: &str,
+        completer: &str,
+        buf: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        let mut script = Vec::new();
+        Zsh.write_registration(var, name, bin, completer, &mut script)?;
+        let script = String::from_utf8_lossy(&script)
+            .replace("'values' dirs -S", "'values' dirs -U -S")
+            .replace("'values' other\n", "'values' other -U\n");
+        buf.write_all(script.as_bytes())
+    }
+
+    fn write_complete(
+        &self,
+        cmd: &mut clap::Command,
+        args: Vec<std::ffi::OsString>,
+        current_dir: Option<&std::path::Path>,
+        buf: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        Zsh.write_complete(cmd, args, current_dir, buf)
+    }
+}
 
 #[derive(Args)]
 #[command(
@@ -49,7 +89,7 @@ impl Shell {
     fn completer(self) -> &'static dyn EnvCompleter {
         match self {
             Self::Bash => &Bash,
-            Self::Zsh => &Zsh,
+            Self::Zsh => &Keeping,
             Self::Fish => &Fish,
         }
     }
@@ -103,6 +143,7 @@ pub fn complete() {
     let here = std::env::current_dir().ok();
     match CompleteEnv::with_factory(command)
         .var(VARIABLE)
+        .shells(SHELLS)
         .try_complete(std::env::args_os(), here.as_deref())
     {
         Ok(true) => std::process::exit(0),
