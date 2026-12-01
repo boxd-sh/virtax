@@ -1,9 +1,9 @@
 use aya_ebpf::programs::TcContext;
-use virtax_network_maps::{Config, Net, wrapped};
+use virtax_network_maps::{Config, wrapped};
 
 use crate::decision::{Decision, Reason};
 use crate::packet::{self, Frame, IPV4, same};
-use crate::wrap::{self, Wrapping};
+use crate::wrap;
 use crate::{deliver, maps};
 
 pub fn from_other_hosts(ctx: &TcContext, config: &Config) -> i32 {
@@ -15,6 +15,9 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 2]) -> Decision {
     let Some(wrapping) = wrap::unwrapped(ctx, config, traced) else {
         return Decision::Drop(Reason::NotWrapped);
     };
+    if !maps::is_underlay(wrapping.source) {
+        return Decision::Drop(Reason::UnknownSource);
+    }
     let Some(frame) = Frame::headers(ctx) else {
         return Decision::Drop(Reason::Short);
     };
@@ -42,17 +45,8 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 2]) -> Decision {
             deliver::to_net(frame, config, &net, destination, wrapped::SENT_ON)
         };
     }
-    match admitted(&net, maps::net(packet.ip.source), &wrapping) {
-        Ok(()) => deliver::to_net(frame, config, &net, destination, wrapped::NORMAL),
-        Err(reason) => Decision::Drop(reason),
-    }
-}
-
-fn admitted(receiver: &Net, sender: Option<Net>, wrapping: &Wrapping) -> Result<(), Reason> {
-    match sender {
-        Some(sender) if sender.network == receiver.network => Ok(()),
-        Some(_) => Err(Reason::OtherNetwork),
-        None if maps::is_underlay(wrapping.source) => Ok(()),
-        None => Err(Reason::UnknownSource),
+    match maps::net(packet.ip.source) {
+        Some(sender) if sender.network != net.network => Decision::Drop(Reason::OtherNetwork),
+        _ => deliver::to_net(frame, config, &net, destination, wrapped::NORMAL),
     }
 }

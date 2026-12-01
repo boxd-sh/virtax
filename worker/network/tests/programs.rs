@@ -896,6 +896,17 @@ fn from_an_unknown_underlay_a_packet_from_outside_the_nets_is_dropped() {
 
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn from_an_unknown_underlay_even_a_net_on_the_same_network_is_dropped() {
+    let mut kernel = Kernel::new();
+    let packet = wrapped_packet(REMOTE, SENDER);
+    dropped(
+        &kernel.sent_by_another_host(&packet, STRANGER, wrapped::NORMAL),
+        reason::UNKNOWN_SOURCE,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn a_packet_for_a_moved_machine_is_sent_on_once() {
     let mut kernel = Kernel::new();
     let packet = wrapped_packet(REMOTE, MOVED);
