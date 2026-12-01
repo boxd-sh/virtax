@@ -16,6 +16,7 @@ members = [
     "worker/bin",
     "worker/images",
     "worker/kernel",
+    "worker/network/maps",
     "worker/storage",
     "worker/storage/pool",
     "worker/storage/pool/try",
@@ -36,6 +37,7 @@ virtax-cluster = { path = "cluster" }
 virtax-control-api = { path = "control/api" }
 virtax-host-module = { path = "worker/kernel" }
 virtax-images = { path = "worker/images" }
+virtax-network-maps = { path = "worker/network/maps" }
 virtax-machine = { path = "machine" }
 virtax-pool = { path = "worker/storage/pool" }
 virtax-program = { path = "program" }

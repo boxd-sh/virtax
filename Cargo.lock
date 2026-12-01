@@ -1817,6 +1817,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-network-maps"
+version = "0.0.0"
+dependencies = [
+ "aya",
+]
+
+[[package]]
 name = "virtax-pool"
 version = "0.0.0"
 dependencies = [
