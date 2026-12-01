@@ -84,6 +84,8 @@ pub fn remember(remembered: &Remembered) -> Result<(), Failure> {
         .mode(0o600)
         .open(&temporary)
         .map_err(cannot)?;
+    out.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(cannot)?;
     out.write_all(&text).map_err(cannot)?;
     fs::rename(&temporary, &path).map_err(cannot)?;
     Ok(())
@@ -103,14 +105,27 @@ pub fn name(word: &str) -> Result<ApiName, String> {
 }
 
 pub fn api() -> Result<ApiName, Failure> {
-    let word = variable(API)
-        .or_else(|| remembered().map(|remembered| remembered.api))
+    api_of(variable(API), remembered())
+}
+
+fn api_of(variable: Option<String>, remembered: Option<Remembered>) -> Result<ApiName, Failure> {
+    let word = variable
+        .or_else(|| remembered.map(|remembered| remembered.api))
         .ok_or_else(|| Failure::invalid("vx does not know which API to call: sign in with vx login --api NAME, or set VIRTAX_API"))?;
     name(&word).map_err(Failure::invalid)
 }
 
 pub fn proof(to: &ApiName) -> Result<Proof, Failure> {
-    if let Some(key) = variable(KEY) {
+    proof_of(to, variable(KEY), remembered(), jiff::Timestamp::now())
+}
+
+fn proof_of(
+    to: &ApiName,
+    key: Option<String>,
+    remembered: Option<Remembered>,
+    now: jiff::Timestamp,
+) -> Result<Proof, Failure> {
+    if let Some(key) = key {
         return key.parse().map_err(|_| {
             Failure::invalid(format!(
                 "the secret in {KEY} is not an API key's secret: it has a character that is not visible ASCII"
@@ -124,11 +139,11 @@ pub fn proof(to: &ApiName) -> Result<Proof, Failure> {
         )
         .detail("api", to.as_str())
     };
-    let remembered = remembered().ok_or_else(not_signed_in)?;
+    let remembered = remembered.ok_or_else(not_signed_in)?;
     if remembered.api != to.as_str() {
         return Err(not_signed_in());
     }
-    if remembered.session.until <= jiff::Timestamp::now() {
+    if remembered.session.until <= now {
         return Err(Failure::new(
             Class::Forbidden,
             "the session has ended: sign in again with vx login",
@@ -147,9 +162,8 @@ pub fn proof(to: &ApiName) -> Result<Proof, Failure> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_remembered_session_reads_back() {
-        let remembered = Remembered {
+    fn session() -> Remembered {
+        Remembered {
             api: "api.example.com".into(),
             session: Session {
                 token: "t".into(),
@@ -160,7 +174,62 @@ mod tests {
                 },
                 until: "2026-12-31T00:00:00Z".parse().unwrap(),
             },
-        };
+        }
+    }
+
+    fn at(time: &str) -> jiff::Timestamp {
+        time.parse().unwrap()
+    }
+
+    #[test]
+    fn the_api_is_the_variable_else_the_remembered_one() {
+        assert_eq!(
+            api_of(Some("10.0.0.1".into()), Some(session()))
+                .unwrap()
+                .as_str(),
+            "10.0.0.1"
+        );
+        assert_eq!(
+            api_of(None, Some(session())).unwrap().as_str(),
+            "api.example.com"
+        );
+        let none = api_of(None, None).unwrap_err();
+        assert_eq!(none.class, Class::Invalid);
+        assert_eq!(
+            none.reason,
+            "vx does not know which API to call: sign in with vx login --api NAME, or set VIRTAX_API"
+        );
+        assert!(
+            api_of(Some("api:7400".into()), None)
+                .unwrap_err()
+                .reason
+                .contains("'api:7400'")
+        );
+    }
+
+    #[test]
+    fn a_key_proves_anywhere_and_a_session_only_where_it_was_made() {
+        let here: ApiName = "api.example.com".parse().unwrap();
+        let there: ApiName = "other.example.com".parse().unwrap();
+        let now = at("2026-12-01T00:00:00Z");
+        assert!(proof_of(&there, Some("k".into()), None, now).is_ok());
+        assert!(proof_of(&here, None, Some(session()), now).is_ok());
+        let elsewhere = proof_of(&there, None, Some(session()), now).unwrap_err();
+        assert_eq!(elsewhere.class, Class::Forbidden);
+        assert_eq!(
+            elsewhere.json(),
+            serde_json::json!({"failure": "forbidden", "reason": "nothing proves who is calling: sign in with vx login, or set VIRTAX_API_KEY", "api": "other.example.com"})
+        );
+        let ended = proof_of(&here, None, Some(session()), at("2027-01-01T00:00:00Z")).unwrap_err();
+        assert_eq!(
+            ended.json(),
+            serde_json::json!({"failure": "forbidden", "reason": "the session has ended: sign in again with vx login", "api": "api.example.com", "person": "p-1"})
+        );
+    }
+
+    #[test]
+    fn a_remembered_session_reads_back() {
+        let remembered = session();
         let text = serde_json::to_string(&remembered).unwrap();
         assert!(text.contains("\"until\":\"2026-12-31T00:00:00Z\""));
         let back: Remembered = serde_json::from_str(&text).unwrap();
