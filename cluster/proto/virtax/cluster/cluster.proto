@@ -412,6 +412,9 @@ message Reported {
     Doing doing = 3;
     // When it was called off, by the clock of the node that told it.
     google.protobuf.Timestamp at = 4;
+    // The point of the hibernation that is called off: a call-off of any
+    // other than the machine's current hibernation changes nothing.
+    string point = 5;
   }
   message GivenBack {
     StoredLayerName layer = 1;

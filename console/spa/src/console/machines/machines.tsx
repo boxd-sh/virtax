@@ -44,7 +44,7 @@ const columns: Column<Placed>[] = [
     waits: "id",
     mono: true,
   },
-  { heading: "Worker", shows: (machine) => machine.on ?? "none, while hibernated", sorts: (machine) => machine.on ?? "", waits: "word", mono: true },
+  { heading: "Worker", shows: (machine) => machine.on ?? "none", sorts: (machine) => machine.on ?? "", waits: "word", mono: true },
   { heading: "Made", shows: (machine) => <Moment at={new Date(machine.made)} form="ago" />, sorts: (machine) => machine.made, waits: "word" },
   { heading: "Labels", shows: (machine) => <Labels labels={machine.labels} tags={machine.tags} />, waits: "chips" },
 ];

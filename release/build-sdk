@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ $# -ne 1 ]; then
+    echo "usage: release/build-sdk <version>" >&2
+    exit 2
+fi
+
+version=$1
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/.." && pwd)
+sdk="$repo/sdk/typescript"
+out="$repo/dist/$version"
+
+export PATH="$HOME/.bun/bin:$PATH"
+
+if ! command -v bun >/dev/null 2>&1; then
+    echo "bun is required to build the TypeScript SDK" >&2
+    exit 1
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "python3 is required to package the TypeScript SDK" >&2
+    exit 1
+fi
+
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1"
+    else
+        shasum -a 256 "$1"
+    fi
+}
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+mkdir -p "$out"
+
+printf 'release: building @virtax/sdk for %s\n' "$version"
+(
+    cd "$sdk"
+    bun install --frozen-lockfile
+    bun run build
+)
+
+stage="$scratch/package"
+mkdir -p "$stage"
+cp -R "$sdk/src" "$sdk/dist" "$sdk/proto" "$stage/"
+cp "$sdk/package.json" "$stage/package.json"
+if [ -f "$sdk/README.md" ]; then
+    cp "$sdk/README.md" "$stage/README.md"
+fi
+
+sdk_version=$(
+    python3 - "$stage/package.json" "$version" <<'PY'
+import json
+import re
+import sys
+
+pkg_path, raw_version = sys.argv[1], sys.argv[2]
+with open(pkg_path, "r", encoding="utf-8") as f:
+    pkg = json.load(f)
+
+semver_re = re.compile(
+    r"^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$"
+)
+m = semver_re.match(raw_version)
+if m:
+    sdk_version = m.group(1)
+else:
+    base = re.match(r"^(\d+\.\d+\.\d+)", pkg.get("version", "0.1.0"))
+    base_ver = base.group(1) if base else "0.1.0"
+    parts = [p for p in re.split(r"[^0-9A-Za-z]+", raw_version) if p]
+    cleaned = []
+    for p in parts:
+        if p.isdigit():
+            cleaned.append(str(int(p)))
+        else:
+            cleaned.append(p)
+    if not cleaned:
+        raise SystemExit(f"cannot derive semver version from {raw_version!r}")
+    sdk_version = f"{base_ver}-{'.'.join(cleaned)}"
+
+pkg["version"] = sdk_version
+pkg.pop("private", None)
+scripts = pkg.get("scripts")
+if isinstance(scripts, dict):
+    scripts.pop("prepack", None)
+    if not scripts:
+        pkg.pop("scripts", None)
+
+with open(pkg_path, "w", encoding="utf-8") as f:
+    json.dump(pkg, f, indent=2)
+    f.write("\n")
+
+print(sdk_version)
+PY
+)
+
+tarball_name="virtax-sdk-${sdk_version}.tgz"
+tarball_path="$out/$tarball_name"
+COPYFILE_DISABLE=1 tar -C "$scratch" -czf "$tarball_path" package
+
+python3 - "$stage/package.json" "$tarball_path" "$tarball_name" "$out/virtax-sdk.meta.json" <<'PY'
+import base64
+import hashlib
+import json
+import sys
+
+pkg_path, tarball_path, tarball_name, meta_path = sys.argv[1:5]
+with open(pkg_path, "r", encoding="utf-8") as f:
+    manifest = json.load(f)
+with open(tarball_path, "rb") as f:
+    data = f.read()
+
+shasum = hashlib.sha1(data).hexdigest()
+integrity = "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode("ascii")
+
+meta = {
+    "name": manifest["name"],
+    "version": manifest["version"],
+    "tarball": tarball_name,
+    "shasum": shasum,
+    "integrity": integrity,
+    "manifest": manifest,
+}
+with open(meta_path, "w", encoding="utf-8") as f:
+    json.dump(meta, f, indent=2)
+    f.write("\n")
+PY
+
+(
+    cd "$out"
+    rm -f SHA256SUMS
+    for file in *; do
+        [ -f "$file" ] || continue
+        sha256_file "$file"
+    done | LC_ALL=C sort -k2 >SHA256SUMS
+)
+
+printf 'release: packaged %s (%s)\n' "$tarball_path" "$sdk_version"

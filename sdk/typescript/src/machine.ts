@@ -101,6 +101,8 @@ interface MachineCommon extends Described {
   readonly wanted: Phase;
   /** Why the machine is not yet as it is wanted, in plain words, when that is known; gone once it is as wanted. */
   readonly waiting?: string;
+  /** The last move or hibernation of the machine that was called off, why and when; it goes when a later one goes through, or when the machine is stopped. */
+  readonly calledOff?: { readonly doing: "move" | "hibernation"; readonly why: string; readonly at: Date };
   readonly moving?: NodeName;
 }
 

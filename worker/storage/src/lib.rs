@@ -153,16 +153,74 @@ pub async fn serve(
     }
     let blocks = Arc::new(blocks::Blocks::new(
         engine.clone(),
-        watcher,
+        watcher.clone(),
         vhost_directory(&sockets.blocks),
         config.queues.get(),
     ));
+    let storage_meter = opentelemetry::global::meter("virtax-storage");
     let _open_volumes = {
         let blocks = blocks.clone();
-        opentelemetry::global::meter("virtax-storage")
+        storage_meter
             .u64_observable_gauge(virtax_program::telemetry::metrics::storage::VOLUMES_OPEN)
             .with_unit("{volume}")
             .with_callback(move |observer| observer.observe(blocks.open_count(), &[]))
+            .build()
+    };
+    let _unpushed_layers = {
+        let engine = engine.clone();
+        storage_meter
+            .u64_observable_gauge(virtax_program::telemetry::metrics::storage::UNPUSHED_LAYERS)
+            .with_unit("{layer}")
+            .with_callback(move |observer| {
+                observer.observe(engine.left_to_push().len() as u64, &[])
+            })
+            .build()
+    };
+    let _local_tight = {
+        let engine = engine.clone();
+        storage_meter
+            .u64_observable_gauge(virtax_program::telemetry::metrics::storage::LOCAL_TIGHT)
+            .with_callback(move |observer| observer.observe(u64::from(engine.is_tight()), &[]))
+            .build()
+    };
+    let _writes_waiting = {
+        let watcher = watcher.clone();
+        storage_meter
+            .u64_observable_gauge(virtax_program::telemetry::metrics::storage::WRITES_WAITING)
+            .with_unit("{request}")
+            .with_callback(move |observer| observer.observe(watcher.stats().writes_waiting, &[]))
+            .build()
+    };
+    let _volumes_waiting = {
+        let watcher = watcher.clone();
+        storage_meter
+            .u64_observable_gauge(virtax_program::telemetry::metrics::storage::VOLUMES_WAITING)
+            .with_unit("{volume}")
+            .with_callback(move |observer| observer.observe(watcher.stats().volumes_waiting, &[]))
+            .build()
+    };
+    let _local_total = {
+        let watcher = watcher.clone();
+        storage_meter
+            .u64_observable_gauge(virtax_program::telemetry::metrics::storage::LOCAL_TOTAL)
+            .with_unit("By")
+            .with_callback(move |observer| {
+                if let Some(total) = watcher.stats().local_total {
+                    observer.observe(total, &[]);
+                }
+            })
+            .build()
+    };
+    let _local_free = {
+        let watcher = watcher.clone();
+        storage_meter
+            .u64_observable_gauge(virtax_program::telemetry::metrics::storage::LOCAL_FREE)
+            .with_unit("By")
+            .with_callback(move |observer| {
+                if let Some(free) = watcher.stats().local_free {
+                    observer.observe(free, &[]);
+                }
+            })
             .build()
     };
     let orders = orders::Orders::new(engine.clone(), link.clone(), module, blocks.clone());

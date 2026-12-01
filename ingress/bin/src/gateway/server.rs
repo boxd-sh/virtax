@@ -138,6 +138,7 @@ pub async fn connection(
     let running = match russh::server::run_stream(config, socket, handler).await {
         Ok(running) => running,
         Err(error) => {
+            crate::metered::connected(crate::metered::Kind::Gateway, false);
             tracing::debug!(%gateway, %error, "the connection ended before it began");
             return;
         }
@@ -154,12 +155,15 @@ pub async fn connection(
             .await;
         std::future::pending::<()>().await;
     };
+    let mut ok = true;
     tokio::select! {
         ended = running => if let Err(error) = ended {
+            ok = false;
             tracing::debug!(%gateway, %error, "the connection ended");
         },
         () = stopping => {}
     }
+    crate::metered::connected(crate::metered::Kind::Gateway, ok);
     ends.cancel();
 }
 

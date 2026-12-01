@@ -140,7 +140,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 ),
                 self.triggered.as_ref(),
             );
-            self.change(state, id, wanted).instrument(span).await
+            let started = std::time::Instant::now();
+            let res = self.change(state, id, wanted).instrument(span).await;
+            crate::metered::operation(
+                crate::metered::Operation::Alter,
+                started,
+                crate::metered::Outcome::of(&res),
+            );
+            res
         } else {
             self.change(state, id, wanted).await
         };

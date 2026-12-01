@@ -10,6 +10,7 @@ struct Instruments {
     fetch_duration: Histogram<f64>,
     push_bytes: Counter<u64>,
     push_duration: Histogram<f64>,
+    cache_evicted: Counter<u64>,
 }
 
 static INSTRUMENTS: LazyLock<Instruments> = LazyLock::new(|| {
@@ -30,6 +31,10 @@ static INSTRUMENTS: LazyLock<Instruments> = LazyLock::new(|| {
         push_duration: meter
             .f64_histogram(storage::CHUNK_PUSH_DURATION)
             .with_unit("s")
+            .build(),
+        cache_evicted: meter
+            .u64_counter(storage::CACHE_EVICTED_BYTES)
+            .with_unit("By")
             .build(),
     }
 });
@@ -68,4 +73,10 @@ pub fn pushed(moved: Moved, since: Instant) {
     INSTRUMENTS
         .push_duration
         .record(since.elapsed().as_secs_f64(), &moved.outcome());
+}
+
+pub fn evicted(bytes: u64) {
+    if bytes > 0 {
+        INSTRUMENTS.cache_evicted.add(bytes, &[]);
+    }
 }

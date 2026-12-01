@@ -5,7 +5,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use virtax_client::api::machine as api;
-use virtax_cluster::proto::{Placed, Wanted, placed};
+use virtax_cluster::proto::{Doing, LastCalledOff, Placed, Wanted, placed};
 use virtax_machine::proto::{self as model, Phase as ProtoPhase, device, egress};
 
 use crate::Ran;
@@ -302,6 +302,15 @@ fn present(text: String) -> Shown {
     }
 }
 
+fn called_off(off: &LastCalledOff) -> String {
+    let doing = match off.doing() {
+        Doing::Move => "move",
+        Doing::Hibernation => "hibernation",
+    };
+    let at = crate::cluster::moment(off.at.as_ref()).map_or_else(String::new, shown::when);
+    format!("{doing}, {at}: {}", off.why)
+}
+
 pub fn machine_item(machine: &Placed) -> View {
     let default = model::Shape::default();
     let shape = machine.shape.as_ref().unwrap_or(&default);
@@ -341,6 +350,10 @@ pub fn machine_item(machine: &Placed) -> View {
             ("Kind", kind_word(shape.kind()).into()),
             ("Phase", phase(machine).into()),
             ("Waiting for", machine.waiting.clone().into()),
+            (
+                "Called off",
+                machine.called_off.as_ref().map(called_off).into(),
+            ),
             ("Worker", machine.on.clone().into()),
             ("Moving to", machine.moving.clone().into()),
             ("Processors", processors.into()),

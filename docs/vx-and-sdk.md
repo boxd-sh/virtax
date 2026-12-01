@@ -50,7 +50,13 @@ $ vx machine list --network net_7c1e5a90b2d44f0e8a31
 
 ## The TypeScript SDK
 
-The SDK is the package `@virtax/sdk`. Make it from this repository with `npm pack` in `sdk/typescript`, and install the file that makes in your project. It carries everything it needs.
+The SDK is the package `@virtax/sdk`. Add the release bucket's static npm registry to your project's `.npmrc`:
+
+```ini
+@virtax:registry=https://storage.googleapis.com/virtax-releases/npm/
+```
+
+and install `@virtax/sdk` with `bun add @virtax/sdk` or `npm install @virtax/sdk`. You can also build a tarball directly from this repository with `npm pack` in `sdk/typescript`.
 
 This program makes a machine from an image, runs a command in it, and starts a second machine from a point of the first:
 

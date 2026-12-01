@@ -1161,6 +1161,101 @@ fn a_log_cleaned_while_it_is_written_and_stopped_in_the_middle_reads_the_same_ev
     );
 }
 
+/// Opens volume "v" on `node`, checks it against `model`, writes `region`
+/// MiB at `at` MiB and flushes it while the pool takes no writes, so that
+/// the write is on this worker's disk alone, and stops.
+fn write_kept_locally(place: &Place, node: &str, model: &mut Model, at: u64, seed: u64) {
+    let engine = place.worker(node);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    model.check(&disk);
+    place.pool.set_broken(true);
+    model.write(&disk, at * MIB, &pattern(seed, MIB as usize));
+    disk.flush().expect("a flush, kept on this worker's disk");
+    engine.stop();
+    place.pool.set_broken(false);
+}
+
+fn open_on(place: &Place, node: &str) {
+    place.record.put("v", 8 * MIB, &[], Some("v-0"), Some(node));
+}
+
+fn pushed_on(place: &Place, node: &str, model: &mut Model, at: u64, seed: u64) {
+    let engine = place.worker(node);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    model.check(&disk);
+    model.write(&disk, at * MIB, &pattern(seed, MIB as usize));
+    disk.flush().expect("a flush");
+    settle(&engine);
+    engine.stop();
+}
+
+#[test]
+fn a_flushed_write_survives_a_restart_on_the_worker_a_live_layer_moved_to() {
+    let place = Place::small();
+    let mut model = Model::new(8 * MIB);
+    open_on(&place, "worker-0");
+    pushed_on(&place, "worker-0", &mut model, 0, 1);
+    open_on(&place, "worker-1");
+    write_kept_locally(&place, "worker-1", &mut model, 2, 2);
+    let engine = place.worker("worker-1");
+    model.check(
+        &engine
+            .warm(&VolumeName::from("v"))
+            .expect("warm on worker-1 after a restart"),
+    );
+}
+
+#[test]
+fn a_live_layer_that_comes_back_to_a_worker_is_not_read_from_what_that_worker_kept_before() {
+    let place = Place::small();
+    let mut model = Model::new(8 * MIB);
+    open_on(&place, "worker-0");
+    pushed_on(&place, "worker-0", &mut model, 0, 11);
+    open_on(&place, "worker-1");
+    pushed_on(&place, "worker-1", &mut model, 1, 12);
+    open_on(&place, "worker-0");
+    pushed_on(&place, "worker-0", &mut model, 3, 13);
+    write_kept_locally(&place, "worker-0", &mut model, 4, 14);
+    let engine = place.worker("worker-0");
+    model.check(
+        &engine
+            .warm(&VolumeName::from("v"))
+            .expect("warm on worker-0 after a restart"),
+    );
+    engine.stop();
+    open_on(&place, "worker-2");
+    let third = place.worker("worker-2");
+    model.check(
+        &third
+            .warm(&VolumeName::from("v"))
+            .expect("warm on worker-2"),
+    );
+}
+
+#[test]
+fn a_worker_that_restarts_before_it_writes_to_a_layer_it_took_over_goes_on_in_its_own_segments() {
+    let place = Place::small();
+    let mut model = Model::new(8 * MIB);
+    open_on(&place, "worker-0");
+    pushed_on(&place, "worker-0", &mut model, 0, 21);
+    open_on(&place, "worker-1");
+    {
+        let engine = place.worker("worker-1");
+        model.check(&engine.warm(&VolumeName::from("v")).expect("warm"));
+        engine.stop();
+    }
+    pushed_on(&place, "worker-1", &mut model, 5, 22);
+    write_kept_locally(&place, "worker-1", &mut model, 6, 23);
+    pushed_on(&place, "worker-1", &mut model, 7, 24);
+    open_on(&place, "worker-2");
+    let third = place.worker("worker-2");
+    model.check(
+        &third
+            .warm(&VolumeName::from("v"))
+            .expect("warm on worker-2"),
+    );
+}
+
 #[test]
 fn a_frozen_layer_left_unfinished_is_finished_after_a_restart() {
     let place = Place::small();
@@ -2875,4 +2970,61 @@ fn a_disk_short_of_room_has_its_cache_dropped_and_what_reads_fetch_is_not_kept_u
         );
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn a_live_layer_whose_local_copies_are_dropped_while_reads_go_on_reads_back_whole_after_a_restart()
+{
+    let place = Place::small();
+    let size = 64 * MIB;
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&volume).expect("warm");
+        for round in 0..6 {
+            scribble(&mut model, &disk, 90 + round, 300);
+            disk.flush().expect("a flush");
+            settle(&engine);
+            let stop = AtomicBool::new(false);
+            thread::scope(|scope| {
+                let readers: Vec<_> = (0..3)
+                    .map(|reader| {
+                        let (stop, model, disk) = (&stop, &model, &disk);
+                        scope.spawn(move || {
+                            let mut seed = reader + 7;
+                            let mut rounds = 0;
+                            while !stop.load(Ordering::Acquire) || rounds < 20 {
+                                seed = next(seed);
+                                let at = (seed >> 11) % (size / MIB) * MIB;
+                                let mut read = vec![0; MIB as usize];
+                                disk.read(at, &mut read).expect("a read");
+                                assert!(
+                                    read[..] == model.bytes[at as usize..(at + MIB) as usize],
+                                    "a read while local copies are dropped differs at {at}"
+                                );
+                                rounds += 1;
+                            }
+                        })
+                    })
+                    .collect();
+                for _ in 0..4 {
+                    engine.make_room(8 * MIB);
+                    thread::sleep(Duration::from_millis(2));
+                }
+                stop.store(true, Ordering::Release);
+                for reader in readers {
+                    reader.join().expect("every read in flight reads right");
+                }
+            });
+        }
+        model.check(&disk);
+        engine.stop();
+    }
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm after a restart");
+    model.check(&disk);
 }

@@ -46,7 +46,7 @@ export function Overview({ machine }: { machine: Placed }) {
                   <span>{it.calledOff.why}</span>
                 </span>
               ),
-            Worker: (it) => (it.on ? <CopyText value={it.on} /> : "None while it is stopped or hibernated"),
+            Worker: (it) => (it.on ? <CopyText value={it.on} /> : "None"),
             "Last ended": (it) => it.ended && ("code" in it.ended ? `Its command exited with code ${it.ended.code}` : `Its command was ended by signal ${it.ended.signal}`),
           }}
         />

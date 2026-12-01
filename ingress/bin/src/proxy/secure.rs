@@ -112,7 +112,9 @@ async fn handle(
         }
         Served::Host(host) => {
             let host = host.clone();
-            hosted(stream, accepted, seen, ends, view, host, learned, name).await
+            let res = hosted(stream, accepted, seen, ends, view, host, learned, name).await;
+            crate::metered::connected(crate::metered::Kind::Host, res.is_ok());
+            res
         }
     }
 }

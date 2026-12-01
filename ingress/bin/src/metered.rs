@@ -10,6 +10,9 @@ use virtax_program::telemetry::metrics::ingress;
 
 struct Instruments {
     connections: UpDownCounter<i64>,
+    connections_total: Counter<u64>,
+    http_requests: Counter<u64>,
+    http_duration: Histogram<f64>,
     queries: Counter<u64>,
     duration: Histogram<f64>,
 }
@@ -20,6 +23,18 @@ static INSTRUMENTS: LazyLock<Instruments> = LazyLock::new(|| {
         connections: meter
             .i64_up_down_counter(ingress::CONNECTIONS_ACTIVE)
             .with_unit("{connection}")
+            .build(),
+        connections_total: meter
+            .u64_counter(ingress::CONNECTIONS)
+            .with_unit("{connection}")
+            .build(),
+        http_requests: meter
+            .u64_counter(ingress::HTTP_REQUESTS)
+            .with_unit("{request}")
+            .build(),
+        http_duration: meter
+            .f64_histogram(ingress::HTTP_DURATION)
+            .with_unit("s")
             .build(),
         queries: meter
             .u64_counter(ingress::DNS_QUERIES)
@@ -63,6 +78,57 @@ impl Drop for Active {
     fn drop(&mut self) {
         INSTRUMENTS.connections.add(-1, &self.0.attribute());
     }
+}
+
+pub fn connected(kind: Kind, ok: bool) {
+    let outcome = if ok { "ok" } else { "error" };
+    INSTRUMENTS.connections_total.add(
+        1,
+        &[
+            kind.attribute()[0].clone(),
+            KeyValue::new("virtax.outcome", outcome),
+        ],
+    );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamKind {
+    Machine,
+    Console,
+}
+
+impl UpstreamKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Machine => "machine",
+            Self::Console => "console",
+        }
+    }
+}
+
+fn status_class(code: u16) -> &'static str {
+    match code {
+        100..=199 => "1xx",
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        400..=499 => "4xx",
+        500..=599 => "5xx",
+        _ => OTHER,
+    }
+}
+
+pub fn http_forwarded(upstream: UpstreamKind, status: u16, since: Instant) {
+    let up = KeyValue::new("virtax.ingress.upstream", upstream.name());
+    INSTRUMENTS.http_requests.add(
+        1,
+        &[
+            up.clone(),
+            KeyValue::new("http.response.status_class", status_class(status)),
+        ],
+    );
+    INSTRUMENTS
+        .http_duration
+        .record(since.elapsed().as_secs_f64(), &[up]);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

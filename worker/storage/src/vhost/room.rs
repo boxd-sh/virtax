@@ -219,6 +219,15 @@ pub struct Watcher {
     gates: Mutex<Vec<Weak<Gate>>>,
     signal: Arc<Signal>,
     seen: Mutex<Option<Seen>>,
+    last_free: Mutex<Option<Free>>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WatcherStats {
+    pub writes_waiting: u64,
+    pub volumes_waiting: u64,
+    pub local_total: Option<u64>,
+    pub local_free: Option<u64>,
 }
 
 type Seen = Box<dyn Fn(Free, u64) + Send + Sync>;
@@ -231,6 +240,7 @@ impl Watcher {
             gates: Mutex::new(Vec::new()),
             signal: Arc::new(Signal::default()),
             seen: Mutex::new(None),
+            last_free: Mutex::new(None),
         });
         let watching = Arc::downgrade(&watcher);
         let signal = watcher.signal.clone();
@@ -267,9 +277,34 @@ impl Watcher {
         *locked(&self.seen) = Some(Box::new(seen));
     }
 
+    pub fn stats(&self) -> WatcherStats {
+        let last = *locked(&self.last_free);
+        let gates: Vec<Arc<Gate>> = locked(&self.gates)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let mut writes_waiting = 0u64;
+        let mut volumes_waiting = 0u64;
+        for gate in gates {
+            let holding = locked(&gate.holding);
+            let held = holding.held.len() as u64;
+            writes_waiting = writes_waiting.saturating_add(held);
+            if holding.short.is_some() || held > 0 {
+                volumes_waiting += 1;
+            }
+        }
+        WatcherStats {
+            writes_waiting,
+            volumes_waiting,
+            local_total: last.map(|f| f.total),
+            local_free: last.map(|f| f.free),
+        }
+    }
+
     fn look(&self) {
         let local = match self.room.free() {
             Ok(free) => {
+                *locked(&self.last_free) = Some(free);
                 let reserve = reserve(free.total);
                 if let Some(seen) = locked(&self.seen).as_ref() {
                     seen(free, reserve);

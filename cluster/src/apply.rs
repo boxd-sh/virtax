@@ -4130,6 +4130,7 @@ mod tests {
                 why: String::from("tried while paused"),
                 doing: proto::Doing::Move.into(),
                 at: None,
+                point: String::new(),
             }),
         ));
         done::<proto::Wanted>(apply(
@@ -4154,6 +4155,7 @@ mod tests {
                 why: String::from("the other worker is full"),
                 doing: proto::Doing::Move.into(),
                 at: None,
+                point: String::new(),
             }),
         ));
         assert_eq!(state.machines[0].moving, None);

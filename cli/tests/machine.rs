@@ -135,6 +135,19 @@ impl m::machine_server::Machine for Fake {
                 waiting: Some("no worker has room for it".to_owned()),
                 ..placed()
             }))
+        } else if machine == "m-called-off" {
+            Ok(Response::new(Placed {
+                id: machine,
+                called_off: Some(virtax_cluster::proto::LastCalledOff {
+                    doing: virtax_cluster::proto::Doing::Hibernation.into(),
+                    why: "the pool has no room for its memory".to_owned(),
+                    at: Some(prost_types::Timestamp {
+                        seconds: 1_798_761_600,
+                        nanos: 0,
+                    }),
+                }),
+                ..placed()
+            }))
         } else if machine == "m-moving" {
             Ok(Response::new(Placed {
                 id: machine,
@@ -968,4 +981,23 @@ async fn a_machine_is_made_with_a_stop_signal_and_get_shows_it() {
     let usage = text(&offline(&["machine", "create", "--help"]).stdout);
     assert!(usage.contains("--stop-signal <SIGNAL>"));
     assert!(usage.contains("root when neither names one"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_says_what_was_last_called_off() {
+    let api = serve(50).await;
+    let output = vx(api, &["machine", "get", "m-called-off"], b"").await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains(
+            "Phase: stopped → running\n  Called off: hibernation, 2027-01-01 00:00:00Z: the pool has no room for its memory\n      Worker: worker-1\n"
+        ),
+        "{}",
+        text(&output.stdout)
+    );
+    let output = vx(api, &["--json", "machine", "get", "m-called-off"], b"").await;
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(answer["calledOff"]["doing"], "hibernation");
+    let output = vx(api, &["machine", "get", "m-1"], b"").await;
+    assert!(!text(&output.stdout).contains("Called off"));
 }

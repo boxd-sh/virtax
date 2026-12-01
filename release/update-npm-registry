@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+import argparse
+import datetime
+import json
+import os
+import sys
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Merge a packaged SDK release into a static npm registry packument."
+    )
+    parser.add_argument("--meta", required=True, help="Path to virtax-sdk.meta.json")
+    parser.add_argument("--tarball-url", required=True, help="Public HTTPS URL of the tarball")
+    parser.add_argument("--input", help="Existing packument JSON path (optional)")
+    parser.add_argument("--output", required=True, help="Output packument JSON path")
+    parser.add_argument(
+        "--no-latest",
+        action="store_true",
+        help="Do not update dist-tags.latest",
+    )
+    args = parser.parse_args()
+
+    with open(args.meta, "r", encoding="utf-8") as f:
+        meta = json.load(f)
+
+    name = meta["name"]
+    version = meta["version"]
+    manifest = dict(meta["manifest"])
+    manifest.pop("private", None)
+    manifest["name"] = name
+    manifest["version"] = version
+    manifest["_id"] = f"{name}@{version}"
+    manifest["dist"] = {
+        "tarball": args.tarball_url,
+        "shasum": meta["shasum"],
+        "integrity": meta["integrity"],
+    }
+
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    if args.input and os.path.exists(args.input) and os.path.getsize(args.input) > 0:
+        with open(args.input, "r", encoding="utf-8") as f:
+            packument = json.load(f)
+    else:
+        packument = {
+            "_id": name,
+            "name": name,
+            "dist-tags": {},
+            "versions": {},
+            "time": {"created": now},
+        }
+
+    packument["_id"] = name
+    packument["name"] = name
+    if "description" in manifest:
+        packument["description"] = manifest["description"]
+
+    versions = packument.setdefault("versions", {})
+    versions[version] = manifest
+
+    dist_tags = packument.setdefault("dist-tags", {})
+    if not args.no_latest or "latest" not in dist_tags:
+        dist_tags["latest"] = version
+
+    times = packument.setdefault("time", {})
+    times.setdefault("created", now)
+    times[version] = now
+    times["modified"] = now
+
+    os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
+    with open(args.output, "w", encoding="utf-8") as f:
+        json.dump(packument, f, indent=2)
+        f.write("\n")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -197,6 +197,7 @@ impl Engine {
                     return;
                 };
                 let freed = engine.make_room(want);
+                crate::metered::evicted(freed);
                 tracing::info!(want, freed, "room was made on the worker's disk");
             }
         });

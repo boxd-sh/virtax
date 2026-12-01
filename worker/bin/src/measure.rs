@@ -1,10 +1,11 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 use virtax_cluster::Usage;
 
 use crate::cluster::Cluster;
+use crate::metered::HostPressure;
 
 pub const EVERY: Duration = Duration::from_secs(10);
 
@@ -91,6 +92,67 @@ fn memory_total(meminfo: &str) -> Option<u64> {
     Some(kib * 1024)
 }
 
+/// Cumulative stall microseconds from a `/proc/pressure/*` line (`some` or `full`).
+fn pressure_total(psi: &str, kind: &str) -> Option<u64> {
+    let line = psi.lines().find(|line| line.starts_with(kind))?;
+    line.split_whitespace()
+        .find_map(|field| field.strip_prefix("total="))?
+        .parse()
+        .ok()
+}
+
+fn stall_ratio(before: Option<u64>, after: Option<u64>, elapsed: Duration) -> Option<f64> {
+    let dt_us = elapsed.as_micros() as f64;
+    if dt_us <= 0.0 {
+        return None;
+    }
+    let delta = after?.saturating_sub(before?) as f64;
+    Some((delta / dt_us).clamp(0.0, 1.0))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SwapPages {
+    in_pages: u64,
+    out_pages: u64,
+}
+
+fn swap_pages(vmstat: &str) -> Option<SwapPages> {
+    let mut in_pages = None;
+    let mut out_pages = None;
+    for line in vmstat.lines() {
+        if let Some(rest) = line.strip_prefix("pswpin ") {
+            in_pages = rest.trim().parse().ok();
+        } else if let Some(rest) = line.strip_prefix("pswpout ") {
+            out_pages = rest.trim().parse().ok();
+        }
+    }
+    Some(SwapPages {
+        in_pages: in_pages?,
+        out_pages: out_pages?,
+    })
+}
+
+fn page_size() -> u64 {
+    // SAFETY: sysconf(_SC_PAGESIZE) is a standard POSIX query with no pointers.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    u64::try_from(size).ok().filter(|&s| s > 0).unwrap_or(4096)
+}
+
+#[allow(clippy::useless_conversion)]
+fn root_disk() -> Option<(u64, u64)> {
+    // SAFETY: an all-zero statvfs is a valid value for the kernel to fill in.
+    let mut seen: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: "/" is a valid NUL-terminated static string and seen outlives the call.
+    if unsafe { libc::statvfs(c"/".as_ptr(), &raw mut seen) } != 0 {
+        return None;
+    }
+    let unit = u64::from(seen.f_frsize);
+    Some((
+        u64::from(seen.f_blocks).saturating_mul(unit),
+        u64::from(seen.f_bavail).saturating_mul(unit),
+    ))
+}
+
 fn busy(before: Ticks, after: Ticks) -> f64 {
     let all = after.all.saturating_sub(before.all);
     match all {
@@ -114,7 +176,13 @@ pub async fn measure<C: Cluster>(
     heard: Arc<crate::link::Hearing>,
 ) {
     let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let page = page_size();
     let mut before = ticks(&read("/proc/stat"));
+    let mut before_psi_cpu = pressure_total(&read("/proc/pressure/cpu"), "some ");
+    let mut before_psi_mem = pressure_total(&read("/proc/pressure/memory"), "full ");
+    let mut before_psi_io = pressure_total(&read("/proc/pressure/io"), "full ");
+    let mut before_swap = swap_pages(&read("/proc/vmstat"));
+    let mut last_at = Instant::now();
     let mut every = tokio::time::interval(EVERY);
     every.tick().await;
     loop {
@@ -122,7 +190,12 @@ pub async fn measure<C: Cluster>(
             _ = every.tick() => {}
             () = stop.cancelled() => return,
         }
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(last_at);
+        last_at = now;
+
         let after = ticks(&read("/proc/stat"));
+        let meminfo = read("/proc/meminfo");
         let away = putting_away.then(crate::away::held).flatten();
         let disk = heard.disk();
         let usage = Usage {
@@ -131,11 +204,11 @@ pub async fn measure<C: Cluster>(
                 (Some(before), Some(after)) => busy(before, after),
                 _ => 0.0,
             },
-            memory: memory(&read("/proc/meminfo")).unwrap_or(0.0),
+            memory: memory(&meminfo).unwrap_or(0.0),
             cpus: u32::try_from(cpus).unwrap_or(u32::MAX),
-            memory_total: memory_total(&read("/proc/meminfo")).unwrap_or(0),
-            memory_in_use: memory_in_use(&read("/proc/meminfo")),
-            memory_reclaimable: memory_reclaimable(&read("/proc/meminfo")),
+            memory_total: memory_total(&meminfo).unwrap_or(0),
+            memory_in_use: memory_in_use(&meminfo),
+            memory_reclaimable: memory_reclaimable(&meminfo),
             memory_put_away: away.map(|(put_away, _)| put_away),
             put_away_room: away.map(|(_, room)| room),
             disk: disk.map(|disk| disk.size),
@@ -144,7 +217,35 @@ pub async fn measure<C: Cluster>(
             disk_cached: disk.map(|disk| disk.cached),
         };
         before = after;
+
+        let after_psi_cpu = pressure_total(&read("/proc/pressure/cpu"), "some ");
+        let after_psi_mem = pressure_total(&read("/proc/pressure/memory"), "full ");
+        let after_psi_io = pressure_total(&read("/proc/pressure/io"), "full ");
+        let after_swap = swap_pages(&read("/proc/vmstat"));
+        let (swap_in_bytes, swap_out_bytes) = match (before_swap, after_swap) {
+            (Some(b), Some(a)) => (
+                a.in_pages.saturating_sub(b.in_pages).saturating_mul(page),
+                a.out_pages.saturating_sub(b.out_pages).saturating_mul(page),
+            ),
+            _ => (0, 0),
+        };
+        let disk = root_disk();
+        let pressure = HostPressure {
+            cpu: stall_ratio(before_psi_cpu, after_psi_cpu, elapsed),
+            memory: stall_ratio(before_psi_mem, after_psi_mem, elapsed),
+            io: stall_ratio(before_psi_io, after_psi_io, elapsed),
+            swap_in_bytes,
+            swap_out_bytes,
+            root_disk_total: disk.map(|(total, _)| total),
+            root_disk_available: disk.map(|(_, avail)| avail),
+        };
+        before_psi_cpu = after_psi_cpu;
+        before_psi_mem = after_psi_mem;
+        before_psi_io = after_psi_io;
+        before_swap = after_swap;
+
         crate::metered::usage(&usage);
+        crate::metered::host(&pressure);
         cluster.usage(usage).await;
     }
 }
@@ -187,5 +288,23 @@ mod tests {
         assert!((load("3.00 2.00 1.00 1/100 42", 4).unwrap() - 0.75).abs() < 1e-9);
         let used = memory("MemTotal: 1000 kB\nMemFree: 10 kB\nMemAvailable: 250 kB\n").unwrap();
         assert!((used - 0.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pressure_and_swap_are_read_from_proc() {
+        let psi = "some avg10=1.25 avg60=0.50 avg300=0.10 total=1500000\nfull avg10=0.40 avg60=0.20 avg300=0.05 total=500000\n";
+        assert_eq!(pressure_total(psi, "some "), Some(1_500_000));
+        assert_eq!(pressure_total(psi, "full "), Some(500_000));
+        let ratio = stall_ratio(Some(1_000_000), Some(1_500_000), Duration::from_secs(10)).unwrap();
+        assert!((ratio - 0.05).abs() < 1e-9);
+
+        let vmstat = "nr_free_pages 12345\npswpin 42\npswpout 99\n";
+        assert_eq!(
+            swap_pages(vmstat),
+            Some(SwapPages {
+                in_pages: 42,
+                out_pages: 99,
+            })
+        );
     }
 }

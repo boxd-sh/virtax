@@ -10,7 +10,7 @@ use super::cluster::{
 };
 use super::disk::{Chain, Disk};
 use super::extents::ExtentMap;
-use super::format::{BLOCK, BLOCK_U64, MapHeader, Pushed, decode_extents, tag};
+use super::format::{BLOCK, BLOCK_U64, LayerState, MapHeader, Pushed, decode_extents, tag};
 use super::layer::{Layer, Log, LogStats, Phase, newest_checkpoint, push, replay};
 use super::place::{Found, Stream};
 use super::shared::Shared;
@@ -239,6 +239,40 @@ impl Engine {
         found.held_elsewhere == 0 && found.sealed == 0
     }
 
+    /// Whether this worker's local copy of live layer `name` is where its log
+    /// goes on, though another worker holds segments of it: this worker took
+    /// the layer over from the pool (its record's `local_from` is where its
+    /// own part of the log begins), and the pool has nothing of the log at or
+    /// after that point that this worker has not got. A local copy left from
+    /// before the layer went to another worker and came back is not: the
+    /// other worker's segments lie past it.
+    fn local_is_current(&self, name: &LayerName, found: &Found) -> bool {
+        let dir = self.shared.layers_root.join(escaped(name.as_str()));
+        let Some(state) = fs::read(dir.join("layer"))
+            .ok()
+            .and_then(|record| LayerState::decode(&record).ok())
+            .filter(|state| state.layer == name.as_str() && state.segment == self.shared.segment)
+        else {
+            return false;
+        };
+        if state.local_from == u64::MAX {
+            return false;
+        }
+        let own_from = state.local_from / self.shared.segment;
+        let last_local = fs::read_dir(&dir).ok().and_then(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| entry.file_name().to_str()?.parse::<u64>().ok())
+                .max()
+        });
+        found
+            .log
+            .keys()
+            .map(|ordinal| u64::from(*ordinal))
+            .filter(|ordinal| *ordinal >= own_from)
+            .all(|ordinal| last_local.is_some_and(|last| ordinal <= last))
+    }
+
     fn frozen_layer(
         &self,
         name: &LayerName,
@@ -371,18 +405,24 @@ impl Engine {
             0 => BLOCK_U64,
             from => from + BLOCK_U64,
         };
+        let mut ends = replayed.ends;
+        let mut end = replayed.end;
+        if let Some(own) = store.local_from().checked_sub(1).filter(|_| end < pooled) {
+            ends.insert(store.ordinal(own), end);
+            end = pooled;
+        }
         let pushed = fs::read(store.dir().join("pushed"))
             .ok()
             .and_then(|record| Pushed::decode(&record).ok())
             .filter(|marker| marker.tag == layer_tag)
             .map_or(pooled, |marker| marker.through.max(pooled))
-            .min(replayed.end);
-        tracing::info!(layer = %name, end = replayed.end, batches = replayed.seq, from = replayed.from, pushed, "a layer's log was read back from this worker's disk");
+            .min(end);
+        tracing::info!(layer = %name, end, batches = replayed.seq, from = replayed.from, pushed, "a layer's log was read back from this worker's disk");
         let log = Log {
-            end: replayed.end,
+            end,
             seq: replayed.seq,
             phase,
-            ends: replayed.ends,
+            ends,
             dirty: BTreeSet::new(),
             pushed,
             failure: None,
@@ -467,7 +507,7 @@ impl Engine {
             .next_back()
             .map_or(0, |last| (u64::from(*last) + 1) * self.shared.segment);
         let local = LayerStore::exists(&self.shared.layers_root, name.as_str());
-        let layer = if local && self.holds_all(&found) {
+        let layer = if local && (self.holds_all(&found) || self.local_is_current(name, &found)) {
             self.recovered(name, &found, Phase::Live)?
         } else if !found.log.is_empty() {
             self.replayed(name, &found, end, Phase::Live)?
@@ -768,6 +808,10 @@ impl Engine {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    pub fn is_tight(&self) -> bool {
+        self.tight.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn settle(&self, timeout: Duration) -> bool {

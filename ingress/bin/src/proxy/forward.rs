@@ -169,7 +169,16 @@ where
     let forwarding = Arc::new(forwarding);
     let service = hyper::service::service_fn(move |request| {
         let forwarding = Arc::clone(&forwarding);
-        async move { Ok::<_, Infallible>(forwarding.pass(request).await) }
+        async move {
+            let started = std::time::Instant::now();
+            let upstream = match forwarding.to {
+                Upstream::Machine(_) => crate::metered::UpstreamKind::Machine,
+                Upstream::Console(_) => crate::metered::UpstreamKind::Console,
+            };
+            let response = forwarding.pass(request).await;
+            crate::metered::http_forwarded(upstream, response.status().as_u16(), started);
+            Ok::<_, Infallible>(response)
+        }
     });
     let mut server = auto::Builder::new(TokioExecutor::new());
     server

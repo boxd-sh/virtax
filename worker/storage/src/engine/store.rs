@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use super::format::{HAVE_BYTES, LayerState, PIECE, decode_have, encode_have};
 
 const GRAIN: u64 = 64 << 10;
+const DROPPING: &str = ".dropping";
 use super::place::PoolPlace;
 use super::pool::PoolFailure;
 
@@ -247,11 +248,27 @@ impl LayerStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(io(format!("reading {}", path.display()))(error)),
         };
-        for record in records.as_chunks::<HAVE_BYTES>().0 {
-            let Some(chunk) = decode_have(record) else {
-                break;
-            };
-            self.mark(chunk);
+        let chunks: Vec<u64> = records
+            .as_chunks::<HAVE_BYTES>()
+            .0
+            .iter()
+            .map_while(|record| decode_have(record))
+            .collect();
+        let (kept, gone): (Vec<u64>, Vec<u64>) = chunks.into_iter().partition(|chunk| {
+            self.dir
+                .join(self.ordinal(chunk * self.chunk).to_string())
+                .exists()
+        });
+        for chunk in &kept {
+            self.mark(*chunk);
+        }
+        if !gone.is_empty() {
+            tracing::warn!(layer = self.name, chunks = ?gone, "chunks recorded kept on this worker's disk are not there; they are read from the pool again");
+            let temporary = self.dir.join("have.new");
+            let records: Vec<u8> = kept.iter().flat_map(|chunk| encode_have(*chunk)).collect();
+            fs::write(&temporary, records)
+                .and_then(|()| fs::rename(&temporary, &path))
+                .map_err(io(format!("writing {}", path.display())))?;
         }
         Ok(())
     }
@@ -293,8 +310,20 @@ impl LayerStore {
     }
 
     /// Removes the files of segments that lie wholly below `local_from` and
-    /// keep no fetched chunk: what a drop that stopped before deleting left.
+    /// keep no fetched chunk, and the files a drop set aside: what a drop
+    /// that stopped before deleting left.
     fn remove_strays(&self) {
+        if let Ok(entries) = fs::read_dir(&self.dir) {
+            for entry in entries.filter_map(Result::ok) {
+                let aside = entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.ends_with(DROPPING));
+                if aside && let Err(error) = fs::remove_file(entry.path()) {
+                    tracing::warn!(path = %entry.path().display(), %error, "a file a drop set aside was not removed");
+                }
+            }
+        }
         for ordinal in self.ordinal_files() {
             if self.below_local(ordinal) && !self.has_any(self.chunks_of(ordinal)) {
                 let path = self.dir.join(ordinal.to_string());
@@ -308,8 +337,9 @@ impl LayerStore {
     /// Lets go of every local copy of what is in the pool below `to`, a
     /// segment boundary no higher than what is pushed: `local_from` rises to
     /// it, and every fetched chunk is forgotten. The new record is on the disk
-    /// before this answers; it answers the files to delete, which the caller
-    /// deletes once no read can be in them.
+    /// and the files below `to` are set aside before this answers, so a chunk
+    /// fetched after it is kept in a file of its own; it answers the files
+    /// set aside, which the caller deletes.
     pub fn drop_below(&self, to: u64) -> Result<Vec<PathBuf>, StoreError> {
         self.fetches_ended();
         let from = self.local_from();
@@ -349,15 +379,17 @@ impl LayerStore {
             .into_iter()
             .filter(|ordinal| self.below_local(*ordinal))
             .collect();
-        if let Ok(mut files) = self.files.write() {
-            for ordinal in &doomed {
-                files.remove(ordinal);
-            }
+        let mut files = self.files.write().map_err(|_| StoreError::Stopped)?;
+        let mut aside = Vec::with_capacity(doomed.len());
+        for ordinal in doomed {
+            files.remove(&ordinal);
+            let path = self.dir.join(ordinal.to_string());
+            let set_aside = self.dir.join(format!("{ordinal}{DROPPING}"));
+            fs::rename(&path, &set_aside)
+                .map_err(io(format!("setting {} aside", path.display())))?;
+            aside.push(set_aside);
         }
-        Ok(doomed
-            .into_iter()
-            .map(|ordinal| self.dir.join(ordinal.to_string()))
-            .collect())
+        Ok(aside)
     }
 
     pub fn set_place(&self, ordinal: u32, place: PoolPlace) {
@@ -838,6 +870,59 @@ mod tests {
             .read_local(2 * SEGMENT + 4096, &mut read)
             .expect("a local read");
         assert_eq!(read, [7; 4096]);
+    }
+
+    #[test]
+    fn a_chunk_recorded_kept_whose_file_is_gone_is_forgotten_when_the_store_opens() {
+        const SEGMENT: u64 = 1 << 20;
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let open = |opening| {
+            LayerStore::open(
+                root.path(),
+                "v-0",
+                SEGMENT,
+                SEGMENT / 2,
+                opening,
+                chunk_writer(Arc::default()),
+            )
+            .expect("the store opens")
+            .expect("the store is there")
+        };
+        let store = open(Opening::Fresh { local_from: 0 });
+        for ordinal in 0..3u64 {
+            store
+                .write_local(ordinal * SEGMENT, &[7; 4096])
+                .expect("a local write");
+        }
+        let aside = store.drop_below(3 * SEGMENT).expect("the drop is recorded");
+        assert!(
+            (0..3).all(|ordinal| !store.dir().join(ordinal.to_string()).exists()),
+            "the files below the drop are set aside before it answers"
+        );
+        store
+            .write_local(SEGMENT, &[8; 4096])
+            .expect("a chunk kept after the drop");
+        let records: Vec<u8> = [0u64, 2, 3].into_iter().flat_map(encode_have).collect();
+        fs::write(store.dir().join("have"), records).expect("a have record");
+        for path in aside {
+            fs::remove_file(path).expect("the files set aside are deleted");
+        }
+        drop(store);
+
+        let store = open(Opening::Recover);
+        assert!(!store.has(0), "a chunk whose file is gone is not had");
+        assert!(
+            store.has(2) && store.has(3),
+            "a chunk whose file is there is"
+        );
+        let records = fs::read(store.dir().join("have")).expect("the have record");
+        let left: Vec<u64> = records
+            .as_chunks::<HAVE_BYTES>()
+            .0
+            .iter()
+            .map_while(|record| decode_have(record))
+            .collect();
+        assert_eq!(left, vec![2, 3], "the record forgets it too");
     }
 
     fn pooled_store(

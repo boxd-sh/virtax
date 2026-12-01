@@ -131,6 +131,7 @@ pub fn reporting(change: &Change) -> Reporting {
             }
             .into(),
             at: None,
+            point: String::new(),
         }),
         Change::Waiting { machine, why } => R::Waiting(cluster::reported::Waiting {
             machine: machine.0.clone(),

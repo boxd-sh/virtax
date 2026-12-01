@@ -174,7 +174,7 @@ impl Proposer {
         if let Some(raft) = &self.raft
             && raft.is_leader()
         {
-            return raft
+            let res = raft
                 .client_write(proposal)
                 .await
                 .map(|written| (Position(written.data.at), written.data.outcome))
@@ -182,6 +182,12 @@ impl Proposer {
                     tracing::warn!(%error, "a change was not agreed");
                     written(&error)
                 });
+            crate::raft::metrics::proposed(match &res {
+                Ok(_) => "ok",
+                Err(NotProposed::NoLeader) => "no_leader",
+                Err(NotProposed::Unknown(_)) => "unknown",
+            });
+            return res;
         }
         let leader = match &self.raft {
             Some(raft) => raft.current_leader().await,

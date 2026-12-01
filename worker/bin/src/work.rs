@@ -1107,8 +1107,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .map_err(anyhow::Error::from)
                 .and_then(|made| made);
                 hooks.done();
+                let outcome = crate::metered::Outcome::of(&made);
+                crate::metered::operation(crate::metered::Operation::DiskMake, started, outcome);
                 if is_image {
-                    crate::metered::image_converted(started, crate::metered::Outcome::of(&made));
+                    crate::metered::image_converted(started, outcome);
                 }
                 cluster.register(match made {
                     Ok(made) => Change::DiskReady {
@@ -1554,7 +1556,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         ),
                         triggered.as_ref(),
                     );
-                    match self.capture(&point, &found).instrument(span).await {
+                    let started = Instant::now();
+                    let outcome = self.capture(&point, &found).instrument(span).await;
+                    crate::metered::operation(
+                        crate::metered::Operation::Capture,
+                        started,
+                        crate::metered::Outcome::of(&outcome),
+                    );
+                    match outcome {
                         Ok(_) => {
                             tracing::info!(%point, machine = %found.of, "captured");
                             captured.push(point);
@@ -1781,12 +1790,19 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             };
         match (local, wanted.wanted) {
             (None, Phase::Running | Phase::Paused) => {
-                let span_name = match &wanted.from {
-                    Some(_) => virtax_program::telemetry::metrics::spans::MACHINE_CARRY_ON,
-                    None => virtax_program::telemetry::metrics::spans::MACHINE_START,
+                let (span_name, op) = match &wanted.from {
+                    Some(_) => (
+                        virtax_program::telemetry::metrics::spans::MACHINE_CARRY_ON,
+                        crate::metered::Operation::CarryOn,
+                    ),
+                    None => (
+                        virtax_program::telemetry::metrics::spans::MACHINE_START,
+                        crate::metered::Operation::Start,
+                    ),
                 };
                 let span = machine_span(span_name, wanted.from.as_ref(), None);
-                async {
+                let started = Instant::now();
+                let res = async {
                     self.start(state, id, wanted).await?;
                     self.tell(id, wanted);
                     match wanted.wanted {
@@ -1804,7 +1820,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     Ok::<_, anyhow::Error>(())
                 }
                 .instrument(span)
-                .await?;
+                .await;
+                crate::metered::operation(op, started, crate::metered::Outcome::of(&res));
+                res?;
             }
             (None, Phase::Stopped) => {
                 let holds = lock(&self.held)
@@ -1835,7 +1853,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     None,
                     None,
                 );
-                async {
+                let started = Instant::now();
+                let res = async {
                     let gently = wanted.gently.filter(|_| phase == Phase::Running);
                     let power_button = match (gently, &wanted.begin) {
                         (Some(grace), Some(_)) => {
@@ -1850,7 +1869,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     Ok::<_, anyhow::Error>(())
                 }
                 .instrument(span)
-                .await?;
+                .await;
+                crate::metered::operation(
+                    crate::metered::Operation::Stop,
+                    started,
+                    crate::metered::Outcome::of(&res),
+                );
+                res?;
             }
             (Some(phase @ (Phase::Running | Phase::Paused)), Phase::Hibernated)
                 if lock(&self.called_off).contains(id) =>
@@ -1866,7 +1891,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     None,
                     None,
                 );
-                self.hibernate(state, id).instrument(span).await?;
+                let started = Instant::now();
+                let res = self.hibernate(state, id).instrument(span).await;
+                crate::metered::operation(
+                    crate::metered::Operation::Hibernate,
+                    started,
+                    crate::metered::Outcome::of(&res),
+                );
+                res?;
             }
             (Some(Phase::Running), Phase::Paused) => {
                 let span = machine_span(
@@ -1874,13 +1906,20 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     None,
                     None,
                 );
-                async {
+                let started = Instant::now();
+                let res = async {
                     self.order(Steer::Pause).await?;
                     self.report(id, Phase::Paused);
                     Ok::<_, anyhow::Error>(())
                 }
                 .instrument(span)
-                .await?;
+                .await;
+                crate::metered::operation(
+                    crate::metered::Operation::Pause,
+                    started,
+                    crate::metered::Outcome::of(&res),
+                );
+                res?;
             }
             (Some(Phase::Paused), Phase::Running) => {
                 let span = machine_span(
@@ -1888,7 +1927,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     None,
                     None,
                 );
-                async {
+                let started = Instant::now();
+                let res = async {
                     self.order(Steer::Resume).await?;
                     self.alter(state, id, wanted).await;
                     self.tell(id, wanted);
@@ -1898,7 +1938,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     Ok::<_, anyhow::Error>(())
                 }
                 .instrument(span)
-                .await?;
+                .await;
+                crate::metered::operation(
+                    crate::metered::Operation::Resume,
+                    started,
+                    crate::metered::Outcome::of(&res),
+                );
+                res?;
             }
             (Some(phase @ (Phase::Running | Phase::Paused)), wanted_phase)
                 if phase == wanted_phase
@@ -1913,7 +1959,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     None,
                     Some(&to),
                 );
-                self.move_out(id, wanted, &to).instrument(span).await?;
+                let started = Instant::now();
+                let res = self.move_out(id, wanted, &to).instrument(span).await;
+                crate::metered::operation(
+                    crate::metered::Operation::Move,
+                    started,
+                    crate::metered::Outcome::of(&res),
+                );
+                res?;
             }
             (Some(phase @ (Phase::Running | Phase::Paused)), _) => {
                 if phase == Phase::Running {
@@ -2810,6 +2863,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             self.report(id, before);
         }
         lock(&self.called_off).insert(id.clone());
+        crate::metered::called_off(crate::metered::CalledOff::Hibernate);
         tracing::warn!(%id, "the hibernation is called off: {why:#}");
         bail!("its hibernation was called off: {said}")
     }
@@ -3200,6 +3254,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             why: why.to_owned(),
             doing: crate::state::Doing::Move,
         });
+        crate::metered::called_off(crate::metered::CalledOff::Move);
     }
 
     async fn give_up_machine(&mut self, id: &MachineId, leaving: Leaving) -> anyhow::Result<()> {

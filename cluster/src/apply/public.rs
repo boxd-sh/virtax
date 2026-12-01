@@ -47,6 +47,10 @@ impl Block {
         }
     }
 
+    pub fn count(&self) -> u64 {
+        u64::try_from(self.size).unwrap_or(u64::MAX)
+    }
+
     pub fn contains(&self, address: IpAddr) -> bool {
         let (number, v6) = Self::number(address);
         v6 == self.v6

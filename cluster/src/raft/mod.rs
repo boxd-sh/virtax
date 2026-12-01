@@ -13,6 +13,8 @@ pub mod metrics {
     pub fn observe(_: &super::Raft, _: &[Control], _: Arc<Repository>) -> MetricsGuard {
         MetricsGuard
     }
+
+    pub fn proposed(_: &'static str) {}
 }
 mod network;
 

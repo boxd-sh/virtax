@@ -281,6 +281,7 @@ fn stayed(state: &mut proto::State, machine: &str, doing: proto::Doing, why: &st
             machine: String::from(machine),
             why: String::from(why),
             doing: doing.into(),
+            point: String::new(),
             at: Some(prost_types::Timestamp {
                 seconds: 1_000,
                 nanos: 0,

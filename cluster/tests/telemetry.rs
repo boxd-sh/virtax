@@ -246,6 +246,41 @@ async fn raft_metrics_follow_the_log_and_only_the_leader_says_how_far_behind_oth
         [vec![("virtax.peer.name".to_owned(), "worker-0".to_owned())]],
         "the leader says how far behind its learner is, and nobody else says anything"
     );
+
+    let points = collect();
+    assert!(
+        points.iter().any(|(name, attrs, value)| {
+            name == "virtax.cluster.member.status"
+                && *value == 1
+                && attrs
+                    .iter()
+                    .any(|(k, v)| k == "virtax.member.name" && v == "worker-0")
+                && attrs
+                    .iter()
+                    .any(|(k, v)| k == "virtax.member.role" && v == "worker")
+        }),
+        "the leader reports each joined member's health and role"
+    );
+    assert!(
+        points
+            .iter()
+            .any(|(name, _, _)| name == "virtax.cluster.machines"),
+        "the leader reports cluster-wide machine counts"
+    );
+    assert!(
+        points
+            .iter()
+            .any(|(name, _, _)| name == "virtax.cluster.disks"),
+        "the leader reports cluster-wide disk counts"
+    );
+    assert_eq!(value(&points, "virtax.cluster.points"), Some(0));
+    assert!(
+        points
+            .iter()
+            .any(|(name, _, _)| name == "virtax.cluster.certificates"),
+        "the leader reports cluster-wide certificate counts"
+    );
+
     learner.stop.cancel();
     leader.stop.cancel();
 }
