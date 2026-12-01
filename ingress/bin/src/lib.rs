@@ -1,5 +1,6 @@
 pub mod addresses;
 pub mod configuration;
+pub mod proxy;
 pub mod report;
 pub mod state;
 
@@ -35,7 +36,8 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         Some(path) => Source::File(path),
         None => Source::Cluster,
     };
-    let _learned = state::learn(source, stop.clone())?;
+    let learned = state::learn(source, stop.clone())?;
+    tokio::spawn(proxy::serve(own.name.clone(), learned, stop.clone()));
     tokio::spawn(report::report(
         own.name.clone(),
         ingress,
