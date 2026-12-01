@@ -2,6 +2,7 @@ pub mod block;
 pub mod net;
 pub mod tap;
 pub mod vhost_user;
+pub mod vsock;
 
 use std::sync::Arc;
 
@@ -81,7 +82,15 @@ impl Position {
 
 pub type Positions = Vec<Option<Position>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activated {
+    ByDriver,
+    AfterPause,
+    FromState,
+}
+
 pub struct Activation {
+    pub activated: Activated,
     pub memory: GuestMemoryMmap,
     pub features: u64,
     pub queues: Vec<Option<Active>>,
@@ -369,13 +378,17 @@ impl Transport {
         }
         let starting = status & DRIVER_OK != 0 && self.status & DRIVER_OK == 0;
         self.status = status;
-        if starting && let Err(error) = self.activate(&[]) {
+        if starting && let Err(error) = self.activate(Activated::ByDriver, &[]) {
             tracing::warn!(error = format!("{error:#}"), "a device cannot start");
             self.status |= NEEDS_RESET;
         }
     }
 
-    fn activate(&mut self, positions: &[Option<Position>]) -> anyhow::Result<()> {
+    fn activate(
+        &mut self,
+        activated: Activated,
+        positions: &[Option<Position>],
+    ) -> anyhow::Result<()> {
         let event_idx = self.driver_features & RING_EVENT_IDX != 0;
         let max = self.backend.queue_size();
         let mut queues = Vec::with_capacity(self.settings.len());
@@ -418,6 +431,7 @@ impl Transport {
             }));
         }
         self.backend.activate(Activation {
+            activated,
             memory: self.memory.clone(),
             features: self.driver_features,
             queues,
@@ -463,7 +477,7 @@ impl Transport {
 
     pub fn thaw(&mut self) {
         if let Some(positions) = self.held.take()
-            && let Err(error) = self.activate(&positions)
+            && let Err(error) = self.activate(Activated::AfterPause, &positions)
         {
             tracing::warn!(error = format!("{error:#}"), device = %self.label.name, "a device cannot go on");
             self.status |= NEEDS_RESET;
@@ -574,7 +588,7 @@ impl Transport {
         }
         self.place_notifications();
         if self.running() {
-            self.activate(&positions)
+            self.activate(Activated::FromState, &positions)
                 .with_context(|| format!("{name} cannot go on"))?;
         }
         Ok(())

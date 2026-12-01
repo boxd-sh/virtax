@@ -8,7 +8,9 @@ publish.workspace = true
 [dependencies]
 acpi_tables.workspace = true
 anyhow.workspace = true
+bytes.workspace = true
 clap.workspace = true
+hyper-util.workspace = true
 kvm-bindings = { workspace = true, features = ["serde"] }
 kvm-ioctls.workspace = true
 libc.workspace = true
@@ -19,6 +21,7 @@ tokio.workspace = true
 tokio-stream = { workspace = true, features = ["sync"] }
 tonic.workspace = true
 tonic-prost.workspace = true
+tower.workspace = true
 tracing.workspace = true
 virtax-host-module.workspace = true
 virtax-machine.workspace = true
@@ -38,8 +41,11 @@ tonic-prost-build.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 tokio-util.workspace = true
+virtax-init-proto.workspace = true
 virtax-program = { workspace = true, features = ["testing"] }
+virtio-queue = { workspace = true, features = ["test-utils"] }
 
 [lints]
 workspace = true

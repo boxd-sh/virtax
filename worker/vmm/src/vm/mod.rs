@@ -57,6 +57,7 @@ pub struct Vm {
     host: arch::Host,
     cpus: u8,
     size: u64,
+    connector: virtio::vsock::Connector,
 }
 
 const BAR: u64 = 0x8000;
@@ -214,6 +215,15 @@ impl Vm {
                 Box::new(device),
             )?;
         }
+        let vsock = virtio::vsock::Vsock::new().context("cannot make the machine's vsock")?;
+        let connector = vsock.connector();
+        add(
+            Label {
+                kind: saved::Kind::Vsock,
+                name: "vsock".to_string(),
+            },
+            Box::new(vsock),
+        )?;
 
         let clock = Arc::new(Mutex::new(arch::Clock::default()));
         let mut ports = Bus::default();
@@ -286,6 +296,7 @@ impl Vm {
             host,
             cpus,
             size,
+            connector,
         })
     }
 
@@ -329,6 +340,10 @@ impl Vm {
             }),
             devices,
         })
+    }
+
+    pub fn connector(&self) -> virtio::vsock::Connector {
+        self.connector.clone()
     }
 
     pub fn type_in(&self, bytes: &[u8]) -> usize {

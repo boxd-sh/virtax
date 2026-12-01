@@ -63,6 +63,7 @@ message Legacy {
 enum Kind {
   BLOCK = 0;
   NET = 1;
+  VSOCK = 2;
 }
 
 message Device {

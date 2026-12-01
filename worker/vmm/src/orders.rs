@@ -24,6 +24,7 @@ struct Held {
     phase: Phase,
     run: u64,
     vm: Option<Vm>,
+    channel: Option<(u64, tonic::transport::Channel)>,
 }
 
 enum Holding {
@@ -306,6 +307,7 @@ impl vmm_server::Vmm for Orders {
             phase: Phase::Stopped,
             run: 0,
             vm: None,
+            channel: None,
         };
         let reply = busy(&held);
         *holding = Holding::Busy(Box::new(held));
@@ -478,5 +480,29 @@ impl vmm_server::Vmm for Orders {
         let stream = BroadcastStream::new(self.console.subscribe())
             .filter_map(|written| written.ok().map(|bytes| Ok(proto::Characters { bytes })));
         Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn call(
+        &self,
+        request: Request<Streaming<proto::CallRequest>>,
+    ) -> Result<Response<Answers<proto::Characters>>, Status> {
+        let channel = {
+            let mut holding = lock(&self.shared.holding);
+            let Holding::Busy(held) = &mut *holding else {
+                return Err(unoccupied());
+            };
+            let (Phase::Running, Some(vm)) = (held.phase, &held.vm) else {
+                return Err(wrong_phase(held.phase));
+            };
+            match &held.channel {
+                Some((run, channel)) if *run == held.run => channel.clone(),
+                _ => {
+                    let channel = crate::call::channel(vm.connector());
+                    held.channel = Some((held.run, channel.clone()));
+                    channel
+                }
+            }
+        };
+        crate::call::call(channel, request.into_inner()).await
     }
 }
