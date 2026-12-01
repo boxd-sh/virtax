@@ -57,12 +57,9 @@ STATE
 
 echo "[$address]:$port $(cut -d' ' -f1,2 "$local_work/host.pub")" >"$local_work/known_hosts"
 
-ssh "$host" "if pgrep -f '^$remote/virtax-ingress ' >/dev/null; then echo 'the gateways try runs already' >&2; exit 1; fi; rm -rf $remote && mkdir -p $remote/inside $remote/outside"
-scp -q target/release/virtax-ingress "$local_work/ingress.toml" "$local_work/state.toml" \
-    "$local_work/client" "$local_work/client.pub" "$local_work/known_hosts" "$host:$remote/"
-
-ssh "$host" bash -s <<REMOTE
+cat >"$local_work/run" <<REMOTE
 set -euo pipefail
+exec </dev/null
 cd $remote
 made_device=no
 made_address=no
@@ -80,7 +77,7 @@ clean() {
     if [ \$made_address = yes ]; then
         sudo ip addr del $address/32 dev $device || true
     fi
-    if ip link show $device >/dev/null 2>&1 && [ -z "\$(ip -o addr show dev $device)" ]; then
+    if ip link show $device >/dev/null 2>&1 && [ -z "\$(ip -o addr show dev $device scope global)" ]; then
         sudo ip link del $device
     fi
     cd /
@@ -223,3 +220,9 @@ else
     exit 1
 fi
 REMOTE
+
+ssh "$host" "if pgrep -f '^$remote/virtax-ingress ' >/dev/null; then echo 'the gateways try runs already' >&2; exit 1; fi; rm -rf $remote && mkdir -p $remote/inside $remote/outside"
+scp -q target/release/virtax-ingress "$local_work/ingress.toml" "$local_work/state.toml" \
+    "$local_work/client" "$local_work/client.pub" "$local_work/known_hosts" "$local_work/run" "$host:$remote/"
+
+ssh "$host" bash $remote/run
