@@ -174,7 +174,15 @@ async fn boots_a_machine_and_follows_what_it_does() {
     let layered = optional("VIRTAX_TRY_MODULE").map(|_| {
         let control = virtax_host_module::Control::open().expect("the host module is loaded");
         let region = control
-            .create(virtax_machine::Bytes(memory), &[])
+            .create(
+                virtax_machine::Bytes(memory),
+                &[],
+                &virtax_host_module::MemoryLayerName::try_from(format!(
+                    "virtax-boot-{}",
+                    std::process::id()
+                ))
+                .unwrap(),
+            )
             .unwrap()
             .unwrap();
         let name = virtax_host_module::MemoryName::try_from(format!(
@@ -352,7 +360,10 @@ async fn boots_a_machine_and_follows_what_it_does() {
             .await;
         println!("\nvirtax-try: paused, and nothing ran for 2 seconds");
         if let Some((control, region, _)) = &layered {
-            let frozen = control.freeze(&region.name).unwrap().unwrap();
+            let next =
+                virtax_host_module::MemoryLayerName::try_from(format!("{}.next", region.chain.own))
+                    .unwrap();
+            let frozen = control.freeze(&region.name, &next).unwrap().unwrap();
             println!(
                 "virtax-try: froze the region while paused: {:?} under the new own layer {}",
                 frozen.chain.under, frozen.chain.own

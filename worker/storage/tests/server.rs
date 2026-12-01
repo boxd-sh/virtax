@@ -876,12 +876,15 @@ async fn a_layer_of_memory_goes_from_the_module_to_the_pool_and_back_into_the_mo
     .await;
     let mut worker = server.talk().await;
 
-    let region = control.create(size, &[]).unwrap().unwrap();
+    let own = |what: &str| {
+        MemoryLayerName::try_from(format!("virtax-carried-{}-{what}", std::process::id())).unwrap()
+    };
+    let region = control.create(size, &[], &own("first")).unwrap().unwrap();
     let mut mapped = Mapped::of(&control, &region);
     for index in (0..PAGES).step_by(3) {
         mapped.page(index).fill(stamp(index));
     }
-    let frozen = control.freeze(&region.name).unwrap().unwrap();
+    let frozen = control.freeze(&region.name, &own("next")).unwrap().unwrap();
     let Some(virtax_host_module::Under::Shared(shared)) = frozen.chain.under.last().cloned() else {
         panic!("a frozen layer is shared");
     };
@@ -909,7 +912,7 @@ async fn a_layer_of_memory_goes_from_the_module_to_the_pool_and_back_into_the_mo
         })
     );
     let again = control
-        .create(size, std::slice::from_ref(&shared))
+        .create(size, std::slice::from_ref(&shared), &own("again"))
         .unwrap()
         .unwrap();
     let mut mapped = Mapped::of(&control, &again);

@@ -319,7 +319,12 @@ async fn a_machine_saved_while_paused_carries_on_from_its_state() {
     };
     let module = optional("VIRTAX_TRY_MODULE").map(|_| {
         let control = virtax_host_module::Control::open().expect("the host module is loaded");
-        let region = control.create(Bytes(size), &[]).unwrap().unwrap();
+        let own = virtax_host_module::MemoryLayerName::try_from(format!(
+            "virtax-carry-{}",
+            std::process::id()
+        ))
+        .unwrap();
+        let region = control.create(Bytes(size), &[], &own).unwrap().unwrap();
         let name =
             virtax_host_module::MemoryName::try_from(format!("virtax-try-{}", std::process::id()))
                 .unwrap();

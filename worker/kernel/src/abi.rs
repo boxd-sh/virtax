@@ -58,6 +58,7 @@ pub struct Create {
     pub depth: u32,
     pub failure: u32,
     pub over: [Name; MOST_LAYERS],
+    pub own: Name,
     pub missing: Name,
     pub region: Region,
 }
@@ -83,6 +84,7 @@ pub struct Map {
 pub struct Freeze {
     pub failure: u32,
     pub reserved: u32,
+    pub own: Name,
     pub region: Region,
 }
 

@@ -1,7 +1,8 @@
 use virtax_host_module::{Control, PAGE, Storage};
 
 use crate::common::{
-    Base, forgotten, frozen_layer, mapped, pages, read_out, removed, stamped, striped, threads,
+    Base, forgotten, freeze, frozen_layer, mapped, pages, read_out, removed, stamped, striped,
+    threads,
 };
 
 #[test]
@@ -46,7 +47,7 @@ fn freeze_and_written_hold_while_threads_write() {
             for run in control.written(&region.name, region.size).unwrap().unwrap() {
                 reported.extend(run.from.0 / PAGE..(run.from.0 + run.size.0) / PAGE);
             }
-            let shared = frozen_layer(&control.freeze(&region.name).unwrap().unwrap());
+            let shared = frozen_layer(&freeze(&control, &region));
             let first = read_out(&storage, &shared);
             let held = control.holds(&shared).unwrap().unwrap();
             frozen.push((shared, first, held));
@@ -98,7 +99,7 @@ fn freeze_and_written_hold_while_threads_write() {
     println!(
         "virtax-try: written saw every page while they were written, and afterwards none was left writable unseen"
     );
-    let last = control.freeze(&region.name).unwrap().unwrap();
+    let last = freeze(&control, &region);
     assert_eq!(last.chain.under.len(), 5);
     removed(&control, vec![(region, mapping)]);
     forgotten(&control, [&frozen_layer(&last)]);
@@ -132,7 +133,7 @@ fn freeze_holds_a_running_machine_briefly() {
             }
         });
         let started = std::time::Instant::now();
-        let frozen = control.freeze(&region.name).unwrap().unwrap();
+        let frozen = freeze(&control, &region);
         let first = started.elapsed();
         let shared = frozen_layer(&frozen);
         let held = control.holds(&shared).unwrap().unwrap();
@@ -142,7 +143,7 @@ fn freeze_holds_a_running_machine_briefly() {
             }
         });
         let started = std::time::Instant::now();
-        let again = control.freeze(&region.name).unwrap().unwrap();
+        let again = freeze(&control, &region);
         let second = started.elapsed();
         println!(
             "virtax-try: freeze of {mib} MiB with every page mapped and {} MiB written took {:.2} ms; frozen again after {} more pages were written, {:.2} ms",

@@ -54,6 +54,7 @@ pub const Create = extern struct {
     depth: u32,
     failure: Failure,
     over: [most_layers]Name,
+    own: Name,
     missing: Name,
     region: Region,
 };
@@ -76,6 +77,7 @@ pub const Map = extern struct {
 pub const Freeze = extern struct {
     failure: Failure,
     reserved: u32,
+    own: Name,
     region: Region,
 };
 

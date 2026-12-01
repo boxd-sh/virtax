@@ -58,9 +58,14 @@ impl Module {
             .context("the host module's control device does not open")
     }
 
-    pub fn create(&self, size: u64, over: &[MemoryLayerName]) -> anyhow::Result<Region> {
+    pub fn create(
+        &self,
+        size: u64,
+        over: &[MemoryLayerName],
+        own: &MemoryLayerName,
+    ) -> anyhow::Result<Region> {
         let over = over.iter().map(layer).collect::<anyhow::Result<Vec<_>>>()?;
-        Ok(self.0.create(Bytes(size), &over)??.into())
+        Ok(self.0.create(Bytes(size), &over, &layer(own)?)??.into())
     }
 
     pub fn map(&self, region: &RegionName, into: &str) -> anyhow::Result<()> {
@@ -69,8 +74,8 @@ impl Module {
         Ok(())
     }
 
-    pub fn freeze(&self, region: &RegionName) -> anyhow::Result<Region> {
-        Ok(self.0.freeze(&region_name(region)?)??.into())
+    pub fn freeze(&self, region: &RegionName, own: &MemoryLayerName) -> anyhow::Result<Region> {
+        Ok(self.0.freeze(&region_name(region)?, &layer(own)?)??.into())
     }
 
     pub fn receive(&self, name: &MemoryLayerName, size: u64) -> anyhow::Result<()> {

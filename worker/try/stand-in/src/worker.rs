@@ -208,7 +208,8 @@ impl Worker {
             Ok(())
         })??;
         self.warm(&disks);
-        let region = self.module()?.create(shape.memory, &[])?;
+        let own = self.cluster.change(Record::fresh_memory_layer)?;
+        let region = self.module()?.create(shape.memory, &[], &own)?;
         self.module()?.map(&region.name, &memory_name(&id))?;
         self.cluster.change(|record| {
             record.machines.insert(
@@ -398,6 +399,7 @@ impl Worker {
                 other => bail!("machine {id} does not run here: {other:?}"),
             }
         })?;
+        let own = self.cluster.change(Record::fresh_memory_layer)?;
         let lives: Vec<(VolumeName, LayerName)> = self.cluster.change(|record| {
             disks
                 .iter()
@@ -423,7 +425,7 @@ impl Worker {
                 .map_err(status("save"))?
                 .into_inner();
             let save = since.elapsed() - paused;
-            let frozen = self.module()?.freeze(&region)?;
+            let frozen = self.module()?.freeze(&region, &own)?;
             anyhow::Ok((saved, save, frozen))
         }
         .await;
@@ -773,7 +775,10 @@ impl Worker {
             .spend(sizes, "a machine's disks, read and pushed")?;
         self.warm(&disks);
         let mut lines = self.bring(&found.memory).await?;
-        let region = self.module()?.create(found.shape.memory, &found.memory)?;
+        let own = self.cluster.change(Record::fresh_memory_layer)?;
+        let region = self
+            .module()?
+            .create(found.shape.memory, &found.memory, &own)?;
         self.module()?.map(&region.name, &memory_name(id))?;
         lines.push(format!(
             "virtax-stand-in: machine {id}: region {} of {}, {} layers deep: {} < {}",

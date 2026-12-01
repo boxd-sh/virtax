@@ -1,6 +1,5 @@
 const std = @import("std");
 const abi = @import("abi.zig");
-const Layer = @import("Layer.zig");
 const Region = @import("Region.zig");
 
 pub fn isValid(name: *const abi.Name) bool {
@@ -17,14 +16,15 @@ pub fn same(a: *const abi.Name, b: *const abi.Name) bool {
 
 var made: u64 = 0;
 
-pub fn fresh(prefix: []const u8) abi.Name {
+pub fn freshRegion() abi.Name {
+    const prefix = "region-";
     var name = std.mem.zeroes(abi.Name);
     while (true) {
         made += 1;
         @memcpy(name[0..prefix.len], prefix);
         const digits = decimal(made, name[prefix.len..]);
         @memset(name[prefix.len + digits ..], 0);
-        if (Layer.find(&name) == null and Region.find(&name) == null) return name;
+        if (Region.find(&name) == null) return name;
     }
 }
 

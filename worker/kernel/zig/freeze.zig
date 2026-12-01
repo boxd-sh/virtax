@@ -1,18 +1,17 @@
 const abi = @import("abi.zig");
 const kernel = @import("kernel.zig");
-const names = @import("names.zig");
 const Chain = @import("Chain.zig");
 const Layer = @import("Layer.zig");
 const Region = @import("Region.zig");
 
 pub const Error = error{ TooDeep, OutOfMemory };
 
-pub fn region(frozen: *Region) Error!void {
+pub fn region(frozen: *Region, name: abi.Name) Error!void {
     const old = frozen.chain;
     if (old.depth >= abi.most_layers) return error.TooDeep;
     const chain = kernel.heap.make(Chain) orelse return error.OutOfMemory;
     errdefer kernel.heap.free(chain);
-    const own = Layer.create(names.fresh("own-"), .own, .kept, frozen.pages) orelse return error.OutOfMemory;
+    const own = Layer.create(name, .own, .kept, frozen.pages) orelse return error.OutOfMemory;
     own.under += 1;
     own.hold();
     chain.* = old.*;

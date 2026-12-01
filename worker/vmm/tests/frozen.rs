@@ -169,8 +169,10 @@ fn region(
     over: &[virtax_host_module::MemoryLayerName],
     name: &str,
 ) -> (Region, MemoryName) {
+    let own = virtax_host_module::MemoryLayerName::try_from(format!("{name}-own"))
+        .expect("a valid layer name");
     let region = control
-        .create(virtax_machine::Bytes(size), over)
+        .create(virtax_machine::Bytes(size), over, &own)
         .expect("the module answers create")
         .expect("the layers exist");
     let memory = MemoryName::try_from(name.to_owned()).expect("a valid memory name");
@@ -321,7 +323,10 @@ async fn a_second_vmm_carries_on_over_the_frozen_layer() {
     let saving = saving.elapsed();
     let freezing = Instant::now();
     let frozen = first_region.chain.own.clone();
-    let after_freeze = control.freeze(&first_region.name).unwrap().unwrap();
+    let next =
+        virtax_host_module::MemoryLayerName::try_from(format!("{}.next", first_region.chain.own))
+            .unwrap();
+    let after_freeze = control.freeze(&first_region.name, &next).unwrap().unwrap();
     let freezing = freezing.elapsed();
     let copying = Instant::now();
     std::fs::copy(&first_disk, &second_disk).unwrap();

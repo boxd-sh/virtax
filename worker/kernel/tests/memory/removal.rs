@@ -4,8 +4,8 @@ use virtax_host_module::{
 use virtax_machine::Bytes;
 
 use crate::common::{
-    Base, PAGES, base_page, forgotten, free_memory, frozen_layer, layer, mapped, memory, quiet,
-    read_out, removed, stamped,
+    Base, PAGES, base_page, forgotten, free_memory, freeze, frozen_layer, layer, mapped, memory,
+    own, quiet, read_out, removed, stamped,
 };
 use crate::mapping::Mapping;
 
@@ -28,11 +28,19 @@ fn remove_and_forget_give_up_only_what_nothing_uses() {
 
     let name = memory(&format!("given-{run}"));
     let low = control
-        .create(Bytes(PAGES * PAGE), std::slice::from_ref(&base.layer))
+        .create(
+            Bytes(PAGES * PAGE),
+            std::slice::from_ref(&base.layer),
+            &own(),
+        )
         .unwrap()
         .unwrap();
     let high = control
-        .create(Bytes(PAGES * PAGE), std::slice::from_ref(&base.layer))
+        .create(
+            Bytes(PAGES * PAGE),
+            std::slice::from_ref(&base.layer),
+            &own(),
+        )
         .unwrap()
         .unwrap();
     control.map(&low.name, &name, Bytes(0)).unwrap().unwrap();
@@ -98,7 +106,11 @@ fn remove_and_forget_give_up_only_what_nothing_uses() {
     );
 
     let unmapped = control
-        .create(Bytes(PAGES * PAGE), std::slice::from_ref(&base.layer))
+        .create(
+            Bytes(PAGES * PAGE),
+            std::slice::from_ref(&base.layer),
+            &own(),
+        )
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -176,12 +188,7 @@ fn cycle(control: &Control, storage: &Storage, round: u32) {
             mapping.write(index, 1);
         }
     }
-    let shared = frozen_layer(
-        &control
-            .freeze(&made[0].0.name)
-            .expect("the test machine can do this")
-            .expect("the test machine can do this"),
-    );
+    let shared = frozen_layer(&freeze(control, &made[0].0));
     let out = read_out(storage, &shared);
     let received = layer(&format!("cycled-{round}-{run}"));
     control

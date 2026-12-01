@@ -9,7 +9,7 @@ use std::time::Duration;
 use vhost::vhost_user::message::{VhostUserConfigFlags, VhostUserProtocolFeatures};
 use vhost::vhost_user::{Frontend, VhostUserFrontend};
 use vhost::{VhostBackend, VhostUserMemoryRegionInfo, VringConfigData};
-use virtax_host_module::{Control, MemoryName};
+use virtax_host_module::{Control, MemoryLayerName, MemoryName};
 use virtax_machine::Bytes as Size;
 use vm_memory::mmap::MmapRegion;
 use vm_memory::{Bytes, FileOffset, GuestAddress, GuestMemoryMmap, GuestRegionMmap};
@@ -233,7 +233,11 @@ fn check_ring(file: &File, before_kick: impl FnOnce()) {
 #[ignore = "needs root and the host module loaded"]
 fn the_host_module_s_memory_is_served_and_what_the_server_writes_is_counted_as_written() {
     let control = Control::open().unwrap();
-    let region = control.create(Size(MEMORY as u64), &[]).unwrap().unwrap();
+    let own = MemoryLayerName::try_from(format!("virtax-blk-{}", std::process::id())).unwrap();
+    let region = control
+        .create(Size(MEMORY as u64), &[], &own)
+        .unwrap()
+        .unwrap();
     let name = MemoryName::try_from(format!("virtax-blk-{}", std::process::id())).unwrap();
     control.map(&region.name, &name, Size(0)).unwrap().unwrap();
     let memory = virtax_host_module::Memory::take(&name).unwrap().unwrap();

@@ -43,6 +43,8 @@ fn receiveLayer(argument: *abi.Receive) c_int {
 
 fn createRegion(argument: *abi.Create) c_int {
     if (argument.size == 0 or argument.size % page_size != 0 or argument.depth >= abi.most_layers) return -E.INVAL;
+    if (!names.isValid(&argument.own)) return -E.INVAL;
+    if (Layer.find(&argument.own) != null) return failed(argument, .layer_exists);
     var under: [abi.most_layers]*Layer = undefined;
     for (argument.over[0..argument.depth], 0..) |*name, index| {
         const layer = Layer.find(name) orelse {
@@ -56,7 +58,7 @@ fn createRegion(argument: *abi.Create) c_int {
         }
         under[index] = layer;
     }
-    const region = Region.create(under[0..argument.depth], argument.size / page_size) catch return -E.NOMEM;
+    const region = Region.create(under[0..argument.depth], argument.own, argument.size / page_size) catch return -E.NOMEM;
     region.describe(&argument.region);
     return done(argument);
 }
@@ -87,8 +89,10 @@ fn mapRegion(argument: *abi.Map) c_int {
 }
 
 fn freezeRegion(argument: *abi.Freeze) c_int {
+    if (!names.isValid(&argument.own)) return -E.INVAL;
     const region = Region.find(&argument.region.name) orelse return failed(argument, .no_such_region);
-    freeze.region(region) catch |failure| return switch (failure) {
+    if (Layer.find(&argument.own) != null) return failed(argument, .layer_exists);
+    freeze.region(region, argument.own) catch |failure| return switch (failure) {
         error.TooDeep => -E.NOSPC,
         error.OutOfMemory => -E.NOMEM,
     };

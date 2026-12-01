@@ -38,7 +38,7 @@ pub fn find(wanted: *const abi.Name) ?*Region {
     return list.find(Region, all, wanted);
 }
 
-pub fn create(under: []const *Layer, pages: u64) error{OutOfMemory}!*Region {
+pub fn create(under: []const *Layer, name: abi.Name, pages: u64) error{OutOfMemory}!*Region {
     const words = (pages + 63) / 64;
     const chain = kernel.heap.make(Chain) orelse return error.OutOfMemory;
     errdefer kernel.heap.free(chain);
@@ -48,7 +48,7 @@ pub fn create(under: []const *Layer, pages: u64) error{OutOfMemory}!*Region {
     errdefer kernel.lock.freeBuckets(table);
     const region = kernel.heap.make(Region) orelse return error.OutOfMemory;
     errdefer kernel.heap.free(region);
-    const own = Layer.create(names.fresh("own-"), .own, .kept, pages) orelse return error.OutOfMemory;
+    const own = Layer.create(name, .own, .kept, pages) orelse return error.OutOfMemory;
     chain.depth = @intCast(under.len + 1);
     @memcpy(chain.layers[0..under.len], under);
     chain.layers[under.len] = own;
@@ -57,7 +57,7 @@ pub fn create(under: []const *Layer, pages: u64) error{OutOfMemory}!*Region {
         layer.hold();
     }
     region.* = .{
-        .name = names.fresh("region-"),
+        .name = names.freshRegion(),
         .pages = pages,
         .chain = chain,
         .written = written,

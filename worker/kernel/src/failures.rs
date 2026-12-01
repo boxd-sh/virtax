@@ -73,6 +73,16 @@ pub enum CreateFailure {
     NoSuchLayer(NoSuchLayer),
     #[error(transparent)]
     LayerIncomplete(LayerIncomplete),
+    #[error(transparent)]
+    LayerExists(LayerExists),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FreezeFailure {
+    #[error(transparent)]
+    NoSuchRegion(NoSuchRegion),
+    #[error(transparent)]
+    LayerExists(LayerExists),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

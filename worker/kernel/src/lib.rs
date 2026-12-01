@@ -13,9 +13,9 @@ use std::path::Path;
 
 pub use control::Control;
 pub use failures::{
-    CreateFailure, Error, ExportFailure, ForgetFailure, LayerExists, LayerInUse, LayerIncomplete,
-    NoSuchLayer, NoSuchMemory, NoSuchRegion, NotShared, OutgoingFailure, RegionInUse,
-    RemoveFailure, Unencodable,
+    CreateFailure, Error, ExportFailure, ForgetFailure, FreezeFailure, LayerExists, LayerInUse,
+    LayerIncomplete, NoSuchLayer, NoSuchMemory, NoSuchRegion, NotShared, OutgoingFailure,
+    RegionInUse, RemoveFailure, Unencodable,
 };
 pub use memory::Memory;
 pub use names::{BadName, MemoryLayerName, MemoryName, RegionName};
@@ -58,8 +58,9 @@ mod tests {
         assert_eq!(size_of::<abi::Import>(), 64 + 4096 + 8);
         assert_eq!(
             size_of::<abi::Create>(),
-            16 + 16 * 64 + 64 + size_of::<abi::Region>()
+            16 + 16 * 64 + 64 + 64 + size_of::<abi::Region>()
         );
+        assert_eq!(size_of::<abi::Freeze>(), 8 + 64 + size_of::<abi::Region>());
         assert_eq!(size_of::<abi::Map>(), 64 + 64 + 8 + 8);
         assert_eq!(size_of::<abi::Written>(), 64 + 24 + 8);
         assert_eq!(size_of::<abi::Take>(), 64 + 16);

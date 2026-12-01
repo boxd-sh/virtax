@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use virtax_host_module::{
     Control, Memory, MemoryLayerName, MemoryName, PAGE, Pages, Region, Storage, Under,
@@ -11,6 +12,12 @@ pub(crate) const PAGES: u64 = 64;
 
 pub(crate) fn layer(name: &str) -> MemoryLayerName {
     MemoryLayerName::try_from(name).expect("the test machine can do this")
+}
+
+pub(crate) fn own() -> MemoryLayerName {
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    let made = MADE.fetch_add(1, Ordering::Relaxed);
+    layer(&format!("own-{}-{made}", std::process::id()))
 }
 
 pub(crate) fn memory(name: &str) -> MemoryName {
@@ -67,7 +74,7 @@ pub(crate) fn mapped(
     name: &str,
 ) -> (Region, Mapping) {
     let region = control
-        .create(Bytes(size * PAGE), over)
+        .create(Bytes(size * PAGE), over, &own())
         .expect("the test machine can do this")
         .expect("the test machine can do this");
     let name = memory(name);
@@ -107,6 +114,16 @@ pub(crate) fn forgotten<'a>(
             Ok(layer.clone())
         );
     }
+}
+
+pub(crate) fn freeze(control: &Control, region: &Region) -> Region {
+    let own = own();
+    let frozen = control
+        .freeze(&region.name, &own)
+        .expect("the test machine can do this")
+        .expect("the test machine can do this");
+    assert_eq!(frozen.chain.own, own);
+    frozen
 }
 
 pub(crate) fn frozen_layer(region: &Region) -> MemoryLayerName {

@@ -1,11 +1,12 @@
 use virtax_host_module::{
-    Control, CreateFailure, ExportFailure, Memory, NoSuchLayer, PAGE, RegionName, Under,
+    Control, CreateFailure, ExportFailure, FreezeFailure, LayerExists, Memory, NoSuchLayer,
+    NoSuchRegion, PAGE, RegionName, Under,
 };
 use virtax_machine::{Bytes, HostFile};
 
 use crate::common::{
-    Base, PAGES, base_page, forgotten, frozen_layer, layer, mapped, memory, pages, removed,
-    stamped, try_directory,
+    Base, PAGES, base_page, forgotten, freeze, frozen_layer, layer, mapped, memory, own, pages,
+    removed, stamped, try_directory,
 };
 use crate::mapping::Mapping;
 
@@ -29,18 +30,44 @@ fn layers_share_reads_and_keep_writes_apart() {
     let missing = layer(&format!("missing-{run}"));
     assert_eq!(
         control
-            .create(Bytes(PAGES * PAGE), &[base_layer.clone(), missing.clone()])
+            .create(
+                Bytes(PAGES * PAGE),
+                &[base_layer.clone(), missing.clone()],
+                &own()
+            )
             .unwrap(),
         Err(CreateFailure::NoSuchLayer(NoSuchLayer {
             layer: missing.clone()
         }))
     );
 
+    assert_eq!(
+        control
+            .create(
+                Bytes(PAGES * PAGE),
+                std::slice::from_ref(&base_layer),
+                &base_layer
+            )
+            .unwrap(),
+        Err(CreateFailure::LayerExists(LayerExists {
+            layer: base_layer.clone()
+        })),
+        "the own layer's name is no other layer's"
+    );
+    let first_own = own();
     let first = control
-        .create(Bytes(PAGES * PAGE), std::slice::from_ref(&base_layer))
+        .create(
+            Bytes(PAGES * PAGE),
+            std::slice::from_ref(&base_layer),
+            &first_own,
+        )
         .unwrap()
         .unwrap();
     assert_eq!(first.chain.under, vec![Under::Provided(base_layer.clone())]);
+    assert_eq!(
+        first.chain.own, first_own,
+        "the own layer has the name given"
+    );
     println!(
         "virtax-try: region {} is {} over {}",
         first.name, first.chain.own, base_layer
@@ -137,7 +164,20 @@ fn layers_share_reads_and_keep_writes_apart() {
     assert_eq!(written, vec![(10, 2)]);
     println!("virtax-try: asked again it says nothing, and after two more writes {written:?}");
 
-    let frozen = control.freeze(&first.name).unwrap().unwrap();
+    assert_eq!(
+        control.freeze(&first.name, &base_layer).unwrap(),
+        Err(FreezeFailure::LayerExists(LayerExists {
+            layer: base_layer.clone()
+        })),
+        "the new own layer's name is no other layer's"
+    );
+    assert_eq!(
+        control.freeze(&nowhere, &own()).unwrap(),
+        Err(FreezeFailure::NoSuchRegion(NoSuchRegion {
+            region: nowhere.clone()
+        }))
+    );
+    let frozen = freeze(&control, &first);
     let shared = first.chain.own.clone();
     assert_eq!(
         frozen.chain.under,
@@ -230,7 +270,7 @@ fn chains_three_and_four_deep_read_through_every_layer() {
     );
     writes.write(1, 0xa1);
     writes.write(2, 0xa1);
-    let a = frozen_layer(&control.freeze(&first.name).unwrap().unwrap());
+    let a = frozen_layer(&freeze(&control, &first));
     removed(&control, vec![(first, writes)]);
 
     let (second, writes) = mapped(
@@ -242,11 +282,11 @@ fn chains_three_and_four_deep_read_through_every_layer() {
     assert_eq!(writes.page(1), stamped(1, 0xa1));
     writes.write(2, 0xb2);
     writes.write(3, 0xb2);
-    let frozen = control.freeze(&second.name).unwrap().unwrap();
+    let frozen = freeze(&control, &second);
     assert_eq!(frozen.chain.under.len(), 3);
     let b = frozen_layer(&frozen);
     writes.write(4, 0xb4);
-    let c = frozen_layer(&control.freeze(&second.name).unwrap().unwrap());
+    let c = frozen_layer(&freeze(&control, &second));
 
     let over = [base.layer.clone(), a.clone(), b.clone(), c.clone()];
     let (third, reads) = mapped(&control, PAGES, &over, &format!("deep-c-{run}"));
@@ -303,7 +343,7 @@ fn chains_three_and_four_deep_read_through_every_layer() {
     assert_eq!(fourth.1.page(2), stamped(2, 0xa1));
     assert_eq!(fifth.1.page(2), stamped(2, 0xb2));
     fifth.1.write(5, 0xe5);
-    fifth.0 = control.freeze(&fifth.0.name).unwrap().unwrap();
+    fifth.0 = freeze(&control, &fifth.0);
     let e = frozen_layer(&fifth.0);
     removed(
         &control,

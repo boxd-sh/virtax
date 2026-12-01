@@ -192,6 +192,11 @@ impl Record {
         LayerName(format!("{of}.{}", self.counter))
     }
 
+    pub fn fresh_memory_layer(&mut self) -> MemoryLayerName {
+        self.counter += 1;
+        MemoryLayerName(format!("memory.{}", self.counter))
+    }
+
     pub fn add_frozen(&mut self, layer: LayerName) -> Result<(), Refused> {
         match self.layers.contains_key(&layer) {
             true => Err(Refused::Exists(format!("layer {layer}"))),

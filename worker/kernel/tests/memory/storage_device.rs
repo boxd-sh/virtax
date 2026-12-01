@@ -5,8 +5,8 @@ use virtax_host_module::{
 use virtax_machine::Bytes;
 
 use crate::common::{
-    Base, PAGES, base_page, forgotten, frozen_layer, layer, mapped, pages, read_out, removed,
-    stamped,
+    Base, PAGES, base_page, forgotten, freeze, frozen_layer, layer, mapped, own, pages, read_out,
+    removed, stamped,
 };
 
 #[test]
@@ -34,7 +34,11 @@ fn a_received_layer_comes_in_through_the_storage_device() {
     );
     assert_eq!(
         control
-            .create(Bytes(PAGES * PAGE), &[base.layer.clone(), received.clone()])
+            .create(
+                Bytes(PAGES * PAGE),
+                &[base.layer.clone(), received.clone()],
+                &own()
+            )
             .unwrap(),
         Err(CreateFailure::LayerIncomplete(LayerIncomplete {
             layer: received.clone()
@@ -146,7 +150,7 @@ fn a_layer_goes_out_through_the_storage_device_and_back_in() {
         storage.outgoing(&layer(&format!("missing-{run}"))).unwrap(),
         Err(OutgoingFailure::NoSuchLayer(_))
     ));
-    let shared = frozen_layer(&control.freeze(&region.name).unwrap().unwrap());
+    let shared = frozen_layer(&freeze(&control, &region));
     mapping.write(5, 0xe1);
     let outgoing = storage.outgoing(&shared).unwrap().unwrap();
     let runs = outgoing.pages().unwrap();

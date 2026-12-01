@@ -7,8 +7,9 @@ use virtax_machine::{Bytes, HostFile};
 
 use crate::abi::{self, Plain};
 use crate::failures::{
-    CreateFailure, Error, ExportFailure, ForgetFailure, LayerExists, LayerInUse, LayerIncomplete,
-    NoSuchLayer, NoSuchRegion, NotShared, RegionInUse, RemoveFailure, Unencodable, unknown,
+    CreateFailure, Error, ExportFailure, ForgetFailure, FreezeFailure, LayerExists, LayerInUse,
+    LayerIncomplete, NoSuchLayer, NoSuchRegion, NotShared, RegionInUse, RemoveFailure, Unencodable,
+    unknown,
 };
 use crate::names::{MemoryLayerName, MemoryName, RegionName, decoded};
 use crate::pages::{Pages, counted, listed};
@@ -61,6 +62,7 @@ impl Control {
         &self,
         size: Bytes,
         over: &[MemoryLayerName],
+        own: &MemoryLayerName,
     ) -> Result<Result<Region, CreateFailure>, Error<Unencodable>> {
         if over.len() >= abi::MOST_LAYERS {
             return Err(Error::Failed(Unencodable::Deep));
@@ -71,6 +73,7 @@ impl Control {
         for (slot, layer) in argument.over.iter_mut().zip(over) {
             *slot = layer.encode();
         }
+        argument.own = own.encode();
         // SAFETY: the argument is the struct this ioctl takes, and lives through the call.
         unsafe { abi::create(self.0.as_raw_fd(), &mut *argument) }.map_err(io::Error::from)?;
         Ok(match argument.failure {
@@ -80,6 +83,9 @@ impl Control {
             })),
             abi::LAYER_INCOMPLETE => Err(CreateFailure::LayerIncomplete(LayerIncomplete {
                 layer: MemoryLayerName(decoded(&argument.missing)),
+            })),
+            abi::LAYER_EXISTS => Err(CreateFailure::LayerExists(LayerExists {
+                layer: own.clone(),
             })),
             other => return Err(unknown(other).into()),
         })
@@ -125,16 +131,24 @@ impl Control {
         })
     }
 
-    pub fn freeze(&self, region: &RegionName) -> io::Result<Result<Region, NoSuchRegion>> {
+    pub fn freeze(
+        &self,
+        region: &RegionName,
+        own: &MemoryLayerName,
+    ) -> io::Result<Result<Region, FreezeFailure>> {
         let mut argument = abi::Freeze::zeroed();
         argument.region.name = region.encode();
+        argument.own = own.encode();
         // SAFETY: the argument is the struct this ioctl takes, and lives through the call.
         unsafe { abi::freeze(self.0.as_raw_fd(), &mut *argument) }?;
         Ok(match argument.failure {
             abi::NONE => Ok(Region::decode(&argument.region)?),
-            abi::NO_SUCH_REGION => Err(NoSuchRegion {
+            abi::NO_SUCH_REGION => Err(FreezeFailure::NoSuchRegion(NoSuchRegion {
                 region: region.clone(),
-            }),
+            })),
+            abi::LAYER_EXISTS => Err(FreezeFailure::LayerExists(LayerExists {
+                layer: own.clone(),
+            })),
             other => return Err(unknown(other)),
         })
     }
