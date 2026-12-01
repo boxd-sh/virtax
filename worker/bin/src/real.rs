@@ -115,6 +115,7 @@ impl Real {
             .controls
             .first()
             .ok_or_else(|| anyhow::anyhow!("the configuration names no control node"))?;
+        tracing::info!(control = %first.name.as_str(), at = %first.at.as_str(), port = virtax_cluster::ports::NODES, "usage goes to the first control node");
         let usage = virtax_cluster::proto::nodes_client::NodesClient::with_interceptor(
             virtax_program::tcp_channel(first.at.as_str(), virtax_cluster::ports::NODES)?,
             proof.carry(),
@@ -288,8 +289,9 @@ impl Cluster for Real {
                 memory: usage.memory,
             }),
         };
-        if let Err(status) = self.usage.clone().usage(request).await {
-            tracing::debug!(%status, "the usage was not taken");
+        match self.usage.clone().usage(request).await {
+            Ok(_) => tracing::debug!(?usage, "the usage was taken"),
+            Err(status) => tracing::warn!(%status, "the usage was not taken"),
         }
     }
 }
@@ -943,5 +945,75 @@ mod tests {
             state.making[&VolumeName::from("dsk_half")].before,
             state::Before::Half
         );
+    }
+
+    #[tokio::test]
+    async fn a_worker_s_usage_reaches_the_control_node_with_its_name_and_key() {
+        let [_, b, c, _] = virtax_program::testing::loopback().octets();
+        let at = std::net::Ipv4Addr::new(127, b, c, 201);
+        let configuration: virtax_cluster::Configuration = toml::from_str(&format!(
+            r#"
+            [common]
+            controls = [{{ name = "ctl-0", at = "{at}" }}]
+            kek = "a test kek"
+            node_key = "a test node key"
+
+            [own]
+            name = "worker-0"
+            at = "127.0.0.1"
+            "#
+        ))
+        .unwrap();
+        let control = virtax_cluster::Cluster::new(
+            virtax_cluster::Node::Control(configuration.common.controls[0].clone()),
+            configuration.common.clone(),
+        )
+        .unwrap();
+        let usages = control.usage().clone();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let serving = {
+            let (nodes, stop) = (control.nodes(), stop.clone());
+            tokio::spawn(async move {
+                virtax_program::serve_tcp(
+                    tonic::transport::Server::builder().add_service(nodes),
+                    std::net::SocketAddr::new(at.into(), virtax_cluster::ports::NODES),
+                    stop,
+                )
+                .await
+            })
+        };
+        let keep = tempfile::tempdir().unwrap();
+        let real = Real::start(
+            virtax_cluster::Node::Learner(virtax_cluster::Learner::Worker(
+                virtax_cluster::Worker {
+                    name: configuration.own.name.clone(),
+                    at: configuration.own.at.clone(),
+                },
+            )),
+            configuration.common.clone(),
+            keep.path(),
+            Vec::new(),
+            fitted(),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        real.usage(Usage {
+            load: 0.5,
+            cpu: 0.25,
+            memory: 0.75,
+        })
+        .await;
+        let sent = usages.lock().unwrap().get("worker-0").copied();
+        assert_eq!(
+            sent,
+            Some(Usage {
+                load: 0.5,
+                cpu: 0.25,
+                memory: 0.75
+            })
+        );
+        stop.cancel();
+        let _ = serving.await;
     }
 }
