@@ -16,6 +16,7 @@ members = [
     "worker/bin",
     "worker/images",
     "worker/kernel",
+    "worker/network",
     "worker/network/maps",
     "worker/storage",
     "worker/storage/pool",
