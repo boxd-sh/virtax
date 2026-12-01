@@ -223,6 +223,48 @@ ensure_bpffs() {
     fi
 }
 
+ensure_amd_avic() {
+    local param="/sys/module/kvm_amd/parameters/avic"
+    if ! grep -q '^kvm_amd ' /proc/modules || [ ! -r "$param" ]; then
+        return 0
+    fi
+
+    local conf="/etc/modprobe.d/99-virtax-kvm-amd.conf"
+    mkdir -p /etc/modprobe.d
+    printf 'options kvm_amd avic=1\n' >"$conf"
+    chmod 0644 "$conf"
+
+    local current
+    current=$(tr -d '[:space:]' <"$param")
+    if [ "$current" = "Y" ] || [ "$current" = "1" ]; then
+        return 0
+    fi
+
+    if ! grep -qwE 'avic|x2avic' /proc/cpuinfo; then
+        say "warning: kvm_amd has avic=$current and CPU does not advertise avic/x2avic; skipping reload"
+        return 0
+    fi
+
+    if systemctl is-active --quiet virtax-worker.service 2>/dev/null; then
+        say "stopping virtax-worker to reload kvm_amd with avic=1"
+        systemctl stop virtax-worker.service
+    fi
+
+    if ! /sbin/rmmod kvm_amd; then
+        say "warning: could not unload kvm_amd (likely in use); $conf is configured for next boot"
+        return 0
+    fi
+
+    /sbin/modprobe kvm_amd
+
+    current=$(tr -d '[:space:]' <"$param" 2>/dev/null || echo "unknown")
+    if [ "$current" = "Y" ] || [ "$current" = "1" ]; then
+        say "enabled AMD AVIC on kvm_amd (persisted in $conf)"
+    else
+        say "warning: reloaded kvm_amd with $conf, but kernel kept avic=$current"
+    fi
+}
+
 mkdir -p /etc/virtax /var/lib/virtax /usr/share/virtax
 chmod 0700 /etc/virtax
 
@@ -231,6 +273,7 @@ fetch_sums
 install_server_bundle
 
 if [ "$role" = "worker" ]; then
+    ensure_amd_avic
     ensure_bpffs
     install_guest_bundle
 fi
