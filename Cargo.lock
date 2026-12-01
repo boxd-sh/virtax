@@ -2319,6 +2319,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-vmm-try-channel-guest"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "virtax-init-proto",
+]
+
+[[package]]
 name = "virtax-worker"
 version = "0.0.0"
 dependencies = [

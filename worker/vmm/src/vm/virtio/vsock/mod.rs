@@ -712,6 +712,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_call_to_a_machine_without_a_driver_is_unavailable() {
+        let vsock = Vsock::new().expect("an eventfd");
+        let channel = call::channel(vsock.connector());
+        let failed = call::call(
+            channel,
+            calling("/virtax.init.Root/Which", &WhichRequest {}),
+        )
+        .await
+        .err()
+        .map(|status| status.code());
+        assert_eq!(failed, Some(tonic::Code::Unavailable));
+    }
+
+    #[tokio::test]
     async fn a_port_nothing_listens_on_is_refused() {
         let vsock = started();
         let refused = vsock

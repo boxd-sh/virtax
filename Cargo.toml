@@ -23,6 +23,7 @@ members = [
     "worker/storage/pool/try",
     "worker/try/stand-in",
     "worker/vmm",
+    "worker/vmm/try/channel-guest",
 ]
 exclude = ["worker/ebpf"]
 

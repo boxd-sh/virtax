@@ -1,0 +1,38 @@
+#!/bin/bash
+set -euo pipefail
+export PATH="$PATH:/usr/sbin:/sbin"
+
+host=${1:-worker-1}
+kernel=${2:-/var/tmp/virtax-inside/linux/bzImage}
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+work=/var/tmp/virtax-inside/vsock
+target=x86_64-unknown-linux-gnu
+
+cd "$repository"
+RUSTFLAGS="-C target-feature=+crt-static" cargo build --package virtax-vmm-try-channel-guest --target $target
+cargo build --package virtax-vmm
+test=$(cargo test --package virtax-vmm --test call --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/call-[^"]*"' | cut -d'"' -f4)
+
+tree=$(mktemp -d)
+image=$(mktemp -d)
+trap 'rm -rf "$tree" "$image"' EXIT
+mkdir "$tree/dev"
+cp target/$target/debug/virtax-vmm-try-channel-guest "$tree/init"
+mkfs.ext4 -q -F -L virtax-channel -d "$tree" "$image/root.ext4" 64M
+
+ssh "$host" "test -f '$kernel' && mkdir -p $work"
+scp -q target/debug/virtax-vmm "$host:$work/virtax-inside-vsock-vmm"
+scp -q "$test" "$host:$work/virtax-inside-vsock-call"
+scp -q "$image/root.ext4" "$host:$work/root.ext4"
+ssh "$host" sudo bash -s <<REMOTE
+set -euo pipefail
+trap 'rm -rf $work' EXIT
+cd $work
+VIRTAX_LOG=info \
+VIRTAX_TRY_VMM=$work/virtax-inside-vsock-vmm \
+VIRTAX_TRY_KERNEL=$kernel \
+VIRTAX_TRY_ROOT=$work/root.ext4 \
+    ./virtax-inside-vsock-call --ignored --nocapture
+REMOTE
