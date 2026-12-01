@@ -7,8 +7,14 @@ publish.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 tonic.workspace = true
+tracing.workspace = true
+virtax-cluster.workspace = true
 virtax-control-api.workspace = true
+
+[dev-dependencies]
+tokio-stream = { workspace = true, features = ["sync"] }
 
 [lints]
 workspace = true

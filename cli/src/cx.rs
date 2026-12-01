@@ -1,3 +1,5 @@
+use virtax_client::{ApiName, Proof};
+
 use crate::api;
 use crate::failure::Failure;
 use crate::out::Out;
@@ -14,18 +16,27 @@ impl Cx {
         Self { out, control: None }
     }
 
-    pub fn control(&mut self) -> Result<&mut Control, Failure> {
-        if self.control.is_none() {
-            let name = api::api()?;
-            let proof = api::proof(&name)?;
-            let client = virtax_client::Client::new(&name).map_err(|unreachable| {
-                Failure::unavailable(unreachable.to_string()).detail("api", name.clone())
-            })?;
-            let _ = proof;
-            self.control = Some(client.reach());
-        }
-        self.control
-            .as_mut()
-            .ok_or_else(|| Failure::unavailable("the API cannot be reached"))
+    pub async fn control(&mut self) -> Result<&mut Control, Failure> {
+        let control = match self.control.take() {
+            Some(control) => control,
+            None => {
+                let name = api::api()?;
+                let proof = api::proof(&name)?;
+                reach(&name, Some(proof)).await?
+            }
+        };
+        Ok(self.control.insert(control))
     }
+
+    pub async fn unproven(&self, api: &ApiName) -> Result<Control, Failure> {
+        reach(api, None).await
+    }
+}
+
+async fn reach(api: &ApiName, proof: Option<Proof>) -> Result<Control, Failure> {
+    virtax_client::reach(api, proof)
+        .await
+        .map_err(|unreachable| {
+            Failure::unavailable(unreachable.to_string()).detail("api", api.as_str())
+        })
 }

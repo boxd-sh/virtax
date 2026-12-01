@@ -1,8 +1,10 @@
 use std::io::{self, IsTerminal, Write};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::failure::Failure;
+use crate::shown;
 
 const BOLD: &str = "\x1b[1m";
 const RESET: &str = "\x1b[0m";
@@ -13,6 +15,8 @@ const BLUE: &str = "\x1b[34m";
 const YELLOW: &str = "\x1b[33m";
 const BAR: &str = "│";
 const CUT: char = '…';
+const CLEAR: &str = "\x1b[2K";
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug, Default)]
 pub enum Shown {
@@ -50,7 +54,7 @@ impl Shown {
     fn absent(&self) -> bool {
         match self {
             Self::None => true,
-            Self::One(_) => false,
+            Self::One(value) => value.is_empty(),
             Self::Many(entries) => entries.is_empty(),
         }
     }
@@ -94,34 +98,73 @@ pub enum Status {
 }
 
 #[derive(Clone, Copy, Debug)]
+enum Width {
+    Whole,
+    #[cfg(test)]
+    Fixed(usize),
+    Terminal(Side),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Side {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct Stream {
     styled: bool,
-    width: Option<usize>,
+    width: Width,
 }
 
 impl Stream {
-    fn of(terminal: bool) -> Self {
+    fn of(side: Side) -> Self {
+        let terminal = match side {
+            Side::Stdout => io::stdout().is_terminal(),
+            Side::Stderr => io::stderr().is_terminal(),
+        };
         let colour = std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
         let styled = terminal && colour;
-        let width = terminal.then(|| {
-            terminal_size::terminal_size()
-                .map(|(terminal_size::Width(columns), _)| usize::from(columns))
-                .unwrap_or(80)
-        });
-        Self { styled, width }
-    }
-
-    pub fn plain() -> Self {
         Self {
-            styled: false,
-            width: None,
+            styled,
+            width: if styled {
+                Width::Terminal(side)
+            } else {
+                Width::Whole
+            },
         }
     }
 
+    #[cfg(test)]
+    pub fn plain() -> Self {
+        Self {
+            styled: false,
+            width: Width::Whole,
+        }
+    }
+
+    #[cfg(test)]
     pub fn styled(width: usize) -> Self {
         Self {
             styled: true,
-            width: Some(width),
+            width: Width::Fixed(width),
+        }
+    }
+
+    fn width(&self) -> Option<usize> {
+        match self.width {
+            Width::Whole => None,
+            #[cfg(test)]
+            Width::Fixed(width) => Some(width),
+            Width::Terminal(side) => {
+                let size = match side {
+                    Side::Stdout => terminal_size::terminal_size_of(io::stdout()),
+                    Side::Stderr => terminal_size::terminal_size_of(io::stderr()),
+                };
+                Some(size.map_or(80, |(terminal_size::Width(columns), _)| {
+                    usize::from(columns)
+                }))
+            }
         }
     }
 
@@ -145,13 +188,13 @@ impl Out {
     pub fn new(json: bool) -> Self {
         Self {
             json,
-            stdout: Stream::of(io::stdout().is_terminal()),
-            stderr: Stream::of(io::stderr().is_terminal()),
+            stdout: Stream::of(Side::Stdout),
+            stderr: Stream::of(Side::Stderr),
         }
     }
 
     pub fn stderr_is_terminal(&self) -> bool {
-        self.stderr.width.is_some()
+        self.stderr.styled
     }
 
     pub fn answer(&self, json: Value, view: View) {
@@ -181,13 +224,16 @@ impl Out {
     }
 
     pub fn status(&self, status: Status, message: &str) {
-        let lead = match status {
-            Status::Doing => self.stderr.style(&[BLUE], BAR) + " ",
-            Status::Done => self.stderr.style(&[GREEN], BAR) + " ",
-            Status::Warning => self.stderr.style(&[YELLOW, BOLD], "warning:") + " ",
-        };
-        let mut stderr = io::stderr().lock();
-        let _ = writeln!(stderr, "{lead}{message}");
+        let line = status_line(status, message, self.stderr);
+        let _ = io::stderr().lock().write_all(line.as_bytes());
+    }
+
+    pub fn progress(&self) -> Progress {
+        Progress {
+            shown: self.stderr.styled,
+            stream: self.stderr,
+            written: None,
+        }
     }
 
     pub fn problem(&self, failure: &Failure) {
@@ -206,6 +252,15 @@ fn write_out(bytes: &[u8]) {
     let _ = stdout.flush();
 }
 
+pub fn status_line(status: Status, message: &str, stream: Stream) -> String {
+    let lead = match status {
+        Status::Doing => stream.style(&[BLUE], BAR) + " ",
+        Status::Done => stream.style(&[GREEN], BAR) + " ",
+        Status::Warning => stream.style(&[YELLOW, BOLD], "warning:") + " ",
+    };
+    format!("{lead}{message}\n")
+}
+
 pub fn problem(failure: &Failure, stream: Stream) -> String {
     let mut text = format!(
         "{} {}\n",
@@ -213,13 +268,75 @@ pub fn problem(failure: &Failure, stream: Stream) -> String {
         failure.reason
     );
     for (name, value) in &failure.details {
-        let value = match value {
-            Value::String(value) => value.clone(),
-            other => other.to_string(),
-        };
-        text.push_str(&format!("  {name}: {value}\n"));
+        if let Some(value) = detail(value) {
+            text.push_str(&format!("  {name}: {value}\n"));
+        }
     }
     text
+}
+
+fn detail(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::String(value) => Some(value.clone()),
+        Value::Bool(value) => Some(if *value { "yes" } else { "no" }.to_owned()),
+        Value::Array(entries) => Some(
+            entries
+                .iter()
+                .filter_map(detail)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        other => Some(other.to_string()),
+    }
+}
+
+pub struct Progress {
+    shown: bool,
+    stream: Stream,
+    written: Option<Instant>,
+}
+
+impl Progress {
+    pub fn moved(&mut self, bytes: u64, total: Option<u64>) {
+        if !self.shown {
+            return;
+        }
+        let now = Instant::now();
+        let finished = total.is_some_and(|total| bytes >= total);
+        if !finished
+            && self
+                .written
+                .is_some_and(|written| now.duration_since(written) < PROGRESS_EVERY)
+        {
+            return;
+        }
+        self.written = Some(now);
+        let line = progress_line(bytes, total, self.stream);
+        let mut stderr = io::stderr().lock();
+        let _ = write!(stderr, "\r{CLEAR}{line}");
+        let _ = stderr.flush();
+    }
+
+    pub fn done(self) {}
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        if self.shown && self.written.is_some() {
+            let mut stderr = io::stderr().lock();
+            let _ = write!(stderr, "\r{CLEAR}");
+            let _ = stderr.flush();
+        }
+    }
+}
+
+pub fn progress_line(bytes: u64, total: Option<u64>, stream: Stream) -> String {
+    let moved = match total {
+        Some(total) => format!("{} of {}", shown::bytes(bytes), shown::bytes(total)),
+        None => shown::bytes(bytes),
+    };
+    format!("{} {moved}", stream.style(&[BLUE], BAR))
 }
 
 pub fn render(view: &View, stream: Stream) -> String {
@@ -296,7 +413,7 @@ fn render_table(table: &Table, stream: Stream) -> String {
             }
         }
     }
-    if let Some(limit) = stream.width {
+    if let Some(limit) = stream.width() {
         fit(&mut widths, &floor, limit);
         for row in &mut cells {
             for (column, cell) in row.iter_mut().enumerate().skip(1) {
@@ -336,16 +453,19 @@ fn fit(widths: &mut [usize], floor: &[usize], limit: usize) {
     let total =
         |widths: &[usize]| widths.iter().sum::<usize>() + 2 * widths.len().saturating_sub(1);
     while total(widths) > limit {
-        let widest = widths
+        let giving = |column: usize, width: usize| width > floor.get(column).copied().unwrap_or(0);
+        let Some(widest) = widths
             .iter()
             .enumerate()
             .skip(1)
-            .filter(|(column, width)| **width > floor.get(*column).copied().unwrap_or(0))
+            .filter(|(column, width)| giving(*column, **width))
             .map(|(_, width)| *width)
-            .max();
-        let Some(widest) = widest else { break };
-        for width in widths.iter_mut().skip(1) {
-            if *width == widest {
+            .max()
+        else {
+            break;
+        };
+        for (column, width) in widths.iter_mut().enumerate().skip(1) {
+            if *width == widest && giving(column, *width) {
                 *width -= 1;
             }
         }
@@ -359,4 +479,199 @@ fn cut(cell: &str, width: usize) -> String {
     let mut kept: String = cell.chars().take(width.saturating_sub(1)).collect();
     kept.push(CUT);
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::failure::Class;
+
+    fn table() -> Table {
+        Table {
+            headings: vec!["ID", "Name", "State"],
+            rows: vec![
+                vec!["m-1".into(), "web".into(), "running".into()],
+                vec!["m-22".into(), Shown::None, "stopped".into()],
+            ],
+            empty: "No machines.",
+        }
+    }
+
+    #[test]
+    fn a_plain_table_is_whole_and_aligned() {
+        let text = render(&View::Table(table()), Stream::plain());
+        assert_eq!(
+            text,
+            "ID    NAME  STATE\nm-1   web   running\nm-22        stopped\n"
+        );
+    }
+
+    #[test]
+    fn an_empty_table_is_its_empty_words() {
+        let mut empty = table();
+        empty.rows.clear();
+        assert_eq!(
+            render(&View::Table(empty), Stream::styled(80)),
+            "No machines.\n"
+        );
+    }
+
+    #[test]
+    fn a_styled_table_has_bold_headings_and_an_accented_first_column() {
+        let text = render(&View::Table(table()), Stream::styled(80));
+        let first = text.lines().next().unwrap();
+        assert!(first.starts_with("\x1b[1mID\x1b[0m    \x1b[1mNAME"));
+        assert!(text.contains("\x1b[35mm-22\x1b[0m        stopped"));
+        assert!(!text.lines().any(|line| line.ends_with(' ')));
+    }
+
+    #[test]
+    fn the_widest_columns_give_up_characters_all_at_once() {
+        let wide = Table {
+            headings: vec!["ID", "A", "B"],
+            rows: vec![vec![
+                "machine-1".into(),
+                "aaaaaaaaaa".into(),
+                "bbbbbbbbbb".into(),
+            ]],
+            empty: "",
+        };
+        let text = render(&View::Table(wide), Stream::plain());
+        assert_eq!(
+            text.lines().nth(1).unwrap(),
+            "machine-1  aaaaaaaaaa  bbbbbbbbbb"
+        );
+        let fitted = render(
+            &View::Table(Table {
+                headings: vec!["ID", "A", "B"],
+                rows: vec![vec![
+                    "machine-1".into(),
+                    "aaaaaaaaaa".into(),
+                    "bbbbbbbbbb".into(),
+                ]],
+                empty: "",
+            }),
+            Stream {
+                styled: false,
+                width: Width::Fixed(27),
+            },
+        );
+        assert_eq!(
+            fitted.lines().nth(1).unwrap(),
+            "machine-1  aaaaaa…  bbbbbb…"
+        );
+    }
+
+    #[test]
+    fn a_column_is_never_narrower_than_its_heading_and_the_first_is_never_cut() {
+        let wide = Table {
+            headings: vec!["Machine", "State"],
+            rows: vec![vec!["m-0123456789".into(), "running".into()]],
+            empty: "",
+        };
+        let text = render(
+            &View::Table(wide),
+            Stream {
+                styled: false,
+                width: Width::Fixed(10),
+            },
+        );
+        assert_eq!(text, "MACHINE       STATE\nm-0123456789  runn…\n");
+    }
+
+    #[test]
+    fn a_column_at_its_heading_keeps_its_width_beside_a_wider_one() {
+        let mut widths = vec![2, 10, 10];
+        fit(&mut widths, &[2, 10, 4], 20);
+        assert_eq!(widths, [2, 10, 4]);
+    }
+
+    #[test]
+    fn a_list_in_a_cell_is_joined() {
+        let listed = Table {
+            headings: vec!["ID", "Tags"],
+            rows: vec![vec![
+                "d-1".into(),
+                vec!["a".to_owned(), "b".to_owned()].into(),
+            ]],
+            empty: "",
+        };
+        assert_eq!(
+            render(&View::Table(listed), Stream::plain()),
+            "ID   TAGS\nd-1  a, b\n"
+        );
+    }
+
+    #[test]
+    fn an_item_aligns_its_colons_and_leaves_out_what_is_absent() {
+        let item = Item {
+            fields: vec![
+                ("ID", "m-1".into()),
+                ("Name", Shown::None),
+                ("Labels", vec!["a=1".to_owned(), "b=2".to_owned()].into()),
+                ("Tags", Shown::Many(Vec::new())),
+                ("When it ends", "2026-11-30 14:03:12Z".into()),
+            ],
+        };
+        assert_eq!(
+            render(&View::Item(item.clone()), Stream::plain()),
+            "          ID: m-1\n      Labels: a=1\n              b=2\nWhen it ends: 2026-11-30 14:03:12Z\n\n"
+        );
+        let styled = render(&View::Item(item), Stream::styled(20));
+        assert!(styled.starts_with("          \x1b[1mID\x1b[0m: \x1b[35mm-1\x1b[0m\n"));
+        assert!(styled.contains("When it ends\x1b[0m: 2026-11-30 14:03:12Z\n"));
+    }
+
+    #[test]
+    fn rows_columns_and_text() {
+        let view = View::Column(vec![
+            View::Text("Started.".into()),
+            View::Row(vec!["a".into(), "b".into()]),
+            View::Nothing,
+        ]);
+        assert_eq!(render(&view, Stream::styled(80)), "Started.\na  b\n");
+    }
+
+    #[test]
+    fn a_problem_is_its_reason_then_its_details() {
+        let failure = Failure::new(Class::Forbidden, "the session has ended")
+            .detail("api", "api.example.com")
+            .detail("blocks", serde_json::json!(["a", "b"]));
+        assert_eq!(
+            problem(&failure, Stream::plain()),
+            "error: the session has ended\n  api: api.example.com\n  blocks: a, b\n"
+        );
+        assert!(
+            problem(&failure, Stream::styled(80)).starts_with("\x1b[31m\x1b[1merror:\x1b[0m the")
+        );
+        assert_eq!(
+            failure.json(),
+            serde_json::json!({"failure": "forbidden", "reason": "the session has ended", "api": "api.example.com", "blocks": ["a", "b"]})
+        );
+    }
+
+    #[test]
+    fn status_lines() {
+        assert_eq!(
+            status_line(Status::Doing, "waiting", Stream::plain()),
+            "│ waiting\n"
+        );
+        assert_eq!(
+            status_line(Status::Done, "done", Stream::styled(80)),
+            "\x1b[32m│\x1b[0m done\n"
+        );
+        assert_eq!(
+            status_line(Status::Warning, "careful", Stream::styled(80)),
+            "\x1b[33m\x1b[1mwarning:\x1b[0m careful\n"
+        );
+    }
+
+    #[test]
+    fn progress_says_how_much_of_how_much() {
+        assert_eq!(
+            progress_line(3 << 29, Some(4 << 30), Stream::plain()),
+            "│ 1.5 GiB of 4 GiB"
+        );
+        assert_eq!(progress_line(512, None, Stream::plain()), "│ 512 B");
+    }
 }
