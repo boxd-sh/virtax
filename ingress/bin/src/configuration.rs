@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::addresses::AddressBlock;
-use crate::state::{DnsName, RangeConfig};
+use crate::addresses::{AddressBlock, NotABlock};
+use crate::state::{DnsName, NotAName, RangeConfig, RangeName, RangeUse};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -44,19 +44,12 @@ pub enum Unusable {
     },
     #[error("{address} is in none of the ranges of the common configuration")]
     InNoRange { address: AddressBlock },
-}
-
-#[derive(Deserialize)]
-struct Whole {
-    common: toml::Table,
-    own: toml::Table,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Ranges {
-    #[serde(default)]
-    ranges: Vec<RangeConfig>,
+    #[error(transparent)]
+    NotABlock(#[from] NotABlock),
+    #[error("not an address: {0}")]
+    NotAnAddress(String),
+    #[error(transparent)]
+    NotAName(#[from] NotAName),
 }
 
 impl Configuration {
@@ -72,23 +65,48 @@ impl Configuration {
     }
 
     fn parse(text: &str) -> Result<Result<Self, Unusable>, toml::de::Error> {
-        let Whole {
-            mut common,
-            mut own,
-        } = toml::from_str(text)?;
-        let ranges = take(&mut common, &["ranges"])?;
-        let Ranges { ranges } = ranges.try_into()?;
-        let ingress: IngressConfig = take(&mut own, &["addresses", "dns"])?.try_into()?;
-        let mut whole = toml::Table::new();
-        whole.insert("common".to_owned(), common.into());
-        whole.insert("own".to_owned(), own.into());
-        let cluster: virtax_cluster::Configuration = toml::Value::Table(whole).try_into()?;
-        let configuration = Self {
+        let cluster: virtax_cluster::Configuration = toml::from_str(text)?;
+        Ok(Self::read(cluster).and_then(Self::checked))
+    }
+
+    fn read(cluster: virtax_cluster::Configuration) -> Result<Self, Unusable> {
+        let ranges = cluster
+            .common
+            .ranges
+            .iter()
+            .map(|range| {
+                Ok(RangeConfig {
+                    name: RangeName::from(range.name.as_str()),
+                    range_use: match range.r#use {
+                        virtax_cluster::configuration::RangeUse::Ports => RangeUse::Ports,
+                        virtax_cluster::configuration::RangeUse::Hosts => RangeUse::Hosts,
+                    },
+                    blocks: blocks(range.blocks.iter().map(|block| block.as_str()))?,
+                })
+            })
+            .collect::<Result<_, Unusable>>()?;
+        let own = cluster.own.ingress();
+        let ingress = IngressConfig {
+            addresses: blocks(own.addresses.iter().map(|block| block.as_str()))?,
+            dns: own
+                .dns
+                .map(|dns| {
+                    Ok::<_, Unusable>(DnsListener {
+                        address: dns
+                            .address
+                            .as_str()
+                            .parse()
+                            .map_err(|_| Unusable::NotAnAddress(dns.address.to_string()))?,
+                        name: dns.name.as_str().parse()?,
+                    })
+                })
+                .transpose()?,
+        };
+        Ok(Self {
             cluster,
             ranges,
             ingress,
-        };
-        Ok(configuration.checked())
+        })
     }
 
     fn checked(self) -> Result<Self, Unusable> {
@@ -112,12 +130,8 @@ impl Configuration {
     }
 }
 
-fn take(table: &mut toml::Table, keys: &[&str]) -> Result<toml::Value, toml::de::Error> {
-    let taken: toml::Table = keys
-        .iter()
-        .filter_map(|key| table.remove(*key).map(|value| ((*key).to_owned(), value)))
-        .collect();
-    Ok(toml::Value::Table(taken))
+fn blocks<'a>(written: impl Iterator<Item = &'a str>) -> Result<Vec<AddressBlock>, NotABlock> {
+    written.map(str::parse).collect()
 }
 
 #[cfg(test)]
@@ -127,6 +141,8 @@ mod tests {
     const RANGES: &str = r#"
         [common]
         controls = [{ name = "ctl-0", at = "10.0.0.1" }]
+        kek = "kek"
+        node_key = "node key"
         ranges = [
             { name = "web", use = "hosts", blocks = ["198.51.100.0/30"] },
             { name = "ports", use = "ports", blocks = ["198.51.100.4/30"] },

@@ -1,60 +1,24 @@
-use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::codegen::http;
 use tonic::{Request, Response, Status};
 use virtax_cluster::ports;
-use virtax_ingress::report::{Config, Dns, HereAnswer, HereRequest};
+use virtax_cluster::proto::nodes_server::{Nodes, NodesServer};
+use virtax_cluster::proto::{Dns, HereAnswer, HereRequest, IngressConfig};
 use virtax_program::testing::{Running, loopback};
 
-type Answer<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+struct Control(mpsc::Sender<HereRequest>);
 
-#[derive(Clone)]
-struct Nodes(mpsc::Sender<HereRequest>);
-
-impl tonic::server::NamedService for Nodes {
-    const NAME: &'static str = "virtax.cluster.Nodes";
-}
-
-struct Here(mpsc::Sender<HereRequest>);
-
-impl tonic::server::UnaryService<HereRequest> for Here {
-    type Response = HereAnswer;
-    type Future = Answer<Result<Response<HereAnswer>, Status>>;
-
-    fn call(&mut self, request: Request<HereRequest>) -> Self::Future {
-        let heard = self.0.clone();
-        Box::pin(async move {
-            heard
-                .send(request.into_inner())
-                .await
-                .map_err(|_| Status::internal("nobody listens"))?;
-            Ok(Response::new(HereAnswer {}))
-        })
-    }
-}
-
-impl tower::Service<http::Request<tonic::body::Body>> for Nodes {
-    type Response = http::Response<tonic::body::Body>;
-    type Error = Infallible;
-    type Future = Answer<Result<Self::Response, Infallible>>;
-
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
-        let heard = self.0.clone();
-        Box::pin(async move {
-            assert_eq!(request.uri().path(), "/virtax.cluster.Nodes/Here");
-            let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
-            Ok(grpc.unary(Here(heard), request).await)
-        })
+#[tonic::async_trait]
+impl Nodes for Control {
+    async fn here(&self, request: Request<HereRequest>) -> Result<Response<HereAnswer>, Status> {
+        self.0
+            .send(request.into_inner())
+            .await
+            .map_err(|_| Status::internal("nobody listens"))?;
+        Ok(Response::new(HereAnswer {}))
     }
 }
 
@@ -69,7 +33,7 @@ async fn tells_the_control_nodes_what_its_configuration_says() {
     let (heard, mut reports) = mpsc::channel(4);
     tokio::spawn(
         tonic::transport::Server::builder()
-            .add_service(Nodes(heard))
+            .add_service(NodesServer::new(Control(heard)))
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
 
@@ -80,6 +44,8 @@ async fn tells_the_control_nodes_what_its_configuration_says() {
             r#"
             [common]
             controls = [{{ name = "ctl-0", at = "{control}" }}]
+            kek = "kek"
+            node_key = "node key"
             ranges = [{{ name = "web", use = "hosts", blocks = ["198.51.100.0/28"] }}]
 
             [own]
@@ -105,7 +71,7 @@ async fn tells_the_control_nodes_what_its_configuration_says() {
         report,
         HereRequest {
             from: "ingress-0".to_owned(),
-            config: Some(Config {
+            config: Some(IngressConfig {
                 addresses: vec!["198.51.100.0/28".to_owned()],
                 dns: Some(Dns {
                     address: "198.51.100.1".to_owned(),
@@ -128,6 +94,8 @@ async fn does_not_start_when_it_holds_an_address_in_no_range() {
             r#"
             [common]
             controls = []
+            kek = "kek"
+            node_key = "node key"
             ranges = [{{ name = "web", use = "hosts", blocks = ["198.51.100.0/28"] }}]
 
             [own]

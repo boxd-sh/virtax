@@ -16,6 +16,8 @@ async fn starts_answers_every_operation_unimplemented_and_stops() {
             r#"
             [common]
             controls = [{{ name = "ctl-0", at = "127.0.0.1" }}]
+            kek = "kek"
+            node_key = "node key"
 
             [own]
             name = "ingress-0"
