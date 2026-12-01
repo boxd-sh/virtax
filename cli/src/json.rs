@@ -25,13 +25,43 @@ pub fn of<M: prost::Message>(message: &M, name: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
+#[derive(Clone, PartialEq, prost::Message)]
+struct Any {
+    #[prost(string, tag = "1")]
+    type_url: String,
+    #[prost(bytes = "vec", tag = "2")]
+    value: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct RpcStatus {
+    #[prost(int32, tag = "1")]
+    code: i32,
+    #[prost(string, tag = "2")]
+    message: String,
+    #[prost(message, repeated, tag = "3")]
+    details: Vec<Any>,
+}
+
+fn fields(detail: &Any) -> Option<serde_json::Map<String, Value>> {
+    let name = detail.type_url.rsplit('/').next()?;
+    let descriptor = POOL.as_ref()?.get_message_by_name(name)?;
+    let dynamic = DynamicMessage::decode(descriptor, detail.value.as_slice()).ok()?;
+    let options = SerializeOptions::new().skip_default_fields(true);
+    match dynamic.serialize_with_options(serde_json::value::Serializer, &options) {
+        Ok(Value::Object(fields)) => Some(fields),
+        _ => None,
+    }
+}
+
 pub fn failure(status: &tonic::Status) -> Failure {
     let mut failure = Failure::new(Class::of_code(status.code()), status.message());
-    if let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(status.details()) {
-        for (name, value) in fields {
-            if name != "failure" && name != "reason" {
-                failure.details.push((name, value));
-            }
+    let Ok(decoded) = <RpcStatus as prost::Message>::decode(status.details()) else {
+        return failure;
+    };
+    for (name, value) in decoded.details.iter().filter_map(fields).flatten() {
+        if name != "failure" && name != "reason" {
+            failure.details.push((name, value));
         }
     }
     failure
@@ -41,20 +71,50 @@ pub fn failure(status: &tonic::Status) -> Failure {
 mod tests {
     use super::*;
 
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct Stamp {
+        #[prost(int64, tag = "1")]
+        seconds: i64,
+        #[prost(int32, tag = "2")]
+        nanos: i32,
+    }
+
+    #[test]
+    fn a_message_is_its_canonical_json() {
+        let at = Stamp {
+            seconds: 1_796_000_592,
+            nanos: 0,
+        };
+        assert_eq!(
+            of(&at, "google.protobuf.Timestamp"),
+            Value::String("2026-11-30T01:03:12Z".into())
+        );
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct NoSuchDisk {
+        #[prost(string, tag = "1")]
+        disk: String,
+    }
+
     #[test]
     fn a_failure_keeps_its_class_reason_and_fields() {
-        let status = tonic::Status::with_details(
-            tonic::Code::FailedPrecondition,
-            "the disk is in use",
-            br#"{"failure":"conflict","reason":"the disk is in use","by":"m-1","blocks":["boot"]}"#
-                .to_vec()
-                .into(),
-        );
+        let detail = NoSuchDisk { disk: "d-1".into() };
+        let details = prost::Message::encode_to_vec(&RpcStatus {
+            code: tonic::Code::NotFound as i32,
+            message: "no such disk".into(),
+            details: vec![Any {
+                type_url: "type.googleapis.com/virtax.machine.NoSuchDisk".into(),
+                value: prost::Message::encode_to_vec(&detail),
+            }],
+        });
+        let status =
+            tonic::Status::with_details(tonic::Code::NotFound, "no such disk", details.into());
         let failure = Failure::from(status);
-        assert_eq!(failure.class, Class::Conflict);
+        assert_eq!(failure.class, Class::Missing);
         assert_eq!(
             failure.json(),
-            serde_json::json!({"failure": "conflict", "reason": "the disk is in use", "by": "m-1", "blocks": ["boot"]})
+            serde_json::json!({"failure": "missing", "reason": "no such disk", "disk": "d-1"})
         );
     }
 

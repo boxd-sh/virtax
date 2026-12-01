@@ -69,12 +69,14 @@ fn worker(name: &str) -> learner::Kind {
     })
 }
 
-fn missing(reason: &str, name: &str, value: &str) -> Status {
-    let details = serde_json::json!({ "failure": "missing", "reason": reason, name: value });
-    Status::with_details(
+fn no_such_disk(disk: &str) -> Status {
+    virtax_program::failure(
         Code::NotFound,
-        reason,
-        serde_json::to_vec(&details).unwrap_or_default().into(),
+        "no such disk",
+        "virtax.machine.NoSuchDisk",
+        &virtax_machine::proto::NoSuchDisk {
+            disk: disk.to_owned(),
+        },
     )
 }
 
@@ -182,7 +184,7 @@ impl Disk for Answers {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<model::Disk>, Status> {
         match request.into_inner().disk.as_str() {
             "d-1" => Ok(Response::new(disk("d-1"))),
-            other => Err(missing("no such disk", "disk", other)),
+            other => Err(no_such_disk(other)),
         }
     }
 

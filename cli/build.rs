@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+const COMPILED: [&str; 2] = ["../control/api/proto", "../machine/proto"];
 const ROOTS: [&str; 3] = [
     "../control/api/proto",
     "../machine/proto",
@@ -27,9 +28,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut found = Vec::new();
     for root in ROOTS {
         println!("cargo::rerun-if-changed={root}");
+    }
+    for root in COMPILED {
         protos(Path::new(root), Path::new(root), &mut found)?;
     }
     found.sort();
+    found.push(PathBuf::from("google/protobuf/timestamp.proto"));
     let files = protox::compile(&found, ROOTS)?;
     let out = PathBuf::from(std::env::var("OUT_DIR")?).join("api.bin");
     fs::write(out, prost::Message::encode_to_vec(&files))?;

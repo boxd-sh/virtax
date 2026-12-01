@@ -1,3 +1,4 @@
+mod about;
 mod account;
 mod api;
 mod certificates;
@@ -134,17 +135,6 @@ impl Command {
     }
 }
 
-fn unreadable(error: &clap::Error) -> Failure {
-    let rendered = error.render().to_string();
-    let reason = rendered
-        .lines()
-        .next()
-        .and_then(|line| line.strip_prefix("error: "))
-        .unwrap_or("the command line cannot be read")
-        .to_owned();
-    Failure::invalid(reason)
-}
-
 fn main() -> ExitCode {
     completion::complete();
     virtax_program::logs();
@@ -158,7 +148,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(error) => {
-            Out::new(json).problem(&unreadable(&error));
+            Out::new(json).problem(&Failure::unreadable(&error));
             return ExitCode::from(failure::Class::Invalid.exit());
         }
     };
