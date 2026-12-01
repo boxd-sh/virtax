@@ -3,10 +3,11 @@ use std::process::Command;
 const CLI: &str = env!("CARGO_BIN_EXE_vx");
 
 #[test]
-fn starts_and_ends_cleanly_with_nothing_to_do() {
+fn alone_prints_its_usage() {
     let output = Command::new(CLI).output().unwrap();
     assert!(output.status.success());
-    assert!(output.stdout.is_empty());
+    let usage = String::from_utf8(output.stdout).unwrap();
+    assert!(usage.contains("machine") && usage.contains("--json"));
 }
 
 #[test]
