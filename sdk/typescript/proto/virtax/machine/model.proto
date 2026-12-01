@@ -1,0 +1,339 @@
+syntax = "proto3";
+
+package virtax.machine;
+
+import "google/protobuf/timestamp.proto";
+import "virtax/machine/machine.proto";
+
+message Labels {
+  map<string, string> labels = 1;
+}
+
+message Tags {
+  repeated string tags = 1;
+}
+
+message Described {
+  optional string name = 1;
+  optional Labels labels = 2;
+  optional Tags tags = 3;
+}
+
+message Made {
+  google.protobuf.Timestamp made = 1;
+}
+
+message Matching {
+  optional string name = 1;
+  map<string, string> labels = 2;
+  repeated string tags = 3;
+}
+
+message OverLimit {
+  enum What {
+    WHAT_NAME = 0;
+    WHAT_LABELS = 1;
+    WHAT_KEY = 2;
+    WHAT_VALUE = 3;
+    WHAT_TAGS = 4;
+    WHAT_TAG = 5;
+  }
+  What what = 1;
+}
+
+message Network {
+  string id = 1;
+  string name = 2;
+  map<string, string> labels = 3;
+  repeated string tags = 4;
+  google.protobuf.Timestamp made = 5;
+}
+
+message ImageSays {
+  string image = 1;
+  repeated string command = 2;
+  repeated string args = 3;
+  map<string, string> env = 4;
+  optional string workdir = 5;
+  optional string user = 6;
+}
+
+message Disk {
+  string id = 1;
+  uint64 size = 2;
+  bool ready = 3;
+  bool frozen = 4;
+  ImageSays says = 5;
+  optional string failed = 6;
+  string name = 7;
+  map<string, string> labels = 8;
+  repeated string tags = 9;
+  google.protobuf.Timestamp made = 10;
+}
+
+enum Kind {
+  KIND_OCI = 0;
+  KIND_EFI = 1;
+}
+
+message PortRange {
+  uint32 from = 1;
+  uint32 to = 2;
+}
+
+message PortOrRange {
+  oneof port_or_range {
+    uint32 port = 1;
+    PortRange ports = 2;
+  }
+}
+
+message Rule {
+  enum Action {
+    ACTION_ALLOW = 0;
+    ACTION_DENY = 1;
+  }
+  enum Protocol {
+    PROTOCOL_TCP = 0;
+    PROTOCOL_UDP = 1;
+    PROTOCOL_ICMP = 2;
+  }
+  Action action = 1;
+  string to = 2;
+  optional Protocol protocol = 3;
+  repeated PortOrRange ports = 4;
+}
+
+message Rules {
+  repeated Rule rules = 1;
+}
+
+message Egress {
+  oneof egress {
+    bool everything = 1;
+    Rules rules = 2;
+  }
+}
+
+message BlockDevice {
+  string name = 1;
+  string disk = 2;
+  optional string mount_at = 3;
+}
+
+message NetDevice {
+  string name = 1;
+  string network = 2;
+  optional string address = 3;
+  Egress egress = 4;
+}
+
+message Device {
+  oneof kind {
+    BlockDevice block = 1;
+    NetDevice net = 2;
+  }
+}
+
+message Size {
+  uint32 cpus = 1;
+  uint64 memory = 2;
+  Most most = 3;
+}
+
+message Shape {
+  uint32 cpus = 1;
+  uint64 memory = 2;
+  Most most = 3;
+  Kind kind = 4;
+  repeated Device devices = 5;
+}
+
+enum WhenItEnds {
+  WHEN_IT_ENDS_STOP = 0;
+  WHEN_IT_ENDS_RESTART = 1;
+  WHEN_IT_ENDS_RESTART_ON_FAILURE = 2;
+}
+
+message Run {
+  repeated string command = 1;
+  repeated string args = 2;
+  optional string workdir = 3;
+  optional string user = 4;
+  optional WhenItEnds when_it_ends = 5;
+}
+
+message SecretRef {
+  string store = 1;
+  string name = 2;
+}
+
+message EnvValue {
+  oneof env_value {
+    string value = 1;
+    SecretRef secret = 2;
+  }
+}
+
+message SecretFile {
+  string path = 1;
+  SecretRef secret = 2;
+  optional uint32 mode = 3;
+  optional string user = 4;
+}
+
+message Environment {
+  map<string, EnvValue> env = 1;
+  repeated string env_from = 2;
+  repeated SecretFile files = 3;
+}
+
+message UsesService {
+  string service = 1;
+  optional string config = 2;
+}
+
+message Inside {
+  Run run = 1;
+  Environment environment = 2;
+  repeated UsesService services = 3;
+}
+
+message Idle {
+  optional uint64 pause_after = 1;
+  optional uint64 hibernate_after = 2;
+  optional bool wake_on_connection = 3;
+}
+
+message FromOci {
+  string disk = 1;
+  Size size = 2;
+  Inside inside = 3;
+}
+
+message FromEfi {
+  string disk = 1;
+  Size size = 2;
+}
+
+message FromPoint {
+  string point = 1;
+  string disk = 2;
+}
+
+message Start {
+  oneof from {
+    FromOci oci = 1;
+    FromEfi efi = 2;
+    FromPoint point = 3;
+  }
+}
+
+message PointDisk {
+  string name = 1;
+  string disk = 2;
+}
+
+message Point {
+  string id = 1;
+  string of = 2;
+  Shape shape = 3;
+  repeated PointDisk disks = 4;
+  bool ready = 5;
+  string name = 6;
+  map<string, string> labels = 7;
+  repeated string tags = 8;
+  google.protobuf.Timestamp made = 9;
+}
+
+message NoSuchNetwork {
+  string network = 1;
+}
+
+message NoSuchDisk {
+  string disk = 1;
+}
+
+message NoSuchPoint {
+  string point = 1;
+}
+
+message NetworkInUse {
+  string network = 1;
+}
+
+message DiskInUse {
+  string disk = 1;
+  string machine = 2;
+}
+
+message DiskFrozen {
+  string disk = 1;
+}
+
+message DiskHeld {
+  string disk = 1;
+  string point = 2;
+}
+
+message NotReady {
+  oneof what {
+    string disk = 1;
+    string point = 2;
+  }
+}
+
+message NameTwice {
+  string name = 1;
+}
+
+message NothingToRun {
+  string disk = 1;
+}
+
+message NotSmaller {
+  uint64 size = 1;
+}
+
+message Mismatch {
+  string device = 1;
+}
+
+message AddressTaken {
+  string address = 1;
+}
+
+message NoInit {
+  string machine = 1;
+}
+
+message NoRoom {}
+
+message SecretStore {
+  string id = 1;
+  repeated string secrets = 2;
+  string name = 3;
+  map<string, string> labels = 4;
+  repeated string tags = 5;
+  google.protobuf.Timestamp made = 6;
+}
+
+message NoSuchStore {
+  string store = 1;
+}
+
+message NoSuchSecret {
+  SecretRef secret = 1;
+}
+
+message SecretInUse {
+  SecretRef secret = 1;
+}
+
+message StoreInUse {
+  string store = 1;
+}
+
+message AddressBlocks {
+  repeated string blocks = 1;
+}

@@ -9,6 +9,7 @@ zig fmt --check worker/kernel guest/kernel
 test -z "$(gofmt -l worker/images)"
 (cd worker/ebpf && cargo fmt --check && cargo clippy --release)
 (cd console/spa && bun install --frozen-lockfile && bun run check)
+(cd sdk/typescript && bun install --frozen-lockfile && ./protos --check && bun run check && bun test && bun run build && node test/node.mjs)
 
 cargo build --workspace
 cargo clippy --workspace --all-targets

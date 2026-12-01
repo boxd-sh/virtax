@@ -1,0 +1,758 @@
+import type { Bytes, Cancel, Described, DiskId, Duplex, Json, MachineId, Matching, NetworkId, NodeName, PortId, HostId, Ref, Seconds, ServiceName } from "../common.js";
+import type { Egress, Rule } from "../network.js";
+import type { Point } from "../point.js";
+import type { SecretRef } from "../secret.js";
+import type { GuestChannel } from "../services.js";
+import type { MachineFs } from "../fs.js";
+import type {
+  BlockState,
+  CreateMachine,
+  Device,
+  DeviceBuilders,
+  DeviceState,
+  Environment,
+  ExecOptions,
+  Idle,
+  Kind,
+  Machine,
+  Machines,
+  MoveProgress,
+  NetState,
+  OciMachine,
+  Phase,
+  Process,
+  Shape,
+  UsesService,
+} from "../machine.js";
+import { VirtaxError } from "../errors.js";
+import { bytes, concat, describing, described, enumValue, matching, present, ref, time, word } from "./convert.js";
+import { inward, outward } from "./ids.js";
+import { notInApi, type Wire } from "./wire.js";
+import { Files } from "./fs.js";
+import { pointOut } from "./points.js";
+
+type W = Record<string, any>;
+
+export function kindOut(wire: unknown): Kind {
+  return word(wire, "kind") as Kind;
+}
+
+export function phaseOut(wire: unknown): Phase {
+  return word(wire, "phase") as Phase;
+}
+
+export function egressOut(wire: W | undefined): Egress {
+  if (wire === undefined || wire === null) return true;
+  if (present(wire, "rules")) return (wire["rules"]["rules"] ?? []).map(ruleOut);
+  if (present(wire, "everything")) return Boolean(wire["everything"]);
+  return true;
+}
+
+export function portOrRangeOut(wire: W): number | { from: number; to: number } {
+  return present(wire, "ports") ? { from: wire["ports"]["from"], to: wire["ports"]["to"] } : wire["port"];
+}
+
+export function portOrRangeIn(port: number | { from: number; to: number }): W {
+  return typeof port === "number" ? { port } : { ports: { from: port.from, to: port.to } };
+}
+
+function ruleOut(wire: W): Rule {
+  const rule: { action: "allow" | "deny"; to: string; protocol?: "tcp" | "udp" | "icmp"; ports?: (number | { from: number; to: number })[] } = {
+    action: word(wire["action"], "action") as "allow" | "deny",
+    to: wire["to"],
+  };
+  if (present(wire, "protocol")) rule.protocol = word(wire["protocol"], "protocol") as "tcp" | "udp" | "icmp";
+  if (Array.isArray(wire["ports"]) && wire["ports"].length > 0) rule.ports = wire["ports"].map(portOrRangeOut);
+  return rule;
+}
+
+export function egressIn(egress: Egress): W {
+  if (typeof egress === "boolean") return { everything: egress };
+  return {
+    rules: {
+      rules: egress.map((rule) => ({
+        action: enumValue(rule.action, "action"),
+        to: rule.to,
+        ...(rule.protocol ? { protocol: enumValue(rule.protocol, "protocol") } : {}),
+        ports: (rule.ports ?? []).map(portOrRangeIn),
+      })),
+    },
+  };
+}
+
+export function deviceOut(wire: W): Device {
+  if (wire["block"] || wire["kind"] === "block") {
+    const block = wire["block"];
+    const device: { kind: "block"; name: string; disk: DiskId; mountAt?: string } = { kind: "block", name: block["name"], disk: outward("disk", block["disk"]) };
+    if (present(block, "mount_at")) device.mountAt = block["mount_at"];
+    return device;
+  }
+  const net = wire["net"];
+  const device: { kind: "net"; name: string; network: NetworkId; ip?: string; egress?: Egress } = { kind: "net", name: net["name"], network: outward("network", net["network"]) };
+  if (present(net, "address") && net["address"] !== "") device.ip = net["address"];
+  if (present(net, "egress")) device.egress = egressOut(net["egress"]);
+  return device;
+}
+
+export function deviceIn(device: Device): W {
+  if (device.kind === "block") {
+    return { block: { name: device.name, disk: inward("disk", device.disk), ...(device.mountAt !== undefined ? { mount_at: device.mountAt } : {}) } };
+  }
+  return {
+    net: {
+      name: device.name,
+      network: inward("network", device.network),
+      ...(device.ip !== undefined ? { address: device.ip } : {}),
+      ...(device.egress !== undefined ? { egress: egressIn(device.egress) } : {}),
+    },
+  };
+}
+
+export function shapeOut(wire: W): Shape {
+  const shape: { kind: Kind; cpus: number; memory: Bytes; most?: { cpus: number; memory: Bytes }; devices: Device[] } = {
+    kind: kindOut(wire["kind"]),
+    cpus: wire["cpus"],
+    memory: wire["memory"],
+    devices: (wire["devices"] ?? []).map(deviceOut),
+  };
+  if (present(wire, "most")) shape.most = { cpus: wire["most"]["cpus"], memory: wire["most"]["memory"] };
+  return shape;
+}
+
+export function mac(address: string): string {
+  return ["02", "00", ...address.split(".").map((part) => Number(part).toString(16).padStart(2, "0"))].join(":");
+}
+
+export function secretRefOut(wire: W): SecretRef {
+  return { store: outward("store", wire["store"]), name: wire["name"] };
+}
+
+export function secretRefIn(ref: SecretRef): W {
+  return { store: inward("store", ref.store), name: ref.name };
+}
+
+function envOut(wire: W | undefined): Record<string, string | SecretRef> {
+  const env: Record<string, string | SecretRef> = {};
+  for (const [name, value] of Object.entries(wire ?? {})) {
+    if (typeof value === "string") env[name] = value;
+    else if (present(value, "secret")) env[name] = secretRefOut(value["secret"]);
+    else env[name] = value["value"] ?? "";
+  }
+  return env;
+}
+
+function envIn(env: Readonly<Record<string, string | SecretRef>>): W {
+  const out: W = {};
+  for (const [name, value] of Object.entries(env)) out[name] = typeof value === "string" ? { value } : { secret: secretRefIn(value) };
+  return out;
+}
+
+export function jsonOut(wire: unknown): Json {
+  if (typeof wire !== "string" || wire === "") return null;
+  return JSON.parse(wire) as Json;
+}
+
+function servicesOut(wire: W[] | undefined): UsesService[] {
+  return (wire ?? []).map((used) => (present(used, "config") ? { service: used["service"], config: jsonOut(used["config"]) } : { service: used["service"] }));
+}
+
+function servicesIn(services: readonly UsesService[]): W[] {
+  return services.map((used) => ({ service: used.service, ...(used.config !== undefined ? { config: JSON.stringify(used.config) } : {}) }));
+}
+
+export function environmentIn(environment: Partial<Environment>): W {
+  const out: W = {};
+  if (environment.env !== undefined) out["env"] = envIn(environment.env);
+  if (environment.envFrom !== undefined) out["env_from"] = environment.envFrom.map((store) => inward("store", ref(store)));
+  if (environment.files !== undefined) {
+    out["files"] = environment.files.map((file) => ({
+      path: file.path,
+      secret: secretRefIn(file.secret),
+      ...(file.mode !== undefined ? { mode: file.mode } : {}),
+      ...(file.user !== undefined ? { user: file.user } : {}),
+    }));
+  }
+  return out;
+}
+
+function environmentOf(inside: W | undefined): Environment {
+  const environment: W = inside?.["environment"] ?? {};
+  return {
+    env: envOut(environment["env"]),
+    envFrom: (environment["env_from"] ?? []).map((store: string) => outward("store", store)),
+    files: (environment["files"] ?? []).map((file: W) => ({
+      path: file["path"],
+      secret: secretRefOut(file["secret"]),
+      ...(present(file, "mode") ? { mode: file["mode"] } : {}),
+      ...(present(file, "user") ? { user: file["user"] } : {}),
+    })),
+  };
+}
+
+function idleOut(wire: W): Idle {
+  const idle: { pauseAfter?: Seconds; hibernateAfter?: Seconds; wakeOnConnection?: boolean } = {};
+  if (present(wire, "pause_after")) idle.pauseAfter = wire["pause_after"];
+  if (present(wire, "hibernate_after")) idle.hibernateAfter = wire["hibernate_after"];
+  if (present(wire, "wake_on_connection")) idle.wakeOnConnection = wire["wake_on_connection"];
+  return idle;
+}
+
+function idleIn(idle: Idle): W {
+  return {
+    ...(idle.pauseAfter !== undefined ? { pause_after: idle.pauseAfter } : {}),
+    ...(idle.hibernateAfter !== undefined ? { hibernate_after: idle.hibernateAfter } : {}),
+    ...(idle.wakeOnConnection !== undefined ? { wake_on_connection: idle.wakeOnConnection } : {}),
+  };
+}
+
+export interface Around {
+  disks: Map<string, number>;
+  public: Map<string, ({ port: PortId } | { host: HostId })[]>;
+}
+
+export function machineOut(wire: W, around: Around): Machine {
+  const shape = shapeOut(wire["shape"]);
+  const id = outward("machine", wire["id"]);
+  const devices: DeviceState[] = shape.devices.map((device): DeviceState => {
+    if (device.kind === "block") {
+      const state: { kind: "block"; name: string; disk: DiskId; size: Bytes; boot: boolean; mountAt?: string } = {
+        kind: "block",
+        name: device.name,
+        disk: device.disk,
+        size: around.disks.get(device.disk) ?? 0,
+        boot: device.name === "boot",
+      };
+      if (device.mountAt !== undefined) state.mountAt = device.mountAt;
+      return state;
+    }
+    const ip = device.ip ?? "";
+    return {
+      kind: "net",
+      name: device.name,
+      network: device.network,
+      ip,
+      mac: ip === "" ? "" : mac(ip),
+      egress: device.egress ?? true,
+      public: around.public.get(`${id}/${device.name}`) ?? [],
+    };
+  });
+  const common = {
+    ...described(wire),
+    id,
+    shape,
+    cpus: shape.cpus,
+    memory: shape.memory,
+    devices,
+    on: wire["on"] ?? "",
+    phase: phaseOut(wire["phase"]),
+    wanted: phaseOut(wire["wanted"]),
+    ...(present(wire, "idle") ? { idle: idleOut(wire["idle"]) } : {}),
+  };
+  if (shape.kind === "efi") return { ...common, kind: "efi" };
+  const inside: W = wire["inside"] ?? {};
+  const run: W = inside["run"] ?? {};
+  const machine: OciMachine = {
+    ...common,
+    kind: "oci",
+    command: run["command"] ?? [],
+    args: run["args"] ?? [],
+    ...(present(run, "workdir") ? { workdir: run["workdir"] } : {}),
+    ...(present(run, "user") ? { user: run["user"] } : {}),
+    env: envOut(inside["environment"]?.["env"]),
+    services: servicesOut(inside["services"]),
+    ...(wire["ended"] === "signal" ? { ended: { signal: wire["signal"] } } : wire["ended"] === "code" ? { ended: { code: wire["code"] } } : {}),
+  };
+  return machine;
+}
+
+function runIn(options: W): W {
+  const out: W = {};
+  if (options["command"] !== undefined) out["command"] = [...options["command"]];
+  if (options["args"] !== undefined) out["args"] = [...options["args"]];
+  if (options["workdir"] !== undefined) out["workdir"] = options["workdir"];
+  if (options["user"] !== undefined) out["user"] = options["user"];
+  if (options["whenItEnds"] !== undefined) out["when_it_ends"] = enumValue(options["whenItEnds"], "when_it_ends");
+  return out;
+}
+
+export class Machines$ implements Machines {
+  readonly device: DeviceBuilders = {
+    block: (options) => ({
+      kind: "block",
+      name: options.name ?? "",
+      disk: ref(options.disk),
+      ...(options.mountAt !== undefined ? { mountAt: options.mountAt } : {}),
+    }),
+    net: (options) => ({
+      kind: "net",
+      name: options.name ?? "",
+      network: ref(options.network),
+      ...(options.ip !== undefined ? { ip: options.ip } : {}),
+      ...(options.egress !== undefined ? { egress: options.egress } : {}),
+    }),
+  };
+
+  readonly fs: MachineFs;
+
+  constructor(private readonly wire: Wire) {
+    this.fs = new Files(wire);
+  }
+
+  async around(machines: W[]): Promise<Around> {
+    const disks = new Map<string, number>();
+    const wanted = new Set<string>();
+    for (const machine of machines) {
+      for (const device of machine["shape"]?.["devices"] ?? []) if (device["block"]) wanted.add(device["block"]["disk"]);
+    }
+    if (wanted.size > 0) {
+      if (wanted.size === 1) {
+        const [disk] = wanted;
+        const found = await this.wire.unary("Disk", "Get", { disk }).catch(() => undefined);
+        if (found) disks.set(outward("disk", found["id"]), found["size"]);
+      } else {
+        for (const disk of (await this.wire.unary("Disk", "List", {}))["disks"] ?? []) disks.set(outward("disk", disk["id"]), disk["size"]);
+      }
+    }
+    const publics = new Map<string, ({ port: PortId } | { host: HostId })[]>();
+    const add = (key: string, entry: { port: PortId } | { host: HostId }) => publics.set(key, [...(publics.get(key) ?? []), entry]);
+    const one = machines.length === 1 ? { machine: machines[0]!["id"] } : {};
+    const [ports, hosts] = await Promise.all([
+      this.wire.unary("Port", "List", one).catch(() => ({ ports: [] })),
+      this.wire.unary("Host", "List", one).catch(() => ({ hosts: [] })),
+    ]);
+    for (const port of ports["ports"] ?? []) {
+      if (port["to"]) add(`${outward("machine", port["to"]["machine"])}/${port["to"]["net"]}`, { port: outward("port", port["id"]) });
+    }
+    const firstNet = new Map<string, string>();
+    for (const machine of machines) {
+      const net = (machine["shape"]?.["devices"] ?? []).find((device: W) => device["net"]);
+      if (net) firstNet.set(machine["id"], net["net"]["name"]);
+    }
+    for (const host of hosts["hosts"] ?? []) {
+      const net = host["to"] && firstNet.get(host["to"]["machine"]);
+      if (net) add(`${outward("machine", host["to"]["machine"])}/${net}`, { host: outward("host", host["id"]) });
+    }
+    return { disks, public: publics };
+  }
+
+  async out(wire: W): Promise<Machine> {
+    return machineOut(wire, await this.around([wire]));
+  }
+
+  async outAll(wires: W[]): Promise<Machine[]> {
+    const around = await this.around(wires);
+    return wires.map((wire) => machineOut(wire, around));
+  }
+
+  create(options: any): Promise<any>;
+  async create(options: CreateMachine): Promise<Machine> {
+    const given = options as W;
+    const from = given["from"] as W;
+    const request: W = {
+      ...describing(options as Described),
+      devices: (options.devices ?? []).map((device, index) => deviceIn(named(device, index, options.devices ?? []))),
+    };
+    if (given["on"] !== undefined) request["on"] = given["on"];
+    if (given["idle"] !== undefined) request["idle"] = idleIn(given["idle"]);
+    if ("point" in from) {
+      for (const field of ["cpus", "memory", "most", "command", "args", "env", "envFrom", "files", "services"]) {
+        if (given[field] !== undefined) throw new VirtaxError({ class: "invalid", code: "not-from-a-point", proposed: true, message: `a machine from a point takes no ${field}` });
+      }
+      request["start"] = { point: { point: inward("point", from["point"]), disk: inward("disk", from["disk"]) } };
+    } else {
+      const size: W = { cpus: given["cpus"], memory: given["memory"] };
+      if (given["most"] !== undefined) size["most"] = { cpus: given["most"].cpus, memory: given["most"].memory };
+      const disk = inward("disk", from["disk"]);
+      if (from["kind"] === "efi") {
+        request["start"] = { efi: { disk, size } };
+      } else {
+        const inside: W = { run: runIn(given), environment: environmentIn(given as Environment) };
+        if (given["services"] !== undefined) inside["services"] = servicesIn(given["services"]);
+        request["start"] = { oci: { disk, size, inside } };
+      }
+    }
+    return this.out(await this.wire.unary("Machine", "Create", request));
+  }
+
+  async get(machine: MachineId): Promise<Machine> {
+    return this.out(await this.wire.unary("Machine", "Get", { machine: inward("machine", machine) }));
+  }
+
+  async list(options: { on?: NodeName; phase?: Phase; kind?: Kind; network?: NetworkId; disk?: DiskId } & Matching = {}): Promise<Machine[]> {
+    const request: W = matching(options);
+    if (options.on !== undefined) request["on"] = options.on;
+    if (options.phase !== undefined) request["phase"] = enumValue(options.phase, "phase");
+    if (options.kind !== undefined) request["kind"] = enumValue(options.kind, "kind");
+    if (options.network !== undefined) request["network"] = inward("network", options.network);
+    if (options.disk !== undefined) request["disk"] = inward("disk", options.disk);
+    return this.outAll((await this.wire.unary("Machine", "List", request))["machines"] ?? []);
+  }
+
+  update = async (machine: Ref<Machine>, as: Described): Promise<Machine> =>
+    this.out(await this.wire.unary("Machine", "Update", { machine: inward("machine", ref(machine)), ...describing(as) }));
+
+  async *watch(machine: Ref<Machine>, options: Cancel = {}): AsyncIterable<Machine> {
+    const id = ref(machine);
+    const events = this.wire.stream("Cluster", "Events", { machine: inward("machine", id), follow: true }, options);
+    yield await this.get(id);
+    for await (const event of events) {
+      if (event["what"] === "machine_removed" || (event["what"] === "changed" && event["changed"]?.["gone"])) return;
+      yield await this.get(id);
+    }
+  }
+
+  async net(machine: Ref<Machine>, name: string): Promise<NetState> {
+    const found = (await this.get(ref(machine))).devices.find((device) => device.kind === "net" && device.name === name);
+    if (!found) throw new VirtaxError({ class: "missing", code: "no-such-device", name, message: "the machine has no block or net of this name" });
+    return found as NetState;
+  }
+
+  async block(machine: Ref<Machine>, name: string): Promise<BlockState> {
+    const found = (await this.get(ref(machine))).devices.find((device) => device.kind === "block" && device.name === name);
+    if (!found) throw new VirtaxError({ class: "missing", code: "no-such-device", name, message: "the machine has no block or net of this name" });
+    return found as BlockState;
+  }
+
+  async remove(machine: Ref<Machine>): Promise<void> {
+    await this.wire.unary("Machine", "Remove", { machine: inward("machine", ref(machine)) });
+  }
+
+  async #wanted(operation: string, machine: Ref<Machine>, extra: W = {}): Promise<Machine> {
+    const id = ref(machine);
+    await this.wire.unary("Machine", operation, { machine: inward("machine", id), ...extra });
+    return this.get(id);
+  }
+
+  start(machine: Ref<Machine>): Promise<Machine> {
+    return this.#wanted("Start", machine);
+  }
+
+  stop(machine: Ref<Machine>, options: { force?: boolean; grace?: Seconds } = {}): Promise<Machine> {
+    return this.#wanted("Stop", machine, { ...(options.force !== undefined ? { force: options.force } : {}), ...(options.grace !== undefined ? { grace: options.grace } : {}) });
+  }
+
+  async restart(machine: Ref<Machine>, options: { force?: boolean; grace?: Seconds } = {}): Promise<Machine> {
+    const id = ref(machine);
+    let stopped = await this.stop(id, options);
+    if (stopped.phase !== "stopped") {
+      for await (const now of this.watch(id)) {
+        stopped = now;
+        if (now.phase === "stopped") break;
+      }
+    }
+    return this.start(id);
+  }
+
+  pause(machine: Ref<Machine>): Promise<Machine> {
+    return this.#wanted("Pause", machine);
+  }
+
+  resume(machine: Ref<Machine>): Promise<Machine> {
+    return this.#wanted("Resume", machine);
+  }
+
+  hibernate(machine: Ref<Machine>): Promise<Machine> {
+    return this.#wanted("Hibernate", machine);
+  }
+
+  wake(machine: Ref<Machine>): Promise<Machine> {
+    return this.#wanted("Wake", machine);
+  }
+
+  async setIdle(machine: Ref<Machine>, idle: Idle): Promise<Machine> {
+    return this.out(await this.wire.unary("Machine", "Idle", { machine: inward("machine", ref(machine)), idle: idleIn(idle) }));
+  }
+
+  capture(machine: any, options?: Described): Promise<any>;
+  async capture(machine: Ref<Machine>, options: Described = {}): Promise<Point> {
+    return pointOut(await this.wire.unary("Machine", "Capture", { machine: inward("machine", ref(machine)), ...describing(options) }));
+  }
+
+  async move(machine: Ref<Machine>, options: { to?: NodeName; heldStillAtMost?: number } & Cancel = {}): Promise<Machine> {
+    if (options.heldStillAtMost !== undefined) throw notInApi("heldStillAtMost of machine.move");
+    return this.out(
+      await this.wire.unary("Machine", "Move", { machine: inward("machine", ref(machine)), ...(options.to !== undefined ? { to: options.to } : {}) }, options),
+    );
+  }
+
+  moving(_machine: Ref<Machine>, _options?: Cancel): AsyncIterable<MoveProgress> {
+    return failing(notInApi("machine.moving"));
+  }
+
+  async addDevice(machine: Ref<Machine>, device: Device): Promise<Machine> {
+    const id = ref(machine);
+    const named = device.name !== "" ? device : { ...device, name: await this.#nextName(id, device.kind) };
+    return this.out(await this.wire.unary("Machine", "Plug", { machine: inward("machine", id), device: deviceIn(named) }));
+  }
+
+  async #nextName(machine: MachineId, kind: "block" | "net"): Promise<string> {
+    const taken = new Set((await this.get(machine)).shape.devices.map((device) => device.name));
+    for (let index = 0; ; index += 1) if (!taken.has(`${kind}${index}`)) return `${kind}${index}`;
+  }
+
+  async removeDevice(machine: Ref<Machine>, name: string): Promise<Machine> {
+    return this.out(await this.wire.unary("Machine", "Unplug", { machine: inward("machine", ref(machine)), name }));
+  }
+
+  async #resize(machine: Ref<Machine>, change: (now: Machine) => { cpus?: number; memory?: number }): Promise<Machine> {
+    const now = await this.get(ref(machine));
+    return this.out(await this.wire.unary("Machine", "Resize", { machine: inward("machine", now.id), ...change(now) }));
+  }
+
+  addCpu(machine: Ref<Machine>, count = 1): Promise<Machine> {
+    return this.#resize(machine, (now) => ({ cpus: now.cpus + count }));
+  }
+
+  addMemory(machine: Ref<Machine>, amount: Bytes): Promise<Machine> {
+    return this.#resize(machine, (now) => ({ memory: now.memory + amount }));
+  }
+
+  removeCpu(machine: Ref<Machine>, count = 1): Promise<Machine> {
+    return this.#resize(machine, (now) => ({ cpus: now.cpus - count }));
+  }
+
+  removeMemory(machine: Ref<Machine>, amount: Bytes): Promise<Machine> {
+    return this.#resize(machine, (now) => ({ memory: now.memory - amount }));
+  }
+
+  async setEgress(machine: Ref<Machine>, net: string, egress: Egress): Promise<Machine> {
+    return this.out(await this.wire.unary("Machine", "Egress", { machine: inward("machine", ref(machine)), net, egress: egressIn(egress) }));
+  }
+
+  async console(machine: Ref<Machine>, options: Cancel = {}): Promise<Duplex> {
+    const call = this.wire.duplex("Machine", "Console", options);
+    await call.send({ machine: inward("machine", ref(machine)) });
+    return chunks(call, "typed");
+  }
+
+  async setEnvironment(machine: OciMachine | MachineId, environment: Environment): Promise<OciMachine> {
+    return (await this.out(await this.wire.unary("Inside", "Environment", { machine: inward("machine", ref(machine)), environment: environmentIn(environment) }))) as OciMachine;
+  }
+
+  async setEnv(machine: OciMachine | MachineId, name: string, value: string | SecretRef | undefined): Promise<OciMachine> {
+    const raw = await this.wire.unary("Machine", "Get", { machine: inward("machine", ref(machine)) });
+    const environment = environmentOf(raw["inside"]);
+    const env = { ...environment.env };
+    if (value === undefined) delete env[name];
+    else env[name] = value;
+    return this.setEnvironment(machine, { ...environment, env });
+  }
+
+  async #services(machine: OciMachine | MachineId, change: (services: UsesService[]) => UsesService[]): Promise<OciMachine> {
+    const raw = await this.wire.unary("Machine", "Get", { machine: inward("machine", ref(machine)) });
+    const services = change(servicesOut(raw["inside"]?.["services"]));
+    return (await this.out(await this.wire.unary("Inside", "Services", { machine: raw["id"], services: servicesIn(services) }))) as OciMachine;
+  }
+
+  addService(machine: OciMachine | MachineId, service: UsesService): Promise<OciMachine> {
+    return this.#services(machine, (services) => [...services.filter((used) => used.service !== service.service), service]);
+  }
+
+  configureService(machine: OciMachine | MachineId, service: ServiceName, config: Json): Promise<OciMachine> {
+    return this.#services(machine, (services) => services.map((used) => (used.service === service ? { service, config } : used)));
+  }
+
+  removeService(machine: OciMachine | MachineId, service: ServiceName): Promise<OciMachine> {
+    return this.#services(machine, (services) => services.filter((used) => used.service !== service));
+  }
+
+  service(machine: OciMachine | MachineId, service: ServiceName): GuestChannel {
+    return guestChannel(this.wire, ref(machine), service);
+  }
+
+  async exec(
+    machine: OciMachine | MachineId,
+    command: readonly string[],
+    options: ExecOptions & { input?: Uint8Array | string } = {},
+  ): Promise<{ code: number; output: Uint8Array; errors: Uint8Array }> {
+    const { input, ...rest } = options;
+    const process = await this.spawn(machine, command, rest);
+    if (input !== undefined) await process.write(input);
+    await process.end();
+    const output: Uint8Array[] = [];
+    const errors: Uint8Array[] = [];
+    await Promise.all([
+      (async () => {
+        for await (const chunk of process.output) output.push(chunk);
+      })(),
+      (async () => {
+        for await (const chunk of process.errors) errors.push(chunk);
+      })(),
+    ]);
+    const exit = await process.exit;
+    return { code: "code" in exit ? exit.code : 128, output: concat(output), errors: concat(errors) };
+  }
+
+  async spawn(machine: OciMachine | MachineId, command: readonly string[], options: ExecOptions = {}): Promise<Process> {
+    const call = this.wire.duplex("Inside", "Exec", options);
+    const exec: W = { machine: inward("machine", ref(machine)), command: [...command] };
+    if (options.cwd !== undefined) exec["cwd"] = options.cwd;
+    if (options.env !== undefined) exec["env"] = { ...options.env };
+    if (options.user !== undefined) exec["user"] = options.user;
+    if (options.terminal !== undefined) exec["terminal"] = { ...options.terminal };
+    if (options.timeout !== undefined) exec["timeout"] = options.timeout;
+    const { machine: id, ...rest } = exec;
+    await call.send({ start: { machine: id, exec: rest } });
+    return processOf(call);
+  }
+
+  connect(
+    machine: OciMachine | MachineId,
+    options: { shell?: string; user?: string; terminal?: { columns: number; rows: number } } & Cancel = {},
+  ): Promise<Process> {
+    return this.spawn(machine, [options.shell ?? "/bin/sh"], {
+      terminal: options.terminal ?? { columns: 80, rows: 24 },
+      ...(options.user !== undefined ? { user: options.user } : {}),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    });
+  }
+
+  async tunnel(machine: OciMachine | MachineId, port: number, options: Cancel = {}): Promise<Duplex> {
+    const call = this.wire.duplex("Inside", "Tunnel", options);
+    await call.send({ start: { machine: inward("machine", ref(machine)), port: { port } } });
+    return chunks(call, "chunk");
+  }
+
+  async *logs(
+    machine: OciMachine | MachineId,
+    options: { follow?: boolean; tail?: number } & Cancel = {},
+  ): AsyncIterable<{ at: Date; stream: "output" | "errors"; line: string }> {
+    const request: W = { machine: inward("machine", ref(machine)) };
+    if (options.follow !== undefined) request["follow"] = options.follow;
+    if (options.tail !== undefined) request["tail"] = options.tail;
+    for await (const line of this.wire.stream("Inside", "Logs", request, options)) {
+      yield { at: time(line["at"]), stream: word(line["stream"], "stream") as "output" | "errors", line: line["line"] };
+    }
+  }
+}
+
+function named(device: Device, index: number, all: readonly Device[]): Device {
+  if (device.name !== "") return device;
+  const sameKind = all.slice(0, index).filter((other) => other.kind === device.kind).length;
+  return { ...device, name: `${device.kind}${sameKind}` };
+}
+
+export function failing<T>(error: Error): AsyncIterable<T> {
+  return {
+    [Symbol.asyncIterator]: () => ({
+      next: () => Promise.reject(error),
+    }),
+  };
+}
+
+function chunks(call: ReturnType<Wire["duplex"]>, field: "typed" | "chunk"): Duplex {
+  return {
+    output: (async function* () {
+      for await (const answer of call.answers) yield new Uint8Array(answer["bytes"] ?? []);
+    })(),
+    write: (data) => call.send({ [field]: { bytes: bytes(data) } }),
+    end: () => call.end(),
+    close: async () => call.cancel(),
+  };
+}
+
+function processOf(call: ReturnType<Wire["duplex"]>): Process {
+  const output = queue<Uint8Array>();
+  const errors = queue<Uint8Array>();
+  let exited: (value: { code: number } | { signal: string }) => void = () => {};
+  let broken: (error: unknown) => void = () => {};
+  const exit = new Promise<{ code: number } | { signal: string }>((resolve, reject) => {
+    exited = resolve;
+    broken = reject;
+  });
+  void (async () => {
+    try {
+      for await (const written of call.answers) {
+        if (written["written"] === "output") output.push(new Uint8Array(written["output"]));
+        else if (written["written"] === "errors") errors.push(new Uint8Array(written["errors"]));
+        else if (written["written"] === "exited") {
+          const how = written["exited"];
+          exited(how["exited"] === "signal" ? { signal: how["signal"] } : { code: how["code"] ?? 0 });
+        }
+      }
+      exited({ signal: "lost" });
+    } catch (error) {
+      broken(error);
+      output.fail(error);
+      errors.fail(error);
+      return;
+    }
+    output.end();
+    errors.end();
+  })();
+  exit.catch(() => {});
+  return {
+    output: output.iterable,
+    errors: errors.iterable,
+    exit,
+    write: (data) => call.send({ typed: { bytes: bytes(data) } }),
+    end: () => call.send({ typed: { end: true } }),
+    close: async () => call.cancel(),
+    resize: (size) => call.send({ typed: { resize: { columns: size.columns, rows: size.rows } } }),
+    signal: (signal) => call.send({ typed: { signal: enumValue(signal, "signal") } }),
+  };
+}
+
+export function queue<T>() {
+  const items: T[] = [];
+  const waiting: { resolve: (result: IteratorResult<T>) => void; reject: (error: unknown) => void }[] = [];
+  let done = false;
+  let failure: unknown;
+  return {
+    push(item: T) {
+      const next = waiting.shift();
+      if (next) next.resolve({ value: item, done: false });
+      else items.push(item);
+    },
+    end() {
+      done = true;
+      for (const next of waiting.splice(0)) next.resolve({ value: undefined, done: true });
+    },
+    fail(error: unknown) {
+      failure = error;
+      done = true;
+      for (const next of waiting.splice(0)) next.reject(error);
+    },
+    iterable: {
+      [Symbol.asyncIterator]: () => ({
+        next: (): Promise<IteratorResult<T>> => {
+          const item = items.shift();
+          if (item !== undefined) return Promise.resolve({ value: item, done: false });
+          if (failure !== undefined) return Promise.reject(failure);
+          if (done) return Promise.resolve({ value: undefined, done: true });
+          return new Promise((resolve, reject) => waiting.push({ resolve, reject }));
+        },
+      }),
+    } as AsyncIterable<T>,
+  };
+}
+
+export function guestChannel(wire: Wire, machine: MachineId, service: ServiceName): GuestChannel {
+  const channel: GuestChannel = {
+    machine,
+    service,
+    async unary(method, request, options = {}) {
+      const call = wire.duplex("Inside", "Call", options);
+      await call.send({ start: { machine: inward("machine", machine), service, method } });
+      await call.send({ chunk: { bytes: request } });
+      await call.end();
+      const answers: Uint8Array[] = [];
+      for await (const answer of call.answers) answers.push(new Uint8Array(answer["bytes"] ?? []));
+      return concat(answers);
+    },
+    async stream(method, options = {}) {
+      const call = wire.duplex("Inside", "Call", options);
+      await call.send({ start: { machine: inward("machine", machine), service, method } });
+      return {
+        answers: (async function* () {
+          for await (const answer of call.answers) yield new Uint8Array(answer["bytes"] ?? []);
+        })(),
+        send: (request: Uint8Array) => call.send({ chunk: { bytes: request } }),
+        end: () => call.end(),
+      };
+    },
+    as: (make) => make(channel),
+  };
+  return channel;
+}
+

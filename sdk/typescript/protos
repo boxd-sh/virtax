@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+repository=../..
+sources="$repository/control/api/proto $repository/machine/proto $repository/cluster/proto"
+
+if [ "${1:-}" = --check ]; then
+    expected=$(mktemp -d)
+    trap 'rm -rf "$expected"' EXIT
+    for source in $sources; do cp -R "$source/." "$expected"; done
+    if ! diff -r "$expected" proto >/dev/null; then
+        echo "sdk/typescript/proto differs from the repository's protos; run sdk/typescript/protos" >&2
+        exit 1
+    fi
+    exit 0
+fi
+
+rm -rf proto
+mkdir proto
+for source in $sources; do cp -R "$source/." proto; done

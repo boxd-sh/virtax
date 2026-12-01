@@ -1,0 +1,232 @@
+syntax = "proto3";
+
+package virtax.control.cluster;
+
+import "google/protobuf/timestamp.proto";
+import "virtax/cluster/cluster.proto";
+import "virtax/machine/machine.proto";
+
+service Cluster {
+  rpc Join(JoinRequest) returns (virtax.cluster.Member);
+  rpc Drain(DrainRequest) returns (virtax.cluster.Member);
+  rpc Exclude(ExcludeRequest) returns (virtax.cluster.Member);
+  rpc Include(IncludeRequest) returns (virtax.cluster.Member);
+  rpc Leave(LeaveRequest) returns (LeaveAnswer);
+  rpc Nodes(NodesRequest) returns (NodesAnswer);
+  rpc Node(NodeRequest) returns (NodeAnswer);
+  rpc Undrain(UndrainRequest) returns (virtax.cluster.Member);
+  rpc Leadership(LeadershipRequest) returns (stream LeadershipAnswer);
+  rpc Events(EventsRequest) returns (stream Event);
+}
+
+message NoSuchNode {
+  string node = 1;
+}
+
+message NotDrained {
+  string node = 1;
+}
+
+message NotWorker {
+  string node = 1;
+}
+
+message JoinRequest {
+  virtax.cluster.Learner node = 1;
+}
+
+message DrainRequest {
+  string node = 1;
+}
+
+message ExcludeRequest {
+  string node = 1;
+}
+
+message IncludeRequest {
+  string node = 1;
+}
+
+message LeaveRequest {
+  string node = 1;
+}
+
+message LeaveAnswer {
+  string left = 1;
+}
+
+message NodesRequest {}
+
+message NodesAnswer {
+  repeated virtax.cluster.Control controls = 1;
+  repeated virtax.cluster.Member members = 2;
+  optional string leader = 3;
+}
+
+message NodeRequest {
+  string node = 1;
+}
+
+message NodeAnswer {
+  oneof node {
+    virtax.cluster.Control control = 1;
+    virtax.cluster.Member member = 2;
+  }
+}
+
+message UndrainRequest {
+  string node = 1;
+}
+
+message LeadershipRequest {}
+
+message LeadershipAnswer {
+  virtax.cluster.Control leader = 1;
+}
+
+message EventsRequest {
+  optional uint64 after = 1;
+  optional bool follow = 2;
+  optional string machine = 3;
+  optional string node = 4;
+}
+
+message Event {
+  uint64 at = 1;
+  google.protobuf.Timestamp time = 2;
+  oneof what {
+    MachineCreated machine_created = 3;
+    MachineRemoved machine_removed = 4;
+    MachinePhase machine_phase = 5;
+    MachineMoved machine_moved = 6;
+    DiskCreated disk_created = 7;
+    DiskReady disk_ready = 8;
+    DiskRemoved disk_removed = 9;
+    PointCaptured point_captured = 10;
+    PointReady point_ready = 11;
+    PointRemoved point_removed = 12;
+    NetworkCreated network_created = 13;
+    NetworkRemoved network_removed = 14;
+    NodeJoined node_joined = 15;
+    NodeLeft node_left = 16;
+    NodeMembership node_membership = 17;
+    NodeHealth node_health = 18;
+    NodePlacement node_placement = 19;
+    LeaderElected leader_elected = 20;
+    Changed changed = 21;
+  }
+}
+
+message MachineCreated {
+  string machine = 1;
+}
+
+message MachineRemoved {
+  string machine = 1;
+}
+
+message MachinePhase {
+  string machine = 1;
+  virtax.machine.Phase from = 2;
+  virtax.machine.Phase to = 3;
+}
+
+message MachineMoved {
+  string machine = 1;
+  string from = 2;
+  string to = 3;
+}
+
+message DiskCreated {
+  string disk = 1;
+}
+
+message DiskReady {
+  string disk = 1;
+}
+
+message DiskRemoved {
+  string disk = 1;
+}
+
+message PointCaptured {
+  string point = 1;
+  string of = 2;
+}
+
+message PointReady {
+  string point = 1;
+  string of = 2;
+}
+
+message PointRemoved {
+  string point = 1;
+  string of = 2;
+}
+
+message NetworkCreated {
+  string network = 1;
+}
+
+message NetworkRemoved {
+  string network = 1;
+}
+
+message NodeJoined {
+  string node = 1;
+}
+
+message NodeLeft {
+  string node = 1;
+}
+
+message NodeMembership {
+  enum To {
+    TO_SERVING = 0;
+    TO_DRAINING = 1;
+    TO_DRAINED = 2;
+  }
+  string node = 1;
+  To to = 2;
+}
+
+message NodeHealth {
+  enum To {
+    TO_ALIVE = 0;
+    TO_DEAD = 1;
+  }
+  string node = 1;
+  To to = 2;
+}
+
+message NodePlacement {
+  enum To {
+    TO_INCLUDED = 0;
+    TO_EXCLUDED = 1;
+  }
+  string node = 1;
+  To to = 2;
+}
+
+message LeaderElected {
+  string node = 1;
+}
+
+message Changed {
+  enum Of {
+    OF_MACHINE = 0;
+    OF_DISK = 1;
+    OF_POINT = 2;
+    OF_NETWORK = 3;
+    OF_PORT = 4;
+    OF_GATEWAY = 5;
+    OF_HOST = 6;
+    OF_ZONE = 7;
+    OF_CERTIFICATE = 8;
+    OF_STORE = 9;
+    OF_NODE = 10;
+  }
+  Of of = 1;
+  string id = 2;
+  bool gone = 3;
+}

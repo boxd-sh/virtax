@@ -1,0 +1,78 @@
+import type { CertificateId, DiskId, HostId, MachineId, NetworkId, NodeName, PointId, PortId, StoreId, ZoneId } from "./common.js";
+import type { Phase } from "./machine.js";
+
+export type FailureClass = "invalid" | "missing" | "conflict" | "exhausted" | "forbidden" | "unavailable";
+
+export type Failure = { readonly message: string } & (
+  | { class: "missing"; code: "no-such-network"; network: NetworkId }
+  | { class: "missing"; code: "no-such-disk"; disk: DiskId }
+  | { class: "missing"; code: "no-such-machine"; machine: MachineId }
+  | { class: "missing"; code: "no-such-point"; point: PointId }
+  | { class: "missing"; code: "no-such-node"; node: NodeName }
+  | { class: "missing"; code: "no-such-range"; range: string }
+  | { class: "missing"; code: "no-such-port"; port: PortId }
+  | { class: "missing"; code: "no-such-device"; name: string }
+  | { class: "missing"; code: "no-such-host"; host: HostId }
+  | { class: "missing"; code: "no-such-zone"; zone: ZoneId }
+  | { class: "missing"; code: "no-such-record"; name: string; kind: string }
+  | { class: "missing"; code: "no-such-issuer"; issuer: string }
+  | { class: "missing"; code: "no-such-certificate"; certificate: CertificateId }
+  | { class: "missing"; code: "no-such-store"; store: StoreId }
+  | { class: "missing"; code: "no-such-key"; key: string }
+  | { class: "missing"; code: "no-such-pairing" }
+  | { class: "missing"; code: "no-such-secret"; store: StoreId; name: string }
+  | { class: "conflict"; code: "network-in-use"; network: NetworkId }
+  | { class: "conflict"; code: "disk-in-use"; disk: DiskId; machine: MachineId }
+  | { class: "conflict"; code: "disk-frozen"; disk: DiskId }
+  | { class: "conflict"; code: "disk-held-by-point"; disk: DiskId; point: PointId }
+  | { class: "conflict"; code: "not-ready"; disk?: DiskId; point?: PointId }
+  | { class: "conflict"; code: "wrong-phase"; phase: Phase }
+  | { class: "conflict"; code: "devices-do-not-line-up"; device: string }
+  | { class: "conflict"; code: "node-not-drained"; node: NodeName }
+  | { class: "conflict"; code: "address-taken"; address: string }
+  | { class: "conflict"; code: "port-taken"; port: number; address?: string }
+  | { class: "conflict"; code: "host-name-taken"; hostname: string }
+  | { class: "conflict"; code: "zone-taken"; zone: ZoneId }
+  | { class: "conflict"; code: "made-by-cluster"; name: string; kind: string }
+  | { class: "conflict"; code: "zone-in-use"; zone: ZoneId }
+  | { class: "conflict"; code: "certificate-in-use"; certificate: CertificateId }
+  | { class: "conflict"; code: "secret-in-use"; store: StoreId; name: string }
+  | { class: "conflict"; code: "store-in-use"; store: StoreId }
+  | { class: "conflict"; code: "no-init-inside"; machine: MachineId }
+  | { class: "invalid"; code: "name-twice"; name: string }
+  | { class: "invalid"; code: "not-a-worker"; node: NodeName }
+  | { class: "invalid"; code: "not-in-range"; address: string }
+  | { class: "invalid"; code: "not-for-ports"; range: string }
+  | { class: "invalid"; code: "not-in-zone"; name: string; zone: ZoneId }
+  | { class: "invalid"; code: "no-issuer" }
+  | { class: "invalid"; code: "not-covered"; certificate: CertificateId; hostname: string }
+  | { class: "invalid"; code: "cannot-prove-wildcard"; hostname: string }
+  | { class: "invalid"; code: "outside-zones"; hostname: string }
+  | { class: "invalid"; code: "not-a-certificate" }
+  | { class: "invalid"; code: "not-issued"; certificate: CertificateId }
+  | { class: "invalid"; code: "unneeded-certificate" }
+  | { class: "invalid"; code: "over-most"; most: { cpus: number; memory: number } }
+  | { class: "exhausted"; code: "no-room" }
+  | { class: "exhausted"; code: "no-free-port"; address?: string }
+  | { class: "forbidden"; code: "unproven" }
+  | { class: "forbidden"; code: "needs-person" }
+  | { class: "unavailable"; code: "no-leader" }
+  | { class: "unavailable"; code: "no-provider" }
+  | { class: FailureClass; code: string; proposed: true }
+);
+
+export class VirtaxError extends Error {
+  readonly failure: Failure;
+  constructor(failure: Failure) {
+    super(failure.message);
+    this.name = "VirtaxError";
+    this.failure = failure;
+  }
+}
+
+export function failed<Class extends FailureClass = FailureClass>(
+  error: unknown,
+  cls?: Class,
+): error is VirtaxError & { failure: Extract<Failure, { class: Class }> } {
+  return error instanceof VirtaxError && (cls === undefined || error.failure.class === cls);
+}
