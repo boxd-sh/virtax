@@ -1,0 +1,969 @@
+import { fake, Failed, type Fake, type Handlers } from "./fake.js";
+
+type W = Record<string, any>;
+
+let counter = 0;
+function newId(): string {
+  counter += 1;
+  return `${Date.now().toString(36)}${counter.toString(36)}`;
+}
+
+function now(): { seconds: number; nanos: number } {
+  return { seconds: Math.floor(Date.now() / 1000), nanos: 0 };
+}
+
+function describedOf(request: W): W {
+  const given: W = request["described"] ?? {};
+  return { name: given["name"] ?? "", labels: given["labels"]?.["labels"] ?? {}, tags: given["tags"]?.["tags"] ?? [] };
+}
+
+function inherit(given: W, from: W): W {
+  const described = describedOf(given);
+  if (Object.keys(described["labels"]).length === 0) described["labels"] = { ...from["labels"] };
+  if (described["tags"].length === 0) described["tags"] = [...from["tags"]];
+  return described;
+}
+
+function redescribe(thing: W, request: W): W {
+  const given: W = request["described"] ?? {};
+  if (given["name"] !== undefined && given["name"] !== null) thing["name"] = given["name"];
+  if (given["labels"]) thing["labels"] = { ...given["labels"]["labels"] };
+  if (given["tags"]) thing["tags"] = [...given["tags"]["tags"]];
+  return thing;
+}
+
+function matches(thing: W, request: W): boolean {
+  const matching: W = request["matching"] ?? {};
+  if (matching["name"] !== undefined && matching["name"] !== null && thing["name"] !== matching["name"]) return false;
+  for (const [key, value] of Object.entries(matching["labels"] ?? {})) if (thing["labels"]?.[key] !== value) return false;
+  for (const tag of matching["tags"] ?? []) if (!thing["tags"]?.includes(tag)) return false;
+  return true;
+}
+
+function missing(kind: string, id: string, reason = `no such ${kind}`): Failed {
+  return new Failed("missing", reason, { [kind]: id });
+}
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+export interface Control {
+  readonly server: Fake;
+  readonly state: W;
+  close(): Promise<void>;
+}
+
+export async function control(): Promise<Control> {
+  const state: W = {
+    networks: new Map<string, W>(),
+    disks: new Map<string, W>(),
+    machines: new Map<string, W>(),
+    points: new Map<string, W>(),
+    stores: new Map<string, W>(),
+    values: new Map<string, Uint8Array>(),
+    ports: new Map<string, W>(),
+    gateways: new Map<string, W>(),
+    hosts: new Map<string, W>(),
+    zones: new Map<string, W>(),
+    certificates: new Map<string, W>(),
+    keys: new Map<string, W>(),
+    files: new Map<string, Map<string, W>>(),
+    events: [] as W[],
+    listeners: new Set<(event: W) => void>(),
+    controls: [{ name: "control-1", at: "127.0.0.1" }],
+    members: [
+      { node: { worker: { name: "worker-1", at: "10.0.0.11" } }, membership: "MEMBERSHIP_SERVING", placement: "PLACEMENT_INCLUDED", health: "HEALTH_ALIVE" },
+      { node: { worker: { name: "worker-2", at: "10.0.0.12" } }, membership: "MEMBERSHIP_SERVING", placement: "PLACEMENT_INCLUDED", health: "HEALTH_ALIVE" },
+      { node: { ingress: { name: "ingress-1", at: "10.0.0.21" } }, membership: "MEMBERSHIP_SERVING", health: "HEALTH_ALIVE" },
+    ] as W[],
+  };
+  let nextAddress = 2;
+
+  const happen = (event: W) => {
+    const full = { at: state.events.length + 1, time: now(), ...event };
+    state.events.push(full);
+    for (const listener of state.listeners) listener(full);
+  };
+
+  const get = (kind: string, map: Map<string, W>, id: string): W => {
+    const found = map.get(id);
+    if (!found) throw missing(kind, id);
+    return found;
+  };
+
+  const machine = (id: string) => get("machine", state.machines, id);
+  const disk = (id: string) => get("disk", state.disks, id);
+  const store = (id: string) => {
+    const found = state.stores.get(id);
+    if (!found) throw new Failed("missing", "no such secret store", { store: id });
+    return found;
+  };
+  const running = (m: W, ...phases: string[]) => {
+    if (!phases.includes(m["phase"])) throw new Failed("conflict", "the machine cannot do this in the phase it is in", { phase: m["phase"] });
+  };
+  const oci = (m: W) => {
+    if (m["shape"]["kind"] === "KIND_EFI") throw new Failed("conflict", "nothing of virtax runs inside an efi machine", { machine: m["id"] });
+  };
+  const files = (id: string) => {
+    let found = state.files.get(id);
+    if (!found) {
+      found = new Map([
+        ["/", { type: "ENTRY_TYPE_DIRECTORY" }],
+        ["/tmp", { type: "ENTRY_TYPE_DIRECTORY" }],
+      ]);
+      state.files.set(id, found);
+    }
+    return found;
+  };
+
+  const newDisk = (request: W, extra: W): W => {
+    const made = { id: newId(), size: 0, ready: true, frozen: false, says: null, ...describedOf(request), made: now(), ...extra };
+    state.disks.set(made.id, made);
+    happen({ disk_created: { disk: made.id } });
+    return made;
+  };
+
+  const usedBy = (diskId: string): W | undefined =>
+    [...state.machines.values()].find((m) => m["shape"]["devices"].some((device: W) => device["block"]?.["disk"] === diskId));
+
+  const plugDevice = (m: W, device: W) => {
+    if (m["shape"]["devices"].some((other: W) => (other["block"] ?? other["net"])["name"] === (device["block"] ?? device["net"])["name"])) {
+      throw new Failed("conflict", "the machine has a block or a net of this name already", { name: (device["block"] ?? device["net"])["name"] });
+    }
+    if (device["block"]) {
+      const d = disk(device["block"]["disk"]);
+      if (d["frozen"]) throw new Failed("conflict", "a frozen disk can be copied, and no machine can have it as a block", { disk: d["id"] });
+      const user = usedBy(d["id"]);
+      if (user) throw new Failed("conflict", "a machine has the disk as a block", { disk: d["id"], machine: user["id"] });
+      m["shape"]["devices"].push({ block: { name: device["block"]["name"], disk: d["id"], ...(device["block"]["mount_at"] ? { mount_at: device["block"]["mount_at"] } : {}) } });
+    } else {
+      const net = device["net"];
+      get("network", state.networks, net["network"]);
+      const address = net["address"] ?? `10.232.0.${nextAddress++}`;
+      for (const other of state.machines.values()) {
+        if (other["shape"]["devices"].some((d: W) => d["net"]?.["address"] === address)) throw new Failed("conflict", "another net in the cluster has the address", { address });
+      }
+      m["shape"]["devices"].push({ net: { name: net["name"], network: net["network"], address, egress: net["egress"] ?? { everything: true } } });
+    }
+  };
+
+  const setPhase = (m: W, phase: string) => {
+    if (m["phase"] !== phase) happen({ machine_phase: { machine: m["id"], from: m["phase"], to: phase } });
+    m["phase"] = phase;
+    m["wanted"] = phase;
+    return { machine: m["id"], wanted: phase };
+  };
+
+  const capture = (m: W, request: W): W => {
+    const disks: W[] = [];
+    for (const device of m["shape"]["devices"]) {
+      if (!device["block"]) continue;
+      const source = disk(device["block"]["disk"]);
+      const frozen = { ...source, id: newId(), frozen: true, made: now() };
+      state.disks.set(frozen["id"], frozen);
+      disks.push({ name: device["block"]["name"], disk: frozen["id"] });
+    }
+    const point = { id: newId(), of: m["id"], shape: structuredClone(m["shape"]), disks, ready: true, ...inherit(request, m), made: now(), inside: m["inside"] };
+    state.points.set(point.id, point);
+    happen({ point_captured: { point: point.id, of: m["id"] } });
+    return point;
+  };
+
+  const certificateFor = (hostnames: string[], issuer: string, request: W): W => {
+    if (issuer === "letsencrypt-http" && hostnames.some((name) => name.startsWith("*."))) {
+      throw new Failed("invalid", "an ACME issuer proving over HTTP cannot get a certificate for a wildcard", { hostname: hostnames.find((name) => name.startsWith("*."))! });
+    }
+    if (!["internal", "letsencrypt-dns", "letsencrypt-http"].includes(issuer)) throw new Failed("missing", "the configuration has no such issuer", { issuer });
+    const certificate = { id: newId(), hostnames, issuer: { issuer }, state: "STATE_ISSUED", expires: { seconds: Math.floor(Date.now() / 1000) + 90 * 86400, nanos: 0 }, ...describedOf(request), made: now() };
+    state.certificates.set(certificate.id, certificate);
+    return certificate;
+  };
+
+  const covers = (certificate: W, name: string) =>
+    certificate["hostnames"].some((covered: string) => covered === name || (covered.startsWith("*.") && name.endsWith(covered.slice(1)) && !name.slice(0, -covered.length + 1).includes(".")));
+
+  const ranges = [
+    { name: "public", use: "RANGE_USE_PORTS", blocks: ["198.51.100.0/29"], held: [0, 1, 2, 3, 4, 5, 6, 7].map((n) => ({ address: `198.51.100.${n}`, by: "ingress-1" })) },
+    { name: "web", use: "RANGE_USE_HOSTS", blocks: ["203.0.113.10/32"], held: [{ address: "203.0.113.10", by: "ingress-1" }] },
+  ];
+
+  const taken = (address: string, port: number, protocol: string) =>
+    [...state.ports.values(), ...state.gateways.values()].some((p) => p["address"] === address && p["port"] === port && (p["protocol"] ?? "PROTOCOL_TCP") === protocol);
+
+  const allocate = (request: W, protocol: string): { address: string; port: number } => {
+    const range = ranges.find((r) => r.name === request["range"]);
+    if (!range) throw new Failed("missing", "no such range", { range: request["range"] });
+    if (range.use !== "RANGE_USE_PORTS") throw new Failed("invalid", "the range's addresses are for hosts, and none of their ports is given out", { range: range.name });
+    const addresses = range.held.map((held) => held.address);
+    if (request["address"] !== undefined && request["address"] !== null && !addresses.includes(request["address"])) {
+      throw new Failed("invalid", "the address is not one of the range's", { address: request["address"] });
+    }
+    const candidates = request["address"] ? [request["address"]] : addresses;
+    const asked: W | null = request["port"];
+    const ports: number[] =
+      asked?.["port_or_range"] === "port" ? [asked["port"]] : asked?.["port_or_range"] === "ports" ? range_(asked["ports"]["from"], asked["ports"]["to"]) : range_(20000, 20100);
+    for (const address of candidates) for (const port of ports) if (!taken(address, port, protocol)) return { address, port };
+    if (asked?.["port_or_range"] === "port") throw new Failed("conflict", "the port is taken", { port: asked["port"], ...(request["address"] ? { address: request["address"] } : {}) });
+    throw new Failed("exhausted", "no port is free", request["address"] ? { address: request["address"] } : {});
+  };
+
+  const target = (to: W | null): W | null => {
+    if (!to) return null;
+    const m = machine(to["machine"]);
+    if (to["net"] !== undefined && !m["shape"]["devices"].some((device: W) => device["net"]?.["name"] === to["net"])) {
+      throw new Failed("missing", "the machine has no block or net of this name", { name: to["net"] });
+    }
+    return to;
+  };
+
+  const zoneOf = (hostname: string) => [...state.zones.values()].find((zone) => hostname === zone["domain"] || hostname.endsWith(`.${zone["domain"]}`));
+
+  const hostDns = (hostname: string): W => {
+    const zone = zoneOf(hostname.replace(/^\*\./, "x."));
+    return zone ? { cluster: { zone: zone["id"] } } : { owner: { addresses: ["203.0.113.10"] } };
+  };
+
+  const listOf = (map: Map<string, W>, request: W, extra: (thing: W) => boolean = () => true) => [...map.values()].filter((thing) => matches(thing, request) && extra(thing));
+
+  const shell = (call: any, command: string[], terminal: boolean) => {
+    let typed = "";
+    call.on("data", (request: W) => {
+      if (request["start"]) return;
+      const t: W = request["typed"] ?? {};
+      if (t["bytes"]) {
+        const text = decoder.decode(t["bytes"]);
+        typed += text;
+        if (terminal) {
+          for (const line of text.split("\n")) {
+            if (line.startsWith("echo ")) call.write({ output: encoder.encode(`${line.slice(5)}\n`) });
+            if (line === "exit") {
+              call.write({ exited: { code: 0 } });
+              call.end();
+            }
+          }
+        }
+      } else if (t["end"]) {
+        call.write({ output: encoder.encode(command.join(" ") === "uname -a" ? "Linux fake 6.18.0 x86_64 GNU/Linux\n" : `${command.join(" ")}\n`) });
+        if (typed !== "") call.write({ errors: encoder.encode(typed) });
+        call.write({ exited: { code: 0 } });
+        call.end();
+      } else if (t["signal"]) {
+        call.write({ exited: { signal: t["signal"].replace("SIGNAL_", "") } });
+        call.end();
+      }
+    });
+  };
+
+  const handlers: Handlers = {
+    "Cluster.Nodes": () => ({ controls: state.controls, members: state.members, leader: "control-1" }),
+    "Cluster.Node": ({ request }) => {
+      const control = state.controls.find((c: W) => c["name"] === request["node"]);
+      if (control) return { control };
+      const member = state.members.find((m: W) => (m["node"]["worker"] ?? m["node"]["ingress"])["name"] === request["node"]);
+      if (!member) throw new Failed("missing", "no such node", { node: request["node"] });
+      return { member };
+    },
+    "Cluster.Join": ({ request }) => {
+      const member = { node: request["node"], membership: "MEMBERSHIP_SERVING", health: "HEALTH_ALIVE", ...(request["node"]["worker"] ? { placement: "PLACEMENT_INCLUDED" } : {}) };
+      state.members.push(member);
+      happen({ node_joined: { node: (request["node"]["worker"] ?? request["node"]["ingress"])["name"] } });
+      return member;
+    },
+    "Cluster.Drain": ({ request }) => {
+      const member = state.members.find((m: W) => m["node"]["worker"]?.["name"] === request["node"]);
+      if (!member) throw new Failed("missing", "no such node", { node: request["node"] });
+      member["membership"] = "MEMBERSHIP_DRAINED";
+      for (const m of state.machines.values()) if (m["on"] === request["node"]) m["on"] = request["node"] === "worker-1" ? "worker-2" : "worker-1";
+      happen({ node_membership: { node: request["node"], to: "TO_DRAINING" } });
+      happen({ node_membership: { node: request["node"], to: "TO_DRAINED" } });
+      return { ...member, membership: "MEMBERSHIP_DRAINING" };
+    },
+    "Cluster.Undrain": ({ request }) => {
+      const member = state.members.find((m: W) => m["node"]["worker"]?.["name"] === request["node"]);
+      if (!member) throw new Failed("missing", "no such node", { node: request["node"] });
+      member["membership"] = "MEMBERSHIP_SERVING";
+      return member;
+    },
+    "Cluster.Leave": ({ request }) => {
+      const index = state.members.findIndex((m: W) => (m["node"]["worker"] ?? m["node"]["ingress"])["name"] === request["node"]);
+      if (index < 0) throw new Failed("missing", "no such node", { node: request["node"] });
+      if (state.members[index]["node"]["worker"] && state.members[index]["membership"] !== "MEMBERSHIP_DRAINED") {
+        throw new Failed("conflict", "the worker still has machines on it", { node: request["node"] });
+      }
+      state.members.splice(index, 1);
+      happen({ node_left: { node: request["node"] } });
+      return { left: request["node"] };
+    },
+    "Cluster.Leadership": (call) => {
+      call.write({ leader: state.controls[0] });
+    },
+    "Cluster.Events": (call) =>
+      new Promise<void>((resolve) => {
+        const request: W = call.request;
+        const about = (event: W) => {
+          const body: W = Object.values(event).find((value) => value && typeof value === "object" && !("seconds" in value)) ?? {};
+          if (request["machine"] && body["machine"] !== request["machine"] && body["of"] !== request["machine"] && body["id"] !== request["machine"]) return false;
+          if (request["node"] && body["node"] !== request["node"]) return false;
+          return true;
+        };
+        const after = request["after"] ?? (request["machine"] || request["node"] ? state.events.length : state.events.length);
+        for (const event of state.events.slice(after)) if (about(event)) call.write(event);
+        if (request["follow"] === false) return resolve();
+        const listener = (event: W) => {
+          if (about(event)) call.write(event);
+        };
+        state.listeners.add(listener);
+        call.on("cancelled", () => {
+          state.listeners.delete(listener);
+          resolve();
+        });
+      }),
+
+    "Network.Create": ({ request }) => {
+      const network = { id: newId(), ...describedOf(request), made: now() };
+      state.networks.set(network.id, network);
+      happen({ network_created: { network: network.id } });
+      return network;
+    },
+    "Network.Get": ({ request }) => get("network", state.networks, request["network"]),
+    "Network.List": ({ request }) => ({ networks: listOf(state.networks, request) }),
+    "Network.Update": ({ request }) => redescribe(get("network", state.networks, request["network"]), request),
+    "Network.Remove": ({ request }) => {
+      get("network", state.networks, request["network"]);
+      state.networks.delete(request["network"]);
+      return { removed: request["network"] };
+    },
+
+    "Disk.Create": ({ request }) => newDisk(request, { size: request["size"] }),
+    "Disk.FromImage": ({ request }) => {
+      const reference: string = request["image"];
+      const name = reference.split("/").pop()!.split(":")[0]!;
+      return newDisk(request, {
+        size: 1024 ** 3,
+        says: { image: reference, command: [`/usr/bin/${name}`], args: [], env: { PATH: "/usr/local/bin:/usr/bin:/bin" }, workdir: "/" },
+      });
+    },
+    "Disk.FromUrl": ({ request }) => newDisk(request, { size: 40 * 1024 ** 3 }),
+    "Disk.Copy": ({ request }) => {
+      const source = disk(request["disk"]);
+      return newDisk(request, { size: source["size"], says: source["says"], ...inherit(request, source) });
+    },
+    "Disk.Grow": ({ request }) => {
+      const d = disk(request["disk"]);
+      if (request["size"] < d["size"]) throw new Failed("invalid", "a disk can be made larger, never smaller", { size: request["size"] });
+      d["size"] = request["size"];
+      return d;
+    },
+    "Disk.Get": ({ request }) => disk(request["disk"]),
+    "Disk.List": ({ request }) =>
+      ({
+        disks: listOf(state.disks, request, (d) => (request["frozen"] === undefined || d["frozen"] === request["frozen"]) && (!request["unused"] || !usedBy(d["id"]))),
+      }),
+    "Disk.Update": ({ request }) => redescribe(disk(request["disk"]), request),
+    "Disk.Ready": ({ request }) => disk(request["disk"]),
+    "Disk.Remove": ({ request }) => {
+      disk(request["disk"]);
+      const user = usedBy(request["disk"]);
+      if (user) throw new Failed("conflict", "a machine has the disk as a block", { disk: request["disk"], machine: user["id"] });
+      state.disks.delete(request["disk"]);
+      return { removed: request["disk"] };
+    },
+
+    "Machine.Create": ({ request }) => {
+      const start: W = request["start"];
+      const m: W = {
+        id: newId(),
+        idle: request["idle"],
+        on: request["on"] ?? "worker-1",
+        phase: "PHASE_RUNNING",
+        wanted: "PHASE_RUNNING",
+        made: now(),
+      };
+      let bootDisk: string;
+      if (start["from"] === "point") {
+        const point = get("point", state.points, start["point"]["point"]);
+        m["shape"] = { ...structuredClone(point["shape"]), devices: [] };
+        m["inside"] = point["inside"];
+        Object.assign(m, inherit(request, point));
+        bootDisk = start["point"]["disk"];
+        const names = new Set((request["devices"] ?? []).map((device: W) => (device["block"] ?? device["net"])["name"]));
+        for (const device of point["shape"]["devices"]) {
+          const name = (device["block"] ?? device["net"])["name"];
+          if (name !== "boot" && !names.has(name)) throw new Failed("conflict", "the devices do not line up with the point the machine is to start from", { device: name });
+        }
+      } else {
+        const from: W = start[start["from"]];
+        bootDisk = from["disk"];
+        const d = disk(bootDisk);
+        m["shape"] = { cpus: from["size"]["cpus"], memory: from["size"]["memory"], most: from["size"]["most"] ?? { cpus: from["size"]["cpus"], memory: from["size"]["memory"] }, kind: start["from"] === "efi" ? "KIND_EFI" : "KIND_OCI", devices: [] };
+        Object.assign(m, describedOf(request));
+        if (start["from"] === "oci") {
+          const inside: W = from["inside"] ?? {};
+          const says: W = d["says"] ?? {};
+          const run: W = inside["run"] ?? {};
+          if (!(run["command"]?.length ?? 0) && !(says["command"]?.length ?? 0)) throw new Failed("invalid", "no command was given, and the boot disk was not made from an image that says what to run", { disk: bootDisk });
+          for (const used of inside["services"] ?? []) {
+            if (!["metrics"].includes(used["service"])) throw new Failed("missing", "the configuration has no such guest service", { service: used["service"] });
+          }
+          m["inside"] = {
+            run: {
+              command: run["command"]?.length ? run["command"] : says["command"],
+              args: run["args"]?.length ? run["args"] : says["args"],
+              ...(run["workdir"] ?? says["workdir"] ? { workdir: run["workdir"] ?? says["workdir"] } : {}),
+              ...(run["user"] ?? says["user"] ? { user: run["user"] ?? says["user"] } : {}),
+              ...(run["when_it_ends"] ? { when_it_ends: run["when_it_ends"] } : {}),
+            },
+            environment: inside["environment"] ?? { env: {}, env_from: [], files: [] },
+            services: inside["services"] ?? [],
+          };
+          for (const name of inside["environment"]?.["env_from"] ?? []) store(name);
+        }
+      }
+      plugDevice(m, { block: { name: "boot", disk: bootDisk } });
+      for (const device of request["devices"] ?? []) {
+        const name = (device["block"] ?? device["net"])["name"];
+        if (m["shape"]["devices"].some((other: W) => (other["block"] ?? other["net"])["name"] === name)) throw new Failed("invalid", "two devices of a machine have the same name", { name });
+        plugDevice(m, device);
+      }
+      state.machines.set(m["id"], m);
+      happen({ machine_created: { machine: m["id"] } });
+      return m;
+    },
+    "Machine.Get": ({ request }) => machine(request["machine"]),
+    "Machine.List": ({ request }) => ({
+      machines: listOf(state.machines, request, (m) =>
+        (request["on"] === undefined || m["on"] === request["on"]) &&
+        (request["phase"] === undefined || m["phase"] === request["phase"]) &&
+        (request["kind"] === undefined || m["shape"]["kind"] === request["kind"]) &&
+        (request["network"] === undefined || m["shape"]["devices"].some((d: W) => d["net"]?.["network"] === request["network"])) &&
+        (request["disk"] === undefined || m["shape"]["devices"].some((d: W) => d["block"]?.["disk"] === request["disk"])),
+      ),
+    }),
+    "Machine.Update": ({ request }) => redescribe(machine(request["machine"]), request),
+    "Machine.Remove": ({ request }) => {
+      const m = machine(request["machine"]);
+      running(m, "PHASE_STOPPED", "PHASE_HIBERNATED");
+      state.machines.delete(m["id"]);
+      happen({ machine_removed: { machine: m["id"] } });
+      return { removed: m["id"] };
+    },
+    "Machine.Start": ({ request }) => {
+      const m = machine(request["machine"]);
+      running(m, "PHASE_STOPPED");
+      return setPhase(m, "PHASE_RUNNING");
+    },
+    "Machine.Stop": ({ request }) => setPhase(machine(request["machine"]), "PHASE_STOPPED"),
+    "Machine.Pause": ({ request }) => {
+      const m = machine(request["machine"]);
+      running(m, "PHASE_RUNNING");
+      return setPhase(m, "PHASE_PAUSED");
+    },
+    "Machine.Resume": ({ request }) => {
+      const m = machine(request["machine"]);
+      running(m, "PHASE_PAUSED");
+      return setPhase(m, "PHASE_RUNNING");
+    },
+    "Machine.Hibernate": ({ request }) => {
+      const m = machine(request["machine"]);
+      running(m, "PHASE_RUNNING", "PHASE_PAUSED");
+      delete m["on"];
+      return setPhase(m, "PHASE_HIBERNATED");
+    },
+    "Machine.Wake": ({ request }) => {
+      const m = machine(request["machine"]);
+      running(m, "PHASE_HIBERNATED");
+      m["on"] = "worker-2";
+      return setPhase(m, "PHASE_RUNNING");
+    },
+    "Machine.Idle": ({ request }) => {
+      const m = machine(request["machine"]);
+      m["idle"] = request["idle"];
+      return m;
+    },
+    "Machine.Capture": ({ request }) => {
+      const m = machine(request["machine"]);
+      running(m, "PHASE_RUNNING", "PHASE_PAUSED", "PHASE_HIBERNATED");
+      const { inside: _inside, ...point } = capture(m, request);
+      return point;
+    },
+    "Machine.Move": ({ request }) => {
+      const m = machine(request["machine"]);
+      running(m, "PHASE_RUNNING");
+      const to = request["to"] ?? (m["on"] === "worker-1" ? "worker-2" : "worker-1");
+      happen({ machine_moved: { machine: m["id"], from: m["on"], to } });
+      m["on"] = to;
+      return m;
+    },
+    "Machine.Resize": ({ request }) => {
+      const m = machine(request["machine"]);
+      running(m, "PHASE_RUNNING");
+      const cpus = request["cpus"] ?? m["shape"]["cpus"];
+      const memory = request["memory"] ?? m["shape"]["memory"];
+      if (cpus > m["shape"]["most"]["cpus"] || memory > m["shape"]["most"]["memory"]) throw new Failed("invalid", "more than the machine can be grown to", { most: m["shape"]["most"] });
+      Object.assign(m["shape"], { cpus, memory });
+      return m;
+    },
+    "Machine.Plug": ({ request }) => {
+      const m = machine(request["machine"]);
+      plugDevice(m, request["device"]);
+      return m;
+    },
+    "Machine.Unplug": ({ request }) => {
+      const m = machine(request["machine"]);
+      if (request["name"] === "boot") throw new Failed("conflict", "a machine cannot lose the block it starts from", { block: "boot" });
+      const index = m["shape"]["devices"].findIndex((d: W) => (d["block"] ?? d["net"])["name"] === request["name"]);
+      if (index < 0) throw new Failed("missing", "the machine has no block or net of this name", { name: request["name"] });
+      m["shape"]["devices"].splice(index, 1);
+      return m;
+    },
+    "Machine.Egress": ({ request }) => {
+      const m = machine(request["machine"]);
+      const net = m["shape"]["devices"].find((d: W) => d["net"]?.["name"] === request["net"]);
+      if (!net) throw new Failed("missing", "the machine has no block or net of this name", { name: request["net"] });
+      net["net"]["egress"] = request["egress"];
+      return m;
+    },
+    "Machine.Console": (call) =>
+      new Promise<void>((resolve) => {
+        call.on("data", (request: W) => {
+          if (request["machine"]) {
+            machine(request["machine"]);
+            call.write({ bytes: encoder.encode("login: ") });
+          } else if (request["typed"]) call.write({ bytes: request["typed"]["bytes"] });
+        });
+        call.on("end", () => resolve());
+        call.on("cancelled", () => resolve());
+      }),
+
+    "Point.Get": ({ request }) => {
+      const { inside: _inside, ...point } = get("point", state.points, request["point"]);
+      return point;
+    },
+    "Point.List": ({ request }) => ({
+      points: listOf(state.points, request, (p) => request["of"] === undefined || p["of"] === request["of"]).map(({ inside: _inside, ...point }) => point),
+    }),
+    "Point.Update": ({ request }) => redescribe(get("point", state.points, request["point"]), request),
+    "Point.Ready": ({ request }) => {
+      const { inside: _inside, ...point } = get("point", state.points, request["point"]);
+      return point;
+    },
+    "Point.Remove": ({ request }) => {
+      get("point", state.points, request["point"]);
+      state.points.delete(request["point"]);
+      return { removed: request["point"] };
+    },
+
+    "Secret.CreateStore": ({ request }) => {
+      const made = { id: newId(), secrets: Object.keys(request["secrets"] ?? {}), ...describedOf(request), made: now() };
+      for (const [name, value] of Object.entries(request["secrets"] ?? {})) state.values.set(`${made.id}/${name}`, value as Uint8Array);
+      state.stores.set(made.id, made);
+      return made;
+    },
+    "Secret.GetStore": ({ request }) => store(request["store"]),
+    "Secret.ListStores": ({ request }) => ({ stores: listOf(state.stores, request) }),
+    "Secret.UpdateStore": ({ request }) => redescribe(store(request["store"]), request),
+    "Secret.Set": ({ request }) => {
+      const s = store(request["secret"]["store"]);
+      if (!s["secrets"].includes(request["secret"]["name"])) s["secrets"].push(request["secret"]["name"]);
+      state.values.set(`${s["id"]}/${request["secret"]["name"]}`, request["value"]);
+      return s;
+    },
+    "Secret.SetAll": ({ request }) => {
+      const s = store(request["store"]);
+      s["secrets"] = Object.keys(request["secrets"] ?? {});
+      return s;
+    },
+    "Secret.Remove": ({ request }) => {
+      const s = store(request["secret"]["store"]);
+      if (!s["secrets"].includes(request["secret"]["name"])) throw new Failed("missing", "no such secret", { secret: request["secret"] });
+      s["secrets"] = s["secrets"].filter((name: string) => name !== request["secret"]["name"]);
+      return s;
+    },
+    "Secret.RemoveStore": ({ request }) => {
+      store(request["store"]);
+      state.stores.delete(request["store"]);
+      return { removed: request["store"] };
+    },
+
+    "Inside.Exec": (call) =>
+      new Promise<void>((resolve, reject) => {
+        call.once("data", (request: W) => {
+          try {
+            const m = machine(request["start"]["machine"]);
+            oci(m);
+            running(m, "PHASE_RUNNING");
+          } catch (error) {
+            return reject(error);
+          }
+          const exec: W = request["start"]["exec"];
+          shell(call, exec["command"], Boolean(exec["terminal"]));
+          call.on("finish", () => resolve());
+          call.on("cancelled", () => resolve());
+        });
+      }),
+    "Inside.Tunnel": (call) =>
+      new Promise<void>((resolve, reject) => {
+        call.on("data", (request: W) => {
+          if (request["start"]) {
+            try {
+              oci(machine(request["start"]["machine"]));
+            } catch (error) {
+              reject(error);
+            }
+          } else if (request["chunk"]) call.write({ bytes: request["chunk"]["bytes"] });
+        });
+        call.on("end", () => resolve());
+        call.on("cancelled", () => resolve());
+      }),
+    "Inside.Logs": (call) => {
+      const m = machine(call.request["machine"]);
+      oci(m);
+      const lines = ["starting", "listening on :8080", "ready"].slice(-(call.request["tail"] ?? 3));
+      for (const line of lines) call.write({ at: now(), stream: "STREAM_OUTPUT", line });
+    },
+    "Inside.Call": (call) =>
+      new Promise<void>((resolve) => {
+        const said: Uint8Array[] = [];
+        call.on("data", (request: W) => {
+          if (request["start"]) machine(request["start"]["machine"]);
+          else if (request["chunk"]) said.push(request["chunk"]["bytes"]);
+        });
+        call.on("end", () => {
+          call.write({ bytes: encoder.encode(`answer to ${said.reduce((sum, chunk) => sum + chunk.byteLength, 0)} bytes`) });
+          resolve();
+        });
+      }),
+    "Inside.Environment": ({ request }) => {
+      const m = machine(request["machine"]);
+      oci(m);
+      for (const name of request["environment"]?.["env_from"] ?? []) store(name);
+      m["inside"]["environment"] = request["environment"];
+      return m;
+    },
+    "Inside.Services": ({ request }) => {
+      const m = machine(request["machine"]);
+      oci(m);
+      for (const used of request["services"]) {
+        if (used["service"] !== "metrics") throw new Failed("missing", "the configuration has no such guest service", { service: used["service"] });
+      }
+      m["inside"]["services"] = request["services"];
+      return m;
+    },
+
+    "Fs.Write": (call) =>
+      new Promise((resolve, reject) => {
+        let start: W | undefined;
+        const chunks: Uint8Array[] = [];
+        call.on("data", (request: W) => {
+          if (request["start"]) start = request["start"];
+          else if (request["chunk"]) chunks.push(request["chunk"]["bytes"]);
+        });
+        call.on("end", () => {
+          try {
+            const m = machine(start!["machine"]);
+            oci(m);
+            const path = decoder.decode(start!["path"]);
+            const bytes = Buffer.concat(chunks);
+            const entry = { type: "ENTRY_TYPE_FILE", bytes, mode: start!["mode"] ?? 0o644, modified: now() };
+            files(m["id"]).set(path, entry);
+            resolve(entryOf(path, entry));
+          } catch (error) {
+            reject(error);
+          }
+        });
+      }),
+    "Fs.Read": (call) => {
+      const path = decoder.decode(call.request["path"]);
+      const entry = files(machine(call.request["machine"])["id"]).get(path);
+      if (!entry) throw new Failed("missing", "nothing is at this path", { path: call.request["path"] });
+      call.write({ entry: entryOf(path, entry) });
+      call.write({ bytes: entry["bytes"] });
+      call.write({ end: { sent: entry["bytes"].byteLength } });
+    },
+    "Fs.Stat": ({ request }) => {
+      const path = decoder.decode(request["path"]);
+      const entry = files(machine(request["machine"])["id"]).get(path);
+      if (!entry) throw new Failed("missing", "nothing is at this path", { path: request["path"] });
+      return entryOf(path, entry);
+    },
+    "Fs.List": (call) => {
+      const dir = decoder.decode(call.request["path"]).replace(/\/$/, "");
+      for (const [path, entry] of files(machine(call.request["machine"])["id"])) {
+        if (path !== "/" && path.slice(0, path.lastIndexOf("/")) === dir) call.write(entryOf(path, entry));
+      }
+    },
+    "Fs.Mkdir": ({ request }) => {
+      const path = decoder.decode(request["path"]);
+      const entry = { type: "ENTRY_TYPE_DIRECTORY", mode: request["mode"] ?? 0o755, modified: now() };
+      files(machine(request["machine"])["id"]).set(path, entry);
+      return entryOf(path, entry);
+    },
+    "Fs.Remove": ({ request }) => {
+      files(machine(request["machine"])["id"]).delete(decoder.decode(request["path"]));
+      return { removed: request["path"] };
+    },
+    "Fs.Rename": ({ request }) => {
+      const all = files(machine(request["machine"])["id"]);
+      const from = decoder.decode(request["from"]);
+      const entry = all.get(from);
+      if (!entry) throw new Failed("missing", "nothing is at this path", { path: request["from"] });
+      all.delete(from);
+      all.set(decoder.decode(request["to"]), entry);
+      return entryOf(decoder.decode(request["to"]), entry);
+    },
+    "Fs.Realpath": ({ request }) => ({ path: request["path"] }),
+
+    "Range.Get": ({ request }) => {
+      const range = ranges.find((r) => r.name === request["range"]);
+      if (!range) throw new Failed("missing", "no such range", { range: request["range"] });
+      return range;
+    },
+    "Range.List": () => ({ ranges }),
+
+    "Port.Allocate": ({ request }) => {
+      const protocol = request["protocol"];
+      const { address, port } = allocate(request, protocol);
+      const made = { id: newId(), range: request["range"], address, port, protocol, to: target(request["to"]), from: request["from"]?.["blocks"] ?? [], ...describedOf(request), made: now() };
+      state.ports.set(made.id, made);
+      return made;
+    },
+    "Port.Get": ({ request }) => get("port", state.ports, request["port"]),
+    "Port.List": ({ request }) => ({
+      ports: listOf(state.ports, request, (p) => (request["range"] === undefined || p["range"] === request["range"]) && (request["machine"] === undefined || p["to"]?.["machine"] === request["machine"])),
+    }),
+    "Port.Update": ({ request }) => redescribe(get("port", state.ports, request["port"]), request),
+    "Port.Point": ({ request }) => {
+      const p = get("port", state.ports, request["port"]);
+      p["to"] = target(request["to"]);
+      return p;
+    },
+    "Port.Allow": ({ request }) => {
+      const p = get("port", state.ports, request["port"]);
+      p["from"] = request["from"]?.["blocks"] ?? [];
+      return p;
+    },
+    "Port.Release": ({ request }) => {
+      get("port", state.ports, request["port"]);
+      state.ports.delete(request["port"]);
+      return { released: request["port"] };
+    },
+
+    "Gateway.Create": ({ request }) => {
+      if (request["to"]) oci(machine(request["to"]));
+      const { address, port } = allocate(request, "PROTOCOL_TCP");
+      const made = {
+        id: newId(),
+        range: request["range"],
+        address,
+        port,
+        held: "ingress-1",
+        ...(request["to"] ? { to: request["to"] } : {}),
+        from: request["from"]?.["blocks"] ?? [],
+        host_key: { key: "ssh-ed25519 AAAAfake", fingerprint: "SHA256:fake" },
+        keys: (request["keys"] ?? []).map((key: W) => ({ id: newId(), key: key["key"], fingerprint: "SHA256:key", users: key["users"], name: key["name"] ?? "", labels: {}, tags: [], made: now() })),
+        ...describedOf(request),
+        made: now(),
+      };
+      state.gateways.set(made.id, made);
+      return made;
+    },
+    "Gateway.Get": ({ request }) => get("gateway", state.gateways, request["gateway"]),
+    "Gateway.List": ({ request }) => ({ gateways: listOf(state.gateways, request) }),
+    "Gateway.Point": ({ request }) => {
+      const g = get("gateway", state.gateways, request["gateway"]);
+      if (request["to"]) oci(machine(request["to"]));
+      g["to"] = request["to"];
+      return g;
+    },
+    "Gateway.Authorize": ({ request }) => {
+      const g = get("gateway", state.gateways, request["gateway"]);
+      const key = { id: newId(), key: request["key"], fingerprint: "SHA256:key", users: request["users"], ...describedOf(request), made: now() };
+      g["keys"].push(key);
+      return key;
+    },
+    "Gateway.Revoke": ({ request }) => {
+      const g = get("gateway", state.gateways, request["gateway"]);
+      g["keys"] = g["keys"].filter((key: W) => key["id"] !== request["key"]);
+      return { revoked: request["key"] };
+    },
+    "Gateway.Remove": ({ request }) => {
+      get("gateway", state.gateways, request["gateway"]);
+      state.gateways.delete(request["gateway"]);
+      return { removed: request["gateway"] };
+    },
+
+    "Host.Create": ({ request }) => {
+      if ([...state.hosts.values()].some((h) => h["hostname"] === request["hostname"])) throw new Failed("conflict", "another host has this name in DNS", { hostname: request["hostname"] });
+      machine(request["to"]["machine"]);
+      const mode = request["mode"] ?? "MODE_HTTP";
+      const choice: W | null = request["certificate"];
+      let certificate: string | undefined;
+      if (mode === "MODE_PASS") {
+        if (choice) throw new Failed("invalid", "a host that passes TLS through has no certificate", {});
+      } else if (choice?.["choice"] === "certificate") {
+        const found = get("certificate", state.certificates, choice["certificate"]);
+        if (!covers(found, request["hostname"])) throw new Failed("invalid", "the certificate does not cover the host's name in DNS", { certificate: found["id"], hostname: request["hostname"] });
+        certificate = found["id"];
+      } else {
+        certificate = certificateFor([request["hostname"]], choice?.["issuer"] ?? "letsencrypt-http", {})["id"];
+      }
+      const made = {
+        id: newId(),
+        hostname: request["hostname"],
+        mode,
+        to: request["to"],
+        ...(certificate ? { certificate } : {}),
+        from: request["from"]?.["blocks"] ?? [],
+        ...(request["proxy_protocol"] !== undefined ? { proxy_protocol: request["proxy_protocol"] } : {}),
+        ...hostDns(request["hostname"]),
+        resolves: true,
+        ready: true,
+        ...describedOf(request),
+        made: now(),
+      };
+      state.hosts.set(made.id, made);
+      return made;
+    },
+    "Host.Get": ({ request }) => get("host", state.hosts, request["host"]),
+    "Host.List": ({ request }) => ({
+      hosts: listOf(state.hosts, request, (h) => (request["machine"] === undefined || h["to"]["machine"] === request["machine"]) && (request["certificate"] === undefined || h["certificate"] === request["certificate"])),
+    }),
+    "Host.Ready": ({ request }) => get("host", state.hosts, request["host"]),
+    "Host.Point": ({ request }) => {
+      const h = get("host", state.hosts, request["host"]);
+      machine(request["to"]["machine"]);
+      h["to"] = request["to"];
+      return h;
+    },
+    "Host.Allow": ({ request }) => {
+      const h = get("host", state.hosts, request["host"]);
+      h["from"] = request["from"]?.["blocks"] ?? [];
+      return h;
+    },
+    "Host.ProxyProtocol": ({ request }) => {
+      const h = get("host", state.hosts, request["host"]);
+      h["proxy_protocol"] = request["on"];
+      return h;
+    },
+    "Host.Remove": ({ request }) => {
+      get("host", state.hosts, request["host"]);
+      state.hosts.delete(request["host"]);
+      return { removed: request["host"] };
+    },
+
+    "Zone.Create": ({ request }) => {
+      const domain: string = request["domain"];
+      const other = [...state.zones.values()].find((z) => domain === z["domain"] || domain.endsWith(`.${z["domain"]}`) || z["domain"].endsWith(`.${domain}`));
+      if (other) throw new Failed("conflict", "another zone already covers this name, or a name under it", { zone: other["id"] });
+      const made = { id: newId(), domain, name_servers: ["ns1.virtax.example", "ns2.virtax.example"], delegated: false, records: [], ...describedOf(request), made: now() };
+      state.zones.set(made.id, made);
+      return made;
+    },
+    "Zone.Get": ({ request }) => get("zone", state.zones, request["zone"]),
+    "Zone.List": ({ request }) => ({ zones: listOf(state.zones, request) }),
+    "Zone.Set": ({ request }) => {
+      const z = get("zone", state.zones, request["zone"]);
+      z["records"] = z["records"].filter((r: W) => !(r["name"] === request["name"] && r["kind"] === request["kind"]));
+      z["records"].push({ name: request["name"], kind: request["kind"], values: request["values"], ttl: request["ttl"], by: "BY_CALLER" });
+      return z;
+    },
+    "Zone.Remove": ({ request }) => {
+      get("zone", state.zones, request["zone"]);
+      state.zones.delete(request["zone"]);
+      return { removed: request["zone"] };
+    },
+
+    "Issuer.List": () => ({
+      issuers: [
+        { ca: { name: "internal", certificate: "-----BEGIN CERTIFICATE-----", days: 90 } },
+        { acme: { name: "letsencrypt-dns", directory: "https://acme-v02.api.letsencrypt.org/directory", challenge: "CHALLENGE_DNS_01" } },
+        { acme: { name: "letsencrypt-http", directory: "https://acme-v02.api.letsencrypt.org/directory", challenge: "CHALLENGE_HTTP_01" } },
+      ],
+      default: "letsencrypt-http",
+    }),
+    "Issuer.Get": ({ request }) => {
+      if (request["issuer"] !== "internal") throw new Failed("missing", "the configuration has no such issuer", { issuer: request["issuer"] });
+      return { issuer: { ca: { name: "internal", certificate: "-----BEGIN CERTIFICATE-----", days: 90 } }, default: false };
+    },
+
+    "Certificate.Given": ({ request }) => {
+      store(request["certificate"]["store"]);
+      const made = { id: newId(), hostnames: ["example.com", "www.example.com"], secrets: { certificate: request["certificate"], key: request["key"] }, state: "STATE_ISSUED", ...describedOf(request), made: now() };
+      state.certificates.set(made.id, made);
+      return made;
+    },
+    "Certificate.Issue": ({ request }) => certificateFor(request["hostnames"], request["issuer"], request),
+    "Certificate.Get": ({ request }) => get("certificate", state.certificates, request["certificate"]),
+    "Certificate.List": ({ request }) => ({
+      certificates: listOf(state.certificates, request, (c) => (request["issuer"] === undefined || c["issuer"]?.["issuer"] === request["issuer"]) && (request["covering"] === undefined || covers(c, request["covering"]))),
+    }),
+    "Certificate.Ready": ({ request }) => get("certificate", state.certificates, request["certificate"]),
+    "Certificate.Renew": ({ request }) => get("certificate", state.certificates, request["certificate"]),
+    "Certificate.Remove": ({ request }) => {
+      get("certificate", state.certificates, request["certificate"]);
+      state.certificates.delete(request["certificate"]);
+      return { removed: request["certificate"] };
+    },
+
+    "Access.Pair": () => ({ pairing: "pairing-1", code: "ABCD-EFGH", at: "https://console.virtax.example/pair" }),
+    "Access.Paired": () => ({ token: "session-token", person: { id: "person-1", email: "ada@example.com", name: "Ada" }, until: { seconds: Math.floor(Date.now() / 1000) + 30 * 86400, nanos: 0 } }),
+    "Access.Me": (call) => {
+      const proof = call.metadata.get("authorization")[0]?.toString() ?? "";
+      if (proof === "") throw new Failed("forbidden", "the call does not prove who is calling", {});
+      const person = { id: "person-1", email: "ada@example.com", name: "Ada" };
+      return proof === "Bearer session-token" ? { person, session: true } : { person, key: "key-of-program" };
+    },
+    "Access.CreateKey": (call) => {
+      if (call.metadata.get("authorization")[0]?.toString() !== "Bearer session-token") throw new Failed("forbidden", "only a person who is signed in can do this, not an API key", {});
+      const key = { id: newId(), of: "person-1", made: now(), expires: call.request["expires"], ...describedOf(call.request) };
+      state.keys.set(key.id, key);
+      return { key, secret: `vx_${newId()}` };
+    },
+    "Access.ListKeys": ({ request }) => ({ keys: listOf(state.keys, request) }),
+    "Access.RevokeKey": ({ request }) => {
+      if (!state.keys.delete(request["key"])) throw new Failed("missing", "no such API key", { key: request["key"] });
+      return { revoked: request["key"] };
+    },
+    "Access.Approve": () => ({ approved: "person-1" }),
+    "Access.SignOut": () => ({ signed_out: "person-1" }),
+
+    "GuestService.Get": ({ request }) => {
+      if (request["service"] !== "metrics") throw new Failed("missing", "the configuration has no such guest service", { service: request["service"] });
+      return { name: "metrics", image: "registry.virtax.example/metrics:1", command: ["/metrics"], hooks: ["HOOK_BEFORE_CAPTURE", "HOOK_AFTER_START_FROM_POINT"], keeps: "/var/lib/metrics" };
+    },
+    "GuestService.List": () => ({ guest_services: [{ name: "metrics", image: "registry.virtax.example/metrics:1", command: ["/metrics"], hooks: [] }] }),
+    "HostService.Get": ({ request }) => {
+      if (request["service"] !== "metadata") throw new Failed("missing", "the configuration has no such host service", { service: request["service"] });
+      return { name: "metadata", at: "169.254.169.254", image: "registry.virtax.example/metadata:1", command: [], args: [], config: JSON.stringify({ region: "eu" }), variables: { MODE: { text: "strict" } } };
+    },
+    "HostService.List": () => ({ host_services: [] }),
+  };
+
+  const server = await fake(handlers);
+  return {
+    server,
+    state,
+    async close() {
+      state.listeners.clear();
+      await server.close();
+    },
+  };
+}
+
+function range_(from: number, to: number): number[] {
+  return Array.from({ length: to - from + 1 }, (_, index) => from + index);
+}
+
+function entryOf(path: string, entry: W): W {
+  return {
+    name: encoder.encode(path.slice(path.lastIndexOf("/") + 1)),
+    path: encoder.encode(path),
+    type: entry["type"],
+    target: entry["type"],
+    size: entry["bytes"]?.byteLength ?? 4096,
+    mode: entry["mode"] ?? 0o644,
+    modified: entry["modified"] ?? now(),
+    uid: 1000,
+    gid: 1000,
+  };
+}

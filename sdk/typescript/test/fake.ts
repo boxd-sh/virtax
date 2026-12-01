@@ -120,12 +120,12 @@ export async function fake(handlers: Handlers, at: { address?: string; port?: nu
       } else {
         implementation[method] = async (call: any) => {
           record(call, call.request);
-          if (!handler) return call.destroy(unimplemented(name));
+          if (!handler) return call.emit("error", unimplemented(name));
           try {
             await handler(call);
-            call.end();
+            if (!call.writableEnded) call.end();
           } catch (error) {
-            call.destroy(asStatus(error));
+            call.emit("error", asStatus(error));
           }
         };
       }

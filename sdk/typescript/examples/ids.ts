@@ -13,4 +13,6 @@ export async function byId(client: Client): Promise<void> {
   await client.machine.get("dsk_a91xz");
 }
 
-declare function readSetting(name: string): string;
+function readSetting(name: string): string {
+  return process.env[name] ?? "";
+}
