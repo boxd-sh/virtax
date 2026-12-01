@@ -193,15 +193,19 @@ impl Vm {
                     net.name, net.address
                 )
             })?;
-            let device =
-                virtio::net::Net::new(virtio::net::mac(address), tap.as_str(), usize::from(cpus))
-                    .with_context(|| {
-                    format!(
-                        "cannot open the tap {} for the net {}",
-                        tap.as_str(),
-                        net.name
-                    )
-                })?;
+            let device = virtio::net::Net::new(
+                virtio::net::mac(address),
+                tap.largest.bytes(),
+                tap.tap.as_str(),
+                usize::from(cpus),
+            )
+            .with_context(|| {
+                format!(
+                    "cannot open the tap {} for the net {}",
+                    tap.tap.as_str(),
+                    net.name
+                )
+            })?;
             add(
                 Label {
                     kind: saved::Kind::Net,

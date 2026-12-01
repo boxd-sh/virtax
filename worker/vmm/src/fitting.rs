@@ -20,6 +20,36 @@ impl From<String> for TapName {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Largest(u16);
+
+impl Largest {
+    pub const USUAL: Self = Self(1500);
+    const LEAST: u16 = 68;
+
+    pub fn bytes(self) -> u16 {
+        self.0
+    }
+}
+
+impl TryFrom<u32> for Largest {
+    type Error = Unreadable;
+
+    fn try_from(bytes: u32) -> Result<Self, Unreadable> {
+        u16::try_from(bytes)
+            .ok()
+            .filter(|bytes| *bytes >= Self::LEAST)
+            .map(Self)
+            .ok_or(Unreadable::Largest(bytes))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tap {
+    pub tap: TapName,
+    pub largest: Largest,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Boot {
     Kernel {
@@ -44,7 +74,7 @@ impl Boot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fittings {
     pub boot: Boot,
-    pub taps: BTreeMap<NetName, TapName>,
+    pub taps: BTreeMap<NetName, Tap>,
     pub memory: Option<MemoryName>,
     pub files: BTreeMap<BlockName, HostFile>,
     pub state: Option<Saved>,
@@ -65,6 +95,8 @@ pub enum Unreadable {
     NoBoot,
     #[error(transparent)]
     Memory(#[from] virtax_host_module::BadName),
+    #[error("a net carries packets of 68 to 65535 bytes, not {0}")]
+    Largest(u32),
 }
 
 impl TryFrom<proto::Fittings> for Fittings {
@@ -86,8 +118,17 @@ impl TryFrom<proto::Fittings> for Fittings {
             taps: fittings
                 .taps
                 .into_iter()
-                .map(|tap| (NetName::from(tap.net), TapName(tap.tap)))
-                .collect(),
+                .map(|tap| {
+                    let largest = tap.largest.map_or(Ok(Largest::USUAL), Largest::try_from)?;
+                    Ok((
+                        NetName::from(tap.net),
+                        Tap {
+                            tap: TapName(tap.tap),
+                            largest,
+                        },
+                    ))
+                })
+                .collect::<Result<_, Unreadable>>()?,
             memory: fittings.memory.map(MemoryName::try_from).transpose()?,
             files: fittings
                 .files
@@ -122,5 +163,48 @@ impl Fittings {
             return Err(Mismatch::WrongFittings(WrongFittings));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tap(largest: Option<u32>) -> proto::Fittings {
+        proto::Fittings {
+            boot: Some(proto::fittings::Boot::Kernel(proto::KernelBoot {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                initramfs: None,
+            })),
+            taps: vec![proto::Tap {
+                net: "eth0".into(),
+                tap: "tap0".into(),
+                largest,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn largest(fittings: proto::Fittings) -> Result<Largest, Unreadable> {
+        Fittings::try_from(fittings).map(|fittings| fittings.taps[&NetName::from("eth0")].largest)
+    }
+
+    #[test]
+    fn a_net_carries_1500_bytes_unless_told() {
+        assert_eq!(largest(tap(None)).ok(), Some(Largest::USUAL));
+        assert_eq!(
+            largest(tap(Some(9000))).ok().map(Largest::bytes),
+            Some(9000)
+        );
+    }
+
+    #[test]
+    fn a_largest_packet_out_of_range_is_refused() {
+        for bytes in [0, 67, 65536] {
+            assert!(
+                matches!(largest(tap(Some(bytes))), Err(Unreadable::Largest(got)) if got == bytes)
+            );
+        }
     }
 }

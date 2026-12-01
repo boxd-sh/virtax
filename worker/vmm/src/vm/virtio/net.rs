@@ -18,6 +18,7 @@ use super::{
 const QUEUE_SIZE: u16 = 256;
 const CSUM: u64 = 1 << 0;
 const GUEST_CSUM: u64 = 1 << 1;
+const MTU: u64 = 1 << 3;
 const MAC: u64 = 1 << 5;
 const GUEST_TSO4: u64 = 1 << 7;
 const GUEST_TSO6: u64 = 1 << 8;
@@ -52,6 +53,7 @@ type Device = Vhost<Arc<GuestMemoryMmap>>;
 
 pub struct Net {
     mac: Mac,
+    largest: u16,
     taps: Queues,
     pairs: Vec<Pair>,
     idle: Vec<Device>,
@@ -59,9 +61,10 @@ pub struct Net {
 }
 
 impl Net {
-    pub fn new(mac: Mac, tap: &str, pairs: usize) -> std::io::Result<Self> {
+    pub fn new(mac: Mac, largest: u16, tap: &str, pairs: usize) -> std::io::Result<Self> {
         Ok(Self {
             mac,
+            largest,
             taps: Queues::open(tap, pairs.max(1))?,
             pairs: Vec::new(),
             idle: Vec::new(),
@@ -142,6 +145,7 @@ impl Backend for Net {
             | CSUM
             | GUEST_CSUM
             | MAC
+            | MTU
             | GUEST_TSO4
             | GUEST_TSO6
             | GUEST_ECN
@@ -164,6 +168,7 @@ impl Backend for Net {
         let mut config = [0u8; 12];
         config[0..6].copy_from_slice(&self.mac);
         config[8..10].copy_from_slice(&self.pairs().to_le_bytes());
+        config[10..12].copy_from_slice(&self.largest.to_le_bytes());
         for (index, byte) in data.iter_mut().enumerate() {
             *byte = usize::try_from(offset)
                 .ok()

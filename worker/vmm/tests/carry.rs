@@ -303,7 +303,15 @@ async fn a_machine_saved_while_paused_carries_on_from_its_state() {
         },
         taps: network
             .iter()
-            .map(|(tap, _)| (NetName::from("eth0"), fitting::TapName::from(tap.clone())))
+            .map(|(tap, _)| {
+                (
+                    NetName::from("eth0"),
+                    fitting::Tap {
+                        tap: fitting::TapName::from(tap.clone()),
+                        largest: fitting::Largest::USUAL,
+                    },
+                )
+            })
             .collect(),
         memory: None,
         files: Default::default(),
