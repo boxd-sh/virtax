@@ -21,6 +21,7 @@ fn state(address: &str) -> String {
         records = [
             {{ name = "app.example.test", kind = "a", values = ["{address}"], ttl = 60 }},
             {{ name = "www.example.test", kind = "cname", values = ["app.example.test"], ttl = 60 }},
+            {{ name = "*.preview.example.test", kind = "a", values = ["198.51.100.20"], ttl = 60 }},
         ]
         "#
     )
@@ -141,6 +142,16 @@ async fn answers_for_its_zones_over_udp_and_tcp_and_follows_the_state() {
         .map(|record| record.record_type())
         .collect();
     assert_eq!(kinds, vec![RecordType::CNAME, RecordType::A]);
+
+    let wild = over_udp(at, "branch.preview.example.test.", RecordType::A)
+        .await
+        .unwrap();
+    assert_eq!(wild.answers.len(), 1);
+    assert_eq!(
+        wild.answers[0].name.to_string(),
+        "branch.preview.example.test."
+    );
+    assert_eq!(wild.answers[0].data.to_string(), "198.51.100.20");
 
     let missing = over_tcp(at, "nothing.example.test.", RecordType::A).await;
     assert_eq!(missing.metadata.response_code, ResponseCode::NXDomain);

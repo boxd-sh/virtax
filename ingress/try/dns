@@ -85,6 +85,7 @@ records = [
     { name = "app.try.example", kind = "a", values = ["$1"], ttl = 60 },
     { name = "app.try.example", kind = "aaaa", values = ["2001:db8::10"], ttl = 60 },
     { name = "www.try.example", kind = "cname", values = ["app.try.example"], ttl = 60 },
+    { name = "*.preview.try.example", kind = "a", values = ["192.0.2.20"], ttl = 60 },
     { name = "_acme-challenge.app.try.example", kind = "txt", values = ["proof-of-app"], ttl = 60 },
 ]
 EOF
@@ -129,6 +130,7 @@ ask try.example MX
 ask try.example CAA
 ask www.try.example CNAME
 ask www.try.example A
+ask branch-42.preview.try.example A
 ask try.example NS
 ask try.example SOA
 ask nothing.try.example A

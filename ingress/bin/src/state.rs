@@ -335,7 +335,7 @@ pub enum RecordKind {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DnsRecord {
-    pub name: DnsName,
+    pub name: HostName,
     pub kind: RecordKind,
     pub values: Vec<String>,
     pub ttl: u32,

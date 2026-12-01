@@ -6,7 +6,7 @@ use hickory_proto::rr::rdata::{A, AAAA, CNAME, MX, NS, SOA, TXT};
 use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType};
 use sha2::{Digest, Sha256};
 
-use crate::state::{DnsName, DnsRecord, RecordKind, View, Zone};
+use crate::state::{DnsName, DnsRecord, HostName, RecordKind, View, Zone};
 
 const REFRESH: i32 = 3600;
 const RETRY: i32 = 600;
@@ -25,8 +25,16 @@ pub struct Served {
     apex: LowerName,
     soa: Record,
     nodes: HashMap<LowerName, Node>,
+    wildcards: HashMap<LowerName, Node>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Owner {
+    Exact(LowerName),
+    Wildcard { under: LowerName },
+}
+
+#[derive(Clone)]
 pub enum Node {
     Alias {
         record: Box<Record>,
@@ -46,9 +54,9 @@ enum Unservable {
     #[error("{value:?} is not the value of a {kind:?} record")]
     Value { kind: RecordKind, value: String },
     #[error("{name} is not in the zone {zone}")]
-    Outside { name: DnsName, zone: DnsName },
+    Outside { name: HostName, zone: DnsName },
     #[error("{name} has no values")]
-    Empty { name: DnsName },
+    Empty { name: HostName },
 }
 
 impl Authority {
@@ -95,7 +103,7 @@ impl Served {
                 NEGATIVE_TTL,
             )),
         );
-        let mut found: HashMap<LowerName, Vec<Record>> = HashMap::new();
+        let mut found: HashMap<Owner, Vec<Record>> = HashMap::new();
         let mut at_apex = vec![soa.clone()];
         for server in &zone.name_servers {
             at_apex.push(Record::from_rdata(
@@ -104,42 +112,79 @@ impl Served {
                 RData::NS(NS(fqdn(server)?)),
             ));
         }
-        found.insert(apex.clone(), at_apex);
+        found.insert(Owner::Exact(apex.clone()), at_apex);
         for record in &zone.records {
             match records(zone, record) {
-                Ok((name, served)) => found
-                    .entry(LowerName::new(&name))
-                    .or_default()
-                    .extend(served),
+                Ok((owner, served)) => found.entry(owner).or_default().extend(served),
                 Err(error) => {
                     tracing::warn!(zone = %zone.id, error = %error, "not answering with a record");
                 }
             }
         }
-        let mut nodes: HashMap<LowerName, Node> = found
-            .into_iter()
-            .map(|(name, records)| {
-                let node = node(&name, &apex, records);
-                (name, node)
-            })
-            .collect();
-        let names: Vec<LowerName> = nodes.keys().cloned().collect();
-        for name in names {
-            let mut above = name.base_name();
-            while apex.zone_of(&above) && !nodes.contains_key(&above) {
-                nodes.insert(above.clone(), Node::Data(Vec::new()));
-                above = above.base_name();
+        let mut nodes = HashMap::new();
+        let mut wildcards = HashMap::new();
+        let mut above = Vec::new();
+        for (owner, records) in found {
+            match owner {
+                Owner::Exact(name) => {
+                    above.push(name.base_name());
+                    let node = node(&name, &apex, records);
+                    nodes.insert(name, node);
+                }
+                Owner::Wildcard { under } => {
+                    let node = node(&under, &apex, records);
+                    above.push(under.clone());
+                    wildcards.insert(under, node);
+                }
             }
         }
-        Ok(Self { apex, soa, nodes })
+        for mut name in above {
+            while apex.zone_of(&name) && !nodes.contains_key(&name) {
+                nodes.insert(name.clone(), Node::Data(Vec::new()));
+                name = name.base_name();
+            }
+        }
+        Ok(Self {
+            apex,
+            soa,
+            nodes,
+            wildcards,
+        })
     }
 
     pub fn soa(&self) -> &Record {
         &self.soa
     }
 
-    pub fn node(&self, name: &LowerName) -> Option<&Node> {
-        self.nodes.get(name)
+    pub fn node(&self, name: &LowerName) -> Option<Node> {
+        let exact = self.nodes.get(name);
+        match exact {
+            Some(Node::Data(records)) if records.is_empty() => {}
+            Some(node) => return Some(node.clone()),
+            None => {}
+        }
+        self.wildcards
+            .get(&name.base_name())
+            .map(|wildcard| wildcard.owned_by(name))
+            .or_else(|| exact.cloned())
+    }
+}
+
+impl Node {
+    fn owned_by(&self, name: &LowerName) -> Self {
+        let owner = Name::from(name);
+        let owned = |record: &Record| {
+            let mut record = record.clone();
+            record.name = owner.clone();
+            record
+        };
+        match self {
+            Self::Alias { record, target } => Self::Alias {
+                record: Box::new(owned(record)),
+                target: target.clone(),
+            },
+            Self::Data(records) => Self::Data(records.iter().map(owned).collect()),
+        }
     }
 }
 
@@ -170,14 +215,28 @@ fn node(name: &LowerName, apex: &LowerName, mut records: Vec<Record>) -> Node {
     }
 }
 
-fn records(zone: &Zone, record: &DnsRecord) -> Result<(Name, Vec<Record>), Unservable> {
-    if !record.name.is_within(&zone.domain) {
-        return Err(Unservable::Outside {
-            name: record.name.clone(),
-            zone: zone.domain.clone(),
-        });
-    }
-    let name = fqdn(&record.name)?;
+fn records(zone: &Zone, record: &DnsRecord) -> Result<(Owner, Vec<Record>), Unservable> {
+    let (owner, name) = match &record.name {
+        HostName::Exact(name) if name.is_within(&zone.domain) => {
+            let name = fqdn(name)?;
+            (Owner::Exact(LowerName::new(&name)), name)
+        }
+        HostName::Wildcard(under) if under.is_within(&zone.domain) => {
+            let name =
+                Name::from_ascii(format!("*.{under}.")).map_err(|source| Unservable::Name {
+                    name: record.name.to_string(),
+                    source,
+                })?;
+            let under = LowerName::new(&fqdn(under)?);
+            (Owner::Wildcard { under }, name)
+        }
+        HostName::Exact(_) | HostName::Wildcard(_) => {
+            return Err(Unservable::Outside {
+                name: record.name.clone(),
+                zone: zone.domain.clone(),
+            });
+        }
+    };
     let values: Vec<RData> = match record.kind {
         RecordKind::Cname => {
             if record.values.len() > 1 {
@@ -206,7 +265,7 @@ fn records(zone: &Zone, record: &DnsRecord) -> Result<(Name, Vec<Record>), Unser
         .into_iter()
         .map(|data| Record::from_rdata(name.clone(), record.ttl, data))
         .collect();
-    Ok((name, served))
+    Ok((owner, served))
 }
 
 fn rdata(kind: RecordKind, value: &str) -> Result<RData, Unservable> {
@@ -269,16 +328,20 @@ pub fn record_type(kind: RecordKind) -> RecordType {
 }
 
 fn serial(zone: &Zone) -> u32 {
-    let mut records: Vec<&DnsRecord> = zone.records.iter().collect();
-    records.sort_by(|one, other| {
+    let mut records: Vec<(String, &DnsRecord)> = zone
+        .records
+        .iter()
+        .map(|record| (record.name.to_string(), record))
+        .collect();
+    records.sort_by(|(one_name, one), (other_name, other)| {
         (
-            &one.name,
+            one_name,
             u16::from(record_type(one.kind)),
             &one.values,
             one.ttl,
         )
             .cmp(&(
-                &other.name,
+                other_name,
                 u16::from(record_type(other.kind)),
                 &other.values,
                 other.ttl,
@@ -291,9 +354,9 @@ fn serial(zone: &Zone) -> u32 {
         hash.update(server.as_str());
         hash.update([0]);
     }
-    for record in records {
+    for (name, record) in records {
         hash.update([1]);
-        hash.update(record.name.as_str());
+        hash.update(name.as_str());
         hash.update([0]);
         hash.update(u16::from(record_type(record.kind)).to_be_bytes());
         hash.update(record.ttl.to_be_bytes());

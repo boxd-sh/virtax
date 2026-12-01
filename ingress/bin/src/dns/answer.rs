@@ -40,19 +40,19 @@ pub fn answer(authority: &Authority, asked: &LowerName, kind: RecordType) -> Ans
                 break;
             }
             Some(Node::Alias { record, target }) => {
-                found.answers.push(Record::clone(record));
-                if kind == RecordType::CNAME || seen.contains(target) || seen.len() > CHAIN {
+                found.answers.push(*record);
+                if kind == RecordType::CNAME || seen.contains(&target) || seen.len() > CHAIN {
                     break;
                 }
-                let Some(next) = authority.zone(target) else {
+                let Some(next) = authority.zone(&target) else {
                     break;
                 };
                 seen.push(target.clone());
                 zone = next;
-                name = target.clone();
+                name = target;
             }
             Some(Node::Data(records)) => {
-                let chosen = chosen(records, kind);
+                let chosen = chosen(&records, kind);
                 match chosen.as_slice() {
                     [] => found.authorities.push(zone.soa().clone()),
                     _ => {
@@ -102,9 +102,8 @@ fn addresses(authority: &Authority, name: &LowerName) -> Vec<Record> {
         return Vec::new();
     };
     records
-        .iter()
+        .into_iter()
         .filter(|record| matches!(record.record_type(), RecordType::A | RecordType::AAAA))
-        .cloned()
         .collect()
 }
 
@@ -132,6 +131,10 @@ mod tests {
             { name = "gone.example.test", kind = "cname", values = ["nothing.example.test"], ttl = 60 },
             { name = "loop.example.test", kind = "cname", values = ["loop.example.test"], ttl = 60 },
             { name = "_acme-challenge.deep.example.test", kind = "txt", values = ["token-1", "token-2"], ttl = 60 },
+            { name = "*.preview.example.test", kind = "a", values = ["198.51.100.20"], ttl = 60 },
+            { name = "exact.preview.example.test", kind = "a", values = ["198.51.100.21"], ttl = 60 },
+            { name = "_acme-challenge.proven.preview.example.test", kind = "txt", values = ["token-3"], ttl = 60 },
+            { name = "*.alias.example.test", kind = "cname", values = ["app.example.test"], ttl = 60 },
         ]
 
         [[zones]]
@@ -316,5 +319,71 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn addresses(found: &Found) -> Vec<(String, String)> {
+        found
+            .answers
+            .iter()
+            .map(|record| (record.name.to_string(), record.data.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_wildcard_answers_for_names_one_level_under_it_with_none_of_their_own() {
+        let covered = found(ask("Any.preview.example.test.", RecordType::A));
+        assert_eq!(covered.code, ResponseCode::NoError);
+        assert_eq!(
+            addresses(&covered),
+            vec![(
+                "any.preview.example.test.".to_owned(),
+                "198.51.100.20".to_owned()
+            )]
+        );
+        let exact = found(ask("exact.preview.example.test.", RecordType::A));
+        assert_eq!(
+            addresses(&exact),
+            vec![(
+                "exact.preview.example.test.".to_owned(),
+                "198.51.100.21".to_owned()
+            )]
+        );
+        let proven = found(ask("proven.preview.example.test.", RecordType::A));
+        assert_eq!(
+            addresses(&proven),
+            vec![(
+                "proven.preview.example.test.".to_owned(),
+                "198.51.100.20".to_owned()
+            )]
+        );
+        let other = found(ask("any.preview.example.test.", RecordType::TXT));
+        assert_eq!(other.code, ResponseCode::NoError);
+        assert!(other.answers.is_empty());
+        assert_eq!(kinds(&other.authorities), vec![RecordType::SOA]);
+    }
+
+    #[test]
+    fn a_wildcard_covers_neither_its_own_name_nor_deeper_names() {
+        let deeper = found(ask("a.b.preview.example.test.", RecordType::A));
+        assert_eq!(deeper.code, ResponseCode::NXDomain);
+        let itself = found(ask("preview.example.test.", RecordType::A));
+        assert_eq!(itself.code, ResponseCode::NoError);
+        assert!(itself.answers.is_empty());
+    }
+
+    #[test]
+    fn a_wildcard_alias_is_followed() {
+        let aliased = found(ask("q.alias.example.test.", RecordType::A));
+        assert_eq!(
+            addresses(&aliased),
+            vec![
+                (
+                    "q.alias.example.test.".to_owned(),
+                    "app.example.test.".to_owned()
+                ),
+                ("app.example.test.".to_owned(), "198.51.100.3".to_owned()),
+                ("app.example.test.".to_owned(), "198.51.100.4".to_owned()),
+            ]
+        );
     }
 }
