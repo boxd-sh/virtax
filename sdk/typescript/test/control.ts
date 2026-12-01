@@ -284,6 +284,18 @@ export async function control(): Promise<Control> {
       member["membership"] = "MEMBERSHIP_SERVING";
       return member;
     },
+    "Cluster.Exclude": ({ request }) => {
+      const member = state.members.find((m: W) => m["node"]["worker"]?.["name"] === request["node"]);
+      if (!member) throw new Failed("invalid", "the node is not a worker", { node: request["node"] });
+      member["placement"] = "PLACEMENT_EXCLUDED";
+      return member;
+    },
+    "Cluster.Include": ({ request }) => {
+      const member = state.members.find((m: W) => m["node"]["worker"]?.["name"] === request["node"]);
+      if (!member) throw new Failed("invalid", "the node is not a worker", { node: request["node"] });
+      member["placement"] = "PLACEMENT_INCLUDED";
+      return member;
+    },
     "Cluster.Leave": ({ request }) => {
       const index = state.members.findIndex((m: W) => (m["node"]["worker"] ?? m["node"]["ingress"])["name"] === request["node"]);
       if (index < 0) throw new Failed("missing", "no such node", { node: request["node"] });
@@ -675,7 +687,7 @@ export async function control(): Promise<Control> {
     "Fs.Read": (call) => {
       const path = decoder.decode(call.request["path"]);
       const entry = files(machine(call.request["machine"])["id"]).get(path);
-      if (!entry) throw new Failed("missing", "nothing is at this path", { path: call.request["path"] });
+      if (!entry) throw new Failed("missing", "nothing is at this path", { path: decoder.decode(call.request["path"]) });
       call.write({ entry: entryOf(path, entry) });
       call.write({ bytes: entry["bytes"] });
       call.write({ end: { sent: entry["bytes"].byteLength } });
@@ -683,7 +695,7 @@ export async function control(): Promise<Control> {
     "Fs.Stat": ({ request }) => {
       const path = decoder.decode(request["path"]);
       const entry = files(machine(request["machine"])["id"]).get(path);
-      if (!entry) throw new Failed("missing", "nothing is at this path", { path: request["path"] });
+      if (!entry) throw new Failed("missing", "nothing is at this path", { path: decoder.decode(request["path"]) });
       return entryOf(path, entry);
     },
     "Fs.List": (call) => {
@@ -706,7 +718,7 @@ export async function control(): Promise<Control> {
       const all = files(machine(request["machine"])["id"]);
       const from = decoder.decode(request["from"]);
       const entry = all.get(from);
-      if (!entry) throw new Failed("missing", "nothing is at this path", { path: request["from"] });
+      if (!entry) throw new Failed("missing", "nothing is at this path", { path: decoder.decode(request["from"]) });
       all.delete(from);
       all.set(decoder.decode(request["to"]), entry);
       return entryOf(decoder.decode(request["to"]), entry);
@@ -786,6 +798,12 @@ export async function control(): Promise<Control> {
       g["keys"] = g["keys"].filter((key: W) => key["id"] !== request["key"]);
       return { revoked: request["key"] };
     },
+    "Gateway.Update": ({ request }) => redescribe(get("gateway", state.gateways, request["gateway"]), request),
+    "Gateway.Allow": ({ request }) => {
+      const g = get("gateway", state.gateways, request["gateway"]);
+      g["from"] = request["from"]?.["blocks"] ?? [];
+      return g;
+    },
     "Gateway.Remove": ({ request }) => {
       get("gateway", state.gateways, request["gateway"]);
       state.gateways.delete(request["gateway"]);
@@ -845,6 +863,13 @@ export async function control(): Promise<Control> {
       h["proxy_protocol"] = request["on"];
       return h;
     },
+    "Host.Update": ({ request }) => redescribe(get("host", state.hosts, request["host"]), request),
+    "Host.Certify": ({ request }) => {
+      const h = get("host", state.hosts, request["host"]);
+      const choice: W = request["certificate"];
+      h["certificate"] = choice["choice"] === "certificate" ? get("certificate", state.certificates, choice["certificate"])["id"] : certificateFor([h["hostname"]], choice["issuer"], {})["id"];
+      return h;
+    },
     "Host.Remove": ({ request }) => {
       get("host", state.hosts, request["host"]);
       state.hosts.delete(request["host"]);
@@ -867,6 +892,14 @@ export async function control(): Promise<Control> {
       z["records"].push({ name: request["name"], kind: request["kind"], values: request["values"], ttl: request["ttl"], by: "BY_CALLER" });
       return z;
     },
+    "Zone.Unset": ({ request }) => {
+      const z = get("zone", state.zones, request["zone"]);
+      const before = z["records"].length;
+      z["records"] = z["records"].filter((r: W) => !(r["name"] === request["name"] && r["kind"] === request["kind"]));
+      if (z["records"].length === before) throw new Failed("missing", "the zone has no such record", { name: request["name"], kind: request["kind"] });
+      return z;
+    },
+    "Zone.Update": ({ request }) => redescribe(get("zone", state.zones, request["zone"]), request),
     "Zone.Remove": ({ request }) => {
       get("zone", state.zones, request["zone"]);
       state.zones.delete(request["zone"]);
@@ -924,6 +957,7 @@ export async function control(): Promise<Control> {
       if (!state.keys.delete(request["key"])) throw new Failed("missing", "no such API key", { key: request["key"] });
       return { revoked: request["key"] };
     },
+    "Access.UpdateKey": ({ request }) => redescribe(get("key", state.keys, request["key"]), request),
     "Access.Approve": () => ({ approved: "person-1" }),
     "Access.SignOut": () => ({ signed_out: "person-1" }),
 
