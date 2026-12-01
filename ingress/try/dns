@@ -1,0 +1,151 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+host=ctl-0
+place=/var/tmp/virtax-ingress/dns
+device=virtax-ingress0
+listener=198.51.100.8
+listen=127.0.77.3
+control=127.0.77.250
+
+say() {
+    printf '\n== %s\n' "$*"
+}
+
+remote() {
+    ssh "$host" "$@"
+}
+
+ask() {
+    printf '$ dig @%s %s\n' "$listener" "$*"
+    remote dig "@$listener" +norec +noall +comments +answer +authority "$@" \
+        | grep -E 'status:|^;; flags:|^[^;[:space:]]' || true
+}
+
+cleanup() {
+    say "cleaning up on $host"
+    remote bash -s -- "$place" "$device" "$listener" <<'EOF' || true
+set -u
+place=$1 device=$2 listener=$3
+if [ -s "$place/ingress.pid" ]; then
+    pid=$(cat "$place/ingress.pid")
+    sudo kill "$pid" 2>/dev/null
+    for _ in $(seq 50); do
+        sudo kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    sudo kill -9 "$pid" 2>/dev/null
+fi
+if ip link show "$device" >/dev/null 2>&1; then
+    sudo ip addr del "$listener/32" dev "$device" 2>/dev/null
+    if [ -z "$(ip -o -4 addr show dev "$device")" ] \
+        && [ -z "$(ip -o -6 addr show dev "$device" scope global)" ]; then
+        sudo ip link del "$device"
+    fi
+fi
+sudo rm -rf "$place"
+echo "removed the ingress node, $listener and $place"
+EOF
+    rm -rf "$scratch"
+}
+
+say "building virtax-ingress"
+cargo build --release -p virtax-ingress
+
+scratch=$(mktemp -d)
+trap cleanup EXIT
+
+cat >"$scratch/config.toml" <<EOF
+[common]
+controls = [{ name = "ctl-0", at = "$control" }]
+kek = "kek"
+node_key = "node key"
+ranges = [{ name = "try-dns", use = "hosts", blocks = ["$listener/32"] }]
+
+[own]
+name = "ingress-try-dns"
+at = "$listen"
+listen = "$listen"
+addresses = ["$listener"]
+dns = { address = "$listener", name = "ns1.try.example" }
+EOF
+
+state() {
+    cat <<EOF
+[[zones]]
+id = "try"
+domain = "try.example"
+name-servers = ["ns1.try.example", "ns2.try.example"]
+records = [
+    { name = "ns1.try.example", kind = "a", values = ["$listener"], ttl = 300 },
+    { name = "try.example", kind = "mx", values = ["10 mail.try.example"], ttl = 300 },
+    { name = "try.example", kind = "caa", values = ['0 issue "letsencrypt.org"'], ttl = 300 },
+    { name = "mail.try.example", kind = "a", values = ["192.0.2.25"], ttl = 300 },
+    { name = "app.try.example", kind = "a", values = ["$1"], ttl = 60 },
+    { name = "app.try.example", kind = "aaaa", values = ["2001:db8::10"], ttl = 60 },
+    { name = "www.try.example", kind = "cname", values = ["app.try.example"], ttl = 60 },
+    { name = "_acme-challenge.app.try.example", kind = "txt", values = ["proof-of-app"], ttl = 60 },
+]
+EOF
+}
+state 192.0.2.10 >"$scratch/state.toml"
+
+say "copying the ingress node to $host:$place"
+remote "mkdir -p $place"
+scp -q target/release/virtax-ingress "$scratch/config.toml" "$scratch/state.toml" "$host:$place/"
+
+say "preparing $host"
+remote bash -s -- "$device" "$listener" <<'EOF'
+set -euo pipefail
+device=$1 listener=$2
+if ! command -v dig >/dev/null; then
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq bind9-dnsutils >/dev/null
+fi
+if ! ip link show "$device" >/dev/null 2>&1; then
+    sudo ip link add "$device" type dummy
+fi
+sudo ip link set "$device" up
+if ! ip -o addr show dev "$device" | grep -q " $listener/32 "; then
+    sudo ip addr add "$listener/32" dev "$device"
+fi
+ip -br addr show dev "$device"
+EOF
+
+say "starting the ingress node on $host"
+remote "cd $place && sudo sh -c 'VIRTAX_LOG=info nohup ./virtax-ingress --config config.toml --state state.toml >ingress.log 2>&1 & echo \$! >ingress.pid'"
+for _ in $(seq 50); do
+    if remote dig "@$listener" +norec +short +time=1 +tries=1 app.try.example A 2>/dev/null | grep -q .; then
+        break
+    fi
+    sleep 0.2
+done
+
+say "answers"
+ask app.try.example A
+ask app.try.example AAAA
+ask _acme-challenge.app.try.example TXT
+ask try.example MX
+ask try.example CAA
+ask www.try.example CNAME
+ask www.try.example A
+ask try.example NS
+ask try.example SOA
+ask nothing.try.example A
+ask app.try.example TXT
+ask example.com A
+ask +tcp app.try.example A
+
+say "changing app.try.example to 192.0.2.11 in the state"
+state 192.0.2.11 | remote "cat >$place/state.new && mv $place/state.new $place/state.toml"
+for _ in $(seq 50); do
+    if [ "$(remote dig "@$listener" +norec +short app.try.example A)" = 192.0.2.11 ]; then
+        break
+    fi
+    sleep 0.2
+done
+ask app.try.example A
+ask try.example SOA
+
+say "the ingress node's log"
+remote "cat $place/ingress.log"
