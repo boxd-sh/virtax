@@ -41,7 +41,7 @@ export function HostServiceSheet({ name }: { name: ServiceName }) {
     <Sheet title={name} id={<CopyText value={name} />} close={close}>
       <div className="flex flex-col gap-xl">
         <Callout tone="note" title="Set in the configuration">
-          Host services are set in the cluster's configuration and are only read here. Every worker runs its own copy, which the machines on that worker reach at its address.
+          Host services are set in the cluster's configuration and are read-only here. Every worker runs its own copy, which the machines on that worker reach at the worker's address.
         </Callout>
         {service.state === "failed" ? (
           <Problem of={service.failure} />

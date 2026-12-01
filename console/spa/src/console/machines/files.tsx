@@ -106,8 +106,8 @@ export function Files({ machine, path }: { machine: Placed; path?: string }) {
 
   if (machine.phase !== "running") {
     return (
-      <Callout tone="note" title="Files can be seen while the machine runs">
-        {`This machine is ${machine.phase}. Its files are on its disks, which keep them; start it, resume it or wake it to see them here.`}
+      <Callout tone="note" title="Files are only available while the machine is running">
+        {`This machine is ${machine.phase}. Its files are kept on its disks; start, resume or wake it to browse them here.`}
       </Callout>
     );
   }
@@ -137,7 +137,7 @@ export function Files({ machine, path }: { machine: Placed; path?: string }) {
     },
     asks: (count) => ({
       title: `Remove ${counted(count, "entry", "entries")} from ${name}?`,
-      says: "Each file or symlink is removed, and each directory with everything in it. A symlink is removed, never what it points to. Nothing inside a machine can be brought back once it is removed.",
+      says: "Files and symlinks are removed, and directories are removed with everything in them. Removing a symlink does not affect what it points to. Anything removed inside a machine cannot be recovered.",
       confirm: `Remove ${counted(count, "entry", "entries")}`,
       typed: `${count}`,
     }),
@@ -157,7 +157,7 @@ export function Files({ machine, path }: { machine: Placed; path?: string }) {
           ))}
         </div>
         <div className="flex shrink-0 items-center gap-s">
-          <Button size="small" does={() => into(tidied(joined(here, "..")))} off={here === "/" && "This is the top of the file system"}>
+          <Button size="small" does={() => into(tidied(joined(here, "..")))} off={here === "/" && "You are at the top of the file system"}>
             Up
           </Button>
           <Button size="small" does={refresh}>
@@ -171,7 +171,7 @@ export function Files({ machine, path }: { machine: Placed; path?: string }) {
           </Button>
         </div>
       </div>
-      <p className="text-body text-muted">{`What ${name}'s user sees: the same files its command reads and writes. Directories open in place; anything else opens in a sheet.`}</p>
+      <p className="text-body text-muted">{`The files as ${name}'s user sees them: the same files its command reads and writes. Directories open in place; files open in a sheet.`}</p>
       <DataTable<Entry>
         rows={entries}
         noun={["entry", "entries"]}
@@ -213,7 +213,7 @@ export function Files({ machine, path }: { machine: Placed; path?: string }) {
         select={setSelected}
         empty={{
           title: "This directory is empty",
-          says: "Nothing is in it yet. Write a file here from your computer, or make a directory.",
+          says: "Write a file here from your computer, or make a directory.",
           first: { label: "Write a file here", does: writeHere },
         }}
         again={refresh}

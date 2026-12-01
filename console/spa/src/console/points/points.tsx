@@ -41,7 +41,7 @@ export function Points({ place }: { place: Extract<Place, { at: "points" }> }) {
       <PageHeading
         title="Points"
         count={points.state === "ready" ? points.value.points.length : undefined}
-        says="A point is a machine at one instant: its memory and all its disks of the same moment. New machines carry on from it."
+        says="A point records a machine at a single moment: its memory and all its disks, captured together. New machines can start from it."
       />
       <Behind since={points.behind} />
       <DataTable<Point>
@@ -89,7 +89,7 @@ export function Points({ place }: { place: Extract<Place, { at: "points" }> }) {
         narrowed={of !== undefined}
         empty={{
           title: "No points yet",
-          says: "A point is captured of a running, paused or hibernated machine, from the machine's sheet: in an instant its memory and its disks are marked together, and nothing is copied. A new machine can carry on from a point where the machine left off, as many times as you like.",
+          says: "Capture a point from the sheet of a running, paused or hibernated machine. Its memory and disks are recorded together in an instant, without copying any data. New machines can start from the point where the original left off, as many times as you like.",
           first: { label: "Go to machines", does: () => go({ at: "machines" }) },
         }}
         again={points.again}

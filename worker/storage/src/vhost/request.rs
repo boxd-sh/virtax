@@ -126,6 +126,34 @@ pub struct Answer {
     pub written: u32,
 }
 
+/// Whether a request may wait for room, and whether it is a flush.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    Goes,
+    Changes { flush: bool },
+}
+
+/// Reads what a request asks for: one that changes the disk, a flush among
+/// them, may wait for room; a read never does.
+pub fn order(memory: &GuestMemoryMmap, descriptors: &[Descriptor]) -> Order {
+    let readable = Runs(
+        descriptors
+            .iter()
+            .filter(|descriptor| !descriptor.is_write_only())
+            .map(|descriptor| Run {
+                at: descriptor.addr().0,
+                len: u64::from(descriptor.len()),
+            })
+            .collect(),
+    );
+    let (header, _) = readable.split_at(HEADER);
+    match read_header(memory, &header) {
+        Ok((Kind::Out | Kind::WriteZeroes | Kind::Discard, _)) => Order::Changes { flush: false },
+        Ok((Kind::Flush, _)) => Order::Changes { flush: true },
+        _ => Order::Goes,
+    }
+}
+
 pub fn handle<B: Block>(
     memory: &GuestMemoryMmap,
     disk: &B,

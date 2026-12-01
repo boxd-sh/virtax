@@ -3,6 +3,7 @@ mod config;
 mod console;
 mod control;
 mod dns;
+mod ending;
 mod inside;
 mod link;
 mod maker;
@@ -345,6 +346,10 @@ impl From<Want> for Request {
 #[tokio::main]
 async fn main() -> ExitCode {
     virtax_program::logs();
+    if let Err(error) = ending::within(ending::STOPPING_AT_MOST) {
+        tracing::error!("listening for the signals to stop: {error}");
+        return ExitCode::FAILURE;
+    }
     tracing::debug!(go = %virtax_images::go_version(), "image converter linked in");
     let flags = Flags::parse();
     let ran = match (flags.started, flags.node) {

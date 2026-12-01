@@ -35,7 +35,7 @@ export function Networks({ place }: { place: Extract<Place, { at: "networks" }> 
       <PageHeading
         title="Networks"
         count={networks.state === "ready" ? networks.value.networks.length : undefined}
-        says="Machines with nets on the same network reach each other; nothing on another network reaches them."
+        says="Machines with nets on the same network can reach each other. Machines on other networks cannot reach them."
         actions={
           <Button emphasis="primary" does={() => go({ ...place, open: "new" })}>
             New network
@@ -71,7 +71,7 @@ export function Networks({ place }: { place: Extract<Place, { at: "networks" }> 
         seen={seen(networks.state === "ready" ? networks.value.networks : [])}
         empty={{
           title: "No networks yet",
-          says: "A network joins machines: each machine's net on it has an address of its own, and machines on one network reach each other while nothing on another network does. What they send to the outside leaves through their worker.",
+          says: "A network connects machines. Each machine joins it with a net that has its own address. Machines on the same network can reach each other, and machines on other networks cannot. Traffic to the outside leaves through each machine's worker.",
           first: { label: "New network", does: () => go({ ...place, open: "new" }) },
         }}
         again={networks.again}

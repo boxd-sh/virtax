@@ -63,7 +63,7 @@ export function Nodes({ place }: { place: Here }) {
     <div className="flex flex-col">
       <PageHeading
         title="Nodes"
-        says="The computers the cluster is made of. Control nodes vote and keep the cluster's state; workers run the machines; ingress nodes are where the outside reaches them."
+        says="The computers that make up the cluster. Control nodes vote and keep the cluster's state, workers run the machines, and ingress nodes receive traffic from outside."
         actions={
           <Button emphasis="primary" does={() => go({ at: "nodes", open: "new", narrowed: place.narrowed })}>
             Add a node
@@ -72,7 +72,7 @@ export function Nodes({ place }: { place: Here }) {
       />
       <Behind since={nodes.behind} />
       <div className="flex flex-col gap-xl">
-        <Section title="Control nodes" says="Set in the cluster's configuration; the list does not change while the cluster runs. One of them leads: it orders every change.">
+        <Section title="Control nodes" says="Named in the cluster's configuration; this list does not change while the cluster runs. One of them is the leader and orders every change.">
           <div className="flex flex-col gap-m">
             <DataTable<Control>
               rows={nodes.state === "ready" ? { ...nodes, value: nodes.value.controls } : nodes}
@@ -85,7 +85,7 @@ export function Nodes({ place }: { place: Here }) {
               ]}
               order={controlOrder}
               sort={setControlOrder}
-              empty={{ title: "No control nodes", says: "Every cluster has control nodes, named in its configuration. If none show, this node's copy of the cluster's state is not readable yet." }}
+              empty={{ title: "No control nodes", says: "Every cluster has control nodes, named in its configuration. If none are shown, this node cannot read the cluster's state yet." }}
               again={nodes.again}
             />
             {nodes.state === "ready" && !leader && (
@@ -165,7 +165,7 @@ export function Nodes({ place }: { place: Here }) {
               narrowed={words !== "" || kind !== undefined || health !== undefined || membership !== undefined}
               empty={{
                 title: "No workers or ingress nodes yet",
-                says: "A worker runs machines and an ingress node lets the outside reach them. A node joins once it is set up with the cluster's configuration; add it here, by its name and the address the control nodes reach it at.",
+                says: "A worker runs machines, and an ingress node lets traffic from outside reach them. Once a node is set up with the cluster's configuration, add it here with its name and the address at which the control nodes can reach it.",
                 first: { label: "Add a node", does: () => go({ at: "nodes", open: "new", narrowed: place.narrowed }) },
               }}
               again={nodes.again}

@@ -8,7 +8,7 @@ type Ending = NonNullable<Run["whenItEnds"]>;
 
 export function RunFields({ run, set, image }: { run: Run; set: (next: Run) => void; image?: Disk["says"] }) {
   return (
-    <Section title="What it runs" says="Whatever you leave out comes from the image.">
+    <Section title="What it runs" says="Anything you leave out is taken from the image.">
       <div className="flex flex-col gap-l">
         <ListField
           label="Command"
@@ -16,7 +16,7 @@ export function RunFields({ run, set, image }: { run: Run; set: (next: Run) => v
           set={(command) => set({ ...run, command: command.length > 0 ? command : undefined })}
           add="Add a word"
           example={image ? image.command.join(" ") : undefined}
-          hint={image ? `The image runs ${image.command.join(" ")}.` : "One word to a field, the program first."}
+          hint={image ? `The image runs ${image.command.join(" ")}.` : "One word per field, starting with the program."}
           optional
           mono
         />

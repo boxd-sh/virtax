@@ -35,7 +35,7 @@ function PortsField({ holds, set }: { holds: Rule["ports"]; set: (ports: Rule["p
       }}
       add="Add a port or a span"
       example="443 or 8000-8100"
-      hint="Every port when there are none."
+      hint="Leave empty to match every port."
       optional
       mono
     />
@@ -52,9 +52,9 @@ export function EgressField({ holds, set }: { holds: Egress | undefined; set: (n
         label="May send to the outside"
         shape="cards"
         options={[
-          { value: "everything", label: "Everything", says: "Anything may leave through this net." },
-          { value: "nothing", label: "Nothing", says: "Nothing leaves for the outside; machines on the same network still reach each other." },
-          { value: "rules", label: "By rules", says: "Rules are tried in order and the first that matches decides; what none matches may leave." },
+          { value: "everything", label: "Everything", says: "All traffic may leave through this net." },
+          { value: "nothing", label: "Nothing", says: "No traffic leaves for the outside. Machines on the same network can still reach each other." },
+          { value: "rules", label: "By rules", says: "Rules are checked in order, and the first match decides. Traffic that matches no rule may leave." },
         ]}
         chosen={way}
         choose={(next) => set(next === "nothing" ? false : next === "rules" ? rules : true)}
@@ -78,7 +78,7 @@ export function EgressField({ holds, set }: { holds: Egress | undefined; set: (n
                 holds={rule.to}
                 set={(to) => change(at, { ...rule, to: to as AddressBlock })}
                 example="203.0.113.0/24"
-                hint="Outside addresses, as an address and a prefix length."
+                hint="Outside addresses, written as an address and a prefix length, such as 203.0.113.0/24."
                 mono
                 className="min-w-[200px] flex-1"
               />

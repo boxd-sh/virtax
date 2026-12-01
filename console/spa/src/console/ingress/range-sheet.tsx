@@ -84,7 +84,7 @@ export function RangeSheet({ name }: { name: RangeName }) {
             }}
           />
         </Section>
-        <Section title="Who holds each address" says="An ingress node takes in what arrives for the addresses its configuration names. An address no node holds takes in nothing.">
+        <Section title="Who holds each address" says="An ingress node accepts traffic for the addresses its configuration names. An address that no node holds receives nothing.">
           <DataTable<Holding>
             rows={holdings ? { state: "ready", value: holdings } : { state: "waiting" }}
             noun={["address", "addresses"]}
@@ -107,7 +107,7 @@ export function RangeSheet({ name }: { name: RangeName }) {
             ]}
             order={order}
             sort={setOrder}
-            empty={{ title: "No addresses", says: "The range's blocks hold no addresses." }}
+            empty={{ title: "No addresses", says: "This range's blocks contain no addresses." }}
             again={range.again}
           />
         </Section>

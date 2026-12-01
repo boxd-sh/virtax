@@ -10,7 +10,7 @@ import { bytes, joined, readable } from "./file-words";
 import { useHome } from "./files";
 
 export function octal(typed: string, field: string): number | Failure {
-  return /^[0-7]{1,4}$/.test(typed.trim()) ? parseInt(typed.trim(), 8) : fail("invalid", "permissions are written in octal, such as 0755", { field });
+  return /^[0-7]{1,4}$/.test(typed.trim()) ? parseInt(typed.trim(), 8) : fail("invalid", "permissions must be in octal, such as 0755", { field });
 }
 
 export function MakeDirectory({ machine, where, back }: { machine: Placed; where?: string; back: () => void }) {
@@ -35,8 +35,8 @@ export function MakeDirectory({ machine, where, back }: { machine: Placed; where
         cancel={back}
         failure={failure}
       >
-        <TextField label="Name" holds={name} set={setName} example="data" hint="A path with slashes makes every directory missing on the way." mono />
-        <TextField label="Permissions" holds={mode} set={setMode} example="0755" hint="In octal; 0755 unless you say." optional mono />
+        <TextField label="Name" holds={name} set={setName} example="data" hint="If you type a path, any missing directories along it are made too." mono />
+        <TextField label="Permissions" holds={mode} set={setMode} example="0755" hint="In octal. Defaults to 0755." optional mono />
       </Form>
     </Sheet>
   );

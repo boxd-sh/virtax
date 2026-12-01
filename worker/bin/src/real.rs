@@ -121,6 +121,8 @@ fn usage_request(
             memory_in_use: usage.memory_in_use,
             memory_reclaimable: usage.memory_reclaimable,
             overcommit: Some(overcommit.proto()),
+            memory_put_away: None,
+            put_away_room: None,
         }),
         build: virtax_cluster::BUILD.to_owned(),
     }

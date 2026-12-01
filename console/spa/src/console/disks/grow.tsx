@@ -17,7 +17,7 @@ export function Grow({ disk, close }: { disk: Disk; close: () => void }) {
     <Sheet title={`Grow ${name}`} breadth="narrow" unsaved={size !== disk.size} close={close}>
       <Form
         submit="Grow disk"
-        ready={size !== undefined && size > disk.size ? true : "Type a size larger than the disk's"}
+        ready={size !== undefined && size > disk.size ? true : "Type a size larger than the current one"}
         does={async () => {
           if (size === undefined) return;
           const answer = await api.disk.grow({ disk: disk.id, size });
@@ -32,9 +32,9 @@ export function Grow({ disk, close }: { disk: Disk; close: () => void }) {
         failure={failure}
       >
         <Callout tone="warning" title="A disk can be made larger, never smaller">
-          A running machine that has the disk sees the new size at once. In an oci machine, init grows the file system of a disk it has mounted; the system in an efi machine grows its own.
+          A running machine that uses the disk sees the new size immediately. In an oci machine, init grows the file system of a mounted disk; in an efi machine, the system inside grows its own.
         </Callout>
-        <SizeField label="New size" holds={size} set={setSize} least={disk.size} hint="Larger than the size it has now." />
+        <SizeField label="New size" holds={size} set={setSize} least={disk.size} hint="Must be larger than the current size." />
       </Form>
     </Sheet>
   );

@@ -64,7 +64,7 @@ export function Inside({ machine }: { machine: Placed }) {
 
   return (
     <div className="flex flex-col">
-      <Section title="Command" says="What the machine runs, with what its image says filled in. It is set when the machine is made.">
+      <Section title="Command" says="What the machine runs, with anything left out taken from its image. It is set when the machine is made.">
         <Details<Runs>
           of={inside}
           fields={{
@@ -79,7 +79,7 @@ export function Inside({ machine }: { machine: Placed }) {
       </Section>
       <Section
         title="Variables"
-        says="A secret shows as the secret it comes from, never as its value."
+        says="Secrets are shown by name, never by value."
         actions={
           <Button size="small" does={() => change("environment")}>
             Change
@@ -94,7 +94,7 @@ export function Inside({ machine }: { machine: Placed }) {
             order={{ by: "Name", going: "up" }}
             sort={nothingToAsk}
             columns={variableColumns}
-            empty={{ title: "No variables of its own", says: "The command has only the variables its image gives it.", first: { label: "Add variables", does: () => change("environment") } }}
+            empty={{ title: "No variables of its own", says: "The command uses only the variables its image provides.", first: { label: "Add variables", does: () => change("environment") } }}
             again={nothingToAsk}
           />
           {envFrom.length > 0 && <p className="text-body text-text">{`Every secret of ${envFrom.map(storeCalled).join(", ")}`}</p>}
@@ -137,7 +137,7 @@ export function Inside({ machine }: { machine: Placed }) {
           columns={serviceColumns}
           empty={{
             title: "No guest services",
-            says: "A guest service is a program that runs inside the machine beside its command and is reached through virtax, without opening a port.",
+            says: "A guest service is a program that runs inside the machine alongside its command. It is reached through virtax, so the machine does not need to open a port.",
             first: { label: "Add a guest service", does: () => change("services") },
           }}
           again={nothingToAsk}

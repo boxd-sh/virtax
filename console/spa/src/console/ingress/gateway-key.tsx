@@ -26,10 +26,10 @@ export function KeyFields({ holds, set, users, setUsers }: { holds: string; set:
         holds={holds}
         set={set}
         example="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA… ana@laptop"
-        hint="The public half, in OpenSSH's one-line form, such as the line in ~/.ssh/id_ed25519.pub. Never the private key."
+        hint="The public key, in OpenSSH's one-line format, such as the line in ~/.ssh/id_ed25519.pub. Never the private key."
         mono
       />
-      <ListField label="May sign in as" holds={users} set={setUsers} add="Add a user" example="root" hint="The users inside the machine this key may sign in as. Any user, when there are none." optional mono />
+      <ListField label="May sign in as" holds={users} set={setUsers} add="Add a user" example="root" hint="The users inside the machine this key may sign in as. Leave empty to allow any user." optional mono />
     </div>
   );
 }

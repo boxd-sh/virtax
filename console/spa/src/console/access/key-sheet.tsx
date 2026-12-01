@@ -27,7 +27,7 @@ export function KeySheet({ id }: { id: KeyId }) {
       <Sheet title="API key" id={<CopyText value={id} />} close={close}>
         <div className="flex flex-col gap-m">
           <Problem of={keys.failure} />
-          <p className="text-muted">A revoked key is gone, and a person only ever sees their own keys.</p>
+          <p className="text-muted">Revoked keys are removed from this list. Each person sees only their own keys.</p>
         </div>
       </Sheet>
     );
@@ -87,8 +87,8 @@ export function KeySheet({ id }: { id: KeyId }) {
           Made: (one) => <Moment at={new Date(one.made)} form="date" />,
           Expires: (one) => (one.expires ? <Moment at={new Date(one.expires)} form="date" /> : "never"),
           "Last used": (one) => (one.used ? <Moment at={new Date(one.used)} form="ago" /> : "never"),
-          "May do": () => "everything you may do: the cluster has no roles yet, so a key may call every operation",
-          Secret: () => "shown once, when the key was made; the cluster keeps only what it takes to recognise it",
+          "May do": () => "everything you can do: the cluster has no roles yet, so every key can call every operation",
+          Secret: () => "shown once, when the key was made; the cluster does not store the secret itself, so it cannot be shown again",
         }}
       />
     </Sheet>

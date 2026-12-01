@@ -73,8 +73,8 @@ export function NewCertificate() {
             label="Source"
             shape="cards"
             options={[
-              { value: "issuer", label: "Get one from an issuer", says: "The cluster gets it for the names you give and gets a new one before it runs out." },
-              { value: "secrets", label: "Bring one made elsewhere", says: "From two secrets you already set: the certificate and its key, in PEM. The cluster reads its names from it." },
+              { value: "issuer", label: "Get one from an issuer", says: "The cluster obtains it for the names you give and renews it before it expires." },
+              { value: "secrets", label: "Use one made elsewhere", says: "From two secrets you have already set: the certificate and its private key, in PEM format. The cluster reads the names from the certificate." },
             ]}
             chosen={source}
             choose={(next) => touch(setSource)(next ?? "issuer")}
@@ -89,7 +89,7 @@ export function NewCertificate() {
                 set={touch(setHostnames)}
                 add="Add a name"
                 example="app.example.com"
-                hint="Each name, or a wildcard one level deep such as *.preview.example.com."
+                hint="Each name, or a wildcard one level deep, such as *.preview.example.com."
                 mono
               />
               <Awaits loading={listed} waiting={<Skeleton shape="button" />}>
@@ -102,23 +102,23 @@ export function NewCertificate() {
                         label: one.name === standard ? `${one.name} (default)` : one.name,
                         says:
                           one.kind === "ca"
-                            ? "Signs at once, for names the outside need not trust"
+                            ? "Signs immediately, for names that outside clients do not need to trust"
                             : {
-                              http: "ACME, proved over HTTP: each name must already reach the cluster, and no wildcards",
+                              http: "ACME, proved over HTTP: each name must already reach the cluster; no wildcards",
                               dns: "ACME, proved over DNS: each name must be in one of the cluster's zones, handed to it",
-                              both: "ACME, proved over DNS for names in the cluster's zones and over HTTP for any other name",
+                              both: "ACME. Proved over DNS for names in the cluster's zones, over HTTP for any other name",
                             }[proves(one)],
                       }))}
                       chosen={issuer}
                       choose={touch(setIssuer)}
-                      hint={value.issuers.length === 0 ? "The cluster's configuration names no issuers." : undefined}
+                      hint={value.issuers.length === 0 ? "The cluster's configuration does not name any issuers." : undefined}
                     />
                 )}
               </Awaits>
             </div>
           </Section>
         ) : (
-          <Section title="The two secrets" says="Setting them anew later renews the certificate.">
+          <Section title="The two secrets" says="To renew the certificate, set both secrets again.">
             <div className="flex flex-col gap-l">
               <SecretField label="Certificate" holds={certificate} set={touch(setCertificate)} hint="The certificate, in PEM." />
               <SecretField label="Key" holds={key} set={touch(setKey)} hint="Its private key, in PEM." />

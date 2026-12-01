@@ -46,8 +46,8 @@ export function ReplaceAll({ store, close }: { store: SecretStore; close: () => 
         failure={failure}
       >
         <Callout tone="warning" title="The store will hold exactly these secrets">
-          <p>Every value is set anew, so type each one again. A secret whose name is not in the list goes; that is refused while something refers to it.</p>
-          {gone.length > 0 && <p className="mt-xs">{`These will go: ${gone.join(", ")}.`}</p>}
+          <p>Every value is replaced, so type each one again. Secrets that are not in the list are removed; this is refused if anything still refers to them.</p>
+          {gone.length > 0 && <p className="mt-xs">{`These will be removed: ${gone.join(", ")}.`}</p>}
         </Callout>
         <PairsField<string>
           label="Secrets"

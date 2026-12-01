@@ -83,11 +83,11 @@ export function ZoneSheet({ id }: { id: ZoneId }) {
         {it && !it.delegated && (
           <Callout tone="warning" title="Hand the zone to the cluster">
             <div className="flex flex-col gap-s">
-              <p>{`Until then nothing in ${it.domain} resolves from outside, hosts in it are not ready, and certificates for its names cannot be proved over DNS. In the zone above ${it.domain}, wherever that domain is kept, add a name server (NS) record for ${it.domain} that names each of these:`}</p>
+              <p>{`Until then, nothing in ${it.domain} resolves from outside, hosts in it are not ready, and certificates for its names cannot be proved over DNS. In the zone above ${it.domain}, wherever that domain is managed, add a name server (NS) record for ${it.domain} for each of these:`}</p>
               {it.nameServers.map((server) => (
                 <CopyText key={server} value={server} showing="block" />
               ))}
-              <p>This shows as handed to the cluster once the zone above answers with them.</p>
+              <p>This shows as handed to the cluster once the zone above answers with these name servers.</p>
             </div>
           </Callout>
         )}
@@ -110,7 +110,7 @@ export function ZoneSheet({ id }: { id: ZoneId }) {
         </Section>
         <Section
           title="Records"
-          says="The cluster answers with these. It makes and keeps the records for hosts and for proving certificates itself; you change only your own."
+          says="The cluster answers with these records. It makes and maintains the records for hosts and for proving certificates itself; you only change your own."
           actions={
             it && (
               <Button size="small" does={() => open({ record: "new" })}>
@@ -133,7 +133,7 @@ export function ZoneSheet({ id }: { id: ZoneId }) {
               select={select}
               empty={{
                 title: "No records yet",
-                says: "A record is one answer the zone gives: an address for a name, an alias, a line of text, a mail server. The cluster adds records for hosts in this zone by itself.",
+                says: "A record is one answer the zone gives: an address for a name, an alias, a line of text or a mail server. The cluster adds records for hosts in this zone automatically.",
                 first: { label: "Add a record", does: () => open({ record: "new" }) },
               }}
               again={zone.again}

@@ -77,7 +77,7 @@ export function NewHost({ machine }: { machine?: MachineId }) {
               holds={hostname}
               set={changing(setHostname)}
               example="app.example.com"
-              hint="A name, or a wildcard one level deep: *.preview.example.com covers a.preview.example.com, and neither preview.example.com nor a.b.preview.example.com. If the name is in one of the cluster's zones, the cluster keeps its records; otherwise you point it at the cluster yourself."
+              hint="A name, or a wildcard one level deep: *.preview.example.com covers a.preview.example.com, but not preview.example.com or a.b.preview.example.com. If the name is in one of the cluster's zones, the cluster keeps its records; otherwise, you point it at the cluster yourself."
               mono
             />
             <SelectField<Mode>
@@ -96,12 +96,12 @@ export function NewHost({ machine }: { machine?: MachineId }) {
               label="Send the PROXY header"
               on={proxy}
               set={changing(setProxy)}
-              says="Each connection to the machine starts with the PROXY protocol's header, version 2, which carries the caller's address. Only turn it on if the program in the machine expects it: otherwise it cannot read the connections."
+              says="Each connection to the machine starts with a PROXY protocol header, version 2, which carries the caller's address. Only turn this on if the program in the machine expects it; otherwise it cannot read the connections."
             />
           </div>
         </Section>
         {mode !== "pass" && (
-          <Section title="Certificate" says="What the cluster shows callers for this name when it ends TLS.">
+          <Section title="Certificate" says="The certificate the cluster presents for this name when it ends TLS.">
             <CertificateChoice holds={way} set={changing(setWay)} hostname={hostname === "" ? undefined : hostname} offerDefault />
           </Section>
         )}

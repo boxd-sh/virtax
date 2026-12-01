@@ -36,6 +36,10 @@ message Usage {
   // Bytes of the memory not in use that the kernel would have to reclaim,
   // page cache above all, to hand out; absent means not said.
   optional uint64 memory_reclaimable = 8;
+  // Bytes of the machines' memory put away on the worker's own disk, and the
+  // room left for more; absent on a worker that puts none away.
+  optional uint64 memory_put_away = 9;
+  optional uint64 put_away_room = 10;
 }
 
 message UsageRequest {

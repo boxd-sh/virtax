@@ -34,7 +34,7 @@ function ConfigField({ holds, set }: { holds: Json | undefined; set: (config: Js
         const config = read(next);
         if (config !== undefined) set(config.config);
       }}
-      hint="JSON, handed to the service when it starts and again whenever it changes."
+      hint="JSON passed to the service when it starts, and again whenever it changes."
       problem={now === undefined ? "Not valid JSON" : undefined}
       optional
       mono
@@ -70,7 +70,7 @@ export function ServicesField({ holds, set }: { holds: UsesService[]; set: (next
           .map((service) => ({ value: service.name, label: service.name, says: `The image ${service.image}` }))}
         chosen={undefined}
         choose={(service) => service && set([...holds, { service }])}
-        hint="Guest services are set up in the cluster's configuration; a machine chooses among them."
+        hint="Guest services are defined in the cluster's configuration; each machine chooses which of them it uses."
         optional
       />
     </div>

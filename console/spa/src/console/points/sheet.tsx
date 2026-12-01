@@ -55,7 +55,7 @@ export function PointSheet({ id }: { id: PointId }) {
   if (point.state === "failed") {
     return (
       <Sheet title="Point" id={<CopyText value={id} />} close={close}>
-        <Callout tone="problem" title="This point could not be shown">
+        <Callout tone="problem" title="This point could not be loaded">
           <Problem of={point.failure} />
         </Callout>
       </Sheet>
@@ -104,7 +104,7 @@ export function PointSheet({ id }: { id: PointId }) {
         <Behind since={point.behind} />
         {waiting && (
           <Callout tone="note" title="On its worker only, for now">
-            A new machine can carry on from this point at once on the worker its machine was on. Once the point has reached the pool, which this sheet shows by itself, any worker can, and the point outlives its worker.
+            For now, new machines can only start from this point on the worker its machine was on. Once the point has reached the pool, any worker can use it, and the point no longer depends on that worker. This sheet updates automatically when that happens.
           </Callout>
         )}
         <div className="flex flex-col gap-xl">
@@ -132,7 +132,7 @@ export function PointSheet({ id }: { id: PointId }) {
           </Section>
           <Section
             title="Disks"
-            says="The machine's disks as they were at that instant, frozen: they never change. A machine made from the point gets a copy of each, or a disk of your own in its place."
+            says="The machine's disks as they were at that moment, frozen so they never change. A machine made from the point gets a copy of each, or a disk of your own in its place."
           >
             <DataTable<Frozen>
               rows={point.state === "ready" ? { ...point, value: disks } : point}
@@ -153,7 +153,7 @@ export function PointSheet({ id }: { id: PointId }) {
           </Section>
           <Section
             title="Nets"
-            says="The machine's nets at that instant. A machine made from the point has a net for each, on the same network or another, with a new address unless it is given one."
+            says="The machine's nets at that moment. A machine made from the point gets a net for each, on the same network or another, with a new address unless you set one."
           >
             <DataTable<NetDevice>
               rows={point.state === "ready" ? { ...point, value: nets } : point}
@@ -167,7 +167,7 @@ export function PointSheet({ id }: { id: PointId }) {
               order={netOrder}
               sort={setNetOrder}
               open={(net) => go({ at: "networks", open: net.network })}
-              empty={{ title: "No nets", says: "The machine had no net at that instant." }}
+              empty={{ title: "No nets", says: "The machine had no nets at that moment." }}
               again={point.again}
             />
           </Section>

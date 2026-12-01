@@ -39,7 +39,7 @@ export function Stores({ place }: { place: Extract<Place, { at: "secrets" }> }) 
       <PageHeading
         title="Secrets"
         count={stores.state === "ready" ? all.length : undefined}
-        says="Secrets are kept encrypted, in stores, and never shown again once set. Machines, certificates and registry sign-ins refer to them by name."
+        says="Secrets are stored encrypted, grouped in stores, and never shown again once set. Machines, certificates and registry sign-ins refer to them by name."
         actions={
           <Button emphasis="primary" does={toNew}>
             New secret store
@@ -75,7 +75,7 @@ export function Stores({ place }: { place: Extract<Place, { at: "secrets" }> }) 
         seen={seen(all)}
         empty={{
           title: "No secret stores yet",
-          says: "A secret store keeps secrets together, such as the passwords and keys of one application. A secret is set and never read back: a machine gets it as a variable or a file, a certificate takes its key from one, and a registry sign-in its password.",
+          says: "A secret store groups related secrets, such as the passwords and keys of one application. Secrets can be set but never read back: a machine receives them as variables or files, a certificate takes its key from one, and a registry sign-in its password.",
           first: { label: "New secret store", does: toNew },
         }}
         again={stores.again}

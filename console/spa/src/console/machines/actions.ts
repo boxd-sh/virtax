@@ -44,7 +44,7 @@ export function machineActions(machine: Placed): (Action | "line")[] {
     {
       label: "Capture a point",
       does: async () => doing(id, "capture"),
-      off: phase === "stopped" ? "A stopped machine has nothing to capture" : undefined,
+      off: phase === "stopped" ? "A stopped machine cannot be captured" : undefined,
     },
     { label: "Move", does: async () => doing(id, "move"), off: phase === "running" ? undefined : "Only a running machine can be moved" },
     { label: "Resize", does: async () => doing(id, "resize"), off: phase === "running" ? undefined : "Only a running machine can be resized" },

@@ -70,13 +70,13 @@ export function CertificateSheet({ id }: { id: CertificateId }) {
     >
       <div className="flex flex-col gap-xl">
         {it?.state === "failed" && (
-          <Callout tone="problem" title="The issuer would not give it">
+          <Callout tone="problem" title="The issuer refused the certificate">
             <p>{it.why ?? "The issuer gave no reason."}</p>
           </Callout>
         )}
         {it?.state === "expired" && (
-          <Callout tone="problem" title="It ran out">
-            <p>It ran out before a new one came.</p>
+          <Callout tone="problem" title="It has expired">
+            <p>It expired before a new one was issued.</p>
           </Callout>
         )}
         <Section title="The certificate">
@@ -102,7 +102,7 @@ export function CertificateSheet({ id }: { id: CertificateId }) {
                         {source.issuer}
                       </Button>
                     </div>
-                    <span className="text-small text-muted">The cluster gets a new one before this one runs out.</span>
+                    <span className="text-small text-muted">The cluster renews it before it expires.</span>
                   </div>
                 ) : (
                   <div className="flex flex-col items-start gap-xs">
@@ -111,14 +111,14 @@ export function CertificateSheet({ id }: { id: CertificateId }) {
                         {`Made elsewhere: the secrets ${source.certificate.name} and ${source.key.name}`}
                       </Button>
                     </div>
-                    <span className="text-small text-muted">The cluster never changes it. Set the two secrets anew to renew it; hosts show the new one from then on.</span>
+                    <span className="text-small text-muted">The cluster never changes it. To renew it, set the two secrets again; hosts use the new certificate from then on.</span>
                   </div>
                 );
               },
             }}
           />
         </Section>
-        <Section title="Hosts that show it">
+        <Section title="Hosts that use it">
           <Awaits
             loading={hosts}
             waiting={
@@ -132,7 +132,7 @@ export function CertificateSheet({ id }: { id: CertificateId }) {
           >
             {(value) =>
               value.hosts.length === 0 ? (
-                <p className="text-muted">No host shows it, so it can be removed.</p>
+                <p className="text-muted">No host uses it, so it can be removed.</p>
               ) : (
                 <ul className="flex flex-col gap-xs">
                   {value.hosts.map((host) => (

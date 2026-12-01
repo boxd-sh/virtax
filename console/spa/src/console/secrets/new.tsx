@@ -37,7 +37,7 @@ export function NewStore() {
         failure={failure}
       >
         <Describing described={described} set={setDescribed} />
-        <Section title="Secrets" says="Add them now or later. Each value is kept encrypted and never shown again.">
+        <Section title="Secrets" says="Add secrets now or later. Each value is stored encrypted and never shown again.">
           <PairsField<string>
             label="Secrets"
             named="Name"

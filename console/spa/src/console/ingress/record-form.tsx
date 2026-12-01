@@ -14,9 +14,9 @@ import { api } from "../console";
 const kinds: { value: RecordKind; label: string; says: string; example: string }[] = [
   { value: "a", label: "A", says: "An IPv4 address", example: "203.0.113.7" },
   { value: "aaaa", label: "AAAA", says: "An IPv6 address", example: "2001:db8::7" },
-  { value: "cname", label: "CNAME", says: "Another name this one stands for", example: "app.example.net." },
+  { value: "cname", label: "CNAME", says: "Another name that this one is an alias for", example: "app.example.net." },
   { value: "txt", label: "TXT", says: "A line of text, such as a proof for a service", example: "v=spf1 -all" },
-  { value: "mx", label: "MX", says: "A mail server, after its preference", example: "10 mail.example.com." },
+  { value: "mx", label: "MX", says: "A mail server, preceded by its preference", example: "10 mail.example.com." },
   { value: "caa", label: "CAA", says: "Which authorities may issue certificates", example: '0 issue "letsencrypt.org"' },
 ];
 
@@ -50,7 +50,7 @@ export function RecordForm({ zone, record, done }: { zone: Zone; record: DnsReco
         cancel={done}
         failure={failure}
       >
-        <Section title="The record" says="A record of the same name and kind that you made before is replaced by this one.">
+        <Section title="The record" says="This replaces any record of the same name and kind that you made before.">
           <div className="flex flex-col gap-l">
             {changing ? (
               <p className="text-body">{`${kind.toUpperCase()} record of ${name}`}</p>
@@ -67,7 +67,7 @@ export function RecordForm({ zone, record, done }: { zone: Zone; record: DnsReco
               />
             )}
             <ListField label="Values" holds={values} set={touch(setValues)} add="Add a value" example={example} hint="The zone answers with all of them." mono />
-            <NumberField label="Time to live" holds={ttl} set={touch(setTtl)} unit="seconds" least={1} hint="How long resolvers may keep the answer before they ask again." />
+            <NumberField label="Time to live" holds={ttl} set={touch(setTtl)} unit="seconds" least={1} hint="How long resolvers may cache the answer before asking again." />
           </div>
         </Section>
       </Form>

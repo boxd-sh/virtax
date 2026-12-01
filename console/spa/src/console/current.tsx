@@ -159,7 +159,7 @@ export function Behind({ since }: { since?: Date }) {
   if (!since) return null;
   return (
     <div className="mb-s text-small text-faint">
-      Could not be brought up to date; last at <Moment at={since} form="clock" />
+      Could not refresh. Showing data from <Moment at={since} form="clock" />
     </div>
   );
 }

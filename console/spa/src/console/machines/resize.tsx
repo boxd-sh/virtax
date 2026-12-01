@@ -31,7 +31,7 @@ export function Resize({ machine, back }: { machine: Placed; back: () => void })
         failure={failure}
         ready={cpus === undefined && memory === undefined ? "Change the processors or the memory first" : true}
       >
-        <p className="text-body text-text">The machine keeps running and has the new size at once, more or fewer than before. It can never have more than the most it was made with.</p>
+        <p className="text-body text-text">The machine keeps running and gets the new size immediately, whether larger or smaller. It can never exceed the maximum it was made with.</p>
         <NumberField label="Processors" unit="processors" holds={cpus} set={setCpus} least={1} most={most.cpus} hint={`At most ${most.cpus}.`} />
         <SizeField label="Memory" holds={memory} set={setMemory} hint={`At most ${bytes(most.memory)}.`} />
       </Form>

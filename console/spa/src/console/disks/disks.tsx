@@ -40,7 +40,7 @@ export function Disks({ place }: { place: Extract<Place, { at: "disks" }> }) {
       <PageHeading
         title="Disks"
         count={disks.state === "ready" ? disks.value.disks.length : undefined}
-        says="Disks outlive the machines that use them: a machine boots from one and can have more."
+        says="Disks exist independently of machines. A machine boots from one disk and can have more."
         actions={
           <Button emphasis="primary" does={() => go({ ...place, open: "new" })}>
             New disk
@@ -90,7 +90,7 @@ export function Disks({ place }: { place: Extract<Place, { at: "disks" }> }) {
               shape="menu"
               bare
               none="In use or not"
-              options={[{ value: true, label: "Unused only", says: "Disks that no machine has as a block" }]}
+              options={[{ value: true, label: "Unused only", says: "Disks that no machine uses as a block" }]}
               chosen={unused}
               choose={(next) => keep("unused", next ? "yes" : undefined)}
               triggerClassName="w-auto"
@@ -100,7 +100,7 @@ export function Disks({ place }: { place: Extract<Place, { at: "disks" }> }) {
         narrowed={frozen !== undefined || unused !== undefined}
         empty={{
           title: "No disks yet",
-          says: "A disk holds a file system or a whole system's image. It can start empty, be made from an OCI image or from a disk image at an address, or be a copy of another disk; copies share what they hold and cost nothing until they are written to.",
+          says: "A disk holds a file system or the image of a complete system. It can start empty, be made from an OCI image or from a disk image at an address, or be a copy of another disk. Copies share their contents and use no extra space until one of them is written to.",
           first: { label: "New disk", does: () => go({ ...place, open: "new" }) },
         }}
         again={disks.again}

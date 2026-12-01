@@ -38,7 +38,7 @@ export function NewZone() {
               setDomain(typed);
             }}
             example="example.com"
-            hint="The cluster answers DNS for this name and every name under it. Nothing in it resolves from outside until the zone above hands it to the cluster's name servers."
+            hint="The cluster answers DNS for this domain and every name under it. Nothing in it resolves from outside until the zone above it hands it to the cluster's name servers."
             mono
           />
         </Section>

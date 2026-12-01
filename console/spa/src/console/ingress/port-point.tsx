@@ -33,9 +33,9 @@ export function PortPoint({ port, done }: { port: PublicPort; done: () => void }
         cancel={done}
         failure={failure}
       >
-        <Section title="Where it sends what arrives" says="The connections to where it pointed before are cut.">
+        <Section title="Where it sends what arrives" says="Connections to the previous target are closed.">
           <div className="flex flex-col gap-l">
-            <SwitchField label="Point at nothing" on={nowhere} set={setNowhere} says="What arrives is dropped, and the port stays yours." />
+            <SwitchField label="Point at nothing" on={nowhere} set={setNowhere} says="Incoming traffic is dropped, and the port remains yours." />
             {!nowhere && <MachinePortField holds={aim} set={setAim} nets />}
           </div>
         </Section>

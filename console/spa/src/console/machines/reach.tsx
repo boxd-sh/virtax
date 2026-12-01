@@ -63,7 +63,7 @@ export function Reach({ machine }: { machine: Placed }) {
     <div className="flex flex-col">
       <Section
         title="Public ports"
-        says="Ports of outside addresses whose traffic comes to this machine. The machine sees the caller's own address."
+        says="Ports on outside addresses that forward traffic to this machine. The machine sees each caller's own address."
         actions={
           <Button size="small" does={newPort}>
             Give it a public port
@@ -84,7 +84,7 @@ export function Reach({ machine }: { machine: Placed }) {
           select={setSelectedPorts}
           empty={{
             title: "No public ports",
-            says: "Nothing from the outside reaches this machine through a port of its own. A public port gives it one, on an outside address shared with others.",
+            says: "Nothing from the outside can reach this machine through a port of its own. A public port gives it one, on an outside address shared with others.",
             first: { label: "Give it a public port", does: newPort },
           }}
           again={ports.again}
@@ -92,9 +92,9 @@ export function Reach({ machine }: { machine: Placed }) {
       </Section>
       <Section
         title="SSH gateways"
-        says="Ports on which the cluster answers SSH for this machine: a shell, commands, sftp and scp, and forwarded ports, with no SSH server inside and no net needed."
+        says="Ports where the cluster answers SSH for this machine: shell, commands, sftp, scp and port forwarding. The machine needs no SSH server inside and no net."
         actions={
-          <Button size="small" does={newGateway} off={efi && "An efi machine cannot have one: nothing of virtax runs inside it"}>
+          <Button size="small" does={newGateway} off={efi && "Not available for an efi machine: no part of virtax runs inside it"}>
             Give it an SSH gateway
           </Button>
         }
@@ -114,10 +114,10 @@ export function Reach({ machine }: { machine: Placed }) {
           actions={(gateway) => gatewayActions(gateway, () => go({ at: "gateways", open: gateway.id }))}
           empty={
             efi
-              ? { title: "No SSH gateways", says: "An efi machine cannot have an SSH gateway, since nothing of virtax runs inside it. It is reached through its serial console and its nets." }
+              ? { title: "No SSH gateways", says: "An efi machine cannot have an SSH gateway, because no part of virtax runs inside it. It can be reached through its serial console and its nets." }
               : {
                   title: "No SSH gateways",
-                  says: "Nobody reaches inside this machine over SSH yet. A gateway lets anyone with one of its keys sign in with any SSH client, without an SSH server inside the machine.",
+                  says: "Nobody can reach this machine over SSH yet. A gateway lets anyone with one of its keys sign in with any SSH client, without an SSH server inside the machine.",
                   first: { label: "Give it an SSH gateway", does: newGateway },
                 }
           }
@@ -126,7 +126,7 @@ export function Reach({ machine }: { machine: Placed }) {
       </Section>
       <Section
         title="Hosts"
-        says="Names in DNS that reach this machine on ports 80 and 443, on the address of its first net."
+        says="DNS names that reach this machine on ports 80 and 443, through the address of its first net."
         actions={
           <Button size="small" does={newHost}>
             Give it a host
@@ -147,7 +147,7 @@ export function Reach({ machine }: { machine: Placed }) {
           select={setSelectedHosts}
           empty={{
             title: "No hosts",
-            says: "A host gives the machine a name in DNS, such as app.example.com, with a certificate the cluster gets for it.",
+            says: "A host gives the machine a DNS name, such as app.example.com, with a certificate the cluster obtains for it.",
             first: { label: "Give it a host", does: newHost },
           }}
           again={hosts.again}

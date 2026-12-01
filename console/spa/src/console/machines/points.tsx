@@ -32,9 +32,9 @@ export function MachinePoints({ machine }: { machine: Placed }) {
   return (
     <div className="flex flex-col gap-l">
       <div className="flex items-center justify-between gap-l">
-        <p className="text-body text-muted">Points of this machine. Each is the whole machine at one instant, to carry on from as a new machine.</p>
+        <p className="text-body text-muted">Points of this machine. Each one records the whole machine at a single moment, and new machines can start from it.</p>
         <div className="shrink-0">
-          <Button size="small" does={capture} off={machine.phase === "stopped" && "A stopped machine has nothing to capture"}>
+          <Button size="small" does={capture} off={machine.phase === "stopped" && "A stopped machine cannot be captured"}>
             Capture a point
           </Button>
         </div>
@@ -54,7 +54,7 @@ export function MachinePoints({ machine }: { machine: Placed }) {
         select={setSelected}
         empty={{
           title: "No points of this machine",
-          says: "Capture a point to keep this machine as it is now: new machines can carry on from it, as many as you like.",
+          says: "Capture a point to record this machine as it is now. Any number of new machines can start from it.",
           first: { label: "Capture a point", does: capture },
         }}
         again={points.again}

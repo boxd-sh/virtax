@@ -33,7 +33,7 @@ export function Issuers({ place }: { place: Extract<Place, { at: "issuers" }> })
       <PageHeading
         title="Issuers"
         count={issuers.state === "ready" ? issuers.value.issuers.length : undefined}
-        says="Where the cluster gets certificates from, as its configuration sets them. They are only read here, and their keys are never shown."
+        says="Where the cluster gets certificates from, as set in its configuration. They are read-only here, and their keys are never shown."
       />
       <Behind since={issuers.behind} />
       <DataTable<IssuerSeen>
@@ -46,7 +46,7 @@ export function Issuers({ place }: { place: Extract<Place, { at: "issuers" }> })
         open={(issuer) => go({ at: "issuers", open: issuer.name })}
         empty={{
           title: "No issuers",
-          says: "An issuer is where the cluster gets certificates for hosts: a certificate authority whose key it holds, or an ACME authority such as Let's Encrypt. Issuers come from the cluster's configuration, and it names none, so hosts need a certificate made elsewhere. Whoever runs the cluster adds them there.",
+          says: "An issuer is where the cluster gets certificates for hosts: a certificate authority whose key it holds, or an ACME authority such as Let's Encrypt. Issuers are set in the cluster's configuration, which currently names none, so hosts need a certificate made elsewhere. Whoever runs the cluster can add issuers there.",
         }}
         again={issuers.again}
       />

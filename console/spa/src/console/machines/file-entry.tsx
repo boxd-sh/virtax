@@ -115,7 +115,7 @@ export function FileEntry({ machine, path, back }: { machine: Placed; path: stri
           />
         </Section>
         {it.target === "file" && (
-          <Section title="Contents" says={`The first ${peek / 1024} KiB, as text. Download the file to have all of it.`}>
+          <Section title="Contents" says={`The first ${peek / 1024} KiB, as text. Download the file to see all of it.`}>
             {contents === undefined ? (
               <Button size="small" does={show}>
                 Show contents

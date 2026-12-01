@@ -30,7 +30,7 @@ export function Egress({ machine, net, back }: { machine: Placed; net: NetName; 
         failure={failure}
       >
         <p className="text-body text-text">
-          This is about the outside only. Machines on the same network always reach each other, and what comes in from the outside is let in or kept out by the public port or the host it comes through. A connection the new rules no longer allow is cut.
+          These rules only cover traffic to the outside. Machines on the same network can always reach each other, and incoming traffic is allowed or blocked by the public port or host it arrives through. Open connections that the new rules no longer allow are closed.
         </p>
         <EgressField holds={egress} set={setEgress} />
       </Form>

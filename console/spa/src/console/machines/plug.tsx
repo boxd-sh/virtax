@@ -53,7 +53,7 @@ export function Plug({ machine, back }: { machine: Placed; back: () => void }) {
           chosen={kind}
           choose={(next) => next && setKind(next)}
         />
-        <TextField label="Name" holds={device.name} set={(typed) => fill({ name: typed })} hint="What the device is called in this machine; no other device of it may have the name." mono />
+        <TextField label="Name" holds={device.name} set={(typed) => fill({ name: typed })} hint="The device's name inside this machine. No other device in the machine may use it." mono />
         {kind === "block" ? (
           <div className="flex flex-col gap-xl">
             <SelectField<DiskId>
@@ -62,10 +62,10 @@ export function Plug({ machine, back }: { machine: Placed; back: () => void }) {
               options={disks.map((disk) => ({ value: disk.id, label: called(disk, disk.id), says: bytes(disk.size) }))}
               chosen={device.disk}
               choose={(next) => fill({ disk: next })}
-              hint="Only disks that are ready, not frozen, and that no machine has."
+              hint="Only disks that are ready, not frozen, and not used by any machine."
             />
             {machine.shape.kind === "oci" && (
-              <TextField label="Mount at" holds={device.mountAt ?? ""} set={(typed) => fill({ mountAt: typed || undefined })} example="/data" hint="Where its file system shows inside the machine." optional mono />
+              <TextField label="Mount at" holds={device.mountAt ?? ""} set={(typed) => fill({ mountAt: typed || undefined })} example="/data" hint="Where its file system appears inside the machine." optional mono />
             )}
           </div>
         ) : (
@@ -82,7 +82,7 @@ export function Plug({ machine, back }: { machine: Placed; back: () => void }) {
               holds={device.address ?? ""}
               set={(typed) => fill({ address: typed || undefined })}
               example="10.0.0.12"
-              hint="An IPv4 address no other net in the cluster has; one is picked when you leave it empty."
+              hint="An IPv4 address that no other net in the cluster uses. Leave it empty to have one assigned."
               optional
               mono
             />

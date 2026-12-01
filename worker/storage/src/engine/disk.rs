@@ -318,6 +318,10 @@ impl Disk {
         self.write_zeroes(at, len)
     }
 
+    pub fn unpushed(&self) -> u64 {
+        self.chain().live.as_ref().map_or(0, |live| live.unpushed())
+    }
+
     pub fn flush(&self) -> Result<(), DiskError> {
         Ok(())
     }

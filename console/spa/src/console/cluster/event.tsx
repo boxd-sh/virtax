@@ -98,7 +98,7 @@ function ChangedWords({ event }: { event: Changed }) {
 
 const memberships = {
   serving: "is serving",
-  draining: "is draining: it takes no new machines and is moving its machines to other workers",
+  draining: "is draining: it accepts no new machines and is moving its machines to other workers",
   drained: "is drained: it has no machines left and can leave",
 } as const;
 
@@ -135,9 +135,9 @@ export function EventWords({ event }: { event: Event }) {
     case "node-membership":
       return <Line><Node name={event.node} /><span>{memberships[event.to]}</span></Line>;
     case "node-health":
-      return <Line><Node name={event.node} /><span>{event.to === "alive" ? "is alive again" : "is dead: it has sent nothing for longer than the cluster allows. Nothing is moved off it"}</span></Line>;
+      return <Line><Node name={event.node} /><span>{event.to === "alive" ? "is alive again" : "is dead: it has not been heard from for longer than the cluster allows. Its machines are not moved"}</span></Line>;
     case "node-placement":
-      return <Line><Node name={event.node} /><span>{event.to === "included" ? "is included again: new machines may be placed on it" : "is excluded: no new machines are placed on it, and those it has go on running"}</span></Line>;
+      return <Line><Node name={event.node} /><span>{event.to === "included" ? "is included again: new machines may be placed on it" : "is excluded: no new machines are placed on it, and the machines it has keep running"}</span></Line>;
     case "leader-elected":
       return <Line><Node name={event.node} /><span>was elected leader</span></Line>;
     case "changed":

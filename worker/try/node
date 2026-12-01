@@ -63,6 +63,25 @@ node_status() {
     tail -n 5 "$directory/worker.log" 2>/dev/null
 }
 
+remove_keeping_local() {
+    local node=$1 layers=$remote/run/$1/local
+    case "$remote" in
+    /?*/*) ;;
+    *)
+        say "the run directory '$remote' is not a directory of its own: nothing is removed"
+        return 1
+        ;;
+    esac
+    if [ -d "$layers" ] && [ -n "$(ls -A "$layers" 2>/dev/null)" ]; then
+        find "$remote" -mindepth 1 -maxdepth 1 ! -name run -exec rm -rf {} +
+        find "$remote/run" -mindepth 1 -maxdepth 1 ! -name "$node" -exec rm -rf {} +
+        find "$remote/run/$node" -mindepth 1 -maxdepth 1 ! -name local -exec rm -rf {} +
+        say "the local layers stay in $layers ($(du -sh "$layers" 2>/dev/null | cut -f1)): what is not yet in the pool is only there; 'node wipe' removes them"
+    else
+        rm -rf "$remote"
+    fi
+}
+
 node_down() {
     local node=$1 directory pid exe
     directory=$(worker_dir "$node")
@@ -105,13 +124,14 @@ node_down() {
     if grep -q '^virtax_host ' /proc/modules; then
         rmmod virtax_host && say "the host module is unloaded"
     fi
-    rm -rf "$remote"
-    say "down: $(ls -d $remote 2>/dev/null | wc -l) directories, $(ip -o link show | grep -c 'virtax-x') taps, module $(grep -c '^virtax_host ' /proc/modules) loaded, $(for p in /proc/[0-9]*; do readlink "$p/exe"; done 2>/dev/null | grep -c "^$bin/") processes of ours"
+    remove_keeping_local "$node"
+    say "down: local layers kept $(ls -d "$remote/run/$node/local" 2>/dev/null | wc -l), $(ip -o link show | grep -c 'virtax-x') taps, module $(grep -c '^virtax_host ' /proc/modules) loaded, $(for p in /proc/[0-9]*; do readlink "$p/exe"; done 2>/dev/null | grep -c "^$bin/") processes of ours"
 }
 
 node_wipe() {
     local node=$1 user
     node_down "$node"
+    rm -rf "$remote" && say "the local layers and the run directory are removed"
     rm -rf "$keeps" /var/tmp/virtax-replica-before
     if [ -n "$place" ]; then
         mountpoint -q "$place" || rmdir "$place" 2>/dev/null
@@ -143,7 +163,7 @@ there() {
         sed "s|/var/tmp/virtax-stand-in|$remote|g" "$demo/on-host"
         echo "trap - EXIT"
         echo "keeps=$keeps place=$place legacy=$legacy"
-        declare -f $joined_helpers node_up node_status node_down node_wipe
+        declare -f $joined_helpers remove_keeping_local node_up node_status node_down node_wipe
         printf '%q ' "$steps" "$@"
         echo
     } | ssh "$host" "sudo bash -s"
@@ -151,7 +171,7 @@ there() {
 
 on_a_disk_of_its_own() {
     [ -z "$place" ] && return 0
-    ssh "$host" "at=$place; while [ ! -e \"\$at\" ]; do at=\$(dirname \"\$at\"); done; [ \"\$(stat -c %d \"\$at\")\" != \"\$(stat -c %d /)\" ]" && return 0
+    ssh "$host" "at=$place; while [ ! -e \"\$at\" ]; do at=\$(dirname \"\$at\"); done; [ \"\$(stat -c %d \"\$at\")\" != \"\$(stat -c %d /)\" ] && sudo mkdir -p $place && sudo chown \"\$(id -un):\" $place" && return 0
     echo "$place on $host is on the root file system (is the data disk mounted?): node up does not put a worker's data there" >&2
     exit 1
 }

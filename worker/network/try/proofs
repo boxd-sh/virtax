@@ -3,11 +3,21 @@
 #   move:     a ping and a TCP stream to a machine keep going while it moves from FROM to TO;
 #   services: a machine reaches every host service at the service's address;
 #   plug:     a net plugged into a running machine answers.
-# usage: proofs [FROM] [TO] [PROOF...]   (worker-1, worker-0 and every proof unless given)
+#   reach:    machines of one network on two workers reach each other and the outside; machines
+#             of two networks do not reach each other;
+#   ports:    a public port of the `public` range answers from here (the internet), and one of the
+#             `ports` range from PRIVATE, a host on the hosts' own network, reached by ssh;
+#   egress:   a net's egress rules hold: a deny rule, nothing, everything;
+#   outside:  a TCP stream a machine opened to the outside keeps going while it moves FROM to TO;
+#   timing:   the time to open a TCP connection to a public port against the ingress node's own
+#             port 443, from here and from PRIVATE (VIR-61; a measurement, it fails nothing).
+# usage: proofs [FROM] [TO] [PROOF...]   (worker-1, worker-0 and every proof but timing unless given)
 # needs: vx on PATH (or VX=...), jq, VIRTAX_API and VIRTAX_API_KEY set for the cluster.
 # VIRTAX_PROOF_IMAGE (alpine:3.20 unless given); VIRTAX_PROOF_NAME, the start of the name of
 # everything made (network-proofs unless given); VIRTAX_PROOF_SERVICE_PORT, a TCP port every
-# host service listens on at its address, to connect to besides pinging the address.
+# host service listens on at its address, to connect to besides pinging the address;
+# VIRTAX_PROOF_PRIVATE (worker-1 unless given), VIRTAX_PROOF_SERVER_IMAGE (nginx:1.29-alpine),
+# VIRTAX_PROOF_PUBLIC and VIRTAX_PROOF_PORTS, the two ranges (public and ports unless given).
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -15,11 +25,15 @@ from=${1:-worker-1}
 to=${2:-worker-0}
 shift $(($# < 2 ? $# : 2))
 proofs=("$@")
-[ ${#proofs[@]} -gt 0 ] || proofs=(move services plug)
+[ ${#proofs[@]} -gt 0 ] || proofs=(move services plug reach ports egress outside)
 vx=${VX:-vx}
 image=${VIRTAX_PROOF_IMAGE:-docker.io/library/alpine:3.20}
 prefix=${VIRTAX_PROOF_NAME:-network-proofs}
 service_port=${VIRTAX_PROOF_SERVICE_PORT:-}
+private=${VIRTAX_PROOF_PRIVATE:-worker-1}
+server_image=${VIRTAX_PROOF_SERVER_IMAGE:-docker.io/library/nginx:1.29-alpine}
+public_range=${VIRTAX_PROOF_PUBLIC:-public}
+ports_range=${VIRTAX_PROOF_PORTS:-ports}
 lines=800
 
 say() { printf '\n== %s\n' "$*"; }
@@ -38,6 +52,8 @@ made_machines=()
 made_networks=()
 made_disk=""
 made_copies=()
+made_ports=()
+server_disk=""
 made=""
 failed=""
 
@@ -48,6 +64,9 @@ phase_of() {
 forget() {
     set +e
     say "removing what the proofs made"
+    for port in "${made_ports[@]}"; do
+        "$vx" port release "$port" >/dev/null
+    done
     for machine in "${made_machines[@]}"; do
         "$vx" machine stop --force "$machine" >/dev/null 2>&1
     done
@@ -64,6 +83,7 @@ forget() {
     for disk in "${made_copies[@]}"; do
         "$vx" disk remove "$disk" >/dev/null
     done
+    [ -n "$server_disk" ] && "$vx" disk remove "$server_disk" >/dev/null
     [ -n "$made_disk" ] && "$vx" disk remove "$made_disk" >/dev/null
 }
 trap forget EXIT
@@ -89,12 +109,47 @@ machine() {
     local name=$1 on=$2
     shift 2
     local boot
-    boot=$(json disk copy --name "$prefix-$name" "$made_disk" | jq -r .id)
+    boot=$(json disk copy --name "$prefix-$name" "${from_disk:-$made_disk}" | jq -r .id)
     made_copies+=("$boot")
     "$vx" disk wait "$boot" >/dev/null
     made=$(json machine create --name "$prefix-$name" --on "$on" "$@" "$boot" | jq -r .id)
     made_machines+=("$made")
     until_running_on "$made" "$on"
+}
+
+port() {
+    local range=$1 to=$2 answer
+    answer=$(json port allocate "$range" tcp --name "$prefix-$range" --to "$to")
+    made_ports+=("$(jq -r .id <<<"$answer")")
+    made=$(jq -r '"\(.address) \(.port)"' <<<"$answer")
+}
+
+within() {
+    local seconds=$1
+    shift
+    for _ in $(seq "$seconds"); do
+        "$@" >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    return 1
+}
+
+never() {
+    local tries=$1
+    shift
+    for _ in $(seq "$tries"); do
+        "$@" >/dev/null 2>&1 && return 1
+        sleep 1
+    done
+    return 0
+}
+
+server() {
+    if [ -z "$server_disk" ]; then
+        server_disk=$(json disk from-image "$server_image" --name "$prefix-server" | jq -r .id)
+        "$vx" disk wait "$server_disk" >/dev/null
+    fi
+    from_disk=$server_disk machine "$@"
 }
 
 network() {
@@ -196,11 +251,172 @@ plug_proof() {
     inside "$plugged_into" ping -c 3 -W 2 "$other_address" || fail "the plugged net does not reach $other_address"
 }
 
+reach_proof() {
+    local a b one two three at_one at_two at_three
+    say "reach: one network on $from and $to, and a second network"
+    network reach-a
+    a=$made
+    network reach-b
+    b=$made
+    machine reach-1 "$from" --net "eth0=$a" --command sleep --command infinity
+    one=$made
+    machine reach-2 "$to" --net "eth0=$a" --command sleep --command infinity
+    two=$made
+    machine reach-3 "$to" --net "eth0=$b" --command sleep --command infinity
+    three=$made
+    at_one=$(address_of "$one" eth0)
+    at_two=$(address_of "$two" eth0)
+    at_three=$(address_of "$three" eth0)
+    echo "network a: $at_one on $from, $at_two on $to; network b: $at_three on $to"
+    inside "$one" ping -c 3 -W 2 "$at_two" || fail "$at_one on $from does not reach $at_two on $to"
+    inside "$two" ping -c 3 -W 2 "$at_one" || fail "$at_two on $to does not reach $at_one on $from"
+    for machine in "$one" "$two"; do
+        inside "$machine" ping -c 3 -W 2 1.1.1.1 || fail "$machine does not reach the outside"
+        inside "$machine" sh -c 'nslookup example.com; wget -q -T 5 -O /dev/null http://example.com/ && echo "http://example.com/ answers"' ||
+            fail "$machine does not reach the outside by name"
+    done
+    if inside "$three" ping -c 3 -W 2 "$at_one"; then
+        fail "network b reaches network a"
+    else
+        echo "network b ($at_three) does not reach network a ($at_one): as it must be"
+    fi
+    if inside "$one" ping -c 3 -W 2 "$at_three"; then
+        fail "network a reaches network b"
+    else
+        echo "network a ($at_one) does not reach network b ($at_three): as it must be"
+    fi
+}
+
+ports_proof() {
+    local a web public private_port answer
+    say "ports: a public port of $public_range from here, one of $ports_range from $private"
+    network ports
+    a=$made
+    server web "$from" --net "eth0=$a"
+    web=$made
+    port "$public_range" "$web:eth0:80"
+    public=$made
+    port "$ports_range" "$web:eth0:80"
+    private_port=$made
+    echo "the web machine on $from is at ${public% *}:${public#* } ($public_range) and ${private_port% *}:${private_port#* } ($ports_range)"
+    if answer=$(curl -s -m 5 --retry 10 --retry-all-errors --retry-delay 1 "http://${public% *}:${public#* }/" | grep -o '<title>.*</title>'); then
+        echo "from here: $answer"
+    else
+        fail "the $public_range port does not answer from here"
+    fi
+    if answer=$(ssh "$private" curl -s -m 5 --retry 10 --retry-all-errors --retry-delay 1 "http://${private_port% *}:${private_port#* }/" | grep -o '<title>.*</title>'); then
+        echo "from $private: $answer"
+    else
+        fail "the $ports_range port does not answer from $private"
+    fi
+}
+
+reaches() { inside "$1" nc -z -w 2 "$2" "$3"; }
+refused() { ! inside "$1" nc -z -w 2 "$2" "$3"; }
+
+egress_proof() {
+    local a machine
+    say "egress: a net's rules hold"
+    network egress
+    a=$made
+    machine egress "$from" --net "eth0=$a" --command sleep --command infinity
+    machine=$made
+    within 20 reaches "$machine" 1.1.1.1 443 || fail "1.1.1.1:443 is not reached before any rule"
+    "$vx" machine egress "$machine" eth0 --rule "deny 1.1.1.1/32 tcp 443"
+    if within 30 refused "$machine" 1.1.1.1 443 && never 3 reaches "$machine" 1.1.1.1 443 &&
+        reaches "$machine" 8.8.8.8 443 && inside "$machine" ping -c 1 -W 2 1.1.1.1 >/dev/null; then
+        echo "deny 1.1.1.1/32 tcp 443: 1.1.1.1:443 refused; 8.8.8.8:443 and a ping of 1.1.1.1 let out"
+    else
+        fail "the rule deny 1.1.1.1/32 tcp 443 does not hold"
+    fi
+    "$vx" machine egress "$machine" eth0 --none
+    if within 30 refused "$machine" 8.8.8.8 443 && never 3 reaches "$machine" 8.8.8.8 443 &&
+        ! inside "$machine" ping -c 2 -W 2 1.1.1.1 >/dev/null; then
+        echo "none: 8.8.8.8:443 and a ping of 1.1.1.1 refused"
+    else
+        fail "--none lets something out"
+    fi
+    "$vx" machine egress "$machine" eth0 --all
+    if within 30 reaches "$machine" 1.1.1.1 443; then
+        echo "all: 1.1.1.1:443 let out again"
+    else
+        fail "--all does not let 1.1.1.1:443 out"
+    fi
+}
+
+outside_proof() {
+    local a sink streamer public got count gaps
+    say "outside: a stream to the outside from a machine that moves from $from to $to"
+    network outside
+    a=$made
+    machine outside-sink "$to" --net "eth0=$a" \
+        --command sh --command=-c --command "nc -l -p 5001 > /tmp/got; sleep infinity"
+    sink=$made
+    port "$public_range" "$sink:eth0:5001"
+    public=$made
+    machine outside-mover "$from" --net "eth0=$a" --env "TARGET=${public% *}" --env "PORT=${public#* }" \
+        --command sh --command=-c --command "sleep 5; i=0; while [ \$i -lt $lines ]; do echo \$i; i=\$((i+1)); sleep 0.1; done | \
+timeout 150 nc \$TARGET \$PORT; sleep infinity"
+    streamer=$made
+    echo "the mover on $from streams to ${public% *}:${public#* }, out through $from's card, to a machine on $to"
+    sleep 25
+    say "moving $streamer to $to while the stream runs"
+    "$vx" machine move "$streamer" --to "$to"
+    until_running_on "$streamer" "$to"
+    sleep 75
+    got=$(inside "$sink" sh -c "wc -l < /tmp/got; awk 'NR-1 != \$1 { bad = 1 } END { print bad + 0 }' /tmp/got")
+    count=$(sed -n 1p <<<"$got" | tr -d ' ')
+    gaps=$(sed -n 2p <<<"$got" | tr -d ' ')
+    echo "the sink received $count of $lines lines, gaps: $gaps"
+    [ "$count" = "$lines" ] && [ "$gaps" = 0 ] || fail "the stream to the outside did not go on across the move"
+}
+
+connect_program='
+import socket, statistics, sys, time
+for target in sys.argv[1:]:
+    host, port = target.rsplit(":", 1)
+    times, failed = [], 0
+    for _ in range(30):
+        s = socket.socket()
+        s.settimeout(5)
+        start = time.perf_counter()
+        try:
+            s.connect((host, int(port)))
+            times.append((time.perf_counter() - start) * 1000)
+        except OSError:
+            failed += 1
+        finally:
+            s.close()
+        time.sleep(0.05)
+    if times:
+        print(f"  {target}: {len(times)} connects, mean {statistics.mean(times):.1f} ms, median {statistics.median(times):.1f} ms, min {min(times):.1f}, max {max(times):.1f}, failed {failed}")
+    else:
+        print(f"  {target}: every connect failed")
+'
+
+timing_proof() {
+    local a web public private_port
+    say "timing (VIR-61): opening a TCP connection to a public port against the ingress node's own 443"
+    network timing
+    a=$made
+    server timing "$from" --net "eth0=$a"
+    web=$made
+    port "$public_range" "$web:eth0:80"
+    public=$made
+    port "$ports_range" "$web:eth0:80"
+    private_port=$made
+    within 30 curl -s -m 3 -o /dev/null "http://${public% *}:${public#* }/"
+    echo "from here:"
+    python3 -c "$connect_program" "${public% *}:${public#* }" "${public% *}:443"
+    echo "from $private:"
+    ssh "$private" python3 - "${public% *}:${public#* }" "${public% *}:443" "${private_port% *}:${private_port#* }" <<<"$connect_program"
+}
+
 for proof in "${proofs[@]}"; do
     case "$proof" in
-    move | services | plug) ;;
+    move | services | plug | reach | ports | egress | outside | timing) ;;
     *)
-        echo "no such proof: $proof (move, services or plug)" >&2
+        echo "no such proof: $proof (move, services, plug, reach, ports, egress, outside or timing)" >&2
         exit 2
         ;;
     esac

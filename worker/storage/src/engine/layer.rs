@@ -308,6 +308,11 @@ impl Layer {
         }
     }
 
+    pub fn unpushed(&self) -> u64 {
+        let log = self.log();
+        log.end.saturating_sub(log.pushed)
+    }
+
     pub fn written(&self) -> bool {
         self.log().end > BLOCK_U64
     }

@@ -97,7 +97,7 @@ export function SelectionBar<Row>({
   const shownActions = ordered.map((action) => {
     const taken = action.takes ? rows.filter(action.takes).length : many;
     const label = taken < many && taken > 0 ? `${action.label} ${taken}` : action.label;
-    const off = taken === 0 ? `${action.label} applies to none of the selected ${noun[1]}` : undefined;
+    const off = taken === 0 ? `${action.label} does not apply to any of the selected ${noun[1]}` : undefined;
     return { action, label, off };
   });
   const labels = shownActions.map((one) => one.label).join("\n");

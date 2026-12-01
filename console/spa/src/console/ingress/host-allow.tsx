@@ -25,7 +25,7 @@ export function HostAllow({ host, done }: { host: Host; done: () => void }) {
         cancel={done}
         failure={failure}
       >
-        <Section title="Who may connect" says="A connection from a caller who is no longer allowed is cut.">
+        <Section title="Who may connect" says="Connections from callers who are no longer allowed are closed.">
           <BlocksField holds={blocks} set={setBlocks} />
         </Section>
       </Form>

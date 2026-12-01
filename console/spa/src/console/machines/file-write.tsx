@@ -70,10 +70,10 @@ export function WriteFile({ machine, where, back }: { machine: Placed; where?: s
           />
           <Button does={() => picker.current?.click()}>{chosen ? `${chosen.name}, chosen` : "Choose a file"}</Button>
         </div>
-        <TextField label="Name in the machine" holds={name} set={setName} hint="A path with slashes makes every directory missing on the way." mono />
-        <TextField label="Permissions" holds={mode} set={setMode} example="0644" hint="In octal. A file that is there keeps its own unless you say; a new one gets 0644." optional mono />
-        <Callout tone="note" title="It replaces a file that is there">
-          The new contents appear all at once: anything reading the file sees the old one or the new one, never half. A write that is cut short leaves the file as it was.
+        <TextField label="Name in the machine" holds={name} set={setName} hint="If you type a path, any missing directories along it are made too." mono />
+        <TextField label="Permissions" holds={mode} set={setMode} example="0644" hint="In octal. An existing file keeps its permissions unless you set them; a new file gets 0644." optional mono />
+        <Callout tone="note" title="This replaces any existing file with the same name">
+          The new contents replace the old ones in a single step, so anything reading the file sees either the old version or the new one, never a mix. If the write is interrupted, the file is left unchanged.
         </Callout>
         {sent !== undefined && chosen && (
           <p className="text-body text-muted tabular-nums">

@@ -151,7 +151,7 @@ export function Console() {
           tried
             ? {
                 title: "Trial mode",
-                says: "This console has no sign-in: everyone who reaches it acts as the operator, with the API key it was started with.",
+                says: "This console has no sign-in. Anyone who can open it acts as the operator, using the API key the console was started with.",
               }
             : undefined
         }

@@ -1,4 +1,6 @@
+use std::any::Any;
 use std::collections::{HashMap, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use virtax_host_module::MemoryLayerName;
@@ -168,8 +170,17 @@ impl Orders {
     fn work(&self, subject: Subject, first: Job) {
         let mut job = first;
         loop {
-            if let Err(error) = self.carry_out(&job) {
-                self.link.failed(job.ordered(), causes(&error));
+            match std::panic::catch_unwind(AssertUnwindSafe(|| self.carry_out(&job))) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => self.link.failed(job.ordered(), causes(&error)),
+                Err(panic) => {
+                    let why = panicked(panic.as_ref());
+                    tracing::error!(?job, %why, "carrying out an order panicked; it is answered as failed and the next order goes on");
+                    self.link.failed(
+                        job.ordered(),
+                        format!("the storage server failed while carrying it out: {why}"),
+                    );
+                }
             }
             let mut queues = self.queues();
             match queues.get_mut(&subject).and_then(VecDeque::pop_front) {
@@ -249,6 +260,14 @@ fn in_use(refused: &[Refused]) -> String {
     format!("still in use on this worker: {}", each.join(", "))
 }
 
+fn panicked(panic: &(dyn Any + Send)) -> String {
+    match (panic.downcast_ref::<&str>(), panic.downcast_ref::<String>()) {
+        (Some(why), _) => (*why).to_owned(),
+        (_, Some(why)) => why.clone(),
+        _ => "a panic that says nothing".to_owned(),
+    }
+}
+
 fn causes(error: &dyn std::error::Error) -> String {
     let mut text = error.to_string();
     let mut source = error.source();
@@ -258,4 +277,84 @@ fn causes(error: &dyn std::error::Error) -> String {
         source = cause.source();
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::engine::{EngineConfig, NodeName, PageSink, PageSource};
+    use crate::vhost;
+
+    struct Panicking;
+
+    impl Module for Panicking {
+        fn outgoing(&self, layer: &MemoryLayerName) -> std::io::Result<Box<dyn PageSource>> {
+            panic!("the module broke on {layer}");
+        }
+
+        fn incoming(&self, _: &MemoryLayerName) -> std::io::Result<Box<dyn PageSink>> {
+            Err(std::io::Error::other("no memory comes in here"))
+        }
+    }
+
+    struct Plenty;
+
+    impl vhost::Room for Plenty {
+        fn free(&self) -> std::io::Result<vhost::Free> {
+            Ok(vhost::Free {
+                free: 1 << 40,
+                total: 1 << 40,
+            })
+        }
+    }
+
+    #[test]
+    fn an_order_whose_carrying_out_panics_is_answered_as_failed_and_the_next_one_goes_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let link = Link::new();
+        let engine = Engine::new(EngineConfig {
+            node: NodeName::from("worker-test"),
+            local: directory.path().to_path_buf(),
+            pools: HashMap::new(),
+            chunk: crate::engine::CHUNK,
+            segment: crate::engine::SEGMENT,
+            cluster: link.clone(),
+            pieces: 4,
+        })
+        .unwrap();
+        let blocks = Arc::new(Blocks::new(
+            engine.clone(),
+            vhost::Watcher::start(Arc::new(Plenty), vhost::BUDGET).unwrap(),
+            directory.path().join("vhost"),
+            1,
+        ));
+        let orders = Orders::new(engine, link.clone(), Arc::new(Panicking), blocks);
+        let layer = MemoryLayerName::try_from("mem_panics".to_owned()).unwrap();
+        orders.order(Order::Save(layer.clone()));
+        orders.order(Order::Save(layer));
+        let started = Instant::now();
+        while link.failures().len() < 2 {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "answered: {:?}",
+                link.failures()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for failed in link.failures() {
+            assert!(
+                failed.why.contains("the module broke on mem_panics"),
+                "{}",
+                failed.why
+            );
+            assert!(matches!(
+                failed.order.and_then(|order| order.order),
+                Some(crate::ordered::Order::Save(_))
+            ));
+        }
+        assert!(orders.queues().is_empty(), "nothing waits behind the panic");
+    }
 }

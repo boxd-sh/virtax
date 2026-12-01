@@ -138,7 +138,17 @@ fn check_ring(file: &File, before_kick: impl FnOnce()) {
     let (ours, theirs) = UnixStream::pair().unwrap();
     let serving = std::thread::spawn({
         let block = block.clone();
-        move || serve(theirs, block, id("gated"), 1, &super::Channel::default())
+        move || {
+            serve(
+                theirs,
+                block,
+                id("gated"),
+                1,
+                &super::Channel::default(),
+                &watcher(),
+                "gated",
+            )
+        }
     });
     let mut frontend = Frontend::from_stream(ours, 1);
     frontend.set_owner().unwrap();
@@ -311,7 +321,17 @@ fn a_frontend_that_gave_a_channel_is_told_on_it_when_the_disk_grows_and_reads_th
     let (ours, theirs) = UnixStream::pair().unwrap();
     let serving = std::thread::spawn({
         let (block, told) = (block.clone(), told.clone());
-        move || serve(theirs, block, id("growing"), 1, &told)
+        move || {
+            serve(
+                theirs,
+                block,
+                id("growing"),
+                1,
+                &told,
+                &watcher(),
+                "growing",
+            )
+        }
     });
     let mut frontend = Frontend::from_stream(ours, 1);
     frontend.set_owner().unwrap();
@@ -340,5 +360,417 @@ fn a_frontend_that_gave_a_channel_is_told_on_it_when_the_disk_grows_and_reads_th
     assert_eq!(capacity(&mut frontend), (3 << 30) / 512);
 
     drop(frontend);
+    serving.join().unwrap().unwrap();
+}
+
+struct Plenty;
+
+impl super::Room for Plenty {
+    fn free(&self) -> std::io::Result<super::Free> {
+        Ok(super::Free {
+            free: 1 << 40,
+            total: 1 << 40,
+        })
+    }
+}
+
+fn watcher() -> Arc<super::Watcher> {
+    super::Watcher::start(Arc::new(Plenty), super::BUDGET).unwrap()
+}
+
+struct Space(AtomicU64);
+
+impl super::Room for Space {
+    fn free(&self) -> std::io::Result<super::Free> {
+        Ok(super::Free {
+            free: self.0.load(Ordering::SeqCst),
+            total: 1 << 40,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Recorded {
+    done: Mutex<Vec<String>>,
+    unpushed: AtomicU64,
+}
+
+impl Recorded {
+    fn done(&self) -> Vec<String> {
+        self.done.lock().unwrap().clone()
+    }
+}
+
+impl Block for Recorded {
+    type Error = std::io::Error;
+
+    fn size(&self) -> u64 {
+        1 << 30
+    }
+
+    fn read(&self, _: u64, into: &mut [u8]) -> std::io::Result<()> {
+        into.fill(0x5a);
+        Ok(())
+    }
+
+    fn write(&self, at: u64, _: &[u8]) -> std::io::Result<()> {
+        self.done.lock().unwrap().push(format!("write {at}"));
+        Ok(())
+    }
+
+    fn write_zeroes(&self, at: u64, _: u64) -> std::io::Result<()> {
+        self.done.lock().unwrap().push(format!("zeroes {at}"));
+        Ok(())
+    }
+
+    fn discard(&self, at: u64, _: u64) -> std::io::Result<()> {
+        self.done.lock().unwrap().push(format!("discard {at}"));
+        Ok(())
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        self.done.lock().unwrap().push("flush".into());
+        Ok(())
+    }
+
+    fn unpushed(&self) -> u64 {
+        self.unpushed.load(Ordering::SeqCst)
+    }
+}
+
+struct Ring {
+    frontend: Frontend,
+    memory: GuestMemoryMmap,
+    kick: EventFd,
+    _call: EventFd,
+    _file: File,
+    serving: std::thread::JoinHandle<std::io::Result<()>>,
+}
+
+fn ring<B: Block>(block: Arc<B>, watcher: Arc<super::Watcher>) -> Ring {
+    let file = memfd();
+    let region =
+        MmapRegion::from_file(FileOffset::new(file.try_clone().unwrap(), 0), MEMORY).unwrap();
+    let user = region.as_ptr() as u64;
+    let memory =
+        GuestMemoryMmap::from_regions(vec![GuestRegionMmap::new(region, GuestAddress(0)).unwrap()])
+            .unwrap();
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let serving = std::thread::spawn(move || {
+        serve(
+            theirs,
+            block,
+            id("held"),
+            1,
+            &super::Channel::default(),
+            &watcher,
+            "held",
+        )
+    });
+    let mut frontend = Frontend::from_stream(ours, 1);
+    frontend.set_owner().unwrap();
+    frontend.get_features().unwrap();
+    let protocol = vhost::vhost_user::VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits();
+    frontend.set_features(VERSION_1 | protocol).unwrap();
+    frontend.get_protocol_features().unwrap();
+    frontend
+        .set_protocol_features(VhostUserProtocolFeatures::CONFIG | VhostUserProtocolFeatures::MQ)
+        .unwrap();
+    frontend
+        .set_mem_table(&[VhostUserMemoryRegionInfo {
+            guest_phys_addr: 0,
+            memory_size: MEMORY as u64,
+            userspace_addr: user,
+            mmap_offset: 0,
+            mmap_handle: file.as_raw_fd(),
+        }])
+        .unwrap();
+    frontend.set_vring_num(0, SIZE).unwrap();
+    frontend
+        .set_vring_addr(
+            0,
+            &VringConfigData {
+                queue_max_size: SIZE,
+                queue_size: SIZE,
+                flags: 0,
+                desc_table_addr: user + TABLE,
+                used_ring_addr: user + USED,
+                avail_ring_addr: user + AVAILABLE,
+                log_addr: None,
+            },
+        )
+        .unwrap();
+    frontend.set_vring_base(0, 0).unwrap();
+    let call = EventFd::new(0).unwrap();
+    let kick = EventFd::new(0).unwrap();
+    frontend.set_vring_call(0, &call).unwrap();
+    frontend.set_vring_kick(0, &kick).unwrap();
+    frontend.set_vring_enable(0, true).unwrap();
+    Ring {
+        frontend,
+        memory,
+        kick,
+        _call: call,
+        _file: file,
+        serving,
+    }
+}
+
+const OUT: u32 = 1;
+const FLUSH: u32 = 4;
+
+impl Ring {
+    fn header(&self, request: u16) -> u64 {
+        BUFFERS + u64::from(request) * 0x2000
+    }
+
+    fn change(&self, request: u16, kind: u32, sector: u64) {
+        let memory = &self.memory;
+        let first = request * 3;
+        let header = self.header(request);
+        memory.write_obj(kind, GuestAddress(header)).unwrap();
+        memory.write_obj(sector, GuestAddress(header + 8)).unwrap();
+        memory
+            .write_obj(0xffu8, GuestAddress(header + 0x1fff))
+            .unwrap();
+        match kind {
+            OUT => {
+                descriptor(memory, first, header, 16, NEXT, first + 1);
+                descriptor(memory, first + 1, header + 0x1000, 4096, NEXT, first + 2);
+                descriptor(memory, first + 2, header + 0x1fff, 1, WRITE, 0);
+            }
+            _ => {
+                descriptor(memory, first, header, 16, NEXT, first + 2);
+                descriptor(memory, first + 2, header + 0x1fff, 1, WRITE, 0);
+            }
+        }
+        memory
+            .write_obj(first, GuestAddress(AVAILABLE + 4 + u64::from(request) * 2))
+            .unwrap();
+    }
+
+    fn submit(&self, count: u16) {
+        self.memory
+            .write_obj(count, GuestAddress(AVAILABLE + 2))
+            .unwrap();
+        self.kick.write(1).unwrap();
+    }
+
+    fn answered(&self) -> u16 {
+        self.memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap()
+    }
+
+    fn status(&self, request: u16) -> u8 {
+        self.memory
+            .read_obj::<u8>(GuestAddress(self.header(request) + 0x1fff))
+            .unwrap()
+    }
+
+    fn until_answered(&self, count: u16, within: Duration) {
+        let started = std::time::Instant::now();
+        while self.answered() < count {
+            assert!(
+                started.elapsed() < within,
+                "{} of {count} requests answered",
+                self.answered()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+const ROOM: Duration = Duration::from_millis(300);
+
+#[test]
+fn writes_wait_unfailed_while_reads_go_on_and_complete_in_order_once_there_is_room() {
+    let block = Arc::new(Recorded::default());
+    block.unpushed.store(2 << 20, Ordering::SeqCst);
+    let ring = ring(
+        block.clone(),
+        super::Watcher::start(Arc::new(Plenty), 1 << 20).unwrap(),
+    );
+    std::thread::sleep(ROOM);
+    ring.change(0, OUT, 8);
+    read_request(&ring.memory, 1, 16);
+    ring.change(2, FLUSH, 0);
+    ring.change(3, OUT, 24);
+    ring.submit(4);
+    ring.until_answered(1, Duration::from_secs(2));
+    assert_eq!(ring.status(1), 0, "the read is answered");
+    std::thread::sleep(ROOM);
+    assert_eq!(
+        ring.answered(),
+        1,
+        "only the read is answered while writes wait"
+    );
+    for request in [0, 2, 3] {
+        assert_eq!(
+            ring.status(request),
+            0xff,
+            "request {request} is left as it was"
+        );
+    }
+    assert!(
+        block.done().is_empty(),
+        "nothing is written: {:?}",
+        block.done()
+    );
+
+    block.unpushed.store(0, Ordering::SeqCst);
+    ring.until_answered(4, Duration::from_secs(3));
+    for request in [0, 2, 3] {
+        assert_eq!(
+            ring.status(request),
+            0,
+            "request {request} is done, not failed"
+        );
+    }
+    let done = block.done();
+    let first = done.iter().position(|seen| seen == "write 4096").unwrap();
+    let flush = done.iter().position(|seen| seen == "flush").unwrap();
+    assert!(
+        first < flush,
+        "the flush waits behind the write before it: {done:?}"
+    );
+    assert!(done.contains(&"write 12288".to_owned()), "{done:?}");
+    drop(ring.frontend);
+    ring.serving.join().unwrap().unwrap();
+}
+
+#[test]
+fn writes_wait_while_the_worker_s_disk_is_short_of_room_and_go_on_once_it_is_not() {
+    let space = Arc::new(Space(AtomicU64::new(1 << 30)));
+    let block = Arc::new(Recorded::default());
+    let ring = ring(
+        block.clone(),
+        super::Watcher::start(space.clone(), super::BUDGET).unwrap(),
+    );
+    std::thread::sleep(ROOM);
+    ring.change(0, OUT, 8);
+    ring.submit(1);
+    std::thread::sleep(ROOM);
+    assert_eq!(ring.answered(), 0);
+    space.0.store(100 << 30, Ordering::SeqCst);
+    ring.until_answered(1, Duration::from_secs(2));
+    assert_eq!(ring.status(0), 0);
+    assert_eq!(block.done(), ["write 4096"]);
+    drop(ring.frontend);
+    ring.serving.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_disk_whose_writes_wait_holds_up_no_other_disk() {
+    let watcher = super::Watcher::start(Arc::new(Plenty), 1 << 20).unwrap();
+    let full = Arc::new(Recorded::default());
+    full.unpushed.store(2 << 20, Ordering::SeqCst);
+    let other = Arc::new(Recorded::default());
+    let waiting = ring(full.clone(), watcher.clone());
+    let going = ring(other.clone(), watcher);
+    std::thread::sleep(ROOM);
+    waiting.change(0, OUT, 8);
+    waiting.submit(1);
+    going.change(0, OUT, 8);
+    going.change(1, FLUSH, 0);
+    going.submit(2);
+    going.until_answered(2, Duration::from_secs(1));
+    assert_eq!(going.status(0), 0);
+    assert_eq!(going.status(1), 0);
+    assert_eq!(waiting.answered(), 0);
+    assert!(full.done().is_empty());
+    for ring in [waiting, going] {
+        drop(ring.frontend);
+        ring.serving.join().unwrap().unwrap();
+    }
+}
+
+#[test]
+fn a_disk_whose_vmm_is_gone_with_writes_waiting_ends_without_touching_the_machine_s_memory() {
+    let block = Arc::new(Recorded::default());
+    block.unpushed.store(2 << 20, Ordering::SeqCst);
+    let ring = ring(
+        block.clone(),
+        super::Watcher::start(Arc::new(Plenty), 1 << 20).unwrap(),
+    );
+    std::thread::sleep(ROOM);
+    ring.change(0, OUT, 8);
+    ring.change(1, FLUSH, 0);
+    ring.submit(2);
+    std::thread::sleep(ROOM);
+    let (ended, end) = channel();
+    let Ring {
+        frontend,
+        serving,
+        memory,
+        ..
+    } = ring;
+    drop(frontend);
+    std::thread::spawn(move || {
+        let _ = ended.send(serving.join().unwrap());
+    });
+    end.recv_timeout(Duration::from_secs(2))
+        .expect("serving ends though writes wait")
+        .unwrap();
+    assert_eq!(memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(), 0);
+    for request in 0..2u64 {
+        assert_eq!(
+            memory
+                .read_obj::<u8>(GuestAddress(BUFFERS + request * 0x2000 + 0x1fff))
+                .unwrap(),
+            0xff
+        );
+    }
+    assert!(block.done().is_empty());
+}
+
+#[test]
+fn a_vmm_that_stops_the_queues_to_save_or_stop_its_machine_gets_every_waiting_write_done() {
+    let block = Arc::new(Recorded::default());
+    block.unpushed.store(2 << 20, Ordering::SeqCst);
+    let ring = ring(
+        block.clone(),
+        super::Watcher::start(Arc::new(Plenty), 1 << 20).unwrap(),
+    );
+    std::thread::sleep(ROOM);
+    ring.change(0, OUT, 8);
+    ring.change(1, FLUSH, 0);
+    ring.change(2, OUT, 24);
+    ring.submit(3);
+    std::thread::sleep(ROOM);
+    assert_eq!(ring.answered(), 0);
+    let Ring {
+        frontend,
+        serving,
+        memory,
+        ..
+    } = ring;
+    let (based, base) = channel();
+    let stopping = std::thread::spawn(move || {
+        let _ = based.send(frontend.get_vring_base(0));
+        frontend
+    });
+    assert_eq!(
+        base.recv_timeout(Duration::from_secs(5))
+            .expect("the base is given though the disk is still short of room")
+            .unwrap(),
+        3
+    );
+    assert_eq!(memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(), 3);
+    for request in 0..3u64 {
+        assert_eq!(
+            memory
+                .read_obj::<u8>(GuestAddress(BUFFERS + request * 0x2000 + 0x1fff))
+                .unwrap(),
+            0
+        );
+    }
+    let done = block.done();
+    let first = done.iter().position(|seen| seen == "write 4096").unwrap();
+    let flush = done.iter().position(|seen| seen == "flush").unwrap();
+    assert!(
+        first < flush,
+        "the flush waits behind the write before it: {done:?}"
+    );
+    assert!(done.contains(&"write 12288".to_owned()), "{done:?}");
+    drop(stopping.join().unwrap());
     serving.join().unwrap().unwrap();
 }

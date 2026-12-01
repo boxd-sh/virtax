@@ -11,13 +11,13 @@ import { useState } from "react";
 
 export function Describing({ described, set }: { described: Described; set: (next: Described) => void }) {
   return (
-    <Section title="Name, labels and tags" says="For people to tell things apart and to find them again; virtax gives them no meaning.">
+    <Section title="Name, labels and tags" says="These help people tell things apart and find them again; virtax gives them no meaning.">
       <div className="flex flex-col gap-l">
         <TextField
           label="Name"
           holds={described.name ?? ""}
           set={(name) => set({ ...described, name })}
-          hint={`At most ${limits.name} characters. Names need not be unique: only the id tells things apart.`}
+          hint={`At most ${limits.name} characters. Names do not have to be unique; only the id identifies an item.`}
           optional
         />
         <LabelsField labels={described.labels ?? {}} tags={described.tags ?? []} set={(next) => set({ ...described, ...next })} limits={limits} />

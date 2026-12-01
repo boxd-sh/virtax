@@ -85,10 +85,10 @@ export function EnvironmentFields({ holds, set }: { holds: Environment; set: (ne
   const file = (at: number, next: File) => set({ ...holds, files: files.map((one, here) => (here === at ? next : one)) });
   return (
     <div className="flex flex-col gap-l">
-      <Section level="part" title="Variables" says="For the command and for everything started inside later, over the image's own. A variable can take its value from a secret, which is never shown here.">
+      <Section level="part" title="Variables" says="Available to the command and to everything started inside the machine later, on top of the image's own variables. A variable can take its value from a secret; the value is never shown here.">
         <VariablesField holds={holds.env} set={(env) => set({ ...holds, env })} />
       </Section>
-      <Section level="part" title="Every secret of a store" says="Each secret of each store chosen here becomes a variable of the secret's own name.">
+      <Section level="part" title="Every secret of a store" says="Every secret in the stores chosen here becomes a variable with the secret's name.">
         <div className="flex flex-col gap-s">
           <SelectField<StoreId>
             label="Add a store"

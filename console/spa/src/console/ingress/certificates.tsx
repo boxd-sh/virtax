@@ -71,7 +71,7 @@ export function Certificates({ place }: { place: Extract<Place, { at: "certifica
       <PageHeading
         title="Certificates"
         count={certificates.state === "ready" ? certificates.value.certificates.length : undefined}
-        says="What the cluster shows callers when it ends TLS for a host: got from an issuer and kept new, or made elsewhere and given in secrets."
+        says="Certificates the cluster presents to callers when it ends TLS for a host. Each is either obtained from an issuer and renewed automatically, or made elsewhere and provided through secrets."
         actions={
           <Button emphasis="primary" does={() => go({ at: "certificates", open: "new" })}>
             New certificate
@@ -114,7 +114,7 @@ export function Certificates({ place }: { place: Extract<Place, { at: "certifica
         narrowed={issuer !== undefined || covering !== ""}
         empty={{
           title: "No certificates yet",
-          says: "A certificate proves to callers that a host's name is yours. Hosts usually get one by themselves, from the default issuer. Make one here to share it between hosts, to get it from another issuer, or to bring one made elsewhere.",
+          says: "A certificate proves to callers that a host's name is yours. Hosts usually get one automatically from the default issuer. Add one here to share it between hosts, to get it from another issuer, or to use one made elsewhere.",
           first: { label: "New certificate", does: () => go({ at: "certificates", open: "new" }) },
         }}
         again={certificates.again}

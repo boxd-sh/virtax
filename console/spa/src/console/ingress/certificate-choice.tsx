@@ -16,7 +16,7 @@ export function useIssuers() {
 }
 
 function kindOf(issuer: IssuerSeen): string {
-  return issuer.kind === "ca" ? "A certificate authority the cluster holds" : { http: "ACME, proved over HTTP: no wildcards", dns: "ACME, proved over DNS: only names in the cluster's zones", both: "ACME, proved over DNS in the cluster's zones and over HTTP for any other name" }[proves(issuer)];
+  return issuer.kind === "ca" ? "A certificate authority the cluster holds" : { http: "ACME, proved over HTTP: no wildcards", dns: "ACME, proved over DNS: only names in the cluster's zones", both: "ACME. Proved over DNS for names in the cluster's zones, over HTTP for any other name" }[proves(issuer)];
 }
 
 export function CertificateChoice({ holds, set, hostname, offerDefault }: { holds: CertificateWay; set: (next: CertificateWay) => void; hostname: HostName | undefined; offerDefault: boolean }) {
@@ -34,13 +34,13 @@ export function CertificateChoice({ holds, set, hostname, offerDefault }: { hold
                 {
                   value: "default" as const,
                   label: "Get one from the default issuer",
-                  says: issuers.default ? `The cluster gets one from ${issuers.default} and keeps it with the host.` : undefined,
-                  off: listed.state === "ready" && !issuers.default ? "The cluster's configuration names no default issuer" : undefined,
+                  says: issuers.default ? `The cluster obtains one from ${issuers.default} and keeps it with the host.` : undefined,
+                  off: listed.state === "ready" && !issuers.default ? "The cluster's configuration does not name a default issuer" : undefined,
                 },
               ]
             : []),
-          { value: "issuer" as const, label: "Get one from an issuer", says: "The cluster gets one for the host's name from the issuer you choose, and keeps it with the host." },
-          { value: "certificate" as const, label: "Use a certificate the cluster has", says: "One that covers the host's name; it stays when the host goes." },
+          { value: "issuer" as const, label: "Get one from an issuer", says: "The cluster obtains one for the host's name from the issuer you choose, and keeps it with the host." },
+          { value: "certificate" as const, label: "Use a certificate the cluster has", says: "It must cover the host's name. It is kept when the host is removed." },
         ]}
         chosen={holds.way}
         choose={(way) => set(way === "issuer" ? { way, issuer: issuers.default } : way === "certificate" ? { way } : { way: "default" })}
@@ -71,7 +71,7 @@ export function CertificateChoice({ holds, set, hostname, offerDefault }: { hold
               options={value.certificates.map((one) => ({ value: one.id, label: called(one, one.id), says: `${one.hostnames.join(", ")} · ${one.state}` }))}
               chosen={holds.certificate}
               choose={(certificate) => set({ way: "certificate", certificate })}
-              hint={value.certificates.length === 0 ? "No certificate the cluster has covers this name." : "Only certificates that cover the host's name are listed."}
+              hint={value.certificates.length === 0 ? "None of the cluster's certificates covers this name." : "Only certificates that cover the host's name are listed."}
             />
           )}
         </Awaits>

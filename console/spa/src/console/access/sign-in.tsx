@@ -70,8 +70,8 @@ export function SignIn() {
               <h1 className="text-title font-strong">Sign in</h1>
               <p className="text-muted">
                 {known
-                  ? `Use the account your organisation signs in with, at ${(provider as { issuer: string }).issuer}. Your browser goes to its sign-in page and comes back here.`
-                  : "Use the account your organisation signs in with. Your browser goes to its sign-in page and comes back here."}
+                  ? `Use the account your organisation signs in with, at ${(provider as { issuer: string }).issuer}. You will be sent to its sign-in page and then brought back here.`
+                  : "Use the account your organisation signs in with. You will be sent to its sign-in page and then brought back here."}
               </p>
               <div>
                 <Button emphasis="primary" does={begin} busy={face.face === "leaving" || provider === undefined}>
@@ -87,14 +87,14 @@ export function SignIn() {
           ) : face.face === "no-provider" ? (
             <Callout tone="warning" title="Nobody can sign in yet">
               <p>
-                This cluster's configuration names no OpenID Connect provider to sign in with, so nobody can sign in, here or with vx, and no API key can be made. Until it does, the cluster refuses every call.
+                This cluster's configuration does not name an OpenID Connect provider. Until it does, nobody can sign in, here or with vx, no API key can be made, and the cluster refuses every call.
               </p>
-              <p className="mt-s">Whoever runs the cluster names the provider in the common part of every node's configuration, with the cluster's client id at the provider and this console's address.</p>
+              <p className="mt-s">To fix this, whoever runs the cluster adds the provider to the shared part of every node's configuration, together with the cluster's client id at the provider and the address of this console.</p>
             </Callout>
           ) : (
             <>
-              <h1 className="text-title font-strong">That did not work</h1>
-              <p className="text-muted">The sign-in could not be finished. It may have taken too long, or the provider did not say who you are.</p>
+              <h1 className="text-title font-strong">Sign-in failed</h1>
+              <p className="text-muted">The sign-in could not be completed. It may have timed out, or the provider did not confirm who you are.</p>
               <Problem of={face.failure} />
               <div>
                 <Button emphasis="primary" does={begin}>

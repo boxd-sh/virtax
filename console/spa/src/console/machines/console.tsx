@@ -9,7 +9,7 @@ import { api } from "../console";
 
 export const settle = 1000;
 
-export const broke = () => fail("unavailable", "the connection broke");
+export const broke = () => fail("unavailable", "the connection was lost");
 
 export function SerialConsole({ machine }: { machine: Placed }) {
   const running = machine.phase === "running";
@@ -48,8 +48,8 @@ export function SerialConsole({ machine }: { machine: Placed }) {
 
   if (!running) {
     return (
-      <Callout tone="note" title="The serial console works while the machine runs">
-        {`This machine is ${machine.phase}. Start it, resume it or wake it to reach its serial port.`}
+      <Callout tone="note" title="The serial console is only available while the machine is running">
+        {`This machine is ${machine.phase}. Start, resume or wake it to use its serial port.`}
       </Callout>
     );
   }
@@ -57,8 +57,8 @@ export function SerialConsole({ machine }: { machine: Placed }) {
     <div className="flex flex-col gap-m">
       <p className="text-body text-muted">
         {machine.shape.kind === "efi"
-          ? "The machine's serial port: what its system writes there, and a way to type into it. For an efi machine it is the only way in beside its nets."
-          : "The machine's serial port: what its kernel and init write there, and a way to type into it. It works whatever runs inside."}
+          ? "The machine's serial port: it shows what the system writes there and lets you type into it. For an efi machine, it is the only way in apart from its nets."
+          : "The machine's serial port: it shows what the kernel and init write there and lets you type into it. It works regardless of what runs inside."}
       </p>
       <div>
         <Terminal session={session} type={type} again={() => setRound((now) => now + 1)} againLabel="Connect again" />

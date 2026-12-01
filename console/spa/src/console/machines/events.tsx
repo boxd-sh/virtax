@@ -17,7 +17,7 @@ export function MachineEvents({ machine }: { machine: Placed }) {
         following={following}
         follow={setFollowing}
         noun="events"
-        empty={{ title: "Nothing has happened yet", says: `What happens to ${machine.name ?? "this machine"}, such as starting, stopping and moving, shows here as it happens.` }}
+        empty={{ title: "Nothing has happened yet", says: `Events for ${machine.name ?? "this machine"}, such as starting, stopping and moving, appear here as they happen.` }}
         again={events.again}
       />
     </div>

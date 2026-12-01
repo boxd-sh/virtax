@@ -8,7 +8,8 @@ use vm_memory::GuestMemoryMmap;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use super::Block;
-use super::request::{self, ID_BYTES};
+use super::request::{self, ID_BYTES, Order};
+use super::room::{Gate, Waiting};
 use super::workers::Workers;
 
 pub type Call = Arc<Mutex<Option<EventFd>>>;
@@ -18,6 +19,7 @@ pub struct Serving<B> {
     pub id: [u8; ID_BYTES],
     pub memory: Arc<GuestMemoryMmap>,
     pub workers: Arc<Workers>,
+    pub gate: Arc<Gate>,
 }
 
 struct Shared<B> {
@@ -52,11 +54,37 @@ impl<B: Block> Shared<B> {
                 }
             }
         }
+        self.settle_one();
+    }
+
+    fn settle_one(&self) {
         let mut in_flight = locked(&self.in_flight);
         *in_flight -= 1;
         if *in_flight == 0 {
             self.settled.notify_all();
         }
+    }
+
+    fn carry_out(
+        self: &Arc<Self>,
+        head: u16,
+        descriptors: Vec<Descriptor>,
+        done: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        let shared = self.clone();
+        self.serving.workers.run(move || {
+            let serving = &shared.serving;
+            let answer = request::handle(
+                serving.memory.as_ref(),
+                serving.disk.as_ref(),
+                &serving.id,
+                &descriptors,
+            );
+            shared.answer(head, answer.written);
+            if let Some(done) = done {
+                done();
+            }
+        });
     }
 
     fn take(self: &Arc<Self>) -> Result<bool, virtio_queue::Error> {
@@ -72,17 +100,20 @@ impl<B: Block> Shared<B> {
         };
         *locked(&self.in_flight) += taken.len();
         for (head, descriptors) in taken {
-            let shared = self.clone();
-            self.serving.workers.run(move || {
-                let serving = &shared.serving;
-                let answer = request::handle(
-                    serving.memory.as_ref(),
-                    serving.disk.as_ref(),
-                    &serving.id,
-                    &descriptors,
-                );
-                shared.answer(head, answer.written);
-            });
+            match request::order(memory, &descriptors) {
+                Order::Goes => self.carry_out(head, descriptors, None),
+                Order::Changes { flush } => {
+                    let waiting = Box::new(Held {
+                        shared: self.clone(),
+                        head,
+                        descriptors,
+                        flush,
+                    });
+                    if let Some(now) = self.serving.gate.admit(waiting) {
+                        now.go(Box::new(|| {}));
+                    }
+                }
+            }
         }
         Ok(more)
     }
@@ -95,6 +126,33 @@ impl<B: Block> Shared<B> {
                 .wait(in_flight)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+    }
+}
+
+struct Held<B> {
+    shared: Arc<Shared<B>>,
+    head: u16,
+    descriptors: Vec<Descriptor>,
+    flush: bool,
+}
+
+impl<B: Block> Waiting for Held<B> {
+    fn flush(&self) -> bool {
+        self.flush
+    }
+
+    fn go(self: Box<Self>, done: Box<dyn FnOnce() + Send>) {
+        let Self {
+            shared,
+            head,
+            descriptors,
+            ..
+        } = *self;
+        shared.carry_out(head, descriptors, Some(done));
+    }
+
+    fn drop_unanswered(self: Box<Self>) {
+        self.shared.settle_one();
     }
 }
 

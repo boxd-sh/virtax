@@ -322,7 +322,7 @@ export function DataTable<Row>({
       whole(
         <div className="flex w-full justify-center px-l pt-page pb-xxl">
           <div className="flex max-w-[400px] flex-col items-center gap-m text-center">
-            <h3 className="text-large font-strong text-text">{`The ${noun[1]} could not be loaded`}</h3>
+            <h3 className="text-large font-strong text-text">{`The ${noun[1]} could not be loaded. This is usually temporary.`}</h3>
             <div className="text-left">
               <Problem of={face.failure} />
             </div>

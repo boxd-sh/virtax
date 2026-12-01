@@ -16,7 +16,7 @@ export function JoinNode() {
   const [name, setName] = useState("");
   const [address, setAddress] = useState("");
   const [failure, setFailure] = useState<Failure | undefined>(undefined);
-  const ready: true | string = name === "" ? "Give the node its name" : address === "" ? "Give the address the control nodes reach it at" : true;
+  const ready: true | string = name === "" ? "Type the node's name" : address === "" ? "Type the address at which the control nodes can reach it" : true;
 
   return (
     <Sheet title="Add a node" breadth="narrow" unsaved={name !== "" || address !== ""} close={close}>
@@ -37,8 +37,7 @@ export function JoinNode() {
         }}
       >
         <Callout tone="note" title="Before you add a node">
-          Adding a node makes it a member of the cluster that learns: from then on the leader sends it every change. The node itself must already be set up and running with the cluster's configuration, the node key among it; a
-          node that does not have the key cannot learn the cluster's state or tell it anything. Control nodes are not added here: they are named in the configuration.
+          Adding a node makes it a learning member of the cluster: from then on, the leader sends it every change. The node must already be set up and running with the cluster's configuration, including the node key. Without the key, it cannot learn the cluster's state or report anything to it. Control nodes are not added here; they are named in the configuration.
         </Callout>
         <Section title="Node">
           <div className="flex flex-col gap-l">
@@ -46,18 +45,18 @@ export function JoinNode() {
               label="Kind"
               shape="cards"
               options={[
-                { value: "worker", label: "Worker", says: "Runs machines. New machines may be placed on it as soon as it serves." },
-                { value: "ingress", label: "Ingress node", says: "Where the outside reaches the cluster: it holds the outside addresses its own configuration names." },
+                { value: "worker", label: "Worker", says: "Runs machines. New machines can be placed on it as soon as it is serving." },
+                { value: "ingress", label: "Ingress node", says: "Where traffic from outside enters the cluster. It holds the outside addresses named in its own configuration." },
               ]}
               chosen={kind}
               choose={(next) => setKind(next ?? "worker")}
             />
-            <TextField label="Name" holds={name} set={setName} hint="The name in the node's own configuration." example="worker-3" mono />
+            <TextField label="Name" holds={name} set={setName} hint="The name set in the node's own configuration." example="worker-3" mono />
             <TextField
               label="Address"
               holds={address}
               set={setAddress}
-              hint="A host name or an IP address, without a port, at which the control nodes can reach the node."
+              hint="A host name or IP address, without a port, at which the control nodes can reach the node."
               example="10.20.63.22"
               mono
             />

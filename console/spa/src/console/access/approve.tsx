@@ -18,7 +18,7 @@ import type { Place } from "../places";
 
 type Waiting = { what?: string; since: Date };
 
-const again = "Check the code against what the program shows, or start again in the program: a code works for a short while only.";
+const again = "Check the code against the one the program shows. Codes are only valid for a short time; if this one has expired, start the sign-in again from the program.";
 
 export function Approve({ place }: { place: Extract<Place, { at: "approve" }> }) {
   const [code, setCode] = useState(place.code ?? "");
@@ -55,11 +55,11 @@ export function Approve({ place }: { place: Extract<Place, { at: "approve" }> })
     <div className="flex max-w-form flex-col">
       <PageHeading
         title="Approve a program"
-        says="A program without a browser of its own, such as vx on another computer, signs in by showing a code and this page's address. Type the code it shows to sign it in as you."
+        says="Programs that cannot open a browser, such as vx on another computer, sign in by showing a code and the address of this page. Type that code here to sign the program in as you."
       />
       <div className="flex flex-col gap-l">
-        <Awaits loading={me} waiting={<Skeleton shape="line" />} failed={() => <p className="text-body text-text">{`You are signed in as ${who}. The program will be signed in as ${who} too.`}</p>}>
-          {() => <p className="text-body text-text">{`You are signed in as ${who}. The program will be signed in as ${who} too.`}</p>}
+        <Awaits loading={me} waiting={<Skeleton shape="line" />} failed={() => <p className="text-body text-text">{`You are signed in as ${who}. The program will be signed in as ${who} as well.`}</p>}>
+          {() => <p className="text-body text-text">{`You are signed in as ${who}. The program will be signed in as ${who} as well.`}</p>}
         </Awaits>
         <TextField
           label="Code"
@@ -69,26 +69,26 @@ export function Approve({ place }: { place: Extract<Place, { at: "approve" }> })
             setAnswered(undefined);
           }}
           example="ABCD-EFGH"
-          hint="The code the program shows. It works for a short while only."
+          hint="The code shown by the program. It is only valid for a short time."
           mono
         />
         {waiting?.state === "waiting" && <Skeleton shape="line" />}
         {waiting?.state === "ready" && !answered && (
-          <Callout tone="note" title="Waiting with this code">
+          <Callout tone="note" title="A program is waiting for this code">
             <div className="flex flex-col gap-s">
               <Details<Waiting>
                 of={waiting.value}
                 fields={{
-                  "What is asking": (one) => one.what ?? "The program did not say what it is",
+                  "What is asking": (one) => one.what ?? "The program did not identify itself",
                   "Waiting since": (one) => <Moment at={one.since} form="ago" />,
                 }}
               />
-              <p>If this is not a program you started yourself just now, do not approve it.</p>
+              <p>Only approve this if you started the program yourself just now.</p>
             </div>
           </Callout>
         )}
         {waiting?.state === "failed" && !answered && (
-          <Callout tone="problem" title="Nothing is waiting with this code">
+          <Callout tone="problem" title="No program is waiting for this code">
             <div className="flex flex-col gap-s">
               <Problem of={waiting.failure} />
               <p>{again}</p>
@@ -98,7 +98,7 @@ export function Approve({ place }: { place: Extract<Place, { at: "approve" }> })
         <div>
           <Button
             emphasis="primary"
-            off={code === "" ? "Type the code first" : waiting?.state !== "ready" && "Nothing is waiting with this code"}
+            off={code === "" ? "Type the code first" : waiting?.state !== "ready" && "No program is waiting for this code"}
             does={() =>
               act({
                 label: "Approve",
@@ -109,7 +109,7 @@ export function Approve({ place }: { place: Extract<Place, { at: "approve" }> })
                 },
                 asks: {
                   title: waiting?.state === "ready" && waiting.value.what ? `Sign in ${waiting.value.what}?` : `Sign in the program showing ${code}?`,
-                  says: `Approve only a code you see on a program you started yourself. The program will be able to do everything ${who} can, until its session ends; it cannot be signed out from the console.`,
+                  says: `Only approve a code shown by a program you started yourself. The program will be able to do everything ${who} can until its session ends, and its session cannot be ended from the console.`,
                   confirm: "Approve",
                 },
                 done: `Approved the program showing ${code}`,
@@ -121,11 +121,11 @@ export function Approve({ place }: { place: Extract<Place, { at: "approve" }> })
         </div>
         {answered && !failed(answered) && (
           <Callout tone="note" title="Approved">
-            {`The program showing ${code} is now signed in as ${who}. You can go back to it; this page can be closed.`}
+            {`The program showing ${code} is now signed in as ${who}. You can return to it and close this page.`}
           </Callout>
         )}
         {answered && failed(answered) && (
-          <Callout tone="problem" title="That code did not work">
+          <Callout tone="problem" title="That code was not accepted">
             <div className="flex flex-col gap-s">
               <Problem of={answered} />
               <p>{again}</p>

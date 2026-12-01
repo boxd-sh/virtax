@@ -69,7 +69,7 @@ export function EmptyState({
         {why === "filtered" ? (
           <>
             <h3 className="text-large font-strong text-text">{`No ${noun} match`}</h3>
-            <p className="text-body text-muted">Nothing here matches what the list is narrowed to.</p>
+            <p className="text-body text-muted">Nothing matches the current filters.</p>
             {clear && <Button does={clear}>Clear filters</Button>}
           </>
         ) : (

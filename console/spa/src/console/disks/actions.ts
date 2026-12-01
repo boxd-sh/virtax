@@ -13,7 +13,7 @@ export function diskActions(disk: Disk, open: (form: DiskForm) => void): (Action
     {
       label: "New machine from this disk",
       does: async () => go({ at: "machines", open: { new: { disk: disk.id } } }),
-      off: making ?? (disk.frozen ? "A frozen disk can only be copied; make a machine from a copy of it" : undefined),
+      off: making ?? (disk.frozen ? "A frozen disk can only be copied. Make a machine from a copy of it instead" : undefined),
     },
     { label: "Copy", does: async () => go({ at: "disks", open: { new: { copy: disk.id } } }), off: making },
     { label: "Grow", does: async () => open("grow"), off: disk.frozen ? "A frozen disk never changes" : undefined },

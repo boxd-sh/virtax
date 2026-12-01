@@ -27,7 +27,7 @@ export function ServicesForm({ machine, back }: { machine: Placed; back: () => v
         cancel={back}
         failure={failure}
       >
-        <p className="text-body text-text">The machine will have exactly these. In a running machine a new one is started, one whose config changed is handed the new config, and one that is gone is stopped.</p>
+        <p className="text-body text-text">The machine will have exactly these services. In a running machine, new services are started, services whose config changed receive the new config, and removed services are stopped.</p>
         <ServicesField holds={services} set={setServices} />
       </Form>
     </Sheet>

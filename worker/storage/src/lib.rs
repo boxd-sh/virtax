@@ -59,6 +59,8 @@ pub enum Error {
     Pools(#[from] pools::PoolsError),
     #[error(transparent)]
     Serve(#[from] virtax_program::Error),
+    #[error("cannot start looking at the room for writes: {0}")]
+    Room(#[source] std::io::Error),
 }
 
 pub async fn serve(
@@ -77,8 +79,14 @@ pub async fn serve(
         cluster: link.clone(),
         pieces: engine::PIECES,
     })?;
+    let watcher = vhost::Watcher::start(
+        Arc::new(vhost::FileSystem(config.local.clone())),
+        vhost::BUDGET,
+    )
+    .map_err(Error::Room)?;
     let blocks = Arc::new(blocks::Blocks::new(
         engine.clone(),
+        watcher,
         vhost_directory(&sockets.blocks),
         config.queues.get(),
     ));

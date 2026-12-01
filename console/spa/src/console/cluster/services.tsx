@@ -25,7 +25,7 @@ export function Services({ place }: { place: Here }) {
     <div className="flex flex-col">
       <PageHeading
         title="Services"
-        says="Programs people add to virtax, set up in the cluster's configuration and only read here. A host service runs on every worker beside the machines; a guest service runs inside an oci machine that is given it."
+        says="Programs added to virtax through the cluster's configuration, and read-only here. A host service runs on every worker alongside the machines; a guest service runs inside each oci machine that is given it."
       />
       <div className="flex flex-col gap-l">
         <Tabs<Kind>
@@ -53,7 +53,7 @@ export function Services({ place }: { place: Here }) {
               open={(service) => go({ at: "services", open: { host: service.name }, narrowed: place.narrowed })}
               empty={{
                 title: "No host services",
-                says: "A host service is a program that every worker runs beside its machines, and that each machine reaches at the same address on whichever worker it is on. They are added in the cluster's configuration, not here.",
+                says: "A host service is a program that every worker runs alongside its machines. Each machine reaches it at the same address, whichever worker it is on. Host services are added in the cluster's configuration, not here.",
               }}
               again={hosts.again}
             />
@@ -75,7 +75,7 @@ export function Services({ place }: { place: Here }) {
               open={(service) => go({ at: "services", open: { guest: service.name }, narrowed: place.narrowed })}
               empty={{
                 title: "No guest services",
-                says: "A guest service is a program that runs inside an oci machine, started by virtax, and that callers reach through the cluster without the machine opening a port. They are added in the cluster's configuration, and then a machine can be given them.",
+                says: "A guest service is a program that virtax runs inside an oci machine. Callers reach it through the cluster, without the machine opening a port. Guest services are added in the cluster's configuration, and can then be given to machines.",
               }}
               again={guests.again}
             />

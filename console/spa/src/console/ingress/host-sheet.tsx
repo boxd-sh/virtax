@@ -109,22 +109,22 @@ export function HostSheet({ id }: { id: HostId }) {
         {!one.resolves && one.dns.by === "owner" && (
           <Callout tone="warning" title="Point the name at the cluster">
             <div className="flex flex-col gap-s">
-              <p>{`${one.hostname} is in none of the cluster's zones, so whoever owns it has to point it here. Give it an address record for each of these addresses:`}</p>
+              <p>{`${one.hostname} is not in any of the cluster's zones, so whoever owns the name has to point it here. Add an address record for each of these addresses:`}</p>
               {one.dns.addresses.map((address) => (
                 <CopyText key={address} value={address} showing="block" />
               ))}
-              <p>The host is ready once the name resolves to them and, unless it passes TLS through, its certificate is issued.</p>
+              <p>The host is ready once the name resolves to these addresses and, unless it passes TLS through, its certificate has been issued.</p>
             </div>
           </Callout>
         )}
         {!one.resolves && one.dns.by === "cluster" && (
           <Callout tone="note" title="Waiting for its name">
-            <p>The cluster keeps the records for this name in its zone, but the name does not resolve from the outside yet: the zone is not handed to the cluster yet, or the change has not reached the outside.</p>
+            <p>The cluster keeps the records for this name in its zone, but the name does not resolve from outside yet. Either the zone has not been handed to the cluster yet, or the change has not reached the outside yet.</p>
           </Callout>
         )}
         {one.resolves && !one.ready && (
           <Callout tone="note" title="Waiting for its certificate">
-            <p>The name resolves to the addresses for hosts. The host is ready once its certificate is issued.</p>
+            <p>The name resolves to the addresses for hosts. The host is ready once its certificate has been issued.</p>
           </Callout>
         )}
         <Section title="The name">
@@ -178,8 +178,8 @@ export function HostSheet({ id }: { id: HostId }) {
             />
             <p className="text-small text-muted">
               {one.mode === "http"
-                ? "The machine sees the cluster's address; the caller's comes in the X-Forwarded-For header. While the machine is not running or does not answer, callers get 502."
-                : "The machine sees the cluster's address, not the caller's, unless the PROXY header is sent. While the machine is not running or does not answer, connections are closed."}
+                ? "The machine sees the cluster's address; the caller's address is in the X-Forwarded-For header. While the machine is not running or not responding, callers get a 502 error."
+                : "The machine sees the cluster's address, not the caller's, unless the PROXY header is sent. While the machine is not running or not responding, connections are closed."}
             </p>
           </div>
         </Section>
@@ -194,7 +194,7 @@ export function HostSheet({ id }: { id: HostId }) {
           }
         >
           {one.mode === "pass" ? (
-            <p>None: the machine ends TLS with a certificate of its own.</p>
+            <p>None: the machine ends TLS with its own certificate.</p>
           ) : shown ? (
             <div className="-ml-m flex items-center gap-s">
               <Button emphasis="quiet" size="small" does={() => go({ at: "certificates", open: shown.id })}>

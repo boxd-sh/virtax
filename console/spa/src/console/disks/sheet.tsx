@@ -58,7 +58,7 @@ export function DiskSheet({ id }: { id: DiskId }) {
   if (disk.state === "failed") {
     return (
       <Sheet title="Disk" id={<CopyText value={id} />} close={close}>
-        <Callout tone="problem" title="This disk could not be shown">
+        <Callout tone="problem" title="This disk could not be loaded">
           <Problem of={disk.failure} />
         </Callout>
       </Sheet>
@@ -76,7 +76,7 @@ export function DiskSheet({ id }: { id: DiskId }) {
           <>
             <Button
               does={() => go({ at: "machines", open: { new: { disk: id } } })}
-              off={!shown.ready ? "The disk is not ready yet" : shown.frozen ? "A frozen disk can only be copied; make a machine from a copy of it" : false}
+              off={!shown.ready ? "The disk is not ready yet" : shown.frozen ? "A frozen disk can only be copied. Make a machine from a copy of it instead" : false}
             >
               New machine
             </Button>
@@ -91,12 +91,12 @@ export function DiskSheet({ id }: { id: DiskId }) {
         {shown?.failed !== undefined && (
           <Callout tone="problem" title="This disk could not be made">
             <p>{shown.failed}</p>
-            <p>It will never become ready. Remove it, and make it again once what it is made from can be read.</p>
+            <p>It will never become ready. Remove it, and make it again once its source can be read.</p>
           </Callout>
         )}
         {making && (
           <Callout tone="note" title="Being made">
-            The disk is being filled from what it is made from. It can be used once it is ready; this sheet changes by itself when it is.
+            The disk is being filled from its source and can be used once it is ready. This sheet updates automatically.
           </Callout>
         )}
         <div className="flex flex-col gap-xl">
@@ -106,13 +106,13 @@ export function DiskSheet({ id }: { id: DiskId }) {
               fields={{
                 Size: (one) => <ByteCount of={one.size} />,
                 State: (one) => <DiskMark disk={one} />,
-                Frozen: (one) => (one.frozen ? "Yes: it never changes; it can be copied, and no machine can have it" : "No"),
+                Frozen: (one) => (one.frozen ? "Yes: it never changes. It can be copied, but no machine can use it" : "No"),
                 "Made from image": (one) => one.says && <CopyText value={one.says.image} />,
               }}
             />
           </Section>
           {shown?.says && (
-            <Section title="What its image says to run" says="A machine that boots from this disk runs this, unless it is given something else.">
+            <Section title="What its image says to run" says="A machine that boots from this disk runs this, unless it is told to run something else.">
               <Details<ImageSays>
                 of={shown.says}
                 fields={{
@@ -145,11 +145,11 @@ export function DiskSheet({ id }: { id: DiskId }) {
               order={machineOrder}
               sort={setMachineOrder}
               open={(machine) => go({ at: "machines", open: machine.id, tab: "devices" })}
-              empty={{ title: "No machine has this disk", says: "A disk that no machine has can be given to one, as its boot disk or as one more block, or removed." }}
+              empty={{ title: "No machine has this disk", says: "A disk that no machine uses can be given to one, as its boot disk or as an extra block, or it can be removed." }}
               again={machines.again}
             />
           </Section>
-          <Section title="Points that hold it" says="A point holds its own frozen disks; while one does, the disk cannot be removed.">
+          <Section title="Points that hold it" says="A point holds its own frozen disks. While a point holds this disk, it cannot be removed.">
             <DataTable<Point>
               rows={points.state === "ready" ? { ...points, value: holding } : points}
               noun={["point", "points"]}
@@ -162,7 +162,7 @@ export function DiskSheet({ id }: { id: DiskId }) {
               order={pointOrder}
               sort={setPointOrder}
               open={(point) => go({ at: "points", open: point.id })}
-              empty={{ title: "No point holds this disk", says: "When a point is captured of a machine, it holds a frozen disk for each of the machine's blocks." }}
+              empty={{ title: "No point holds this disk", says: "When a point of a machine is captured, it holds a frozen disk for each of the machine's blocks." }}
               again={points.again}
             />
           </Section>

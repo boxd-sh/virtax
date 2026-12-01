@@ -108,9 +108,9 @@ export function PortSheet({ id, doing: opening }: { id: PortId; doing?: PortForm
                 }}
               />
             ) : (
-              <p className="text-body text-text">Nowhere: what arrives at the port is dropped until it points at a machine.</p>
+              <p className="text-body text-text">Nowhere: incoming traffic is dropped until the port points at a machine.</p>
             )}
-            <p className="text-small text-muted">The machine sees each caller's own address. While the machine is not running, what arrives is dropped.</p>
+            <p className="text-small text-muted">The machine sees each caller's own address. While the machine is not running, incoming traffic is dropped.</p>
           </div>
         </Section>
         <Section

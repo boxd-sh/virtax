@@ -30,7 +30,7 @@ export function GatewayAllow({ gateway, done }: { gateway: Gateway; done: () => 
         cancel={done}
         failure={failure}
       >
-        <Section title="Who may connect" says="A client from anywhere else is not answered at all, and a session from one that is no longer allowed is ended.">
+        <Section title="Who may connect" says="Clients from any other address get no response, and sessions from clients that are no longer allowed are ended.">
           <BlocksField holds={blocks} set={setBlocks} />
         </Section>
       </Form>

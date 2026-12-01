@@ -39,9 +39,7 @@ export function Keys({ place }: { place: Extract<Place, { at: "keys" }> }) {
       <PageHeading
         title="API keys"
         count={keys.state === "ready" ? all.length : undefined}
-        says={`Keys that programs call the cluster with, through the SDK or vx on a computer where nobody signs in. A key may do everything its maker may.${
-          me.state === "ready" ? ` These are the keys of ${me.value.person.name ?? me.value.person.email}; nobody else sees them.` : ""
-        }`}
+        says={`Keys let programs call the cluster without anyone signing in, for example through the SDK or vx on a server. A key can do everything you can do.${ me.state === "ready" ? ` Only ${me.value.person.name ?? me.value.person.email} can see these keys.` : "" }`}
         actions={
           <Button emphasis="primary" does={toNew}>
             New key
@@ -79,7 +77,7 @@ export function Keys({ place }: { place: Extract<Place, { at: "keys" }> }) {
         seen={seen(all)}
         empty={{
           title: "No API keys yet",
-          says: "An API key lets a program call the cluster as you, without anyone signing in: a script, a service, or vx on a server. Its secret is shown once, when it is made.",
+          says: "An API key lets a script, a service or vx on a server call the cluster as you, without anyone signing in. The secret is shown only once, when the key is made.",
           first: { label: "New key", does: toNew },
         }}
         again={keys.again}

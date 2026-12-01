@@ -84,7 +84,7 @@ export function Hosts({ place }: { place: Extract<Place, { at: "hosts" }> }) {
       <PageHeading
         title="Hosts"
         count={hosts.state === "ready" ? hosts.value.hosts.length : undefined}
-        says="Names in DNS that reach a port of one of your machines, on ports 80 and 443, with a certificate the cluster gets and keeps for you."
+        says="DNS names that reach a port on one of your machines, on ports 80 and 443, with a certificate the cluster obtains and renews for you."
         actions={
           <Button emphasis="primary" does={() => go({ at: "hosts", open: "new" })}>
             New host
@@ -111,7 +111,7 @@ export function Hosts({ place }: { place: Extract<Place, { at: "hosts" }> }) {
         narrowed={chips.length > 0}
         empty={{
           title: "No hosts yet",
-          says: "A host gives a name in DNS, such as app.example.com, to a port of one of your machines. The outside reaches the machine by that name on ports 80 and 443; the cluster ends TLS with a certificate it gets for the name, or passes TLS through to the machine.",
+          says: "A host gives a DNS name, such as app.example.com, to a port on one of your machines. The machine can be reached by that name on ports 80 and 443. The cluster either ends TLS with a certificate it obtains for the name, or passes TLS through to the machine.",
           first: { label: "New host", does: () => go({ at: "hosts", open: "new" }) },
         }}
         again={hosts.again}

@@ -273,6 +273,11 @@ impl Link {
         self.fail(order, why, Remembered::Yes);
     }
 
+    #[cfg(test)]
+    pub fn failures(&self) -> Vec<crate::TellFailed> {
+        self.state().said.failed.clone()
+    }
+
     pub fn refused(&self, order: crate::Ordered, why: String) {
         self.fail(order, why, Remembered::No);
     }

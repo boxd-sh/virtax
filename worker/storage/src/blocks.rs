@@ -80,6 +80,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 struct Inner {
     engine: Arc<Engine>,
+    watcher: Arc<vhost::Watcher>,
     vhost: PathBuf,
     queues: u16,
     attached: Mutex<HashMap<VolumeName, Attachment>>,
@@ -199,10 +200,16 @@ fn pidfd(pid: Pid) -> std::io::Result<OwnedFd> {
 }
 
 impl Blocks {
-    pub fn new(engine: Arc<Engine>, vhost: PathBuf, queues: u16) -> Self {
+    pub fn new(
+        engine: Arc<Engine>,
+        watcher: Arc<vhost::Watcher>,
+        vhost: PathBuf,
+        queues: u16,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 engine,
+                watcher,
                 vhost,
                 queues,
                 attached: Mutex::new(HashMap::new()),
@@ -401,6 +408,8 @@ impl Serving {
                 id,
                 self.inner.queues,
                 &self.ending.channel,
+                &self.inner.watcher,
+                self.volume.as_str(),
             ) {
                 Ok(()) => tracing::info!(volume = %self.volume, "the vmm disconnected"),
                 Err(error) => {

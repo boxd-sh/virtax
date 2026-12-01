@@ -114,7 +114,7 @@ export function Feed<Entry>({
     ) : face.state === "failed" ? (
       <div className="flex h-full min-h-[240px] items-center justify-center p-xl">
         <div className="flex max-w-[400px] flex-col items-center gap-m text-center">
-          <h3 className="text-large font-strong text-text">{`The ${noun} could not be loaded`}</h3>
+          <h3 className="text-large font-strong text-text">{`The ${noun} could not be loaded. This is usually temporary.`}</h3>
           <div className="text-left">
             <Problem of={face.failure} />
           </div>

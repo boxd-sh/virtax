@@ -34,7 +34,7 @@ function OciMachines({ holds, set, optional, machines }: { holds: MachineId | un
       options={machines.map((one) => ({ value: one.id, label: called(one, one.id), says: one.phase }))}
       chosen={holds}
       choose={set}
-      hint="Only an oci machine: nothing of virtax runs inside an efi machine to answer for SSH."
+      hint="Only an oci machine: an efi machine has no part of virtax inside it to answer SSH."
       optional={optional}
     />
   );
@@ -61,7 +61,7 @@ export function GatewayPoint({ gateway, done }: { gateway: Gateway; done: () => 
         cancel={done}
         failure={failure}
       >
-        <p className="text-body text-muted">The sessions open in the machine it points at now are ended. The host key stays, so clients that knew the gateway still trust it.</p>
+        <p className="text-body text-muted">Open sessions on the machine it currently points at are ended. The host key stays the same, so clients that already trust the gateway keep trusting it.</p>
         <OciMachineField holds={to} set={setTo} optional />
       </Form>
     </Sheet>

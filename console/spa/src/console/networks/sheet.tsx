@@ -52,7 +52,7 @@ export function NetworkSheet({ id }: { id: NetworkId }) {
   if (network.state === "failed") {
     return (
       <Sheet title="Network" id={<CopyText value={id} />} close={close}>
-        <Callout tone="problem" title="This network could not be shown">
+        <Callout tone="problem" title="This network could not be loaded">
           <Problem of={network.failure} />
         </Callout>
       </Sheet>
@@ -80,7 +80,7 @@ export function NetworkSheet({ id }: { id: NetworkId }) {
               }}
             />
           </Section>
-          <Section title="Machines on it" says="Each machine's net on this network, with the address it has there. Addresses are unique across the whole cluster.">
+          <Section title="Machines on it" says="Each machine's net on this network, with its address. Addresses are unique across the whole cluster.">
             <DataTable<Joined>
               rows={machines.state === "ready" ? { ...machines, value: joined } : machines}
               noun={["net", "nets"]}
@@ -96,7 +96,7 @@ export function NetworkSheet({ id }: { id: NetworkId }) {
               open={(row) => go({ at: "machines", open: row.machine.id, tab: "devices" })}
               empty={{
                 title: "No machine is on this network",
-                says: "A machine joins a network with a net, given when the machine is made or plugged in later from the machine's Devices.",
+                says: "A machine joins a network with a net, added when the machine is made or plugged in later from the machine's Devices.",
               }}
               again={machines.again}
             />

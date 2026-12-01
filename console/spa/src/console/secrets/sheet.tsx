@@ -41,7 +41,7 @@ export function StoreSheet({ id }: { id: StoreId }) {
   if (store.state === "failed") {
     return (
       <Sheet title="Secret store" id={<CopyText value={id} />} close={close}>
-        <Callout tone="problem" title="This secret store could not be shown">
+        <Callout tone="problem" title="This secret store could not be loaded">
           <Problem of={store.failure} />
         </Callout>
       </Sheet>
@@ -66,7 +66,7 @@ export function StoreSheet({ id }: { id: StoreId }) {
       }
       close={close}
     >
-      <Section title="Secrets" says="Only their names are shown. A value is set and never given back, here or anywhere else; to change one, set it anew.">
+      <Section title="Secrets" says="Only names are shown. Values can be set but never read back; to change one, set it again.">
         <Behind since={store.behind} />
         <DataTable<SecretName>
           rows={store.state === "ready" ? { state: "ready", value: store.value.secrets } : store}
@@ -81,7 +81,7 @@ export function StoreSheet({ id }: { id: StoreId }) {
           select={setSelected}
           empty={{
             title: "No secrets in this store yet",
-            says: "A secret has a name and a value. Once set, the value is kept encrypted and only ever handed to what refers to the secret by its store and its name.",
+            says: "A secret has a name and a value. Once set, the value is stored encrypted and is only given to what refers to the secret by its store and name.",
             first: { label: "Add a secret", does: () => open("set") },
           }}
           again={store.again}

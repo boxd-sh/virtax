@@ -43,7 +43,7 @@ function Machines({ holds, set, nets, optional, machines }: Props & { machines: 
         options={machines.map((one) => ({ value: one.id, label: called(one, one.id), says: `${one.shape.kind}, ${one.phase}` }))}
         chosen={holds.machine}
         choose={(next) => set({ machine: next, net: netsOf(machines.find((one) => one.id === next))[0]?.name, port: holds.port })}
-        hint={nets ? undefined : "The host reaches the machine on the address of its first net."}
+        hint={nets ? undefined : "The host reaches the machine through the address of its first net."}
         optional={optional}
       />
       {nets && holds.machine !== undefined && (
@@ -53,7 +53,7 @@ function Machines({ holds, set, nets, optional, machines }: Props & { machines: 
           options={its.map((net) => ({ value: net.name, label: net.name, says: net.address }))}
           chosen={holds.net}
           choose={(next) => set({ ...holds, net: next })}
-          hint={its.length === 0 ? "This machine has no nets, so nothing from outside can reach it." : "Which of the machine's network cards gets what arrives."}
+          hint={its.length === 0 ? "This machine has no nets, so nothing from outside can reach it." : "Which of the machine's network cards receives the traffic."}
         />
       )}
       {holds.machine !== undefined && (

@@ -34,15 +34,14 @@ export function SetSecret({ store, name, close }: { store: SecretStore; name?: S
         failure={failure}
       >
         {name === undefined && (
-          <TextField label="Name" holds={typed} set={setTyped} example="DATABASE_PASSWORD" mono hint="How machines and certificates refer to it, with the store." />
+          <TextField label="Name" holds={typed} set={setTyped} example="DATABASE_PASSWORD" mono hint="Machines and certificates refer to it by this name, together with its store." />
         )}
         {replacing && (
           <Callout tone="warning" title="This replaces the value the secret has">
-            Everything that refers to the secret uses the new value from now on: a machine's command and what is started in it afterwards, a certificate, a registry sign-in. What already runs keeps the value it was
-            given.
+            Everything that refers to the secret uses the new value from now on: a machine's command and anything started in it afterwards, a certificate, a registry sign-in. Processes that are already running keep the value they were given.
           </Callout>
         )}
-        <TextField label="Value" holds={value} set={setValue} hidden mono lines="many" hint="Kept encrypted. It is not shown again, here or anywhere else." />
+        <TextField label="Value" holds={value} set={setValue} hidden mono lines="many" hint="Stored encrypted. It is not shown again, here or anywhere else." />
       </Form>
     </Sheet>
   );

@@ -37,18 +37,17 @@ export function NewKey() {
   const [described, setDescribed] = useState<Described>({});
   const [failure, setFailure] = useState<Failure | undefined>(undefined);
   const [made, setMade] = useState<{ key: ApiKey; secret: KeySecret } | undefined>(undefined);
-  const ready: true | string = lasting === "day" && endOf(day) === undefined ? "Type the day it stops working" : true;
+  const ready: true | string = lasting === "day" && endOf(day) === undefined ? "Type the day the key stops working" : true;
 
   if (made) {
     return (
       <Sheet title="Your new key" breadth="narrow" close={close}>
         <div className="flex flex-col gap-l">
           <Callout tone="warning" title="Copy the secret now">
-            This is the only time it is shown. The cluster keeps only what it takes to recognise it, so nobody can show it again, and this sheet cannot be opened again to see it. If it is lost, revoke the key and
-            make a new one.
+            This is the only time the secret is shown. The cluster does not store it, so it cannot be shown again, here or anywhere else. If you lose it, revoke this key and make a new one.
           </Callout>
           <CopyText value={made.secret} showing="secret" />
-          <p className="text-muted">Give it to the program as its API key. Anyone who has it can do everything you can, so keep it where you keep passwords.</p>
+          <p className="text-muted">Give it to the program as its API key. Anyone with the secret can do everything you can, so store it as you would a password.</p>
           <div>
             <Button emphasis="primary" does={close}>
               Done
@@ -77,7 +76,7 @@ export function NewKey() {
           nudge();
         }}
       >
-        <Section title="How long it works" says="A key that expires stops working by itself. It can be revoked at any time before that.">
+        <Section title="How long it works" says="A key with an expiry date stops working automatically on that day. You can revoke it at any time before then.">
           <div className="flex flex-col gap-l">
             <SelectField<Lasting>
               label="Expires"
@@ -93,7 +92,7 @@ export function NewKey() {
               choose={(next) => setLasting(next ?? "never")}
             />
             {lasting === "day" && (
-              <TextField label="Day" holds={day} set={setDay} example="2027-06-30" hint="Written year-month-day. The key stops working at the end of that day." mono />
+              <TextField label="Day" holds={day} set={setDay} example="2027-06-30" hint="Format: YYYY-MM-DD. The key stops working at the end of that day." mono />
             )}
           </div>
         </Section>

@@ -24,9 +24,9 @@ export function StartFrom({ draft, set }: { draft: Draft; set: (next: Draft) => 
           label="The machine starts from"
           shape="cards"
           options={[
-            { value: "oci", label: "An OCI image", says: "Runs a command from the image's files, much like a container, with virtax's own kernel and init." },
-            { value: "efi", label: "An EFI disk", says: "Boots a whole system of its own through firmware, like any computer." },
-            { value: "point", label: "A point", says: "Carries on where another machine was at the instant the point was captured." },
+            { value: "oci", label: "An OCI image", says: "Runs a command from the image's files, much like a container, using virtax's own kernel and init." },
+            { value: "efi", label: "An EFI disk", says: "Boots a complete system of its own through firmware, like a physical computer." },
+            { value: "point", label: "A point", says: "Continues from where another machine was at the moment the point was captured." },
           ]}
           chosen={draft.origin}
           choose={(origin) => origin && set({ ...draft, origin, boot: origin === "oci" ? { by: "image", image: "" } : origin === "efi" ? { by: "url", url: "" } : { by: "copy" } })}
@@ -45,10 +45,10 @@ export function StartFrom({ draft, set }: { draft: Draft; set: (next: Draft) => 
             />
             {boot.by === "image" && (
               <div className="flex flex-col gap-l">
-                <TextField label="Image" holds={boot.image} set={(image) => by({ ...boot, image })} example="docker.io/library/nginx:1.27" hint="Named the way registries name images. It is fetched once, however many disks are made from it." mono />
-                <TextField label="Registry username" holds={boot.username ?? ""} set={(username) => by({ ...boot, username })} hint="Only for an image that needs signing in to fetch." optional mono />
+                <TextField label="Image" holds={boot.image} set={(image) => by({ ...boot, image })} example="docker.io/library/nginx:1.27" hint="In the usual registry format, such as docker.io/library/nginx:1.27. It is downloaded once, however many disks are made from it." mono />
+                <TextField label="Registry username" holds={boot.username ?? ""} set={(username) => by({ ...boot, username })} hint="Only needed for a private image." optional mono />
                 {boot.username && (
-                  <SecretField label="Registry password" holds={typeof boot.password === "object" ? boot.password : undefined} set={(password) => by({ ...boot, password })} hint="Kept as a secret; or type it below instead." />
+                  <SecretField label="Registry password" holds={typeof boot.password === "object" ? boot.password : undefined} set={(password) => by({ ...boot, password })} hint="Taken from a secret. You can also type it below instead." />
                 )}
                 {boot.username && typeof boot.password !== "object" && (
                   <TextField label="Or type the password" holds={boot.password ?? ""} set={(password) => by({ ...boot, password })} hidden />
@@ -70,7 +70,7 @@ export function StartFrom({ draft, set }: { draft: Draft; set: (next: Draft) => 
               choose={(next) => by(next === "disk" ? { by: "disk" } : { by: "url", url: "" })}
             />
             {boot.by === "url" && (
-              <TextField label="Address of a raw disk image" holds={boot.url} set={(url) => by({ by: "url", url })} example="https://example.com/images/debian-13.raw" hint="The disk will hold what the address serves, byte for byte." mono />
+              <TextField label="Address of a raw disk image" holds={boot.url} set={(url) => by({ by: "url", url })} example="https://example.com/images/debian-13.raw" hint="The disk will contain exactly what the address serves, byte for byte." mono />
             )}
           </div>
         )}
@@ -81,7 +81,7 @@ export function StartFrom({ draft, set }: { draft: Draft; set: (next: Draft) => 
             options={disks.map((disk) => ({ value: disk.id, label: called(disk, disk.id), says: disk.says ? `From the image ${disk.says.image}` : undefined }))}
             chosen={boot.disk}
             choose={(disk) => by({ by: "disk", disk })}
-            hint="Only disks that are ready, not frozen, and that no machine has. The disk stays a disk of its own and outlives the machine."
+            hint="Only disks that are ready, not frozen, and not used by any machine. The disk remains a separate disk and is kept after the machine is removed."
           />
         )}
         {draft.origin === "point" && (
@@ -101,8 +101,8 @@ export function StartFrom({ draft, set }: { draft: Draft; set: (next: Draft) => 
                 label="Boot disk"
                 shape="cards"
                 options={[
-                  { value: "copy", label: "A copy of the point's", says: "A new disk that shares what the point's boot disk holds and writes to a layer of its own. Nothing is copied." },
-                  { value: "same", label: "The disk the point was taken of", says: "Only when nothing has written to it since the point was captured, and no machine has it now." },
+                  { value: "copy", label: "A copy of the point's", says: "A new disk that shares the contents of the point's boot disk and writes its changes to a layer of its own. No data is copied." },
+                  { value: "same", label: "The disk the point was taken of", says: "Only possible when nothing has written to it since the point was captured and no machine uses it now." },
                 ]}
                 chosen={boot.by}
                 choose={(next) => by(next === "same" ? { by: "same" } : { by: "copy" })}
@@ -110,7 +110,7 @@ export function StartFrom({ draft, set }: { draft: Draft; set: (next: Draft) => 
             )}
             {point && (
               <Callout tone="note" title="It keeps the point's kind and size">
-                {`It is ${point.shape.kind}, with ${point.shape.cpus} processors and the point's memory, and it carries on from where that machine was. It is told from inside that it started from a point, so that it can put right what must not be the same in two machines.`}
+                {`It is ${point.shape.kind}, with ${point.shape.cpus} processors and the point's memory, and it continues from where that machine was. The system inside is told that it started from a point, so it can change anything that must not be the same in two machines.`}
               </Callout>
             )}
           </div>

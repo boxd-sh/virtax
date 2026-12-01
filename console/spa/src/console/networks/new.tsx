@@ -30,7 +30,7 @@ export function NewNetwork() {
         failure={failure}
       >
         <p>
-          A network needs nothing more than a name to tell it apart, if you want one. Machines join it with a net each, given when a machine is made or plugged in later.
+          A network needs nothing more than an optional name. Machines join it with a net, added when a machine is made or plugged in later.
         </p>
         <Describing described={described} set={setDescribed} />
       </Form>

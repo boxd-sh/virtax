@@ -86,7 +86,7 @@ export function NewPort({ machine }: { machine?: MachineId }) {
         cancel={close}
         failure={failure}
       >
-        <Section title="The port" says="A port of an outside address, for one protocol. A TCP port and a UDP port of the same number are two ports.">
+        <Section title="The port" says="A port on an outside address, for one protocol. A TCP port and a UDP port with the same number are separate ports.">
           <div className="flex flex-col gap-l">
             <SelectField<RangeName>
               label="Range"
@@ -97,7 +97,7 @@ export function NewPort({ machine }: { machine?: MachineId }) {
                 setPicked(next);
                 setAddress(undefined);
               })}
-              hint={ranges.length === 0 ? "The cluster's configuration has no range whose addresses are given out as ports." : "The outside addresses the port comes from, as the cluster's configuration has them."}
+              hint={ranges.length === 0 ? "The cluster's configuration has no range that gives out its addresses as ports." : "The outside addresses the port can come from, as set in the cluster's configuration."}
             />
             <SelectField<Protocol>
               label="Protocol"
@@ -127,11 +127,11 @@ export function NewPort({ machine }: { machine?: MachineId }) {
               options={(chosen?.held ?? []).map((held) => ({ value: held.address, label: held.address }))}
               chosen={address}
               choose={changing(setAddress)}
-              hint="Leave it to the cluster unless you need one address in particular."
+              hint="Let the cluster choose, unless you need a specific address."
             />
           </div>
         </Section>
-        <Section title="Where it sends what arrives" says="You can point it at a machine later. Until then, what arrives is dropped.">
+        <Section title="Where it sends what arrives" says="You can point it at a machine later. Until then, incoming traffic is dropped.">
           <MachinePortField holds={aim} set={changing(setAim)} nets optional />
         </Section>
         <Section title="Who may connect">
@@ -181,7 +181,7 @@ export function PortNumber({
       {way === "span" && (
         <div className="grid grid-cols-2 items-start gap-m">
           <NumberField label="From" holds={first} set={setFirst} least={1} most={65535} />
-          <NumberField label="To" holds={last} set={setLast} least={first ?? 1} most={65535} hint="Both included." />
+          <NumberField label="To" holds={last} set={setLast} least={first ?? 1} most={65535} hint="Both numbers included." />
         </div>
       )}
     </>

@@ -34,7 +34,7 @@ function HeldAddresses({ name }: { name: NodeName }) {
       ? { ...ranges, value: ranges.value.ranges.flatMap((range) => range.held.filter((one) => one.by === name).map((one) => ({ address: one.address, range: range.name }))) }
       : ranges;
   return (
-    <Section title="Outside addresses it holds" says="Its own configuration names them; the outside sends them to this node.">
+    <Section title="Outside addresses it holds" says="Named in its own configuration; traffic from outside for these addresses arrives at this node.">
       <Behind since={ranges.behind} />
       <DataTable<Held>
         rows={held}
@@ -47,7 +47,7 @@ function HeldAddresses({ name }: { name: NodeName }) {
         order={heldOrder}
         sort={setHeldOrder}
         open={(one) => go({ at: "ranges", open: one.range })}
-        empty={{ title: "It holds no addresses", says: "Its configuration names none of the ranges' addresses, so nothing from outside reaches the cluster through it." }}
+        empty={{ title: "It holds no addresses", says: "Its configuration names none of the ranges' addresses, so no traffic from outside reaches the cluster through it." }}
         again={ranges.again}
       />
     </Section>
@@ -67,7 +67,7 @@ function NodeEvents({ name }: { name: NodeName }) {
         following={following}
         follow={setFollowing}
         noun="events"
-        empty={{ title: "Nothing has happened to this node yet", says: "When it joins, leaves, drains, is excluded or included, or is found dead or alive again, it shows here as it happens." }}
+        empty={{ title: "Nothing has happened to this node yet", says: "Changes appear here as they happen: joining, leaving, draining, being excluded or included, or being found dead or alive again." }}
         again={events.again}
       />
     </div>
@@ -90,7 +90,7 @@ export function NodeSheet({ name }: { name: NodeName }) {
     return (
       <Sheet title={name} id={<CopyText value={nodes.value.at} />} mark={<StatusMark tone="good" label="control node" />} close={close}>
         <p className="text-body text-text">
-          A control node votes on every change and is the only kind that writes them; the leader is always one of them. The control nodes come from the cluster's configuration, so there is nothing to do to one here.
+          A control node votes on every change, and only control nodes record them. The leader is always a control node. Control nodes are named in the cluster's configuration, so there is nothing to change about them here.
         </p>
       </Sheet>
     );

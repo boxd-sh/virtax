@@ -143,7 +143,7 @@ export function Sheet({
       </SheetPrimitive.Portal>
       {asking && (
         <Confirm
-          asking={{ title: "Leave without saving?", says: "What you changed in this form is not saved and will be lost.", confirm: "Leave" }}
+          asking={{ title: "Leave without saving?", says: "The changes you made in this form have not been saved and will be lost.", confirm: "Leave" }}
           go={async () => {
             setAsking(false);
             shut();

@@ -31,7 +31,7 @@ export function HostPoint({ host, done }: { host: Host; done: () => void }) {
         cancel={done}
         failure={failure}
       >
-        <Section title="Where it sends connections" says="The connections to where it pointed before are cut.">
+        <Section title="Where it sends connections" says="Connections to the previous target are closed.">
           <MachinePortField holds={aim} set={setAim} nets={false} />
         </Section>
       </Form>

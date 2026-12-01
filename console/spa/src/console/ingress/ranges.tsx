@@ -7,7 +7,7 @@ import { orderOf, sortedBy, useRanges } from "./ports";
 import { RangeSheet } from "./range-sheet";
 
 export const uses: Record<"ports" | "hosts", string> = {
-  ports: "Public ports: its addresses are given out port by port",
+  ports: "Public ports: its addresses are given out one port at a time",
   hosts: "Hosts: its addresses carry every host, on ports 80 and 443",
 };
 
@@ -20,7 +20,7 @@ export function Ranges({ place }: { place: Extract<Place, { at: "ranges" }> }) {
       <PageHeading
         title="Ranges"
         count={ranges.state === "ready" ? ranges.value.ranges.length : undefined}
-        says="The outside addresses the cluster uses, as its configuration sets them. They are only read here: whoever runs the cluster changes them in the configuration."
+        says="The outside addresses the cluster uses, as set in its configuration. They are read-only here; whoever runs the cluster changes them in the configuration."
       />
       <Behind since={ranges.behind} />
       <DataTable<Range>
@@ -39,7 +39,7 @@ export function Ranges({ place }: { place: Extract<Place, { at: "ranges" }> }) {
         open={(range) => go({ ...place, open: range.name })}
         empty={{
           title: "No ranges",
-          says: "A range is a set of outside addresses, for public ports or for hosts. Ranges come from the cluster's configuration, and it names none, so nothing outside can reach a machine yet. Whoever runs the cluster adds them there.",
+          says: "A range is a set of outside addresses, used for public ports or for hosts. Ranges are set in the cluster's configuration, which currently names none, so nothing outside can reach a machine yet. Whoever runs the cluster can add ranges there.",
         }}
         again={ranges.again}
       />

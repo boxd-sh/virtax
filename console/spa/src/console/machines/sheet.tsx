@@ -91,7 +91,7 @@ export function MachineSheet({ id, tab, doing, path }: { id: string; tab: Machin
         : it.phase === "hibernated"
           ? { label: "Wake", does: () => api.machine.wake({ machine: id }), done: `Woke ${name}` }
           : undefined;
-  const settling = it.phase !== it.wanted && `It is on its way to ${it.wanted}`;
+  const settling = it.phase !== it.wanted && `It is changing to ${it.wanted}`;
 
   return (
     <Sheet

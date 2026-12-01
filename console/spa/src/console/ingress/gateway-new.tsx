@@ -80,7 +80,7 @@ export function NewGateway({ machine }: { machine?: MachineId }) {
         cancel={close}
         failure={failure}
       >
-        <Section title="The port" says="One TCP port of an outside address, chosen the way a public port's is. The cluster makes the gateway's host key with it.">
+        <Section title="The port" says="One TCP port on an outside address, chosen the same way as for a public port. The cluster generates the gateway's host key along with it.">
           <div className="flex flex-col gap-l">
             <SelectField<RangeName>
               label="Range"
@@ -91,7 +91,7 @@ export function NewGateway({ machine }: { machine?: MachineId }) {
                 setPicked(next);
                 setAddress(undefined);
               })}
-              hint={ranges.length === 0 ? "The cluster's configuration has no range whose addresses are given out as ports." : undefined}
+              hint={ranges.length === 0 ? "The cluster's configuration has no range that gives out its addresses as ports." : undefined}
             />
             <PortNumber
               way={way}

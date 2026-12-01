@@ -21,7 +21,7 @@ export function GuestServiceSheet({ name }: { name: ServiceName }) {
     <Sheet title={name} id={<CopyText value={name} />} close={close}>
       <div className="flex flex-col gap-xl">
         <Callout tone="note" title="Set in the configuration">
-          Guest services are set in the cluster's configuration and are only read here. An oci machine is given one in its own settings, on its Inside tab.
+          Guest services are set in the cluster's configuration and are read-only here. To give one to an oci machine, use the Inside tab in the machine's settings.
         </Callout>
         {service.state === "failed" ? (
           <Problem of={service.failure} />

@@ -27,8 +27,8 @@ export function FileRename({ machine, path, back }: { machine: Placed; path: str
         cancel={back}
         failure={failure}
       >
-        <TextField label="New path" holds={to} set={setTo} hint="A new name in the same directory, or a path anywhere in the machine. It moves in one step." mono />
-        <SwitchField label="Replace what is there" on={overwrite} set={setOverwrite} says="If something is at the new path already, it is replaced and lost. Off, the move is refused instead." />
+        <TextField label="New path" holds={to} set={setTo} hint="A new name in the same directory, or a path anywhere in the machine. The move happens in a single step." mono />
+        <SwitchField label="Replace what is there" on={overwrite} set={setOverwrite} says="If something already exists at the new path, it is replaced and lost. When this is off, the move is refused instead." />
       </Form>
     </Sheet>
   );

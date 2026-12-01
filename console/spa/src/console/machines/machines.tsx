@@ -109,7 +109,7 @@ export function Machines({ place }: { place: AtMachines }) {
       <PageHeading
         title="Machines"
         count={machines.state === "ready" ? listedMachines.length : undefined}
-        says="Virtual machines: each starts from a boot disk, or carries on from a point, and runs on one worker."
+        says="Virtual machines. Each one starts from a boot disk or from a point, and runs on one worker."
         actions={
           <Button emphasis="primary" does={newMachine}>
             New machine
@@ -192,7 +192,7 @@ export function Machines({ place }: { place: AtMachines }) {
         }
         empty={{
           title: "No machines yet",
-          says: "A machine is a virtual computer. An oci machine runs a command from an OCI image, much like a container; an efi machine boots a whole system of its own from a disk. Either can be captured as a point and carried on from it.",
+          says: "A machine is a virtual computer. An oci machine runs a command from an OCI image, much like a container. An efi machine boots a complete system of its own from a disk. Either kind can be captured as a point, and new machines can start from it.",
           first: { label: "New machine", does: newMachine },
         }}
         again={machines.again}

@@ -63,7 +63,7 @@ export function NewDisk({ from }: { from?: { copy: DiskId } }) {
         ? image === ""
           ? "Type an image"
           : signIn && (username === "" || (password === "typed" ? typed === "" : secret === undefined || secret.name === ""))
-            ? "Give the registry's user name and password"
+            ? "Type the registry's user name and password"
             : true
         : origin === "url"
           ? url === ""
@@ -104,9 +104,9 @@ export function NewDisk({ from }: { from?: { copy: DiskId } }) {
             shape="cards"
             options={[
               { value: "empty", label: "Empty", says: "An empty ext4 file system of the size you choose." },
-              { value: "image", label: "An OCI image", says: "The files of a container image, for an oci machine to boot from. The disk keeps what the image says to run." },
-              { value: "url", label: "A disk image at an address", says: "A raw disk image, byte for byte, such as a system that boots through firmware." },
-              { value: "copy", label: "A copy of a disk", says: "Everything another disk holds at this instant. Nothing is copied: the two share it until one is written to." },
+              { value: "image", label: "An OCI image", says: "The files of a container image, for an oci machine to boot from. The disk also keeps the command the image specifies." },
+              { value: "url", label: "A disk image at an address", says: "A raw disk image, copied byte for byte, such as a system that boots through firmware." },
+              { value: "copy", label: "A copy of a disk", says: "Everything another disk holds at this moment. No data is copied: both disks share it until one of them is written to." },
             ]}
             chosen={origin}
             choose={(next) => next !== undefined && setOrigin(next)}
@@ -118,10 +118,10 @@ export function NewDisk({ from }: { from?: { copy: DiskId } }) {
           </Section>
         )}
         {origin === "image" && (
-          <Section title="Image" says="The image is fetched and turned into a disk once, however many disks are made from it. The disk is ready when that is done.">
+          <Section title="Image" says="The image is downloaded and converted once, however many disks are made from it. The disk is ready when that has finished.">
             <div className="flex flex-col gap-l">
-              <TextField label="Image" holds={image} set={setImage} example="docker.io/library/nginx:1.27" mono hint="Named the way registries name images." />
-              <SwitchField label="The registry wants a sign-in" on={signIn} set={setSignIn} says="For a private image." />
+              <TextField label="Image" holds={image} set={setImage} example="docker.io/library/nginx:1.27" mono hint="In the usual registry format." />
+              <SwitchField label="The registry requires a sign-in" on={signIn} set={setSignIn} says="For a private image." />
               {signIn && (
                 <div className="flex flex-col gap-l">
                   <TextField label="User name" holds={username} set={setUsername} mono />
@@ -138,7 +138,7 @@ export function NewDisk({ from }: { from?: { copy: DiskId } }) {
                   {password === "typed" ? (
                     <TextField label="Password" holds={typed} set={setTyped} hidden mono />
                   ) : (
-                    <SecretField label="Password" holds={secret} set={setSecret} hint="The secret's value is used as the password; it is never shown." />
+                    <SecretField label="Password" holds={secret} set={setSecret} hint="The secret's value is used as the password and is never shown." />
                   )}
                 </div>
               )}
@@ -146,14 +146,14 @@ export function NewDisk({ from }: { from?: { copy: DiskId } }) {
           </Section>
         )}
         {origin === "url" && (
-          <Section title="Address" says="The disk is ready when all of the image has arrived.">
+          <Section title="Address" says="The disk is ready once the whole image has been downloaded.">
             <TextField label="Address" holds={url} set={setUrl} example="https://example.com/images/debian-12.raw" mono />
           </Section>
         )}
         {origin === "copy" && (
           <Section
             title="Disk to copy"
-            says="The copy holds what the disk holds at this instant, even while a machine writes to it, as after a power cut. For a machine's disks and memory of one instant, capture a point instead."
+            says="The copy holds what the disk holds at this moment, even while a machine is writing to it, as after a power cut. To record a machine's disks and memory at the same moment, capture a point instead."
           >
             <SelectField<DiskId>
               label="Disk"

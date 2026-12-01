@@ -55,7 +55,7 @@ export function Shell({ machine }: { machine: Placed }) {
 
   if (!running) {
     return (
-      <Callout tone="note" title="A shell works while the machine runs">
+      <Callout tone="note" title="A shell is only available while the machine is running">
         {`This machine is ${machine.phase}.`}
       </Callout>
     );
@@ -63,11 +63,11 @@ export function Shell({ machine }: { machine: Placed }) {
   if (session === undefined) {
     return (
       <div className="flex max-w-form flex-col gap-xl">
-        <p className="text-body text-muted">Run a command inside the machine with a terminal, such as a shell. It runs beside the machine's own command, with the machine's variables.</p>
+        <p className="text-body text-muted">Run a command inside the machine with a terminal, such as a shell. It runs alongside the machine's own command, with the machine's variables.</p>
         <ListField label="Command" holds={command} set={setCommand} add="Add an argument" mono />
         <TextField label="As user" holds={user} set={setUser} example="root" optional mono />
         <div>
-          <Button emphasis="primary" does={open} off={command.length === 0 && "Give a command first"}>
+          <Button emphasis="primary" does={open} off={command.length === 0 && "Type a command first"}>
             Open shell
           </Button>
         </div>

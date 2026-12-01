@@ -25,7 +25,7 @@ export function Overview({ machine }: { machine: Placed }) {
       {efi && (
         <div className="mb-xl">
         <Callout tone="note" title="An efi machine">
-          It boots its own system through firmware, and nothing of virtax runs inside it: it has no command, variables, secrets or guest services, and nothing reaches inside but its serial console and its nets.
+          It boots its own system through firmware, and no part of virtax runs inside it. It has no command, variables, secrets or guest services, and can only be reached through its serial console and its nets.
         </Callout>
         </div>
       )}

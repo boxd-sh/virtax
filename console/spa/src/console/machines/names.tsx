@@ -10,7 +10,7 @@ import { Sheet } from "@/ui/sheet";
 import { api } from "../console";
 import { called } from "../words";
 
-export const namesHint = "Whole, as other machines will ask for it, such as db or db.backend.internal. Several machines can share a name: whoever asks gets them all.";
+export const namesHint = "The full name other machines will look up, such as db or db.backend.internal. Several machines can share a name; a lookup returns all of them.";
 
 export function Names({ machine, net, back }: { machine: Placed; net: NetName; back: () => void }) {
   const name = called(machine, machine.id);
@@ -31,7 +31,7 @@ export function Names({ machine, net, back }: { machine: Placed; net: NetName; b
         cancel={back}
         failure={failure}
       >
-        <p className="text-body text-text">Machines on the same network find this net by these names. A machine on another network is not told of them.</p>
+        <p className="text-body text-text">Machines on the same network can find this net by these names. Machines on other networks cannot.</p>
         <ListField label="Names" holds={names} set={setNames} add="Add a name" example="db" hint={namesHint} optional mono />
       </Form>
     </Sheet>

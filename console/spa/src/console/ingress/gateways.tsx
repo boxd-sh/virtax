@@ -43,7 +43,7 @@ export function Gateways({ place }: { place: Extract<Place, { at: "gateways" }> 
       <PageHeading
         title="SSH gateways"
         count={gateways.state === "ready" ? gateways.value.gateways.length : undefined}
-        says="Ports on which the cluster answers SSH for one oci machine: any SSH client reaches a shell, commands, files and forwarded ports inside it, signing in with a key you added."
+        says="Ports where the cluster answers SSH for a single oci machine. Any SSH client can open a shell, run commands, transfer files and forward ports inside it, signing in with a key you added."
         actions={
           <Button emphasis="primary" does={first}>
             New SSH gateway
@@ -101,7 +101,7 @@ export function Gateways({ place }: { place: Extract<Place, { at: "gateways" }> 
         }
         empty={{
           title: "No SSH gateways yet",
-          says: "An SSH gateway is a port of an outside address on which the cluster itself speaks SSH for one oci machine. Nothing has to run inside the machine and it needs no net: a person or a program signs in with one of the gateway's keys and gets a shell, commands, sftp and scp, and forwarded ports.",
+          says: "An SSH gateway is a port on an outside address where the cluster itself answers SSH for one oci machine. Nothing has to run inside the machine, and it does not need a net. A person or a program signs in with one of the gateway's keys to open a shell, run commands, use sftp and scp, and forward ports.",
           first: { label: "New SSH gateway", does: first },
         }}
         again={gateways.again}

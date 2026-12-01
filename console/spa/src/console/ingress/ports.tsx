@@ -72,7 +72,7 @@ export function Ports({ place }: { place: Extract<Place, { at: "ports" }> }) {
       <PageHeading
         title="Public ports"
         count={ports.state === "ready" ? ports.value.ports.length : undefined}
-        says="Ports of outside addresses, given out to you, that send what arrives to a port of one of your machines."
+        says="Ports on outside addresses, given out to you, that forward incoming traffic to a port on one of your machines."
         actions={
           <Button emphasis="primary" does={first}>
             New public port
@@ -90,7 +90,7 @@ export function Ports({ place }: { place: Extract<Place, { at: "ports" }> }) {
           { heading: "Name", shows: (port) => port.name, sorts: (port) => port.name ?? "", waits: "word" },
           {
             heading: "Points at",
-            shows: (port) => (port.to ? `${machineCalled(port.to.machine)} · ${port.to.net} · port ${port.to.port}` : "Nothing: what arrives is dropped"),
+            shows: (port) => (port.to ? `${machineCalled(port.to.machine)} · ${port.to.net} · port ${port.to.port}` : "Nothing: incoming traffic is dropped"),
             waits: "line",
           },
           { heading: "Allowed from", shows: (port) => from(port.from), waits: "word" },
@@ -135,7 +135,7 @@ export function Ports({ place }: { place: Extract<Place, { at: "ports" }> }) {
         }
         empty={{
           title: "No public ports yet",
-          says: "A public port is one port of an outside address, for TCP or UDP, that the cluster gives to you. What arrives at it goes to a port of one of your machines, which sees the caller's own address. Many people share one address, each on ports of their own.",
+          says: "A public port is a single TCP or UDP port on an outside address, given to you by the cluster. Traffic that arrives at it goes to a port on one of your machines, which sees the caller's own address. Many people share one address, each with ports of their own.",
           first: { label: "New public port", does: first },
         }}
         again={ports.again}

@@ -23,7 +23,7 @@ export function DeviceFields({ draft, set }: { draft: Draft; set: (next: Draft) 
   return (
     <>
       {draft.origin === "point" && (
-        <Section title="The point's devices" says="A machine made from a point has every device the point has, by the same names.">
+        <Section title="The point's devices" says="A machine made from a point has the same devices as the point, with the same names.">
           <div className="flex flex-col gap-l">
             {draft.linedUp.map((device, at) =>
               device.kind === "block" ? (
@@ -51,7 +51,7 @@ export function DeviceFields({ draft, set }: { draft: Draft; set: (next: Draft) 
                     label={`Net ${device.name}: address`}
                     holds={device.address ?? ""}
                     set={(address) => lined(at, { ...device, address: address || undefined })}
-                    hint="A new address is picked unless you give one."
+                    hint="A new address is assigned unless you type one."
                     optional
                     mono
                   />
@@ -61,7 +61,7 @@ export function DeviceFields({ draft, set }: { draft: Draft; set: (next: Draft) 
           </div>
         </Section>
       )}
-      <Section title={draft.origin === "point" ? "More disks and nets" : "Disks and nets"} says="Beside the boot disk. A machine without a net reaches nothing over a network and nothing reaches it.">
+      <Section title={draft.origin === "point" ? "More disks and nets" : "Disks and nets"} says="In addition to the boot disk. A machine without a net cannot reach anything over a network, and nothing can reach it.">
         <div className="flex flex-col gap-xl">
           {devices.map((device, at) => (
             <div key={at} className="flex flex-col gap-l">
@@ -101,7 +101,7 @@ export function DeviceFields({ draft, set }: { draft: Draft; set: (next: Draft) 
                     label="Address"
                     holds={device.address ?? ""}
                     set={(address) => change(at, { ...device, address: address || undefined })}
-                    hint="An IPv4 address no other net in the cluster has; one is picked when you leave it empty."
+                    hint="An IPv4 address that no other net in the cluster uses. Leave it empty to have one assigned."
                     optional
                     mono
                   />

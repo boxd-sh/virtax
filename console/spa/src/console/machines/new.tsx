@@ -57,7 +57,7 @@ export function NewMachine({ from }: { from?: { point: PointId } | { disk: DiskI
           : draft.boot.by === "disk" && draft.boot.disk === undefined
             ? "Choose a boot disk"
             : sized && (draft.cpus === undefined || draft.memory === undefined)
-              ? "Give it processors and memory"
+              ? "Set the processors and memory"
               : true;
 
   return (
@@ -80,7 +80,7 @@ export function NewMachine({ from }: { from?: { point: PointId } | { disk: DiskI
       >
         <StartFrom draft={draft} set={set} />
         {sized && (
-          <Section title="Size" says="It can be resized while it runs, up to the most it is made with.">
+          <Section title="Size" says="It can be resized while it runs, up to the maximum it is made with.">
             <div className="grid grid-cols-2 items-start gap-x-m gap-y-l">
               <NumberField label="Processors" unit="processors" holds={draft.cpus} set={(cpus) => set({ ...draft, cpus })} least={1} />
               <SizeField label="Memory" holds={draft.memory} set={(memory) => set({ ...draft, memory })} />
@@ -90,7 +90,7 @@ export function NewMachine({ from }: { from?: { point: PointId } | { disk: DiskI
                 holds={draft.most?.cpus}
                 set={(cpus) => set({ ...draft, most: { ...draft.most, cpus } })}
                 least={1}
-                hint="How far it can be grown while it runs; what it starts with, unless you say."
+                hint="The most it can be grown to while it runs. Defaults to what it starts with."
                 optional
               />
               <SizeField label="At most memory" holds={draft.most?.memory} set={(memory) => set({ ...draft, most: { ...draft.most, memory } })} optional />
@@ -104,7 +104,7 @@ export function NewMachine({ from }: { from?: { point: PointId } | { disk: DiskI
           </Section>
         )}
         {draft.origin === "oci" && (
-          <Section title="Guest services" says="Programs from the cluster's configuration that run inside the machine beside its command.">
+          <Section title="Guest services" says="Programs from the cluster's configuration that run inside the machine alongside its command.">
             <ServicesField holds={draft.services} set={(services) => set({ ...draft, services })} />
           </Section>
         )}

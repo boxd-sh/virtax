@@ -677,6 +677,8 @@ message Capacity {
   optional uint64 memory_in_use = 4;
   Overcommit overcommit = 5;
   optional uint64 memory_reclaimable = 6;
+  optional uint64 memory_put_away = 7;
+  optional uint64 put_away_room = 8;
 }
 
 message Overcommit {

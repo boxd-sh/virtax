@@ -37,7 +37,7 @@ export function EnvironmentForm({ machine, back }: { machine: Placed; back: () =
         failure={failure}
       >
         <p className="text-body text-text">
-          These take the place of what the machine has now. In a running machine they reach what is started afterwards: a command run inside, and the machine's own command when it starts again. What already runs keeps what it was given.
+          These replace the machine's current variables and secret files. In a running machine they apply to what is started afterwards: commands run inside, and the machine's own command the next time it starts. Processes that are already running keep the values they were given.
         </p>
         <EnvironmentFields holds={environment} set={setEnvironment} />
       </Form>

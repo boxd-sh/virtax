@@ -66,7 +66,7 @@ export function Logs({ machine }: { machine: Placed }) {
           following={following}
           follow={setFollowing}
           noun="lines"
-          empty={{ title: "Nothing written yet", says: `What ${machine.id}'s command writes shows here as it writes it; what it writes as errors is in amber.` }}
+          empty={{ title: "Nothing written yet", says: `Output from ${machine.id}'s command appears here as it is written. Error output is shown in amber.` }}
           again={() => setRound((now) => now + 1)}
         />
       </div>
