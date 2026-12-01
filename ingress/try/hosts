@@ -1,0 +1,287 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+host=ctl-0
+place=/var/tmp/virtax-ingress/hosts
+device=virtax-ingress0
+outside=198.51.100.1
+listen=127.0.77.1
+machine=127.0.77.11
+control=127.0.77.250
+
+say() {
+    printf '\n== %s\n' "$*"
+}
+
+remote() {
+    ssh "$host" "$@"
+}
+
+show() {
+    printf '$ %s\n' "$*"
+    remote "$@" || printf '(exit %s)\n' "$?"
+}
+
+cleanup() {
+    say "cleaning up on $host"
+    remote bash -s -- "$place" "$device" "$outside" <<'EOF' || true
+set -u
+place=$1 device=$2 outside=$3
+for name in ingress machine pass; do
+    if [ -s "$place/$name.pid" ]; then
+        pid=$(cat "$place/$name.pid")
+        sudo kill "$pid" 2>/dev/null
+        for _ in $(seq 50); do
+            sudo kill -0 "$pid" 2>/dev/null || break
+            sleep 0.1
+        done
+        sudo kill -9 "$pid" 2>/dev/null
+    fi
+done
+if ip link show "$device" >/dev/null 2>&1; then
+    sudo ip addr del "$outside/32" dev "$device" 2>/dev/null
+    if [ -z "$(ip -o -4 addr show dev "$device")" ] \
+        && [ -z "$(ip -o -6 addr show dev "$device" scope global)" ]; then
+        sudo ip link del "$device"
+    fi
+fi
+sudo rm -rf "$place"
+sudo rmdir --ignore-fail-on-non-empty "$(dirname "$place")" 2>/dev/null
+echo "removed the ingress node, the machine, $outside and $place"
+EOF
+    rm -rf "$scratch"
+}
+
+say "building virtax-ingress"
+cargo build --release -p virtax-ingress
+
+scratch=$(mktemp -d)
+trap cleanup EXIT
+
+say "making a certificate for *.try.test and one the machine keeps for pass.try.test"
+for name in ingress machine; do
+    case $name in
+        ingress) names="DNS:*.try.test" subject="/CN=*.try.test" ;;
+        machine) names="DNS:pass.try.test" subject="/CN=pass.try.test" ;;
+    esac
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+        -subj "$subject" -addext "subjectAltName=$names" \
+        -keyout "$scratch/$name.key" -out "$scratch/$name.pem" 2>/dev/null
+done
+
+cat >"$scratch/config.toml" <<EOF
+[common]
+controls = [{ name = "ctl-0", at = "$control" }]
+kek = "kek"
+node_key = "node key"
+ranges = [{ name = "try-hosts", use = "hosts", blocks = ["$outside/32"] }]
+
+[own]
+name = "ingress-try-hosts"
+at = "$listen"
+listen = "$listen"
+addresses = ["$outside"]
+EOF
+
+cat >"$scratch/state.toml" <<EOF
+[[ranges]]
+name = "try-hosts"
+use = "hosts"
+blocks = ["$outside/32"]
+held = [{ address = "$outside", by = "ingress-try-hosts" }]
+
+[[machines]]
+id = "m1"
+address = "$machine"
+on = "worker-0"
+phase = "running"
+
+[[machines]]
+id = "m2"
+address = "$machine"
+on = "worker-0"
+phase = "stopped"
+
+[[hosts]]
+id = "web"
+hostname = "web.try.test"
+mode = "http"
+certificate = "c1"
+to = { machine = "m1", port = 8080 }
+
+[[hosts]]
+id = "any"
+hostname = "*.try.test"
+mode = "http"
+certificate = "c1"
+to = { machine = "m1", port = 8080 }
+
+[[hosts]]
+id = "raw"
+hostname = "tls.try.test"
+mode = "tls"
+certificate = "c1"
+proxy-protocol = true
+to = { machine = "m1", port = 8081 }
+
+[[hosts]]
+id = "through"
+hostname = "pass.try.test"
+mode = "pass"
+to = { machine = "m1", port = 8443 }
+
+[[hosts]]
+id = "asleep"
+hostname = "stopped.try.test"
+mode = "http"
+certificate = "c1"
+to = { machine = "m2", port = 8080 }
+
+[[hosts]]
+id = "fenced"
+hostname = "fenced.try.test"
+mode = "http"
+certificate = "c1"
+from = ["192.0.2.0/24"]
+to = { machine = "m1", port = 8080 }
+
+[[certificates]]
+id = "c1"
+hostnames = ["*.try.test"]
+chain = '''
+$(cat "$scratch/ingress.pem")'''
+key = '''
+$(cat "$scratch/ingress.key")'''
+
+[[challenges]]
+token = "try-token"
+answer = "try-token.thumbprint"
+EOF
+
+cat >"$scratch/machine.py" <<'EOF'
+import http.server
+import ipaddress
+import socket
+import socketserver
+import struct
+import sys
+import threading
+
+address = sys.argv[1]
+
+
+class Echo(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = f"{self.command} {self.path}\n{self.headers}".encode()
+        self.send_response(200)
+        self.send_header("content-type", "text/plain")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+class Proxied(socketserver.StreamRequestHandler):
+    def handle(self):
+        head = self.rfile.read(16)
+        if head[:12] != b"\r\n\r\n\x00\r\nQUIT\n":
+            self.wfile.write(b"no PROXY header\n")
+            return
+        rest = self.rfile.read(struct.unpack("!H", head[14:16])[0])
+        if head[13] == 0x11:
+            caller, local = ipaddress.ip_address(rest[0:4]), ipaddress.ip_address(rest[4:8])
+            ports = struct.unpack("!HH", rest[8:12])
+        else:
+            caller, local = ipaddress.ip_address(rest[0:16]), ipaddress.ip_address(rest[16:32])
+            ports = struct.unpack("!HH", rest[32:36])
+        self.wfile.write(f"PROXY v2 header: caller {caller}:{ports[0]}, to {local}:{ports[1]}\n".encode())
+        for line in self.rfile:
+            self.wfile.write(b"echo: " + line)
+
+
+class Threads(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+threading.Thread(target=Threads((address, 8081), Proxied).serve_forever, daemon=True).start()
+http.server.ThreadingHTTPServer((address, 8080), Echo).serve_forever()
+EOF
+
+say "copying the ingress node, its configuration and state, and the machine to $host:$place"
+remote "sudo mkdir -p $place && sudo chown \$(id -u):\$(id -g) $place"
+scp -q target/release/virtax-ingress "$scratch"/{config.toml,state.toml,machine.py,machine.pem,machine.key} "$host:$place/"
+
+say "holding $outside on $device and starting the ingress node and the machine"
+remote bash -s -- "$place" "$device" "$outside" "$machine" <<'EOF'
+set -euo pipefail
+place=$1 device=$2 outside=$3 machine=$4
+ip link show "$device" >/dev/null 2>&1 || sudo ip link add "$device" type dummy
+sudo ip link set "$device" up
+sudo ip addr replace "$outside/32" dev "$device"
+cd "$place"
+nohup python3 machine.py "$machine" >machine.log 2>&1 </dev/null &
+echo $! >machine.pid
+nohup openssl s_server -accept "$machine:8443" -cert machine.pem -key machine.key -www \
+    >pass.log 2>&1 </dev/null &
+echo $! >pass.pid
+sudo VIRTAX_LOG=info nohup ./virtax-ingress --config config.toml --state state.toml \
+    >ingress.log 2>&1 </dev/null &
+echo $! >ingress.pid
+for _ in $(seq 100); do
+    if curl -s -o /dev/null "http://$outside/" \
+        && curl -s -o /dev/null "http://$machine:8080/" \
+        && openssl s_client -connect "$machine:8443" </dev/null >/dev/null 2>&1; then
+        exit 0
+    fi
+    sleep 0.1
+done
+echo "the ingress node or the machine did not start" >&2
+cat ingress.log machine.log pass.log >&2
+exit 1
+EOF
+
+resolve() {
+    printf -- '--resolve %s:443:%s --resolve %s:80:%s' "$1" "$outside" "$1" "$outside"
+}
+
+say "http: the ingress node shows its certificate for web.try.test"
+show "openssl s_client -connect $outside:443 -servername web.try.test </dev/null 2>/dev/null | openssl x509 -noout -subject -ext subjectAltName"
+
+say "http: a request reaches the machine with X-Forwarded-For, -Proto and -Host"
+show "curl -sk $(resolve web.try.test) 'https://web.try.test/hello?x=1'"
+
+say "http: HTTP/2 from the caller"
+show "curl -sk --http2 $(resolve web.try.test) -o /dev/null -w '%{http_version} %{http_code}\n' https://web.try.test/"
+
+say "http: a name no host has exactly goes to the wildcard *.try.test"
+show "curl -sk $(resolve other.try.test) https://other.try.test/wild | grep -iE '^(GET|host|x-forwarded-host)'"
+
+say "http: 502 when the machine is not running"
+show "curl -sk $(resolve stopped.try.test) -w '%{http_code}\n' https://stopped.try.test/"
+
+say "http: refused when the caller is not among the host's from"
+show "curl -sk $(resolve fenced.try.test) https://fenced.try.test/"
+
+say "refused when no host has the name"
+show "curl -sk --resolve nobody.example:443:$outside https://nobody.example/"
+
+say "tls: the ingress node ends TLS and passes the bytes, after a PROXY v2 header"
+show "openssl s_client -connect $outside:443 -servername tls.try.test </dev/null 2>/dev/null | openssl x509 -noout -subject"
+show "(printf 'hello\n'; sleep 1) | openssl s_client -connect $outside:443 -servername tls.try.test -quiet -no_ign_eof 2>/dev/null"
+
+say "pass: the machine ends TLS with its own certificate"
+show "openssl s_client -connect $outside:443 -servername pass.try.test </dev/null 2>/dev/null | openssl x509 -noout -subject"
+show "curl -sk $(resolve pass.try.test) https://pass.try.test/ | grep -m1 -i 'protocol'"
+
+say "port 80: the answer to an ACME proof"
+show "curl -s http://$outside/.well-known/acme-challenge/try-token -w '\n'"
+
+say "port 80: an http host's request is sent on over HTTPS"
+show "curl -si $(resolve web.try.test) 'http://web.try.test/some/path?q=1' | grep -iE '^(HTTP|location)'"
+
+say "port 80: anything else is refused"
+show "curl -si $(resolve tls.try.test) http://tls.try.test/ | head -1"
