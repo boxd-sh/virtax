@@ -26,6 +26,9 @@ virtax-client.workspace = true
 virtax-control-api.workspace = true
 virtax-program.workspace = true
 
+[dev-dependencies]
+virtax-cluster.workspace = true
+
 [build-dependencies]
 prost.workspace = true
 protox.workspace = true

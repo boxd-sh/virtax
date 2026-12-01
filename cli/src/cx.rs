@@ -40,3 +40,87 @@ async fn reach(api: &ApiName, proof: Option<Proof>) -> Result<Control, Failure> 
             Failure::unavailable(unreachable.to_string()).detail("api", api.as_str())
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::transport::Server;
+    use tonic::{Request, Response, Status};
+    use virtax_client::api::access::access_server::{Access, AccessServer};
+    use virtax_client::api::access::{MeAnswer, MeRequest, me_answer};
+    use virtax_cluster::proto::Person;
+
+    use super::*;
+    use crate::failure::Class;
+    use crate::json;
+
+    struct Fake;
+
+    #[tonic::async_trait]
+    impl Access for Fake {
+        async fn me(&self, request: Request<MeRequest>) -> Result<Response<MeAnswer>, Status> {
+            let bearer = request
+                .metadata()
+                .get("authorization")
+                .and_then(|value| value.to_str().ok());
+            match bearer {
+                Some("Bearer k-1") => Ok(Response::new(MeAnswer {
+                    person: Some(Person {
+                        id: "p-1".into(),
+                        email: "a@example.com".into(),
+                        name: None,
+                    }),
+                    with: Some(me_answer::With::Key("k".into())),
+                })),
+                _ => Err(Status::with_details(
+                    tonic::Code::PermissionDenied,
+                    "nothing proves who is calling",
+                    br#"{"api":"127.74.0.1"}"#.to_vec().into(),
+                )),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_proof_reaches_the_api_and_its_failures_come_back_whole() {
+        let at = "127.74.0.1";
+        let listener = TcpListener::bind((at, virtax_client::api::PORT))
+            .await
+            .expect("a loopback address");
+        tokio::spawn(
+            Server::builder()
+                .add_service(AccessServer::new(Fake))
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        let api: ApiName = at.parse().expect("an API name");
+
+        let mut proven = reach(&api, Some("k-1".parse().expect("a proof")))
+            .await
+            .expect("the API");
+        let me = proven
+            .access
+            .me(MeRequest {})
+            .await
+            .expect("an answer")
+            .into_inner();
+        assert_eq!(
+            json::of(&me, "virtax.control.access.MeAnswer"),
+            serde_json::json!({"person": {"id": "p-1", "email": "a@example.com"}, "key": "k"})
+        );
+
+        let mut unproven = reach(&api, None).await.expect("the API");
+        let failure = Failure::from(
+            unproven
+                .access
+                .me(MeRequest {})
+                .await
+                .expect_err("a failure"),
+        );
+        assert_eq!(failure.class, Class::Forbidden);
+        assert_eq!(
+            failure.json(),
+            serde_json::json!({"failure": "forbidden", "reason": "nothing proves who is calling", "api": "127.74.0.1"})
+        );
+    }
+}
