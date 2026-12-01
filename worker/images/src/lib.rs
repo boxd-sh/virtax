@@ -1,3 +1,4 @@
+mod disk;
 mod e2fsprogs;
 mod go;
 
@@ -9,6 +10,10 @@ use std::os::unix::fs::FileExt;
 
 use serde::Deserialize;
 
+pub use disk::{
+    ClusterHooks, Granted, Made, MakeError, Making, NotGranted, Pools, PoolsError, Source, make,
+    open_pools,
+};
 pub use e2fsprogs::{FinishError, Tool, finish};
 
 /// Takes the bytes of a disk at the places they belong. A place never written

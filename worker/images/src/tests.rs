@@ -228,3 +228,223 @@ fn a_file_system_larger_than_the_size_asked_for_is_too_small() {
         "{failed:?}"
     );
 }
+
+mod made {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use virtax_storage::engine::{self, Asking, LayerName, NodeName, PoolName, Segment};
+
+    use super::*;
+
+    const NODE: &str = "worker-1";
+    const POOL: &str = "storage-1";
+    const MIB: u64 = 1 << 20;
+
+    #[derive(Default)]
+    struct Cluster {
+        next: AtomicU64,
+        granted: Mutex<Vec<Granted>>,
+        whole: Mutex<Vec<LayerName>>,
+    }
+
+    impl ClusterHooks for Cluster {
+        fn grant(&self, _layer: &LayerName) -> Result<Granted, NotGranted> {
+            let granted = Granted {
+                on: PoolName::from(POOL),
+                at: self.next.fetch_add(1, Ordering::Relaxed) * engine::SEGMENT,
+            };
+            self.granted
+                .lock()
+                .expect("not poisoned")
+                .push(granted.clone());
+            Ok(granted)
+        }
+
+        fn whole(&self, layer: &LayerName) {
+            self.whole.lock().expect("not poisoned").push(layer.clone());
+        }
+    }
+
+    struct Over {
+        layer: LayerName,
+        size: u64,
+        segments: Vec<Granted>,
+    }
+
+    impl engine::Cluster for Over {
+        fn volume(
+            &self,
+            volume: &engine::VolumeName,
+        ) -> Result<(engine::Volume, Vec<Segment>), Asking<engine::NoSuchVolume>> {
+            let segments = self
+                .segments
+                .iter()
+                .map(|granted| Segment {
+                    on: granted.on.clone(),
+                    at: granted.at,
+                    usage: engine::Use::Sealed {
+                        layer: engine::AnyLayer::Disk(self.layer.clone()),
+                    },
+                })
+                .collect();
+            let volume = engine::Volume {
+                name: volume.clone(),
+                size: self.size,
+                chain: engine::Chain {
+                    frozen: vec![self.layer.clone()],
+                    live: None,
+                },
+                open: Some(NodeName::from(NODE)),
+            };
+            Ok((volume, segments))
+        }
+
+        fn segment(&self, _layer: engine::AnyLayer) -> Result<Segment, Asking<engine::PoolFull>> {
+            Err(Asking::Unanswered(
+                "a frozen volume takes no writes".to_owned(),
+            ))
+        }
+
+        fn layer(
+            &self,
+            layer: &engine::MemoryLayerName,
+        ) -> Result<Vec<Segment>, Asking<engine::NoSuchLayer>> {
+            Err(Asking::No(engine::NoSuchLayer {
+                layer: layer.clone(),
+            }))
+        }
+
+        fn tell(&self, _told: engine::Told) {}
+    }
+
+    struct Back {
+        _directory: tempfile::TempDir,
+        made: crate::Made,
+        read: std::path::PathBuf,
+        scratch: std::path::PathBuf,
+    }
+
+    fn made(source: &Source) -> Back {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let scratch = directory.path().join("scratch");
+        std::fs::create_dir(&scratch).expect("a scratch directory");
+        let pools = open_pools(
+            &[(
+                POOL.to_owned(),
+                virtax_storage::config::PoolSource::File {
+                    path: directory.path().join(POOL),
+                    size: GIB,
+                },
+            )]
+            .into(),
+        )
+        .expect("the pool volume opens");
+        let cluster = Arc::new(Cluster::default());
+        let layer = LayerName::from("base");
+        let made = make(
+            source,
+            &layer,
+            &Making {
+                node: NodeName::from(NODE),
+                pools: &pools,
+                scratch: &scratch,
+            },
+            cluster.clone(),
+        )
+        .expect("the layer is made");
+        assert_eq!(made.layer, layer);
+        assert_eq!(
+            *cluster.whole.lock().expect("not poisoned"),
+            std::slice::from_ref(&layer)
+        );
+        let segments = cluster.granted.lock().expect("not poisoned").clone();
+        assert!(!segments.is_empty());
+
+        let engine = engine::Engine::new(engine::EngineConfig {
+            node: NodeName::from(NODE),
+            local: directory.path().join("reader"),
+            pools,
+            chunk: engine::CHUNK,
+            segment: engine::SEGMENT,
+            cluster: Arc::new(Over {
+                layer,
+                size: made.size,
+                segments,
+            }),
+        })
+        .expect("an engine");
+        let disk = engine.warm(&"root".into()).expect("the volume is warm");
+        assert_eq!(disk.size(), made.size);
+        let read = directory.path().join("read");
+        let file = File::create_new(&read).expect("a new file");
+        let mut buffer = vec![0; 4 * MIB as usize];
+        let mut at = 0;
+        while at < made.size {
+            let len = (made.size - at).min(buffer.len() as u64) as usize;
+            disk.read(at, &mut buffer[..len]).expect("the disk reads");
+            std::os::unix::fs::FileExt::write_all_at(&file, &buffer[..len], at)
+                .expect("the copy is written");
+            at += len as u64;
+        }
+        engine.stop();
+        Back {
+            _directory: directory,
+            made,
+            read,
+            scratch,
+        }
+    }
+
+    #[test]
+    fn an_empty_disk_is_a_whole_frozen_layer_that_reads_back_as_a_clean_file_system() {
+        let made = made(&Source::Empty { size: 256 * MIB });
+
+        assert_eq!(made.made.size, 256 * MIB);
+        assert_eq!(made.made.says, None);
+        assert!(made.made.data > 0 && made.made.data < 64 * MIB);
+        clean(&made.read);
+        assert!(
+            header(&made.read, "Filesystem features").contains("has_journal"),
+            "a journal"
+        );
+        assert_eq!(
+            std::fs::read_dir(&made.scratch)
+                .expect("the scratch directory")
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_disk_from_a_url_reads_back_byte_for_byte_up_to_a_whole_sector() {
+        let served: Vec<u8> = (0..(5 << 20) + 100)
+            .map(|at: u32| (at % 251) as u8)
+            .collect();
+        let url = serve("200 OK", served.clone());
+
+        let made = made(&Source::Url { url });
+
+        assert_eq!(made.made.size, served.len().next_multiple_of(512) as u64);
+        let read = std::fs::read(&made.read).expect("the copy reads");
+        assert!(read[..served.len()] == served[..]);
+        assert!(read[served.len()..].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    #[ignore = "fetches alpine from Docker Hub"]
+    fn alpine_is_a_whole_frozen_layer_with_its_files_and_what_it_says_to_run() {
+        let made = made(&Source::Image {
+            image: ImageName::new("docker.io/library/alpine:3.20"),
+            credentials: None,
+            size: GIB,
+        });
+
+        assert_eq!(made.made.size, GIB);
+        assert!(made.made.says.is_some_and(|says| says.args == ["/bin/sh"]));
+        clean(&made.read);
+        let (code, said) = sbin("debugfs", &["-R", "cat /etc/alpine-release"], &made.read);
+        assert_eq!(code, 0, "{said}");
+        assert!(said.starts_with("3.20."), "{said}");
+    }
+}
