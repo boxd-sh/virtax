@@ -216,8 +216,8 @@ function fieldsOf(raw: Record<string, unknown>, code: string): Record<string, un
       fields[name] = enumWord(value);
     } else if (name === "key" && typeof value === "string") {
       fields[name] = outward(code === "no-such-key" ? "key" : "sshKey", value);
-    } else if (name === "path" && value instanceof Uint8Array) {
-      fields[name] = new TextDecoder().decode(value);
+    } else if (name === "path" && (value instanceof Uint8Array || Array.isArray(value))) {
+      fields[name] = new TextDecoder().decode(Uint8Array.from(value as ArrayLike<number>));
     } else if (name === "port" && typeof value === "string") {
       fields[name] = outward("port", value);
     } else if (idFields[name] && typeof value === "string" && value !== "") {

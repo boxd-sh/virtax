@@ -216,7 +216,6 @@ export class Gateways$ implements Gateways {
 }
 
 function hostOut(wire: W): Host {
-  const dns: W = wire["dns"] ?? {};
   return {
     ...described(wire),
     id: outward("host", wire["id"]),
@@ -226,9 +225,7 @@ function hostOut(wire: W): Host {
     ...(present(wire, "certificate") && wire["certificate"] !== "" ? { certificate: outward("certificate", wire["certificate"]) } : {}),
     ...fromOut(wire),
     ...(present(wire, "proxy_protocol") ? { proxyProtocol: Boolean(wire["proxy_protocol"]) } : {}),
-    dns: present(dns, "cluster")
-      ? { by: "cluster", zone: outward("zone", dns["cluster"]["zone"]) }
-      : { by: "owner", addresses: list(dns["owner"]?.["addresses"]) },
+    dns: wire["dns"] === "cluster" ? { by: "cluster", zone: outward("zone", wire["cluster"]["zone"]) } : { by: "owner", addresses: list(wire["owner"]?.["addresses"]) },
     ready: Boolean(wire["ready"]),
   };
 }
