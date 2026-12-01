@@ -1674,7 +1674,11 @@ name = "virtax-client"
 version = "0.0.0"
 dependencies = [
  "thiserror",
+ "tokio",
+ "tokio-stream",
  "tonic",
+ "tracing",
+ "virtax-cluster",
  "virtax-control-api",
 ]
 

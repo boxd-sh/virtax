@@ -16,7 +16,7 @@ struct Flags {
     #[arg(long, default_value = "[::]:7480")]
     listen: SocketAddr,
     #[arg(long)]
-    control: String,
+    control: virtax_client::ApiName,
 }
 
 #[tokio::main]
@@ -32,7 +32,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run(flags: Flags) -> anyhow::Result<()> {
-    let client = virtax_client::Client::new(&flags.control)?;
+    let client = virtax_client::reach(&flags.control, None).await?;
     let console = Router::new().fallback(page).with_state(client);
     let stop = virtax_program::stop_on_signals()?;
     let listener = tokio::net::TcpListener::bind(flags.listen).await?;
