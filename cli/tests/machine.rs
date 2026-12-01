@@ -17,12 +17,14 @@ use virtax_machine::proto as model;
 
 const CLI: &str = env!("CARGO_BIN_EXE_vx");
 
-fn missing(what: &str, machine: &str) -> Status {
-    let details = serde_json::json!({ what: machine }).to_string();
-    Status::with_details(
+fn no_such_machine(machine: &str) -> Status {
+    virtax_program::failure(
         Code::NotFound,
         "no such machine",
-        details.into_bytes().into(),
+        "virtax.machine.NoSuchMachine",
+        &model::NoSuchMachine {
+            machine: machine.to_owned(),
+        },
     )
 }
 
@@ -120,7 +122,7 @@ impl m::machine_server::Machine for Fake {
         if machine == "m-1" {
             Ok(Response::new(placed()))
         } else {
-            Err(missing("machine", &machine))
+            Err(no_such_machine(&machine))
         }
     }
 

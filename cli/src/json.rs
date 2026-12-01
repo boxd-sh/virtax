@@ -19,7 +19,9 @@ pub fn of<M: prost::Message>(message: &M, name: &str) -> Value {
     let Ok(dynamic) = DynamicMessage::decode(descriptor, message.encode_to_vec().as_slice()) else {
         return Value::Null;
     };
-    let options = SerializeOptions::new().skip_default_fields(true);
+    let options = SerializeOptions::new()
+        .skip_default_fields(false)
+        .stringify_64_bit_integers(false);
     dynamic
         .serialize_with_options(serde_json::value::Serializer, &options)
         .unwrap_or(Value::Null)

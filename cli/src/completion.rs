@@ -1,8 +1,3 @@
-#![expect(
-    dead_code,
-    reason = "the arguments of the groups attach these completers, on their own branches"
-)]
-
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::path::PathBuf;
