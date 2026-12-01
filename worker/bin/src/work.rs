@@ -112,6 +112,7 @@ pub struct Worker<C, P> {
     saving: BTreeSet<MemoryLayerName>,
     making: Arc<Mutex<BTreeSet<VolumeName>>>,
     unmade: Started,
+    layers: Arc<Mutex<Layers>>,
     routed: Option<virtax_network::Routes>,
     captured: BTreeSet<PointId>,
 }
@@ -121,6 +122,10 @@ fn fresh(of: &str) -> String {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
     format!("{of}.{nanos:x}")
+}
+
+fn layers_path(paths: &Paths) -> PathBuf {
+    paths.held.with_file_name("layers.json")
 }
 
 pub fn memory_name(id: &MachineId) -> String {
@@ -171,6 +176,7 @@ async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
 impl<C: Cluster, P: Processes> Worker<C, P> {
     pub fn new(parts: Parts<C, P>) -> anyhow::Result<Self> {
         let held = Held::load(&parts.paths.held)?;
+        let layers = Arc::new(Mutex::new(Layers::load(&layers_path(&parts.paths))));
         Ok(Self {
             parts,
             running: BTreeMap::new(),
@@ -179,6 +185,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             saving: BTreeSet::new(),
             making: Arc::default(),
             unmade: Started::default(),
+            layers,
             routed: None,
             captured: BTreeSet::new(),
         })
@@ -1102,6 +1109,22 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         <virtax_machine::proto::ImageSays as prost::Message>::decode(says).ok()
                     }),
                 }),
+                Before::Unknown
+                    if let Some(known) = self
+                        .layers
+                        .lock()
+                        .expect("the layers made are not poisoned")
+                        .0
+                        .get(&making.layer) =>
+                {
+                    Some(Change::DiskReady {
+                        disk: disk.clone(),
+                        size: known.size,
+                        says: known.says.as_deref().and_then(|says| {
+                            <virtax_machine::proto::ImageSays as prost::Message>::decode(says).ok()
+                        }),
+                    })
+                }
                 Before::Unknown => Some(Change::DiskFailed {
                     disk: disk.clone(),
                     why: format!(
@@ -1142,6 +1165,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 continue;
             }
             let (cluster, making_now) = (self.parts.cluster.clone(), self.making.clone());
+            let (layers, kept) = (self.layers.clone(), layers_path(&self.parts.paths));
             let (disk, making) = (disk.clone(), making.clone());
             tokio::spawn(async move {
                 tracing::info!(%disk, source = ?making.source, layer = %making.layer, "making a disk");
@@ -1154,6 +1178,17 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     .await
                     .map_err(anyhow::Error::from)
                     .and_then(|made| made);
+                if let Ok(made) = &made {
+                    let mut known = layers.lock().expect("the layers made are not poisoned");
+                    known.0.insert(
+                        making.layer.clone(),
+                        Known {
+                            size: made.size,
+                            says: made.says.as_ref().map(prost::Message::encode_to_vec),
+                        },
+                    );
+                    known.keep(&kept);
+                }
                 cluster.register(match made {
                     Ok(made) => Change::DiskReady {
                         disk: disk.clone(),
@@ -1217,6 +1252,33 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             self.spares.push(socket);
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Known {
+    size: u64,
+    says: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Layers(BTreeMap<LayerName, Known>);
+
+impl Layers {
+    fn load(path: &Path) -> Self {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn keep(&self, path: &Path) {
+        let kept = serde_json::to_vec_pretty(self)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| std::fs::write(path, bytes).map_err(anyhow::Error::from));
+        if let Err(error) = kept {
+            tracing::warn!("cannot keep what the worker made: {error:#}");
+        }
     }
 }
 

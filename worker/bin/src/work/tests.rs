@@ -770,7 +770,7 @@ impl Maker for CountingMaker {
 }
 
 #[tokio::test]
-async fn a_disk_made_here_is_neither_made_again_nor_judged_half_made_while_it_is_listed() {
+async fn a_disk_made_here_is_made_once_and_a_second_disk_of_its_layer_takes_its_size() {
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -856,4 +856,31 @@ async fn a_disk_made_here_is_neither_made_again_nor_judged_half_made_while_it_is
     let state = local.state();
     assert!(state.failed.is_empty());
     assert!(state.volumes.contains_key(&VolumeName::from("dsk_a")));
+
+    local
+        .change(|state| {
+            state.making.insert(
+                "dsk_b".into(),
+                crate::state::Making {
+                    source: Source::Image {
+                        image: "alpine".into(),
+                        size: 0,
+                        credentials: None,
+                    },
+                    on: "worker-0".into(),
+                    layer: layer.clone(),
+                    before: Before::Unknown,
+                },
+            )
+        })
+        .unwrap();
+    worker.make_disks(&local.state());
+    let state = local.state();
+    assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(state.failed.is_empty());
+    assert_eq!(
+        state.volumes[&VolumeName::from("dsk_b")].frozen,
+        vec![layer.clone()]
+    );
+    assert_eq!(state.volumes[&VolumeName::from("dsk_b")].size, 1 << 30);
 }
