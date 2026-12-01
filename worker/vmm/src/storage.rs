@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use tokio::runtime::Handle;
 use tonic::Code;
 use tonic::transport::Channel;
-use virtax_machine::VolumeName;
+use virtax_machine::{BlockName, VolumeName};
 use virtax_storage::storage_client::StorageClient;
 use virtax_storage::{AttachRequest, DetachRequest};
 
@@ -76,10 +76,11 @@ impl Storage {
         }
     }
 
-    pub fn attach(&self, volume: &VolumeName) -> Result<Lease, Refused> {
+    pub fn attach(&self, volume: &VolumeName, block: &BlockName) -> Result<Lease, Refused> {
         let mut client = self.client.clone();
         let request = AttachRequest {
             volume: volume.to_string(),
+            r#as: block.to_string(),
         };
         match wait(&self.runtime, client.attach(request)) {
             Ok(_) => {

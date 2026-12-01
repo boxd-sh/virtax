@@ -167,7 +167,7 @@ impl Vm {
                     Box::new(virtio::block::Block::new(&block.name, file, queues)?)
                 }
                 None => {
-                    let lease = storage.attach(&block.volume)?;
+                    let lease = storage.attach(&block.volume, &block.name)?;
                     Box::new(
                         virtio::vhost_user::VhostUserBlock::new(lease, queues).with_context(
                             || {
