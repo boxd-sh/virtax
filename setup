@@ -35,7 +35,7 @@ export DEBIAN_FRONTEND=noninteractive
 say "packages from Ubuntu"
 as_root apt-get update -qq
 as_root apt-get install -y -qq --no-install-recommends \
-    build-essential ca-certificates curl git gnupg golang-go linux-headers-generic unzip xz-utils zstd \
+    build-essential ca-certificates curl e2fsprogs git gnupg golang-go linux-headers-generic unzip xz-utils zstd \
     >/dev/null
 
 say "clang, lld and llvm $llvm_major from apt.llvm.org"
@@ -89,6 +89,9 @@ if [ "$(bpf-linker --version 2>/dev/null || true)" != "bpf-linker $bpf_linker_ve
     tar --zstd -xf "$scratch/bpf-linker.tar.zst" -C "$scratch"
     install -m 755 "$scratch/bpf-linker" "$HOME/.cargo/bin/bpf-linker"
 fi
+
+say "the Go modules of worker/images"
+(cd worker/images && GOTOOLCHAIN=local GOPRIVATE='github.com/boxd-sh/*' go mod download)
 
 profile_line='export PATH="$HOME/.cargo/bin:$PATH"'
 if ! grep -qxF "$profile_line" "$HOME/.profile" 2>/dev/null; then
