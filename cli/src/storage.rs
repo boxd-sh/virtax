@@ -1,65 +1,89 @@
-#![expect(dead_code, reason = "the views wait for the control API's answers")]
-
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 
 use clap::{Args, Subcommand};
+use virtax_control_api::{disk, network, point};
+use virtax_machine::proto::{self as model, Described, Labels, Matching, Tags};
 
 use crate::Ran;
 use crate::cluster::{INTERRUPTED, interruptible};
 use crate::completion::{self, Thing};
 use crate::cx::Cx;
 use crate::failure::{Class, Failure};
+use crate::json;
 use crate::out::{Item, Shown, Status, Table, View};
 use crate::shown;
 use crate::words::{self, Describe, Filter, Redescribe, SecretRef};
 
-fn unwired() -> Failure {
-    Failure::unavailable("not wired to the API yet")
-}
-
-pub struct About {
-    pub labels: BTreeMap<String, String>,
-    pub tags: Vec<String>,
-}
-
-impl About {
-    pub fn fields(&self) -> [(&'static str, Shown); 2] {
-        [
-            ("Labels", shown::labelled(&self.labels).into()),
-            ("Tags", self.tags.clone().into()),
-        ]
+pub fn described(flags: Describe) -> Described {
+    Described {
+        name: flags.name,
+        labels: (!flags.label.is_empty()).then(|| Labels {
+            labels: flags.label.into_iter().collect(),
+        }),
+        tags: (!flags.tag.is_empty()).then_some(Tags { tags: flags.tag }),
     }
 }
 
-pub struct NetworkShown {
-    pub id: String,
-    pub name: Option<String>,
-    pub about: About,
+pub fn redescribed(flags: Redescribe) -> Described {
+    let mut described = described(flags.describe);
+    if flags.no_labels {
+        described.labels = Some(Labels::default());
+    }
+    if flags.no_tags {
+        described.tags = Some(Tags::default());
+    }
+    described
 }
 
-fn network_item(network: &NetworkShown) -> View {
+pub fn matching(flags: Filter) -> Matching {
+    Matching {
+        name: flags.name,
+        labels: flags.label.into_iter().collect(),
+        tags: flags.tag,
+    }
+}
+
+pub fn about(labels: &HashMap<String, String>, tags: &[String]) -> [(&'static str, Shown); 2] {
+    let labels: BTreeMap<String, String> = labels
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    [
+        ("Labels", shown::labelled(&labels).into()),
+        ("Tags", tags.to_vec().into()),
+    ]
+}
+
+pub fn named(name: &str) -> Shown {
+    match name {
+        "" => Shown::None,
+        name => name.into(),
+    }
+}
+
+fn network_item(network: &model::Network) -> View {
     let mut fields = vec![
         ("ID", network.id.as_str().into()),
-        ("Name", network.name.clone().into()),
+        ("Name", named(&network.name)),
     ];
-    fields.extend(network.about.fields());
+    fields.extend(about(&network.labels, &network.tags));
     View::Item(Item { fields })
 }
 
-fn network_table(networks: &[NetworkShown]) -> View {
+fn network_table(networks: &[model::Network]) -> View {
     View::Table(Table {
         headings: vec!["ID", "NAME"],
         rows: networks
             .iter()
-            .map(|network| vec![network.id.as_str().into(), network.name.clone().into()])
+            .map(|network| vec![network.id.as_str().into(), named(&network.name)])
             .collect(),
         empty: "No networks.",
     })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DiskState {
+enum DiskState {
     Failed,
     Making,
     Frozen,
@@ -67,8 +91,8 @@ pub enum DiskState {
 }
 
 impl DiskState {
-    pub fn of(failed: bool, ready: bool, frozen: bool) -> Self {
-        match (failed, ready, frozen) {
+    fn of(disk: &model::Disk) -> Self {
+        match (disk.failed.is_some(), disk.ready, disk.frozen) {
             (true, _, _) => Self::Failed,
             (false, false, _) => Self::Making,
             (false, true, true) => Self::Frozen,
@@ -86,26 +110,7 @@ impl DiskState {
     }
 }
 
-pub struct Says {
-    pub image: String,
-    pub command: Vec<String>,
-    pub args: Vec<String>,
-    pub env: BTreeMap<String, String>,
-    pub workdir: Option<String>,
-    pub user: Option<String>,
-}
-
-pub struct DiskShown {
-    pub id: String,
-    pub name: Option<String>,
-    pub size: u64,
-    pub state: DiskState,
-    pub failed: Option<String>,
-    pub says: Option<Says>,
-    pub about: About,
-}
-
-fn disk_item(disk: &DiskShown) -> View {
+fn disk_item(disk: &model::Disk) -> View {
     let says = disk.says.as_ref();
     let command = says
         .map(|says| {
@@ -117,28 +122,27 @@ fn disk_item(disk: &DiskShown) -> View {
                 .join(" ")
         })
         .filter(|command| !command.is_empty());
+    let mut variables: Vec<String> = says
+        .map(|says| says.env.keys().cloned().collect())
+        .unwrap_or_default();
+    variables.sort();
     let mut fields = vec![
         ("ID", disk.id.as_str().into()),
-        ("Name", disk.name.clone().into()),
+        ("Name", named(&disk.name)),
         ("Size", shown::bytes(disk.size).into()),
-        ("State", disk.state.word().into()),
+        ("State", DiskState::of(disk).word().into()),
         ("Failed", disk.failed.clone().into()),
         ("Image", says.map(|says| says.image.clone()).into()),
         ("Command", command.into()),
         ("Workdir", says.and_then(|says| says.workdir.clone()).into()),
         ("User", says.and_then(|says| says.user.clone()).into()),
-        (
-            "Variables",
-            says.map(|says| says.env.keys().cloned().collect::<Vec<_>>())
-                .unwrap_or_default()
-                .into(),
-        ),
+        ("Variables", variables.into()),
     ];
-    fields.extend(disk.about.fields());
+    fields.extend(about(&disk.labels, &disk.tags));
     View::Item(Item { fields })
 }
 
-fn disk_table(disks: &[DiskShown]) -> View {
+fn disk_table(disks: &[model::Disk]) -> View {
     View::Table(Table {
         headings: vec!["ID", "NAME", "SIZE", "STATE", "IMAGE"],
         rows: disks
@@ -146,9 +150,9 @@ fn disk_table(disks: &[DiskShown]) -> View {
             .map(|disk| {
                 vec![
                     disk.id.as_str().into(),
-                    disk.name.clone().into(),
+                    named(&disk.name),
                     shown::bytes(disk.size).into(),
-                    disk.state.word().into(),
+                    DiskState::of(disk).word().into(),
                     disk.says.as_ref().map(|says| says.image.clone()).into(),
                 ]
             })
@@ -157,50 +161,48 @@ fn disk_table(disks: &[DiskShown]) -> View {
     })
 }
 
-fn grown(disk: &DiskShown) -> View {
-    View::Text(format!(
-        "The disk {} is {}.",
-        disk.id,
-        shown::bytes(disk.size)
-    ))
+fn kind(point: &model::Point) -> Shown {
+    let Some(shape) = point.shape.as_ref() else {
+        return Shown::None;
+    };
+    match model::Kind::try_from(shape.kind) {
+        Ok(model::Kind::Oci) => "oci".into(),
+        Ok(model::Kind::Efi) => "efi".into(),
+        Err(_) => Shown::None,
+    }
 }
 
-pub struct PointShown {
-    pub id: String,
-    pub name: Option<String>,
-    pub of: String,
-    pub ready: bool,
-    pub kind: String,
-    pub cpus: u32,
-    pub memory: u64,
-    pub disks: Vec<(String, String)>,
-    pub about: About,
-}
-
-pub fn point_item(point: &PointShown) -> View {
+pub fn point_item(point: &model::Point) -> View {
+    let shape = point.shape.as_ref();
     let mut fields = vec![
         ("ID", point.id.as_str().into()),
-        ("Name", point.name.clone().into()),
+        ("Name", named(&point.name)),
         ("Machine", point.of.as_str().into()),
         ("Ready", shown::yes(point.ready).into()),
-        ("Kind", point.kind.as_str().into()),
-        ("Processors", point.cpus.to_string().into()),
-        ("Memory", shown::bytes(point.memory).into()),
+        ("Kind", kind(point)),
+        (
+            "Processors",
+            shape.map(|shape| shape.cpus.to_string()).into(),
+        ),
+        (
+            "Memory",
+            shape.map(|shape| shown::bytes(shape.memory)).into(),
+        ),
         (
             "Disks",
             point
                 .disks
                 .iter()
-                .map(|(name, disk)| format!("{name}  {disk}"))
+                .map(|one| format!("{}  {}", one.name, one.disk))
                 .collect::<Vec<_>>()
                 .into(),
         ),
     ];
-    fields.extend(point.about.fields());
+    fields.extend(about(&point.labels, &point.tags));
     View::Item(Item { fields })
 }
 
-fn point_table(points: &[PointShown]) -> View {
+fn point_table(points: &[model::Point]) -> View {
     View::Table(Table {
         headings: vec!["ID", "NAME", "MACHINE", "KIND", "READY"],
         rows: points
@@ -208,9 +210,9 @@ fn point_table(points: &[PointShown]) -> View {
             .map(|point| {
                 vec![
                     point.id.as_str().into(),
-                    point.name.clone().into(),
+                    named(&point.name),
                     point.of.as_str().into(),
-                    point.kind.as_str().into(),
+                    kind(point),
                     shown::yes(point.ready).into(),
                 ]
             })
@@ -219,9 +221,9 @@ fn point_table(points: &[PointShown]) -> View {
     })
 }
 
-fn removed(what: &str, id: &str) -> View {
-    View::Text(format!("Removed the {what} {id}."))
-}
+const NETWORK: &str = "virtax.machine.Network";
+const DISK: &str = "virtax.machine.Disk";
+const POINT: &str = "virtax.machine.Point";
 
 #[derive(Args)]
 pub struct NetworkId {
@@ -265,12 +267,63 @@ pub enum Network {
 
 impl Network {
     pub async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx.control()?;
+        let out = cx.out;
+        let control = &mut cx.control().await?.network;
         match self {
-            Self::Create(_) | Self::Get(_) | Self::List(_) | Self::Update(_) | Self::Remove(_) => {
-                Err(unwired())
+            Self::Create(command) => {
+                let made = control
+                    .create(network::CreateRequest {
+                        described: Some(described(command.describe)),
+                    })
+                    .await?
+                    .into_inner();
+                out.answer(json::of(&made, NETWORK), network_item(&made));
+            }
+            Self::Get(command) => {
+                let network = control
+                    .get(network::GetRequest {
+                        network: command.id,
+                    })
+                    .await?
+                    .into_inner();
+                out.answer(json::of(&network, NETWORK), network_item(&network));
+            }
+            Self::List(command) => {
+                let answer = control
+                    .list(network::ListRequest {
+                        matching: Some(matching(command.filter)),
+                    })
+                    .await?
+                    .into_inner();
+                out.answer(
+                    json::of(&answer, "virtax.control.network.ListAnswer"),
+                    network_table(&answer.networks),
+                );
+            }
+            Self::Update(command) => {
+                let network = control
+                    .update(network::UpdateRequest {
+                        network: command.id,
+                        described: Some(redescribed(command.redescribe)),
+                    })
+                    .await?
+                    .into_inner();
+                out.answer(json::of(&network, NETWORK), network_item(&network));
+            }
+            Self::Remove(command) => {
+                let answer = control
+                    .remove(network::RemoveRequest {
+                        network: command.id,
+                    })
+                    .await?
+                    .into_inner();
+                out.answer(
+                    json::of(&answer, "virtax.control.network.RemoveAnswer"),
+                    View::Text(format!("Removed the network {}.", answer.removed)),
+                );
             }
         }
+        Ok(0)
     }
 }
 
@@ -310,18 +363,8 @@ pub struct DiskFromImage {
     password_stdin: bool,
 }
 
-pub enum Password {
-    Secret(SecretRef),
-    Given(String),
-}
-
-pub struct Credentials {
-    pub username: String,
-    pub password: Option<Password>,
-}
-
 impl DiskFromImage {
-    fn credentials(&self) -> Result<Option<Credentials>, Failure> {
+    fn credentials(&self) -> Result<Option<disk::Credentials>, Failure> {
         let password_given = self.password.is_some() || self.password_stdin;
         if self.username.is_none() && password_given {
             return Err(Failure::invalid("a password needs --username"));
@@ -335,11 +378,17 @@ impl DiskFromImage {
             return Ok(None);
         };
         let password = match (&self.password, self.password_stdin) {
-            (Some(secret), _) => Some(Password::Secret(secret.clone())),
-            (None, true) => Some(Password::Given(standard_input()?)),
-            (None, false) => None,
+            (Some(secret), _) => disk::credentials::Password::Secret(model::SecretRef {
+                store: secret.store.clone(),
+                name: secret.name.clone(),
+            }),
+            (None, true) => disk::credentials::Password::Text(standard_input()?),
+            (None, false) => disk::credentials::Password::Text(String::new()),
         };
-        Ok(Some(Credentials { username, password }))
+        Ok(Some(disk::Credentials {
+            username,
+            password: Some(password),
+        }))
     }
 }
 
@@ -428,35 +477,109 @@ fn never_ready(disk: &str, why: &str) -> Failure {
 
 impl Disk {
     pub async fn run(self, cx: &mut Cx) -> Ran {
-        match self {
+        let credentials = match &self {
+            Self::FromImage(command) => command.credentials()?,
+            _ => None,
+        };
+        let out = cx.out;
+        let control = &mut cx.control().await?.disk;
+        let (disk, view): (model::Disk, fn(&model::Disk) -> View) = match self {
+            Self::Create(command) => {
+                let request = disk::CreateRequest {
+                    size: command.amount,
+                    described: Some(described(command.describe)),
+                };
+                (control.create(request).await?.into_inner(), disk_item)
+            }
             Self::FromImage(command) => {
-                let credentials = command.credentials()?;
-                let _ = (credentials, cx.control()?);
-                Err(unwired())
+                let request = disk::FromImageRequest {
+                    image: command.image,
+                    credentials,
+                    described: Some(described(command.describe)),
+                };
+                (control.from_image(request).await?.into_inner(), disk_item)
+            }
+            Self::FromUrl(command) => {
+                let request = disk::FromUrlRequest {
+                    url: command.url,
+                    described: Some(described(command.describe)),
+                };
+                (control.from_url(request).await?.into_inner(), disk_item)
+            }
+            Self::Copy(command) => {
+                let request = disk::CopyRequest {
+                    disk: command.id,
+                    described: Some(described(command.describe)),
+                };
+                (control.copy(request).await?.into_inner(), disk_item)
+            }
+            Self::Grow(command) => {
+                let request = disk::GrowRequest {
+                    disk: command.id,
+                    size: command.to,
+                };
+                let grown = |disk: &model::Disk| {
+                    View::Text(format!(
+                        "The disk {} is {}.",
+                        disk.id,
+                        shown::bytes(disk.size)
+                    ))
+                };
+                (control.grow(request).await?.into_inner(), grown)
+            }
+            Self::Get(command) => {
+                let request = disk::GetRequest { disk: command.id };
+                (control.get(request).await?.into_inner(), disk_item)
+            }
+            Self::Update(command) => {
+                let request = disk::UpdateRequest {
+                    disk: command.id,
+                    described: Some(redescribed(command.redescribe)),
+                };
+                (control.update(request).await?.into_inner(), disk_item)
             }
             Self::Wait(command) => {
-                let _ = cx.control()?;
-                cx.out.status(
+                out.status(
                     Status::Doing,
                     &format!("Waiting for the disk {}…", command.id),
                 );
-                match interruptible(async { Err::<(), Failure>(unwired()) }).await {
-                    None => Ok(INTERRUPTED),
-                    Some(waited) => waited.map(|()| 0),
+                let request = disk::ReadyRequest { disk: command.id };
+                let Some(waited) = interruptible(control.ready(request)).await else {
+                    return Ok(INTERRUPTED);
+                };
+                let disk = waited?.into_inner();
+                if let Some(why) = &disk.failed {
+                    return Err(never_ready(&disk.id, why));
                 }
+                let ready =
+                    |disk: &model::Disk| View::Text(format!("The disk {} is ready.", disk.id));
+                (disk, ready)
             }
-            Self::Create(_)
-            | Self::FromUrl(_)
-            | Self::Copy(_)
-            | Self::Grow(_)
-            | Self::Get(_)
-            | Self::List(_)
-            | Self::Update(_)
-            | Self::Remove(_) => {
-                let _ = cx.control()?;
-                Err(unwired())
+            Self::List(command) => {
+                let request = disk::ListRequest {
+                    frozen: command.frozen.then_some(true),
+                    unused: command.unused.then_some(true),
+                    matching: Some(matching(command.filter)),
+                };
+                let answer = control.list(request).await?.into_inner();
+                out.answer(
+                    json::of(&answer, "virtax.control.disk.ListAnswer"),
+                    disk_table(&answer.disks),
+                );
+                return Ok(0);
             }
-        }
+            Self::Remove(command) => {
+                let request = disk::RemoveRequest { disk: command.id };
+                let answer = control.remove(request).await?.into_inner();
+                out.answer(
+                    json::of(&answer, "virtax.control.disk.RemoveAnswer"),
+                    View::Text(format!("Removed the disk {}.", answer.removed)),
+                );
+                return Ok(0);
+            }
+        };
+        out.answer(json::of(&disk, DISK), view(&disk));
+        Ok(0)
     }
 }
 
@@ -504,19 +627,57 @@ pub enum Point {
 
 impl Point {
     pub async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx.control()?;
+        let out = cx.out;
+        let control = &mut cx.control().await?.point;
         match self {
+            Self::Get(command) => {
+                let request = point::GetRequest { point: command.id };
+                let point = control.get(request).await?.into_inner();
+                out.answer(json::of(&point, POINT), point_item(&point));
+            }
+            Self::List(command) => {
+                let request = point::ListRequest {
+                    of: command.machine,
+                    matching: Some(matching(command.filter)),
+                };
+                let answer = control.list(request).await?.into_inner();
+                out.answer(
+                    json::of(&answer, "virtax.control.point.ListAnswer"),
+                    point_table(&answer.points),
+                );
+            }
+            Self::Update(command) => {
+                let request = point::UpdateRequest {
+                    point: command.id,
+                    described: Some(redescribed(command.redescribe)),
+                };
+                let point = control.update(request).await?.into_inner();
+                out.answer(json::of(&point, POINT), point_item(&point));
+            }
             Self::Wait(command) => {
-                cx.out.status(
+                out.status(
                     Status::Doing,
                     &format!("Waiting for the point {}…", command.id),
                 );
-                match interruptible(async { Err::<(), Failure>(unwired()) }).await {
-                    None => Ok(INTERRUPTED),
-                    Some(waited) => waited.map(|()| 0),
-                }
+                let request = point::ReadyRequest { point: command.id };
+                let Some(waited) = interruptible(control.ready(request)).await else {
+                    return Ok(INTERRUPTED);
+                };
+                let point = waited?.into_inner();
+                out.answer(
+                    json::of(&point, POINT),
+                    View::Text(format!("The point {} is ready.", point.id)),
+                );
             }
-            Self::Get(_) | Self::List(_) | Self::Update(_) | Self::Remove(_) => Err(unwired()),
+            Self::Remove(command) => {
+                let request = point::RemoveRequest { point: command.id };
+                let answer = control.remove(request).await?.into_inner();
+                out.answer(
+                    json::of(&answer, "virtax.control.point.RemoveAnswer"),
+                    View::Text(format!("Removed the point {}.", answer.removed)),
+                );
+            }
         }
+        Ok(0)
     }
 }

@@ -61,7 +61,6 @@ pub fn remembered() -> Option<Remembered> {
     serde_json::from_slice(&text).ok()
 }
 
-#[expect(dead_code, reason = "vx login calls it")]
 pub fn remember(remembered: &Remembered) -> Result<(), Failure> {
     let path = file().ok_or_else(|| {
         Failure::unavailable("there is no home directory to remember the session in")
@@ -89,7 +88,6 @@ pub fn remember(remembered: &Remembered) -> Result<(), Failure> {
     Ok(())
 }
 
-#[expect(dead_code, reason = "vx logout calls it")]
 pub fn forget() {
     if let Some(path) = file() {
         let _ = fs::remove_file(path);

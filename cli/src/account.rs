@@ -1,21 +1,20 @@
-#![expect(dead_code, reason = "the views wait for the control API's answers")]
-
 use clap::{Args, Subcommand};
+use serde_json::Value;
+use virtax_client::ApiName;
+use virtax_cluster::proto::ApiKey;
+use virtax_control_api::access::{self as api, me_answer};
 
 use crate::Ran;
-use crate::api;
-use crate::cluster::{INTERRUPTED, interruptible};
+use crate::api as here;
+use crate::cluster::{INTERRUPTED, interruptible, moment, timestamp};
 use crate::completion::{self, Thing};
 use crate::cx::Cx;
 use crate::failure::Failure;
+use crate::json;
 use crate::out::{Item, Status, Table, View};
 use crate::shown;
-use crate::storage::About;
+use crate::storage::{about, described, matching, named, redescribed};
 use crate::words::{self, Describe, Filter, Redescribe};
-
-fn unwired() -> Failure {
-    Failure::unavailable("not wired to the API yet")
-}
 
 async fn computer() -> String {
     let named = tokio::process::Command::new("hostname")
@@ -32,37 +31,72 @@ async fn computer() -> String {
     }
 }
 
-fn signed_in(api: &str, email: &str, until: jiff::Timestamp) -> View {
-    View::Text(format!(
-        "Signed in to {api} as {email} until {}.",
-        shown::when(until)
-    ))
+fn unanswered(what: &str) -> Failure {
+    Failure::unavailable(format!("the API answered no {what}"))
 }
 
 #[derive(Args)]
 pub struct Login {
     #[arg(
         long,
+        value_parser = here::name,
         help = "the API's name in DNS; else VIRTAX_API, else the API signed in to last"
     )]
-    api: Option<String>,
+    api: Option<ApiName>,
 }
 
 impl Login {
     pub async fn run(self, cx: &mut Cx) -> Ran {
         let to = match self.api {
             Some(to) => to,
-            None => api::api()?,
+            None => here::api()?,
         };
-        let what = computer().await;
-        let _ = (to, what);
-        match interruptible(async { Err::<(), Failure>(unwired()) }).await {
-            None => Ok(INTERRUPTED),
-            Some(waited) => waited.map(|()| {
-                cx.out.status(Status::Doing, "Waiting for approval…");
-                0
-            }),
-        }
+        let mut unproven = cx.unproven(&to).await?;
+        let pairing = unproven
+            .access
+            .pair(api::PairRequest {
+                what: Some(computer().await),
+            })
+            .await?
+            .into_inner();
+        cx.out.status(
+            Status::Doing,
+            &format!("Open {} and approve the code {}", pairing.at, pairing.code),
+        );
+        cx.out.status(Status::Doing, "Waiting for approval…");
+        let request = api::PairedRequest {
+            pairing: pairing.pairing,
+        };
+        let Some(paired) = interruptible(unproven.access.paired(request)).await else {
+            return Ok(INTERRUPTED);
+        };
+        let session = paired?.into_inner();
+        let person = session.person.clone().ok_or_else(|| unanswered("person"))?;
+        let until = moment(session.until.as_ref()).ok_or_else(|| unanswered("end"))?;
+        here::remember(&here::Remembered {
+            api: to.to_string(),
+            session: here::Session {
+                token: session.token,
+                person: here::Person {
+                    id: person.id.clone(),
+                    email: person.email.clone(),
+                    name: person.name.clone(),
+                },
+                until,
+            },
+        })?;
+        let answer = serde_json::json!({
+            "api": to.to_string(),
+            "person": json::of(&person, "virtax.cluster.Person"),
+            "until": until.to_string(),
+        });
+        let view = View::Text(format!(
+            "Signed in to {to} as {} until {}.",
+            person.email,
+            shown::when(until)
+        ));
+        cx.out.answer(answer, view);
+        Ok(0)
     }
 }
 
@@ -71,38 +105,21 @@ pub struct Logout {}
 
 impl Logout {
     pub async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx.control()?;
-        Err(unwired())
+        let name = here::api()?;
+        let ended = cx
+            .control()
+            .await?
+            .access
+            .sign_out(api::SignOutRequest {})
+            .await?
+            .into_inner();
+        let from = here::remembered().map_or_else(|| name.to_string(), |remembered| remembered.api);
+        here::forget();
+        let answer = serde_json::json!({ "api": from, "signedOut": ended.signed_out });
+        cx.out
+            .answer(answer, View::Text(format!("Signed out of {from}.")));
+        Ok(0)
     }
-}
-
-pub enum With {
-    Session,
-    Key(String),
-}
-
-pub struct Me {
-    pub email: String,
-    pub name: Option<String>,
-    pub person: String,
-    pub api: String,
-    pub with: With,
-}
-
-fn me_item(me: &Me) -> View {
-    let with = match &me.with {
-        With::Session => "a session".to_owned(),
-        With::Key(key) => format!("the API key {key}"),
-    };
-    View::Item(Item {
-        fields: vec![
-            ("Email", me.email.as_str().into()),
-            ("Name", me.name.clone().into()),
-            ("Person", me.person.as_str().into()),
-            ("API", me.api.as_str().into()),
-            ("With", with.into()),
-        ],
-    })
 }
 
 #[derive(Args)]
@@ -110,48 +127,66 @@ pub struct Whoami {}
 
 impl Whoami {
     pub async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx.control()?;
-        Err(unwired())
+        let name = here::api()?;
+        let me = cx
+            .control()
+            .await?
+            .access
+            .me(api::MeRequest {})
+            .await?
+            .into_inner();
+        let mut answer = json::of(&me, "virtax.control.access.MeAnswer");
+        if let Value::Object(fields) = &mut answer {
+            fields.insert("api".to_owned(), name.to_string().into());
+        }
+        let person = me.person.unwrap_or_default();
+        let with = match me.with {
+            Some(me_answer::With::Key(key)) => format!("the API key {key}"),
+            Some(me_answer::With::Session(_)) | None => "a session".to_owned(),
+        };
+        let view = View::Item(Item {
+            fields: vec![
+                ("Email", person.email.into()),
+                ("Name", person.name.into()),
+                ("Person", person.id.into()),
+                ("API", name.to_string().into()),
+                ("With", with.into()),
+            ],
+        });
+        cx.out.answer(answer, view);
+        Ok(0)
     }
 }
 
-pub struct KeyShown {
-    pub id: String,
-    pub name: Option<String>,
-    pub made: jiff::Timestamp,
-    pub expires: Option<jiff::Timestamp>,
-    pub used: Option<jiff::Timestamp>,
-    pub about: About,
+fn expires(key: &ApiKey) -> String {
+    moment(key.expires.as_ref()).map_or_else(|| "never".to_owned(), shown::when)
 }
 
-fn expires(at: Option<jiff::Timestamp>) -> String {
-    at.map_or_else(|| "never".to_owned(), shown::when)
-}
-
-fn key_item(key: &KeyShown) -> View {
+fn key_item(key: &ApiKey) -> View {
     let mut fields = vec![
         ("ID", key.id.as_str().into()),
-        ("Name", key.name.clone().into()),
-        ("Made", shown::when(key.made).into()),
-        ("Expires", expires(key.expires).into()),
-        ("Used", key.used.map(shown::when).into()),
+        ("Name", named(&key.name)),
+        ("Made", moment(key.made.as_ref()).map(shown::when).into()),
+        ("Expires", expires(key).into()),
+        ("Used", moment(key.used.as_ref()).map(shown::when).into()),
     ];
-    fields.extend(key.about.fields());
+    fields.extend(about(&key.labels, &key.tags));
     View::Item(Item { fields })
 }
 
-fn made_item(key: &KeyShown, secret: &str) -> View {
+fn made_item(made: &api::CreateKeyAnswer) -> View {
+    let key = made.key.clone().unwrap_or_default();
     let mut fields = vec![
         ("ID", key.id.as_str().into()),
-        ("Secret", secret.into()),
-        ("Name", key.name.clone().into()),
-        ("Expires", expires(key.expires).into()),
+        ("Secret", made.secret.as_str().into()),
+        ("Name", named(&key.name)),
+        ("Expires", expires(&key).into()),
     ];
-    fields.extend(key.about.fields());
+    fields.extend(about(&key.labels, &key.tags));
     View::Item(Item { fields })
 }
 
-fn key_table(keys: &[KeyShown]) -> View {
+fn key_table(keys: &[ApiKey]) -> View {
     View::Table(Table {
         headings: vec!["ID", "NAME", "MADE", "EXPIRES", "USED"],
         rows: keys
@@ -159,10 +194,10 @@ fn key_table(keys: &[KeyShown]) -> View {
             .map(|key| {
                 vec![
                     key.id.as_str().into(),
-                    key.name.clone().into(),
-                    shown::when(key.made).into(),
-                    expires(key.expires).into(),
-                    key.used.map(shown::when).into(),
+                    named(&key.name),
+                    moment(key.made.as_ref()).map(shown::when).into(),
+                    expires(key).into(),
+                    moment(key.used.as_ref()).map(shown::when).into(),
                 ]
             })
             .collect(),
@@ -217,18 +252,57 @@ pub enum Key {
 }
 
 const SHOWN_ONCE: &str = "the secret is shown this once and cannot be got again; give it to the program as VIRTAX_API_KEY";
-
-fn revoked(id: &str) -> View {
-    View::Text(format!("Revoked the API key {id}."))
-}
+const KEY: &str = "virtax.cluster.ApiKey";
 
 impl Key {
     pub async fn run(self, cx: &mut Cx) -> Ran {
-        let _ = cx.control()?;
+        let out = cx.out;
+        let control = &mut cx.control().await?.access;
         match self {
-            Self::Create(_) | Self::List(_) | Self::Get(_) | Self::Update(_) | Self::Revoke(_) => {
-                Err(unwired())
+            Self::Create(command) => {
+                let request = api::CreateKeyRequest {
+                    expires: command.expires.map(timestamp),
+                    described: Some(described(command.describe)),
+                };
+                let made = control.create_key(request).await?.into_inner();
+                out.status(Status::Warning, SHOWN_ONCE);
+                out.answer(
+                    json::of(&made, "virtax.control.access.CreateKeyAnswer"),
+                    made_item(&made),
+                );
+            }
+            Self::List(command) => {
+                let request = api::ListKeysRequest {
+                    matching: Some(matching(command.filter)),
+                };
+                let answer = control.list_keys(request).await?.into_inner();
+                out.answer(
+                    json::of(&answer, "virtax.control.access.ListKeysAnswer"),
+                    key_table(&answer.keys),
+                );
+            }
+            Self::Get(command) => {
+                let request = api::GetKeyRequest { key: command.id };
+                let key = control.get_key(request).await?.into_inner();
+                out.answer(json::of(&key, KEY), key_item(&key));
+            }
+            Self::Update(command) => {
+                let request = api::UpdateKeyRequest {
+                    key: command.id,
+                    described: Some(redescribed(command.redescribe)),
+                };
+                let key = control.update_key(request).await?.into_inner();
+                out.answer(json::of(&key, KEY), key_item(&key));
+            }
+            Self::Revoke(command) => {
+                let request = api::RevokeKeyRequest { key: command.id };
+                let answer = control.revoke_key(request).await?.into_inner();
+                out.answer(
+                    json::of(&answer, "virtax.control.access.RevokeKeyAnswer"),
+                    View::Text(format!("Revoked the API key {}.", answer.revoked)),
+                );
             }
         }
+        Ok(0)
     }
 }
