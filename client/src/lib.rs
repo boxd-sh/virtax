@@ -10,6 +10,7 @@ use tonic::service::interceptor::InterceptedService;
 pub use name::{ApiName, InvalidApiName};
 pub use proof::{Carry, InvalidProof, Proof};
 pub use route::Route;
+pub use virtax_cluster::proto::Control;
 pub use virtax_control_api as api;
 
 pub type Link = InterceptedService<Route, Carry>;
@@ -52,6 +53,19 @@ services! {
     disk: disk::disk_client::DiskClient,
     machine: machine::machine_client::MachineClient,
     point: point::point_client::PointClient,
+    range: range::range_client::RangeClient,
+    port: port::port_client::PortClient,
+    host: host::host_client::HostClient,
+    zone: zone::zone_client::ZoneClient,
+    issuer: issuer::issuer_client::IssuerClient,
+    certificate: certificate::certificate_client::CertificateClient,
+    secret: secret::secret_client::SecretClient,
+    access: access::access_client::AccessClient,
+    inside: inside::inside_client::InsideClient,
+    fs: fs::fs_client::FsClient,
+    gateway: gateway::gateway_client::GatewayClient,
+    host_service: host_service::host_service_client::HostServiceClient,
+    guest_service: guest_service::guest_service_client::GuestServiceClient,
 }
 
 impl Services {
@@ -59,7 +73,7 @@ impl Services {
         self.route.known()
     }
 
-    pub fn leading(&self) -> Option<api::cluster::Control> {
+    pub fn leading(&self) -> Option<Control> {
         self.route.leading()
     }
 }

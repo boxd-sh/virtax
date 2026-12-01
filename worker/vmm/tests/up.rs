@@ -84,8 +84,10 @@ async fn brings_a_machine_up_and_follows_its_console() {
             taps: vec![Tap {
                 net: "eth0".into(),
                 tap: wanted("VIRTAX_TRY_TAP"),
+                largest: None,
             }],
             memory: None,
+            assets: None,
             files: vec![File {
                 block: "root".into(),
                 file: wanted("VIRTAX_TRY_ROOT"),

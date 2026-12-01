@@ -17,6 +17,7 @@ service Vmm {
   rpc Unplug(UnplugRequest) returns (Busy);
   rpc Changes(ChangesRequest) returns (stream ChangesAnswer);
   rpc Console(stream ConsoleRequest) returns (stream Characters);
+  rpc Call(stream CallRequest) returns (stream Characters);
 }
 
 message HoldingRequest {}
@@ -48,6 +49,11 @@ message FirmwareBoot {
 message Tap {
   string net = 1;
   string tap = 2;
+  optional uint32 largest = 3;
+}
+
+message Assets {
+  repeated string from = 1;
 }
 
 message File {
@@ -64,6 +70,7 @@ message Fittings {
   optional string memory = 4;
   repeated File files = 5;
   optional Saved state = 6;
+  optional Assets assets = 7;
 }
 
 message TakeRequest {
@@ -129,6 +136,11 @@ message ConsoleRequest {
 
 message Characters {
   bytes bytes = 1;
+}
+
+message CallRequest {
+  string method = 1;
+  Characters said = 2;
 }
 
 message Occupied {}

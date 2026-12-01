@@ -9,10 +9,9 @@ use tokio_stream::wrappers::{TcpListenerStream, WatchStream};
 use tonic::codegen::BoxStream;
 use tonic::transport::Server;
 use tonic::{Code, Request, Response, Status};
+use virtax_client::Control;
 use virtax_client::api::cluster::cluster_server::{Cluster, ClusterServer};
-use virtax_client::api::cluster::{
-    Control, LeadershipAnswer, LeadershipRequest, NodesAnswer, NodesRequest,
-};
+use virtax_client::api::cluster::{LeadershipAnswer, LeadershipRequest, NodesAnswer, NodesRequest};
 use virtax_client::{ApiName, Proof, Services, Unreachable, reach, reach_addresses};
 
 type Heard = Arc<Mutex<Vec<Option<String>>>>;
@@ -38,6 +37,7 @@ impl Cluster for Fake {
         Ok(Response::new(NodesAnswer {
             controls: vec![self.me.clone()],
             members: Vec::new(),
+            leader: None,
         }))
     }
 
