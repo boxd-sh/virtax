@@ -1826,6 +1826,7 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tracing",
+ "virtax-cluster",
  "virtax-control-api",
 ]
 

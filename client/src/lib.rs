@@ -59,7 +59,7 @@ impl Services {
         self.route.known()
     }
 
-    pub fn leading(&self) -> Option<api::cluster::Control> {
+    pub fn leading(&self) -> Option<virtax_cluster::proto::Control> {
         self.route.leading()
     }
 }
