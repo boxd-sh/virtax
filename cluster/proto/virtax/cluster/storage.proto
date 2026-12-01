@@ -1,0 +1,80 @@
+syntax = "proto3";
+
+package virtax.cluster;
+
+message StoredLayerName {
+  oneof name {
+    string disk = 1;
+    string memory = 2;
+  }
+}
+
+message ChainLayer {
+  enum Is {
+    IS_FROZEN = 0;
+    IS_LIVE = 1;
+  }
+  string layer = 1;
+  Is is = 2;
+}
+
+message Volume {
+  string name = 1;
+  uint64 size = 2;
+  repeated ChainLayer chain = 3;
+  optional string open = 4;
+}
+
+message Segment {
+  message Free {}
+  message Held {
+    string by = 1;
+    StoredLayerName layer = 2;
+  }
+  message Sealed {
+    StoredLayerName layer = 1;
+  }
+  string on = 1;
+  uint64 at = 2;
+  oneof use {
+    Free free = 3;
+    Held held = 4;
+    Sealed sealed = 5;
+  }
+}
+
+message StoredLayer {
+  StoredLayerName layer = 1;
+  bool whole = 2;
+  repeated string here = 3;
+}
+
+message MemoryRegion {
+  uint64 at = 1;
+  uint64 size = 2;
+  repeated string layers = 3;
+}
+
+message TakenDisk {
+  string name = 1;
+  string volume = 2;
+}
+
+message Taken {
+  bytes state = 1;
+  repeated MemoryRegion memory = 2;
+  repeated TakenDisk disks = 3;
+}
+
+message PointTaken {
+  string point = 1;
+  Taken taken = 2;
+  bool kept = 3;
+}
+
+message MachineRegion {
+  string machine = 1;
+  uint64 at = 2;
+  uint64 size = 3;
+  repeated string layers = 4;
+}

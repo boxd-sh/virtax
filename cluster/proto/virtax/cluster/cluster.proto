@@ -7,6 +7,7 @@ import "virtax/machine/machine.proto";
 import "virtax/machine/model.proto";
 import "virtax/cluster/ingress.proto";
 import "virtax/cluster/access.proto";
+import "virtax/cluster/storage.proto";
 
 message Control {
   string name = 1;
@@ -62,7 +63,9 @@ message Member {
 }
 
 message Change {
-  bytes change = 1;
+  oneof change {
+    Reported reported = 1;
+  }
 }
 
 message Agreed {
@@ -113,4 +116,44 @@ message State {
   repeated virtax.machine.SecretStore stores = 12;
   repeated ApiKey keys = 13;
   repeated Http01 challenges = 14;
+  repeated Volume volumes = 15;
+  repeated Segment segments = 16;
+  repeated StoredLayer layers = 17;
+  repeated PointTaken taken = 18;
+  repeated MachineRegion regions = 19;
+}
+
+message Reported {
+  message Granted {
+    Segment granted = 1;
+    StoredLayerName to = 2;
+    string by = 3;
+  }
+  message Frozen {
+    string frozen = 1;
+    string live = 2;
+  }
+  message Here {
+    string here = 1;
+    string on = 2;
+  }
+  message Gone {
+    string gone = 1;
+    string on = 2;
+  }
+  message Failed {
+    string failed = 1;
+    string why = 2;
+  }
+  oneof reported {
+    Transition transition = 1;
+    Granted granted = 2;
+    StoredLayerName whole = 3;
+    Frozen frozen = 4;
+    Here here = 5;
+    Gone gone = 6;
+    string kept = 7;
+    string ready = 8;
+    Failed failed = 9;
+  }
 }
