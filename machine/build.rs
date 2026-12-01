@@ -4,6 +4,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ["virtax/machine/machine.proto", "virtax/machine/model.proto"],
         ["proto"],
     )?;
-    tonic_prost_build::configure().compile_fds(files)?;
+    tonic_prost_build::configure()
+        .boxed(".virtax.machine.Start.from.oci")
+        .compile_fds(files)?;
     Ok(())
 }

@@ -7,6 +7,7 @@ import "virtax/machine/model.proto";
 service Point {
   rpc Get(GetRequest) returns (virtax.machine.Point);
   rpc List(ListRequest) returns (ListAnswer);
+  rpc Update(UpdateRequest) returns (virtax.machine.Point);
   rpc Ready(ReadyRequest) returns (virtax.machine.Point);
   rpc Remove(RemoveRequest) returns (RemoveAnswer);
 }
@@ -15,10 +16,18 @@ message GetRequest {
   string point = 1;
 }
 
-message ListRequest {}
+message ListRequest {
+  optional string of = 1;
+  virtax.machine.Matching matching = 2;
+}
 
 message ListAnswer {
   repeated virtax.machine.Point points = 1;
+}
+
+message UpdateRequest {
+  string point = 1;
+  virtax.machine.Described described = 2;
 }
 
 message ReadyRequest {

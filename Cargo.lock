@@ -1833,8 +1833,10 @@ name = "virtax-cluster"
 version = "0.0.0"
 dependencies = [
  "prost",
+ "prost-types",
  "protox",
  "serde",
+ "serde_json",
  "thiserror",
  "tokio-stream",
  "toml",
@@ -1868,6 +1870,7 @@ dependencies = [
  "clap",
  "tempfile",
  "tokio",
+ "tokio-stream",
  "tonic",
  "tracing",
  "virtax-cluster",
@@ -1880,10 +1883,13 @@ name = "virtax-control-api"
 version = "0.0.0"
 dependencies = [
  "prost",
+ "prost-types",
  "protox",
+ "thiserror",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "virtax-cluster",
  "virtax-machine",
 ]
 
@@ -1932,10 +1938,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-init-proto"
+version = "0.0.0"
+dependencies = [
+ "prost",
+ "prost-types",
+ "protox",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
 name = "virtax-machine"
 version = "0.0.0"
 dependencies = [
  "prost",
+ "prost-types",
  "protox",
  "thiserror",
  "tonic-prost-build",

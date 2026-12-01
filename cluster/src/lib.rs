@@ -4,10 +4,12 @@ pub mod proposer;
 pub mod replica;
 pub mod repository;
 
+use std::collections::BTreeMap;
+
 use virtax_machine::proto::{Disk, Network, Point, Shape};
 use virtax_machine::{MachineId, Phase};
 
-pub use configuration::{Common, Configuration};
+pub use configuration::{Common, Configuration, IngressConfig, Own, WorkerConfig};
 pub use node::{Control, Ingress, Learner, Member, Node, NodeAddress, NodeName, Worker};
 pub use proposer::{NoLeader, Proposer, Usage};
 pub use repository::Repository;
@@ -37,11 +39,13 @@ pub struct Agreed {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Placed {
     pub id: MachineId,
-    pub label: String,
     pub shape: Shape,
-    pub on: NodeName,
+    pub on: Option<NodeName>,
     pub phase: Phase,
     pub wanted: Phase,
+    pub name: Option<String>,
+    pub labels: BTreeMap<String, String>,
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

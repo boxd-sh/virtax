@@ -232,9 +232,11 @@ async fn boots_a_machine_and_follows_what_it_does() {
                     .map(|(tap, _, _)| Tap {
                         net: "eth0".into(),
                         tap: tap.clone(),
+                        largest: None,
                     })
                     .collect(),
                 memory: layered.as_ref().map(|(_, _, name)| name.to_string()),
+                assets: None,
                 files: vec![File {
                     block: "root".into(),
                     file: root,
