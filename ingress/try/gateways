@@ -1,0 +1,225 @@
+#!/bin/bash
+set -euo pipefail
+
+host=${1:-ctl-0}
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../.." && pwd)
+remote=/var/tmp/virtax-ingress/gateways
+device=virtax-ingress0
+address=198.51.100.4
+port=2200
+listen=127.0.77.2
+inside=127.0.77.12
+
+cd "$repository"
+cargo build --release --package virtax-ingress
+
+local_work=$(mktemp -d)
+trap 'rm -rf "$local_work"' EXIT
+ssh-keygen -q -t ed25519 -N '' -C gateway -f "$local_work/host"
+ssh-keygen -q -t ed25519 -N '' -C client -f "$local_work/client"
+
+cat >"$local_work/ingress.toml" <<CONFIG
+[common]
+controls = [{ name = "ctl-0", at = "127.0.77.250" }]
+kek = "kek"
+node_key = "node key"
+
+[own]
+name = "ingress-try"
+at = "$listen"
+listen = "$listen"
+addresses = []
+CONFIG
+
+cat >"$local_work/state.toml" <<STATE
+[[ranges]]
+name = "ports"
+use = "ports"
+blocks = ["$address/32"]
+held = [{ address = "$address", by = "ingress-try" }]
+
+[[machines]]
+id = "m1"
+on = "worker-0"
+phase = "running"
+
+[[gateways]]
+id = "try"
+address = "$address"
+port = $port
+to = "m1"
+host-key = """
+$(cat "$local_work/host")
+"""
+keys = [{ id = "client", key = "$(cat "$local_work/client.pub")" }]
+STATE
+
+echo "[$address]:$port $(cut -d' ' -f1,2 "$local_work/host.pub")" >"$local_work/known_hosts"
+
+ssh "$host" "if pgrep -f '^$remote/virtax-ingress ' >/dev/null; then echo 'the gateways try runs already' >&2; exit 1; fi; rm -rf $remote && mkdir -p $remote/inside $remote/outside"
+scp -q target/release/virtax-ingress "$local_work/ingress.toml" "$local_work/state.toml" \
+    "$local_work/client" "$local_work/client.pub" "$local_work/known_hosts" "$host:$remote/"
+
+ssh "$host" bash -s <<REMOTE
+set -euo pipefail
+cd $remote
+made_device=no
+made_address=no
+pids=()
+agent=""
+
+clean() {
+    for pid in "\${pids[@]}"; do
+        kill "\$pid" 2>/dev/null || true
+    done
+    wait 2>/dev/null || true
+    if [ -n "\$agent" ]; then
+        SSH_AGENT_PID=\$agent ssh-agent -k >/dev/null 2>&1 || true
+    fi
+    if [ \$made_address = yes ]; then
+        sudo ip addr del $address/32 dev $device || true
+    fi
+    if ip link show $device >/dev/null 2>&1 && [ -z "\$(ip -o addr show dev $device)" ]; then
+        sudo ip link del $device
+    fi
+    cd /
+    rm -rf $remote
+}
+trap clean EXIT
+
+if ! ip link show $device >/dev/null 2>&1; then
+    sudo ip link add $device type dummy
+    made_device=yes
+fi
+sudo ip link set $device up
+if ! ip -o addr show dev $device | grep -q " $address/32"; then
+    sudo ip addr add $address/32 dev $device
+    made_address=yes
+fi
+
+VIRTAX_LOG=warn $remote/virtax-ingress --config ingress.toml --state state.toml --fake-init $remote/inside 2>ingress.log &
+pids+=(\$!)
+python3 -m http.server 8000 --bind $inside --directory $remote/inside >/dev/null 2>&1 &
+pids+=(\$!)
+for _ in \$(seq 50); do
+    if (exec 3<>/dev/tcp/$address/$port) 2>/dev/null && (exec 3<>/dev/tcp/$inside/8000) 2>/dev/null; then
+        break
+    fi
+    sleep 0.2
+done
+
+chmod 600 client
+options=(-p $port -i $remote/client -o IdentitiesOnly=yes -o BatchMode=yes
+    -o UserKnownHostsFile=$remote/known_hosts -o StrictHostKeyChecking=yes -o LogLevel=error)
+failed=0
+check() {
+    if [ "\$2" = "\$3" ]; then
+        echo "ok    \$1"
+    else
+        echo "FAIL  \$1: wanted [\$2], got [\$3]"
+        failed=1
+    fi
+}
+
+echo "--- ssh -p $port user@$address 'echo hi; exit 3'"
+set +e
+said=\$(ssh "\${options[@]}" user@$address 'echo hi; exit 3')
+status=\$?
+set -e
+echo "\$said"
+check "a command's output" "hi" "\$said"
+check "a command's exit status" "3" "\$status"
+
+echo "--- the host key: a client that knows another one is refused"
+ssh-keygen -q -t ed25519 -N '' -f other
+echo "[$address]:$port \$(cut -d' ' -f1,2 other.pub)" >other_hosts
+set +e
+ssh -p $port -i $remote/client -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile=$remote/other_hosts \
+    -o StrictHostKeyChecking=yes user@$address true 2>refused
+status=\$?
+set -e
+grep -m1 'HOST IDENTIFICATION HAS CHANGED' refused || true
+check "a client that knows another host key" "255" "\$status"
+
+echo "--- ssh -tt: a shell with a terminal"
+set +e
+said=\$(printf 'stty size; echo "\$TERM"; tty >/dev/null && echo has-a-tty; exit 7\n' |
+    TERM=xterm-256color ssh -tt "\${options[@]}" user@$address 2>/dev/null | tr -d '\r')
+status=\$?
+set -e
+echo "\$said" | tail -n 4
+echo "\$said" | grep -qx 'has-a-tty' && check "a terminal" yes yes || check "a terminal" yes no
+echo "\$said" | grep -qx 'xterm-256color' && check "TERM" yes yes || check "TERM" yes no
+check "the shell's exit status" "7" "\$status"
+
+echo "--- env sent by the client"
+said=\$(LC_TRY=sent ssh "\${options[@]}" -o SendEnv=LC_TRY user@$address 'echo \$LC_TRY')
+check "a variable the client sends" "sent" "\$said"
+
+echo "--- scp (sftp) up, scp -O down"
+echo "made outside" >outside/up.txt
+scp -q -P $port -i $remote/client -o IdentitiesOnly=yes -o BatchMode=yes \
+    -o UserKnownHostsFile=$remote/known_hosts -o StrictHostKeyChecking=yes outside/up.txt user@$address:/up.txt
+check "scp to the machine" "made outside" "\$(cat inside/up.txt)"
+echo "made inside" >inside/down.txt
+scp -O -q -P $port -i $remote/client -o IdentitiesOnly=yes -o BatchMode=yes \
+    -o UserKnownHostsFile=$remote/known_hosts -o StrictHostKeyChecking=yes user@$address:/down.txt outside/down.txt
+check "scp -O from the machine" "made inside" "\$(cat outside/down.txt)"
+scp -O -q -P $port -i $remote/client -o IdentitiesOnly=yes -o BatchMode=yes \
+    -o UserKnownHostsFile=$remote/known_hosts -o StrictHostKeyChecking=yes outside/up.txt user@$address:/legacy.txt
+check "scp -O to the machine" "made outside" "\$(cat inside/legacy.txt)"
+
+echo "--- sftp batch"
+cat >batch <<BATCH
+mkdir /dir
+put outside/up.txt /dir/put.txt
+rename /dir/put.txt /dir/moved.txt
+ls -l /dir
+get /dir/moved.txt outside/got.txt
+rm /dir/moved.txt
+rmdir /dir
+BATCH
+sftp -q -b batch -P $port -i $remote/client -o IdentitiesOnly=yes \
+    -o UserKnownHostsFile=$remote/known_hosts -o StrictHostKeyChecking=yes user@$address
+check "sftp put, rename, get" "made outside" "\$(cat outside/got.txt)"
+check "sftp rm and rmdir" "no" "\$([ -e inside/dir ] && echo yes || echo no)"
+
+echo "--- ssh -L to a server inside the machine"
+echo "served inside" >inside/hello.txt
+ssh "\${options[@]}" -N -o ExitOnForwardFailure=yes -L 127.0.0.1:2201:$inside:8000 user@$address &
+pids+=(\$!)
+for _ in \$(seq 50); do
+    (exec 3<>/dev/tcp/127.0.0.1/2201) 2>/dev/null && break
+    sleep 0.2
+done
+check "curl through ssh -L" "served inside" "\$(curl -s http://127.0.0.1:2201/hello.txt)"
+
+echo "--- ssh -R from inside the machine to a server outside"
+echo "served outside" >outside/hello.txt
+python3 -m http.server 2203 --bind 127.0.0.1 --directory $remote/outside >/dev/null 2>&1 &
+pids+=(\$!)
+ssh "\${options[@]}" -N -o ExitOnForwardFailure=yes -R $inside:2202:127.0.0.1:2203 user@$address &
+pids+=(\$!)
+for _ in \$(seq 50); do
+    (exec 3<>/dev/tcp/$inside/2202) 2>/dev/null && (exec 3<>/dev/tcp/127.0.0.1/2203) 2>/dev/null && break
+    sleep 0.2
+done
+said=\$(ssh "\${options[@]}" user@$address 'curl -s http://$inside:2202/hello.txt')
+check "curl inside through ssh -R" "served outside" "\$said"
+
+echo "--- ssh -A: the client's agent inside the machine"
+eval "\$(ssh-agent -s)" >/dev/null
+agent=\$SSH_AGENT_PID
+ssh-add -q client
+said=\$(ssh "\${options[@]}" -A user@$address 'ssh-add -l' | awk '{print \$3}')
+check "the agent's key inside" "client" "\$said"
+
+if [ \$failed = 0 ]; then
+    echo "all well"
+else
+    echo "--- the ingress said"
+    cat ingress.log
+    exit 1
+fi
+REMOTE

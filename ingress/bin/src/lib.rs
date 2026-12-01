@@ -40,17 +40,16 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         None => Source::Cluster,
     };
     let learned = state::learn(source, stop.clone())?;
-    match flags.fake_init {
-        Some(root) => {
-            tokio::spawn(gateway::serve(
-                own.name.clone(),
-                learned.clone(),
-                gateway::Backend::fake(root),
-                stop.clone(),
-            ));
-        }
-        None => tracing::warn!("no SSH gateway is served: nothing reaches init inside machines yet"),
-    }
+    let inside = match flags.fake_init {
+        Some(root) => gateway::Backend::fake(root),
+        None => gateway::Backend::Reach(learned.clone()),
+    };
+    tokio::spawn(gateway::serve(
+        own.name.clone(),
+        learned.clone(),
+        inside,
+        stop.clone(),
+    ));
     if let Some(listener) = ingress.dns.clone() {
         tokio::spawn(dns::serve(listener, learned.clone(), stop.clone()));
     }

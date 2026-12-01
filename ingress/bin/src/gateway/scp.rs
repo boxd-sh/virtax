@@ -659,7 +659,7 @@ mod tests {
         expect_ready(&mut reads).await;
         writes.write_all(b"E\n").await.unwrap();
         expect_ready(&mut reads).await;
-        drop(writes);
+        writes.shutdown().await.unwrap();
 
         assert_eq!(serving.await.unwrap(), 0);
         assert_eq!(std::fs::read(root.path().join("in/a.txt")).unwrap(), b"hello");

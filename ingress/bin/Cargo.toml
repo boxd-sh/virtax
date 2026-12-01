@@ -16,6 +16,7 @@ hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "server", "server-auto", "tokio"] }
 libc.workspace = true
 nix = { workspace = true, features = ["net"] }
+prost.workspace = true
 pty-process.workspace = true
 russh-sftp.workspace = true
 russh.workspace = true
@@ -25,19 +26,25 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "sync"] }
 tokio-rustls.workspace = true
+tokio-stream.workspace = true
 tokio-util.workspace = true
 toml.workspace = true
+tonic-prost.workspace = true
 tonic.workspace = true
 tower.workspace = true
 tracing.workspace = true
 virtax-cluster.workspace = true
+virtax-init-proto.workspace = true
 virtax-machine.workspace = true
 virtax-program.workspace = true
+
+[build-dependencies]
+protox.workspace = true
+tonic-prost-build.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
 tempfile.workspace = true
-tokio-stream.workspace = true
 virtax-program = { workspace = true, features = ["testing"] }
 
 [lints]

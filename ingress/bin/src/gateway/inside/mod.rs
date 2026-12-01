@@ -1,4 +1,5 @@
 mod fake;
+mod reach;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -10,7 +11,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use virtax_machine::MachineId;
 
+use crate::state::Learned;
+
 pub use fake::Fake;
+pub use reach::Reach;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Size {
@@ -191,6 +195,7 @@ pub struct Contents {
 #[derive(Debug, Clone)]
 pub enum Backend {
     Fake(Arc<Fake>),
+    Reach(Learned),
 }
 
 impl Backend {
@@ -201,6 +206,7 @@ impl Backend {
     pub fn init(&self, machine: &MachineId) -> Init {
         match self {
             Self::Fake(fake) => Init::Fake(Arc::clone(fake), machine.clone()),
+            Self::Reach(learned) => Init::Reach(Reach::new(learned.clone(), machine.clone())),
         }
     }
 }
@@ -208,6 +214,7 @@ impl Backend {
 #[derive(Debug, Clone)]
 pub enum Init {
     Fake(Arc<Fake>, MachineId),
+    Reach(Reach),
 }
 
 impl Init {
@@ -218,24 +225,28 @@ impl Init {
     ) -> Result<mpsc::Receiver<Written>, ExecFailed> {
         match self {
             Self::Fake(fake, _) => fake.exec(exec, typed).await,
+            Self::Reach(reach) => reach.exec(exec, typed).await,
         }
     }
 
     pub async fn tunnel(&self, to: Place) -> Result<Connection, TunnelFailed> {
         match self {
             Self::Fake(fake, _) => fake.tunnel(to).await,
+            Self::Reach(reach) => reach.tunnel(to).await,
         }
     }
 
     pub async fn listen(&self, at: Place) -> Result<mpsc::Receiver<Arrived>, ListenFailed> {
         match self {
             Self::Fake(fake, _) => fake.listen(at).await,
+            Self::Reach(reach) => reach.listen(at).await,
         }
     }
 
     pub async fn accept(&self, connection: ConnectionId) -> Result<Connection, AcceptFailed> {
         match self {
             Self::Fake(fake, _) => fake.accept(connection).await,
+            Self::Reach(reach) => reach.accept(connection).await,
         }
     }
 
@@ -247,6 +258,7 @@ impl Init {
     ) -> Result<Contents, FileFailed> {
         match self {
             Self::Fake(fake, _) => fake.read(path, offset, length).await,
+            Self::Reach(reach) => reach.read(path, offset, length).await,
         }
     }
 
@@ -259,30 +271,35 @@ impl Init {
     ) -> Result<Entry, FileFailed> {
         match self {
             Self::Fake(fake, _) => fake.write(path, mode, size, bytes).await,
+            Self::Reach(reach) => reach.write(path, mode, size, bytes).await,
         }
     }
 
     pub async fn stat(&self, path: FilePath) -> Result<Entry, FileFailed> {
         match self {
             Self::Fake(fake, _) => fake.stat(path).await,
+            Self::Reach(reach) => reach.stat(path).await,
         }
     }
 
     pub async fn list(&self, path: FilePath) -> Result<Vec<Entry>, FileFailed> {
         match self {
             Self::Fake(fake, _) => fake.list(path).await,
+            Self::Reach(reach) => reach.list(path).await,
         }
     }
 
     pub async fn mkdir(&self, path: FilePath, mode: Option<u32>) -> Result<Entry, FileFailed> {
         match self {
             Self::Fake(fake, _) => fake.mkdir(path, mode).await,
+            Self::Reach(reach) => reach.mkdir(path, mode).await,
         }
     }
 
     pub async fn remove(&self, path: FilePath, recursive: bool) -> Result<FilePath, FileFailed> {
         match self {
             Self::Fake(fake, _) => fake.remove(path, recursive).await,
+            Self::Reach(reach) => reach.remove(path, recursive).await,
         }
     }
 
@@ -294,12 +311,14 @@ impl Init {
     ) -> Result<Entry, FileFailed> {
         match self {
             Self::Fake(fake, _) => fake.rename(from, to, overwrite).await,
+            Self::Reach(reach) => reach.rename(from, to, overwrite).await,
         }
     }
 
     pub async fn realpath(&self, path: FilePath) -> Result<FilePath, FileFailed> {
         match self {
             Self::Fake(fake, _) => fake.realpath(path).await,
+            Self::Reach(reach) => reach.realpath(path).await,
         }
     }
 }
