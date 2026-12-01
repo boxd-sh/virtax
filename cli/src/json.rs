@@ -43,6 +43,26 @@ pub fn failure(status: &tonic::Status) -> Failure {
 mod tests {
     use super::*;
 
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct Stamp {
+        #[prost(int64, tag = "1")]
+        seconds: i64,
+        #[prost(int32, tag = "2")]
+        nanos: i32,
+    }
+
+    #[test]
+    fn a_message_is_its_canonical_json() {
+        let at = Stamp {
+            seconds: 1_796_000_592,
+            nanos: 0,
+        };
+        assert_eq!(
+            of(&at, "google.protobuf.Timestamp"),
+            Value::String("2026-11-30T01:03:12Z".into())
+        );
+    }
+
     #[test]
     fn a_failure_keeps_its_class_reason_and_fields() {
         let status = tonic::Status::with_details(
