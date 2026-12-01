@@ -468,11 +468,14 @@ export class Machines$ implements Machines {
     return pointOut(await this.wire.unary("Machine", "Capture", { machine: inward("machine", ref(machine)), ...describing(options) }));
   }
 
-  async move(machine: Ref<Machine>, options: { to?: NodeName; heldStillAtMost?: number } & Cancel = {}): Promise<Machine> {
-    if (options.heldStillAtMost !== undefined) throw notInApi("heldStillAtMost of machine.move");
-    return this.out(
-      await this.wire.unary("Machine", "Move", { machine: inward("machine", ref(machine)), ...(options.to !== undefined ? { to: options.to } : {}) }, options),
-    );
+  move(machine: Ref<Machine>, options: { to?: NodeName; heldStillAtMost?: number } & Cancel = {}): Promise<Machine> {
+    if (options.heldStillAtMost !== undefined) {
+      const refused = Promise.reject(notInApi("heldStillAtMost of machine.move"));
+      refused.catch(() => {});
+      return refused;
+    }
+    return (async () =>
+      this.out(await this.wire.unary("Machine", "Move", { machine: inward("machine", ref(machine)), ...(options.to !== undefined ? { to: options.to } : {}) }, options)))();
   }
 
   moving(_machine: Ref<Machine>, _options?: Cancel): AsyncIterable<MoveProgress> {

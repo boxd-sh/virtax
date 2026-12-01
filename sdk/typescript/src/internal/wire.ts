@@ -65,9 +65,7 @@ export interface Method {
 
 export function method(service: string, name: string): Method {
   const { definition } = protos();
-  const full = Object.keys(definition)
-    .filter((key) => key === service || key.endsWith(`.${service}`))
-    .sort((a, b) => Number(b.startsWith("virtax.control.")) - Number(a.startsWith("virtax.control.")))[0];
+  const full = Object.keys(definition).find((key) => key.startsWith("virtax.control.") && key.endsWith(`.${service}`) && !("format" in definition[key]!));
   const found = full === undefined ? undefined : (definition[full] as Record<string, Method>)[name];
   if (found === undefined) throw notInApi(`${service}.${name}`);
   return found;
@@ -239,6 +237,7 @@ export class Wire {
     const found = method(service, name);
     const { call: options, signal } = this.#options(cancel);
     const call = this.#client().makeServerStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, request, this.#metadata, options);
+    call.on("error", () => {});
     return this.#answers(call, signal);
   }
 
@@ -246,6 +245,7 @@ export class Wire {
     const found = method(service, name);
     const { call: options, signal } = this.#options(cancel);
     const call = this.#client().makeBidiStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, this.#metadata, options);
+    call.on("error", () => {});
     return {
       answers: this.#answers(call, signal),
       send: (request) =>
