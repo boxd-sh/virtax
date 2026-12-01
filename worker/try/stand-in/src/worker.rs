@@ -8,13 +8,15 @@ use tokio::sync::Mutex;
 use virtax_machine::proto as machine;
 use virtax_vmm as vmm;
 
-use crate::cluster::Cluster;
+use crate::cluster::{Cluster, Served};
 use crate::config::Config;
 use crate::control::Request;
 use crate::host::{Module, Outcome, Present};
 use crate::link::{Link, Order};
 use crate::names::*;
-use crate::record::{Disk, Kept, Machine, MachineIs, MemoryLayer, Point, Record, Saved, Shape};
+use crate::record::{
+    Disk, Kept, Machine, MachineIs, MemoryLayer, Point, Record, Region, Saved, Shape,
+};
 use crate::vmm::{Tap, Vmm};
 
 const BOOTING: Duration = Duration::from_secs(120);
@@ -23,6 +25,9 @@ const SAVING: Duration = Duration::from_secs(600);
 const BRINGING: Duration = Duration::from_secs(600);
 const ANSWERING: Duration = Duration::from_secs(30);
 const LETTING_GO: Duration = Duration::from_secs(10);
+const WARMING: Duration = Duration::from_secs(120);
+const FETCHING: Duration = Duration::from_secs(60);
+const DROPPING: Duration = Duration::from_secs(600);
 const UP: &str = "virtax-guest: up";
 const MIB: u64 = 1 << 20;
 const BACKEND: &str = "blocks served by virtax-worker storage over vhost-user-blk";
@@ -232,6 +237,7 @@ impl Worker {
             region.own
         )];
         lines.extend(self.disk_lines(&disks));
+        lines.push(self.warmed(&disks).await?);
         let started = self.start(&id, &shape, &disks, None).await?;
         let mut local = self.local.lock().await;
         let held = local.get_mut(&id).context("the machine has no vmm")?;
@@ -250,15 +256,107 @@ impl Worker {
             record
                 .points
                 .get(point)
-                .map(|found| found.memory.clone())
+                .map(|found| found.layers().cloned().collect())
                 .unwrap_or_default()
         })
     }
 
     fn warm(&self, disks: &[Disk]) {
         for disk in disks {
+            self.cluster.here(|here| here.served.remove(&disk.volume));
             self.link.order(Order::Warm(disk.volume.clone()));
         }
+    }
+
+    async fn warmed(&self, disks: &[Disk]) -> anyhow::Result<String> {
+        let since = Instant::now();
+        let volumes: Vec<VolumeName> = disks.iter().map(|disk| disk.volume.clone()).collect();
+        self.cluster
+            .until_here(
+                WARMING,
+                "the storage server to say each volume is warm",
+                |order| matches!(order, Order::Warm(volume) if volumes.contains(volume)),
+                |here| {
+                    volumes
+                        .iter()
+                        .all(|volume| here.served.get(volume) == Some(&Served::Warm))
+                        .then_some(())
+                },
+            )
+            .await?;
+        Ok(format!(
+            "virtax-stand-in: virtax-worker storage told each volume warm, its whole map there, {} after the order; the vmm starts only now: {}",
+            ms(since.elapsed()),
+            listed(&volumes)
+        ))
+    }
+
+    async fn drop_volumes(&self, disks: &[Disk]) -> anyhow::Result<Lines> {
+        let since = Instant::now();
+        let volumes: Vec<VolumeName> = disks.iter().map(|disk| disk.volume.clone()).collect();
+        for volume in &volumes {
+            self.cluster.here(|here| here.served.remove(volume));
+            self.link.order(Order::Drop(volume.clone()));
+        }
+        self.cluster
+            .until_here(
+                DROPPING,
+                "the storage server to say each volume is dropped",
+                |order| matches!(order, Order::Drop(volume) if volumes.contains(volume)),
+                |here| {
+                    volumes
+                        .iter()
+                        .all(|volume| here.served.get(volume) == Some(&Served::Dropped))
+                        .then_some(())
+                },
+            )
+            .await?;
+        Ok(vec![format!(
+            "virtax-stand-in: virtax-worker storage pushed what it had and dropped {} from this worker in {}",
+            listed(&volumes),
+            ms(since.elapsed())
+        )])
+    }
+
+    async fn state_of(&self, point: &PointId) -> anyhow::Result<(Saved, Lines)> {
+        if let Some(state) = self.cluster.here(|here| here.states.get(point).cloned()) {
+            return Ok((state, Vec::new()));
+        }
+        let since = Instant::now();
+        self.link.order(Order::Fetch(point.clone()));
+        let state = self
+            .cluster
+            .until_here(
+                FETCHING,
+                "the storage server to bring the point's state",
+                |order| matches!(order, Order::Fetch(fetched) if fetched == point),
+                |here| here.states.get(point).cloned(),
+            )
+            .await?;
+        let line = format!(
+            "virtax-stand-in: this worker lacked {point}'s state; virtax-worker storage brought it from the pool, {} bytes, in {}",
+            state.0.len(),
+            ms(since.elapsed())
+        );
+        Ok((state, vec![line]))
+    }
+
+    async fn carried(&self, point: &PointId, found: &Point) -> anyhow::Result<(Carried, Lines)> {
+        let [region] = found.memory.as_slice() else {
+            bail!(
+                "{point} has {} regions of memory, and the stand-in gives a machine one",
+                found.memory.len()
+            );
+        };
+        let (state, lines) = self.state_of(point).await?;
+        Ok((
+            Carried {
+                shape: found.shape.clone(),
+                state,
+                memory: region.layers.clone(),
+            },
+            lines,
+        ))
     }
 
     fn disk_lines(&self, disks: &[Disk]) -> Lines {
@@ -524,15 +622,26 @@ impl Worker {
                 Point {
                     of: id.clone(),
                     taken_on: node.clone(),
-                    kept: kept.clone(),
+                    kept_for: kept.clone(),
                     shape: shape.clone(),
-                    state: saved,
-                    memory: layers.clone(),
+                    memory: vec![Region {
+                        at: 0,
+                        size: shape.memory,
+                        layers: layers.clone(),
+                    }],
                     disks: point_disks.clone(),
+                    kept: false,
+                    segments: Vec::new(),
                 },
             );
             Ok(())
         })??;
+        self.cluster
+            .here(|here| here.states.insert(point.clone(), saved.clone()));
+        self.link.order(Order::Keep {
+            point: point.clone(),
+            state: saved,
+        });
         let unsaved: Vec<MemoryLayerName> = self.cluster.read(|record| {
             layers
                 .iter()
@@ -588,7 +697,7 @@ impl Worker {
         }
         lines.extend(self.disk_lines(&point_disks));
         lines.push(format!(
-            "virtax-stand-in: ordered {} memory layers saved into the pool: {}",
+            "virtax-stand-in: ordered {point}'s state ({state_size} bytes) kept in the pool beside its memory, and {} memory layers saved into the pool: {}",
             unsaved.len(),
             listed(&unsaved)
         ));
@@ -602,7 +711,11 @@ impl Worker {
             .until(
                 SAVING,
                 "the point to be in the pool",
-                |order| matches!(order, Order::Save(layer) if layers.contains(layer)),
+                |order| match order {
+                    Order::Save(layer) => layers.contains(layer),
+                    Order::Keep { point: kept, .. } => kept == point,
+                    _ => false,
+                },
                 |record| {
                     record
                         .points
@@ -617,7 +730,7 @@ impl Worker {
             let found = record.points.get(point);
             let memory: Vec<String> = found
                 .into_iter()
-                .flat_map(|found| &found.memory)
+                .flat_map(Point::layers)
                 .filter_map(|layer| {
                     let held = record.memory.get(layer)?;
                     Some(format!("{layer} ({} segments)", held.segments.len()))
@@ -636,7 +749,7 @@ impl Worker {
             (memory, disks)
         });
         let mut lines = vec![format!(
-            "virtax-stand-in: {point} is ready, all in the pool by virtax-worker storage (waited {}): memory {}; disks {}",
+            "virtax-stand-in: {point} is ready, all in the pool by virtax-worker storage (waited {}): its state; memory {}; disks {}",
             ms(since.elapsed()),
             memory.join(", "),
             disks.join(", ")
@@ -751,14 +864,16 @@ impl Worker {
             found.of, found.taken_on
         )];
         lines.extend(self.disk_lines(&disks));
-        lines.extend(self.resume_from(&id, &found, disks).await?);
+        let (carried, fetched) = self.carried(point, &found).await?;
+        lines.extend(fetched);
+        lines.extend(self.resume_from(&id, &carried, disks).await?);
         Ok(lines)
     }
 
     async fn resume_from(
         &self,
         id: &MachineId,
-        found: &Point,
+        found: &Carried,
         disks: Vec<Disk>,
     ) -> anyhow::Result<Lines> {
         let node = self.node().clone();
@@ -798,6 +913,7 @@ impl Worker {
                 },
             )
         })?;
+        lines.push(self.warmed(&disks).await?);
         let started = self
             .start(id, &found.shape, &disks, Some(&found.state))
             .await?;
@@ -824,26 +940,39 @@ impl Worker {
         self.cluster
             .until(
                 SAVING,
-                "the machine's memory to be in the pool",
-                |order| matches!(order, Order::Save(layer) if layers.contains(layer)),
+                "the machine's memory and state to be in the pool",
+                |order| match order {
+                    Order::Save(layer) => layers.contains(layer),
+                    Order::Keep { point: kept, .. } => *kept == point,
+                    _ => false,
+                },
                 |record| {
                     record
                         .points
                         .get(&point)
                         .is_some_and(|found| {
-                            found.memory.iter().all(|layer| {
-                                record.memory.get(layer).is_some_and(|held| held.whole)
-                            })
+                            found.kept
+                                && found.layers().all(|layer| {
+                                    record.memory.get(layer).is_some_and(|held| held.whole)
+                                })
                         })
                         .then_some(())
                 },
             )
             .await?;
         lines.push(format!(
-            "virtax-stand-in: {id}'s memory is in the pool {} after the capture",
+            "virtax-stand-in: {id}'s memory and state are in the pool {} after the capture; it was held still all along",
             ms(since.elapsed())
         ));
         lines.extend(self.give_up_machine(id).await?);
+        let disks = self.cluster.read(|record| {
+            record
+                .machines
+                .get(id)
+                .map(|found| found.disks.clone())
+                .unwrap_or_default()
+        });
+        lines.extend(self.drop_volumes(&disks).await?);
         self.cluster.change(|record| {
             if let Some(found) = record.machines.get_mut(id) {
                 for disk in &found.disks {
@@ -890,7 +1019,9 @@ impl Worker {
             "virtax-stand-in: waking {id} from {point}, with its own disks"
         )];
         lines.extend(self.disk_lines(&disks));
-        lines.extend(self.resume_from(id, &found, disks).await?);
+        let (carried, fetched) = self.carried(&point, &found).await?;
+        lines.extend(fetched);
+        lines.extend(self.resume_from(id, &carried, disks).await?);
         self.cluster.change(|record| {
             if let Some(gone) = record.points.remove(&point) {
                 for disk in gone.disks {
@@ -898,6 +1029,7 @@ impl Worker {
                 }
             }
         })?;
+        self.cluster.here(|here| here.states.remove(&point));
         lines.push(format!("virtax-stand-in: {id} is awake; {point} is gone"));
         Ok(lines)
     }
@@ -940,7 +1072,16 @@ impl Worker {
     }
 
     async fn remove(&self, id: &MachineId) -> anyhow::Result<Lines> {
+        let running_here = self.cluster.read(|record| {
+            record.machines.get(id).and_then(|found| match &found.is {
+                MachineIs::Running { on, .. } if on == self.node() => Some(found.disks.clone()),
+                _ => None,
+            })
+        });
         let mut lines = self.give_up_machine(id).await?;
+        if let Some(disks) = running_here {
+            lines.extend(self.drop_volumes(&disks).await?);
+        }
         self.cluster.change(|record| {
             if let Some(gone) = record.machines.remove(id) {
                 for disk in &gone.disks {
@@ -1127,6 +1268,12 @@ impl Worker {
     }
 }
 
+struct Carried {
+    shape: Shape,
+    state: Saved,
+    memory: Vec<MemoryLayerName>,
+}
+
 struct Started {
     since: Instant,
     take: Duration,
@@ -1195,16 +1342,19 @@ pub fn show(record: &Record) -> Lines {
     }
     for (name, point) in &record.points {
         lines.push(format!(
-            "point {name} of {} taken on {} ({:?}): {}, memory {}, state {} bytes",
+            "point {name} of {} taken on {} ({:?}): {}, memory {}, state {}",
             point.of,
             point.taken_on,
-            point.kept,
+            point.kept_for,
             match record.is_ready(point) {
                 true => "ready",
                 false => "not ready",
             },
-            listed(&point.memory),
-            point.state.0.len()
+            listed(&point.layers().cloned().collect::<Vec<_>>()),
+            match point.kept {
+                true => "kept in the pool",
+                false => "not in the pool yet",
+            }
         ));
     }
     for (name, found) in &record.machines {

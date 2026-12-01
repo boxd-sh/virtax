@@ -4,14 +4,29 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
+use std::collections::BTreeMap;
+
 use crate::link::Order;
-use crate::names::NodeName;
-use crate::record::{Change, Record};
+use crate::names::{NodeName, PointId, VolumeName};
+use crate::record::{Change, Record, Saved};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Served {
+    Warm,
+    Dropped,
+}
+
+#[derive(Default)]
+pub struct Here {
+    pub served: BTreeMap<VolumeName, Served>,
+    pub states: BTreeMap<PointId, Saved>,
+}
 
 pub struct Cluster {
     pub node: NodeName,
     path: PathBuf,
     record: Mutex<Record>,
+    here: Mutex<Here>,
     changed: watch::Sender<u64>,
     failures: Mutex<Vec<(Order, String)>>,
 }
@@ -31,6 +46,7 @@ impl Cluster {
             node,
             path,
             record: Mutex::new(record),
+            here: Mutex::new(Here::default()),
             changed: watch::Sender::new(0),
             failures: Mutex::new(Vec::new()),
         })
@@ -38,6 +54,12 @@ impl Cluster {
 
     pub fn read<T>(&self, look: impl FnOnce(&Record) -> T) -> T {
         look(&self.record.lock().expect("the record is not poisoned"))
+    }
+
+    pub fn here<T>(&self, change: impl FnOnce(&mut Here) -> T) -> T {
+        let answer = change(&mut self.here.lock().expect("what is here is not poisoned"));
+        self.changed.send_modify(|generation| *generation += 1);
+        answer
     }
 
     pub fn change<T>(&self, change: impl FnOnce(&mut Record) -> T) -> anyhow::Result<T> {
@@ -91,11 +113,34 @@ impl Cluster {
         of: impl Fn(&Order) -> bool,
         mut done: impl FnMut(&Record) -> Option<T>,
     ) -> Result<T, Unmet> {
+        self.wait(patience, what, of, || self.read(&mut done)).await
+    }
+
+    pub async fn until_here<T>(
+        &self,
+        patience: Duration,
+        what: &str,
+        of: impl Fn(&Order) -> bool,
+        mut done: impl FnMut(&Here) -> Option<T>,
+    ) -> Result<T, Unmet> {
+        self.wait(patience, what, of, || {
+            done(&self.here.lock().expect("what is here is not poisoned"))
+        })
+        .await
+    }
+
+    async fn wait<T>(
+        &self,
+        patience: Duration,
+        what: &str,
+        of: impl Fn(&Order) -> bool,
+        mut done: impl FnMut() -> Option<T>,
+    ) -> Result<T, Unmet> {
         let mut changes = self.changed.subscribe();
         let waiting = async {
             loop {
                 changes.mark_unchanged();
-                if let Some(answer) = self.read(&mut done) {
+                if let Some(answer) = done() {
                     return Ok(answer);
                 }
                 if let Some(failed) = self.failure(&of) {

@@ -58,6 +58,7 @@ fn disk_layer(layer: &engine::AnyLayer) -> AnyLayer {
     match layer {
         engine::AnyLayer::Disk(name) => AnyLayer::Disk(name.as_str().into()),
         engine::AnyLayer::Memory(name) => AnyLayer::Memory(name.as_str().into()),
+        engine::AnyLayer::State(point) => AnyLayer::State(point.as_str().into()),
     }
 }
 
@@ -65,6 +66,7 @@ fn engine_layer(layer: &AnyLayer) -> anyhow::Result<engine::AnyLayer> {
     Ok(match layer {
         AnyLayer::Disk(name) => engine::AnyLayer::Disk(name.0.as_str().into()),
         AnyLayer::Memory(name) => engine::AnyLayer::Memory(name.0.as_str().try_into()?),
+        AnyLayer::State(point) => engine::AnyLayer::State(point.0.as_str().into()),
     })
 }
 
@@ -179,6 +181,28 @@ impl engine::Cluster for RecordCluster {
         }
     }
 
+    fn state(
+        &self,
+        point: &engine::PointId,
+    ) -> Result<Vec<engine::Segment>, engine::Asking<engine::NoSuchPoint>> {
+        let id = PointId::from(point.as_str());
+        let found = self.0.read(|record| {
+            record.points.get(&id).map(|held| {
+                held.segments
+                    .iter()
+                    .map(|placed| engine_segment(placed, &AnyLayer::State(id.clone()), held.kept))
+                    .collect::<anyhow::Result<Vec<_>>>()
+            })
+        });
+        match found {
+            Some(Ok(segments)) => Ok(segments),
+            Some(Err(error)) => Err(engine::Asking::Unanswered(format!("{error:#}"))),
+            None => Err(engine::Asking::No(engine::NoSuchPoint {
+                point: point.clone(),
+            })),
+        }
+    }
+
     fn tell(&self, told: engine::Told) {
         let change = match told {
             engine::Told::Frozen { volume, live } => Change::Frozen {
@@ -191,6 +215,10 @@ impl engine::Cluster for RecordCluster {
             },
             engine::Told::Whole(layer) => Change::Whole(disk_layer(&layer)),
             engine::Told::Here(layer) => Change::Here(layer.as_str().into()),
+            engine::Told::Kept(point) => Change::Kept(point.as_str().into()),
+            engine::Told::Warm(_) | engine::Told::Fetched { .. } | engine::Told::Dropped(_) => {
+                return;
+            }
         };
         self.0.told(&change);
     }

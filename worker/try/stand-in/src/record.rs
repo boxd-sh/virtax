@@ -80,8 +80,8 @@ pub struct Shape {
     pub address: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Saved(#[serde(with = "hex")] pub Vec<u8>);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Saved(pub Vec<u8>);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,14 +91,28 @@ pub enum Kept {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Region {
+    pub at: u64,
+    pub size: u64,
+    pub layers: Vec<MemoryLayerName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Point {
     pub of: MachineId,
     pub taken_on: NodeName,
-    pub kept: Kept,
+    pub kept_for: Kept,
     pub shape: Shape,
-    pub state: Saved,
-    pub memory: Vec<MemoryLayerName>,
+    pub memory: Vec<Region>,
     pub disks: Vec<Disk>,
+    pub kept: bool,
+    pub segments: Vec<Placed>,
+}
+
+impl Point {
+    pub fn layers(&self) -> impl Iterator<Item = &MemoryLayerName> {
+        self.memory.iter().flat_map(|region| &region.layers)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +152,7 @@ pub struct Record {
 pub enum AnyLayer {
     Disk(LayerName),
     Memory(MemoryLayerName),
+    State(PointId),
 }
 
 impl std::fmt::Display for AnyLayer {
@@ -145,6 +160,7 @@ impl std::fmt::Display for AnyLayer {
         match self {
             Self::Disk(layer) => write!(f, "disk layer {layer}"),
             Self::Memory(layer) => write!(f, "memory layer {layer}"),
+            Self::State(point) => write!(f, "the state of point {point}"),
         }
     }
 }
@@ -157,6 +173,8 @@ pub enum Refused {
     NoSuchLayer(LayerName),
     #[error("no such layer of memory {0}")]
     NoSuchMemoryLayer(MemoryLayerName),
+    #[error("no such point {0}")]
+    NoSuchPoint(PointId),
     #[error("{0} exists already")]
     Exists(String),
     #[error("the pool has no free segment")]
@@ -171,6 +189,7 @@ pub enum Change {
     Pushed { layer: LayerName, through: u64 },
     Whole(AnyLayer),
     Here(MemoryLayerName),
+    Kept(PointId),
 }
 
 impl Record {
@@ -279,6 +298,7 @@ impl Record {
             .values()
             .flat_map(|layer| &layer.segments)
             .chain(self.memory.values().flat_map(|layer| &layer.segments))
+            .chain(self.points.values().flat_map(|point| &point.segments))
             .map(|placed| (&placed.on, placed.at))
             .collect()
     }
@@ -315,6 +335,13 @@ impl Record {
                     .memory
                     .get_mut(name)
                     .ok_or_else(|| Refused::NoSuchMemoryLayer(name.clone()))?
+                    .segments
+            }
+            AnyLayer::State(point) => {
+                &mut self
+                    .points
+                    .get_mut(point)
+                    .ok_or_else(|| Refused::NoSuchPoint(point.clone()))?
                     .segments
             }
         };
@@ -369,6 +396,18 @@ impl Record {
             .segments
             .iter()
             .map(|placed| segment(placed, wire_memory(name), layer.whole))
+            .collect())
+    }
+
+    pub fn state_segments(&self, point: &PointId) -> Result<Vec<wire::Segment>, Refused> {
+        let found = self
+            .points
+            .get(point)
+            .ok_or_else(|| Refused::NoSuchPoint(point.clone()))?;
+        Ok(found
+            .segments
+            .iter()
+            .map(|placed| segment(placed, wire_state(point), found.kept))
             .collect())
     }
 
@@ -432,13 +471,19 @@ impl Record {
                     .insert(by.clone());
                 Ok(())
             }
+            Change::Kept(point) | Change::Whole(AnyLayer::State(point)) => {
+                self.points
+                    .get_mut(point)
+                    .ok_or_else(|| Refused::NoSuchPoint(point.clone()))?
+                    .kept = true;
+                Ok(())
+            }
         }
     }
 
     pub fn is_ready(&self, point: &Point) -> bool {
         let memory = point
-            .memory
-            .iter()
+            .layers()
             .all(|layer| self.memory.get(layer).is_some_and(|layer| layer.whole));
         let disks = point.disks.iter().all(|disk| {
             self.volumes.get(&disk.volume).is_some_and(|volume| {
@@ -447,13 +492,13 @@ impl Record {
                     .all(|layer| self.layers.get(layer).is_some_and(Layer::is_whole))
             })
         });
-        memory && disks
+        memory && disks && point.kept
     }
 
     pub fn in_points(&self, layer: &MemoryLayerName) -> bool {
         self.points
             .values()
-            .any(|point| point.memory.contains(layer))
+            .any(|point| point.layers().any(|held| held == layer))
     }
 
     pub fn load(path: &Path) -> anyhow::Result<Self> {
@@ -482,10 +527,17 @@ fn wire_memory(name: &MemoryLayerName) -> wire::AnyLayer {
     }
 }
 
+fn wire_state(point: &PointId) -> wire::AnyLayer {
+    wire::AnyLayer {
+        kind: Some(wire::any_layer::Kind::State(point.0.clone())),
+    }
+}
+
 pub fn wire_layer(layer: &AnyLayer) -> wire::AnyLayer {
     match layer {
         AnyLayer::Disk(name) => wire_disk(name),
         AnyLayer::Memory(name) => wire_memory(name),
+        AnyLayer::State(point) => wire_state(point),
     }
 }
 
@@ -500,27 +552,6 @@ pub fn segment(placed: &Placed, layer: wire::AnyLayer, sealed: bool) -> wire::Se
                 layer: Some(layer),
             }),
         }),
-    }
-}
-
-mod hex {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        let text: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        serializer.serialize_str(&text)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        (0..text.len())
-            .step_by(2)
-            .map(|at| {
-                text.get(at..at + 2)
-                    .and_then(|pair| u8::from_str_radix(pair, 16).ok())
-                    .ok_or_else(|| serde::de::Error::custom("not hexadecimal"))
-            })
-            .collect()
     }
 }
 
@@ -658,7 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn a_point_is_ready_once_its_memory_and_its_disks_are_whole() {
+    fn a_point_is_ready_once_its_state_its_memory_and_its_disks_are_in_the_pool() {
         let mut record = record();
         record.add_frozen("base".into()).unwrap();
         record.frozen_disk_from(&["base".into()], "disk".into());
@@ -674,20 +705,26 @@ mod tests {
         let point = Point {
             of: "machine".into(),
             taken_on: node(),
-            kept: Kept::ForCallers,
+            kept_for: Kept::ForCallers,
             shape: Shape {
                 cpus: 1,
                 memory: MIB,
                 boot: "root".into(),
                 address: "192.168.79.2".into(),
             },
-            state: Saved(vec![1, 2, 255]),
-            memory: vec!["own-1".into()],
+            memory: vec![Region {
+                at: 0,
+                size: MIB,
+                layers: vec!["own-1".into()],
+            }],
             disks: vec![Disk {
                 name: "root".into(),
                 volume: "disk".into(),
             }],
+            kept: false,
+            segments: Vec::new(),
         };
+        record.points.insert("p1".into(), point.clone());
         assert!(!record.is_ready(&point));
         record
             .told(&Change::Whole(AnyLayer::Memory("own-1".into())), &node())
@@ -696,10 +733,31 @@ mod tests {
         record
             .told(&Change::Whole(AnyLayer::Disk("base".into())), &node())
             .unwrap();
-        assert!(record.is_ready(&point));
-        let text = serde_json::to_string(&point).unwrap();
-        assert!(text.contains("\"0102ff\""));
-        assert_eq!(serde_json::from_str::<Point>(&text).unwrap(), point);
+        assert!(!record.is_ready(&record.points[&PointId::from("p1")]));
+        let placed = record
+            .grant(&AnyLayer::State("p1".into()), &node())
+            .unwrap();
+        assert!(matches!(
+            record.state_segments(&"p1".into()).unwrap()[0].r#use,
+            Some(wire::segment::Use::Held(_))
+        ));
+        record.told(&Change::Kept("p1".into()), &node()).unwrap();
+        let kept = record.points[&PointId::from("p1")].clone();
+        assert!(record.is_ready(&kept));
+        assert_eq!(kept.segments, vec![placed.clone()]);
+        assert!(matches!(
+            record.state_segments(&"p1".into()).unwrap()[0].r#use,
+            Some(wire::segment::Use::Sealed(_))
+        ));
+        assert_ne!(
+            record
+                .grant(&AnyLayer::Memory("own-1".into()), &node())
+                .unwrap()
+                .at,
+            placed.at
+        );
+        let text = serde_json::to_string(&kept).unwrap();
+        assert_eq!(serde_json::from_str::<Point>(&text).unwrap(), kept);
     }
 
     impl Record {

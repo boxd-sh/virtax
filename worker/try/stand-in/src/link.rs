@@ -7,9 +7,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use virtax_storage as wire;
 use virtax_storage::storage_link_client::StorageLinkClient;
 
-use crate::cluster::Cluster;
+use crate::cluster::{Cluster, Served};
 use crate::names::*;
-use crate::record::{AnyLayer, Change, segment};
+use crate::record::{AnyLayer, Change, Saved, segment};
 
 const AGAIN: Duration = Duration::from_millis(500);
 
@@ -19,6 +19,9 @@ pub enum Order {
     Freeze { volume: VolumeName, live: LayerName },
     Save(MemoryLayerName),
     Bring(Vec<MemoryLayerName>),
+    Keep { point: PointId, state: Saved },
+    Fetch(PointId),
+    Drop(VolumeName),
 }
 
 impl From<Order> for wire::Ordered {
@@ -35,6 +38,12 @@ impl From<Order> for wire::Ordered {
                 Order::Bring(layers) => O::Bring(wire::OrderBring {
                     layers: layers.into_iter().map(|layer| layer.0).collect(),
                 }),
+                Order::Keep { point, state } => O::Keep(wire::OrderKeep {
+                    point: point.0,
+                    state: state.0,
+                }),
+                Order::Fetch(point) => O::Fetch(wire::OrderFetch { point: point.0 }),
+                Order::Drop(volume) => O::Drop(wire::OrderDrop { volume: volume.0 }),
             }),
         }
     }
@@ -53,7 +62,12 @@ impl Link {
     }
 
     pub fn order(&self, order: Order) {
-        tracing::info!(?order, "ordering");
+        match &order {
+            Order::Keep { point, state } => {
+                tracing::info!(%point, bytes = state.0.len(), "ordering a point's state kept");
+            }
+            order => tracing::info!(?order, "ordering"),
+        }
         if self.orders.send(order).is_err() {
             tracing::error!("the link to the storage server is gone");
         }
@@ -128,6 +142,12 @@ impl TryFrom<wire::Ordered> for Order {
             },
             O::Save(save) => Order::Save(save.layer.into()),
             O::Bring(bring) => Order::Bring(bring.layers.into_iter().map(Into::into).collect()),
+            O::Keep(keep) => Order::Keep {
+                point: keep.point.into(),
+                state: Saved(keep.state),
+            },
+            O::Fetch(fetch) => Order::Fetch(fetch.point.into()),
+            O::Drop(drop) => Order::Drop(drop.volume.into()),
         })
     }
 }
@@ -148,9 +168,30 @@ fn hear(cluster: &Cluster, said: wire::talk_answer::Said) -> Option<wire::Answer
             None
         }
         wire::talk_answer::Said::Told(told) => {
-            match change(told) {
-                Some(change) => cluster.told(&change),
-                None => tracing::warn!("the storage server told something unreadable"),
+            match told.told {
+                Some(wire::told::Told::Warm(warm)) => {
+                    tracing::info!(volume = warm.volume, "told warm");
+                    cluster.here(|here| here.served.insert(warm.volume.into(), Served::Warm));
+                }
+                Some(wire::told::Told::Dropped(dropped)) => {
+                    tracing::info!(volume = dropped.volume, "told dropped");
+                    cluster.here(|here| here.served.insert(dropped.volume.into(), Served::Dropped));
+                }
+                Some(wire::told::Told::Fetched(fetched)) => {
+                    tracing::info!(
+                        point = fetched.point,
+                        bytes = fetched.state.len(),
+                        "told fetched"
+                    );
+                    cluster.here(|here| {
+                        here.states
+                            .insert(fetched.point.into(), Saved(fetched.state))
+                    });
+                }
+                told => match told.and_then(change) {
+                    Some(change) => cluster.told(&change),
+                    None => tracing::warn!("the storage server told something unreadable"),
+                },
             }
             None
         }
@@ -161,12 +202,13 @@ fn layer(layer: Option<wire::AnyLayer>) -> Option<AnyLayer> {
     match layer?.kind? {
         wire::any_layer::Kind::Disk(name) => Some(AnyLayer::Disk(name.into())),
         wire::any_layer::Kind::Memory(name) => Some(AnyLayer::Memory(name.into())),
+        wire::any_layer::Kind::State(point) => Some(AnyLayer::State(point.into())),
     }
 }
 
-fn change(told: wire::Told) -> Option<Change> {
+fn change(told: wire::told::Told) -> Option<Change> {
     use wire::told::Told as T;
-    Some(match told.told? {
+    Some(match told {
         T::Frozen(frozen) => Change::Frozen {
             volume: frozen.volume.into(),
             live: frozen.live.into(),
@@ -177,7 +219,8 @@ fn change(told: wire::Told) -> Option<Change> {
         },
         T::Whole(whole) => Change::Whole(layer(whole.layer)?),
         T::Here(here) => Change::Here(here.layer.into()),
-        T::Failed(_) => return None,
+        T::Kept(kept) => Change::Kept(kept.point.into()),
+        T::Failed(_) | T::Warm(_) | T::Dropped(_) | T::Fetched(_) => return None,
     })
 }
 
@@ -214,6 +257,22 @@ pub fn answer(cluster: &Cluster, asked: wire::Asked) -> wire::Answered {
                 Err(refused) => {
                     tracing::warn!(question, %refused, "asked for a layer of memory");
                     To::MissingLayer(wire::NoSuchLayer { layer: name.0 })
+                }
+            }
+        }
+        Some(wire::asked::Ask::State(ask)) => {
+            let point = PointId::from(ask.point);
+            match cluster.read(|record| record.state_segments(&point)) {
+                Ok(segments) => {
+                    tracing::info!(question, %point, segments = segments.len(), "answered a point's state");
+                    To::State(wire::StateAnswer {
+                        point: point.0,
+                        segments,
+                    })
+                }
+                Err(refused) => {
+                    tracing::warn!(question, %refused, "asked for a point's state");
+                    To::MissingPoint(wire::NoSuchPoint { point: point.0 })
                 }
             }
         }
@@ -461,6 +520,56 @@ mod tests {
                 vec![LayerName::from("base"), live.clone()]
             );
         });
+        saying
+            .send(Ok(asked(
+                10,
+                wire::asked::Ask::State(wire::AskState { point: "p1".into() }),
+            )))
+            .await
+            .unwrap();
+        let wire::talk_request::FromWorker::Answered(answered) = heard(&from_worker).await else {
+            panic!("expected an answer");
+        };
+        assert!(matches!(
+            answered.to,
+            Some(wire::answered::To::MissingPoint(wire::NoSuchPoint { ref point })) if point == "p1"
+        ));
+        for said in [
+            wire::told::Told::Warm(wire::TellWarm {
+                volume: "root".into(),
+            }),
+            wire::told::Told::Fetched(wire::TellFetched {
+                point: "p1".into(),
+                state: vec![1, 2, 3],
+            }),
+            wire::told::Told::Dropped(wire::TellDropped {
+                volume: "other".into(),
+            }),
+        ] {
+            saying.send(Ok(told(said))).await.unwrap();
+        }
+        cluster
+            .until_here(
+                Duration::from_secs(5),
+                "warm, fetched and dropped",
+                |_| false,
+                |here| {
+                    (here.served.get(&VolumeName::from("root")) == Some(&Served::Warm)
+                        && here.served.get(&VolumeName::from("other")) == Some(&Served::Dropped)
+                        && here.states.get(&PointId::from("p1")) == Some(&Saved(vec![1, 2, 3])))
+                    .then_some(())
+                },
+            )
+            .await
+            .unwrap();
+        link.order(Order::Drop("root".into()));
+        let wire::talk_request::FromWorker::Ordered(ordered) = heard(&from_worker).await else {
+            panic!("expected an order");
+        };
+        assert!(matches!(
+            ordered.order,
+            Some(wire::ordered::Order::Drop(wire::OrderDrop { ref volume })) if volume == "root"
+        ));
         let stored = Record::load(&directory.path().join("record.json")).unwrap();
         assert_eq!(stored.layers[&live].segments.len(), 1);
 
