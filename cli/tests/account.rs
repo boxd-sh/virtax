@@ -10,13 +10,13 @@ fn vx(words: &[&str]) -> Output {
         .env("HOME", std::env::temp_dir().join("vx-account-tests"))
         .env_remove("XDG_CONFIG_HOME")
         .output()
-        .unwrap()
+        .expect("vx runs")
 }
 
 fn usage(words: &[&str]) -> String {
     let output = vx(words);
     assert!(output.status.success());
-    String::from_utf8(output.stdout).unwrap()
+    String::from_utf8(output.stdout).expect("text")
 }
 
 #[test]
@@ -41,7 +41,7 @@ fn key_lists_its_commands() {
 fn whoami_without_an_api_is_invalid() {
     let output = vx(&["whoami"]);
     assert_eq!(output.status.code(), Some(2));
-    let problem = String::from_utf8(output.stderr).unwrap();
+    let problem = String::from_utf8(output.stderr).expect("text");
     assert_eq!(
         problem,
         "error: vx does not know which API to call: sign in with vx login --api NAME, or set VIRTAX_API\n"
