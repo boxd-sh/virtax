@@ -131,7 +131,7 @@ until_gone() {
 
 inside() {
     local machine=$1 command=$2
-    if api inside Exec "{\"start\": {\"machine\": \"$machine\", \"command\": [\"/bin/sh\", \"-c\", $(jq -Rn --arg c "$command" '$c')]}}" 2>&1; then
+    if api inside Exec "{\"start\": {\"machine\": \"$machine\", \"exec\": {\"command\": [\"/bin/sh\", \"-c\", $(jq -Rn --arg c "$command" '$c')], \"timeout\": 30}}}" 2>&1; then
         return 0
     fi
     say "running a command inside $machine is not served by the control node yet"
