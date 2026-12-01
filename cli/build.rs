@@ -1,7 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const ROOTS: [&str; 2] = ["../control/api/proto", "../machine/proto"];
+const COMPILED: [&str; 2] = ["../control/api/proto", "../machine/proto"];
+const ROOTS: [&str; 3] = ["../control/api/proto", "../machine/proto", "../cluster/proto"];
 
 fn protos(directory: &Path, root: &Path, found: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in fs::read_dir(directory)? {
@@ -23,6 +24,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut found = Vec::new();
     for root in ROOTS {
         println!("cargo::rerun-if-changed={root}");
+    }
+    for root in COMPILED {
         protos(Path::new(root), Path::new(root), &mut found)?;
     }
     found.sort();
