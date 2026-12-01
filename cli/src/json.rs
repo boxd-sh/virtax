@@ -5,12 +5,18 @@ use serde_json::Value;
 
 use crate::failure::{Class, Failure};
 
-#[expect(dead_code, reason = "the command groups being written call of")]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the command groups being written call of")
+)]
 static POOL: LazyLock<Option<DescriptorPool>> = LazyLock::new(|| {
     DescriptorPool::decode(include_bytes!(concat!(env!("OUT_DIR"), "/api.bin")).as_slice()).ok()
 });
 
-#[expect(dead_code, reason = "the command groups being written call it")]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the command groups being written call it")
+)]
 pub fn of<M: prost::Message>(message: &M, name: &str) -> Value {
     let Some(descriptor) = POOL
         .as_ref()
