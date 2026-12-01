@@ -194,6 +194,43 @@ impl i::inside_server::Inside for Fake {
             tokio_stream::wrappers::ReceiverStream::new(receiver),
         )))
     }
+
+    async fn logs(
+        &self,
+        _: Request<i::LogsRequest>,
+    ) -> Result<Response<BoxStream<i::Line>>, Status> {
+        let line = |stream: i::line::Stream, line: &str| {
+            Ok(i::Line {
+                at: None,
+                stream: stream.into(),
+                line: line.to_owned(),
+            })
+        };
+        let answers = vec![
+            line(i::line::Stream::Output, "listening"),
+            line(i::line::Stream::Errors, "warning"),
+        ];
+        Ok(Response::new(Box::pin(tokio_stream::iter(answers))))
+    }
+
+    async fn tunnel(
+        &self,
+        request: Request<Streaming<i::TunnelRequest>>,
+    ) -> Result<Response<BoxStream<i::Chunk>>, Status> {
+        let mut sent = request.into_inner();
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            while let Ok(Some(message)) = sent.message().await {
+                if let Some(i::tunnel_request::Request::Chunk(chunk)) = message.request {
+                    let bytes = chunk.bytes.to_ascii_uppercase();
+                    let _ = sender.send(Ok(i::Chunk { bytes })).await;
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(receiver),
+        )))
+    }
 }
 
 fn read(read: f::read::Read) -> Result<f::Read, Status> {
@@ -516,4 +553,16 @@ async fn fs_reads_lists_and_saves() {
         text(&output.stdout),
         "NAME   TYPE       SIZE   MODE  MODIFIED\na      directory  4 KiB  0644  2026-12-01 00:00:00Z\nb.txt  file       2 KiB  0644  2026-12-01 00:00:00Z\n"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logs_and_a_tunnel_on_standard_streams() {
+    let api = serve(6).await;
+    let output = vx(api, &["machine", "logs", "m-1"], b"").await;
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(text(&output.stdout), "listening\n");
+    assert_eq!(text(&output.stderr), "warning\n");
+    let output = vx(api, &["machine", "tunnel", "m-1", "22"], b"ssh-2.0").await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "SSH-2.0");
 }
