@@ -1,5 +1,6 @@
 pub mod addresses;
 pub mod configuration;
+pub mod dns;
 pub mod proxy;
 pub mod report;
 pub mod state;
@@ -37,6 +38,9 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         None => Source::Cluster,
     };
     let learned = state::learn(source, stop.clone())?;
+    if let Some(listener) = ingress.dns.clone() {
+        tokio::spawn(dns::serve(listener, learned.clone(), stop.clone()));
+    }
     tokio::spawn(proxy::serve(own.name.clone(), learned, stop.clone()));
     tokio::spawn(report::report(
         own.name.clone(),
