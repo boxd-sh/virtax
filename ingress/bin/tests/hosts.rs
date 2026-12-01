@@ -1,0 +1,661 @@
+#![cfg(test)]
+
+use std::fmt::Write as _;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http::{Request, Response, StatusCode};
+use http_body_util::{BodyExt, Empty, Full};
+use hyper::body::Incoming;
+use hyper::client::conn::http1::SendRequest;
+use hyper_util::rt::TokioIo;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, ring};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use virtax_program::testing::{Running, loopback};
+
+const PATIENCE: Duration = Duration::from_secs(20);
+const PAUSE: Duration = Duration::from_millis(50);
+
+struct Made {
+    chain: String,
+    key: String,
+    der: CertificateDer<'static>,
+}
+
+fn certificate(names: &[&str]) -> Made {
+    let made = rcgen::generate_simple_self_signed(
+        names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    Made {
+        chain: made.cert.pem(),
+        key: made.signing_key.serialize_pem(),
+        der: made.cert.der().clone(),
+    }
+}
+
+fn address(test: u8) -> Ipv4Addr {
+    let [a, b, c, _] = loopback().octets();
+    Ipv4Addr::new(a, b, c, test)
+}
+
+struct Ingress {
+    _directory: tempfile::TempDir,
+    state: PathBuf,
+    address: Ipv4Addr,
+    running: Running,
+}
+
+impl Ingress {
+    async fn start(address: Ipv4Addr, state: &str) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("ingress.toml");
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+                [common]
+                controls = [{{ name = "ctl-0", at = "127.0.0.1" }}]
+                kek = "kek"
+                node_key = "node key"
+
+                [own]
+                name = "ingress-0"
+                at = "{address}"
+                listen = "{address}"
+                addresses = []
+                "#
+            ),
+        )
+        .unwrap();
+        let state_path = directory.path().join("state.toml");
+        write(&state_path, &held(address, state));
+        let mut running = Running::start(
+            env!("CARGO_BIN_EXE_virtax-ingress"),
+            &[
+                "--config",
+                config.to_str().unwrap(),
+                "--state",
+                state_path.to_str().unwrap(),
+            ],
+        );
+        let started = Instant::now();
+        while TcpStream::connect((address, 80)).await.is_err() {
+            if let Some(status) = running.exited() {
+                panic!("the ingress node exited: {status}");
+            }
+            assert!(
+                started.elapsed() < PATIENCE,
+                "the ingress node never listened"
+            );
+            tokio::time::sleep(PAUSE).await;
+        }
+        Self {
+            _directory: directory,
+            state: state_path,
+            address,
+            running,
+        }
+    }
+
+    fn change(&self, state: &str) {
+        write(&self.state, &held(self.address, state));
+    }
+
+    async fn stop(self) {
+        assert!(self.running.stop().await.success());
+    }
+}
+
+fn write(path: &Path, text: &str) {
+    let fresh = path.with_extension("new");
+    std::fs::write(&fresh, text).unwrap();
+    std::fs::rename(fresh, path).unwrap();
+}
+
+fn held(address: Ipv4Addr, rest: &str) -> String {
+    format!(
+        r#"
+        [[ranges]]
+        name = "web"
+        use = "hosts"
+        blocks = ["{address}/32"]
+        held = [{{ address = "{address}", by = "ingress-0" }}]
+
+        [[machines]]
+        id = "running"
+        address = "{address}"
+        on = "worker-0"
+        phase = "running"
+
+        [[machines]]
+        id = "stopped"
+        address = "{address}"
+        on = "worker-0"
+        phase = "stopped"
+
+        {rest}
+        "#
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Http,
+    Tls,
+    Pass,
+}
+
+fn host(id: &str, hostname: &str, mode: Mode, machine: &str, port: u16, more: &str) -> String {
+    let (mode, certificate) = match mode {
+        Mode::Http => ("http", "certificate = \"c1\""),
+        Mode::Tls => ("tls", "certificate = \"c1\""),
+        Mode::Pass => ("pass", ""),
+    };
+    format!(
+        r#"
+        [[hosts]]
+        id = "{id}"
+        hostname = "{hostname}"
+        mode = "{mode}"
+        {certificate}
+        to = {{ machine = "{machine}", port = {port} }}
+        {more}
+        "#
+    )
+}
+
+fn certificate_entry(made: &Made) -> String {
+    format!(
+        r#"
+        [[certificates]]
+        id = "c1"
+        hostnames = ["*.example.test", "a.example.test"]
+        chain = '''
+{}'''
+        key = '''
+{}'''
+        "#,
+        made.chain, made.key
+    )
+}
+
+async fn echo_http(at: Ipv4Addr, label: &'static str) -> u16 {
+    let listener = TcpListener::bind((at, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |request: Request<Incoming>| {
+                    let mut body = format!("{label}\n{}\n", request.uri());
+                    for (name, value) in request.headers() {
+                        writeln!(body, "{name}: {}", value.to_str().unwrap()).unwrap();
+                    }
+                    async move { Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from(body)))) }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    port
+}
+
+async fn echo_raw(at: Ipv4Addr) -> u16 {
+    let listener = TcpListener::bind((at, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let (mut read, mut write) = stream.into_split();
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+        }
+    });
+    port
+}
+
+async fn echo_tls(at: Ipv4Addr, made: &Made) -> u16 {
+    let listener = TcpListener::bind((at, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![made.der.clone()],
+            PrivateKeyDer::from_pem_slice(made.key.as_bytes()).unwrap(),
+        )
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let (mut read, mut write) = tokio::io::split(tls);
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+        }
+    });
+    port
+}
+
+fn provider() -> Arc<CryptoProvider> {
+    Arc::new(ring::default_provider())
+}
+
+#[derive(Debug)]
+struct Anything;
+
+impl ServerCertVerifier for Anything {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+async fn tls(at: Ipv4Addr, name: &str, alpn: &[&[u8]]) -> std::io::Result<TlsStream<TcpStream>> {
+    let mut config = ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Anything))
+        .with_no_client_auth();
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    let stream = TcpStream::connect((at, 443)).await?;
+    TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from(name.to_owned()).unwrap(), stream)
+        .await
+}
+
+fn shown(stream: &TlsStream<TcpStream>) -> CertificateDer<'static> {
+    stream.get_ref().1.peer_certificates().unwrap()[0].clone()
+}
+
+async fn http(stream: TlsStream<TcpStream>) -> SendRequest<Empty<Bytes>> {
+    let (send, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    send
+}
+
+async fn get(send: &mut SendRequest<Empty<Bytes>>, host: &str, path: &str) -> (StatusCode, String) {
+    let request = Request::get(path)
+        .header("host", host)
+        .header("x-forwarded-for", "192.0.2.7")
+        .body(Empty::new())
+        .unwrap();
+    let response = send.send_request(request).await.unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(body.to_vec()).unwrap())
+}
+
+async fn plain(at: Ipv4Addr, host: &str, path: &str) -> Response<String> {
+    let stream = TcpStream::connect((at, 80)).await.unwrap();
+    let (mut send, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let request = Request::get(path)
+        .header("host", host)
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let response = send.send_request(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let body = body.collect().await.unwrap().to_bytes();
+    Response::from_parts(parts, String::from_utf8(body.to_vec()).unwrap())
+}
+
+async fn refused(stream: std::io::Result<TlsStream<TcpStream>>) {
+    match stream {
+        Err(_) => {}
+        Ok(mut stream) => {
+            let mut byte = [0u8; 1];
+            assert!(matches!(stream.read(&mut byte).await, Ok(0) | Err(_)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn http_hosts_get_requests_with_the_callers_address_exact_names_first() {
+    let at = address(11);
+    let made = certificate(&["*.example.test", "a.example.test"]);
+    let exact = echo_http(at, "exact").await;
+    let wildcard = echo_http(at, "wildcard").await;
+    let state = [
+        host("w", "*.example.test", Mode::Http, "running", wildcard, ""),
+        host("a", "a.example.test", Mode::Http, "running", exact, ""),
+        certificate_entry(&made),
+    ]
+    .concat();
+    let ingress = Ingress::start(at, &state).await;
+
+    let stream = tls(at, "a.example.test", &[b"http/1.1"]).await.unwrap();
+    assert_eq!(shown(&stream), made.der);
+    let caller = stream.get_ref().0.local_addr().unwrap().ip();
+    let mut send = http(stream).await;
+    let (status, body) = get(&mut send, "a.example.test", "/x?y=1").await;
+    assert_eq!(status, StatusCode::OK);
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines[0], "exact");
+    assert_eq!(lines[1], "/x?y=1");
+    assert!(lines.contains(&"host: a.example.test"), "{body}");
+    assert!(
+        lines.contains(&"x-forwarded-host: a.example.test"),
+        "{body}"
+    );
+    assert!(lines.contains(&"x-forwarded-proto: https"), "{body}");
+    let forwarded = format!("x-forwarded-for: 192.0.2.7, {caller}");
+    assert!(lines.contains(&forwarded.as_str()), "{body}");
+
+    let mut send = http(tls(at, "b.example.test", &[]).await.unwrap()).await;
+    let (_, body) = get(&mut send, "b.example.test", "/").await;
+    assert!(body.starts_with("wildcard\n"), "{body}");
+
+    refused(tls(at, "a.b.example.test", &[]).await).await;
+    refused(tls(at, "other.test", &[]).await).await;
+    ingress.stop().await;
+}
+
+#[tokio::test]
+async fn an_http_host_speaks_http2_to_a_caller_that_asks() {
+    let at = address(12);
+    let made = certificate(&["a.example.test"]);
+    let port = echo_http(at, "machine").await;
+    let state = [
+        host("a", "a.example.test", Mode::Http, "running", port, ""),
+        certificate_entry(&made),
+    ]
+    .concat();
+    let ingress = Ingress::start(at, &state).await;
+
+    let stream = tls(at, "a.example.test", &[b"h2"]).await.unwrap();
+    assert_eq!(stream.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+    let (mut send, connection) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(connection);
+    let request = Request::get("https://a.example.test/two")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let response = send.send_request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body.contains("host: a.example.test\n"), "{body}");
+    assert!(
+        body.contains("x-forwarded-host: a.example.test\n"),
+        "{body}"
+    );
+    ingress.stop().await;
+}
+
+#[tokio::test]
+async fn an_http_host_answers_502_when_its_machine_is_stopped_or_silent() {
+    let at = address(13);
+    let made = certificate(&["*.example.test"]);
+    let silent = TcpListener::bind((at, 0)).await.unwrap();
+    let silent_port = silent.local_addr().unwrap().port();
+    drop(silent);
+    let state = [
+        host("s", "stopped.example.test", Mode::Http, "stopped", 8080, ""),
+        host(
+            "q",
+            "silent.example.test",
+            Mode::Http,
+            "running",
+            silent_port,
+            "",
+        ),
+        host("g", "gone.example.test", Mode::Http, "nowhere", 8080, ""),
+        certificate_entry(&made),
+    ]
+    .concat();
+    let ingress = Ingress::start(at, &state).await;
+
+    for (name, words) in [
+        ("stopped.example.test", "the machine is not running\n"),
+        ("silent.example.test", "the machine does not answer\n"),
+        ("gone.example.test", "the machine cannot be reached\n"),
+    ] {
+        let mut send = http(tls(at, name, &[]).await.unwrap()).await;
+        let (status, body) = get(&mut send, name, "/").await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{name}");
+        assert_eq!(body, words);
+    }
+    ingress.stop().await;
+}
+
+#[tokio::test]
+async fn a_tls_host_passes_the_plain_bytes_after_a_proxy_header() {
+    let at = address(14);
+    let made = certificate(&["*.example.test"]);
+    let port = echo_raw(at).await;
+    let state = [
+        host(
+            "t",
+            "t.example.test",
+            Mode::Tls,
+            "running",
+            port,
+            "proxy-protocol = true",
+        ),
+        host("u", "u.example.test", Mode::Tls, "running", port, ""),
+        host("s", "s.example.test", Mode::Tls, "stopped", port, ""),
+        certificate_entry(&made),
+    ]
+    .concat();
+    let ingress = Ingress::start(at, &state).await;
+
+    let mut stream = tls(at, "t.example.test", &[]).await.unwrap();
+    assert_eq!(shown(&stream), made.der);
+    let caller = stream.get_ref().0.local_addr().unwrap();
+    stream.write_all(b"ping").await.unwrap();
+    let mut header = [0u8; 16 + 12];
+    stream.read_exact(&mut header).await.unwrap();
+    let mut expected = b"\r\n\r\n\0\r\nQUIT\n\x21\x11\x00\x0c".to_vec();
+    let IpAddr::V4(caller_ip) = caller.ip() else {
+        panic!("a v4 caller")
+    };
+    expected.extend_from_slice(&caller_ip.octets());
+    expected.extend_from_slice(&at.octets());
+    expected.extend_from_slice(&caller.port().to_be_bytes());
+    expected.extend_from_slice(&443u16.to_be_bytes());
+    assert_eq!(header.to_vec(), expected);
+    let mut ping = [0u8; 4];
+    stream.read_exact(&mut ping).await.unwrap();
+    assert_eq!(&ping, b"ping");
+
+    let mut stream = tls(at, "u.example.test", &[]).await.unwrap();
+    stream.write_all(b"pong").await.unwrap();
+    let mut pong = [0u8; 4];
+    stream.read_exact(&mut pong).await.unwrap();
+    assert_eq!(&pong, b"pong");
+
+    refused(tls(at, "s.example.test", &[]).await).await;
+    ingress.stop().await;
+}
+
+#[tokio::test]
+async fn a_pass_host_gets_the_whole_connection_and_shows_its_own_certificate() {
+    let at = address(15);
+    let ingress_certificate = certificate(&["*.example.test"]);
+    let own = certificate(&["p.example.test"]);
+    let port = echo_tls(at, &own).await;
+    let state = [
+        host("p", "p.example.test", Mode::Pass, "running", port, ""),
+        host(
+            "f",
+            "f.example.test",
+            Mode::Pass,
+            "running",
+            port,
+            "from = [\"192.0.2.0/24\"]",
+        ),
+        certificate_entry(&ingress_certificate),
+    ]
+    .concat();
+    let ingress = Ingress::start(at, &state).await;
+
+    let mut stream = tls(at, "p.example.test", &[]).await.unwrap();
+    assert_eq!(shown(&stream), own.der);
+    stream.write_all(b"through").await.unwrap();
+    let mut through = [0u8; 7];
+    stream.read_exact(&mut through).await.unwrap();
+    assert_eq!(&through, b"through");
+
+    refused(tls(at, "f.example.test", &[]).await).await;
+    ingress.stop().await;
+}
+
+#[tokio::test]
+async fn port_80_answers_proofs_redirects_http_hosts_and_refuses_the_rest() {
+    let at = address(16);
+    let made = certificate(&["*.example.test"]);
+    let state = [
+        host("a", "a.example.test", Mode::Http, "running", 8080, ""),
+        host("t", "t.example.test", Mode::Tls, "running", 8080, ""),
+        certificate_entry(&made),
+        "[[challenges]]\ntoken = \"tok3n\"\nanswer = \"tok3n.thumbprint\"\n".to_owned(),
+    ]
+    .concat();
+    let ingress = Ingress::start(at, &state).await;
+
+    let proof = plain(at, "anything.test", "/.well-known/acme-challenge/tok3n").await;
+    assert_eq!(proof.status(), StatusCode::OK);
+    assert_eq!(proof.body(), "tok3n.thumbprint");
+    let unknown = plain(at, "a.example.test", "/.well-known/acme-challenge/other").await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+    let redirect = plain(at, "a.example.test", "/some/path?q=1").await;
+    assert_eq!(redirect.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(
+        redirect.headers()["location"],
+        "https://a.example.test/some/path?q=1"
+    );
+    assert_eq!(
+        plain(at, "t.example.test", "/").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        plain(at, "nobody.test", "/").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    ingress.stop().await;
+}
+
+#[tokio::test]
+async fn a_new_certificate_is_shown_to_new_connections_while_old_ones_stay_up() {
+    let at = address(17);
+    let first = certificate(&["a.example.test"]);
+    let second = certificate(&["a.example.test"]);
+    let port = echo_http(at, "machine").await;
+    let hosts = host("a", "a.example.test", Mode::Http, "running", port, "");
+    let ingress = Ingress::start(at, &[hosts.clone(), certificate_entry(&first)].concat()).await;
+
+    let old = tls(at, "a.example.test", &[]).await.unwrap();
+    assert_eq!(shown(&old), first.der);
+    let mut old = http(old).await;
+    assert_eq!(get(&mut old, "a.example.test", "/").await.0, StatusCode::OK);
+
+    ingress.change(&[hosts, certificate_entry(&second)].concat());
+    let started = Instant::now();
+    loop {
+        let fresh = tls(at, "a.example.test", &[]).await.unwrap();
+        if shown(&fresh) == second.der {
+            break;
+        }
+        assert!(
+            started.elapsed() < PATIENCE,
+            "the new certificate was never shown"
+        );
+        tokio::time::sleep(PAUSE).await;
+    }
+    assert_eq!(get(&mut old, "a.example.test", "/").await.0, StatusCode::OK);
+    ingress.stop().await;
+}
+
+#[tokio::test]
+async fn an_address_no_longer_held_stops_taking_connections() {
+    let at = address(18);
+    let ingress = Ingress::start(at, "").await;
+    let gone = std::fs::read_to_string(&ingress.state).unwrap().replace(
+        &format!("held = [{{ address = \"{at}\", by = \"ingress-0\" }}]"),
+        "held = []",
+    );
+    write(&ingress.state, &gone);
+    let started = Instant::now();
+    while TcpStream::connect(SocketAddr::new(at.into(), 80))
+        .await
+        .is_ok()
+    {
+        assert!(started.elapsed() < PATIENCE, "the address was never let go");
+        tokio::time::sleep(PAUSE).await;
+    }
+    ingress.stop().await;
+}
