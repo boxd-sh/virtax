@@ -1,0 +1,41 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+
+work=$(mktemp -d /var/tmp/virtax-images-grow.XXXXXX)
+mount=$work/mount
+loop=
+cleanup() {
+    if mountpoint -q "$mount"; then sudo umount "$mount"; fi
+    if [ -n "$loop" ]; then sudo /usr/sbin/losetup -d "$loop"; fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+mkdir "$mount"
+
+for from in docker.io/library/alpine:3.20 empty; do
+    disk=$work/disk
+    rm -f "$disk"
+    cargo run --quiet --package virtax-images --example disk -- "$from" "$disk" $((1 << 30))
+    loop=$(sudo /usr/sbin/losetup --find --show "$disk")
+    sudo mount "$loop" "$mount"
+    sudo touch "$mount/written-while-mounted"
+    truncate --size 20G "$disk"
+    sudo /usr/sbin/losetup --set-capacity "$loop"
+    sudo python3 -I -c '
+import fcntl, os, struct, sys
+EXT4_IOC_RESIZE_FS = 0x40086610
+mount = os.open(sys.argv[1], os.O_RDONLY)
+fcntl.ioctl(mount, EXT4_IOC_RESIZE_FS, struct.pack("Q", int(sys.argv[2]) // 4096))
+' "$mount" $((20 << 30))
+    size=$(findmnt --noheadings --bytes --output SIZE "$mount")
+    sudo umount "$mount"
+    /usr/sbin/e2fsck -f -n "$disk"
+    sudo /usr/sbin/losetup -d "$loop"
+    loop=
+    if [ "$size" -lt $((19 << 30)) ]; then
+        echo "grow: $from is $size bytes after growing, not 20 GiB" >&2
+        exit 1
+    fi
+    echo "grow: $from grew to $size bytes while mounted, and e2fsck finds it clean"
+done
