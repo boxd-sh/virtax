@@ -1,46 +1,90 @@
-use tonic::transport::{Channel, Endpoint};
-use virtax_control_api::cluster::cluster_client::ClusterClient;
-use virtax_control_api::disk::disk_client::DiskClient;
-use virtax_control_api::machine::machine_client::MachineClient;
-use virtax_control_api::network::network_client::NetworkClient;
-use virtax_control_api::point::point_client::PointClient;
+mod name;
+mod proof;
+mod route;
 
+use std::io;
+use std::net::SocketAddr;
+
+use tonic::service::interceptor::InterceptedService;
+
+pub use name::{ApiName, InvalidApiName};
+pub use proof::{Carry, InvalidProof, Proof};
+pub use route::Route;
 pub use virtax_control_api as api;
 
+pub type Link = InterceptedService<Route, Carry>;
+
 #[derive(Debug, thiserror::Error)]
-#[error("not a name the control API can be reached at: {0}")]
-pub struct Unreachable(String);
-
-#[derive(Clone)]
-pub struct Client {
-    channel: Channel,
+pub enum Unreachable {
+    #[error("{api} cannot be looked up in DNS")]
+    Lookup {
+        api: ApiName,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{api} has no addresses in DNS")]
+    NoAddresses { api: ApiName },
 }
 
-#[derive(Clone)]
-pub struct Services {
-    pub cluster: ClusterClient<Channel>,
-    pub network: NetworkClient<Channel>,
-    pub disk: DiskClient<Channel>,
-    pub machine: MachineClient<Channel>,
-    pub point: PointClient<Channel>,
+macro_rules! services {
+    ($($service:ident: $module:ident::$client_module:ident::$client:ident),+ $(,)?) => {
+        #[derive(Clone, Debug)]
+        pub struct Services {
+            $(pub $service: api::$module::$client_module::$client<Link>,)+
+            route: Route,
+        }
+
+        impl Services {
+            fn over(route: Route, carry: Carry) -> Self {
+                let link = InterceptedService::new(route.clone(), carry);
+                Self {
+                    $($service: api::$module::$client_module::$client::new(link.clone()),)+
+                    route,
+                }
+            }
+        }
+    };
 }
 
-impl Client {
-    pub fn new(api: &str) -> Result<Self, Unreachable> {
-        let uri = format!("http://{api}:{}", virtax_control_api::PORT);
-        let channel = Endpoint::from_shared(uri.clone())
-            .map_err(|_| Unreachable(uri))?
-            .connect_lazy();
-        Ok(Self { channel })
+services! {
+    cluster: cluster::cluster_client::ClusterClient,
+    network: network::network_client::NetworkClient,
+    disk: disk::disk_client::DiskClient,
+    machine: machine::machine_client::MachineClient,
+    point: point::point_client::PointClient,
+}
+
+impl Services {
+    pub fn known(&self) -> &[SocketAddr] {
+        self.route.known()
     }
 
-    pub fn reach(&self) -> Services {
-        Services {
-            cluster: ClusterClient::new(self.channel.clone()),
-            network: NetworkClient::new(self.channel.clone()),
-            disk: DiskClient::new(self.channel.clone()),
-            machine: MachineClient::new(self.channel.clone()),
-            point: PointClient::new(self.channel.clone()),
+    pub fn leading(&self) -> Option<api::cluster::Control> {
+        self.route.leading()
+    }
+}
+
+pub async fn reach(api: &ApiName, proof: Option<Proof>) -> Result<Services, Unreachable> {
+    let found = tokio::net::lookup_host((api.as_str(), api::PORT))
+        .await
+        .map_err(|source| Unreachable::Lookup {
+            api: api.clone(),
+            source,
+        })?;
+    let mut known = Vec::new();
+    for at in found {
+        if !known.contains(&at) {
+            known.push(at);
         }
     }
+    if known.is_empty() {
+        return Err(Unreachable::NoAddresses { api: api.clone() });
+    }
+    Ok(reach_addresses(known, proof))
+}
+
+#[doc(hidden)]
+pub fn reach_addresses(known: Vec<SocketAddr>, proof: Option<Proof>) -> Services {
+    let carry = Carry::new(proof);
+    Services::over(Route::follow(known, &carry), carry)
 }
