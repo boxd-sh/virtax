@@ -11,9 +11,24 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+clap_complete.workspace = true
+jiff.workspace = true
+prost.workspace = true
+prost-reflect.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+terminal_size.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+virtax-client.workspace = true
+virtax-control-api.workspace = true
 virtax-program.workspace = true
+
+[build-dependencies]
+prost.workspace = true
+protox.workspace = true
 
 [lints]
 workspace = true
