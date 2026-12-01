@@ -73,10 +73,14 @@ impl Connection {
 
     fn may_sign_in(&self, user: &str, offered: &PublicKey) -> Option<(SshKeyId, MachineId)> {
         let view = self.learned.borrow();
-        let gateway = view.gateways.iter().find(|gateway| gateway.id == self.gateway)?;
+        let gateway = view
+            .gateways
+            .iter()
+            .find(|gateway| gateway.id == self.gateway)?;
         let machine = gateway.to.clone()?;
         let key = gateway.keys.iter().find(|key| {
-            PublicKey::from_openssh(&key.key).is_ok_and(|known| known.key_data() == offered.key_data())
+            PublicKey::from_openssh(&key.key)
+                .is_ok_and(|known| known.key_data() == offered.key_data())
                 && key
                     .users
                     .as_ref()
@@ -258,9 +262,7 @@ impl russh::server::Handler for Connection {
     ) -> Result<(), Self::Error> {
         let init = self.signed()?.init.clone();
         let Some(to) = place(host_to_connect, port_to_connect) else {
-            reply
-                .reject(russh::ChannelOpenFailure::ConnectFailed)
-                .await;
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
             return Ok(());
         };
         tokio::spawn(forward::tunnel(init, to, channel, reply));

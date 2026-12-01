@@ -71,7 +71,8 @@ impl Fake {
         let mut env = exec.env.clone();
         if let Some(user) = &exec.user {
             env.entry("USER".to_owned()).or_insert_with(|| user.clone());
-            env.entry("LOGNAME".to_owned()).or_insert_with(|| user.clone());
+            env.entry("LOGNAME".to_owned())
+                .or_insert_with(|| user.clone());
         }
         let (written, out) = mpsc::channel(64);
         match exec.terminal {
@@ -147,7 +148,11 @@ impl Fake {
         Ok(out)
     }
 
-    async fn listen_tcp(self: std::sync::Arc<Self>, listener: TcpListener, arrived: mpsc::Sender<Arrived>) {
+    async fn listen_tcp(
+        self: std::sync::Arc<Self>,
+        listener: TcpListener,
+        arrived: mpsc::Sender<Arrived>,
+    ) {
         loop {
             let accepted = tokio::select! {
                 () = arrived.closed() => return,
@@ -283,7 +288,10 @@ impl Fake {
         let name = place.file_name().unwrap_or_else(|| OsStr::new("file"));
         let mut temporary_name = OsStr::new(".").to_os_string();
         temporary_name.push(name);
-        temporary_name.push(format!(".{}.writing", self.made.fetch_add(1, Ordering::Relaxed)));
+        temporary_name.push(format!(
+            ".{}.writing",
+            self.made.fetch_add(1, Ordering::Relaxed)
+        ));
         let temporary = parent.join(temporary_name);
         let written = async {
             let mut file = tokio::fs::File::create(&temporary).await?;
@@ -311,7 +319,9 @@ impl Fake {
             let _ = tokio::fs::remove_file(&temporary).await;
             return Err(FileFailed::SizeMismatch { said, arrived });
         }
-        tokio::fs::rename(&temporary, &place).await.map_err(failed)?;
+        tokio::fs::rename(&temporary, &place)
+            .await
+            .map_err(failed)?;
         self.entry(&path, &place).await
     }
 
@@ -424,7 +434,9 @@ impl Fake {
             name,
             path: path.to_vec(),
             kind,
-            target: resolved.as_ref().map(|metadata| kind_of(&metadata.file_type())),
+            target: resolved
+                .as_ref()
+                .map(|metadata| kind_of(&metadata.file_type())),
             size: shown.len(),
             mode: shown.mode() & PERMISSION_BITS,
             modified: shown.modified().unwrap_or(std::time::UNIX_EPOCH),
@@ -538,7 +550,11 @@ fn signal_name(signal: i32) -> String {
     name.to_owned()
 }
 
-async fn pump(mut from: impl AsyncRead + Unpin, to: mpsc::Sender<Written>, make: fn(Bytes) -> Written) {
+async fn pump(
+    mut from: impl AsyncRead + Unpin,
+    to: mpsc::Sender<Written>,
+    make: fn(Bytes) -> Written,
+) {
     let mut buffer = vec![0; CHUNK];
     loop {
         match from.read(&mut buffer).await {
@@ -553,7 +569,10 @@ async fn pump(mut from: impl AsyncRead + Unpin, to: mpsc::Sender<Written>, make:
     }
 }
 
-async fn wait(child: &mut Child, timeout: Option<std::time::Duration>) -> std::io::Result<ExitStatus> {
+async fn wait(
+    child: &mut Child,
+    timeout: Option<std::time::Duration>,
+) -> std::io::Result<ExitStatus> {
     match timeout {
         Some(timeout) => match tokio::time::timeout(timeout, child.wait()).await {
             Ok(status) => status,
@@ -673,4 +692,3 @@ async fn run_on_terminal(
     };
     let _ = written.send(Written::Exited(ended)).await;
 }
-

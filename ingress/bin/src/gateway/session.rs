@@ -157,11 +157,21 @@ pub async fn run(mut channel: Channel<Msg>, signed: Signed, handle: Handle) {
         }
         Asked::Scp(scp) => {
             let (mut reading, writing) = channel.split();
-            let status = scp::serve(&signed.init, scp, reading.make_reader(), writing.make_writer()).await;
+            let status = scp::serve(
+                &signed.init,
+                scp,
+                reading.make_reader(),
+                writing.make_writer(),
+            )
+            .await;
             end(&writing, Some(status)).await;
         }
         Asked::Shell => {
-            let command = vec!["/bin/sh".to_owned(), "-c".to_owned(), LOGIN_SHELL.to_owned()];
+            let command = vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                LOGIN_SHELL.to_owned(),
+            ];
             exec(channel, signed, handle, asking, command).await;
         }
         Asked::Command(command) => {
@@ -245,7 +255,9 @@ async fn exec(
             Written::Output(bytes) => writing.data_bytes(bytes).await,
             Written::Errors(bytes) => writing.extended_data_bytes(ERRORS, bytes).await,
             Written::Exited(Exited::Code(code)) => {
-                let _ = writing.exit_status(u32::from_ne_bytes(code.to_ne_bytes())).await;
+                let _ = writing
+                    .exit_status(u32::from_ne_bytes(code.to_ne_bytes()))
+                    .await;
                 break;
             }
             Written::Exited(Exited::Signal(name)) => {

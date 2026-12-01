@@ -175,24 +175,30 @@ impl Reach {
                         Signal::Term => wire::Signal::Term,
                         Signal::Kill => wire::Signal::Kill,
                         Signal::Hup => wire::Signal::Hup,
-                    } as i32),
+                    }
+                        as i32),
                     Typed::End => wire::typed::Typed::End(true),
                 };
                 let request = wire::ExecRequest {
                     typed: Some(wire::Typed { typed: Some(typed) }),
                     ..wire::ExecRequest::default()
                 };
-                if send.send(Bytes::from(request.encode_to_vec())).await.is_err() {
+                if send
+                    .send(Bytes::from(request.encode_to_vec()))
+                    .await
+                    .is_err()
+                {
                     return;
                 }
             }
         });
-        let mut answers = self.call(Method::Exec, said).await.map_err(|status| {
-            match status.code() {
-                Code::InvalidArgument => ExecFailed::NoSuchUser(user.unwrap_or_default()),
-                _ => ExecFailed::Unreachable(unreachable(&status)),
-            }
-        })?;
+        let mut answers =
+            self.call(Method::Exec, said)
+                .await
+                .map_err(|status| match status.code() {
+                    Code::InvalidArgument => ExecFailed::NoSuchUser(user.unwrap_or_default()),
+                    _ => ExecFailed::Unreachable(unreachable(&status)),
+                })?;
         let (written, out) = mpsc::channel(SAID_WAITING);
         tokio::spawn(async move {
             loop {
@@ -288,13 +294,13 @@ impl Reach {
             at: Some(place(at)),
         };
         let _ = send.send(Bytes::from(request.encode_to_vec())).await;
-        let mut answers = self
-            .call(Method::Listen, said)
-            .await
-            .map_err(|status| match status.code() {
-                Code::FailedPrecondition => ListenFailed::InUse,
-                _ => ListenFailed::Unreachable(unreachable(&status)),
-            })?;
+        let mut answers =
+            self.call(Method::Listen, said)
+                .await
+                .map_err(|status| match status.code() {
+                    Code::FailedPrecondition => ListenFailed::InUse,
+                    _ => ListenFailed::Unreachable(unreachable(&status)),
+                })?;
         let (arrived, out) = mpsc::channel(SAID_WAITING);
         tokio::spawn(async move {
             let _open = send;
@@ -370,9 +376,8 @@ impl Reach {
                             arrived,
                         });
                     }
-                    let entry = entry.ok_or_else(|| {
-                        FileFailed::Unreachable("init sent no entry".to_owned())
-                    })?;
+                    let entry = entry
+                        .ok_or_else(|| FileFailed::Unreachable("init sent no entry".to_owned()))?;
                     return Ok(Contents {
                         entry: from_wire(entry),
                         bytes: bytes.into(),
@@ -407,7 +412,11 @@ impl Reach {
                     }),
                     ..wire_files::WriteRequest::default()
                 };
-                if send.send(Bytes::from(request.encode_to_vec())).await.is_err() {
+                if send
+                    .send(Bytes::from(request.encode_to_vec()))
+                    .await
+                    .is_err()
+                {
                     return;
                 }
             }

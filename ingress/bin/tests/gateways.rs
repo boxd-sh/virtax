@@ -39,6 +39,7 @@ struct Gateways {
     running: Running,
     _directory: tempfile::TempDir,
     root: PathBuf,
+    state: PathBuf,
     address: IpAddr,
     open: u16,
     elsewhere: u16,
@@ -155,6 +156,7 @@ impl Gateways {
             running,
             _directory: directory,
             root,
+            state,
             address,
             open,
             elsewhere,
@@ -195,10 +197,18 @@ impl Gateways {
         (handle, heard)
     }
 
-    async fn sign_in(&self, port: u16, user: &str, key: &PrivateKey) -> Option<(Handle<Client>, Heard)> {
+    async fn sign_in(
+        &self,
+        port: u16,
+        user: &str,
+        key: &PrivateKey,
+    ) -> Option<(Handle<Client>, Heard)> {
         let (mut handle, heard) = self.connect(port).await;
         let signed = handle
-            .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key.clone()), None))
+            .authenticate_publickey(
+                user,
+                PrivateKeyWithHashAlg::new(Arc::new(key.clone()), None),
+            )
             .await
             .unwrap();
         signed.success().then_some((handle, heard))
@@ -453,6 +463,30 @@ async fn forwards_a_port_into_the_machine_and_one_back_out() {
     forwarded.read_exact(&mut heard_back).await.unwrap();
     assert_eq!(&heard_back, b"from inside");
 
+    drop(handle);
+    gateways.stop().await;
+}
+
+#[tokio::test]
+async fn ends_the_connection_when_the_machine_stops() {
+    let gateways = Gateways::start().await;
+    let (handle, heard) = gateways
+        .sign_in(gateways.open, "anyone", &gateways.known)
+        .await
+        .unwrap();
+    let (output, _) = run(&handle, "echo still here").await;
+    assert_eq!(output, b"still here\n");
+    let state = std::fs::read_to_string(&gateways.state).unwrap();
+    std::fs::write(
+        &gateways.state,
+        state.replacen("phase = \"running\"", "phase = \"stopped\"", 1),
+    )
+    .unwrap();
+    let told = tokio::time::timeout(Duration::from_secs(10), heard.disconnected)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(told, "the machine m1 is stopped");
     drop(handle);
     gateways.stop().await;
 }
