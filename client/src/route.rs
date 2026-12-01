@@ -13,11 +13,11 @@ use tonic::codegen::http::{Request, Response, Uri};
 use tonic::codegen::{BoxFuture, Service, StdError};
 use tonic::transport::{Channel, Endpoint};
 
+use crate::Control;
 use crate::api;
 use crate::api::cluster::cluster_client::ClusterClient;
 use crate::api::cluster::{LeadershipAnswer, LeadershipRequest};
 use crate::proof::Carry;
-use virtax_cluster::proto::Control;
 
 const CONNECT_WITHIN: Duration = Duration::from_secs(5);
 const FIRST_PAUSE: Duration = Duration::from_millis(250);

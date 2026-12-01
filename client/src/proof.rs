@@ -47,7 +47,7 @@ impl Interceptor for Carry {
         if let Some(Proof(bearer)) = &self.0 {
             request
                 .metadata_mut()
-                .insert("authorization", bearer.clone());
+                .insert(crate::api::proof::METADATA, bearer.clone());
         }
         Ok(request)
     }
