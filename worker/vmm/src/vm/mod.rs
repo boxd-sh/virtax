@@ -187,18 +187,21 @@ impl Vm {
                 .taps
                 .get(&net.name)
                 .with_context(|| format!("the net {} has no tap", net.name))?;
-            let device = virtio::net::Net::new(
-                virtio::net::mac(machine.id.as_str(), net.name.as_str()),
-                tap.as_str(),
-                usize::from(cpus),
-            )
-            .with_context(|| {
+            let address = net.address.as_str().parse().with_context(|| {
                 format!(
-                    "cannot open the tap {} for the net {}",
-                    tap.as_str(),
-                    net.name
+                    "the net {} has the address {}, which is not an IPv4 address",
+                    net.name, net.address
                 )
             })?;
+            let device =
+                virtio::net::Net::new(virtio::net::mac(address), tap.as_str(), usize::from(cpus))
+                    .with_context(|| {
+                    format!(
+                        "cannot open the tap {} for the net {}",
+                        tap.as_str(),
+                        net.name
+                    )
+                })?;
             add(
                 Label {
                     kind: saved::Kind::Net,
