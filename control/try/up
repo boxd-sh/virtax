@@ -52,6 +52,7 @@ kek = "\$(cat kek)"
 node_key = "\$(cat node-key)"
 ranges = [\${VIRTAX_CONTROL_RANGES:-}]
 default_issuer = "${VIRTAX_CONTROL_DEFAULT_ISSUER:-try}"
+\$(cat sign-in.toml 2>/dev/null || true)
 
 [[common.issuers]]
 kind = "ca"
@@ -78,6 +79,7 @@ for n in \$(seq 0 \$((count - 1))); do
     ss -ltn | grep -q "\$address:7400 " || { echo "ctl-\$n did not start; see $work/ctl-\$n.log" >&2; exit 1; }
     echo "ctl-\$n answers at \$address:7400"
 done
+[ -e sign-in.toml ] && echo "sign-in.toml on $host added the sign-in provider"
 [ -e issuers.toml ] && echo "issuers.toml on $host added its issuers; the default issuer is ${VIRTAX_CONTROL_DEFAULT_ISSUER:-try}"
 echo "the node key is in $host:$work/node-key; on $host, ./virtax-control --config ctl-0.toml key --name NAME in $work makes an API key"
 REMOTE
