@@ -114,7 +114,9 @@ fn attributes(entry: &Entry, follow: Follow) -> FileAttributes {
     let seconds = entry
         .modified
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| u32::try_from(since.as_secs()).unwrap_or(u32::MAX));
+        .map_or(0, |since| {
+            u32::try_from(since.as_secs()).unwrap_or(u32::MAX)
+        });
     FileAttributes {
         size: Some(entry.size),
         uid: Some(entry.uid),
@@ -166,9 +168,9 @@ fn must_be_regular(entry: &Entry) -> Answer<()> {
     match entry.target {
         Some(EntryType::File) => Ok(()),
         Some(EntryType::Directory) => Err(failure("this is a directory")),
-        Some(EntryType::Symlink | EntryType::Other) | None => {
-            Err(failure("only a regular file can be read or written this way"))
-        }
+        Some(EntryType::Symlink | EntryType::Other) | None => Err(failure(
+            "only a regular file can be read or written this way",
+        )),
     }
 }
 
@@ -187,7 +189,10 @@ impl Files {
     }
 
     async fn entry(&self, path: FilePath) -> Answer<Entry> {
-        self.init.stat(path).await.map_err(|failed| refused(&failed))
+        self.init
+            .stat(path)
+            .await
+            .map_err(|failed| refused(&failed))
     }
 
     async fn existing(&self, path: &FilePath) -> Answer<Option<Entry>> {
@@ -350,8 +355,9 @@ impl Handler for Files {
         data: Vec<u8>,
     ) -> Answer<Status> {
         let Opened::Writing(writing) = self.opened(&handle)? else {
-            return Err(StatusCode::PermissionDenied
-                .with_message("the handle is not open for writing"));
+            return Err(
+                StatusCode::PermissionDenied.with_message("the handle is not open for writing")
+            );
         };
         let at = match writing.placement {
             Placement::AtOffset => offset,
@@ -431,8 +437,7 @@ impl Handler for Files {
     ) -> Answer<Status> {
         if let Opened::Writing(writing) = self.opened(&handle)? {
             if let Some(size) = attrs.size {
-                let size =
-                    usize::try_from(size.min(MOST_BUFFERED)).map_err(|_| too_large())?;
+                let size = usize::try_from(size.min(MOST_BUFFERED)).map_err(|_| too_large())?;
                 writing.buffer.resize(size, 0);
                 writing.change = Change::Changed;
             }
@@ -468,12 +473,7 @@ impl Handler for Files {
                 .map_err(|failed| refused(&failed))?;
             let files = entries
                 .iter()
-                .map(|entry| {
-                    File::new(
-                        text(&entry.name),
-                        attributes(entry, Follow::Own),
-                    )
-                })
+                .map(|entry| File::new(text(&entry.name), attributes(entry, Follow::Own)))
                 .collect();
             *listing = Listing::Left(files);
         }

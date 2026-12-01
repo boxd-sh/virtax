@@ -109,11 +109,7 @@ pub fn parse(command: &str) -> Option<Scp> {
 fn in_machine(word: &str) -> FilePath {
     match word {
         "~" => b".".to_vec(),
-        _ => word
-            .strip_prefix("~/")
-            .unwrap_or(word)
-            .as_bytes()
-            .to_vec(),
+        _ => word.strip_prefix("~/").unwrap_or(word).as_bytes().to_vec(),
     }
 }
 
@@ -187,10 +183,8 @@ impl Record {
                 let mode = u32::from_str_radix(std::str::from_utf8(parts.next()?).ok()?, 8).ok()?;
                 let size: u64 = std::str::from_utf8(parts.next()?).ok()?.parse().ok()?;
                 let name = parts.next()?.to_vec();
-                let fine = !name.is_empty()
-                    && !name.contains(&b'/')
-                    && name != b"."
-                    && name != b"..";
+                let fine =
+                    !name.is_empty() && !name.contains(&b'/') && name != b"." && name != b"..";
                 if !fine {
                     return None;
                 }
@@ -447,7 +441,8 @@ where
             let mut left = size;
             let mut buffer = vec![0u8; RECEIVED_AT_ONCE];
             while left > 0 {
-                let most = usize::try_from(left.min(RECEIVED_AT_ONCE as u64)).unwrap_or(RECEIVED_AT_ONCE);
+                let most =
+                    usize::try_from(left.min(RECEIVED_AT_ONCE as u64)).unwrap_or(RECEIVED_AT_ONCE);
                 let window = buffer.get_mut(..most).ok_or(Broken)?;
                 let read = from.read(window).await?;
                 if read == 0 {
@@ -463,8 +458,10 @@ where
             }
             Ok::<(), Broken>(())
         };
-        let (written, read) =
-            tokio::join!(self.init.write(path, Some(mode), Some(size), arrive), reading);
+        let (written, read) = tokio::join!(
+            self.init.write(path, Some(mode), Some(size), arrive),
+            reading
+        );
         read?;
         Ok(written.map(|_| ()))
     }
@@ -548,7 +545,12 @@ where
         self.proceed().await.map(|_| ())
     }
 
-    async fn send_file(&mut self, path: &FilePath, entry: &Entry, times: Times) -> Result<(), Broken> {
+    async fn send_file(
+        &mut self,
+        path: &FilePath,
+        entry: &Entry,
+        times: Times,
+    ) -> Result<(), Broken> {
         if !self.send_times(entry, times).await? {
             return Ok(());
         }
@@ -575,7 +577,11 @@ where
                 },
             };
             let piece = match piece.is_empty() {
-                false => piece.slice(..usize::try_from(want).unwrap_or(piece.len()).min(piece.len())),
+                false => piece.slice(
+                    ..usize::try_from(want)
+                        .unwrap_or(piece.len())
+                        .min(piece.len()),
+                ),
                 true => {
                     trouble.get_or_insert_with(|| "the file shrank while it was read".to_owned());
                     Bytes::from(vec![0u8; usize::try_from(want).unwrap_or(0)])
@@ -636,7 +642,8 @@ mod tests {
         let (client, server) = tokio::io::duplex(1 << 16);
         let (server_reads, server_writes) = tokio::io::split(server);
         let scp = parse("scp -r -t /in").unwrap();
-        let serving = tokio::spawn(async move { serve(&init, scp, server_reads, server_writes).await });
+        let serving =
+            tokio::spawn(async move { serve(&init, scp, server_reads, server_writes).await });
 
         let (mut reads, mut writes) = tokio::io::split(client);
         let mut byte = [0u8; 1];
@@ -662,10 +669,16 @@ mod tests {
         writes.shutdown().await.unwrap();
 
         assert_eq!(serving.await.unwrap(), 0);
-        assert_eq!(std::fs::read(root.path().join("in/a.txt")).unwrap(), b"hello");
+        assert_eq!(
+            std::fs::read(root.path().join("in/a.txt")).unwrap(),
+            b"hello"
+        );
         assert_eq!(std::fs::read(root.path().join("in/sub/b")).unwrap(), b"xyz");
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(root.path().join("in/a.txt")).unwrap().permissions().mode();
+        let mode = std::fs::metadata(root.path().join("in/a.txt"))
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o600);
     }
 
@@ -678,7 +691,8 @@ mod tests {
         let (client, server) = tokio::io::duplex(1 << 16);
         let (server_reads, server_writes) = tokio::io::split(server);
         let scp = parse("scp -r -f /out /missing").unwrap();
-        let serving = tokio::spawn(async move { serve(&init, scp, server_reads, server_writes).await });
+        let serving =
+            tokio::spawn(async move { serve(&init, scp, server_reads, server_writes).await });
 
         let (mut reads, mut writes) = tokio::io::split(client);
         writes.write_all(&[0]).await.unwrap();
