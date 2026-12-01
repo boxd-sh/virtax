@@ -10,6 +10,14 @@ until=${VIRTAX_WHOLE_UNTIL:-}
 
 declare -A addresses=([worker-0]=10.20.63.20 [worker-1]=10.20.63.21)
 
+guest() {
+    local work=${VIRTAX_GUEST_LINUX:-$HOME/work/guestlinux} assets=$cache/assets
+    [ -f "$work/bzImage" ] || "$repository/guest/linux/build" "$work" >&2
+    cp "$work/bzImage" "$cache/guest-bzImage"
+    rm -rf "$assets"
+    library=$("$repository/guest/init/try/assets" "$assets" | tail -n 1)
+}
+
 from_the_control_node() {
     mkdir -p "$cache/control"
     chmod 700 "$cache/control"
@@ -24,6 +32,8 @@ from_the_control_node() {
 ship_control() {
     local host=$1
     tar -C "$cache/control" -czf - common.toml grpcurl proto | ssh "$host" "tar -C $remote/bin -xzf - && chmod 600 $remote/bin/common.toml"
+    scp -q "$cache/guest-bzImage" "$host:$remote/bin/guest-bzImage"
+    tar -C "$cache" -czf - assets | ssh "$host" "tar -C $remote/bin -xzf -"
 }
 
 api() {
@@ -60,9 +70,10 @@ worker_joined_up() {
     } >"$directory/node.toml"
     chmod 600 "$directory/node.toml"
     VIRTAX_LOG=${VIRTAX_LOG:-info} setsid "$bin/virtax-worker" --config "$directory/node.toml" \
-        --stretch "$(stretch "$node")" --held "$directory/held.json" \
+        --stretch "$(stretch "$node")" --held "$directory/held.json" --pools "$remote/run/$node/storage.toml" \
         --link "$remote/run/$node/storage/link.sock" --blocks "$remote/run/$node/storage/blocks.sock" \
-        --vmm "$bin/virtax-vmm" --vmms "$directory/vmm" --kernel "$bin/vmlinuz" --taps virtax-x \
+        --vmm "$bin/virtax-vmm" --vmms "$directory/vmm" --kernel "$bin/guest-bzImage" \
+        --assets "$bin/assets" --library "$library" --taps virtax-x \
         </dev/null >>"$directory/worker.log" 2>&1 &
     echo $! >"$directory/worker.pid"
     started+=("$directory/worker.pid")
@@ -112,9 +123,58 @@ inside() {
     say "running a command inside $machine is not served by the control node yet"
 }
 
+steps() {
+    local node=$1 disk m1 m2 point copy answer
+    disk=$(api disk FromImage "{\"image\": \"$image\", \"described\": {\"name\": \"virtax-worker-whole-root\"}}" | jq -r .id) || return 1
+    made_disks+=("$disk")
+    say "disk $disk is being made from $image"
+    answer=$(api disk Ready "{\"disk\": \"$disk\"}") || return 1
+    say "disk $disk: $(jq -c '{size, ready, failed}' <<<"$answer")"
+    [ "$(jq -r '.ready // false' <<<"$answer")" = true ] || return 1
+    m1=$(api machine Create "{\"start\": {\"oci\": {\"disk\": \"$disk\", \"size\": {\"cpus\": 2, \"memory\": $((memory_mib * mib))}, \"inside\": {\"run\": {\"command\": [\"/bin/sleep\", \"infinity\"]}}}}, \"described\": {\"name\": \"virtax-worker-whole-1\"}, \"on\": \"$node\"}" | jq -r .id) || return 1
+    made_machines+=("$m1")
+    say "machine $m1 is made on $node"
+    until_phase "$m1" PHASE_RUNNING || return 1
+    inside "$m1" 'cat /etc/alpine-release; uname -r'
+    point=$(api machine Capture "{\"machine\": \"$m1\"}" | jq -r .id) || return 1
+    made_points+=("$point")
+    api point Ready "{\"point\": \"$point\"}" >/dev/null || return 1
+    say "point $point of $m1 is ready"
+    copy=$(api point Get "{\"point\": \"$point\"}" | jq -r '.disks[] | select(.name == "boot") | .disk') || return 1
+    copy=$(api disk Copy "{\"disk\": \"$copy\"}" | jq -r .id) || return 1
+    made_disks=("$copy" "${made_disks[@]}")
+    m2=$(api machine Create "{\"start\": {\"point\": {\"point\": \"$point\", \"disk\": \"$copy\"}}, \"described\": {\"name\": \"virtax-worker-whole-2\"}, \"on\": \"$node\"}" | jq -r .id) || return 1
+    made_machines+=("$m2")
+    say "machine $m2 carries on from $point on the copy $copy"
+    until_phase "$m2" PHASE_RUNNING || return 1
+    inside "$m2" 'cat /etc/alpine-release'
+    api machine Hibernate "{\"machine\": \"$m1\"}" >/dev/null || return 1
+    until_phase "$m1" PHASE_HIBERNATED || return 1
+    api machine Wake "{\"machine\": \"$m1\"}" >/dev/null || return 1
+    until_phase "$m1" PHASE_RUNNING || return 1
+    inside "$m1" 'echo woken'
+}
+
+forget() {
+    local machine point disk
+    for machine in "${made_machines[@]}"; do
+        api machine Stop "{\"machine\": \"$machine\", \"force\": true}" >/dev/null 2>&1
+        until_phase "$machine" PHASE_STOPPED >/dev/null 2>&1
+        api machine Remove "{\"machine\": \"$machine\"}" >/dev/null && until_gone "$machine"
+    done
+    for point in "${made_points[@]}"; do
+        api point Remove "{\"point\": \"$point\"}" >/dev/null && say "point $point is removed"
+    done
+    for disk in "${made_disks[@]}"; do
+        api disk Remove "{\"disk\": \"$disk\"}" >/dev/null && say "disk $disk is removed"
+    done
+}
+
 whole() {
-    local node=$1 at=$2
-    local disk m1 m2 point copy
+    local node=$1 at=$2 failed=""
+    made_machines=()
+    made_points=()
+    made_disks=()
     . "$bin/whole.env"
     module_up
     identity "$node"
@@ -123,55 +183,26 @@ whole() {
     prepared
     if [ "$until" = joined ]; then
         say "the cluster's nodes: $(api cluster Nodes | jq -c .)"
-        sleep 25
-        say "$node as the cluster has it after 25 s: $(api cluster Node "{\"node\": \"$node\"}" | jq -c .)"
-        worker_left "$node"
-        storage_down "$node"
-        module_down
-        return
+    elif ! steps "$node"; then
+        failed=1
+        say "a step failed; removing what was made"
     fi
-    disk=$(api disk FromImage "{\"image\": \"$image\", \"described\": {\"name\": \"virtax-worker-whole-root\"}}" | jq -r .id)
-    say "disk $disk is made from $image"
-    api disk Ready "{\"disk\": \"$disk\"}" | jq -c '{id, size, ready, failed}'
-    m1=$(api machine Create "{\"start\": {\"oci\": {\"disk\": \"$disk\", \"size\": {\"cpus\": 2, \"memory\": $((memory_mib * mib))}, \"inside\": {\"run\": {\"command\": [\"/bin/sleep\", \"infinity\"]}}}}, \"described\": {\"name\": \"virtax-worker-whole-1\"}, \"on\": \"$node\"}" | jq -r .id)
-    say "machine $m1 is made"
-    until_phase "$m1" PHASE_RUNNING
-    inside "$m1" 'cat /etc/alpine-release; uname -r'
-    point=$(api machine Capture "{\"machine\": \"$m1\"}" | jq -r .id)
-    api point Ready "{\"point\": \"$point\"}" | jq -c '{id, of, ready, disks}'
-    say "point $point of $m1 is ready"
-    copy=$(api point Get "{\"point\": \"$point\"}" | jq -r '.disks[] | select(.name == "boot") | .disk')
-    copy=$(api disk Copy "{\"disk\": \"$copy\"}" | jq -r .id)
-    m2=$(api machine Create "{\"start\": {\"point\": {\"point\": \"$point\", \"disk\": \"$copy\"}}, \"described\": {\"name\": \"virtax-worker-whole-2\"}, \"on\": \"$node\"}" | jq -r .id)
-    say "machine $m2 carries on from $point on the copy $copy"
-    until_phase "$m2" PHASE_RUNNING
-    inside "$m2" 'cat /etc/alpine-release'
-    api machine Hibernate "{\"machine\": \"$m1\"}" >/dev/null
-    until_phase "$m1" PHASE_HIBERNATED
-    api machine Wake "{\"machine\": \"$m1\"}" >/dev/null
-    until_phase "$m1" PHASE_RUNNING
-    inside "$m1" 'echo woken'
-    for machine in "$m1" "$m2"; do
-        api machine Stop "{\"machine\": \"$machine\", \"force\": true}" >/dev/null
-        until_phase "$machine" PHASE_STOPPED
-        api machine Remove "{\"machine\": \"$machine\"}" >/dev/null
-        until_gone "$machine"
-    done
-    api point Remove "{\"point\": \"$point\"}" >/dev/null && say "point $point is removed"
-    for removed in "$copy" "$disk"; do
-        api disk Remove "{\"disk\": \"$removed\"}" >/dev/null && say "disk $removed is removed"
-    done
+    set +e
+    forget
     worker_left "$node"
     storage_down "$node"
     module_down
+    set -e
+    [ -z "$failed" ]
 }
 
-helpers="api worker_dir stretch worker_joined_up worker_left phase_of until_phase until_gone inside"
+helpers="api worker_dir stretch worker_joined_up worker_left phase_of until_phase until_gone inside steps forget"
 build
+guest
 from_the_control_node
 for host in "$first" $second; do
     ship "$host"
     ship_control "$host"
-    echo "control_at=$control_at image=$image until=$until" | ssh "$host" "cat >$remote/bin/whole.env"
+    echo "control_at=$control_at image=$image until=$until library=$library" | ssh "$host" "cat >$remote/bin/whole.env"
     on "$host" whole "$host" "${addresses[$host]}"
 done
