@@ -6,6 +6,7 @@ count=${2:-1}
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../.." && pwd)
 work=/var/tmp/virtax-control
+key=/var/tmp/virtax-run-key
 device=eno2.2063
 first=10
 
@@ -18,10 +19,10 @@ case "$count" in
 esac
 
 cd "$repository"
-cargo build --release --package virtax-control
+cargo build --release --package virtax-control --package virtax-console
 
 ssh "$host" "if ls $work/*.pid >/dev/null 2>&1; then echo 'control nodes are up already; run down first' >&2; exit 1; fi; mkdir -p $work"
-scp -q target/release/virtax-control "$host:$work/virtax-control"
+scp -q target/release/virtax-control target/release/virtax-console "$host:$work/"
 ssh "$host" VIRTAX_CONTROL_RANGES="'${VIRTAX_CONTROL_RANGES:-}'" bash -s -- "$count" <<REMOTE
 set -euo pipefail
 cd $work
@@ -53,6 +54,7 @@ node_key = "\$(cat node-key)"
 ranges = [\${VIRTAX_CONTROL_RANGES:-}]
 default_issuer = "${VIRTAX_CONTROL_DEFAULT_ISSUER:-try}"
 \$(cat sign-in.toml 2>/dev/null || true)
+\$(cat common.toml 2>/dev/null || true)
 
 [[common.issuers]]
 kind = "ca"
@@ -76,8 +78,25 @@ for n in \$(seq 0 \$((count - 1))); do
         ss -ltn | grep -q "\$address:7400 " && break
         sleep 0.1
     done
+    (
+        if [ -s $key ]; then export VIRTAX_CONSOLE_TRY_KEY="\$(cat $key)"; fi
+        VIRTAX_LOG=\${VIRTAX_LOG:-info} setsid nohup ./virtax-console --listen "\$address:7480" --control "\$address" >console-\$n.log 2>&1 </dev/null &
+        echo \$! >console-\$n.pid
+    )
+done
+for n in \$(seq 0 \$((count - 1))); do
+    address=10.20.63.\$(($first + n))
+    for _ in \$(seq 100); do
+        ss -ltn | grep -q "\$address:7400 " && break
+        sleep 0.1
+    done
     ss -ltn | grep -q "\$address:7400 " || { echo "ctl-\$n did not start; see $work/ctl-\$n.log" >&2; exit 1; }
     echo "ctl-\$n answers at \$address:7400"
+    for _ in \$(seq 100); do
+        ss -ltn | grep -q "\$address:7480 " && break
+        sleep 0.1
+    done
+    if ss -ltn | grep -q "\$address:7480 "; then echo "its console answers at \$address:7480"; else echo "its console did not start; see $work/console-\$n.log" >&2; fi
 done
 [ -e sign-in.toml ] && echo "sign-in.toml on $host added the sign-in provider"
 [ -e issuers.toml ] && echo "issuers.toml on $host added its issuers; the default issuer is ${VIRTAX_CONTROL_DEFAULT_ISSUER:-try}"
