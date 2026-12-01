@@ -804,6 +804,13 @@ fn memory_layer(name: &str) -> proto::StoredLayerName {
     }
 }
 
+fn point_state(layer: &proto::StoredLayerName) -> Option<&str> {
+    match layer.name.as_ref()? {
+        proto::stored_layer_name::Name::State(point) => Some(point),
+        proto::stored_layer_name::Name::Disk(_) | proto::stored_layer_name::Name::Memory(_) => None,
+    }
+}
+
 fn stored(state: &mut proto::State, layer: proto::StoredLayerName) -> &mut proto::StoredLayer {
     let at = match state
         .layers
@@ -1872,7 +1879,9 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
                 by: granted.by,
                 layer: Some(layer.clone()),
             });
-            stored(state, layer);
+            if point_state(&layer).is_none() {
+                stored(state, layer);
+            }
             match state
                 .segments
                 .iter_mut()
@@ -1887,7 +1896,19 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
             noted()
         }
         Some(Reported::Whole(layer)) => {
-            stored(state, layer.clone()).whole = true;
+            match point_state(&layer) {
+                Some(point)
+                    if !state.taken.iter().any(|taken| taken.point == point)
+                        && !state.points.iter().any(|known| known.id == point) =>
+                {
+                    return Err(model::NoSuchPoint {
+                        point: String::from(point),
+                    }
+                    .into());
+                }
+                Some(_) => {}
+                None => stored(state, layer.clone()).whole = true,
+            }
             for segment in &mut state.segments {
                 if let Some(proto::segment::Use::Held(held)) = &segment.r#use
                     && held.layer.as_ref() == Some(&layer)
@@ -1897,8 +1918,13 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
                     }));
                 }
             }
-            settle_points(state);
-            noted()
+            match point_state(&layer) {
+                Some(point) => kept(state, String::from(point)),
+                None => {
+                    settle_points(state);
+                    noted()
+                }
+            }
         }
         Some(Reported::Frozen(frozen)) => {
             given(&frozen.live, "the volume's new live layer")?;
@@ -1930,20 +1956,7 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
             }
             noted()
         }
-        Some(Reported::Kept(point)) => {
-            let taken = state.taken.iter_mut().find(|taken| taken.point == point);
-            let known = state.points.iter().any(|known| known.id == point);
-            match taken {
-                Some(taken) => taken.kept = true,
-                None if known => {}
-                None => return Err(model::NoSuchPoint { point }.into()),
-            }
-            if let Some(known) = state.points.iter_mut().find(|known| known.id == point) {
-                known.ready = true;
-            }
-            settle_points(state);
-            noted()
-        }
+        Some(Reported::Kept(point)) => kept(state, point),
         Some(Reported::Ready(ready)) => {
             let at = disk_at(state, &ready.disk)?;
             state.making.retain(|making| making.disk != ready.disk);
@@ -1975,6 +1988,21 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
     }
 }
 
+fn kept(state: &mut proto::State, point: String) -> Applied {
+    let taken = state.taken.iter_mut().find(|taken| taken.point == point);
+    let known = state.points.iter().any(|known| known.id == point);
+    match taken {
+        Some(taken) => taken.kept = true,
+        None if known => {}
+        None => return Err(model::NoSuchPoint { point }.into()),
+    }
+    if let Some(known) = state.points.iter_mut().find(|known| known.id == point) {
+        known.ready = true;
+    }
+    settle_points(state);
+    noted()
+}
+
 fn settle_points(state: &mut proto::State) {
     let whole: HashSet<String> = state
         .layers
@@ -1982,7 +2010,9 @@ fn settle_points(state: &mut proto::State) {
         .filter(|layer| layer.whole)
         .filter_map(|layer| match layer.layer.as_ref()?.name.as_ref()? {
             proto::stored_layer_name::Name::Memory(name) => Some(name.clone()),
-            proto::stored_layer_name::Name::Disk(_) => None,
+            proto::stored_layer_name::Name::Disk(_) | proto::stored_layer_name::Name::State(_) => {
+                None
+            }
         })
         .collect();
     for taken in &state.taken {
@@ -2424,6 +2454,41 @@ mod tests {
             })),
         ));
         assert!(state.points[0].ready);
+        let p1 = proto::StoredLayerName {
+            name: Some(proto::stored_layer_name::Name::State(String::from("p1"))),
+        };
+        done::<proto::Noted>(apply(
+            &mut state,
+            change(Change::Reported(proto::Reported {
+                reported: Some(Reported::Granted(proto::reported::Granted {
+                    granted: Some(proto::Segment {
+                        on: String::from("pool-a"),
+                        at: 0,
+                        r#use: None,
+                    }),
+                    to: Some(p1.clone()),
+                    by: String::from("worker-0"),
+                })),
+            })),
+        ));
+        done::<proto::Noted>(apply(
+            &mut state,
+            change(Change::Reported(proto::Reported {
+                reported: Some(Reported::Whole(p1.clone())),
+            })),
+        ));
+        assert_eq!(
+            state.segments[0].r#use,
+            Some(proto::segment::Use::Sealed(proto::segment::Sealed {
+                layer: Some(p1.clone()),
+            }))
+        );
+        assert!(
+            state
+                .layers
+                .iter()
+                .all(|layer| layer.layer.as_ref() != Some(&p1))
+        );
         done::<proto::Removed>(apply(
             &mut state,
             change(Change::RemovePoint(proto::RemovePoint {

@@ -6,6 +6,7 @@ message StoredLayerName {
   oneof name {
     string disk = 1;
     string memory = 2;
+    string state = 3;
   }
 }
 
