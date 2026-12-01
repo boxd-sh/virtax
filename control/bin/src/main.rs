@@ -30,6 +30,7 @@ mod limits;
 mod machine;
 mod network;
 mod operator;
+mod own;
 mod point;
 mod port;
 mod range;
@@ -112,6 +113,7 @@ async fn run(config: PathBuf) -> anyhow::Result<()> {
     tokio::spawn(health::check(api.clone(), stop.clone()));
     tokio::spawn(issue::obtain(api.clone(), stop.clone()));
     tokio::spawn(delegation::watch(api.clone(), stop.clone()));
+    tokio::spawn(own::keep(api.clone(), stop.clone()));
     tokio::try_join!(
         virtax_program::serve_tcp(
             Server::builder()

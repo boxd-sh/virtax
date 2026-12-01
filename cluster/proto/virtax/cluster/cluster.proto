@@ -140,6 +140,7 @@ message Change {
     UnsetRecord unset_record = 82;
     RemoveZone remove_zone = 83;
     ZoneDelegated zone_delegated = 96;
+    SetOwnNames set_own_names = 97;
     GivenCertificate given_certificate = 84;
     IssueCertificate issue_certificate = 85;
     UpdateCertificate update_certificate = 86;

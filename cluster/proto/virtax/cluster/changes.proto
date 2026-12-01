@@ -520,6 +520,15 @@ message ZoneDelegated {
   bool delegated = 2;
 }
 
+message SetOwnNames {
+  message Named {
+    OwnName name = 1;
+    IssuerChosen issuer = 2;
+  }
+  repeated Named names = 1;
+  google.protobuf.Timestamp made = 2;
+}
+
 message UpdateZone {
   string zone = 1;
   virtax.machine.Described described = 2;

@@ -204,6 +204,8 @@ pub struct Common {
     pub node_key: Option<NodeKey>,
     #[serde(default)]
     pub name_servers: Vec<String>,
+    pub api: Option<OwnName>,
+    pub console: Option<OwnName>,
     #[serde(default)]
     pub host_services: Vec<HostService>,
     #[serde(default)]
@@ -222,6 +224,15 @@ pub struct Common {
 
 fn thirty_days() -> Seconds {
     Seconds(30 * 24 * 60 * 60)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnName {
+    pub hostname: String,
+    pub issuer: Option<IssuerName>,
+    #[serde(default)]
+    pub from: Vec<String>,
 }
 
 fn thirty_seconds() -> Seconds {

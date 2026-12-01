@@ -491,6 +491,7 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
         Change::UnsetRecord(change) => public::unset_record(state, change),
         Change::RemoveZone(change) => public::remove_zone(state, change),
         Change::ZoneDelegated(change) => public::zone_delegated(state, change),
+        Change::SetOwnNames(change) => public::set_own_names(state, change),
         Change::GivenCertificate(change) => public::given_certificate(state, change),
         Change::IssueCertificate(change) => public::issue_certificate(state, change),
         Change::UpdateCertificate(change) => public::update_certificate(state, change),

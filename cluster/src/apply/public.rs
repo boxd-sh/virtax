@@ -646,6 +646,116 @@ pub(super) fn zone_delegated(state: &mut proto::State, change: proto::ZoneDelega
     Ok(Answer::of(&state.zones[at]))
 }
 
+fn refresh_own_names(state: &mut proto::State, before: &[proto::OwnName]) {
+    let addresses = host_addresses(state);
+    for old in before {
+        for zone in &mut state.zones {
+            zone.records.retain(|record| {
+                record.name != old.hostname
+                    || record.by() != By::Cluster
+                    || !matches!(
+                        record.kind(),
+                        proto::RecordKind::A | proto::RecordKind::Aaaa
+                    )
+            });
+        }
+    }
+    let names: Vec<String> = state
+        .own_names
+        .iter()
+        .map(|own| own.hostname.clone())
+        .collect();
+    for name in names {
+        let Some(zone) = state
+            .zones
+            .iter_mut()
+            .find(|zone| under(&name, &zone.domain))
+        else {
+            continue;
+        };
+        let records = address_records(&name, &addresses);
+        zone.records.retain(|record| {
+            record.name != name || !records.iter().any(|ours| ours.kind == record.kind)
+        });
+        zone.records.extend(records);
+    }
+}
+
+pub(super) fn set_own_names(state: &mut proto::State, change: proto::SetOwnNames) -> Applied {
+    let mut names = Vec::with_capacity(change.names.len());
+    let mut new: Vec<proto::KeptCertificate> = Vec::new();
+    for named in change.names {
+        let (Some(mut name), Some(issuer)) = (named.name, named.issuer) else {
+            return Err(malformed("each own name and the issuer chosen for it"));
+        };
+        name.hostname = host_name(&name.hostname)?;
+        if name.hostname.starts_with("*.") {
+            return Err(malformed("an own name without a wildcard"));
+        }
+        if names
+            .iter()
+            .any(|known: &proto::OwnName| known.hostname == name.hostname)
+            || state
+                .hosts
+                .iter()
+                .any(|host| host.hostname == name.hostname)
+        {
+            return Err(proto::HostNameTaken {
+                hostname: name.hostname,
+            }
+            .into());
+        }
+        from_blocks(Some(model::AddressBlocks {
+            blocks: name.from.clone(),
+        }))?;
+        match certificates(state).find(|known| known.id == name.certificate) {
+            Some(known) if known.hostnames == [name.hostname.clone()] => {}
+            Some(_) => return Err(malformed("a certificate of the own name's alone")),
+            None => {
+                fresh(state, &name.certificate)?;
+                let hostnames = vec![name.hostname.clone()];
+                provable(state, &hostnames, &issuer)?;
+                new.push(proto::KeptCertificate {
+                    certificate: Some(pending(
+                        name.certificate.clone(),
+                        change.made,
+                        hostnames,
+                        &issuer,
+                    )),
+                    ..Default::default()
+                });
+            }
+        }
+        names.push(name);
+    }
+    let before = std::mem::replace(&mut state.own_names, names);
+    state.certificates.extend(new);
+    let kept: Vec<String> = state
+        .own_names
+        .iter()
+        .map(|own| own.certificate.clone())
+        .collect();
+    let dropped: Vec<String> = before
+        .iter()
+        .map(|own| own.certificate.clone())
+        .filter(|certificate| !kept.contains(certificate))
+        .filter(|certificate| {
+            !state
+                .hosts
+                .iter()
+                .any(|host| host.certificate.as_deref() == Some(certificate.as_str()))
+        })
+        .collect();
+    state.certificates.retain(|known| {
+        known
+            .certificate
+            .as_ref()
+            .is_none_or(|certificate| !dropped.contains(&certificate.id))
+    });
+    refresh_own_names(state, &before);
+    Ok(Answer::of(&proto::Noted {}))
+}
+
 pub(super) fn update_zone(state: &mut proto::State, change: proto::UpdateZone) -> Applied {
     let at = zone_at(state, &change.zone)?;
     update(&mut state.zones[at], change.described)
@@ -972,6 +1082,7 @@ fn address_records(name: &str, addresses: &[IpAddr]) -> Vec<proto::DnsRecord> {
 }
 
 pub(super) fn refresh_hosts(state: &mut proto::State) {
+    refresh_own_names(state, &[]);
     let addresses = host_addresses(state);
     let hosts: Vec<(String, Option<String>)> = state
         .hosts
@@ -1014,7 +1125,9 @@ pub(super) fn create_host(state: &mut proto::State, change: proto::CreateHost) -
     within_limits(&by)?;
     fresh(state, &change.id)?;
     let hostname = host_name(&change.hostname)?;
-    if state.hosts.iter().any(|host| host.hostname == hostname) {
+    if state.hosts.iter().any(|host| host.hostname == hostname)
+        || state.own_names.iter().any(|own| own.hostname == hostname)
+    {
         return Err(proto::HostNameTaken { hostname }.into());
     }
     host_target(state, change.to.as_ref())?;
@@ -1240,6 +1353,10 @@ pub(super) fn remove_certificate(
         .hosts
         .iter()
         .any(|host| host.certificate.as_deref() == Some(change.certificate.as_str()))
+        || state
+            .own_names
+            .iter()
+            .any(|own| own.certificate == change.certificate)
     {
         return Err(proto::CertificateInUse {
             certificate: change.certificate,
@@ -1990,5 +2107,87 @@ mod tests {
         ));
         assert_eq!(state.accounts.len(), 1);
         assert_eq!(state.accounts[0].credentials, [4]);
+    }
+
+    fn own(
+        program: proto::own_name::Program,
+        hostname: &str,
+        certificate: &str,
+    ) -> proto::set_own_names::Named {
+        let mut name = proto::OwnName {
+            program: 0,
+            hostname: String::from(hostname),
+            certificate: String::from(certificate),
+            from: vec![String::from("127.0.0.1/32")],
+        };
+        name.set_program(program);
+        proto::set_own_names::Named {
+            name: Some(name),
+            issuer: Some(proto::IssuerChosen {
+                name: String::from("le"),
+                proof: proto::Proof::Dns01 as i32,
+            }),
+        }
+    }
+
+    #[test]
+    fn the_clusters_own_names_get_certificates_and_records_and_no_host_takes_them() {
+        use proto::own_name::Program;
+        let mut state = cluster();
+        done::<proto::Zone>(run(&mut state, zone("z-1", "example.com")));
+        let set = |names| Change::SetOwnNames(proto::SetOwnNames { names, made: None });
+        done::<proto::Noted>(run(
+            &mut state,
+            set(vec![
+                own(Program::Api, "API.example.com.", "c-api"),
+                own(Program::Console, "app.example.com", "c-app"),
+            ]),
+        ));
+        assert_eq!(state.own_names[0].hostname, "api.example.com");
+        assert!(state.hosts.is_empty());
+        let pending: Vec<&str> = certificates(&state)
+            .filter(|known| known.state() == proto::certificate::State::Pending)
+            .map(|known| known.id.as_str())
+            .collect();
+        assert_eq!(pending, ["c-api", "c-app"]);
+        let records = |state: &proto::State, name: &str| {
+            state.zones[0]
+                .records
+                .iter()
+                .filter(|record| record.name == name && record.by() == By::Cluster)
+                .count()
+        };
+        assert_eq!(records(&state, "api.example.com"), 1);
+        assert_eq!(records(&state, "app.example.com"), 1);
+        let taken = refused(run(
+            &mut state,
+            host("h-1", "app.example.com", issued("c-9", proto::Proof::Dns01)),
+        ));
+        assert_eq!(taken.detail_type, "virtax.cluster.HostNameTaken");
+        let shown = refused(run(
+            &mut state,
+            Change::RemoveCertificate(proto::RemoveCertificate {
+                certificate: String::from("c-api"),
+            }),
+        ));
+        assert_eq!(shown.detail_type, "virtax.cluster.CertificateInUse");
+        let outside = refused(run(
+            &mut state,
+            set(vec![own(Program::Api, "api.example.org", "c-org")]),
+        ));
+        assert_eq!(outside.detail_type, "virtax.cluster.OutsideZones");
+
+        done::<proto::Noted>(run(
+            &mut state,
+            set(vec![own(Program::Api, "api.example.com", "c-api")]),
+        ));
+        assert_eq!(state.own_names.len(), 1);
+        assert_eq!(records(&state, "app.example.com"), 0);
+        assert_eq!(records(&state, "api.example.com"), 1);
+        assert!(certificates(&state).all(|known| known.id != "c-app"));
+        done::<proto::Host>(run(
+            &mut state,
+            host("h-1", "app.example.com", issued("c-9", proto::Proof::Dns01)),
+        ));
     }
 }
