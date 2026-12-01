@@ -1,0 +1,458 @@
+#![allow(clippy::unwrap_used)]
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use russh::client::{self, Handle};
+use russh::keys::ssh_key::LineEnding;
+use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
+use russh::keys::{PrivateKey, PrivateKeyWithHashAlg};
+use russh::{ChannelMsg, Disconnect};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
+use virtax_program::testing::{Running, loopback};
+
+fn key(seed: u8) -> PrivateKey {
+    PrivateKey::new(
+        KeypairData::Ed25519(Ed25519Keypair::from_seed(&[seed; 32])),
+        "",
+    )
+    .unwrap()
+}
+
+fn public(key: &PrivateKey) -> String {
+    key.public_key().to_openssh().unwrap()
+}
+
+fn free_port(address: IpAddr) -> u16 {
+    std::net::TcpListener::bind(SocketAddr::new(address, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+struct Gateways {
+    running: Running,
+    _directory: tempfile::TempDir,
+    root: PathBuf,
+    address: IpAddr,
+    open: u16,
+    elsewhere: u16,
+    asleep: u16,
+    nowhere: u16,
+    host: PrivateKey,
+    known: PrivateKey,
+    only_ops: PrivateKey,
+}
+
+impl Gateways {
+    async fn start() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("inside");
+        std::fs::create_dir(&root).unwrap();
+        let address = IpAddr::V4(loopback());
+        let [open, elsewhere, asleep, nowhere] = [(); 4].map(|()| free_port(address));
+        let host = key(1);
+        let known = key(2);
+        let only_ops = key(3);
+        let host_key = host.to_openssh(LineEnding::LF).unwrap().to_string();
+        let config = directory.path().join("ingress.toml");
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+                [common]
+                controls = [{{ name = "ctl-0", at = "127.0.0.1" }}]
+                kek = "kek"
+                node_key = "node key"
+
+                [own]
+                name = "ingress-0"
+                at = "{address}"
+                listen = "{address}"
+                addresses = []
+                "#
+            ),
+        )
+        .unwrap();
+        let keys = format!(
+            r#"[{{ id = "known", key = "{}" }}, {{ id = "ops", key = "{}", users = ["ops"] }}]"#,
+            public(&known),
+            public(&only_ops)
+        );
+        let state = directory.path().join("state.toml");
+        std::fs::write(
+            &state,
+            format!(
+                r#"
+                [[ranges]]
+                name = "ports"
+                use = "ports"
+                blocks = ["{address}/32"]
+                held = [{{ address = "{address}", by = "ingress-0" }}]
+
+                [[machines]]
+                id = "m1"
+                on = "worker-0"
+                phase = "running"
+
+                [[machines]]
+                id = "m2"
+                on = "worker-0"
+                phase = "hibernated"
+
+                [[gateways]]
+                id = "open"
+                address = "{address}"
+                port = {open}
+                to = "m1"
+                host-key = """{host_key}"""
+                keys = {keys}
+
+                [[gateways]]
+                id = "elsewhere"
+                address = "{address}"
+                port = {elsewhere}
+                to = "m1"
+                from = ["192.0.2.0/24"]
+                host-key = """{host_key}"""
+                keys = {keys}
+
+                [[gateways]]
+                id = "asleep"
+                address = "{address}"
+                port = {asleep}
+                to = "m2"
+                host-key = """{host_key}"""
+                keys = {keys}
+
+                [[gateways]]
+                id = "nowhere"
+                address = "{address}"
+                port = {nowhere}
+                host-key = """{host_key}"""
+                keys = {keys}
+                "#
+            ),
+        )
+        .unwrap();
+        let running = Running::start(
+            env!("CARGO_BIN_EXE_virtax-ingress"),
+            &[
+                "--config",
+                config.to_str().unwrap(),
+                "--state",
+                state.to_str().unwrap(),
+                "--fake-init",
+                root.to_str().unwrap(),
+            ],
+        );
+        let gateways = Self {
+            running,
+            _directory: directory,
+            root,
+            address,
+            open,
+            elsewhere,
+            asleep,
+            nowhere,
+            host,
+            known,
+            only_ops,
+        };
+        for port in [open, elsewhere, asleep, nowhere] {
+            gateways.answering(port).await;
+        }
+        gateways
+    }
+
+    async fn answering(&self, port: u16) {
+        for _ in 0..100 {
+            if TcpStream::connect(SocketAddr::new(self.address, port))
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("nothing answers on port {port}");
+    }
+
+    async fn connect(&self, port: u16) -> (Handle<Client>, Heard) {
+        let (client, heard) = Client::new(self.host.public_key().clone());
+        let handle = client::connect(
+            Arc::new(client::Config::default()),
+            SocketAddr::new(self.address, port),
+            client,
+        )
+        .await
+        .unwrap();
+        (handle, heard)
+    }
+
+    async fn sign_in(&self, port: u16, user: &str, key: &PrivateKey) -> Option<(Handle<Client>, Heard)> {
+        let (mut handle, heard) = self.connect(port).await;
+        let signed = handle
+            .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key.clone()), None))
+            .await
+            .unwrap();
+        signed.success().then_some((handle, heard))
+    }
+
+    async fn stop(self) {
+        assert!(self.running.stop().await.success());
+    }
+}
+
+struct Heard {
+    disconnected: oneshot::Receiver<String>,
+    forwarded: mpsc::Receiver<russh::Channel<client::Msg>>,
+}
+
+struct Client {
+    host: russh::keys::PublicKey,
+    disconnected: Option<oneshot::Sender<String>>,
+    forwarded: mpsc::Sender<russh::Channel<client::Msg>>,
+}
+
+impl Client {
+    fn new(host: russh::keys::PublicKey) -> (Self, Heard) {
+        let (told, disconnected) = oneshot::channel();
+        let (forward, forwarded) = mpsc::channel(4);
+        (
+            Self {
+                host,
+                disconnected: Some(told),
+                forwarded: forward,
+            },
+            Heard {
+                disconnected,
+                forwarded,
+            },
+        )
+    }
+}
+
+impl client::Handler for Client {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        key: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        Ok(match key {
+            russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } => {
+                key.key_data() == self.host.key_data()
+            }
+            russh::keys::PublicKeyOrCertificate::Certificate(_) => false,
+        })
+    }
+
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        if let client::DisconnectReason::ReceivedDisconnect(info) = reason
+            && let Some(told) = self.disconnected.take()
+        {
+            let _ = told.send(info.message);
+        }
+        Ok(())
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _connected_address: &str,
+        _connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        let _ = self.forwarded.send(channel).await;
+        Ok(())
+    }
+}
+
+async fn run(handle: &Handle<Client>, command: &str) -> (Vec<u8>, Option<u32>) {
+    let mut channel = handle.channel_open_session().await.unwrap();
+    channel.exec(true, command).await.unwrap();
+    let mut output = Vec::new();
+    let mut status = None;
+    while let Some(message) = channel.wait().await {
+        match message {
+            ChannelMsg::Data { data } => output.extend_from_slice(&data),
+            ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    (output, status)
+}
+
+#[tokio::test]
+async fn signs_in_with_a_key_and_runs_a_command_with_its_exit_status() {
+    let gateways = Gateways::start().await;
+    let (handle, _heard) = gateways
+        .sign_in(gateways.open, "anyone", &gateways.known)
+        .await
+        .unwrap();
+    let (output, status) = run(&handle, "echo hi; exit 3").await;
+    assert_eq!(output, b"hi\n");
+    assert_eq!(status, Some(3));
+    let (output, status) = run(&handle, "printf %s \"$USER\"").await;
+    assert_eq!(output, b"anyone");
+    assert_eq!(status, Some(0));
+    drop(handle);
+    gateways.stop().await;
+}
+
+#[tokio::test]
+async fn refuses_unknown_keys_users_a_key_may_not_be_and_a_gateway_with_no_machine() {
+    let gateways = Gateways::start().await;
+    assert!(
+        gateways
+            .sign_in(gateways.open, "anyone", &key(9))
+            .await
+            .is_none()
+    );
+    assert!(
+        gateways
+            .sign_in(gateways.open, "root", &gateways.only_ops)
+            .await
+            .is_none()
+    );
+    assert!(
+        gateways
+            .sign_in(gateways.open, "ops", &gateways.only_ops)
+            .await
+            .is_some()
+    );
+    assert!(
+        gateways
+            .sign_in(gateways.nowhere, "anyone", &gateways.known)
+            .await
+            .is_none()
+    );
+    gateways.stop().await;
+}
+
+#[tokio::test]
+async fn does_not_answer_a_client_from_elsewhere() {
+    let gateways = Gateways::start().await;
+    let mut socket = TcpStream::connect(SocketAddr::new(gateways.address, gateways.elsewhere))
+        .await
+        .unwrap();
+    let mut said = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), socket.read_to_end(&mut said)).await;
+    assert!(matches!(read, Ok(Ok(0)) | Ok(Err(_))), "{read:?}");
+    assert!(said.is_empty());
+    gateways.stop().await;
+}
+
+#[tokio::test]
+async fn tells_the_client_its_machine_is_not_running() {
+    let gateways = Gateways::start().await;
+    let (mut handle, heard) = gateways.connect(gateways.asleep).await;
+    let _ = handle
+        .authenticate_publickey(
+            "anyone",
+            PrivateKeyWithHashAlg::new(Arc::new(gateways.known.clone()), None),
+        )
+        .await;
+    let told = tokio::time::timeout(Duration::from_secs(5), heard.disconnected)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(told, "the machine m2 is hibernated");
+    let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
+    gateways.stop().await;
+}
+
+#[tokio::test]
+async fn puts_and_gets_a_file_with_sftp() {
+    let gateways = Gateways::start().await;
+    let (handle, _heard) = gateways
+        .sign_in(gateways.open, "anyone", &gateways.known)
+        .await
+        .unwrap();
+    let channel = handle.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
+        .await
+        .unwrap();
+    let mut file = sftp.create("/notes/hello.txt").await.unwrap();
+    file.write_all(b"hello from outside").await.unwrap();
+    file.shutdown().await.unwrap();
+    drop(file);
+    assert_eq!(
+        std::fs::read(gateways.root.join("notes/hello.txt")).unwrap(),
+        b"hello from outside"
+    );
+    std::fs::write(gateways.root.join("inside.txt"), b"made inside").unwrap();
+    let mut file = sftp.open("/inside.txt").await.unwrap();
+    let mut read = Vec::new();
+    file.read_to_end(&mut read).await.unwrap();
+    assert_eq!(read, b"made inside");
+    drop(file);
+    drop(sftp);
+    drop(handle);
+    gateways.stop().await;
+}
+
+#[tokio::test]
+async fn forwards_a_port_into_the_machine_and_one_back_out() {
+    let gateways = Gateways::start().await;
+    let (handle, mut heard) = gateways
+        .sign_in(gateways.open, "anyone", &gateways.known)
+        .await
+        .unwrap();
+
+    let inside = TcpListener::bind(SocketAddr::new(gateways.address, 0))
+        .await
+        .unwrap();
+    let at = inside.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = inside.accept().await.unwrap();
+        let mut asked = [0; 4];
+        socket.read_exact(&mut asked).await.unwrap();
+        socket.write_all(b"pong").await.unwrap();
+    });
+    let channel = handle
+        .channel_open_direct_tcpip(at.ip().to_string(), u32::from(at.port()), "127.0.0.1", 1)
+        .await
+        .unwrap();
+    let mut stream = channel.into_stream();
+    stream.write_all(b"ping").await.unwrap();
+    let mut answer = [0; 4];
+    stream.read_exact(&mut answer).await.unwrap();
+    assert_eq!(&answer, b"pong");
+
+    let back = free_port(gateways.address);
+    handle
+        .tcpip_forward(gateways.address.to_string(), u32::from(back))
+        .await
+        .unwrap();
+    let mut made = TcpStream::connect(SocketAddr::new(gateways.address, back))
+        .await
+        .unwrap();
+    made.write_all(b"from inside").await.unwrap();
+    let forwarded = tokio::time::timeout(Duration::from_secs(5), heard.forwarded.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut forwarded = forwarded.into_stream();
+    let mut heard_back = [0; 11];
+    forwarded.read_exact(&mut heard_back).await.unwrap();
+    assert_eq!(&heard_back, b"from inside");
+
+    drop(handle);
+    gateways.stop().await;
+}

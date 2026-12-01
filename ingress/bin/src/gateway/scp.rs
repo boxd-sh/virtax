@@ -1,0 +1,708 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::time::UNIX_EPOCH;
+
+use bytes::Bytes;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+
+use super::inside::{Entry, EntryType, FileFailed, FilePath, Init};
+
+const PIECE: u64 = 1 << 20;
+const RECEIVED_AT_ONCE: usize = 64 * 1024;
+const LONGEST_RECORD: u64 = 64 * 1024;
+const PERMISSION_BITS: u32 = 0o7777;
+const READY: u8 = 0;
+const WARNING: u8 = 1;
+const FATAL: u8 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recursive {
+    No,
+    Yes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Times {
+    Dropped,
+    Kept,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Any,
+    Directory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scp {
+    To {
+        target: FilePath,
+        recursive: Recursive,
+        must_be: Target,
+    },
+    From {
+        paths: Vec<FilePath>,
+        recursive: Recursive,
+        times: Times,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    To,
+    From,
+}
+
+pub fn parse(command: &str) -> Option<Scp> {
+    let words = shell_words(command)?;
+    let (program, rest) = words.split_first()?;
+    let name = program.rsplit('/').next()?;
+    if name != "scp" {
+        return None;
+    }
+    let mut direction = None;
+    let mut recursive = Recursive::No;
+    let mut times = Times::Dropped;
+    let mut must_be = Target::Any;
+    let mut paths = Vec::new();
+    let mut words = rest.iter();
+    while let Some(word) = words.next() {
+        match word.strip_prefix('-') {
+            Some("-") => {
+                paths.extend(words.by_ref().map(|path| in_machine(path)));
+            }
+            Some(flags) if !flags.is_empty() => {
+                for flag in flags.chars() {
+                    match flag {
+                        't' => direction = Some(Direction::To),
+                        'f' => direction = Some(Direction::From),
+                        'r' => recursive = Recursive::Yes,
+                        'p' => times = Times::Kept,
+                        'd' => must_be = Target::Directory,
+                        'v' => {}
+                        _ => return None,
+                    }
+                }
+            }
+            _ => paths.push(in_machine(word)),
+        }
+    }
+    match direction? {
+        Direction::To => {
+            let [target] = <[FilePath; 1]>::try_from(paths).ok()?;
+            Some(Scp::To {
+                target,
+                recursive,
+                must_be,
+            })
+        }
+        Direction::From if paths.is_empty() => None,
+        Direction::From => Some(Scp::From {
+            paths,
+            recursive,
+            times,
+        }),
+    }
+}
+
+fn in_machine(word: &str) -> FilePath {
+    match word {
+        "~" => b".".to_vec(),
+        _ => word
+            .strip_prefix("~/")
+            .unwrap_or(word)
+            .as_bytes()
+            .to_vec(),
+    }
+}
+
+fn shell_words(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = command.chars();
+    while let Some(next) = chars.next() {
+        match next {
+            ' ' | '\t' | '\n' => words.extend(word.take()),
+            '\'' => {
+                let quoted = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        other => quoted.push(other),
+                    }
+                }
+            }
+            '"' => {
+                let quoted = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => match chars.next()? {
+                            escaped @ ('"' | '\\' | '$' | '`') => quoted.push(escaped),
+                            '\n' => {}
+                            other => {
+                                quoted.push('\\');
+                                quoted.push(other);
+                            }
+                        },
+                        '$' | '`' => return None,
+                        other => quoted.push(other),
+                    }
+                }
+            }
+            '\\' => match chars.next()? {
+                '\n' => {}
+                escaped => word.get_or_insert_with(String::new).push(escaped),
+            },
+            ';' | '|' | '&' | '<' | '>' | '(' | ')' | '$' | '`' | '*' | '?' | '[' | '{' => {
+                return None;
+            }
+            other => word.get_or_insert_with(String::new).push(other),
+        }
+    }
+    words.extend(word);
+    Some(words)
+}
+
+enum Record {
+    Time,
+    File { mode: u32, size: u64, name: Vec<u8> },
+    Directory { mode: u32, name: Vec<u8> },
+    End,
+    Warning,
+    Fatal,
+}
+
+impl Record {
+    fn parse(line: &[u8]) -> Option<Self> {
+        let (&kind, rest) = line.split_first()?;
+        match kind {
+            b'T' => Some(Self::Time),
+            b'E' => Some(Self::End),
+            WARNING => Some(Self::Warning),
+            FATAL => Some(Self::Fatal),
+            b'C' | b'D' => {
+                let mut parts = rest.splitn(3, |byte| *byte == b' ');
+                let mode = u32::from_str_radix(std::str::from_utf8(parts.next()?).ok()?, 8).ok()?;
+                let size: u64 = std::str::from_utf8(parts.next()?).ok()?.parse().ok()?;
+                let name = parts.next()?.to_vec();
+                let fine = !name.is_empty()
+                    && !name.contains(&b'/')
+                    && name != b"."
+                    && name != b"..";
+                if !fine {
+                    return None;
+                }
+                let mode = mode & PERMISSION_BITS;
+                match kind {
+                    b'C' => Some(Self::File { mode, size, name }),
+                    _ => Some(Self::Directory { mode, name }),
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+enum Ack {
+    Ready,
+    Warning,
+    Fatal,
+}
+
+#[derive(Debug)]
+struct Broken;
+
+impl From<std::io::Error> for Broken {
+    fn from(_: std::io::Error) -> Self {
+        Self
+    }
+}
+
+struct Run<'a, R, W> {
+    init: &'a Init,
+    from: BufReader<R>,
+    to: W,
+    failed: u32,
+}
+
+fn join(directory: &[u8], name: &[u8]) -> FilePath {
+    let mut path = directory.to_vec();
+    if path.last() != Some(&b'/') {
+        path.push(b'/');
+    }
+    path.extend_from_slice(name);
+    path
+}
+
+fn shown(path: &[u8]) -> String {
+    String::from_utf8_lossy(path).into_owned()
+}
+
+fn seconds(entry: &Entry) -> u64 {
+    entry
+        .modified
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+pub async fn serve<R, W>(init: &Init, scp: Scp, from_client: R, to_client: W) -> u32
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    let mut run = Run {
+        init,
+        from: BufReader::new(from_client),
+        to: to_client,
+        failed: 0,
+    };
+    let ended = match scp {
+        Scp::To {
+            target,
+            recursive,
+            must_be,
+        } => run.sink(target, recursive, must_be).await,
+        Scp::From {
+            paths,
+            recursive,
+            times,
+        } => run.source(paths, recursive, times).await,
+    };
+    let _ = run.to.flush().await;
+    match (ended, run.failed) {
+        (Ok(()), 0) => 0,
+        _ => 1,
+    }
+}
+
+impl<R, W> Run<'_, R, W>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    async fn say(&mut self, bytes: &[u8]) -> Result<(), Broken> {
+        self.to.write_all(bytes).await?;
+        self.to.flush().await?;
+        Ok(())
+    }
+
+    async fn ready(&mut self) -> Result<(), Broken> {
+        self.say(&[READY]).await
+    }
+
+    async fn complain(&mut self, path: &[u8], why: &str) -> Result<(), Broken> {
+        self.failed = self.failed.saturating_add(1);
+        let line = format!("\u{1}scp: {}: {why}\n", shown(path));
+        self.say(line.as_bytes()).await
+    }
+
+    async fn give_up(&mut self, why: &str) -> Broken {
+        let line = format!("\u{2}scp: {why}\n");
+        let _ = self.say(line.as_bytes()).await;
+        Broken
+    }
+
+    async fn line(&mut self) -> Result<Option<Vec<u8>>, Broken> {
+        let mut line = Vec::new();
+        (&mut self.from)
+            .take(LONGEST_RECORD)
+            .read_until(b'\n', &mut line)
+            .await?;
+        if line.is_empty() {
+            return Ok(None);
+        }
+        if line.pop() != Some(b'\n') {
+            return Err(Broken);
+        }
+        Ok(Some(line))
+    }
+
+    async fn ack(&mut self) -> Result<Ack, Broken> {
+        let mut byte = [0u8; 1];
+        self.from.read_exact(&mut byte).await?;
+        match byte {
+            [READY] => Ok(Ack::Ready),
+            [WARNING] => {
+                self.line().await?;
+                self.failed = self.failed.saturating_add(1);
+                Ok(Ack::Warning)
+            }
+            _ => {
+                self.line().await?;
+                self.failed = self.failed.saturating_add(1);
+                Ok(Ack::Fatal)
+            }
+        }
+    }
+
+    async fn proceed(&mut self) -> Result<bool, Broken> {
+        match self.ack().await? {
+            Ack::Ready => Ok(true),
+            Ack::Warning => Ok(false),
+            Ack::Fatal => Err(Broken),
+        }
+    }
+
+    async fn sink(
+        &mut self,
+        target: FilePath,
+        recursive: Recursive,
+        must_be: Target,
+    ) -> Result<(), Broken> {
+        let target_is_directory = matches!(
+            self.init.stat(target.clone()).await,
+            Ok(Entry {
+                target: Some(EntryType::Directory),
+                ..
+            })
+        );
+        if must_be == Target::Directory && !target_is_directory {
+            self.complain(&target, "not a directory").await?;
+            return Err(Broken);
+        }
+        let mut within: Vec<FilePath> = Vec::new();
+        self.ready().await?;
+        while let Some(line) = self.line().await? {
+            let Some(record) = Record::parse(&line) else {
+                return Err(self.give_up("protocol error: unexpected record").await);
+            };
+            match record {
+                Record::Time => self.ready().await?,
+                Record::Warning => self.failed = self.failed.saturating_add(1),
+                Record::Fatal => {
+                    self.failed = self.failed.saturating_add(1);
+                    return Ok(());
+                }
+                Record::End => {
+                    if within.pop().is_none() {
+                        return Err(self.give_up("protocol error: unexpected end").await);
+                    }
+                    self.ready().await?;
+                }
+                Record::Directory { mode, name } => {
+                    if recursive == Recursive::No {
+                        return Err(self.give_up("received a directory without -r").await);
+                    }
+                    let path = match (within.last(), target_is_directory) {
+                        (Some(directory), _) => join(directory, &name),
+                        (None, true) => join(&target, &name),
+                        (None, false) => target.clone(),
+                    };
+                    if let Err(failed) = self.made_directory(&path, mode).await {
+                        self.complain(&path, &failed.to_string()).await?;
+                        return Err(Broken);
+                    }
+                    within.push(path);
+                    self.ready().await?;
+                }
+                Record::File { mode, size, name } => {
+                    let path = match (within.last(), target_is_directory) {
+                        (Some(directory), _) => join(directory, &name),
+                        (None, true) => join(&target, &name),
+                        (None, false) => target.clone(),
+                    };
+                    self.ready().await?;
+                    let written = self.receive(path.clone(), mode, size).await?;
+                    let sent = self.ack().await?;
+                    match (written, sent) {
+                        (Ok(()), Ack::Ready) => self.ready().await?,
+                        (Err(failed), Ack::Ready) => {
+                            self.complain(&path, &failed.to_string()).await?;
+                        }
+                        (_, Ack::Warning) => {}
+                        (_, Ack::Fatal) => return Err(Broken),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn made_directory(&self, path: &FilePath, mode: u32) -> Result<(), FileFailed> {
+        match self.init.stat(path.clone()).await {
+            Ok(Entry {
+                target: Some(EntryType::Directory),
+                ..
+            }) => Ok(()),
+            Ok(_) => Err(FileFailed::Exists(path.clone())),
+            Err(FileFailed::NotFound(_)) => {
+                self.init.mkdir(path.clone(), Some(mode)).await.map(|_| ())
+            }
+            Err(failed) => Err(failed),
+        }
+    }
+
+    async fn receive(
+        &mut self,
+        path: FilePath,
+        mode: u32,
+        size: u64,
+    ) -> Result<Result<(), FileFailed>, Broken> {
+        let (send, arrive) = mpsc::channel::<Bytes>(4);
+        let from = &mut self.from;
+        let reading = async move {
+            let mut send = Some(send);
+            let mut left = size;
+            let mut buffer = vec![0u8; RECEIVED_AT_ONCE];
+            while left > 0 {
+                let most = usize::try_from(left.min(RECEIVED_AT_ONCE as u64)).unwrap_or(RECEIVED_AT_ONCE);
+                let window = buffer.get_mut(..most).ok_or(Broken)?;
+                let read = from.read(window).await?;
+                if read == 0 {
+                    return Err(Broken);
+                }
+                let chunk = Bytes::copy_from_slice(window.get(..read).ok_or(Broken)?);
+                if let Some(sending) = &send
+                    && sending.send(chunk).await.is_err()
+                {
+                    send = None;
+                }
+                left -= read as u64;
+            }
+            Ok::<(), Broken>(())
+        };
+        let (written, read) =
+            tokio::join!(self.init.write(path, Some(mode), Some(size), arrive), reading);
+        read?;
+        Ok(written.map(|_| ()))
+    }
+
+    async fn source(
+        &mut self,
+        paths: Vec<FilePath>,
+        recursive: Recursive,
+        times: Times,
+    ) -> Result<(), Broken> {
+        if !self.proceed().await? {
+            return Err(Broken);
+        }
+        for path in paths {
+            self.send_path(path, recursive, times).await?;
+        }
+        Ok(())
+    }
+
+    fn send_path(
+        &mut self,
+        path: FilePath,
+        recursive: Recursive,
+        times: Times,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Broken>> + Send + '_>> {
+        Box::pin(async move {
+            let entry = match self.init.stat(path.clone()).await {
+                Ok(entry) => entry,
+                Err(failed) => return self.complain(&path, &failed.to_string()).await,
+            };
+            match (entry.target, recursive) {
+                (Some(EntryType::File), _) => self.send_file(&path, &entry, times).await,
+                (Some(EntryType::Directory), Recursive::Yes) => {
+                    self.send_directory(&path, &entry, times).await
+                }
+                (Some(EntryType::Directory), Recursive::No) => {
+                    self.complain(&path, "not a regular file").await
+                }
+                (Some(EntryType::Symlink | EntryType::Other) | None, _) => {
+                    self.complain(&path, "not a regular file").await
+                }
+            }
+        })
+    }
+
+    async fn send_times(&mut self, entry: &Entry, times: Times) -> Result<bool, Broken> {
+        match times {
+            Times::Dropped => Ok(true),
+            Times::Kept => {
+                let at = seconds(entry);
+                self.say(format!("T{at} 0 {at} 0\n").as_bytes()).await?;
+                self.proceed().await
+            }
+        }
+    }
+
+    async fn send_directory(
+        &mut self,
+        path: &FilePath,
+        entry: &Entry,
+        times: Times,
+    ) -> Result<(), Broken> {
+        let children = match self.init.list(path.clone()).await {
+            Ok(children) => children,
+            Err(failed) => return self.complain(path, &failed.to_string()).await,
+        };
+        if !self.send_times(entry, times).await? {
+            return Ok(());
+        }
+        let mut record = format!("D{:04o} 0 ", entry.mode & PERMISSION_BITS).into_bytes();
+        record.extend_from_slice(&entry.name);
+        record.push(b'\n');
+        self.say(&record).await?;
+        if !self.proceed().await? {
+            return Ok(());
+        }
+        for child in children {
+            self.send_path(child.path, Recursive::Yes, times).await?;
+        }
+        self.say(b"E\n").await?;
+        self.proceed().await.map(|_| ())
+    }
+
+    async fn send_file(&mut self, path: &FilePath, entry: &Entry, times: Times) -> Result<(), Broken> {
+        if !self.send_times(entry, times).await? {
+            return Ok(());
+        }
+        let size = entry.size;
+        let mut record = format!("C{:04o} {size} ", entry.mode & PERMISSION_BITS).into_bytes();
+        record.extend_from_slice(&entry.name);
+        record.push(b'\n');
+        self.say(&record).await?;
+        if !self.proceed().await? {
+            return Ok(());
+        }
+        let mut sent = 0u64;
+        let mut trouble = None;
+        while sent < size {
+            let want = (size - sent).min(PIECE);
+            let piece = match &trouble {
+                Some(_) => Bytes::new(),
+                None => match self.init.read(path.clone(), Some(sent), Some(want)).await {
+                    Ok(contents) => contents.bytes,
+                    Err(failed) => {
+                        trouble = Some(failed.to_string());
+                        Bytes::new()
+                    }
+                },
+            };
+            let piece = match piece.is_empty() {
+                false => piece.slice(..usize::try_from(want).unwrap_or(piece.len()).min(piece.len())),
+                true => {
+                    trouble.get_or_insert_with(|| "the file shrank while it was read".to_owned());
+                    Bytes::from(vec![0u8; usize::try_from(want).unwrap_or(0)])
+                }
+            };
+            self.to.write_all(&piece).await?;
+            sent += piece.len() as u64;
+        }
+        match trouble {
+            None => self.ready().await?,
+            Some(why) => self.complain(path, &why).await?,
+        }
+        self.proceed().await.map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use virtax_machine::MachineId;
+
+    use super::*;
+    use crate::gateway::inside::Backend;
+
+    fn init(root: &std::path::Path) -> Init {
+        Backend::fake(root.to_path_buf()).init(&MachineId::from("m"))
+    }
+
+    #[test]
+    fn the_commands_of_legacy_scp_are_read() {
+        assert_eq!(
+            parse("scp -v -t -- /home/a"),
+            Some(Scp::To {
+                target: b"/home/a".to_vec(),
+                recursive: Recursive::No,
+                must_be: Target::Any,
+            })
+        );
+        assert_eq!(
+            parse("scp -r -p -f 'a b' ~/c"),
+            Some(Scp::From {
+                paths: vec![b"a b".to_vec(), b"c".to_vec()],
+                recursive: Recursive::Yes,
+                times: Times::Kept,
+            })
+        );
+        assert_eq!(parse("scp -f a; rm -rf /"), None);
+        assert_eq!(parse("scp -t"), None);
+        assert_eq!(parse("ls -t a"), None);
+        assert_eq!(parse("scp -x -t a"), None);
+    }
+
+    #[tokio::test]
+    async fn files_sent_to_the_machine_are_written_into_the_directory() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("in")).unwrap();
+        let init = init(root.path());
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (server_reads, server_writes) = tokio::io::split(server);
+        let scp = parse("scp -r -t /in").unwrap();
+        let serving = tokio::spawn(async move { serve(&init, scp, server_reads, server_writes).await });
+
+        let (mut reads, mut writes) = tokio::io::split(client);
+        let mut byte = [0u8; 1];
+        let mut expect_ready = async |reads: &mut tokio::io::ReadHalf<tokio::io::DuplexStream>| {
+            reads.read_exact(&mut byte).await.unwrap();
+            assert_eq!(byte, [0]);
+        };
+        expect_ready(&mut reads).await;
+        writes.write_all(b"C0600 5 a.txt\n").await.unwrap();
+        expect_ready(&mut reads).await;
+        writes.write_all(b"hello\0").await.unwrap();
+        expect_ready(&mut reads).await;
+        writes.write_all(b"D0755 0 sub\n").await.unwrap();
+        expect_ready(&mut reads).await;
+        writes.write_all(b"T1 0 1 0\n").await.unwrap();
+        expect_ready(&mut reads).await;
+        writes.write_all(b"C0644 3 b\n").await.unwrap();
+        expect_ready(&mut reads).await;
+        writes.write_all(b"xyz\0").await.unwrap();
+        expect_ready(&mut reads).await;
+        writes.write_all(b"E\n").await.unwrap();
+        expect_ready(&mut reads).await;
+        drop(writes);
+
+        assert_eq!(serving.await.unwrap(), 0);
+        assert_eq!(std::fs::read(root.path().join("in/a.txt")).unwrap(), b"hello");
+        assert_eq!(std::fs::read(root.path().join("in/sub/b")).unwrap(), b"xyz");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(root.path().join("in/a.txt")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[tokio::test]
+    async fn files_sent_from_the_machine_come_with_their_records() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("out")).unwrap();
+        std::fs::write(root.path().join("out/f"), b"contents").unwrap();
+        let init = init(root.path());
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (server_reads, server_writes) = tokio::io::split(server);
+        let scp = parse("scp -r -f /out /missing").unwrap();
+        let serving = tokio::spawn(async move { serve(&init, scp, server_reads, server_writes).await });
+
+        let (mut reads, mut writes) = tokio::io::split(client);
+        writes.write_all(&[0]).await.unwrap();
+        let mut reads = BufReader::new(&mut reads);
+        let mut line = Vec::new();
+        reads.read_until(b'\n', &mut line).await.unwrap();
+        assert!(line.starts_with(b"D") && line.ends_with(b" 0 out\n"));
+        writes.write_all(&[0]).await.unwrap();
+        line.clear();
+        reads.read_until(b'\n', &mut line).await.unwrap();
+        assert!(line.starts_with(b"C") && line.ends_with(b" 8 f\n"));
+        writes.write_all(&[0]).await.unwrap();
+        let mut contents = [0u8; 9];
+        reads.read_exact(&mut contents).await.unwrap();
+        assert_eq!(&contents, b"contents\0");
+        writes.write_all(&[0]).await.unwrap();
+        line.clear();
+        reads.read_until(b'\n', &mut line).await.unwrap();
+        assert_eq!(line, b"E\n");
+        writes.write_all(&[0]).await.unwrap();
+        line.clear();
+        reads.read_until(b'\n', &mut line).await.unwrap();
+        assert!(line.starts_with(b"\x01scp: /missing: "));
+
+        assert_eq!(serving.await.unwrap(), 1);
+    }
+}

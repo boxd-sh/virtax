@@ -1,6 +1,7 @@
 pub mod addresses;
 pub mod configuration;
 pub mod dns;
+pub mod gateway;
 pub mod proxy;
 pub mod report;
 pub mod state;
@@ -17,6 +18,7 @@ use crate::state::Source;
 pub struct Flags {
     pub config: PathBuf,
     pub state: Option<PathBuf>,
+    pub fake_init: Option<PathBuf>,
 }
 
 pub async fn run(flags: Flags) -> anyhow::Result<()> {
@@ -38,6 +40,17 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         None => Source::Cluster,
     };
     let learned = state::learn(source, stop.clone())?;
+    match flags.fake_init {
+        Some(root) => {
+            tokio::spawn(gateway::serve(
+                own.name.clone(),
+                learned.clone(),
+                gateway::Backend::fake(root),
+                stop.clone(),
+            ));
+        }
+        None => tracing::warn!("no SSH gateway is served: nothing reaches init inside machines yet"),
+    }
     if let Some(listener) = ingress.dns.clone() {
         tokio::spawn(dns::serve(listener, learned.clone(), stop.clone()));
     }

@@ -1,0 +1,652 @@
+use std::collections::HashMap;
+use std::time::UNIX_EPOCH;
+
+use bytes::Bytes;
+use russh_sftp::protocol::{
+    Attrs, Data, File, FileAttributes, FileMode, Handle, Name, OpenFlags, SftpHandle, SftpString,
+    Status, StatusCode,
+};
+use russh_sftp::server::{Handler, StatusReply};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc;
+
+use super::inside::{Entry, EntryType, FileFailed, FilePath, Init};
+
+const MOST_BUFFERED: u64 = 1 << 30;
+const MOST_READ: u32 = 256 * 1024;
+const LISTED_AT_ONCE: usize = 100;
+const SENT_AT_ONCE: usize = 1 << 20;
+const NEW_FILE_MODE: u32 = 0o644;
+const PERMISSION_BITS: u32 = 0o7777;
+
+pub fn serve<S>(init: Init, stream: S)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let files = Files {
+        init,
+        opened: HashMap::new(),
+        made: 0,
+    };
+    tokio::spawn(russh_sftp::server::run(stream, files));
+}
+
+struct Files {
+    init: Init,
+    opened: HashMap<Vec<u8>, Opened>,
+    made: u64,
+}
+
+enum Opened {
+    Reading(FilePath),
+    Writing(Writing),
+    Listing(Listing),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    AtOffset,
+    AtEnd,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Unchanged,
+    Changed,
+}
+
+struct Writing {
+    path: FilePath,
+    buffer: Vec<u8>,
+    mode: Option<u32>,
+    placement: Placement,
+    change: Change,
+}
+
+enum Listing {
+    Unread(FilePath),
+    Left(Vec<File>),
+}
+
+enum Follow {
+    Resolved,
+    Own,
+}
+
+type Answer<T> = Result<T, StatusReply>;
+
+fn refused(failed: &FileFailed) -> StatusReply {
+    let code = match failed {
+        FileFailed::NotFound(_) => StatusCode::NoSuchFile,
+        FileFailed::Denied(_) => StatusCode::PermissionDenied,
+        _ => StatusCode::Failure,
+    };
+    code.with_message(failed.to_string())
+}
+
+fn failure(message: &str) -> StatusReply {
+    StatusCode::Failure.with_message(message)
+}
+
+fn ok(id: u32) -> Status {
+    Status {
+        id,
+        status_code: StatusCode::Ok,
+        error_message: "Ok".to_owned(),
+        language_tag: "en-US".to_owned(),
+    }
+}
+
+fn type_bits(kind: EntryType) -> FileMode {
+    match kind {
+        EntryType::File => FileMode::REG,
+        EntryType::Directory => FileMode::DIR,
+        EntryType::Symlink => FileMode::LNK,
+        EntryType::Other => FileMode::empty(),
+    }
+}
+
+fn attributes(entry: &Entry, follow: Follow) -> FileAttributes {
+    let kind = match follow {
+        Follow::Own => entry.kind,
+        Follow::Resolved => entry.target.unwrap_or(entry.kind),
+    };
+    let seconds = entry
+        .modified
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| u32::try_from(since.as_secs()).unwrap_or(u32::MAX));
+    FileAttributes {
+        size: Some(entry.size),
+        uid: Some(entry.uid),
+        user: None,
+        gid: Some(entry.gid),
+        group: None,
+        permissions: Some(type_bits(kind).bits() | (entry.mode & PERMISSION_BITS)),
+        atime: Some(seconds),
+        mtime: Some(seconds),
+    }
+}
+
+fn home_if_empty(path: SftpString) -> FilePath {
+    match path.as_bytes() {
+        b"" => b".".to_vec(),
+        bytes => bytes.to_vec(),
+    }
+}
+
+fn text(bytes: &[u8]) -> SftpString {
+    SftpString::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn length_of(size: usize) -> u64 {
+    u64::try_from(size).unwrap_or(u64::MAX)
+}
+
+fn too_large() -> StatusReply {
+    failure("the file is larger than a gateway takes in one write")
+}
+
+fn place(buffer: &mut Vec<u8>, offset: u64, data: &[u8]) -> Answer<()> {
+    let end = offset
+        .checked_add(length_of(data.len()))
+        .filter(|end| *end <= MOST_BUFFERED)
+        .ok_or_else(too_large)?;
+    let start = usize::try_from(offset).map_err(|_| too_large())?;
+    let end = usize::try_from(end).map_err(|_| too_large())?;
+    if buffer.len() < end {
+        buffer.resize(end, 0);
+    }
+    if let Some(window) = buffer.get_mut(start..end) {
+        window.copy_from_slice(data);
+    }
+    Ok(())
+}
+
+fn must_be_regular(entry: &Entry) -> Answer<()> {
+    match entry.target {
+        Some(EntryType::File) => Ok(()),
+        Some(EntryType::Directory) => Err(failure("this is a directory")),
+        Some(EntryType::Symlink | EntryType::Other) | None => {
+            Err(failure("only a regular file can be read or written this way"))
+        }
+    }
+}
+
+impl Files {
+    fn keep(&mut self, opened: Opened) -> SftpHandle {
+        let handle = self.made.to_string().into_bytes();
+        self.made = self.made.wrapping_add(1);
+        self.opened.insert(handle.clone(), opened);
+        SftpHandle::from(handle)
+    }
+
+    fn opened(&mut self, handle: &SftpHandle) -> Answer<&mut Opened> {
+        self.opened
+            .get_mut(handle.as_bytes())
+            .ok_or_else(|| failure("no such handle"))
+    }
+
+    async fn entry(&self, path: FilePath) -> Answer<Entry> {
+        self.init.stat(path).await.map_err(|failed| refused(&failed))
+    }
+
+    async fn existing(&self, path: &FilePath) -> Answer<Option<Entry>> {
+        match self.init.stat(path.clone()).await {
+            Ok(entry) => Ok(Some(entry)),
+            Err(FileFailed::NotFound(_)) => Ok(None),
+            Err(failed) => Err(refused(&failed)),
+        }
+    }
+
+    async fn open_for_writing(
+        &mut self,
+        path: FilePath,
+        flags: OpenFlags,
+        attrs: &FileAttributes,
+    ) -> Answer<SftpHandle> {
+        let existing = self.existing(&path).await?;
+        let (buffer, mode, change) = match existing {
+            Some(_) if flags.contains(OpenFlags::EXCLUDE) => {
+                return Err(failure("something is at this path already"));
+            }
+            Some(entry) => {
+                must_be_regular(&entry)?;
+                if flags.contains(OpenFlags::TRUNCATE) {
+                    (Vec::new(), None, Change::Changed)
+                } else if entry.size > MOST_BUFFERED {
+                    return Err(too_large());
+                } else {
+                    let contents = self
+                        .init
+                        .read(path.clone(), None, None)
+                        .await
+                        .map_err(|failed| refused(&failed))?;
+                    (contents.bytes.to_vec(), None, Change::Unchanged)
+                }
+            }
+            None if flags.contains(OpenFlags::CREATE) => {
+                let mode = attrs
+                    .permissions
+                    .map_or(NEW_FILE_MODE, |bits| bits & PERMISSION_BITS);
+                (Vec::new(), Some(mode), Change::Changed)
+            }
+            None => return Err(StatusCode::NoSuchFile.with_message("nothing is at this path")),
+        };
+        let placement = match flags.contains(OpenFlags::APPEND) {
+            true => Placement::AtEnd,
+            false => Placement::AtOffset,
+        };
+        Ok(self.keep(Opened::Writing(Writing {
+            path,
+            buffer,
+            mode,
+            placement,
+            change,
+        })))
+    }
+
+    async fn flush(&self, writing: Writing) -> Answer<()> {
+        let Writing {
+            path,
+            buffer,
+            mode,
+            change,
+            ..
+        } = writing;
+        if change == Change::Unchanged {
+            return Ok(());
+        }
+        let all = Bytes::from(buffer);
+        let size = length_of(all.len());
+        let (send, arrive) = mpsc::channel(4);
+        let sending = async move {
+            let mut start = 0;
+            while start < all.len() {
+                let end = all.len().min(start.saturating_add(SENT_AT_ONCE));
+                if send.send(all.slice(start..end)).await.is_err() {
+                    return;
+                }
+                start = end;
+            }
+        };
+        let (written, ()) = tokio::join!(self.init.write(path, mode, Some(size), arrive), sending);
+        written.map(|_| ()).map_err(|failed| refused(&failed))
+    }
+}
+
+impl Handler for Files {
+    type Error = StatusReply;
+
+    fn unimplemented(&self) -> Self::Error {
+        StatusCode::OpUnsupported.into()
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        filename: SftpString,
+        pflags: OpenFlags,
+        attrs: FileAttributes,
+    ) -> Answer<Handle> {
+        let path = home_if_empty(filename);
+        let writes = pflags.intersects(
+            OpenFlags::WRITE | OpenFlags::APPEND | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+        );
+        let handle = if writes {
+            self.open_for_writing(path, pflags, &attrs).await?
+        } else {
+            must_be_regular(&self.entry(path.clone()).await?)?;
+            self.keep(Opened::Reading(path))
+        };
+        Ok(Handle { id, handle })
+    }
+
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Answer<Status> {
+        let opened = self
+            .opened
+            .remove(handle.as_bytes())
+            .ok_or_else(|| failure("no such handle"))?;
+        match opened {
+            Opened::Writing(writing) => self.flush(writing).await?,
+            Opened::Reading(_) | Opened::Listing(_) => {}
+        }
+        Ok(ok(id))
+    }
+
+    async fn read(&mut self, id: u32, handle: SftpHandle, offset: u64, len: u32) -> Answer<Data> {
+        let length = len.min(MOST_READ);
+        let init = self.init.clone();
+        let data = match self.opened(&handle)? {
+            Opened::Reading(path) => init
+                .read(path.clone(), Some(offset), Some(u64::from(length)))
+                .await
+                .map_err(|failed| refused(&failed))?
+                .bytes
+                .to_vec(),
+            Opened::Writing(writing) => {
+                let start = usize::try_from(offset).unwrap_or(usize::MAX);
+                let end = start
+                    .saturating_add(usize::try_from(length).unwrap_or(usize::MAX))
+                    .min(writing.buffer.len());
+                writing
+                    .buffer
+                    .get(start..end)
+                    .map(<[u8]>::to_vec)
+                    .unwrap_or_default()
+            }
+            Opened::Listing(_) => return Err(failure("this handle is a directory")),
+        };
+        if data.is_empty() {
+            return Err(StatusCode::Eof.into());
+        }
+        Ok(Data { id, data })
+    }
+
+    async fn write(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Answer<Status> {
+        let Opened::Writing(writing) = self.opened(&handle)? else {
+            return Err(StatusCode::PermissionDenied
+                .with_message("the handle is not open for writing"));
+        };
+        let at = match writing.placement {
+            Placement::AtOffset => offset,
+            Placement::AtEnd => length_of(writing.buffer.len()),
+        };
+        place(&mut writing.buffer, at, &data)?;
+        writing.change = Change::Changed;
+        Ok(ok(id))
+    }
+
+    async fn lstat(&mut self, id: u32, path: SftpString) -> Answer<Attrs> {
+        let entry = self.entry(home_if_empty(path)).await?;
+        Ok(Attrs {
+            id,
+            attrs: attributes(&entry, Follow::Own),
+        })
+    }
+
+    async fn stat(&mut self, id: u32, path: SftpString) -> Answer<Attrs> {
+        let entry = self.entry(home_if_empty(path)).await?;
+        match entry.target {
+            Some(_) => Ok(Attrs {
+                id,
+                attrs: attributes(&entry, Follow::Resolved),
+            }),
+            None => Err(StatusCode::NoSuchFile.with_message("the symlink leads nowhere")),
+        }
+    }
+
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Answer<Attrs> {
+        let init = self.init.clone();
+        let attrs = match self.opened(&handle)? {
+            Opened::Reading(path) => {
+                let entry = init
+                    .stat(path.clone())
+                    .await
+                    .map_err(|failed| refused(&failed))?;
+                attributes(&entry, Follow::Resolved)
+            }
+            Opened::Writing(writing) => {
+                let size = length_of(writing.buffer.len());
+                match init.stat(writing.path.clone()).await {
+                    Ok(entry) => FileAttributes {
+                        size: Some(size),
+                        ..attributes(&entry, Follow::Resolved)
+                    },
+                    Err(FileFailed::NotFound(_)) => FileAttributes {
+                        size: Some(size),
+                        permissions: Some(
+                            FileMode::REG.bits() | writing.mode.unwrap_or(NEW_FILE_MODE),
+                        ),
+                        ..FileAttributes::empty()
+                    },
+                    Err(failed) => return Err(refused(&failed)),
+                }
+            }
+            Opened::Listing(_) => return Err(failure("this handle is a directory")),
+        };
+        Ok(Attrs { id, attrs })
+    }
+
+    async fn setstat(
+        &mut self,
+        id: u32,
+        path: SftpString,
+        _attrs: FileAttributes,
+    ) -> Answer<Status> {
+        self.entry(home_if_empty(path)).await?;
+        Ok(ok(id))
+    }
+
+    async fn fsetstat(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        attrs: FileAttributes,
+    ) -> Answer<Status> {
+        if let Opened::Writing(writing) = self.opened(&handle)? {
+            if let Some(size) = attrs.size {
+                let size =
+                    usize::try_from(size.min(MOST_BUFFERED)).map_err(|_| too_large())?;
+                writing.buffer.resize(size, 0);
+                writing.change = Change::Changed;
+            }
+            if let Some(bits) = attrs.permissions {
+                writing.mode = Some(bits & PERMISSION_BITS);
+                writing.change = Change::Changed;
+            }
+        }
+        Ok(ok(id))
+    }
+
+    async fn opendir(&mut self, id: u32, path: SftpString) -> Answer<Handle> {
+        let path = home_if_empty(path);
+        match self.entry(path.clone()).await?.target {
+            Some(EntryType::Directory) => {}
+            Some(EntryType::File | EntryType::Symlink | EntryType::Other) | None => {
+                return Err(failure("a part of the path is not a directory"));
+            }
+        }
+        let handle = self.keep(Opened::Listing(Listing::Unread(path)));
+        Ok(Handle { id, handle })
+    }
+
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Answer<Name> {
+        let init = self.init.clone();
+        let Opened::Listing(listing) = self.opened(&handle)? else {
+            return Err(failure("this handle is not a directory"));
+        };
+        if let Listing::Unread(path) = listing {
+            let entries = init
+                .list(path.clone())
+                .await
+                .map_err(|failed| refused(&failed))?;
+            let files = entries
+                .iter()
+                .map(|entry| {
+                    File::new(
+                        text(&entry.name),
+                        attributes(entry, Follow::Own),
+                    )
+                })
+                .collect();
+            *listing = Listing::Left(files);
+        }
+        let Listing::Left(left) = listing else {
+            return Err(StatusCode::Eof.into());
+        };
+        if left.is_empty() {
+            return Err(StatusCode::Eof.into());
+        }
+        let files = left.drain(..left.len().min(LISTED_AT_ONCE)).collect();
+        Ok(Name { id, files })
+    }
+
+    async fn remove(&mut self, id: u32, filename: SftpString) -> Answer<Status> {
+        self.init
+            .remove(home_if_empty(filename), false)
+            .await
+            .map_err(|failed| refused(&failed))?;
+        Ok(ok(id))
+    }
+
+    async fn mkdir(&mut self, id: u32, path: SftpString, attrs: FileAttributes) -> Answer<Status> {
+        let path = home_if_empty(path);
+        if self.existing(&path).await?.is_some() {
+            return Err(failure("something is at this path already"));
+        }
+        self.init
+            .mkdir(path, attrs.permissions.map(|bits| bits & PERMISSION_BITS))
+            .await
+            .map_err(|failed| refused(&failed))?;
+        Ok(ok(id))
+    }
+
+    async fn rmdir(&mut self, id: u32, path: SftpString) -> Answer<Status> {
+        let path = home_if_empty(path);
+        match self.entry(path.clone()).await?.kind {
+            EntryType::Directory => {}
+            EntryType::File | EntryType::Symlink | EntryType::Other => {
+                return Err(failure("this is not a directory"));
+            }
+        }
+        self.init
+            .remove(path, false)
+            .await
+            .map_err(|failed| refused(&failed))?;
+        Ok(ok(id))
+    }
+
+    async fn realpath(&mut self, id: u32, path: SftpString) -> Answer<Name> {
+        let real = self
+            .init
+            .realpath(home_if_empty(path))
+            .await
+            .map_err(|failed| refused(&failed))?;
+        Ok(Name {
+            id,
+            files: vec![File::dummy(text(&real))],
+        })
+    }
+
+    async fn rename(
+        &mut self,
+        id: u32,
+        oldpath: SftpString,
+        newpath: SftpString,
+    ) -> Answer<Status> {
+        self.init
+            .rename(home_if_empty(oldpath), home_if_empty(newpath), false)
+            .await
+            .map_err(|failed| refused(&failed))?;
+        Ok(ok(id))
+    }
+
+    async fn readlink(&mut self, id: u32, path: SftpString) -> Answer<Name> {
+        let target = self
+            .entry(home_if_empty(path))
+            .await?
+            .symlink
+            .ok_or_else(|| failure("this is not a symlink"))?;
+        Ok(Name {
+            id,
+            files: vec![File::dummy(text(&target))],
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use russh_sftp::client::SftpSession;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+    use virtax_machine::MachineId;
+
+    use super::*;
+    use crate::gateway::inside::Backend;
+
+    async fn session(root: &std::path::Path) -> SftpSession {
+        let init = Backend::fake(root.to_path_buf()).init(&MachineId::from("m"));
+        let (client, server) = tokio::io::duplex(1 << 20);
+        serve(init, server);
+        SftpSession::new(client).await.unwrap()
+    }
+
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    async fn a_file_written_through_sftp_is_read_back_listed_renamed_and_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let sftp = session(root.path()).await;
+
+        sftp.create_dir("/notes").await.unwrap();
+        let mut file = sftp.create("/notes/a.txt").await.unwrap();
+        file.write_all(b"hello, machine").await.unwrap();
+        file.shutdown().await.unwrap();
+        drop(file);
+        settle().await;
+        assert_eq!(
+            std::fs::read(root.path().join("notes/a.txt")).unwrap(),
+            b"hello, machine"
+        );
+
+        let mut read = String::new();
+        sftp.open("/notes/a.txt")
+            .await
+            .unwrap()
+            .read_to_string(&mut read)
+            .await
+            .unwrap();
+        assert_eq!(read, "hello, machine");
+
+        let metadata = sftp.metadata("/notes/a.txt").await.unwrap();
+        assert_eq!(metadata.size, Some(14));
+        assert!(metadata.is_regular());
+
+        let names: Vec<_> = sftp
+            .read_dir("/notes")
+            .await
+            .unwrap()
+            .map(|entry| String::from_utf8_lossy(entry.file_name().as_bytes()).into_owned())
+            .collect();
+        assert_eq!(names, vec!["a.txt".to_owned()]);
+
+        sftp.rename("/notes/a.txt", "/notes/b.txt").await.unwrap();
+        assert!(root.path().join("notes/b.txt").exists());
+        sftp.remove_file("/notes/b.txt").await.unwrap();
+        sftp.remove_dir("/notes").await.unwrap();
+        assert!(!root.path().join("notes").exists());
+        assert_eq!(sftp.canonicalize(".").await.unwrap().as_bytes(), b"/");
+    }
+
+    #[tokio::test]
+    async fn a_write_at_an_offset_keeps_the_rest_of_the_file() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("f"), b"0123456789").unwrap();
+        let sftp = session(root.path()).await;
+
+        let mut file = sftp.open_with_flags("/f", OpenFlags::WRITE).await.unwrap();
+        file.seek(std::io::SeekFrom::Start(4)).await.unwrap();
+        file.write_all(b"ab").await.unwrap();
+        file.shutdown().await.unwrap();
+        drop(file);
+        settle().await;
+        assert_eq!(std::fs::read(root.path().join("f")).unwrap(), b"0123ab6789");
+    }
+
+    #[tokio::test]
+    async fn a_missing_file_is_told_as_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let sftp = session(root.path()).await;
+        assert!(sftp.open("/nothing").await.is_err());
+        assert!(!sftp.try_exists("/nothing").await.unwrap());
+    }
+}

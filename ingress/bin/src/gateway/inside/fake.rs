@@ -1,0 +1,676 @@
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bytes::Bytes;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::process::Child;
+use tokio::sync::mpsc;
+
+use super::{
+    AcceptFailed, Arrived, Connection, ConnectionId, Contents, Entry, EntryType, Exec, ExecFailed,
+    Exited, FileFailed, FilePath, ListenFailed, Place, Signal, Size, TunnelFailed, Typed,
+    Unreachable, Written,
+};
+
+const NEW_FILE_MODE: u32 = 0o644;
+const NEW_DIRECTORY_MODE: u32 = 0o755;
+const PERMISSION_BITS: u32 = 0o7777;
+const CHUNK: usize = 32 * 1024;
+
+#[derive(Debug)]
+pub struct Fake {
+    root: PathBuf,
+    waiting: Mutex<HashMap<ConnectionId, Waiting>>,
+    made: AtomicU64,
+}
+
+enum Waiting {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl std::fmt::Debug for Waiting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tcp(_) => f.write_str("Tcp"),
+            Self::Unix(_) => f.write_str("Unix"),
+        }
+    }
+}
+
+impl Fake {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            waiting: Mutex::new(HashMap::new()),
+            made: AtomicU64::new(0),
+        }
+    }
+
+    pub async fn exec(
+        &self,
+        exec: Exec,
+        typed: mpsc::Receiver<Typed>,
+    ) -> Result<mpsc::Receiver<Written>, ExecFailed> {
+        let Some((program, args)) = exec.command.split_first() else {
+            return Err(Unreachable("an empty command".to_owned()).into());
+        };
+        let cwd = exec
+            .cwd
+            .as_deref()
+            .map_or_else(|| self.root.clone(), PathBuf::from);
+        let mut env = exec.env.clone();
+        if let Some(user) = &exec.user {
+            env.entry("USER".to_owned()).or_insert_with(|| user.clone());
+            env.entry("LOGNAME".to_owned()).or_insert_with(|| user.clone());
+        }
+        let (written, out) = mpsc::channel(64);
+        match exec.terminal {
+            Some(size) => {
+                let (pty, pts) = pty_process::open().map_err(unreachable)?;
+                pty.resize(pty_size(size)).map_err(unreachable)?;
+                let child = pty_process::Command::new(program)
+                    .args(args)
+                    .envs(env)
+                    .current_dir(cwd)
+                    .kill_on_drop(true)
+                    .spawn(pts)
+                    .map_err(unreachable)?;
+                tokio::spawn(run_on_terminal(child, pty, typed, written, exec.timeout));
+            }
+            None => {
+                let child = tokio::process::Command::new(program)
+                    .args(args)
+                    .envs(env)
+                    .current_dir(cwd)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(unreachable)?;
+                tokio::spawn(run_on_pipes(child, typed, written, exec.timeout));
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn tunnel(&self, to: Place) -> Result<Connection, TunnelFailed> {
+        let made: std::io::Result<Connection> = match to {
+            Place::Port { port, address } => {
+                let host = address.unwrap_or_else(|| "127.0.0.1".to_owned());
+                TcpStream::connect((host.as_str(), port))
+                    .await
+                    .map(|stream| Box::new(stream) as Connection)
+            }
+            Place::Socket(path) => UnixStream::connect(path)
+                .await
+                .map(|stream| Box::new(stream) as Connection),
+        };
+        made.map_err(|error| match error.kind() {
+            ErrorKind::ConnectionRefused | ErrorKind::NotFound => TunnelFailed::NothingListens,
+            _ => TunnelFailed::Unreachable(Unreachable(error.to_string())),
+        })
+    }
+
+    pub async fn listen(
+        self: &std::sync::Arc<Self>,
+        at: Place,
+    ) -> Result<mpsc::Receiver<Arrived>, ListenFailed> {
+        let in_use = |error: std::io::Error| match error.kind() {
+            ErrorKind::AddrInUse => ListenFailed::InUse,
+            _ => ListenFailed::Unreachable(Unreachable(error.to_string())),
+        };
+        let (arrived, out) = mpsc::channel(16);
+        match at {
+            Place::Port { port, address } => {
+                let host = address.unwrap_or_else(|| "127.0.0.1".to_owned());
+                let listener = TcpListener::bind((host.as_str(), port))
+                    .await
+                    .map_err(in_use)?;
+                tokio::spawn(std::sync::Arc::clone(self).listen_tcp(listener, arrived));
+            }
+            Place::Socket(path) => {
+                let listener = UnixListener::bind(&path).map_err(in_use)?;
+                tokio::spawn(std::sync::Arc::clone(self).listen_unix(listener, path, arrived));
+            }
+        }
+        Ok(out)
+    }
+
+    async fn listen_tcp(self: std::sync::Arc<Self>, listener: TcpListener, arrived: mpsc::Sender<Arrived>) {
+        loop {
+            let accepted = tokio::select! {
+                () = arrived.closed() => return,
+                accepted = listener.accept() => accepted,
+            };
+            let Ok((stream, from)) = accepted else {
+                continue;
+            };
+            let connection = self.keep(Waiting::Tcp(stream));
+            let said = Arrived {
+                connection,
+                from: Some(from.to_string()),
+            };
+            if arrived.send(said).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    async fn listen_unix(
+        self: std::sync::Arc<Self>,
+        listener: UnixListener,
+        path: String,
+        arrived: mpsc::Sender<Arrived>,
+    ) {
+        loop {
+            let accepted = tokio::select! {
+                () = arrived.closed() => break,
+                accepted = listener.accept() => accepted,
+            };
+            let Ok((stream, _)) = accepted else {
+                continue;
+            };
+            let connection = self.keep(Waiting::Unix(stream));
+            if arrived
+                .send(Arrived {
+                    connection,
+                    from: None,
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        if let Err(error) = tokio::fs::remove_file(&path).await {
+            tracing::debug!(%error, path, "the socket was not removed");
+        }
+    }
+
+    fn keep(&self, waiting: Waiting) -> ConnectionId {
+        let id = ConnectionId(self.made.fetch_add(1, Ordering::Relaxed).to_string());
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.clone(), waiting);
+        id
+    }
+
+    pub async fn accept(&self, connection: ConnectionId) -> Result<Connection, AcceptFailed> {
+        let waiting = self
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&connection);
+        match waiting {
+            Some(Waiting::Tcp(stream)) => Ok(Box::new(stream)),
+            Some(Waiting::Unix(stream)) => Ok(Box::new(stream)),
+            None => Err(AcceptFailed::NoSuchConnection(connection)),
+        }
+    }
+
+    fn place(&self, path: &[u8]) -> Result<PathBuf, FileFailed> {
+        if path.is_empty() || path.contains(&0) {
+            return Err(FileFailed::BadPath);
+        }
+        Ok(self.root.join(normal(path)))
+    }
+
+    pub async fn read(
+        &self,
+        path: FilePath,
+        offset: Option<u64>,
+        length: Option<u64>,
+    ) -> Result<Contents, FileFailed> {
+        let place = self.place(&path)?;
+        let entry = self.entry(&path, &place).await?;
+        match entry.target {
+            Some(EntryType::File) => {}
+            Some(EntryType::Directory) => return Err(FileFailed::IsDirectory(path)),
+            _ => return Err(FileFailed::NotRegular(path)),
+        }
+        let failed = |error| failure(&path, error);
+        let mut file = tokio::fs::File::open(&place).await.map_err(failed)?;
+        let start = offset.unwrap_or(0);
+        file.seek(std::io::SeekFrom::Start(start))
+            .await
+            .map_err(failed)?;
+        let most = length.unwrap_or(u64::MAX);
+        let mut bytes = Vec::new();
+        file.take(most)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(failed)?;
+        Ok(Contents {
+            entry,
+            bytes: bytes.into(),
+        })
+    }
+
+    pub async fn write(
+        &self,
+        path: FilePath,
+        mode: Option<u32>,
+        size: Option<u64>,
+        mut bytes: mpsc::Receiver<Bytes>,
+    ) -> Result<Entry, FileFailed> {
+        let place = self.place(&path)?;
+        let failed = |error| failure(&path, error);
+        let place = match tokio::fs::canonicalize(&place).await {
+            Ok(resolved) => resolved,
+            Err(_) => place,
+        };
+        let had = match tokio::fs::metadata(&place).await {
+            Ok(metadata) if metadata.is_dir() => return Err(FileFailed::IsDirectory(path)),
+            Ok(metadata) if !metadata.is_file() => return Err(FileFailed::NotRegular(path)),
+            Ok(metadata) => Some(metadata.mode() & PERMISSION_BITS),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(failed(error)),
+        };
+        let parent = place.parent().unwrap_or(&self.root).to_path_buf();
+        tokio::fs::create_dir_all(&parent).await.map_err(failed)?;
+        let name = place.file_name().unwrap_or_else(|| OsStr::new("file"));
+        let mut temporary_name = OsStr::new(".").to_os_string();
+        temporary_name.push(name);
+        temporary_name.push(format!(".{}.writing", self.made.fetch_add(1, Ordering::Relaxed)));
+        let temporary = parent.join(temporary_name);
+        let written = async {
+            let mut file = tokio::fs::File::create(&temporary).await?;
+            let mut arrived = 0u64;
+            while let Some(chunk) = bytes.recv().await {
+                arrived += chunk.len() as u64;
+                file.write_all(&chunk).await?;
+            }
+            file.flush().await?;
+            let bits = mode.or(had).unwrap_or(NEW_FILE_MODE);
+            tokio::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(bits)).await?;
+            Ok::<u64, std::io::Error>(arrived)
+        }
+        .await;
+        let arrived = match written {
+            Ok(arrived) => arrived,
+            Err(error) => {
+                let _ = tokio::fs::remove_file(&temporary).await;
+                return Err(failed(error));
+            }
+        };
+        if let Some(said) = size
+            && said != arrived
+        {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(FileFailed::SizeMismatch { said, arrived });
+        }
+        tokio::fs::rename(&temporary, &place).await.map_err(failed)?;
+        self.entry(&path, &place).await
+    }
+
+    pub async fn stat(&self, path: FilePath) -> Result<Entry, FileFailed> {
+        let place = self.place(&path)?;
+        self.entry(&path, &place).await
+    }
+
+    pub async fn list(&self, path: FilePath) -> Result<Vec<Entry>, FileFailed> {
+        let place = self.place(&path)?;
+        let failed = |error| failure(&path, error);
+        let mut directory = tokio::fs::read_dir(&place).await.map_err(failed)?;
+        let mut entries = Vec::new();
+        while let Some(found) = directory.next_entry().await.map_err(failed)? {
+            let mut inner = path.clone();
+            if inner.last() != Some(&b'/') {
+                inner.push(b'/');
+            }
+            inner.extend_from_slice(found.file_name().as_bytes());
+            entries.push(self.entry(&inner, &found.path()).await?);
+        }
+        Ok(entries)
+    }
+
+    pub async fn mkdir(&self, path: FilePath, mode: Option<u32>) -> Result<Entry, FileFailed> {
+        let place = self.place(&path)?;
+        let failed = |error| failure(&path, error);
+        match tokio::fs::metadata(&place).await {
+            Ok(metadata) if metadata.is_dir() => return self.entry(&path, &place).await,
+            Ok(_) => return Err(FileFailed::Exists(path)),
+            Err(_) => {}
+        }
+        tokio::fs::create_dir_all(&place).await.map_err(failed)?;
+        tokio::fs::set_permissions(
+            &place,
+            std::fs::Permissions::from_mode(mode.unwrap_or(NEW_DIRECTORY_MODE)),
+        )
+        .await
+        .map_err(failed)?;
+        self.entry(&path, &place).await
+    }
+
+    pub async fn remove(&self, path: FilePath, recursive: bool) -> Result<FilePath, FileFailed> {
+        let place = self.place(&path)?;
+        if place == self.root {
+            return Err(FileFailed::Busy(path));
+        }
+        let failed = |error| failure(&path, error);
+        let metadata = tokio::fs::symlink_metadata(&place).await.map_err(failed)?;
+        let removed = match (metadata.is_dir(), recursive) {
+            (true, true) => tokio::fs::remove_dir_all(&place).await,
+            (true, false) => tokio::fs::remove_dir(&place).await,
+            (false, _) => tokio::fs::remove_file(&place).await,
+        };
+        removed.map_err(failed)?;
+        Ok(path)
+    }
+
+    pub async fn rename(
+        &self,
+        from: FilePath,
+        to: FilePath,
+        overwrite: bool,
+    ) -> Result<Entry, FileFailed> {
+        let source = self.place(&from)?;
+        let destination = self.place(&to)?;
+        tokio::fs::symlink_metadata(&source)
+            .await
+            .map_err(|error| failure(&from, error))?;
+        if !overwrite && tokio::fs::symlink_metadata(&destination).await.is_ok() {
+            return Err(FileFailed::Exists(to));
+        }
+        tokio::fs::rename(&source, &destination)
+            .await
+            .map_err(|error| failure(&to, error))?;
+        self.entry(&to, &destination).await
+    }
+
+    pub async fn realpath(&self, path: FilePath) -> Result<FilePath, FileFailed> {
+        if path.is_empty() || path.contains(&0) {
+            return Err(FileFailed::BadPath);
+        }
+        let mut real = b"/".to_vec();
+        real.extend_from_slice(normal(&path).as_os_str().as_bytes());
+        Ok(real)
+    }
+
+    async fn entry(&self, path: &[u8], place: &Path) -> Result<Entry, FileFailed> {
+        let failed = |error| failure(path, error);
+        let own = tokio::fs::symlink_metadata(place).await.map_err(failed)?;
+        let kind = kind_of(&own.file_type());
+        let resolved = match kind {
+            EntryType::Symlink => tokio::fs::metadata(place).await.ok(),
+            _ => Some(own.clone()),
+        };
+        let symlink = match kind {
+            EntryType::Symlink => tokio::fs::read_link(place)
+                .await
+                .ok()
+                .map(|target| target.as_os_str().as_bytes().to_vec()),
+            _ => None,
+        };
+        let shown = resolved.as_ref().unwrap_or(&own);
+        let name = path
+            .rsplit(|byte| *byte == b'/')
+            .find(|part| !part.is_empty())
+            .unwrap_or(b"/")
+            .to_vec();
+        Ok(Entry {
+            name,
+            path: path.to_vec(),
+            kind,
+            target: resolved.as_ref().map(|metadata| kind_of(&metadata.file_type())),
+            size: shown.len(),
+            mode: shown.mode() & PERMISSION_BITS,
+            modified: shown.modified().unwrap_or(std::time::UNIX_EPOCH),
+            uid: own.uid(),
+            gid: own.gid(),
+            symlink,
+        })
+    }
+}
+
+fn kind_of(file_type: &std::fs::FileType) -> EntryType {
+    if file_type.is_symlink() {
+        EntryType::Symlink
+    } else if file_type.is_dir() {
+        EntryType::Directory
+    } else if file_type.is_file() {
+        EntryType::File
+    } else {
+        EntryType::Other
+    }
+}
+
+fn normal(path: &[u8]) -> PathBuf {
+    let mut parts: Vec<&OsStr> = Vec::new();
+    for component in Path::new(OsStr::from_bytes(path)).components() {
+        match component {
+            Component::Normal(part) => parts.push(part),
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    parts.iter().collect()
+}
+
+fn failure(path: &[u8], error: std::io::Error) -> FileFailed {
+    let path = path.to_vec();
+    match error.kind() {
+        ErrorKind::NotFound => FileFailed::NotFound(path),
+        ErrorKind::PermissionDenied => FileFailed::Denied(path),
+        ErrorKind::AlreadyExists => FileFailed::Exists(path),
+        ErrorKind::IsADirectory => FileFailed::IsDirectory(path),
+        ErrorKind::NotADirectory => FileFailed::NotDirectory(path),
+        ErrorKind::DirectoryNotEmpty => FileFailed::NotEmpty(path),
+        ErrorKind::ResourceBusy => FileFailed::Busy(path),
+        ErrorKind::CrossesDevices => FileFailed::CrossDevice(path),
+        ErrorKind::ReadOnlyFilesystem => FileFailed::ReadOnly(path),
+        ErrorKind::InvalidFilename => FileFailed::TooLong(path),
+        ErrorKind::StorageFull => FileFailed::NoSpace(path),
+        _ if error.raw_os_error() == Some(libc::ELOOP) => FileFailed::Loop(path),
+        _ => FileFailed::IoError(path),
+    }
+}
+
+fn unreachable(error: impl std::fmt::Display) -> Unreachable {
+    Unreachable(error.to_string())
+}
+
+fn pty_size(size: Size) -> pty_process::Size {
+    pty_process::Size::new(
+        u16::try_from(size.rows).unwrap_or(u16::MAX),
+        u16::try_from(size.columns).unwrap_or(u16::MAX),
+    )
+}
+
+fn signal_number(signal: Signal) -> i32 {
+    match signal {
+        Signal::Int => libc::SIGINT,
+        Signal::Term => libc::SIGTERM,
+        Signal::Kill => libc::SIGKILL,
+        Signal::Hup => libc::SIGHUP,
+    }
+}
+
+fn send_signal(pid: Option<u32>, signal: Signal) {
+    let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()) else {
+        return;
+    };
+    // SAFETY: kill takes no pointers; the pid is our own child's, which has not been reaped.
+    unsafe {
+        libc::kill(pid, signal_number(signal));
+    }
+}
+
+fn exited(status: ExitStatus) -> Exited {
+    match (status.code(), status.signal()) {
+        (Some(code), _) => Exited::Code(code),
+        (None, Some(signal)) => Exited::Signal(signal_name(signal)),
+        (None, None) => Exited::Code(-1),
+    }
+}
+
+fn signal_name(signal: i32) -> String {
+    let name = match signal {
+        libc::SIGABRT => "ABRT",
+        libc::SIGALRM => "ALRM",
+        libc::SIGFPE => "FPE",
+        libc::SIGHUP => "HUP",
+        libc::SIGILL => "ILL",
+        libc::SIGINT => "INT",
+        libc::SIGKILL => "KILL",
+        libc::SIGPIPE => "PIPE",
+        libc::SIGQUIT => "QUIT",
+        libc::SIGSEGV => "SEGV",
+        libc::SIGTERM => "TERM",
+        libc::SIGUSR1 => "USR1",
+        libc::SIGUSR2 => "USR2",
+        other => return other.to_string(),
+    };
+    name.to_owned()
+}
+
+async fn pump(mut from: impl AsyncRead + Unpin, to: mpsc::Sender<Written>, make: fn(Bytes) -> Written) {
+    let mut buffer = vec![0; CHUNK];
+    loop {
+        match from.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => {
+                let chunk = Bytes::copy_from_slice(buffer.get(..read).unwrap_or_default());
+                if to.send(make(chunk)).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn wait(child: &mut Child, timeout: Option<std::time::Duration>) -> std::io::Result<ExitStatus> {
+    match timeout {
+        Some(timeout) => match tokio::time::timeout(timeout, child.wait()).await {
+            Ok(status) => status,
+            Err(_) => {
+                child.start_kill()?;
+                child.wait().await
+            }
+        },
+        None => child.wait().await,
+    }
+}
+
+async fn next(typed: &mut Option<mpsc::Receiver<Typed>>) -> Option<Typed> {
+    match typed {
+        Some(typed) => typed.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn run_on_pipes(
+    mut child: Child,
+    typed: mpsc::Receiver<Typed>,
+    written: mpsc::Sender<Written>,
+    timeout: Option<std::time::Duration>,
+) {
+    let mut stdin = child.stdin.take();
+    let output = child
+        .stdout
+        .take()
+        .map(|stdout| tokio::spawn(pump(stdout, written.clone(), Written::Output)));
+    let errors = child
+        .stderr
+        .take()
+        .map(|stderr| tokio::spawn(pump(stderr, written.clone(), Written::Errors)));
+    let pid = child.id();
+    let status = {
+        let waited = wait(&mut child, timeout);
+        tokio::pin!(waited);
+        let mut typed = Some(typed);
+        let mut gone = false;
+        loop {
+            tokio::select! {
+                status = &mut waited => break status,
+                () = written.closed(), if !gone => {
+                    send_signal(pid, Signal::Hup);
+                    gone = true;
+                }
+                said = next(&mut typed) => match said {
+                    Some(Typed::Chunk(bytes)) => {
+                        if let Some(input) = stdin.as_mut()
+                            && input.write_all(&bytes).await.is_err()
+                        {
+                            stdin = None;
+                        }
+                    }
+                    Some(Typed::End) => stdin = None,
+                    None => {
+                        stdin = None;
+                        typed = None;
+                    }
+                    Some(Typed::Resize(_)) => {}
+                    Some(Typed::Signal(signal)) => send_signal(pid, signal),
+                },
+            }
+        }
+    };
+    for pumped in [output, errors].into_iter().flatten() {
+        let _ = pumped.await;
+    }
+    let ended = match status {
+        Ok(status) => exited(status),
+        Err(_) => Exited::Code(-1),
+    };
+    let _ = written.send(Written::Exited(ended)).await;
+}
+
+async fn run_on_terminal(
+    mut child: Child,
+    pty: pty_process::Pty,
+    typed: mpsc::Receiver<Typed>,
+    written: mpsc::Sender<Written>,
+    timeout: Option<std::time::Duration>,
+) {
+    let (reading, mut writing) = pty.into_split();
+    let output = tokio::spawn(pump(reading, written.clone(), Written::Output));
+    let pid = child.id();
+    let status = {
+        let waited = wait(&mut child, timeout);
+        tokio::pin!(waited);
+        let mut typed = Some(typed);
+        let mut gone = false;
+        loop {
+            tokio::select! {
+                status = &mut waited => break status,
+                () = written.closed(), if !gone => {
+                    send_signal(pid, Signal::Hup);
+                    gone = true;
+                }
+                said = next(&mut typed) => match said {
+                    Some(Typed::Chunk(bytes)) => {
+                        let _ = writing.write_all(&bytes).await;
+                    }
+                    Some(Typed::Resize(size)) => {
+                        let _ = writing.resize(pty_size(size));
+                    }
+                    Some(Typed::Signal(signal)) => send_signal(pid, signal),
+                    Some(Typed::End) => {}
+                    None => typed = None,
+                },
+            }
+        }
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(200), output).await;
+    let ended = match status {
+        Ok(status) => exited(status),
+        Err(_) => Exited::Code(-1),
+    };
+    let _ = written.send(Written::Exited(ended)).await;
+}
+
