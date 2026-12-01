@@ -315,6 +315,15 @@ mod made {
             }))
         }
 
+        fn state(
+            &self,
+            point: &engine::PointId,
+        ) -> Result<Vec<Segment>, Asking<engine::NoSuchPoint>> {
+            Err(Asking::No(engine::NoSuchPoint {
+                point: point.clone(),
+            }))
+        }
+
         fn tell(&self, _told: engine::Told) {}
     }
 

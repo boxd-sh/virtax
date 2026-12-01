@@ -7,8 +7,8 @@ use std::sync::Arc;
 use virtax_storage::config::{PoolSource, Target};
 use virtax_storage::engine::{
     self, AnyLayer, Asking, Engine, EngineConfig, EngineError, FilePool, LayerName,
-    MemoryLayerName, NoSuchLayer, NoSuchVolume, NodeName, PoolFull, PoolIo, PoolName, Segment,
-    Told, VolumeName,
+    MemoryLayerName, NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolIo,
+    PoolName, Segment, Told, VolumeName,
 };
 
 use crate::{
@@ -211,6 +211,10 @@ impl engine::Cluster for Hooked {
 
     fn layer(&self, _layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {
         Err(unasked("memory"))
+    }
+
+    fn state(&self, _point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
+        Err(unasked("point's state"))
     }
 
     fn tell(&self, told: Told) {
