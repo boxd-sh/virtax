@@ -38,3 +38,33 @@ pub fn failure(status: &tonic::Status) -> Failure {
     }
     failure
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_keeps_its_class_reason_and_fields() {
+        let status = tonic::Status::with_details(
+            tonic::Code::FailedPrecondition,
+            "the disk is in use",
+            br#"{"failure":"conflict","reason":"the disk is in use","by":"m-1","blocks":["boot"]}"#
+                .to_vec()
+                .into(),
+        );
+        let failure = Failure::from(status);
+        assert_eq!(failure.class, Class::Conflict);
+        assert_eq!(
+            failure.json(),
+            serde_json::json!({"failure": "conflict", "reason": "the disk is in use", "by": "m-1", "blocks": ["boot"]})
+        );
+    }
+
+    #[test]
+    fn a_failure_without_details_is_its_reason() {
+        let failure = Failure::from(tonic::Status::not_found("there is no such machine"));
+        assert_eq!(failure.class, Class::Missing);
+        assert!(failure.details.is_empty());
+        assert_eq!(failure.reason, "there is no such machine");
+    }
+}
