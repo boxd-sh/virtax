@@ -1,0 +1,146 @@
+import type { MachineId } from "../common.js";
+import type { FsEntry, FsEntryType, FsPath, FsWriteData, MachineFs } from "../fs.js";
+import type { OciMachine } from "../machine.js";
+import { VirtaxError, failed } from "../errors.js";
+import { bytes, concat, present, ref, time, word } from "./convert.js";
+import { inward } from "./ids.js";
+import type { Wire } from "./wire.js";
+
+type W = Record<string, any>;
+type Inside = OciMachine | MachineId;
+
+const utf8 = new TextDecoder();
+
+function pathIn(path: FsPath): Uint8Array {
+  return bytes(path);
+}
+
+function typeOut(wire: unknown): FsEntryType {
+  return word(wire, "entry_type") as FsEntryType;
+}
+
+export function entryOut(wire: W): FsEntry {
+  const nameBytes = new Uint8Array(wire["name"] ?? []);
+  const pathBytes = new Uint8Array(wire["path"] ?? []);
+  const type = typeOut(wire["type"]);
+  const target = present(wire, "target") ? typeOut(wire["target"]) : null;
+  const symlink = present(wire, "symlink") ? utf8.decode(wire["symlink"]) : null;
+  return {
+    name: utf8.decode(nameBytes),
+    nameBytes,
+    path: utf8.decode(pathBytes),
+    pathBytes,
+    type,
+    target,
+    isDir: target === "directory",
+    isFile: target === "file",
+    isSymlink: type === "symlink",
+    size: wire["size"] ?? 0,
+    mode: wire["mode"] ?? 0,
+    modified: time(wire["modified"]),
+    uid: wire["uid"] ?? 0,
+    gid: wire["gid"] ?? 0,
+    symlink,
+  };
+}
+
+async function* chunksOf(data: FsWriteData): AsyncIterable<Uint8Array> {
+  if (typeof data === "string" || data instanceof Uint8Array) {
+    yield bytes(data);
+    return;
+  }
+  for await (const chunk of data as AsyncIterable<Uint8Array>) yield chunk;
+}
+
+export class Files implements MachineFs {
+  constructor(private readonly wire: Wire) {}
+
+  async read(machine: Inside, path: FsPath, options: { offset?: number; length?: number } = {}): Promise<Uint8Array> {
+    const parts: Uint8Array[] = [];
+    for await (const chunk of this.readStream(machine, path, options)) parts.push(chunk);
+    return concat(parts);
+  }
+
+  async *readStream(machine: Inside, path: FsPath, options: { offset?: number; length?: number } = {}): AsyncIterable<Uint8Array> {
+    const request: W = { machine: inward("machine", ref(machine)), path: pathIn(path) };
+    if (options.offset !== undefined) request["offset"] = options.offset;
+    if (options.length !== undefined) request["length"] = options.length;
+    let sent = 0;
+    let said: number | undefined;
+    for await (const read of this.wire.stream("Fs", "Read", request)) {
+      if (read["read"] === "bytes") {
+        const chunk = new Uint8Array(read["bytes"] ?? []);
+        sent += chunk.byteLength;
+        yield chunk;
+      } else if (read["read"] === "end") {
+        said = read["end"]["sent"];
+      }
+    }
+    if (said !== sent) {
+      throw new VirtaxError({ class: "unavailable", code: "cut-short", proposed: true, message: "the file's contents ended before all of them arrived" });
+    }
+  }
+
+  async readText(machine: Inside, path: FsPath): Promise<string> {
+    return utf8.decode(await this.read(machine, path));
+  }
+
+  async write(machine: Inside, path: FsPath, data: FsWriteData, options: { mode?: number } = {}): Promise<FsEntry> {
+    const first: W = { machine: inward("machine", ref(machine)), path: pathIn(path) };
+    if (options.mode !== undefined) first["mode"] = options.mode;
+    if (typeof data === "string" || data instanceof Uint8Array) first["size"] = bytes(data).byteLength;
+    const wire = this.wire;
+    async function* requests(): AsyncIterable<W> {
+      yield { start: first };
+      for await (const chunk of chunksOf(data)) yield { chunk: { bytes: chunk } };
+    }
+    return entryOut(await wire.upload("Fs", "Write", requests()));
+  }
+
+  async stat(machine: Inside, path: FsPath): Promise<FsEntry> {
+    return entryOut(await this.wire.unary("Fs", "Stat", { machine: inward("machine", ref(machine)), path: pathIn(path) }));
+  }
+
+  async exists(machine: Inside, path: FsPath): Promise<boolean> {
+    try {
+      await this.stat(machine, path);
+      return true;
+    } catch (error) {
+      if (failed(error, "missing") && (error.failure.code as string) === "not-found") return false;
+      throw error;
+    }
+  }
+
+  async list(machine: Inside, path: FsPath): Promise<FsEntry[]> {
+    const entries: FsEntry[] = [];
+    for await (const entry of this.wire.stream("Fs", "List", { machine: inward("machine", ref(machine)), path: pathIn(path) })) entries.push(entryOut(entry));
+    return entries;
+  }
+
+  async mkdir(machine: Inside, path: FsPath, options: { mode?: number } = {}): Promise<void> {
+    await this.wire.unary("Fs", "Mkdir", { machine: inward("machine", ref(machine)), path: pathIn(path), ...(options.mode !== undefined ? { mode: options.mode } : {}) });
+  }
+
+  async remove(machine: Inside, path: FsPath, options: { recursive?: boolean } = {}): Promise<void> {
+    await this.wire.unary("Fs", "Remove", {
+      machine: inward("machine", ref(machine)),
+      path: pathIn(path),
+      ...(options.recursive !== undefined ? { recursive: options.recursive } : {}),
+    });
+  }
+
+  async rename(machine: Inside, from: FsPath, to: FsPath, options: { overwrite?: boolean } = {}): Promise<FsEntry> {
+    return entryOut(
+      await this.wire.unary("Fs", "Rename", {
+        machine: inward("machine", ref(machine)),
+        from: pathIn(from),
+        to: pathIn(to),
+        overwrite: options.overwrite ?? true,
+      }),
+    );
+  }
+
+  async realpath(machine: Inside, path: FsPath): Promise<string> {
+    return utf8.decode(new Uint8Array((await this.wire.unary("Fs", "Realpath", { machine: inward("machine", ref(machine)), path: pathIn(path) }))["path"]));
+  }
+}
