@@ -37,7 +37,8 @@ export DEBIAN_FRONTEND=noninteractive
 say "packages from Ubuntu"
 as_root apt-get update -qq
 as_root apt-get install -y -qq --no-install-recommends \
-    build-essential ca-certificates curl e2fsprogs git gnupg golang-go linux-headers-generic qemu-system-x86 unzip xz-utils zstd \
+    bc bison build-essential ca-certificates cpio curl e2fsprogs erofs-utils flex git gnupg golang-go libelf-dev libssl-dev \
+    linux-headers-generic qemu-system-x86 unzip xz-utils zstd \
     >/dev/null
 
 say "clang, lld and llvm $llvm_major from apt.llvm.org"

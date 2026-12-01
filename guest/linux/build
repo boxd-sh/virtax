@@ -1,0 +1,64 @@
+#!/bin/bash
+set -euo pipefail
+
+version=6.18.66
+sha256=ec20b4abccab56c0656ae93aa869d650b3436edb6a88cf557b66fb44911811a9
+url=https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$version.tar.xz
+
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../.." && pwd)
+fragment=$here/config
+work=${1:-$repository/target/linux}
+mkdir -p "$work"
+work=$(cd "$work" && pwd)
+archive=$work/linux-$version.tar.xz
+source=$work/linux-$version
+
+say() {
+    printf 'linux: %s\n' "$*"
+}
+
+if ! { [ -f "$archive" ] && echo "$sha256  $archive" | sha256sum --check --quiet; }; then
+    say "downloading $url"
+    curl -fsSL --retry 3 -o "$archive.part" "$url"
+    echo "$sha256  $archive.part" | sha256sum --check --quiet
+    mv "$archive.part" "$archive"
+fi
+
+if [ ! -f "$source/Makefile" ]; then
+    say "unpacking linux $version"
+    rm -rf "$source"
+    tar -xJf "$archive" -C "$work"
+fi
+
+cd "$source"
+export KBUILD_BUILD_USER=virtax KBUILD_BUILD_HOST=virtax KBUILD_BUILD_VERSION=1
+KBUILD_BUILD_TIMESTAMP=$(date -u -d "@$(stat -c %Y Makefile)")
+export KBUILD_BUILD_TIMESTAMP
+say "configuring"
+make -s x86_64_defconfig
+scripts/kconfig/merge_config.sh -m -Q .config "$fragment" >/dev/null
+make -s olddefconfig
+
+wrong=0
+while IFS= read -r line; do
+    case "$line" in
+    CONFIG_*=*) name=${line%%=*} ;;
+    "# CONFIG_"*" is not set") name=${line#\# } name=${name%% *} ;;
+    *) continue ;;
+    esac
+    if ! grep -qxF "$line" .config; then
+        got=$(grep -E "^($name=|# $name is not set)" .config || echo "$name is absent")
+        say "asked for $line, got: $got" >&2
+        wrong=1
+    fi
+done <"$fragment"
+if [ "$wrong" -ne 0 ]; then
+    say "the configuration is not what $fragment asks for" >&2
+    exit 1
+fi
+
+say "building bzImage and Module.symvers with $(nproc) jobs"
+make -s -j"$(nproc)" all
+cp arch/x86/boot/bzImage "$work/bzImage"
+say "built $(cat include/config/kernel.release) at $work/bzImage; modules build against $source"
