@@ -29,6 +29,25 @@ const SHELLS: Shells<'static> = Shells(&[&Bash, &Keeping, &Fish]);
 
 struct Keeping;
 
+const ZSH_KEEPING: [(&str, &str); 4] = [
+    (
+        "        local -a other=()\n",
+        "        local -a other=()\n        local -a joined=()\n",
+    ),
+    (
+        "            else\n                other+=(\"$completion\")\n",
+        "            elif [[ \"$value\" == *= || \"$value\" == *\\\\ ]]; then\n                joined+=(\"$completion\")\n            else\n                other+=(\"$completion\")\n",
+    ),
+    (
+        "_describe -V 'values' dirs -S '/' -r '/'\n",
+        "_describe -V 'values' dirs -U -S '/' -r '/'\n",
+    ),
+    (
+        "_describe -V 'values' other\n",
+        "_describe -V 'values' other -U\n        [[ -n $joined ]] && _describe -V 'values' joined -U -S ''\n",
+    ),
+];
+
 impl EnvCompleter for Keeping {
     fn name(&self) -> &'static str {
         Zsh.name()
@@ -48,9 +67,13 @@ impl EnvCompleter for Keeping {
     ) -> std::io::Result<()> {
         let mut script = Vec::new();
         Zsh.write_registration(var, name, bin, completer, &mut script)?;
-        let script = String::from_utf8_lossy(&script)
-            .replace("'values' dirs -S", "'values' dirs -U -S")
-            .replace("'values' other\n", "'values' other -U\n");
+        let mut script = String::from_utf8_lossy(&script).into_owned();
+        for (from, to) in ZSH_KEEPING {
+            if !script.contains(from) {
+                return Err(std::io::Error::other("clap's zsh script has changed"));
+            }
+            script = script.replace(from, to);
+        }
         buf.write_all(script.as_bytes())
     }
 
