@@ -6,6 +6,7 @@ import "virtax/machine/machine.proto";
 
 service Vmm {
   rpc Holding(HoldingRequest) returns (HoldingAnswer);
+  rpc Hold(HoldRequest) returns (Spare);
   rpc Take(TakeRequest) returns (Busy);
   rpc Start(StartRequest) returns (Busy);
   rpc Stop(StopRequest) returns (Busy);
@@ -77,6 +78,10 @@ message Fittings {
 message TakeRequest {
   virtax.machine.Machine machine = 1;
   Fittings fittings = 2;
+}
+
+message HoldRequest {
+  repeated string taps = 1;
 }
 
 message StartRequest {}
