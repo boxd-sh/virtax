@@ -273,7 +273,12 @@ cleanup() {
     for file in "${started[@]}"; do
         ended "$file"
     done
-    for device in $(ip -o link show | grep -o 'virtax-w[a-z]*[0-9]*' | sort -u); do
+    for socket in "$remote"/run/*/worker/vmm/*.sock; do
+        [ -S "$socket" ] || continue
+        pid=$(ss -xlpn | awk -v socket="$socket" '$5 == socket' | grep -o 'pid=[0-9]*' | cut -d= -f2 | head -n 1)
+        [ -n "$pid" ] && kill "$pid" 2>/dev/null
+    done
+    for device in $(ip -o link show | grep -oE 'virtax-(w[a-z]*[0-9]*|x[0-9a-f]+)' | sort -u); do
         ip link del "$device" 2>/dev/null
     done
     [ -n "$loaded" ] && module_down

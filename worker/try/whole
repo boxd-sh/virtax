@@ -24,6 +24,8 @@ from_the_control_node() {
     ssh "$control_host" "awk '/^\[/ { inside = (\$0 ~ /^\[\[?common[].]/) } inside' $control_files/$control_host.toml" >"$cache/control/common.toml"
     chmod 600 "$cache/control/common.toml"
     grep -q '^\[common\]' "$cache/control/common.toml" || { echo "no [common] in $control_host:$control_files/$control_host.toml" >&2; exit 1; }
+    ssh "$control_host" "cat ${VIRTAX_API_KEY_FILE:-/var/tmp/virtax-run-key}" >"$cache/control/api-key" 2>/dev/null || : >"$cache/control/api-key"
+    chmod 600 "$cache/control/api-key"
     scp -q "$control_host:$control_files/grpcurl" "$cache/control/"
     rm -rf "$cache/control/proto"
     scp -q -r "$control_host:$control_files/proto" "$cache/control/"
@@ -31,15 +33,16 @@ from_the_control_node() {
 
 ship_control() {
     local host=$1
-    tar -C "$cache/control" -czf - common.toml grpcurl proto | ssh "$host" "tar -C $remote/bin -xzf - && chmod 600 $remote/bin/common.toml"
+    tar -C "$cache/control" -czf - common.toml api-key grpcurl proto | ssh "$host" "tar -C $remote/bin -xzf - && chmod 600 $remote/bin/common.toml $remote/bin/api-key"
     scp -q "$cache/guest-bzImage" "$host:$remote/bin/guest-bzImage"
     tar -C "$cache" -czf - assets | ssh "$host" "tar -C $remote/bin -xzf -"
 }
 
 api() {
-    local service=$1 method=$2 body=${3:-"{}"} Service
+    local service=$1 method=$2 body=${3:-"{}"} Service key=()
     Service="$(tr '[:lower:]' '[:upper:]' <<<"${service:0:1}")${service:1}"
-    "$bin/grpcurl" -plaintext -max-time 600 -import-path "$bin/proto" -proto "virtax/control/$service.proto" \
+    [ -s "$bin/api-key" ] && key=(-H "authorization: Bearer $(cat "$bin/api-key")")
+    "$bin/grpcurl" "${key[@]}" -plaintext -max-time 600 -import-path "$bin/proto" -proto "virtax/control/$service.proto" \
         -d "$body" "$control_at:7400" "virtax.control.$service.$Service/$method"
 }
 
@@ -82,10 +85,21 @@ worker_joined_up() {
     say "$node joined the cluster: $(api cluster Node "{\"node\": \"$node\"}" | jq -c .)"
 }
 
+vmms_down() {
+    local socket pid
+    for socket in "$(worker_dir "$1")"/vmm/*.sock; do
+        [ -S "$socket" ] || continue
+        pid=$(ss -xlpn | awk -v socket="$socket" '$5 == socket' | grep -o 'pid=[0-9]*' | cut -d= -f2 | head -n 1)
+        [ -n "$pid" ] && kill "$pid" 2>/dev/null
+    done
+    sleep 1
+}
+
 worker_left() {
     local node=$1
     api cluster Leave "{\"node\": \"$node\"}" >/dev/null && say "$node left the cluster" || say "$node could not leave the cluster"
     ended "$(worker_dir "$node")/worker.pid"
+    vmms_down "$node"
     for device in $(ip -o link show | grep -o 'virtax-x[0-9a-f]*' | sort -u); do
         ip link del "$device" 2>/dev/null
     done
@@ -196,7 +210,7 @@ whole() {
     [ -z "$failed" ]
 }
 
-helpers="api worker_dir stretch worker_joined_up worker_left phase_of until_phase until_gone inside steps forget"
+helpers="api vmms_down worker_dir stretch worker_joined_up worker_left phase_of until_phase until_gone inside steps forget"
 build
 guest
 from_the_control_node
