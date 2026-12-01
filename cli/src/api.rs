@@ -22,7 +22,20 @@ pub struct Person {
 pub struct Session {
     pub token: String,
     pub person: Person,
-    pub until: String,
+    #[serde(with = "moment")]
+    pub until: jiff::Timestamp,
+}
+
+mod moment {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(at: &jiff::Timestamp, to: S) -> Result<S::Ok, S::Error> {
+        to.collect_str(at)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<jiff::Timestamp, D::Error> {
+        String::deserialize(from)?.parse().map_err(D::Error::custom)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,6 +60,7 @@ pub fn remembered() -> Option<Remembered> {
     serde_json::from_slice(&text).ok()
 }
 
+#[expect(dead_code, reason = "vx login calls it")]
 pub fn remember(remembered: &Remembered) -> Result<(), Failure> {
     let path = file().ok_or_else(|| {
         Failure::unavailable("there is no home directory to remember the session in")
@@ -74,6 +88,7 @@ pub fn remember(remembered: &Remembered) -> Result<(), Failure> {
     Ok(())
 }
 
+#[expect(dead_code, reason = "vx logout calls it")]
 pub fn forget() {
     if let Some(path) = file() {
         let _ = fs::remove_file(path);
@@ -101,12 +116,7 @@ pub fn proof(to: &str) -> Result<String, Failure> {
     if remembered.api != to {
         return Err(not_signed_in());
     }
-    let ended = remembered
-        .session
-        .until
-        .parse::<jiff::Timestamp>()
-        .is_ok_and(|until| until <= jiff::Timestamp::now());
-    if ended {
+    if remembered.session.until <= jiff::Timestamp::now() {
         return Err(Failure::new(
             Class::Forbidden,
             "the session has ended: sign in again with vx login",
@@ -115,4 +125,29 @@ pub fn proof(to: &str) -> Result<String, Failure> {
         .detail("person", remembered.session.person.id));
     }
     Ok(remembered.session.token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_remembered_session_reads_back() {
+        let remembered = Remembered {
+            api: "api.example.com".into(),
+            session: Session {
+                token: "t".into(),
+                person: Person {
+                    id: "p-1".into(),
+                    email: "a@example.com".into(),
+                    name: None,
+                },
+                until: "2026-12-31T00:00:00Z".parse().unwrap(),
+            },
+        };
+        let text = serde_json::to_string(&remembered).unwrap();
+        assert!(text.contains("\"until\":\"2026-12-31T00:00:00Z\""));
+        let back: Remembered = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.session.until, remembered.session.until);
+    }
 }

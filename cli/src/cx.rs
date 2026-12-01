@@ -15,17 +15,26 @@ impl Cx {
     }
 
     pub fn control(&mut self) -> Result<&mut Control, Failure> {
-        if self.control.is_none() {
-            let name = api::api()?;
-            let proof = api::proof(&name)?;
-            let client = virtax_client::Client::new(&name).map_err(|unreachable| {
-                Failure::unavailable(unreachable.to_string()).detail("api", name.clone())
-            })?;
-            let _ = proof;
-            self.control = Some(client.reach());
-        }
-        self.control
-            .as_mut()
-            .ok_or_else(|| Failure::unavailable("the API cannot be reached"))
+        let control = match self.control.take() {
+            Some(control) => control,
+            None => {
+                let name = api::api()?;
+                let proof = api::proof(&name)?;
+                reach(&name, Some(proof))?
+            }
+        };
+        Ok(self.control.insert(control))
     }
+
+    #[expect(dead_code, reason = "vx login calls it")]
+    pub fn unproven(&self, api: &str) -> Result<Control, Failure> {
+        reach(api, None)
+    }
+}
+
+fn reach(api: &str, proof: Option<String>) -> Result<Control, Failure> {
+    let client = virtax_client::Client::new(api)
+        .map_err(|unreachable| Failure::unavailable(unreachable.to_string()).detail("api", api))?;
+    drop(proof);
+    Ok(client.reach())
 }
