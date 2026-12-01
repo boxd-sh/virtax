@@ -10,19 +10,19 @@ fn vx(words: &[&str]) -> Output {
         .env("HOME", std::env::temp_dir().join("vx-cluster-tests"))
         .env_remove("XDG_CONFIG_HOME")
         .output()
-        .unwrap()
+        .expect("vx runs")
 }
 
 fn usage(words: &[&str]) -> String {
     let output = vx(words);
     assert!(output.status.success());
-    String::from_utf8(output.stdout).unwrap()
+    String::from_utf8(output.stdout).expect("text")
 }
 
 fn invalid(words: &[&str]) {
     let output = vx(words);
     assert_eq!(output.status.code(), Some(2));
-    let problem = String::from_utf8(output.stderr).unwrap();
+    let problem = String::from_utf8(output.stderr).expect("text");
     assert!(problem.starts_with("error: "), "{problem}");
 }
 
