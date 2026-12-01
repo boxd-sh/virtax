@@ -108,6 +108,9 @@ install -m 0755 "$bin_dir/vx" "$cli_stage/vx"
 tar -C "$cli_stage" -czf "$out/vx-linux-x86_64.tar.gz" vx
 install -m 0755 "$bin_dir/virtax-install" "$out/virtax-install-linux-x86_64"
 
+say "packaging @virtax/sdk"
+"$here/build-sdk" "$version"
+
 say "writing manifest.json and SHA256SUMS"
 cat >"$out/manifest.json" <<MANIFEST
 {

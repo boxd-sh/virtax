@@ -66,6 +66,46 @@ printf 'publish: uploading %s/install-vx.sh\n' "$gcs_base"
 gcloud storage cp --cache-control="no-cache, max-age=0" --content-type="text/x-shellscript" \
     "$scratch/install-vx.sh" "$gcs_base/install-vx.sh"
 
+sdk_published=""
+if [ -f "$src/virtax-sdk.meta.json" ]; then
+    sdk_info=$(
+        python3 - "$src/virtax-sdk.meta.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    meta = json.load(f)
+print(meta["name"])
+print(meta["version"])
+print(meta["tarball"])
+PY
+    )
+    sdk_name=$(printf '%s\n' "$sdk_info" | sed -n '1p')
+    sdk_version=$(printf '%s\n' "$sdk_info" | sed -n '2p')
+    sdk_tarball=$(printf '%s\n' "$sdk_info" | sed -n '3p')
+    sdk_tarball_url="$public_base/releases/$version/$sdk_tarball"
+    sdk_packument_gcs="$gcs_base/npm/$sdk_name"
+
+    packument_args=(
+        --meta "$src/virtax-sdk.meta.json"
+        --tarball-url "$sdk_tarball_url"
+        --output "$scratch/packument.json"
+    )
+    if gcloud storage cp "$sdk_packument_gcs" "$scratch/packument-old.json" >/dev/null 2>&1; then
+        packument_args+=(--input "$scratch/packument-old.json")
+    fi
+    if [ "$no_latest" -ne 0 ]; then
+        packument_args+=(--no-latest)
+    fi
+
+    "$here/update-npm-registry" "${packument_args[@]}"
+    printf 'publish: updating %s (%s@%s)\n' "$sdk_packument_gcs" "$sdk_name" "$sdk_version"
+    gcloud storage cp --cache-control="no-cache, max-age=0" \
+        --content-type="application/json" \
+        "$scratch/packument.json" "$sdk_packument_gcs"
+    sdk_published="$sdk_name@$sdk_version"
+fi
+
 cat <<DONE
 
 Published virtax $version to $public_base
@@ -77,3 +117,11 @@ Cluster installer download (latest):
   curl -fsSLO $public_base/latest/virtax-install-darwin-arm64
   curl -fsSLO $public_base/latest/virtax-install-linux-x86_64
 DONE
+if [ -n "$sdk_published" ]; then
+    cat <<SDK
+
+TypeScript SDK ($sdk_published):
+  echo "@virtax:registry=$public_base/npm/" >> .npmrc
+  bun add @virtax/sdk   # or: npm install @virtax/sdk
+SDK
+fi

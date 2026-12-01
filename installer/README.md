@@ -17,6 +17,7 @@ This writes `dist/0.1.0/` containing:
 - `virtax-server-linux-x86_64.tar.gz` — `virtax-{control,console,worker,vmm,ingress}`, `virtax_host.ko`, `install-node.sh`, and systemd unit files
 - `virtax-guest-x86_64.tar.gz` — guest `bzImage`, `assets/` (`virtax-init`, `libvirtax_init.so`, `virtax_guest.ko`), `firmware.fd`, and `manifest`
 - `vx-linux-x86_64.tar.gz` and `virtax-install-linux-x86_64`
+- `virtax-sdk-<semver>.tgz` and `virtax-sdk.meta.json` (the `@virtax/sdk` TypeScript SDK)
 - `manifest.json` (recording the version, pinned `virtax_host.ko` kernel release, and guest library SHA256) and `SHA256SUMS`
 
 ### Optional: add macOS client binaries
@@ -35,7 +36,7 @@ This adds `vx-darwin-<arch>.tar.gz` and `virtax-install-darwin-<arch>` and updat
 ./release/publish 0.1.0
 ```
 
-This uploads `dist/0.1.0/*` to `gs://virtax-releases/releases/0.1.0/`, updates `releases/latest` and `latest/virtax-install-*`, and publishes `install-vx.sh` configured for `https://storage.googleapis.com/virtax-releases`. Pass an explicit second argument (`./release/publish 0.1.0 gs://other-bucket`) to publish elsewhere.
+This uploads `dist/0.1.0/*` to `gs://virtax-releases/releases/0.1.0/`, updates `releases/latest`, `latest/virtax-install-*`, and the static npm registry at `gs://virtax-releases/npm/@virtax/sdk`, and publishes `install-vx.sh` configured for `https://storage.googleapis.com/virtax-releases`. Pass an explicit second argument (`./release/publish 0.1.0 gs://other-bucket`) to publish elsewhere.
 
 ## 2. Installing the `vx` CLI
 
@@ -46,6 +47,22 @@ curl -fsSL https://storage.googleapis.com/virtax-releases/install-vx.sh | sh
 Environment overrides:
 - `VIRTAX_VERSION=0.1.0` — install a specific version instead of `latest`
 - `VIRTAX_INSTALL_DIR=/usr/local/bin` — override the default `~/.local/bin`
+
+## 2b. Installing the `@virtax/sdk` TypeScript SDK
+
+The SDK is hosted as a static npm registry in the same GCS release bucket (no npmjs.org publish required). Point the `@virtax` scope at it in `.npmrc` (works with `bun`, `npm`, `pnpm`, and `yarn`):
+
+```ini
+@virtax:registry=https://storage.googleapis.com/virtax-releases/npm/
+```
+
+Then install normally with semver ranges or `latest`:
+
+```sh
+bun add @virtax/sdk
+# or
+npm install @virtax/sdk
+```
 
 ## 3. Deploying a cluster with `virtax-install`
 
