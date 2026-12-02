@@ -392,6 +392,11 @@ impl LayerStore {
         Ok(aside)
     }
 
+    /// How many segments of the log the pool holds for this layer.
+    pub fn places_held(&self) -> u64 {
+        self.places.read().map_or(0, |places| places.len() as u64)
+    }
+
     pub fn set_place(&self, ordinal: u32, place: PoolPlace) {
         if let Ok(mut places) = self.places.write() {
             places.insert(ordinal, place);
@@ -549,6 +554,29 @@ impl LayerStore {
                 came(chunk, Came::Here);
             } else {
                 came(chunk, self.fetched(chunk, at - chunk * self.chunk, part)?);
+            }
+            done += step;
+        }
+        Ok(())
+    }
+
+    /// Reads `into` from `address` as a read does, except that what is not
+    /// here is read from the pool and not kept on this worker's disk: for the
+    /// cleaner, which reads segments that are about to be given back.
+    pub fn read_through(&self, address: u64, into: &mut [u8]) -> Result<(), StoreError> {
+        let mut done = 0;
+        while done < into.len() {
+            let at = address + done as u64;
+            let chunk = at / self.chunk;
+            let step = ((chunk + 1) * self.chunk - at).min((into.len() - done) as u64) as usize;
+            let part = &mut into[done..done + step];
+            if at >= self.local_from() || self.has(chunk) {
+                self.read_local(at, part)?;
+            } else {
+                let place = self
+                    .place(self.ordinal(at))
+                    .ok_or(StoreError::NoSegment(at))?;
+                place.pool.read(place.at + at % self.segment, part)?;
             }
             done += step;
         }

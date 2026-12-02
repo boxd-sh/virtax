@@ -157,6 +157,10 @@ pub enum Told {
         segments: Vec<(PoolName, u64)>,
     },
     Disk(DiskUsage),
+    /// The volumes a machine's write has waited more than a second on, for
+    /// their logs to come within their bound in the pool; all of them, each
+    /// time the set changes.
+    Waiting(Vec<VolumeName>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

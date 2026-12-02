@@ -51,6 +51,9 @@ pub mod storage {
     pub const LOCAL_FREE: &str = "virtax.storage.local.free";
     pub const LOCAL_TIGHT: &str = "virtax.storage.local.tight";
     pub const CACHE_EVICTED_BYTES: &str = "virtax.storage.cache.evicted.bytes";
+    /// How long a machine's write waited for its disk's log to come within
+    /// its bound in the pool.
+    pub const WRITE_WAIT_DURATION: &str = "virtax.storage.write.wait.duration";
 }
 
 pub mod raft {

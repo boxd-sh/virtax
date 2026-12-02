@@ -1051,6 +1051,64 @@ fn a_region_written_over_and_over_keeps_the_log_near_what_its_map_reaches() {
 }
 
 #[test]
+fn a_full_disk_written_over_at_random_keeps_its_log_within_a_quarter_over_what_it_holds() {
+    let place = Place::new(1024 * MIB, 4 * MIB, 2 * MIB);
+    let size = 64 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    for at in (0..size).step_by(MIB as usize) {
+        model.write(&disk, at, &pattern(at + 1, MIB as usize));
+    }
+    let mut state = 77u64;
+    let mut most = 0;
+    for round in 0..4000u64 {
+        state = next(state);
+        let len = [65536u64, 262_144, 16384][(round % 3) as usize];
+        let at = (state >> 11) % (size / len) * len;
+        model.write(&disk, at, &pattern(state, len as usize));
+        if round % 500 == 499 {
+            disk.flush().expect("a flush");
+            settle(&engine);
+            let found = stats(&engine, "v-0");
+            let reached: u64 = found.live.values().sum();
+            let in_the_pool = held(&place.record, "v-0") as u64 * 4 * MIB;
+            most = most.max(in_the_pool);
+            let holding = found.live.len() as u64 * 4 * MIB;
+            assert!(
+                holding <= reached + reached / 4 + 5 * 4 * MIB,
+                "after {round} writes the log's segments that a read reaches come to {} MiB for {} MiB it reaches",
+                holding / MIB,
+                reached / MIB
+            );
+            assert!(
+                in_the_pool <= holding + 12 * 4 * MIB,
+                "after {round} writes the pool holds {} MiB of the log, {} MiB of it in segments not given back yet",
+                in_the_pool / MIB,
+                (in_the_pool - holding) / MIB
+            );
+        }
+    }
+    model.check(&disk);
+    eprintln!(
+        "the pool held at most {} MiB of the log of a 64 MiB disk",
+        most / MIB
+    );
+}
+
+/// The most the pool holds of a live layer's log whose map reaches `reached`
+/// bytes, as the engine bounds it: segments holding what a read reaches, at
+/// most a quarter over it and 4 more; dead ones waiting out two checkpoints of
+/// at least 4 segments each before they are given back; two checkpoints of a
+/// segment each; the segment being written and the one being pushed.
+fn most_a_log_holds(reached: u64, segment: u64) -> u64 {
+    reached + reached / 4 + (4 + 2 * 4 + 2 + 2) * segment
+}
+
+#[test]
 fn a_log_cleaned_while_it_is_written_and_stopped_in_the_middle_reads_the_same_everywhere() {
     let place = Place::small();
     let size = 32 * MIB;
@@ -1077,7 +1135,7 @@ fn a_log_cleaned_while_it_is_written_and_stopped_in_the_middle_reads_the_same_ev
     assert!(given_back, "no segment was ever given back");
     let in_the_pool = held(&place.record, "v-0") as u64 * 4 * MIB;
     assert!(
-        in_the_pool < 3 * size,
+        in_the_pool <= most_a_log_holds(size, 4 * MIB),
         "the pool holds {in_the_pool} bytes of the log of a {size}-byte disk"
     );
     let engine = place.worker("worker-0");
@@ -3268,6 +3326,8 @@ fn a_segment_given_back_whose_tell_was_lost_is_given_back_again_after_a_restart(
     model.check(&disk);
 }
 
+#[path = "engine/bound.rs"]
+mod bound;
 struct CrashingAtFrozen {
     inner: Arc<View>,
     armed: Arc<AtomicBool>,

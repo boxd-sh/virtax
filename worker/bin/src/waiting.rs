@@ -24,6 +24,9 @@ pub enum Source {
     /// The cluster refused a place in the pool the worker had granted for one
     /// of the machine's layers: what was written there is not safe.
     Pool,
+    /// A disk's writes wait for what the disk holds in the pool to come
+    /// within its bound.
+    PoolRoom,
 }
 
 const BETWEEN: &str = "; ";
