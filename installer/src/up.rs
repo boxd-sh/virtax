@@ -175,10 +175,26 @@ async fn preflight(spec: &ClusterSpec, manifest: &ReleaseManifest) -> Result<()>
         checks.spawn(async move { preflight_host(&name, &target, None).await });
     }
 
+    // Every node is checked before any is changed, and every failure is named, not only the first.
+    let mut failed = Vec::new();
     while let Some(joined) = checks.join_next().await {
-        joined.context("preflight task panicked")??;
+        if let Err(error) = joined.context("preflight task panicked")? {
+            failed.push(format!("{error:#}"));
+        }
     }
-    Ok(())
+    preflight_refusal(failed)
+}
+
+/// One refusal naming every node the preflight found wrong, or none.
+pub(crate) fn preflight_refusal(mut failed: Vec<String>) -> Result<()> {
+    if failed.is_empty() {
+        return Ok(());
+    }
+    failed.sort();
+    bail!(
+        "preflight refused the rollout before any node was changed:\n  {}",
+        failed.join("\n  ")
+    )
 }
 
 async fn preflight_host(name: &str, target: &str, worker_kernel: Option<&str>) -> Result<()> {

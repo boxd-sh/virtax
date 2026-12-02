@@ -141,3 +141,164 @@ fn the_preflight_accepts_a_listed_kernel_and_refuses_another_in_the_same_words()
         )
     );
 }
+
+/// Runs install-node.sh as a worker with stand-in commands: `uname` answers `running`, `curl` serves a release whose
+/// manifest lists `listed`, and every command that changes a host only records that it was called.
+fn install_node_as_worker(running: &str, listed: &[&str]) -> (i32, String, Vec<String>) {
+    let dir = TempDir::new().expect("a directory");
+    let bin = dir.path().join("bin");
+    let served = dir.path().join("served");
+    let called = dir.path().join("called");
+    std::fs::create_dir_all(&bin).expect("a bin");
+    std::fs::create_dir_all(&served).expect("a release");
+    let kernels = listed
+        .iter()
+        .map(|kernel| format!("\"{kernel}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let manifest = format!(
+        "{{\n  \"version\": \"r1\",\n  \"kernel_release\": \"{}\",\n  \"kernel_releases\": [{kernels}],\n  \"guest_library\": \"g\"\n}}\n",
+        listed.first().copied().unwrap_or("")
+    );
+    std::fs::write(served.join("manifest.json"), &manifest).expect("a manifest");
+    let sum = Command::new("sha256sum")
+        .arg(served.join("manifest.json"))
+        .output()
+        .expect("sha256sum runs");
+    let sum = String::from_utf8_lossy(&sum.stdout);
+    let sum = sum.split_whitespace().next().expect("a sum");
+    std::fs::write(served.join("SHA256SUMS"), format!("{sum}  manifest.json\n")).expect("sums");
+    let script = |name: &str, body: &str| {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("a stand-in");
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("an executable stand-in");
+    };
+    let record = |name: &str| format!("echo {name} \"$@\" >> {}; exit 0", called.display());
+    script("id", "echo 0");
+    script("uname", &format!("echo {running}"));
+    script("dpkg", "exit 0");
+    script(
+        "curl",
+        &format!(
+            "echo curl \"$@\" >> {called}\nwhile [ $# -gt 0 ]; do case \"$1\" in -o) dest=$2; shift 2 ;; http*) url=$1; shift ;; *) shift ;; esac; done\nsrc={served}/$(basename \"$url\")\n[ -f \"$src\" ] || exit 22\ncp \"$src\" \"$dest\"",
+            called = called.display(),
+            served = served.display()
+        ),
+    );
+    for changing in [
+        "mkdir",
+        "chmod",
+        "apt-get",
+        "install",
+        "systemctl",
+        "tar",
+        "depmod",
+        "mv",
+    ] {
+        script(changing, &record(changing));
+    }
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(INSTALL_NODE)
+        .arg("install-node.sh")
+        .args([
+            "--role",
+            "worker",
+            "--base-url",
+            "http://release.example",
+            "--version",
+            "r1",
+        ])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .output()
+        .expect("bash runs");
+    let calls = std::fs::read_to_string(&called)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        calls,
+    )
+}
+
+fn changed(calls: &[String]) -> Vec<&String> {
+    calls
+        .iter()
+        .filter(|call| !call.starts_with("curl "))
+        .collect()
+}
+
+#[test]
+fn a_worker_below_6_17_is_refused_before_anything_is_fetched_or_changed() {
+    let (code, said, calls) = install_node_as_worker(
+        "6.8.0-149-generic",
+        &["6.17.0-41-generic", "6.17.0-42-generic"],
+    );
+    assert_eq!(code, 1);
+    assert_eq!(
+        said,
+        "this host runs kernel 6.8.0-149-generic, and the host module needs 6.17 or later"
+    );
+    assert!(calls.is_empty(), "{calls:?}");
+}
+
+#[test]
+fn a_worker_off_the_release_list_is_refused_before_anything_is_changed() {
+    let (code, said, calls) = install_node_as_worker(
+        "6.17.0-99-generic",
+        &["6.17.0-42-generic", "6.17.0-41-generic"],
+    );
+    assert_eq!(code, 1);
+    assert!(
+        said.ends_with(
+            "this host runs kernel 6.17.0-99-generic, and release r1 has the host module only for kernels 6.17.0-41-generic, 6.17.0-42-generic"
+        ),
+        "{said}"
+    );
+    assert!(changed(&calls).is_empty(), "{calls:?}");
+    assert!(
+        calls.iter().any(|call| call.contains("manifest.json")),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn a_worker_on_a_listed_kernel_goes_on_to_change_the_host() {
+    let (_, _, calls) = install_node_as_worker(
+        "6.17.0-42-generic",
+        &["6.17.0-41-generic", "6.17.0-42-generic"],
+    );
+    assert!(
+        changed(&calls)
+            .first()
+            .is_some_and(|call| call.starts_with("mkdir ")),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn every_worker_the_preflight_finds_wrong_is_named_in_one_refusal() {
+    let refused = crate::up::preflight_refusal(vec![
+        "preflight failed on node 'w2' (w2): this host runs kernel 6.8.0-149-generic, and the host module needs 6.17 or later".to_owned(),
+        "preflight failed on node 'w1' (w1): this host runs kernel 6.8.0-149-generic, and the host module needs 6.17 or later".to_owned(),
+    ])
+    .expect_err("a refusal");
+    let said = format!("{refused:#}");
+    assert!(
+        said.starts_with("preflight refused the rollout before any node was changed:"),
+        "{said}"
+    );
+    assert!(said.contains("'w1'") && said.contains("'w2'"), "{said}");
+    assert!(crate::up::preflight_refusal(Vec::new()).is_ok());
+}

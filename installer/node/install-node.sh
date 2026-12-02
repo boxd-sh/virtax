@@ -158,6 +158,42 @@ install_server_bundle() {
     printf '%s\n' "$version" >"$stamp"
 }
 
+kernel_new_enough() {
+    local running=$1
+    if [ "$(printf '%s\n' 6.17 "${running%%-*}" | sort -V | head -n 1)" != 6.17 ]; then
+        echo "this host runs kernel $running, and the host module needs 6.17 or later" >&2
+        return 1
+    fi
+}
+
+release_kernels() {
+    local manifest=$1 listed
+    listed=$(sed -n 's/.*"kernel_releases": *\[\(.*\)\].*/\1/p' "$manifest")
+    if [ -z "$listed" ]; then
+        listed=$(sed -n 's/.*"kernel_release": *\("[^"]*"\).*/\1/p' "$manifest")
+    fi
+    printf '%s\n' "$listed" | tr ',' '\n' | tr -d ' "' | sed '/^$/d'
+}
+
+kernel_listed() {
+    local manifest=$1 running=$2
+    if release_kernels "$manifest" | grep -qxF "$running"; then
+        return 0
+    fi
+    local kernels
+    kernels=$(release_kernels "$manifest" | sort -V | sed ':a;N;$!ba;s/\n/, /g')
+    echo "this host runs kernel $running, and release $version has the host module only for kernels ${kernels:-none}" >&2
+    return 1
+}
+
+check_worker_kernel() {
+    local running
+    running=$(uname -r)
+    fetch_sums
+    fetch_verified "manifest.json" "$scratch/manifest.json"
+    kernel_listed "$scratch/manifest.json" "$running" || exit 1
+}
+
 host_module_for() {
     local unpack=$1 running=$2
     if [ -f "$unpack/modules/$running/virtax_host.ko" ]; then
@@ -335,10 +371,23 @@ ensure_amd_avic() {
     fi
 }
 
+# A worker on a kernel this release has no host module for is refused before anything on it is changed.
+kernel_checked=0
+if [ "$role" = "worker" ]; then
+    kernel_new_enough "$(uname -r)" || exit 1
+    if command -v curl >/dev/null 2>&1; then
+        check_worker_kernel
+        kernel_checked=1
+    fi
+fi
+
 mkdir -p /etc/virtax /var/lib/virtax /usr/share/virtax
 chmod 0700 /etc/virtax
 
 ensure_packages
+if [ "$role" = "worker" ] && [ "$kernel_checked" -eq 0 ]; then
+    check_worker_kernel
+fi
 fetch_sums
 install_server_bundle
 
