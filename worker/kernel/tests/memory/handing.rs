@@ -7,7 +7,7 @@ use crate::mapping::Address;
 
 const HANDED: &str = "VIRTAX_TRY_HANDED";
 
-fn send_descriptor(socket: &std::os::unix::net::UnixStream, descriptor: i32) {
+pub(crate) fn send_descriptor(socket: &std::os::unix::net::UnixStream, descriptor: i32) {
     let mut byte = [0u8; 1];
     let mut vector = libc::iovec {
         iov_base: byte.as_mut_ptr().cast(),
@@ -36,7 +36,7 @@ fn send_descriptor(socket: &std::os::unix::net::UnixStream, descriptor: i32) {
     assert_eq!(sent, 1, "{}", std::io::Error::last_os_error());
 }
 
-fn receive_descriptor(socket: i32) -> i32 {
+pub(crate) fn receive_descriptor(socket: i32) -> i32 {
     let mut byte = [0u8; 1];
     let mut vector = libc::iovec {
         iov_base: byte.as_mut_ptr().cast(),

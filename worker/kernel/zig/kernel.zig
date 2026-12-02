@@ -113,6 +113,9 @@ pub const file = struct {
     extern fn virtax_file_open_away(path: [*:0]const u8, size: *u64) ?*File;
     extern fn virtax_file_write_at(to: *File, index: u64, page: *Page) c_int;
     extern fn virtax_file_read_at(from: *File, index: u64, page: *Page) c_int;
+    extern fn virtax_file_start(of: *File, first: u64, last: u64) c_int;
+    extern fn virtax_file_finish(of: *File, first: u64, last: u64) c_int;
+    extern fn virtax_file_open_direct(path: [*:0]const u8) ?*File;
     pub const open = virtax_file_open;
     pub const close = virtax_file_close;
     pub const readPage = virtax_file_page;
@@ -120,6 +123,9 @@ pub const file = struct {
     pub const openAway = virtax_file_open_away;
     pub const writeAt = virtax_file_write_at;
     pub const readAt = virtax_file_read_at;
+    pub const start = virtax_file_start;
+    pub const finish = virtax_file_finish;
+    pub const openDirect = virtax_file_open_direct;
 };
 
 pub const inode = struct {

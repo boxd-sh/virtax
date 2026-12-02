@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use virtax_host_module::{Control, Held, PAGE, Storage};
 use virtax_machine::{Bytes, HostFile};
 
-use crate::common::{forgotten, freeze, frozen_layer, mapped, read_out, removed, try_directory};
+use crate::common::{away_directory, forgotten, freeze, frozen_layer, mapped, read_out, removed};
 use crate::mapping::{Address, Mapping};
 
 const MIB: u64 = 1 << 20;
@@ -39,7 +39,7 @@ struct File(PathBuf);
 
 impl File {
     fn made(label: &str, size: u64) -> Self {
-        let path = try_directory().join(format!("virtax-away-{label}-{}", std::process::id()));
+        let path = away_directory().join(format!("virtax-away-{label}-{}", std::process::id()));
         std::fs::File::create(&path)
             .and_then(|file| file.set_len(size))
             .expect("the test machine can do this");
@@ -344,5 +344,276 @@ fn freezing_again_and_again_while_threads_fault_with_a_keep_ordered_reads_no_cha
         "virtax-try: {freezes} freezes in {round} regions over {}s while {threads} threads faulted, with a keep ordered",
         started.elapsed().as_secs()
     );
+    stop_putting_away(&control);
+}
+
+const CACHE_BOUND: u64 = 8 * MIB;
+
+struct Resident {
+    address: *mut libc::c_void,
+    pages: usize,
+}
+
+// SAFETY: the mapping is read only through mincore, which takes no memory of the process but the vector it fills.
+unsafe impl Send for Resident {}
+// SAFETY: see Send: mincore only reads the page tables of the mapping.
+unsafe impl Sync for Resident {}
+
+impl Resident {
+    fn of(file: &File) -> Self {
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&file.0)
+            .expect("the test machine can do this");
+        let size = opened.metadata().expect("the test machine can do this").len();
+        let length = usize::try_from(size).expect("the test machine can do this");
+        // SAFETY: a shared read-only mapping of the file, only ever given to mincore and unmapped on drop.
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                length,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                std::os::fd::AsRawFd::as_raw_fd(&opened),
+                0,
+            )
+        };
+        assert_ne!(address, libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
+        Self {
+            address,
+            pages: length / PAGE as usize,
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        let mut vector = vec![0u8; self.pages];
+        // SAFETY: the vector has one byte for each page of the mapping.
+        let answer = unsafe { libc::mincore(self.address, self.pages * PAGE as usize, vector.as_mut_ptr()) };
+        assert_eq!(answer, 0, "{}", std::io::Error::last_os_error());
+        vector.iter().filter(|byte| **byte & 1 != 0).count() as u64 * PAGE
+    }
+}
+
+impl Drop for Resident {
+    fn drop(&mut self) {
+        // SAFETY: the address and length are those mmap returned.
+        unsafe { libc::munmap(self.address, self.pages * PAGE as usize) };
+    }
+}
+
+fn watched<T>(resident: &Resident, work: impl FnOnce() -> T) -> (T, u64) {
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let mut most = 0;
+            while !done.load(Ordering::Acquire) {
+                most = most.max(resident.bytes());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            most.max(resident.bytes())
+        });
+        let answer = work();
+        done.store(true, Ordering::Release);
+        (answer, watcher.join().expect("the watcher does not panic"))
+    })
+}
+
+fn mib_per_second(bytes: u64, took: Duration) -> f64 {
+    bytes as f64 / MIB as f64 / took.as_secs_f64()
+}
+
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn pages_go_out_and_come_back_fast_with_little_of_the_file_in_the_host_cache_at_any_time() {
+    const REGION: u64 = 768 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("speed", 1024 * MIB);
+    let keep = 128 * MIB;
+    let resident = Resident::of(&file);
+    let _away = put_away(&control, &file, keep);
+    let (region, mapping) = mapped(&control, REGION, &[], &format!("speed-{run}"));
+    let (out, cached_out) = watched(&resident, || {
+        let started = Instant::now();
+        for index in 0..REGION {
+            fill(&mapping, 7, index);
+        }
+        while held(&control).in_memory.0 > keep {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (held(&control).put_away.0, started.elapsed())
+    });
+    let ((wrong, back), cached_back) = watched(&resident, || {
+        let started = Instant::now();
+        let wrong = whole(&mapping, 7, REGION);
+        (wrong, started.elapsed())
+    });
+    assert_eq!(wrong, 0, "every page comes back as it was written");
+    println!(
+        "virtax-try: {} MiB put away at {:.0} MiB/s and brought back at {:.0} MiB/s (each page alone and synchronous: 37 MB/s); at most {} KiB of the file in the host's page cache while putting away and {} KiB while bringing back, against a bound of {} KiB",
+        out.0 / MIB,
+        mib_per_second(out.0, out.1),
+        mib_per_second(out.0, back),
+        cached_out / 1024,
+        cached_back / 1024,
+        CACHE_BOUND / 1024
+    );
+    assert!(
+        cached_out <= CACHE_BOUND && cached_back <= CACHE_BOUND,
+        "the host's page cache holds at most {} KiB of the file: {cached_out} and {cached_back} bytes",
+        CACHE_BOUND / 1024
+    );
+    removed(&control, vec![(region, mapping)]);
+    stop_putting_away(&control);
+}
+
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_page_put_away_a_moment_ago_reads_right_while_its_batch_may_still_be_written_back() {
+    const REGION: u64 = 192 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("moment", 512 * MIB);
+    let keep = 64 * MIB;
+    let _away = put_away(&control, &file, keep);
+    let (region, mapping) = mapped(&control, REGION, &[], &format!("moment-{run}"));
+    let (other, pushing) = mapped(&control, REGION, &[], &format!("moment-push-{run}"));
+    for index in 0..REGION {
+        fill(&mapping, 1, index);
+    }
+    let pushed = pushing.address();
+    let stop = AtomicBool::new(false);
+    let checked = std::thread::scope(|scope| {
+        let pusher = scope.spawn(|| {
+            let mut round = 0;
+            while !stop.load(Ordering::Acquire) {
+                for index in 0..REGION {
+                    fill_at(&pushed, 100 + round, index);
+                }
+                round += 1;
+            }
+        });
+        let mut checked = 0;
+        for round in 0..6u64 {
+            for index in (0..REGION).rev() {
+                let tag = 1 + round;
+                assert_eq!(
+                    mapping.page(index),
+                    pattern(tag, index).as_slice(),
+                    "page {index} reads as written in round {round}"
+                );
+                fill(&mapping, tag + 1, index);
+                checked += 1;
+            }
+        }
+        stop.store(true, Ordering::Release);
+        pusher.join().expect("the pusher does not panic");
+        checked
+    });
+    println!(
+        "virtax-try: {checked} pages read right while another region kept {} MiB being put away",
+        REGION * PAGE / MIB
+    );
+    removed(&control, vec![(region, mapping), (other, pushing)]);
+    stop_putting_away(&control);
+}
+
+const FILLER: &str = "VIRTAX_TRY_AWAY_FILLER";
+
+#[test]
+#[ignore = "run by a_worker_killed_while_pages_are_put_away_loses_nothing_its_machine_wrote"]
+fn handed_memory_is_filled_until_killed() {
+    let Ok(handed) = std::env::var(FILLER) else {
+        return;
+    };
+    let mut words = handed.split(',').map(|word| word.parse::<u64>().unwrap());
+    let socket = i32::try_from(words.next().unwrap()).unwrap();
+    let size = usize::try_from(words.next().unwrap()).unwrap();
+    let descriptor = crate::handing::receive_descriptor(socket);
+    // SAFETY: a shared mapping of the descriptor just received; the process is killed while it is mapped.
+    let address = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            descriptor,
+            0,
+        )
+    };
+    assert_ne!(address, libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
+    let memory = Address(address.cast());
+    let mut out = std::io::stdout();
+    for index in 0..size as u64 / PAGE {
+        fill_at(&memory, 9, index);
+        if index % 64 == 63 {
+            use std::io::Write;
+            let _ = writeln!(out, "{}", index + 1);
+            let _ = out.flush();
+        }
+    }
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_worker_killed_while_pages_are_put_away_loses_nothing_its_machine_wrote() {
+    use std::io::BufRead;
+    use std::os::fd::AsRawFd;
+    const REGION: u64 = 256 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("killed", 512 * MIB);
+    let keep = 64 * MIB;
+    let _away = put_away(&control, &file, keep);
+    let (region, mapping) = mapped(&control, REGION, &[], &format!("killed-{run}"));
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    // SAFETY: clearing close-on-exec on a descriptor this process owns, so that the child inherits it.
+    let inherited = unsafe { libc::fcntl(theirs.as_raw_fd(), libc::F_SETFD, 0) };
+    assert_eq!(inherited, 0);
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "away::handed_memory_is_filled_until_killed",
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
+        .env(FILLER, format!("{},{}", theirs.as_raw_fd(), mapping.size))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(theirs);
+    crate::handing::send_descriptor(&ours, mapping.memory.file().as_raw_fd());
+    let mut written = 0u64;
+    for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines() {
+        let Ok(line) = line else { break };
+        if let Ok(count) = line.trim().parse::<u64>() {
+            written = count;
+        }
+        if written >= REGION * 3 / 4 {
+            break;
+        }
+    }
+    child.kill().expect("the filler is killed");
+    let _ = child.wait();
+    let at_kill = held(&control);
+    assert!(
+        at_kill.put_away.0 > 0 || at_kill.in_memory.0 > keep,
+        "pages were being put away when the filler was killed: {at_kill:?}"
+    );
+    assert_eq!(
+        whole(&mapping, 9, written),
+        0,
+        "every page the killed process wrote reads as it wrote it"
+    );
+    println!(
+        "virtax-try: a process killed after writing {} MiB while {} MiB was put away: every page it wrote reads back",
+        written * PAGE / MIB,
+        at_kill.put_away.0 / MIB
+    );
+    removed(&control, vec![(region, mapping)]);
     stop_putting_away(&control);
 }

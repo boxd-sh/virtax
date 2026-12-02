@@ -1,6 +1,8 @@
+#include <linux/fadvise.h>
 #include <linux/fs.h>
 #include <linux/bvec.h>
 #include <linux/highmem.h>
+#include <linux/pagemap.h>
 #include <linux/uio.h>
 
 #include "virtax.h"
@@ -54,12 +56,11 @@ bool virtax_file_data(struct file *file, u64 from, u64 *data, u64 *hole)
 
 struct file *virtax_file_open_away(const char *path, u64 *size)
 {
-	struct file *file = filp_open(path, O_RDWR | O_LARGEFILE | O_DIRECT, 0);
+	struct file *file = filp_open(path, O_RDWR | O_LARGEFILE, 0);
 
 	if (IS_ERR(file))
-		file = filp_open(path, O_RDWR | O_LARGEFILE, 0);
-	if (IS_ERR(file))
 		return NULL;
+	vfs_fadvise(file, 0, 0, POSIX_FADV_RANDOM);
 	*size = i_size_read(file_inode(file));
 	return file;
 }
@@ -86,5 +87,31 @@ int virtax_file_write_at(struct file *file, u64 index, struct page *page)
 
 int virtax_file_read_at(struct file *file, u64 index, struct page *page)
 {
-	return virtax_file_page_io(file, index, page, false);
+	int error = virtax_file_page_io(file, index, page, false);
+
+	invalidate_mapping_pages(file->f_mapping, index, index);
+	return error;
+}
+
+int virtax_file_start(struct file *file, u64 first, u64 last)
+{
+	return filemap_fdatawrite_range(file->f_mapping, (loff_t)first << PAGE_SHIFT,
+					((loff_t)(last + 1) << PAGE_SHIFT) - 1);
+}
+
+int virtax_file_finish(struct file *file, u64 first, u64 last)
+{
+	struct address_space *mapping = file->f_mapping;
+	int error = filemap_fdatawait_range(mapping, (loff_t)first << PAGE_SHIFT,
+					    ((loff_t)(last + 1) << PAGE_SHIFT) - 1);
+
+	invalidate_mapping_pages(mapping, first, last);
+	return error;
+}
+
+struct file *virtax_file_open_direct(const char *path)
+{
+	struct file *file = filp_open(path, O_RDONLY | O_LARGEFILE | O_DIRECT, 0);
+
+	return IS_ERR(file) ? NULL : file;
 }

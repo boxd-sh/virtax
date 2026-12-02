@@ -162,6 +162,10 @@ pub(crate) fn try_directory() -> PathBuf {
     PathBuf::from(std::env::var("VIRTAX_TRY_DIR").unwrap_or_else(|_| "/tmp".into()))
 }
 
+pub(crate) fn away_directory() -> PathBuf {
+    std::env::var_os("VIRTAX_TRY_AWAY_DIR").map_or_else(try_directory, PathBuf::from)
+}
+
 pub(crate) fn quiet() -> bool {
     std::env::var_os("VIRTAX_TRY_QUIET").is_some()
 }
