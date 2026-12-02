@@ -113,6 +113,12 @@ enum Command {
         #[arg(long, value_parser = size, default_value = "16m", help = "bytes per write zeroes command")]
         step: u64,
     },
+    Heads {
+        #[arg(long, value_parser = size, default_value = "64m", help = "bytes per segment")]
+        segment: u64,
+        #[arg(long, help = "write zeroes over each segment's first 4 KiB first")]
+        zero: bool,
+    },
     Pattern {
         #[arg(long, value_parser = size)]
         offset: u64,
@@ -352,6 +358,7 @@ fn main() -> Result<()> {
             len,
             step,
         } => clear(t, how, offset, len, step),
+        Command::Heads { segment, zero } => heads(t, segment, zero),
         Command::Pattern { offset, len, seed } => {
             use std::io::Write;
             std::io::stdout().write_all(&pattern(seed, offset, len as usize))?;
@@ -909,6 +916,61 @@ fn clear(t: &Target, how: Clear, offset: u64, len: Option<u64>, step: u64) -> Re
         (end - offset) as f64 / (1u64 << 30) as f64,
         start.elapsed().as_secs_f64()
     );
+    d.close();
+    Ok(())
+}
+
+fn heads(t: &Target, segment: u64, zero: bool) -> Result<()> {
+    let mut d = t.device()?;
+    let size = d.bytes();
+    let ats: Vec<u64> = (0..size).step_by(segment as usize).collect();
+    if zero {
+        let start = Instant::now();
+        for batch in ats.chunks(4096) {
+            let ios: Vec<Io> = batch
+                .iter()
+                .map(|at| Io::WriteZeroes {
+                    lba: at >> d.ns.lba_shift,
+                    blocks: (4096 >> d.ns.lba_shift) as u32,
+                    deallocate: false,
+                })
+                .collect();
+            d.run(ios)?;
+        }
+        println!(
+            "segment heads zeroed: {} in {:.2} s",
+            ats.len(),
+            start.elapsed().as_secs_f64()
+        );
+    }
+    let start = Instant::now();
+    let mut written = Vec::new();
+    for batch in ats.chunks(4096) {
+        let ios: Vec<Io> = batch
+            .iter()
+            .map(|at| Io::Read {
+                lba: at >> d.ns.lba_shift,
+                blocks: (4096 >> d.ns.lba_shift) as u32,
+            })
+            .collect();
+        for (at, data) in batch.iter().zip(d.run(ios)?) {
+            if let Data::Read(b) = data
+                && b.iter().any(|byte| *byte != 0)
+            {
+                written.push((*at, hex(&b[..32])));
+            }
+        }
+    }
+    println!(
+        "segment heads read: {} of {} MiB each, {} not zero, in {:.2} s",
+        ats.len(),
+        segment >> 20,
+        written.len(),
+        start.elapsed().as_secs_f64()
+    );
+    for (at, head) in written.iter().take(10) {
+        println!("  {at}: {head}");
+    }
     d.close();
     Ok(())
 }
