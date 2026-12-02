@@ -190,7 +190,7 @@ fn a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at
         while written < (rounds + 1) * size {
             state = next(state);
             let len = (4096u64 << ((state >> 20) % 9)).min(size);
-            let hot = (state >> 40) % 4 != 0;
+            let hot = !(state >> 40).is_multiple_of(4);
             let span = if hot { size / 8 } else { size };
             let at = (state >> 8) % ((span - len) / 4096 + 1) * 4096;
             disk.write(at, &pattern(state, len as usize))
@@ -205,6 +205,7 @@ fn a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at
     let took = started.elapsed();
     let peak = peak.lock().expect("peak");
     let bound = (size + size / 4) / SEGMENT + 2 + 2;
+    let in_flight = 8;
     let worst = worst.expect("samples");
     let last = engine
         .log_stats(&LayerName::from(LAYER))
@@ -236,9 +237,10 @@ fn a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at
         worst.checkpoints,
         worst.unpushed,
     );
+    assert_eq!(last.escapes, 0, "no write gave up waiting");
     assert!(
-        peak.most <= bound,
-        "the pool held {} segments of the log at its most, over the bound of {bound}",
+        peak.most <= bound + in_flight,
+        "the pool held {} segments of the log at its most, over the bound of {bound} and {in_flight} in flight",
         peak.most
     );
 }

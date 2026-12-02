@@ -392,6 +392,11 @@ impl LayerStore {
         Ok(aside)
     }
 
+    /// How many segments of the log the pool holds for this layer.
+    pub fn places_held(&self) -> u64 {
+        self.places.read().map_or(0, |places| places.len() as u64)
+    }
+
     pub fn set_place(&self, ordinal: u32, place: PoolPlace) {
         if let Ok(mut places) = self.places.write() {
             places.insert(ordinal, place);

@@ -11,6 +11,7 @@ struct Instruments {
     push_bytes: Counter<u64>,
     push_duration: Histogram<f64>,
     cache_evicted: Counter<u64>,
+    write_wait: Histogram<f64>,
 }
 
 static INSTRUMENTS: LazyLock<Instruments> = LazyLock::new(|| {
@@ -35,6 +36,10 @@ static INSTRUMENTS: LazyLock<Instruments> = LazyLock::new(|| {
         cache_evicted: meter
             .u64_counter(storage::CACHE_EVICTED_BYTES)
             .with_unit("By")
+            .build(),
+        write_wait: meter
+            .f64_histogram(storage::WRITE_WAIT_DURATION)
+            .with_unit("s")
             .build(),
     }
 });
@@ -73,6 +78,21 @@ pub fn pushed(moved: Moved, since: Instant) {
     INSTRUMENTS
         .push_duration
         .record(since.elapsed().as_secs_f64(), &moved.outcome());
+}
+
+/// A machine's write that waited for its disk's log to come within its
+/// bound: how long, and whether it went on over the bound at the longest.
+pub fn waited(since: Instant, gave_up: bool) {
+    INSTRUMENTS.write_wait.record(
+        since.elapsed().as_secs_f64(),
+        &[KeyValue::new(
+            "virtax.outcome",
+            match gave_up {
+                true => "gave_up",
+                false => "ok",
+            },
+        )],
+    );
 }
 
 pub fn evicted(bytes: u64) {

@@ -320,13 +320,7 @@ impl Layer {
     /// writes wait while it does.
     fn over_bound(&self) -> bool {
         let segment = self.store.segment_size();
-        let pushed = self.log().pushed;
-        let pushed_segments = pushed.div_ceil(segment);
-        let given = self
-            .given_back()
-            .iter()
-            .filter(|ordinal| u64::from(**ordinal) < pushed_segments)
-            .count() as u64;
+        let held = self.store.places_held();
         let checkpoints = {
             let held = self.checkpoints();
             (held.places[0].len() + held.places[1].len()) as u64
@@ -335,7 +329,6 @@ impl Layer {
             Ok(map) => map.live().values().sum(),
             Err(poisoned) => poisoned.into_inner().live().values().sum(),
         };
-        let held = pushed_segments.saturating_sub(given);
         let bound = (reached / LOG_BOUND.1 * LOG_BOUND.0).div_ceil(segment) + 2;
         THROTTLE && held > bound + checkpoints
     }
@@ -430,19 +423,27 @@ impl Layer {
     pub fn append(&self, writes: &[Write<'_>]) -> Result<(), AppendError> {
         let mut log = self.log();
         let started = Instant::now();
+        let mut waited = false;
         while self.throttled.load(std::sync::atomic::Ordering::Acquire)
             && log.phase == Phase::Live
             && !log.dropped
         {
+            waited = true;
             if started.elapsed() > THROTTLE_MOST {
                 self.escapes
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(layer = %self.name, waited = ?started.elapsed(), "a write waited its longest for the log to come within its bound in the pool, and goes on over it");
+                crate::metered::waited(started, true);
+                waited = false;
                 break;
             }
             log = match self.changed.wait_timeout(log, Duration::from_millis(20)) {
                 Ok((log, _)) => log,
                 Err(poisoned) => poisoned.into_inner().0,
             };
+        }
+        if waited {
+            crate::metered::waited(started, false);
         }
         if log.phase != Phase::Live {
             return Err(AppendError::Sealed);
@@ -1099,8 +1100,7 @@ fn victim(shared: &Shared, layer: &Layer) -> Option<Victim> {
     let live = map.live();
     let reached: u64 = live.values().sum();
     let holding = live.len() as u64 * shared.segment;
-    let over = holding > reached / LOG_BOUND.1 * LOG_BOUND.0 + 4 * shared.segment
-        || layer.throttled.load(std::sync::atomic::Ordering::Acquire);
+    let over = holding > reached / LOG_BOUND.1 * LOG_BOUND.0 + 4 * shared.segment;
     let most = match over {
         true => shared.segment / 10 * 9,
         false => shared.segment / 2,
