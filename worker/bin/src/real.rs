@@ -13,7 +13,8 @@ use crate::names::*;
 use crate::reported::{self, Reporting};
 use crate::state::{
     self, AnyLayer, Boot, Change, Disk, Kept, Layer, LayerIs, Machine, MemoryLayer, Most, Net,
-    Phase, Placed, Point, Refused, Region, Shape, Source, State, Step, Stretch, Taken, Volume,
+    Phase, Placed, Places, Point, Refused, Region, Shape, Source, State, Step, Stretch, Taken,
+    Volume,
 };
 
 /// How often a report proposed at once is tried before it is given up.
@@ -100,7 +101,7 @@ pub struct Real {
     changed: watch::Sender<u64>,
     reports: tokio::sync::mpsc::UnboundedSender<Queued>,
     granting: tokio::sync::Mutex<()>,
-    granted: Mutex<BTreeSet<(PoolVolumeName, u64)>>,
+    granted: Mutex<Granted>,
     usage: Mutex<BTreeMap<String, Nodes>>,
     overcommit: std::sync::OnceLock<virtax_cluster::Overcommit>,
     flag_ignored: std::sync::atomic::AtomicBool,
@@ -108,10 +109,51 @@ pub struct Real {
     sizes: Mutex<BTreeMap<String, u64>>,
     views: Views,
     agreed_views: Views,
+    free: Mutex<Option<Arc<Free>>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    held_back: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The worker's view last made, and the state of the cluster it was made of.
 type Views = Mutex<Option<(Arc<cluster::State>, Arc<State>)>>;
+
+/// What a grant needs of one agreed state, made once for it and only from
+/// it: the worker's view of it, the places the agreed state holds, and those
+/// together with every place the view has something in.
+struct Free {
+    agreed: Arc<cluster::State>,
+    view: Arc<State>,
+    held: Places,
+    taken: Places,
+    free: u64,
+}
+
+/// The places this worker granted that the agreed state does not hold yet,
+/// and the agreed state they were last checked against.
+#[derive(Default)]
+struct Granted {
+    places: Places,
+    checked: Option<Arc<cluster::State>>,
+    /// Only to be fast: how many of `places` are free in the agreed state
+    /// checked against, and the position every place below which is taken
+    /// in it or granted. Both are asserted against what they are made from
+    /// at every grant in debug builds.
+    unagreed: u64,
+    from: usize,
+}
+
+fn held_places(agreed: &cluster::State) -> Places {
+    let mut held = Places::default();
+    for segment in &agreed.segments {
+        if matches!(
+            segment.r#use,
+            Some(segment::Use::Held(_) | segment::Use::Sealed(_))
+        ) {
+            held.insert(PoolVolumeName::from(segment.on.as_str()), segment.at);
+        }
+    }
+    held
+}
 
 /// The view of `of`: made by `build` the first time this state of the cluster
 /// is looked at, and shared by every later look until the state moves on.
@@ -216,11 +258,13 @@ impl Real {
             .map(crate::triggers::Triggers::new);
         let changed = watch::Sender::new(0);
         let (reports, queued) = tokio::sync::mpsc::unbounded_channel();
+        let held_back = Arc::new(std::sync::atomic::AtomicBool::new(false));
         tokio::spawn(report_in_order(
             Arc::clone(&cluster),
             name.clone(),
             changed.clone(),
             queued,
+            Arc::clone(&held_back),
         ));
         let real = Arc::new(Self {
             node: name,
@@ -230,13 +274,15 @@ impl Real {
             changed,
             reports,
             granting: tokio::sync::Mutex::new(()),
-            granted: Mutex::new(BTreeSet::new()),
+            granted: Mutex::new(Granted::default()),
             usage: Mutex::new(BTreeMap::new()),
             overcommit: std::sync::OnceLock::new(),
             flag_ignored: std::sync::atomic::AtomicBool::new(false),
             sizes: Mutex::new(BTreeMap::new()),
             views: Mutex::new(None),
             agreed_views: Mutex::new(None),
+            free: Mutex::new(None),
+            held_back,
             proof: proof.clone(),
             triggers,
         });
@@ -259,6 +305,47 @@ impl Real {
     /// shared by every caller until the state moves on.
     fn view_of(&self, made: &Views, of: Arc<cluster::State>) -> Arc<State> {
         shared_view(made, of, |state| self.view(state))
+    }
+
+    /// Holds this worker's reports back from the cluster, as when agreement
+    /// lags: they stay registered and wait, in order, until let go.
+    #[cfg(test)]
+    pub fn hold_reports_back(&self, held: bool) {
+        self.held_back
+            .store(held, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// What a grant needs of the agreed state as it is now, made once for
+    /// each agreed state however many grants read it.
+    fn free(&self) -> Arc<Free> {
+        let (_, agreed) = self.cluster.repository().agreed();
+        let mut free = self
+            .free
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(made) = free.as_ref()
+            && Arc::ptr_eq(&made.agreed, &agreed)
+        {
+            return Arc::clone(made);
+        }
+        let view = self.view_of(&self.agreed_views, Arc::clone(&agreed));
+        let held = held_places(&agreed);
+        let mut taken = view.places_used();
+        for (on, ats) in &held.0 {
+            for at in ats {
+                taken.insert(on.clone(), *at);
+            }
+        }
+        let free_count = view.free_places(&self.node, &|on, at| taken.holds(on, at));
+        let made = Arc::new(Free {
+            agreed,
+            view,
+            held,
+            taken,
+            free: free_count,
+        });
+        *free = Some(Arc::clone(&made));
+        made
     }
 
     /// The worker's view of `agreed`, a state of the cluster.
@@ -331,6 +418,7 @@ async fn report_in_order(
     by: NodeName,
     changed: watch::Sender<u64>,
     mut queued: tokio::sync::mpsc::UnboundedReceiver<Queued>,
+    held_back: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let incarnation = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -343,6 +431,9 @@ async fn report_in_order(
     while let Some(first) = queued.recv().await {
         let mut next = Some(first);
         while let Some(report) = next.take() {
+            while held_back.load(std::sync::atomic::Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             sequence += 1;
             let stamped = stamped(&report.reported, &by, incarnation, sequence);
             let outcome = loop {
@@ -415,19 +506,30 @@ fn maker(members: &[cluster::Member]) -> Option<&str> {
 /// Drops from `granted` every place the agreed state holds, and only those:
 /// a place this worker granted is no longer its own to watch once the cluster
 /// has agreed it, and never before.
-fn keep_until_agreed(granted: &mut BTreeSet<(PoolVolumeName, u64)>, agreed: &cluster::State) {
-    let held: BTreeSet<(&str, u64)> = agreed
-        .segments
+/// Brings `granted` up to the agreed state `free` was made of, once for each
+/// agreed state: what that state holds leaves it.
+fn checked_against(granted: &mut Granted, free: &Free) {
+    if granted
+        .checked
+        .as_ref()
+        .is_some_and(|checked| Arc::ptr_eq(checked, &free.agreed))
+    {
+        return;
+    }
+    keep_until_agreed(&mut granted.places, &free.held);
+    granted.checked = Some(Arc::clone(&free.agreed));
+    let places = &granted.places;
+    granted.unagreed = places
+        .0
         .iter()
-        .filter(|segment| {
-            matches!(
-                segment.r#use,
-                Some(segment::Use::Held(_) | segment::Use::Sealed(_))
-            )
-        })
-        .map(|segment| (segment.on.as_str(), segment.at))
-        .collect();
-    granted.retain(|(on, at)| !held.contains(&(on.0.as_str(), *at)));
+        .flat_map(|(on, ats)| ats.iter().map(move |at| (on, *at)))
+        .filter(|(on, at)| !free.taken.holds(on, *at))
+        .count() as u64;
+    granted.from = 0;
+}
+
+fn keep_until_agreed(granted: &mut Places, held: &Places) {
+    granted.retain(|on, at| !held.holds(on, at));
 }
 
 /// A place in the pool this worker granted, and its storage server may have
@@ -653,6 +755,13 @@ impl Cluster for Real {
         self.view_of(&self.agreed_views, agreed)
     }
 
+    fn granted(&self) -> Places {
+        let mut granted = self.granted.lock().expect("the grants are not poisoned");
+        let free = self.free();
+        checked_against(&mut granted, &free);
+        granted.places.clone()
+    }
+
     fn changes(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
     }
@@ -681,42 +790,59 @@ impl Cluster for Real {
 
     async fn grant(&self, layer: &AnyLayer) -> Result<Placed, Refused> {
         let _turn = self.granting.lock().await;
-        let mut state = State::clone(&self.state());
-        let mut granted = self
-            .granted
-            .lock()
-            .expect("the grants are not poisoned")
-            .clone();
-        // A place this worker granted is kept here until the AGREED state holds
-        // it, never because a report on its way holds it: the agreed state only
-        // moves on, so from then on every view holds it until its give-back is
-        // agreed, and only then may it be granted again.
-        let (_, agreed) = self.cluster.repository().agreed();
-        keep_until_agreed(&mut granted, &agreed);
-        let placed = match layer {
-            AnyLayer::Disk(name) => {
-                state.layers.entry(name.clone()).or_insert_with(|| Layer {
-                    is: LayerIs::Live { pushed: 0 },
-                    segments: Vec::new(),
-                });
-                state.grant_avoiding(layer, &self.node, &granted)?
+        // A place is free for a grant only if the AGREED state does not hold
+        // it and this worker has not granted it. A place this worker granted
+        // is kept here until the agreed state holds it, never because a
+        // report on its way holds it: the agreed state only moves on, so from
+        // then on every view holds it until its give-back is agreed, and only
+        // then may it be granted again. Reports on their way are not read at
+        // all: a give-back not agreed yet only keeps its place from being
+        // granted again a little longer.
+        if let AnyLayer::State(point) = layer
+            && !self.agreed().points.contains_key(point)
+            && !self.state().points.contains_key(point)
+        {
+            return Err(Refused::NoSuchPoint(point.clone()));
+        }
+        let placed = {
+            let mut granted = self.granted.lock().expect("the grants are not poisoned");
+            let granted = &mut *granted;
+            // Read only under this lock: the agreed state only moves on, so
+            // whoever holds the lock never checks the grants against a state
+            // older than one they were checked against before. Checked
+            // against an older one, a place this worker granted and the newer
+            // state holds would be neither in `granted` nor held in the older
+            // state's free places, and could be granted again.
+            let free = self.free();
+            checked_against(granted, &free);
+            let places = &granted.places;
+            let taken =
+                |on: &PoolVolumeName, at: u64| free.taken.holds(on, at) || places.holds(on, at);
+            let left = free.free.saturating_sub(granted.unagreed);
+            let found = free
+                .view
+                .place_for(layer, &self.node, granted.from, left, &taken);
+            #[cfg(debug_assertions)]
+            {
+                let derived = free.view.free_places(&self.node, &taken);
+                assert_eq!(left, derived, "the free places counted are the free places");
+                let lowest = free.view.place_for(layer, &self.node, 0, derived, &taken);
+                assert_eq!(
+                    found.as_ref().map(|(place, _)| place),
+                    lowest.as_ref().map(|(place, _)| place),
+                    "the place granted is the lowest free place"
+                );
             }
-            AnyLayer::Memory(name) => {
-                state
-                    .memory
-                    .entry(name.clone())
-                    .or_insert_with(|| MemoryLayer {
-                        size: 0,
-                        segments: Vec::new(),
-                        whole: false,
-                        here: BTreeSet::new(),
-                    });
-                state.grant_avoiding(layer, &self.node, &granted)?
+            let ((on, at), position) = found?;
+            granted.places.insert(on.clone(), at);
+            granted.unagreed += 1;
+            granted.from = position + 1;
+            Placed {
+                on,
+                at,
+                by: self.node.clone(),
             }
-            AnyLayer::State(_) => state.grant_avoiding(layer, &self.node, &granted)?,
         };
-        granted.insert((placed.on.clone(), placed.at));
-        *self.granted.lock().expect("the grants are not poisoned") = granted;
         match reported::granted(&placed, layer) {
             Reporting::Reported(reported) => self.propose(reported),
             Reporting::Lacking(what) => tracing::warn!(what, "a grant the cluster cannot hold"),
@@ -1452,11 +1578,12 @@ mod tests {
     #[test]
     fn a_granted_place_stays_this_worker_s_to_watch_until_the_agreed_state_holds_it() {
         let place = (PoolVolumeName::from("storage-1"), 64 << 20);
-        let mut granted = BTreeSet::from([place.clone()]);
+        let mut granted = Places::default();
+        granted.insert(place.0.clone(), place.1);
         let mut agreed = cluster::State::default();
-        keep_until_agreed(&mut granted, &agreed);
+        keep_until_agreed(&mut granted, &held_places(&agreed));
         assert!(
-            granted.contains(&place),
+            granted.holds(&place.0, place.1),
             "a report on its way, or one agreed and not yet seen, keeps it"
         );
         agreed.segments.push(cluster::Segment {
@@ -1467,12 +1594,15 @@ mod tests {
                 layer: None,
             })),
         });
-        keep_until_agreed(&mut granted, &agreed);
-        assert!(granted.is_empty(), "the agreed state holds it from now on");
-        agreed.segments[0].r#use = Some(segment::Use::Free(segment::Free {}));
-        keep_until_agreed(&mut granted, &agreed);
+        keep_until_agreed(&mut granted, &held_places(&agreed));
         assert!(
-            granted.is_empty(),
+            !granted.holds(&place.0, place.1),
+            "the agreed state holds it from now on"
+        );
+        agreed.segments[0].r#use = Some(segment::Use::Free(segment::Free {}));
+        keep_until_agreed(&mut granted, &held_places(&agreed));
+        assert!(
+            !granted.holds(&place.0, place.1),
             "given back and agreed: it may be granted again"
         );
     }

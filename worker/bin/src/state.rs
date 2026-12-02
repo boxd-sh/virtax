@@ -214,6 +214,28 @@ impl Machine {
     }
 }
 
+/// Places of the pool, by pool.
+#[derive(Debug, Clone, Default)]
+pub struct Places(pub BTreeMap<PoolVolumeName, BTreeSet<u64>>);
+
+impl Places {
+    pub fn holds(&self, on: &PoolVolumeName, at: u64) -> bool {
+        self.0.get(on).is_some_and(|ats| ats.contains(&at))
+    }
+
+    pub fn insert(&mut self, on: PoolVolumeName, at: u64) {
+        self.0.entry(on).or_default().insert(at);
+    }
+
+    /// Keeps only the places `keep` says to keep.
+    pub fn retain(&mut self, keep: impl Fn(&PoolVolumeName, u64) -> bool) {
+        for (on, ats) in &mut self.0 {
+            ats.retain(|at| keep(on, *at));
+        }
+        self.0.retain(|_, ats| !ats.is_empty());
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
     pub segment: u64,
@@ -577,6 +599,66 @@ impl State {
             .collect()
     }
 
+    /// Every place of the pool this state has a layer, a memory layer, a
+    /// point or anything else in, by pool, to look up without building it
+    /// again for each grant.
+    pub fn places_used(&self) -> Places {
+        let mut places = Places::default();
+        for (on, at) in self.used() {
+            places.0.entry(on.clone()).or_default().insert(at);
+        }
+        places
+    }
+
+    /// The places of `node`'s pieces, lowest first, with their positions.
+    fn places_of<'a>(
+        &'a self,
+        node: &NodeName,
+    ) -> impl Iterator<Item = (usize, (&'a PoolVolumeName, u64))> + 'a {
+        self.pieces_of(node)
+            .iter()
+            .flat_map(|stretch| self.segments_in(stretch).map(move |at| (&stretch.on, at)))
+            .enumerate()
+    }
+
+    /// How many places of `node`'s pieces `taken` does not hold.
+    pub fn free_places(
+        &self,
+        node: &NodeName,
+        taken: &dyn Fn(&PoolVolumeName, u64) -> bool,
+    ) -> u64 {
+        self.places_of(node)
+            .filter(|(_, (on, at))| !taken(on, *at))
+            .count() as u64
+    }
+
+    /// The lowest place of `node`'s pieces for `layer` that `taken` does not
+    /// hold, at or above position `from`, which every place below is known
+    /// to be taken, and its position. `free` is how many places `taken` does
+    /// not hold: the writes of a disk that exists already are refused while
+    /// they are down to what is kept for what is new. Nothing in the state
+    /// changes.
+    pub fn place_for(
+        &self,
+        layer: &AnyLayer,
+        node: &NodeName,
+        from: usize,
+        free: u64,
+        taken: &dyn Fn(&PoolVolumeName, u64) -> bool,
+    ) -> Result<((PoolVolumeName, u64), usize), Refused> {
+        if self.writes_of_an_existing_disk(layer) {
+            let (free, kept) = (free + self.unhanded(), self.kept(node));
+            if free <= kept {
+                return Err(Refused::Reserved { free, kept });
+            }
+        }
+        self.places_of(node)
+            .skip(from)
+            .find(|(_, (on, at))| !taken(on, *at))
+            .map(|(position, (on, at))| ((on.clone(), at), position))
+            .ok_or(Refused::PoolFull)
+    }
+
     /// The pieces of the pool `node` grants segments in: those the cluster has
     /// handed it, or, before the cluster records any, those it was started with.
     pub fn pieces_of(&self, node: &NodeName) -> &[Stretch] {
@@ -666,18 +748,46 @@ impl State {
     }
 
     /// Whether `node` should ask the cluster for room now, before it runs dry.
+    #[cfg(test)]
     pub fn room_wanted(&self, node: &NodeName) -> bool {
-        self.pieces_of(node).is_empty()
-            || self.free_in_pieces(&BTreeSet::new(), node) < self.mark(node).max(1)
+        self.room_wanted_beside(node, &Places::default())
+    }
+
+    /// Whether `node` should ask the cluster for room now, counting as used
+    /// the places it granted that this state does not hold yet.
+    pub fn room_wanted_beside(&self, node: &NodeName, granted: &Places) -> bool {
+        self.pieces_of(node).is_empty() || self.free_beside(node, granted) < self.mark(node).max(1)
+    }
+
+    fn free_beside(&self, node: &NodeName, granted: &Places) -> u64 {
+        let used = self.used();
+        self.pieces_of(node)
+            .iter()
+            .map(|stretch| {
+                self.segments_in(stretch)
+                    .filter(|at| {
+                        !used.contains(&(&stretch.on, *at)) && !granted.holds(&stretch.on, *at)
+                    })
+                    .count() as u64
+            })
+            .sum()
     }
 
     /// A piece the cluster handed `node` that holds none of the pool's
     /// segments in use, when `node` has more than it needs without it; the
     /// highest such piece, so that what a worker keeps stays low.
+    #[cfg(test)]
     pub fn spare(&self, node: &NodeName) -> Option<Stretch> {
+        self.spare_beside(node, &Places::default())
+    }
+
+    /// A piece `node` may give back, as [`State::spare`] says, that holds none
+    /// of the places it granted either: a place granted and not yet held by
+    /// this state is in use all the same.
+    pub fn spare_beside(&self, node: &NodeName, granted: &Places) -> Option<Stretch> {
         let pieces = self.handed.get(node)?;
         let used = self.used();
-        let free = self.free_in_pieces(&BTreeSet::new(), node);
+        let free = self.free_beside(node, granted);
         let mark = self.mark(node).max(1);
         let mut candidates: Vec<Stretch> = pieces
             .iter()
@@ -696,7 +806,9 @@ impl State {
         candidates.sort_by(|one, other| (&other.on, other.from).cmp(&(&one.on, one.from)));
         candidates.into_iter().find(|piece| {
             let segments: Vec<u64> = self.segments_in(piece).collect();
-            segments.iter().all(|at| !used.contains(&(&piece.on, *at)))
+            segments
+                .iter()
+                .all(|at| !used.contains(&(&piece.on, *at)) && !granted.holds(&piece.on, *at))
                 && free.saturating_sub(segments.len() as u64) >= 2 * mark
         })
     }
