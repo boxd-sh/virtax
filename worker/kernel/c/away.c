@@ -2,6 +2,7 @@
 #include <linux/kthread.h>
 #include <linux/ktime.h>
 #include <linux/sched.h>
+#include <linux/sched/signal.h>
 #include <linux/wait.h>
 
 #include "virtax.h"
@@ -43,6 +44,11 @@ int virtax_away_wait(u64 seen)
 						  atomic64_read(&virtax_away_generation) != seen, HZ);
 
 	return waited < 0 ? -EINTR : 0;
+}
+
+bool virtax_away_dying(void)
+{
+	return fatal_signal_pending(current);
 }
 
 void virtax_away_pause(void)

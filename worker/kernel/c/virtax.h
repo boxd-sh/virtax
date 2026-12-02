@@ -10,6 +10,7 @@
 #include <linux/xarray.h>
 
 #define VIRTAX_CAN_INSERT (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0))
+#define VIRTAX_CAN_ORDER_FOLIOS (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0))
 
 int virtax_host_ready(void);
 int virtax_control_ioctl(unsigned int command, void *argument);
@@ -29,11 +30,14 @@ u64 virtax_held_pages(void);
 #define VIRTAX_RUN_PAGES 64
 
 void virtax_away_free_slot(u64 slot);
+void virtax_file_tidy(struct file *file, u64 listed);
+u64 virtax_file_cached(struct file *file);
 int virtax_away_read(u64 slot, struct page *into);
 u64 virtax_away_work(void);
 u64 virtax_away_now(void);
 void virtax_away_kick(void);
 void virtax_away_pause(void);
+bool virtax_away_dying(void);
 void virtax_away_flush_soon(void);
 void virtax_away_flush(void);
 bool virtax_away_listed(void);

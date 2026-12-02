@@ -196,6 +196,7 @@ fn finish() void {
     kernel.lock.hold();
     for (draining[0..draining_len]) |slot| _ = drained(slot);
     draining_len = 0;
+    kernel.file.tidy(target, pending_len);
     ranges = 0;
     drain_active = false;
     kernel.lock.release();
@@ -336,6 +337,7 @@ fn makeRoom(need: u64) bool {
 
 pub fn room(need: u64) c_int {
     while (true) {
+        if (kernel.away.dying()) return -E.INTR;
         const seen = kernel.away.seen();
         if (makeRoom(need)) return 0;
         if (kernel.away.wait(seen) != 0) return -E.INTR;
@@ -368,7 +370,11 @@ export fn virtax_away_work() callconv(.c) u64 {
                 finish();
                 return 0;
             },
-            .one, .full => {},
+            .one => {},
+            .full => if (pending_len == 0 and draining_len == 0 and cacheLeft() == 0) {
+                if (file) |target| kernel.file.tidy(target, 0);
+                if (cacheLeft() == 0) return settle_ms;
+            },
         }
     }
 }
@@ -391,8 +397,13 @@ fn advance() ?*Layer {
     return next;
 }
 
+fn cacheLeft() u64 {
+    const target = file orelse return bound;
+    return bound -| @max(kernel.file.cached(target), pending_len + draining_len);
+}
+
 fn evictOne(patient: bool, want: u64) Evicted {
-    if (pending_len >= batch) return .full;
+    if (pending_len >= batch or cacheLeft() == 0) return .full;
     var visits: u64 = 0;
     const limit = 2 * (kernel.away.held() + 1) + 64;
     var wrapped: u32 = 0;
@@ -416,8 +427,12 @@ fn evictOne(patient: bool, want: u64) Evicted {
             continue;
         }
         if (patient and kernel.away.now() -% pass_began < settle_ms) return .later;
-        const most = @min(@max(want, 1), batch - pending_len, groupEnd(index) - index);
-        const evicted = evict(layer, index, most);
+        const most = @min(@max(want, 1), batch - pending_len, groupEnd(index) - index, cacheLeft());
+        if (most == 0) return .full;
+        const evicted = evict(layer, index, most) catch {
+            hand = index + 1;
+            return .none;
+        };
         hand = index + @max(evicted, 1);
         if (evicted != 0) return .one;
     }
@@ -473,7 +488,7 @@ fn takeRun(most: u64, got: *u64) ?u64 {
     return first;
 }
 
-fn evict(layer: *Layer, index: u64, most: u64) u64 {
+fn evict(layer: *Layer, index: u64, most: u64) error{Unwritten}!u64 {
     var regions: [most_sharing]*Region = undefined;
     const count = sharing(layer, &regions);
     if (count > most_sharing) return 0;
@@ -504,10 +519,13 @@ fn evict(layer: *Layer, index: u64, most: u64) u64 {
         pending_len += 1;
     }
     for (regions[0..count]) |region| region.zap(index, taken);
-    const wrote = kernel.file.writeRun(target, first, &pages, @intCast(taken)) == 0;
+    if (kernel.file.writeRun(target, first, &pages, @intCast(taken)) != 0) {
+        for (0..taken) |offset| _ = change(first + offset, .unflushed, .abandoned);
+        return error.Unwritten;
+    }
     var evicted: u64 = 0;
     for (pages[0..taken], 0..) |page, offset| {
-        if (wrote and kernel.store.putAway(layer.store, index + offset, page, first + offset)) {
+        if (kernel.store.putAway(layer.store, index + offset, page, first + offset)) {
             evicted += 1;
         } else {
             _ = change(first + offset, .unflushed, .abandoned);

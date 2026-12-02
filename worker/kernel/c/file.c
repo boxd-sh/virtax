@@ -62,7 +62,9 @@ struct file *virtax_file_open_away(const char *path, u64 *size)
 		return NULL;
 	vfs_fadvise(file, 0, 0, POSIX_FADV_RANDOM);
 	filemap_write_and_wait(file->f_mapping);
+#if VIRTAX_CAN_ORDER_FOLIOS
 	mapping_set_folio_order_range(file->f_mapping, 0, 0);
+#endif
 	invalidate_mapping_pages(file->f_mapping, 0, -1);
 	*size = i_size_read(file_inode(file));
 	return file;
@@ -145,10 +147,20 @@ int virtax_file_finish(struct file *file, u64 first, u64 last)
 	struct address_space *mapping = file->f_mapping;
 	int error = filemap_fdatawait_range(mapping, (loff_t)first << PAGE_SHIFT,
 					    ((loff_t)(last + 1) << PAGE_SHIFT) - 1);
-
 	int dropped = invalidate_inode_pages2_range(mapping, first, last);
 
 	return error ? error : dropped;
+}
+
+u64 virtax_file_cached(struct file *file)
+{
+	return file->f_mapping->nrpages;
+}
+
+void virtax_file_tidy(struct file *file, u64 listed)
+{
+	if (file->f_mapping->nrpages > listed)
+		invalidate_mapping_pages(file->f_mapping, 0, -1);
 }
 
 struct file *virtax_file_open_direct(const char *path)
