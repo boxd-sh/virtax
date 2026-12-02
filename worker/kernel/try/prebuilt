@@ -1,0 +1,46 @@
+#!/bin/bash
+set -euo pipefail
+
+# Builds the host module as a host could without clang, LLVM or Zig: the Zig
+# part as a native object made here, the C part with the host's own gcc
+# against HEADERS, linked by Kbuild. Kept as the option for following a
+# fleet's unattended kernel updates (DKMS); not how the release builds today.
+#
+# The native object is made from the IR the normal build leaves (host.o
+# attributed for the kernel's configuration), with the kernel's stack
+# protector guard added as module flags: in the LTO link the Zig code takes
+# them from the C objects; without them llc reads the canary at %fs:0x28 and
+# the module faults on its first ioctl.
+headers=${1:?usage: prebuilt HEADERS [OUT]}
+headers=$(cd "$headers" && pwd)
+here=$(cd "$(dirname "$0")" && pwd)
+kernel=$(cd "$here/.." && pwd)
+repository=$(cd "$kernel/../.." && pwd)
+out=${2:-$(mktemp -d)}
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+llvm=${VIRTAX_TRY_LLVM:-22}
+
+(cd "$repository" && VIRTAX_KERNEL_HEADERS=$headers cargo build --quiet --package virtax-host-module)
+ir=$(ls -t "$repository"/target/debug/build/virtax-host-module/*/out/module/host.o.attributed.ll | head -n 1)
+
+rm -rf "$out/c" && cp -r "$kernel/c" "$out/c"
+cat >"$out/Kbuild" <<'KBUILD'
+obj-m := virtax_host.o
+virtax_host-y := c/main.o c/parallel.o c/heap.o c/lock.o c/store.o c/page.o c/file.o c/inode.o \
+		c/fault.o c/control.o c/memory.o c/storage.o c/away.o zig.o
+KBUILD
+cat >"$out/guard.ll" <<'GUARD'
+!llvm.module.flags = !{!0, !1}
+!0 = !{i32 2, !"stack-protector-guard-reg", !"gs"}
+!1 = !{i32 2, !"stack-protector-guard-symbol", !"__ref_stack_chk_guard"}
+GUARD
+"llvm-link-$llvm" "$ir" "$out/guard.ll" -S -o "$out/zig.ll" 2>/dev/null
+"llc-$llvm" -O2 -filetype=obj -relocation-model=static -code-model=kernel "$out/zig.ll" -o "$out/zig.o"
+echo "savedcmd_zig.o := llc-$llvm zig.ll" >"$out/.zig.o.cmd"
+if objdump -d "$out/zig.o" | grep -q '%fs:0x28'; then
+    echo "the Zig object reads its stack canary at %fs:0x28, not through the kernel's guard" >&2
+    exit 1
+fi
+make -C "$headers" M="$out" CC=gcc modules
+echo "$out/virtax_host.ko"
