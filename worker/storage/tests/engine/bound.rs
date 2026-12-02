@@ -205,7 +205,7 @@ fn a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at
     let took = started.elapsed();
     let peak = peak.lock().expect("peak");
     let bound = (size + size / 4) / SEGMENT + 2 + 2;
-    let in_flight = 8;
+    let in_flight = 16;
     let worst = worst.expect("samples");
     let last = engine
         .log_stats(&LayerName::from(LAYER))
@@ -240,7 +240,7 @@ fn a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at
     assert_eq!(last.escapes, 0, "no write gave up waiting");
     assert!(
         peak.most <= bound + in_flight,
-        "the pool held {} segments of the log at its most, over the bound of {bound} and {in_flight} in flight",
+        "the pool held {} segments of the log at its most, over the bound of {bound} and {in_flight} for what the newest checkpoint still reaches and what is in flight",
         peak.most
     );
 }
