@@ -48,6 +48,7 @@ mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
 mount -t tmpfs tmp /tmp
 mount -t debugfs debug /sys/kernel/debug 2>/dev/null
+echo 20 >/proc/sys/kernel/hung_task_timeout_secs 2>/dev/null
 mkdir -p /disk && mount -t ext4 /dev/vda /disk && echo "virtax-try: a disk for put-away files at /disk"
 echo "virtax-try: running $(uname -r)"
 insmod /virtax_host.ko && echo "virtax-try: loaded: $(grep virtax /proc/modules)"

@@ -64,22 +64,37 @@ struct PuttingAway<'a> {
 
 impl Drop for PuttingAway<'_> {
     fn drop(&mut self) {
-        let _ = self.control.put_away(Some(&self.file.host()), None);
-        let _ = self.control.put_away(None, None);
+        let _ = ordered(self.control, Some(&self.file.host()), None);
+        let _ = ordered(self.control, None, None);
+    }
+}
+
+fn ordered(
+    control: &Control,
+    into: Option<&HostFile>,
+    keep: Option<Bytes>,
+) -> Result<(), virtax_host_module::Error<virtax_host_module::Unencodable>> {
+    let started = Instant::now();
+    loop {
+        match control.put_away(into, keep) {
+            Err(virtax_host_module::Error::Host(error))
+                if error.raw_os_error() == Some(libc::EBUSY)
+                    && started.elapsed() < Duration::from_secs(10) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            answer => return answer.map(|_| ()),
+        }
     }
 }
 
 fn put_away<'a>(control: &'a Control, file: &'a File, keep: u64) -> PuttingAway<'a> {
-    control
-        .put_away(Some(&file.host()), Some(Bytes(keep)))
-        .expect("the test machine can do this");
+    ordered(control, Some(&file.host()), Some(Bytes(keep))).expect("the test machine can do this");
     PuttingAway { control, file }
 }
 
 fn stop_putting_away(control: &Control) {
-    control
-        .put_away(None, None)
-        .expect("nothing is put away once the regions are gone");
+    ordered(control, None, None).expect("nothing is put away once the regions are gone");
 }
 
 fn held(control: &Control) -> Held {
@@ -587,14 +602,36 @@ fn a_worker_killed_while_pages_are_put_away_loses_nothing_its_machine_wrote() {
         .unwrap();
     drop(theirs);
     crate::handing::send_descriptor(&ours, mapping.memory.file().as_raw_fd());
-    let mut written = 0u64;
-    for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines() {
-        let Ok(line) = line else { break };
-        if let Ok(count) = line.trim().parse::<u64>() {
-            written = count;
+    let lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let (counts, counted) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in lines {
+            let Ok(line) = line else { break };
+            if let Ok(count) = line.trim().parse::<u64>()
+                && counts.send(count).is_err()
+            {
+                break;
+            }
         }
-        if written >= REGION * 3 / 4 {
-            break;
+    });
+    let started = Instant::now();
+    let mut written = 0u64;
+    while written < REGION * 3 / 4 {
+        match counted.recv_timeout(Duration::from_secs(5)) {
+            Ok(count) => written = count,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                println!(
+                    "virtax-try: the filler has written {} MiB after {:?}; {:?}",
+                    written * PAGE / MIB,
+                    started.elapsed(),
+                    held(&control)
+                );
+                assert!(
+                    started.elapsed() < Duration::from_secs(120),
+                    "the filler made no progress"
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     child.kill().expect("the filler is killed");

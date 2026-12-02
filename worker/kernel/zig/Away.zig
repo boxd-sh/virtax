@@ -39,6 +39,7 @@ const Evicted = enum { one, none, later, full };
 const most_sharing = 256;
 const bound = 2048;
 const batch = bound / 2;
+const folio_pages: u64 = 511;
 
 fn keeping() u64 {
     return @atomicLoad(u64, &keep, .acquire);
@@ -155,7 +156,7 @@ fn finish() void {
     const target = file orelse return;
     const written = unflushed orelse return;
     if (draining_len == 0) return;
-    for (first_slots[0..ranges], last_slots[0..ranges]) |from, to| _ = kernel.file.finish(target, from, to);
+    for (first_slots[0..ranges], last_slots[0..ranges]) |from, to| _ = kernel.file.finish(target, from & ~folio_pages, to | folio_pages);
     for (draining[0..draining_len]) |slot| {
         if (!clearBit(written, slot)) continue;
         _ = @atomicRmw(u64, &used, .Add, 1, .acq_rel);
