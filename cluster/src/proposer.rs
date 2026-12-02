@@ -326,11 +326,17 @@ impl Nodes {
 
 /// A call-off told without its time is told at the time it is proposed.
 fn stamped(mut change: Change) -> Change {
-    if let Some(crate::proto::change::Change::Reported(reported)) = &mut change.change
-        && let Some(crate::proto::reported::Reported::Stayed(stayed)) = &mut reported.reported
-        && stayed.at.is_none()
-    {
-        stayed.at = Some(prost_types::Timestamp::from(std::time::SystemTime::now()));
+    let reports: Vec<&mut crate::proto::Reported> = match &mut change.change {
+        Some(crate::proto::change::Change::Reported(reported)) => vec![reported],
+        Some(crate::proto::change::Change::ReportedMany(many)) => many.reports.iter_mut().collect(),
+        _ => Vec::new(),
+    };
+    for reported in reports {
+        if let Some(crate::proto::reported::Reported::Stayed(stayed)) = &mut reported.reported
+            && stayed.at.is_none()
+        {
+            stayed.at = Some(prost_types::Timestamp::from(std::time::SystemTime::now()));
+        }
     }
     change
 }

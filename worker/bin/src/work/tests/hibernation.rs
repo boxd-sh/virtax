@@ -1280,12 +1280,17 @@ async fn a_hibernation_asked_for_the_instant_one_is_called_off_goes_through_ever
                         panic!("the control node stopped")
                     }
                 };
-                if let Some(cluster::change::Change::Reported(cluster::Reported {
-                    reported: Some(cluster::reported::Reported::Stayed(stayed)),
-                    ..
-                })) = change.change
-                    && stayed.machine == "mch-race"
-                {
+                let reports = match change.change {
+                    Some(cluster::change::Change::Reported(reported)) => vec![reported],
+                    Some(cluster::change::Change::ReportedMany(many)) => many.reports,
+                    _ => Vec::new(),
+                };
+                if reports.iter().any(|reported| {
+                    matches!(
+                        &reported.reported,
+                        Some(cluster::reported::Reported::Stayed(stayed)) if stayed.machine == "mch-race"
+                    )
+                }) {
                     return;
                 }
             }
