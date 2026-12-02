@@ -145,7 +145,9 @@ install_server_bundle() {
         install_binary "$unpack/bin/virtax-vmm" virtax-vmm
         install_unit "$unpack/systemd/virtax-storage.service" virtax-storage.service
         install_unit "$unpack/systemd/virtax-worker.service" virtax-worker.service
-        install_host_module "$unpack/virtax_host.ko"
+        local module
+        module=$(host_module_for "$unpack" "$(uname -r)") || exit 1
+        install_host_module "$module"
         ;;
     ingress)
         install_binary "$unpack/bin/virtax-ingress" virtax-ingress
@@ -154,6 +156,22 @@ install_server_bundle() {
     esac
 
     printf '%s\n' "$version" >"$stamp"
+}
+
+host_module_for() {
+    local unpack=$1 running=$2
+    if [ -f "$unpack/modules/$running/virtax_host.ko" ]; then
+        printf '%s\n' "$unpack/modules/$running/virtax_host.ko"
+        return 0
+    fi
+    if [ -d "$unpack/modules" ]; then
+        local kernels
+        kernels=$(find "$unpack/modules" -mindepth 2 -maxdepth 2 -name virtax_host.ko -printf '%h\n' | xargs -rn1 basename | sort -V | sed ':a;N;$!ba;s/\n/, /g')
+        echo "this host runs kernel $running, and release $version has the host module only for kernels ${kernels:-none}" >&2
+        return 1
+    fi
+    # A release from before modules/ carries one module at its top, for the kernel its vermagic names.
+    printf '%s\n' "$unpack/virtax_host.ko"
 }
 
 install_host_module() {
@@ -217,6 +235,58 @@ install_guest_bundle() {
     printf '%s\n' "$version" >"$stamp"
 }
 
+ensure_intel_apicv() {
+    local param="/sys/module/kvm_intel/parameters/enable_apicv"
+    if ! grep -q '^kvm_intel ' /proc/modules || [ ! -r "$param" ]; then
+        return 0
+    fi
+
+    local conf="/etc/modprobe.d/99-virtax-kvm-intel.conf"
+    mkdir -p /etc/modprobe.d
+    printf 'options kvm_intel enable_apicv=1\n' >"$conf"
+    chmod 0644 "$conf"
+
+    local ipiv="/sys/module/kvm_intel/parameters/enable_ipiv" posted=""
+    if [ -r "$ipiv" ]; then
+        posted=" and enable_ipiv=$(tr -d '[:space:]' <"$ipiv")"
+    fi
+
+    local current
+    current=$(tr -d '[:space:]' <"$param")
+    if [ "$current" = "Y" ] || [ "$current" = "1" ]; then
+        say "kvm_intel has enable_apicv=$current$posted"
+        return 0
+    fi
+
+    if ! grep -qw 'apicv' /proc/cpuinfo; then
+        say "warning: kvm_intel has enable_apicv=$current$posted and CPU does not advertise apicv; skipping reload"
+        return 0
+    fi
+
+    if systemctl is-active --quiet virtax-worker.service 2>/dev/null; then
+        say "stopping virtax-worker to reload kvm_intel with enable_apicv=1"
+        systemctl stop virtax-worker.service
+    fi
+
+    if ! /sbin/rmmod kvm_intel; then
+        say "warning: could not unload kvm_intel (likely in use); $conf is configured for next boot"
+        return 0
+    fi
+
+    /sbin/modprobe kvm_intel
+
+    current=$(tr -d '[:space:]' <"$param" 2>/dev/null || echo "unknown")
+    posted=""
+    if [ -r "$ipiv" ]; then
+        posted=" and enable_ipiv=$(tr -d '[:space:]' <"$ipiv")"
+    fi
+    if [ "$current" = "Y" ] || [ "$current" = "1" ]; then
+        say "enabled Intel APICv on kvm_intel (persisted in $conf); enable_apicv=$current$posted"
+    else
+        say "warning: reloaded kvm_intel with $conf, but kernel kept enable_apicv=$current$posted"
+    fi
+}
+
 ensure_bpffs() {
     if ! mountpoint -q /sys/fs/bpf; then
         mount -t bpf bpf /sys/fs/bpf
@@ -274,6 +344,7 @@ install_server_bundle
 
 if [ "$role" = "worker" ]; then
     ensure_amd_avic
+    ensure_intel_apicv
     ensure_bpffs
     install_guest_bundle
 fi
