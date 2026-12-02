@@ -18,7 +18,7 @@ virtax is a few programs that you run on your servers, and shared block storage 
 
 **`vx`** is the command line. Every command maps to one operation of the API.
 
-**The SDK** is a TypeScript library, `@virtax/sdk`, for programs that make and manage machines.
+**The SDKs** are a TypeScript library (`@virtax/sdk`) and a Rust crate (`virtax-sdk`), for programs that make and manage machines.
 
 ## What you make
 
@@ -126,6 +126,7 @@ $ vx machine create dsk_e7b2c4198a3f4d60b5c9 --point pnt_a83c0e6d27f14b59c6e2 --
 | `virtax-init` | inside every oci machine, on virtax's own kernel | `guest/` |
 | `vx` | your computer | `cli/` |
 | `@virtax/sdk` | your programs | `sdk/typescript/` |
+| `virtax-sdk` | your Rust programs | `sdk/rust/` |
 
 Every node runs Linux on x86-64, and workers need KVM. To build everything from this repository on Ubuntu 24.04, run `./setup` once to install what the build needs, then `./check`, which builds every program and runs its tests.
 

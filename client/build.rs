@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const COMPILED: [&str; 2] = ["../control/api/proto", "../machine/proto"];
-const ROOTS: [&str; 3] = [
+const WORKSPACE_COMPILED: [&str; 2] = ["../control/api/proto", "../machine/proto"];
+const WORKSPACE_ROOTS: [&str; 3] = [
     "../control/api/proto",
     "../machine/proto",
     "../cluster/proto",
@@ -26,15 +26,23 @@ fn protos(directory: &Path, root: &Path, found: &mut Vec<PathBuf>) -> std::io::R
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut found = Vec::new();
-    for root in ROOTS {
+    let roots: &[&str] = if Path::new("proto").is_dir() {
+        for dir in ["proto/virtax/control", "proto/virtax/machine"] {
+            protos(Path::new(dir), Path::new("proto"), &mut found)?;
+        }
+        &["proto"]
+    } else {
+        for root in WORKSPACE_COMPILED {
+            protos(Path::new(root), Path::new(root), &mut found)?;
+        }
+        &WORKSPACE_ROOTS
+    };
+    for root in roots {
         println!("cargo::rerun-if-changed={root}");
-    }
-    for root in COMPILED {
-        protos(Path::new(root), Path::new(root), &mut found)?;
     }
     found.sort();
     found.push(PathBuf::from("google/protobuf/timestamp.proto"));
-    let mut files = protox::compile(&found, ROOTS)?;
+    let mut files = protox::compile(&found, roots)?;
     for file in &mut files.file {
         file.source_code_info = None;
     }

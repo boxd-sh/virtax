@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import sys
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Merge packaged Rust SDK crates into a static Cargo sparse registry."
+    )
+    parser.add_argument(
+        "--meta",
+        required=True,
+        help="Path to virtax-rust-sdk.meta.json",
+    )
+    parser.add_argument(
+        "--dl",
+        required=True,
+        help="Cargo sparse registry download URL template (e.g. https://.../cargo/crates/{crate}/{crate}-{version}.crate)",
+    )
+    parser.add_argument(
+        "--input-dir",
+        help="Optional directory containing existing sparse index files (e.g. vi/rt/virtax-sdk)",
+    )
+    parser.add_argument(
+        "--output-dir",
+        required=True,
+        help="Directory to write config.json and updated sparse index files",
+    )
+    args = parser.parse_args()
+
+    with open(args.meta, "r", encoding="utf-8") as f:
+        meta = json.load(f)
+
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    config_path = os.path.join(args.output_dir, "config.json")
+    with open(config_path, "w", encoding="utf-8") as f:
+        json.dump({"dl": args.dl}, f, indent=2)
+        f.write("\n")
+
+    for crate in meta["crates"]:
+        index_rel = crate["index_path"]
+        entry = crate["entry"]
+        vers = entry["vers"]
+
+        existing_entries = []
+        if args.input_dir:
+            existing_path = os.path.join(args.input_dir, index_rel)
+            if os.path.isfile(existing_path):
+                with open(existing_path, "r", encoding="utf-8") as f:
+                    for raw_line in f:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        existing_entries.append(json.loads(line))
+
+        replaced = False
+        for i, existing in enumerate(existing_entries):
+            if existing.get("vers") == vers:
+                existing_entries[i] = entry
+                replaced = True
+                break
+        if not replaced:
+            existing_entries.append(entry)
+
+        out_path = os.path.join(args.output_dir, index_rel)
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        with open(out_path, "w", encoding="utf-8") as f:
+            for item in existing_entries:
+                f.write(json.dumps(item, separators=(",", ":")))
+                f.write("\n")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

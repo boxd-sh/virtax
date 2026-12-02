@@ -1,7 +1,14 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("cargo::rerun-if-changed=proto");
-    println!("cargo::rerun-if-changed=../../machine/proto");
-    println!("cargo::rerun-if-changed=../../cluster/proto");
+    let mut roots = vec!["proto"];
+    if !std::path::Path::new("proto/virtax/machine").is_dir() {
+        roots.push("../../machine/proto");
+    }
+    if !std::path::Path::new("proto/virtax/cluster").is_dir() {
+        roots.push("../../cluster/proto");
+    }
+    for root in &roots {
+        println!("cargo::rerun-if-changed={root}");
+    }
     let files = protox::compile(
         [
             "virtax/control/cluster.proto",
@@ -24,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "virtax/control/inside.proto",
             "virtax/control/fs.proto",
         ],
-        ["proto", "../../machine/proto", "../../cluster/proto"],
+        &roots,
     )?;
     methods(&files)?;
     tonic_prost_build::configure()

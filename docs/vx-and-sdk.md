@@ -96,3 +96,21 @@ const second = await client.machine.create({
 `client.image.oci` makes the disk and waits until it is ready. `client.image.point` copies the point's boot disk for the new machine unless you give one. Failures are thrown as errors that carry the same kinds as the table above, with the reason and the fields that go with it.
 
 The package also has a fake control API for tests, as `@virtax/sdk/testing`, which answers in memory the way a cluster would.
+
+## The Rust SDK
+
+The Rust SDK is the crate `virtax-sdk` (imported as `virtax`), hosted as a static Cargo sparse registry in the same release bucket. Add the registry to `.cargo/config.toml`:
+
+```toml
+[registries.virtax]
+index = "sparse+https://storage.googleapis.com/virtax-releases/cargo/"
+```
+
+and add `virtax-sdk` to `Cargo.toml`:
+
+```toml
+[dependencies]
+virtax-sdk = { version = "0.1", registry = "virtax" }
+```
+
+See [sdk/rust/README.md](../sdk/rust/README.md) for a walkthrough and examples.

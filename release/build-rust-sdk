@@ -1,0 +1,443 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ $# -ne 1 ]; then
+    echo "usage: release/build-rust-sdk <version>" >&2
+    exit 2
+fi
+
+version=$1
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/.." && pwd)
+out="$repo/dist/$version"
+
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "python3 is required to package the Rust SDK" >&2
+    exit 1
+fi
+
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1"
+    else
+        shasum -a 256 "$1"
+    fi
+}
+
+mkdir -p "$out"
+
+printf 'release: packaging virtax-sdk (Rust) for %s\n' "$version"
+
+python3 - "$repo" "$out" "$version" <<'PY'
+import gzip
+import hashlib
+import io
+import json
+import os
+import re
+import sys
+import tarfile
+import tomllib
+
+repo, out_dir, raw_version = sys.argv[1:4]
+
+CRATES_IO_INDEX = "https://github.com/rust-lang/crates.io-index"
+
+# Ordered in dependency order: leaves first, virtax-sdk last.
+CRATES = [
+    {
+        "name": "virtax-machine",
+        "dir": "machine",
+        "extra_protos": [],
+    },
+    {
+        "name": "virtax-cluster-proto",
+        "dir": "cluster/protocol",
+        "extra_protos": ["cluster/proto", "machine/proto"],
+    },
+    {
+        "name": "virtax-control-api",
+        "dir": "control/api",
+        "extra_protos": ["machine/proto", "cluster/proto"],
+    },
+    {
+        "name": "virtax-client",
+        "dir": "client",
+        "extra_protos": ["control/api/proto", "machine/proto", "cluster/proto"],
+    },
+    {
+        "name": "virtax-sdk",
+        "dir": "sdk/rust",
+        "extra_protos": [],
+    },
+]
+SIBLING_NAMES = {c["name"] for c in CRATES}
+
+
+def derive_semver(raw: str) -> str:
+    semver_re = re.compile(
+        r"^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$"
+    )
+    m = semver_re.match(raw)
+    if m:
+        return m.group(1)
+    parts = [p for p in re.split(r"[^0-9A-Za-z]+", raw) if p]
+    cleaned = [str(int(p)) if p.isdigit() else p for p in parts]
+    if not cleaned:
+        raise SystemExit(f"cannot derive semver version from {raw!r}")
+    return f"0.1.0-{'.'.join(cleaned)}"
+
+
+def index_path_for(name: str) -> str:
+    lower = name.lower()
+    if len(lower) == 1:
+        return f"1/{lower}"
+    if len(lower) == 2:
+        return f"2/{lower}"
+    if len(lower) == 3:
+        return f"3/{lower[0]}/{lower}"
+    return f"{lower[:2]}/{lower[2:4]}/{lower}"
+
+
+def normalize_req(req: str) -> str:
+    req = req.strip()
+    if not req:
+        return "*"
+    if req[0] in "^~=<>*" or "," in req:
+        return req
+    return f"^{req}"
+
+
+def toml_str(val: str) -> str:
+    return json.dumps(val)
+
+
+def toml_key(key: str) -> str:
+    if re.fullmatch(r"[A-Za-z0-9_-]+", key):
+        return key
+    return toml_str(key)
+
+
+def toml_value(val) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, str):
+        return toml_str(val)
+    if isinstance(val, list):
+        return "[" + ", ".join(toml_value(x) for x in val) + "]"
+    if isinstance(val, dict):
+        items = ", ".join(f"{toml_key(k)} = {toml_value(v)}" for k, v in val.items())
+        return "{ " + items + " }"
+    raise TypeError(f"unsupported TOML value: {val!r}")
+
+
+def resolve_dep(dep_key: str, spec, ws_deps: dict, crate_version: str):
+    """Resolve a member dependency spec against [workspace.dependencies].
+
+    Returns (toml_entry, index_dep_dict).
+    """
+    if isinstance(spec, str):
+        spec = {"version": spec}
+    else:
+        spec = dict(spec)
+
+    if spec.get("workspace"):
+        if dep_key not in ws_deps:
+            raise SystemExit(f"dependency {dep_key!r} references missing workspace dependency")
+        ws_spec = ws_deps[dep_key]
+        if isinstance(ws_spec, str):
+            ws_spec = {"version": ws_spec}
+        else:
+            ws_spec = dict(ws_spec)
+
+        merged = {}
+        if "package" in ws_spec:
+            merged["package"] = ws_spec["package"]
+        if "version" in ws_spec:
+            merged["version"] = ws_spec["version"]
+        if "path" in ws_spec:
+            merged["path"] = ws_spec["path"]
+
+        # Cargo workspace default-features inheritance:
+        # member overrides workspace if explicitly set; otherwise inherit workspace (default True).
+        ws_default = ws_spec.get("default-features", True)
+        if "default-features" in spec:
+            default_features = spec["default-features"]
+        else:
+            default_features = ws_default
+        if not default_features:
+            merged["default-features"] = False
+
+        features = list(ws_spec.get("features", []))
+        for feat in spec.get("features", []):
+            if feat not in features:
+                features.append(feat)
+        if features:
+            merged["features"] = features
+
+        if spec.get("optional"):
+            merged["optional"] = True
+        if "package" in spec:
+            merged["package"] = spec["package"]
+        spec = merged
+    else:
+        default_features = spec.get("default-features", True)
+
+    pkg_name = spec.get("package", dep_key)
+    is_sibling = pkg_name in SIBLING_NAMES
+
+    if is_sibling:
+        version_req = f"={crate_version}"
+        spec.pop("path", None)
+        spec["version"] = version_req
+    else:
+        if "path" in spec and "version" not in spec:
+            raise SystemExit(
+                f"dependency {dep_key!r} (package {pkg_name!r}) is a local workspace crate outside the SDK closure"
+            )
+        if "version" not in spec:
+            raise SystemExit(f"dependency {dep_key!r} has no version")
+        spec.pop("path", None)
+        version_req = normalize_req(spec["version"])
+
+    # Clean TOML representation for the packaged Cargo.toml.
+    toml_dep: dict = {"version": spec["version"]}
+    if "package" in spec:
+        toml_dep["package"] = spec["package"]
+    if spec.get("default-features") is False:
+        toml_dep["default-features"] = False
+    if spec.get("features"):
+        toml_dep["features"] = list(spec["features"])
+    if spec.get("optional"):
+        toml_dep["optional"] = True
+
+    if list(toml_dep.keys()) == ["version"]:
+        toml_entry = toml_dep["version"]
+    else:
+        toml_entry = toml_dep
+
+    index_dep = {
+        "name": pkg_name,
+        "req": version_req,
+        "features": list(spec.get("features", [])),
+        "optional": bool(spec.get("optional", False)),
+        "default_features": bool(spec.get("default-features", True)),
+        "target": None,
+        "kind": "normal",
+        "registry": None if is_sibling else CRATES_IO_INDEX,
+    }
+    if "package" in spec and spec["package"] != dep_key:
+        index_dep["package"] = dep_key
+
+    return toml_entry, index_dep
+
+
+def render_manifest(member: dict, ws_pkg: dict, ws_deps: dict, crate_version: str, has_readme: bool):
+    pkg = member["package"]
+    name = pkg["name"]
+
+    def resolve_pkg_field(field: str):
+        val = pkg.get(field)
+        if isinstance(val, dict) and val.get("workspace"):
+            return ws_pkg.get(field)
+        return val
+
+    lines = ["[package]"]
+    lines.append(f"name = {toml_value(name)}")
+    lines.append(f"version = {toml_value(crate_version)}")
+
+    edition = resolve_pkg_field("edition")
+    if edition is not None:
+        lines.append(f"edition = {toml_value(edition)}")
+
+    rust_version = resolve_pkg_field("rust-version")
+    if rust_version is not None:
+        lines.append(f"rust-version = {toml_value(rust_version)}")
+
+    description = resolve_pkg_field("description")
+    if description is not None:
+        lines.append(f"description = {toml_value(description)}")
+
+    if has_readme:
+        lines.append('readme = "README.md"')
+
+    if "lib" in member:
+        lines.append("")
+        lines.append("[lib]")
+        for k, v in member["lib"].items():
+            lines.append(f"{toml_key(k)} = {toml_value(v)}")
+
+    features_raw = member.get("features", {})
+    if features_raw:
+        lines.append("")
+        lines.append("[features]")
+        for k, v in features_raw.items():
+            lines.append(f"{toml_key(k)} = {toml_value(v)}")
+
+    index_deps = []
+    for section, kind in (("dependencies", "normal"), ("build-dependencies", "build")):
+        section_deps = member.get(section, {})
+        if not section_deps:
+            continue
+        lines.append("")
+        lines.append(f"[{section}]")
+        for dep_key, dep_spec in section_deps.items():
+            toml_entry, index_dep = resolve_dep(dep_key, dep_spec, ws_deps, crate_version)
+            index_dep["kind"] = kind
+            index_deps.append(index_dep)
+            lines.append(f"{toml_key(dep_key)} = {toml_value(toml_entry)}")
+
+    docs_rs = pkg.get("metadata", {}).get("docs", {}).get("rs")
+    if docs_rs:
+        lines.append("")
+        lines.append("[package.metadata.docs.rs]")
+        for k, v in docs_rs.items():
+            lines.append(f"{toml_key(k)} = {toml_value(v)}")
+
+    lines.append("")
+    manifest_text = "\n".join(lines)
+
+    # Split features into features vs features2 (RFC 3143: dep:/? syntax goes in features2 with v=2).
+    features_v1 = {}
+    features_v2 = {}
+    for feat_name, feat_vals in features_raw.items():
+        if any(v.startswith("dep:") or "?/" in v for v in feat_vals):
+            features_v2[feat_name] = list(feat_vals)
+        else:
+            features_v1[feat_name] = list(feat_vals)
+
+    index_entry = {
+        "name": name,
+        "vers": crate_version,
+        "deps": index_deps,
+        "cksum": "",  # filled in after tarball creation
+        "features": features_v1,
+        "yanked": False,
+        "links": pkg.get("links"),
+    }
+    if rust_version is not None:
+        index_entry["rust_version"] = rust_version
+    if features_v2:
+        index_entry["features2"] = features_v2
+        index_entry["v"] = 2
+
+    return manifest_text, index_entry
+
+
+def collect_tree(src_root: str, dest_prefix: str, files: dict):
+    for dirpath, dirnames, filenames in os.walk(src_root):
+        dirnames.sort()
+        filenames.sort()
+        rel_dir = os.path.relpath(dirpath, src_root)
+        for fname in filenames:
+            if fname == ".DS_Store":
+                continue
+            full = os.path.join(dirpath, fname)
+            rel = fname if rel_dir == "." else os.path.join(rel_dir, fname)
+            arc_rel = os.path.join(dest_prefix, rel).replace(os.sep, "/")
+            with open(full, "rb") as f:
+                files[arc_rel] = f.read()
+
+
+def write_crate_tarball(tarball_path: str, top_dir: str, files: dict) -> str:
+    buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
+            for rel_path in sorted(files.keys()):
+                data = files[rel_path]
+                info = tarfile.TarInfo(name=f"{top_dir}/{rel_path}")
+                info.size = len(data)
+                info.mode = 0o644
+                info.mtime = 0
+                info.uid = 0
+                info.gid = 0
+                info.uname = ""
+                info.gname = ""
+                tf.addfile(info, io.BytesIO(data))
+    payload = buf.getvalue()
+    with open(tarball_path, "wb") as f:
+        f.write(payload)
+    return hashlib.sha256(payload).hexdigest()
+
+
+with open(os.path.join(repo, "Cargo.toml"), "rb") as f:
+    root_toml = tomllib.load(f)
+
+ws_pkg = root_toml.get("workspace", {}).get("package", {})
+ws_deps = root_toml.get("workspace", {}).get("dependencies", {})
+crate_version = derive_semver(raw_version)
+
+meta_crates = []
+
+for spec in CRATES:
+    crate_dir = os.path.join(repo, spec["dir"])
+    with open(os.path.join(crate_dir, "Cargo.toml"), "rb") as f:
+        member_toml = tomllib.load(f)
+
+    name = member_toml["package"]["name"]
+    if name != spec["name"]:
+        raise SystemExit(f"expected crate {spec['name']} in {spec['dir']}, found {name}")
+
+    files: dict[str, bytes] = {}
+    collect_tree(os.path.join(crate_dir, "src"), "src", files)
+
+    build_rs = os.path.join(crate_dir, "build.rs")
+    if os.path.isfile(build_rs):
+        with open(build_rs, "rb") as f:
+            files["build.rs"] = f.read()
+
+    readme_path = os.path.join(crate_dir, "README.md")
+    has_readme = os.path.isfile(readme_path)
+    if has_readme:
+        with open(readme_path, "rb") as f:
+            files["README.md"] = f.read()
+
+    own_proto = os.path.join(crate_dir, "proto")
+    if os.path.isdir(own_proto):
+        collect_tree(own_proto, "proto", files)
+
+    for extra in spec["extra_protos"]:
+        collect_tree(os.path.join(repo, extra), "proto", files)
+
+    manifest_text, index_entry = render_manifest(
+        member_toml, ws_pkg, ws_deps, crate_version, has_readme
+    )
+    files["Cargo.toml"] = manifest_text.encode("utf-8")
+
+    crate_file = f"{name}-{crate_version}.crate"
+    tarball_path = os.path.join(out_dir, crate_file)
+    cksum = write_crate_tarball(tarball_path, f"{name}-{crate_version}", files)
+    index_entry["cksum"] = cksum
+
+    meta_crates.append(
+        {
+            "name": name,
+            "version": crate_version,
+            "crate_file": crate_file,
+            "index_path": index_path_for(name),
+            "entry": index_entry,
+        }
+    )
+
+meta = {
+    "version": crate_version,
+    "crates": meta_crates,
+}
+meta_path = os.path.join(out_dir, "virtax-rust-sdk.meta.json")
+with open(meta_path, "w", encoding="utf-8") as f:
+    json.dump(meta, f, indent=2)
+    f.write("\n")
+
+print(f"release: packaged {len(meta_crates)} Rust SDK crates ({crate_version})")
+PY
+
+(
+    cd "$out"
+    rm -f SHA256SUMS
+    for file in *; do
+        [ -f "$file" ] || continue
+        sha256_file "$file"
+    done | LC_ALL=C sort -k2 >SHA256SUMS
+)

@@ -106,6 +106,59 @@ PY
     sdk_published="$sdk_name@$sdk_version"
 fi
 
+rust_sdk_version=""
+if [ -f "$src/virtax-rust-sdk.meta.json" ]; then
+    rust_sdk_version=$(
+        python3 - "$src/virtax-rust-sdk.meta.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    meta = json.load(f)
+print(meta["version"])
+PY
+    )
+    rust_crates=$(
+        python3 - "$src/virtax-rust-sdk.meta.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    meta = json.load(f)
+for crate in meta["crates"]:
+    print(f"{crate['name']}\t{crate['crate_file']}\t{crate['index_path']}")
+PY
+    )
+    mkdir -p "$scratch/cargo-old" "$scratch/cargo-new"
+    while IFS=$'\t' read -r crate_name crate_file index_path; do
+        [ -n "$crate_name" ] || continue
+        printf 'publish: uploading %s/cargo/crates/%s/%s\n' "$gcs_base" "$crate_name" "$crate_file"
+        gcloud storage cp --content-type="application/gzip" \
+            "$src/$crate_file" "$gcs_base/cargo/crates/$crate_name/$crate_file"
+        mkdir -p "$scratch/cargo-old/$(dirname "$index_path")"
+        gcloud storage cp "$gcs_base/cargo/$index_path" "$scratch/cargo-old/$index_path" >/dev/null 2>&1 || true
+    done <<<"$rust_crates"
+
+    "$here/update-cargo-registry" \
+        --meta "$src/virtax-rust-sdk.meta.json" \
+        --dl "$public_base/cargo/crates/{crate}/{crate}-{version}.crate" \
+        --input-dir "$scratch/cargo-old" \
+        --output-dir "$scratch/cargo-new"
+
+    printf 'publish: updating %s/cargo/config.json\n' "$gcs_base"
+    gcloud storage cp --cache-control="no-cache, max-age=0" \
+        --content-type="application/json" \
+        "$scratch/cargo-new/config.json" "$gcs_base/cargo/config.json"
+
+    while IFS=$'\t' read -r crate_name crate_file index_path; do
+        [ -n "$crate_name" ] || continue
+        printf 'publish: updating %s/cargo/%s (%s@%s)\n' "$gcs_base" "$index_path" "$crate_name" "$rust_sdk_version"
+        gcloud storage cp --cache-control="no-cache, max-age=0" \
+            --content-type="text/plain; charset=utf-8" \
+            "$scratch/cargo-new/$index_path" "$gcs_base/cargo/$index_path"
+    done <<<"$rust_crates"
+fi
+
 cat <<DONE
 
 Published virtax $version to $public_base
@@ -124,4 +177,16 @@ TypeScript SDK ($sdk_published):
   echo "@virtax:registry=$public_base/npm/" >> .npmrc
   bun add @virtax/sdk   # or: npm install @virtax/sdk
 SDK
+fi
+if [ -n "$rust_sdk_version" ]; then
+    cat <<RUST_SDK
+
+Rust SDK (virtax-sdk@$rust_sdk_version):
+  # .cargo/config.toml
+  [registries.virtax]
+  index = "sparse+$public_base/cargo/"
+
+  # Cargo.toml
+  virtax-sdk = { version = "$rust_sdk_version", registry = "virtax" }
+RUST_SDK
 fi

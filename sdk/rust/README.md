@@ -4,6 +4,22 @@ The Rust SDK of virtax's control API. Every call is a future on tokio, every str
 blocks the thread it runs on. One SDK call is one call of the control API, except for the few conveniences marked
 as such, which say what they call.
 
+## Installing
+
+Add the release bucket's static Cargo sparse registry to `.cargo/config.toml`:
+
+```toml
+[registries.virtax]
+index = "sparse+https://storage.googleapis.com/virtax-releases/cargo/"
+```
+
+Then add `virtax-sdk` to `Cargo.toml` (the library crate is named `virtax`):
+
+```toml
+[dependencies]
+virtax-sdk = { version = "0.1", registry = "virtax" }
+```
+
 ## A five-minute tour
 
 Connect with the API's name and an API key, make a disk from an image and a machine that boots from it, wait until
