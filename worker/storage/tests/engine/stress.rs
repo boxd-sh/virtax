@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 
 const SECTOR: u64 = 512;
 const SEGMENT: u64 = 4 * MIB;
-const FREEZES: usize = 3;
+const CHAIN: usize = 8;
+const VOLUME: &str = "v";
 
 struct Random(u64);
 
@@ -44,19 +45,85 @@ impl Random {
     }
 }
 
-struct Lossy {
-    inner: Arc<View>,
-    losing: Arc<AtomicBool>,
-    lost: Arc<AtomicU64>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Known {
+    MadeTwice,
+    EarlyOpen,
 }
 
-impl Cluster for Lossy {
+impl Known {
+    fn named(name: &str) -> Self {
+        match name.trim() {
+            "made-twice" => Self::MadeTwice,
+            "early-open" => Self::EarlyOpen,
+            other => panic!("VIRTAX_STRESS_KNOWN names made-twice and early-open, not {other}"),
+        }
+    }
+}
+
+struct Halting {
+    at: usize,
+    seen: usize,
+    lose: bool,
+}
+
+#[derive(Default)]
+struct Faults {
+    losing: AtomicBool,
+    lost: AtomicU64,
+    halting: Mutex<Option<Halting>>,
+    halt: AtomicBool,
+    away: AtomicU64,
+    unanswered: AtomicU64,
+    asked: Mutex<u64>,
+    granted: Mutex<HashMap<AnyLayer, BTreeSet<NodeName>>>,
+}
+
+impl Faults {
+    fn away_now(&self) -> bool {
+        let percent = self.away.load(Ordering::Acquire);
+        if percent == 0 {
+            return false;
+        }
+        let mut asked = self.asked.lock().expect("asked");
+        let mut random = Random(*asked);
+        let away = random.chance(percent);
+        *asked = random.0;
+        if away {
+            self.unanswered.fetch_add(1, Ordering::AcqRel);
+        }
+        away
+    }
+}
+
+struct Control {
+    inner: Arc<View>,
+    record: Record,
+    node: NodeName,
+    faults: Arc<Faults>,
+}
+
+impl Cluster for Control {
     fn volume(&self, volume: &VolumeName) -> Result<(Volume, Vec<Segment>), Asking<NoSuchVolume>> {
+        if self.faults.away_now() {
+            return Err(Asking::Unanswered("control is away".to_owned()));
+        }
         self.inner.volume(volume)
     }
 
     fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
-        self.inner.segment(layer)
+        if self.faults.away_now() {
+            return Err(Asking::Unanswered("control is away".to_owned()));
+        }
+        let segment = self.inner.segment(layer.clone())?;
+        self.faults
+            .granted
+            .lock()
+            .expect("granted")
+            .entry(layer)
+            .or_default()
+            .insert(self.node.clone());
+        Ok(segment)
     }
 
     fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {
@@ -68,38 +135,47 @@ impl Cluster for Lossy {
     }
 
     fn tell(&self, told: Told) {
-        if matches!(told, Told::GivenBack { .. }) && self.losing.load(Ordering::Acquire) {
-            self.lost.fetch_add(1, Ordering::AcqRel);
+        if let Some(halting) = self.faults.halting.lock().expect("halting").as_mut() {
+            let now = halting.seen;
+            halting.seen += 1;
+            if now == halting.at {
+                self.faults.halt.store(true, Ordering::Release);
+                if halting.lose {
+                    return;
+                }
+            }
+        }
+        if matches!(told, Told::GivenBack { .. }) && self.faults.losing.load(Ordering::Acquire) {
+            self.faults.lost.fetch_add(1, Ordering::AcqRel);
             return;
+        }
+        {
+            let mut state = self.record.state.lock().expect("record");
+            match &told {
+                Told::Frozen { volume, live } => {
+                    if let Some(found) = state.volumes.get_mut(volume)
+                        && let Some(top) = found.chain.live.clone()
+                        && top != *live
+                    {
+                        found.chain.frozen.push(top);
+                        found.chain.live = Some(live.clone());
+                    }
+                }
+                Told::Dropped(volume) => {
+                    if let Some(found) = state.volumes.get_mut(volume)
+                        && found.open.as_ref() == Some(&self.node)
+                    {
+                        found.open = None;
+                    }
+                }
+                _ => {}
+            }
         }
         self.inner.tell(told);
     }
 }
 
-struct Run {
-    seed: u64,
-    size: u64,
-    place: Place,
-    random: Random,
-    model: Model,
-    node: u64,
-    engine: Arc<Engine>,
-    disk: Arc<Disk>,
-    frozen: Vec<String>,
-    live: String,
-    losing: Arc<AtomicBool>,
-    lost: Arc<AtomicU64>,
-    step: usize,
-    history: Vec<(usize, u64, u64, Option<u64>)>,
-    done: HashMap<&'static str, (u64, Duration)>,
-}
-
-fn engine_for(
-    place: &Place,
-    node: &str,
-    losing: &Arc<AtomicBool>,
-    lost: &Arc<AtomicU64>,
-) -> Arc<Engine> {
+fn engine_for(place: &Place, node: &str, faults: &Arc<Faults>) -> Arc<Engine> {
     let pools: HashMap<PoolName, Arc<dyn PoolIo>> = HashMap::from([(
         PoolName::from("pool-a"),
         Arc::clone(&place.pool) as Arc<dyn PoolIo>,
@@ -110,14 +186,28 @@ fn engine_for(
         pools,
         chunk: place.chunk,
         segment: place.segment,
-        cluster: Arc::new(Lossy {
+        cluster: Arc::new(Control {
             inner: place.record.view(node),
-            losing: Arc::clone(losing),
-            lost: Arc::clone(lost),
+            record: place.record.clone(),
+            node: NodeName::from(node),
+            faults: Arc::clone(faults),
         }),
         pieces: virtax_storage::engine::PIECES,
     })
     .expect("an engine")
+}
+
+fn warm_through(engine: &Engine, volume: &str) -> Result<Arc<Disk>, EngineError> {
+    let mut tries = 0;
+    loop {
+        match engine.warm(&VolumeName::from(volume)) {
+            Err(EngineError::Unanswered(_)) if tries < 500 => {
+                tries += 1;
+                thread::sleep(Duration::from_millis(5));
+            }
+            warmed => return warmed,
+        }
+    }
 }
 
 fn kept_but_gone(dir: &Path, chunk: u64, reached: &BTreeMap<u32, u64>) -> Vec<u64> {
@@ -149,16 +239,36 @@ fn first_difference(read: &[u8], model: &[u8]) -> Option<(usize, usize)> {
     Some((from, len))
 }
 
+struct Run {
+    seed: u64,
+    size: u64,
+    place: Place,
+    random: Random,
+    model: Model,
+    node: u64,
+    engine: Arc<Engine>,
+    disk: Arc<Disk>,
+    faults: Arc<Faults>,
+    known: Vec<Known>,
+    names: u64,
+    moved: u64,
+    step: usize,
+    history: Vec<(usize, u64, u64, Option<u64>)>,
+    done: HashMap<&'static str, (u64, Duration)>,
+}
+
 impl Run {
-    fn new(seed: u64, size: u64) -> Self {
-        let place = Place::new(16 * size, SEGMENT, 2 * MIB);
+    fn new(seed: u64, size: u64, known: Vec<Known>) -> Self {
+        let place = Place::new(24 * size, SEGMENT, 2 * MIB);
         place
             .record
-            .put("v", size, &[], Some("v-0"), Some("worker-0"));
-        let losing = Arc::new(AtomicBool::new(false));
-        let lost = Arc::new(AtomicU64::new(0));
-        let engine = engine_for(&place, "worker-0", &losing, &lost);
-        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+            .put(VOLUME, size, &[], Some("v-0"), Some("worker-0"));
+        let faults = Arc::new(Faults {
+            asked: Mutex::new(seed),
+            ..Faults::default()
+        });
+        let engine = engine_for(&place, "worker-0", &faults);
+        let disk = engine.warm(&VolumeName::from(VOLUME)).expect("warm");
         Self {
             seed,
             size,
@@ -168,55 +278,88 @@ impl Run {
             node: 0,
             engine,
             disk,
-            frozen: Vec::new(),
-            live: "v-0".to_owned(),
-            losing,
-            lost,
+            faults,
+            known,
+            names: 0,
+            moved: 0,
             step: 0,
             history: Vec::new(),
             done: HashMap::new(),
         }
     }
 
+    fn fail(&self, what: &str) -> ! {
+        panic!(
+            "seed {} step {}: {what}; rerun with VIRTAX_STRESS_SEED={}",
+            self.seed, self.step, self.seed
+        )
+    }
+
     fn node(&self) -> String {
         format!("worker-{}", self.node)
     }
 
-    fn record(&self) {
-        let frozen: Vec<&str> = self.frozen.iter().map(String::as_str).collect();
-        self.place.record.put(
-            "v",
-            self.size,
-            &frozen,
-            Some(&self.live),
-            Some(&self.node()),
-        );
+    fn volume(&self) -> Volume {
+        self.place
+            .record
+            .state
+            .lock()
+            .expect("record")
+            .volumes
+            .get(&VolumeName::from(VOLUME))
+            .cloned()
+            .expect("the volume is in the record")
+    }
+
+    fn live(&self) -> String {
+        self.volume()
+            .chain
+            .live
+            .map(|live| live.as_str().to_owned())
+            .expect("the volume has a live layer")
+    }
+
+    fn open(&self, node: Option<&str>) {
+        if let Some(volume) = self
+            .place
+            .record
+            .state
+            .lock()
+            .expect("record")
+            .volumes
+            .get_mut(&VolumeName::from(VOLUME))
+        {
+            volume.open = node.map(NodeName::from);
+        }
+    }
+
+    fn name(&mut self, prefix: &str) -> String {
+        self.names += 1;
+        format!("{prefix}-{}", self.names)
     }
 
     fn diverged(&self, what: &str, at: u64, read: &[u8]) {
         let model = &self.model.bytes[at as usize..at as usize + read.len()];
         if let Some((from, len)) = first_difference(read, model) {
-            panic!(
-                "seed {} step {}: {what}: {len} bytes at {} differ from the model (a read of {} bytes at {at}); the writes there, newest first: {}; rerun with VIRTAX_STRESS_SEED={}",
-                self.seed,
-                self.step,
+            self.fail(&format!(
+                "{what}: {len} bytes at {} differ from the model (a read of {} bytes at {at}); the writes there, newest first: {}",
                 at + from as u64,
                 read.len(),
                 self.whence(at + from as u64, &read[from..]),
-                self.seed
-            );
+            ));
         }
     }
 
-    fn compare(&self, what: &str) {
+    fn compare_disk(&self, what: &str, disk: &Disk) {
         let mut whole = vec![0; self.size as usize];
-        self.disk.read(0, &mut whole).unwrap_or_else(|error| {
-            panic!(
-                "seed {} step {}: {what}: the whole volume does not read: {error}",
-                self.seed, self.step
-            )
-        });
+        if let Err(error) = disk.read(0, &mut whole) {
+            self.fail(&format!("{what}: the whole volume does not read: {error}"));
+        }
         self.diverged(what, 0, &whole);
+    }
+
+    fn compare(&self, what: &str) {
+        self.compare_disk(what, &self.disk);
     }
 
     fn write(&mut self) {
@@ -268,12 +411,9 @@ impl Run {
     }
 
     fn settle(&self) {
-        assert!(
-            self.engine.settle(Duration::from_secs(120)),
-            "seed {} step {}: the engine did not settle",
-            self.seed,
-            self.step
-        );
+        if !self.engine.settle(Duration::from_secs(120)) {
+            self.fail("the engine did not settle");
+        }
     }
 
     fn burst(&mut self) {
@@ -288,29 +428,16 @@ impl Run {
 
     fn reopen(&mut self, node: u64) {
         self.node = node;
-        self.record();
-        self.engine = engine_for(&self.place, &self.node(), &self.losing, &self.lost);
-        self.disk = self
-            .engine
-            .warm(&VolumeName::from("v"))
-            .unwrap_or_else(|error| {
-                panic!(
-                    "seed {} step {}: warm on {}: {error}",
-                    self.seed,
-                    self.step,
-                    self.node()
-                )
-            });
-    }
-
-    fn halt(&mut self) {
-        self.engine.stop();
+        self.open(Some(&self.node()));
+        self.engine = engine_for(&self.place, &self.node(), &self.faults);
+        self.disk = warm_through(&self.engine, VOLUME)
+            .unwrap_or_else(|error| self.fail(&format!("warm on {}: {error}", self.node())));
     }
 
     fn restart(&mut self) {
         self.disk.flush().expect("a flush");
         self.compare("read before a stop");
-        self.halt();
+        self.engine.stop();
         self.reopen(self.node);
         self.compare("replayed after a stop");
     }
@@ -333,17 +460,17 @@ impl Run {
     }
 
     fn stop_after_giving_back(&mut self) {
-        self.losing.store(true, Ordering::Release);
-        let before = self.lost.load(Ordering::Acquire);
+        self.faults.losing.store(true, Ordering::Release);
+        let before = self.faults.lost.load(Ordering::Acquire);
         for _ in 0..4 {
             self.burst();
             self.settle();
-            if self.lost.load(Ordering::Acquire) > before {
+            if self.faults.lost.load(Ordering::Acquire) > before {
                 break;
             }
         }
-        self.halt();
-        self.losing.store(false, Ordering::Release);
+        self.engine.stop();
+        self.faults.losing.store(false, Ordering::Release);
         self.reopen(self.node);
         self.compare("replayed after a stop between giving segments back and telling it");
     }
@@ -389,117 +516,434 @@ impl Run {
         self.compare("read after local copies were dropped");
     }
 
-    fn freeze(&mut self) {
-        let next = format!("v-{}", self.frozen.len() + 1);
-        let at_freeze = self.model.bytes.clone();
-        self.engine
-            .freeze(&VolumeName::from("v"), LayerName::from(next.as_str()))
-            .expect("freeze");
-        let frozen = std::mem::replace(&mut self.live, next);
-        self.frozen.push(frozen);
-        self.record();
-        self.burst();
-        self.settle();
-        let top = self.frozen.last().expect("a frozen layer").clone();
-        assert!(
-            self.place
-                .record
-                .whole(&AnyLayer::Disk(LayerName::from(top.as_str()))),
-            "seed {} step {}: the frozen layer {top} is not whole after a settle",
-            self.seed,
-            self.step
-        );
-        let copy = format!("copy-{}", self.frozen.len());
-        let frozen: Vec<&str> = self.frozen.iter().map(String::as_str).collect();
-        let reader = format!("reader-{}", self.frozen.len());
+    fn chain_is_long(&self) -> bool {
+        self.volume().chain.frozen.len() >= CHAIN
+    }
+
+    fn read_elsewhere(&mut self, frozen: &[LayerName], model: &[u8], what: &str) {
+        let copy = self.name("copy");
+        let reader = self.name("reader");
+        let frozen: Vec<&str> = frozen.iter().map(LayerName::as_str).collect();
         self.place.record.put(
             &copy,
-            self.size,
+            model.len() as u64,
             &frozen,
             Some(&format!("{copy}-0")),
             Some(&reader),
         );
-        let other = engine_for(&self.place, &reader, &self.losing, &self.lost);
-        let disk = other
-            .warm(&VolumeName::from(copy.as_str()))
-            .expect("warm the frozen chain elsewhere");
-        let mut whole = vec![0; self.size as usize];
+        let other = engine_for(&self.place, &reader, &self.faults);
+        let disk = warm_through(&other, &copy)
+            .unwrap_or_else(|error| self.fail(&format!("{what}: warm elsewhere: {error}")));
+        let mut whole = vec![0; model.len()];
         disk.read(0, &mut whole)
-            .expect("a read of the frozen chain");
-        if let Some((from, len)) = first_difference(&whole, &at_freeze) {
-            panic!(
-                "seed {} step {}: the frozen chain read elsewhere: {len} bytes at {from} differ from the volume at the freeze; rerun with VIRTAX_STRESS_SEED={}",
-                self.seed, self.step, self.seed
-            );
+            .unwrap_or_else(|error| self.fail(&format!("{what}: a read elsewhere: {error}")));
+        if let Some((from, len)) = first_difference(&whole, model) {
+            self.fail(&format!(
+                "{what}: {len} bytes at {from} differ when read on another worker"
+            ));
         }
         drop(disk);
         other.stop();
         drop(other);
         let _ = std::fs::remove_dir_all(self.place.dir.path().join(&reader));
+    }
+
+    fn freeze(&mut self) {
+        let next = self.name("v");
+        let at_freeze = self.model.bytes.clone();
+        self.engine
+            .freeze(&VolumeName::from(VOLUME), LayerName::from(next.as_str()))
+            .expect("freeze");
+        if self.live() != next {
+            self.fail("the record does not have the new live layer after a freeze");
+        }
+        self.burst();
+        self.settle();
+        let frozen = self.volume().chain.frozen;
+        let top = frozen.last().expect("a frozen layer").clone();
+        if !self.place.record.whole(&AnyLayer::Disk(top.clone())) {
+            self.fail(&format!(
+                "the frozen layer {top} is not whole after a settle"
+            ));
+        }
+        self.read_elsewhere(&frozen, &at_freeze, "the frozen chain");
         self.compare("read after a freeze");
     }
 
-    fn elsewhere(&mut self) {
+    fn take_over(&mut self, what: &str) {
+        let volume = self.volume();
+        if volume.open.is_some() {
+            self.fail(&format!(
+                "{what}: the volume is still open on {:?} after its drop",
+                volume.open
+            ));
+        }
+        let left = self.node();
+        self.reopen(self.node + 1);
+        let leftover: Vec<String> = volume
+            .chain
+            .frozen
+            .iter()
+            .chain(&volume.chain.live)
+            .filter(|layer| {
+                self.place
+                    .dir
+                    .path()
+                    .join(&left)
+                    .join("layers")
+                    .join(layer.as_str())
+                    .exists()
+            })
+            .map(|layer| layer.as_str().to_owned())
+            .collect();
+        if !leftover.is_empty() {
+            self.fail(&format!(
+                "{what}: {left} still has {leftover:?} on its disk after the volume's drop"
+            ));
+        }
+        let _ = std::fs::remove_dir_all(self.place.dir.path().join(&left));
+        self.compare(what);
+    }
+
+    fn drop_halted(&mut self) {
+        self.disk.flush().expect("a flush");
+        let at = self.random.below(14) as usize;
+        let lose = self.random.chance(30);
+        self.place
+            .pool
+            .set_delay(Duration::from_micros(self.random.below(1500)));
+        *self.faults.halting.lock().expect("halting") = Some(Halting { at, seen: 0, lose });
+        self.faults.halt.store(false, Ordering::Release);
+        let engine = Arc::clone(&self.engine);
+        let faults = Arc::clone(&self.faults);
+        let dropped = thread::scope(|scope| {
+            let dropping = scope.spawn(|| engine.drop_volume(&VolumeName::from(VOLUME)));
+            while !dropping.is_finished() {
+                if faults.halt.load(Ordering::Acquire) {
+                    engine.stop();
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            dropping.join().expect("a drop does not panic")
+        });
+        let seen = self
+            .faults
+            .halting
+            .lock()
+            .expect("halting")
+            .take()
+            .map_or(0, |halting| halting.seen);
+        self.place.pool.set_delay(Duration::ZERO);
+        let halted = self.faults.halt.swap(false, Ordering::AcqRel);
+        eprintln!(
+            "seed {} step {}: a drop that told {seen} things, stopped at tell {at} ({}, the tell {}): {dropped:?}",
+            self.seed,
+            self.step,
+            if halted { "stopped" } else { "not reached" },
+            if lose { "lost" } else { "kept" },
+        );
+        if halted || dropped.is_err() {
+            self.engine.stop();
+            self.engine = engine_for(&self.place, &self.node(), &self.faults);
+            let mut tries = 0;
+            loop {
+                match self.engine.drop_volume(&VolumeName::from(VOLUME)) {
+                    Ok(()) => break,
+                    Err(EngineError::Unanswered(_)) if tries < 500 => tries += 1,
+                    Err(error) => {
+                        let here: Vec<String> = std::fs::read_dir(
+                            self.place.dir.path().join(self.node()).join("layers"),
+                        )
+                        .map(|entries| {
+                            entries
+                                .filter_map(Result::ok)
+                                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                        self.fail(&format!(
+                            "the drop after a restart fails: {error} (the record has {:?}; this worker's disk has {here:?})",
+                            self.volume()
+                        ))
+                    }
+                }
+            }
+        }
+        self.engine.stop();
+        self.take_over("warm on another worker after a drop");
+    }
+
+    fn handover(&mut self, early: bool) {
+        self.burst();
+        let at_drop = self.model.bytes.clone();
+        let from = self.node();
+        let to = format!("worker-{}", self.node + 1);
+        self.place
+            .pool
+            .set_delay(Duration::from_micros(self.random.below(1500)));
+        let wait = Duration::from_millis(self.random.below(40));
+        let writes: Vec<(u64, u64, u64)> = (0..self.random.below(20) + 1)
+            .map(|_| {
+                let (at, len) = self.random.range(self.size);
+                (at, len, self.random.next())
+            })
+            .collect();
+        if early {
+            self.open(None);
+        }
+        let engine = Arc::clone(&self.engine);
+        let other = engine_for(&self.place, &to, &self.faults);
+        let mut refused = 0;
+        let run = &*self;
+        let (dropped, taken) = thread::scope(|scope| {
+            let dropping = scope.spawn(|| engine.drop_volume(&VolumeName::from(VOLUME)));
+            thread::sleep(wait);
+            let taken = loop {
+                let finished = dropping.is_finished();
+                let open = run.volume().open;
+                if open.is_none() {
+                    run.open(Some(&to));
+                }
+                match other.warm(&VolumeName::from(VOLUME)) {
+                    Ok(disk) => break (disk, finished),
+                    Err(EngineError::OpenElsewhere { .. }) if open.is_some() => refused += 1,
+                    Err(error) => run.fail(&format!(
+                        "a warm on {to} while {from} drops the volume fails: {error} (the record has it open on {open:?})"
+                    )),
+                }
+                if finished && run.volume().open.is_some() {
+                    run.fail(&format!(
+                        "{from}'s drop has ended and the volume is still open on {:?}",
+                        run.volume().open
+                    ));
+                }
+                thread::sleep(Duration::from_millis(2));
+            };
+            (dropping.join().expect("a drop does not panic"), taken)
+        });
+        self.place.pool.set_delay(Duration::ZERO);
+        let (disk, after) = taken;
+        eprintln!(
+            "seed {} step {}: {to} was refused {refused} times while {from} dropped the volume, and warmed it {} the drop ended: {dropped:?}",
+            self.seed,
+            self.step,
+            if after { "after" } else { "before" }
+        );
+        if let Err(error) = dropped {
+            self.fail(&format!("{from}'s drop fails: {error}"));
+        }
+        self.engine.stop();
+        self.engine = other;
+        self.disk = disk;
+        self.node += 1;
+        let _ = std::fs::remove_dir_all(self.place.dir.path().join(&from));
+        self.compare("read on the worker that took the volume over");
+        for (at, len, seed) in writes {
+            self.model
+                .write(&self.disk, at, &pattern(seed, len as usize));
+            self.history.push((self.step, at, len, Some(seed)));
+        }
+        let frozen = self.volume().chain.frozen;
+        if !frozen.is_empty() {
+            self.read_elsewhere(&frozen, &at_drop, "the chain frozen by a drop");
+        }
         self.disk.flush().expect("a flush");
         self.settle();
-        self.halt();
+        self.engine.stop();
+        self.open(None);
         let left = self.node();
+        self.reopen(self.node + 1);
+        let _ = std::fs::remove_dir_all(self.place.dir.path().join(left));
+        self.compare("read from the pool after a handover");
+    }
+
+    fn failover(&mut self) {
+        self.disk.flush().expect("a flush");
+        self.settle();
+        self.engine.stop();
+        let left = self.node();
+        self.moved += 1;
         self.reopen(self.node + 1);
         let _ = std::fs::remove_dir_all(self.place.dir.path().join(left));
         self.compare("opened on another worker from the pool only");
     }
 
+    fn squeeze(&mut self) {
+        let squeezer = AnyLayer::Disk(LayerName::from("squeeze"));
+        for _ in 0..self.random.below(4) + 1 {
+            let taken: Vec<(PoolName, u64)> = {
+                let mut state = self.place.record.state.lock().expect("record");
+                state
+                    .segments
+                    .iter_mut()
+                    .filter(|segment| segment.usage == Use::Free)
+                    .map(|segment| {
+                        segment.usage = Use::Held {
+                            by: NodeName::from("squeezer"),
+                            layer: squeezer.clone(),
+                        };
+                        (segment.on.clone(), segment.at)
+                    })
+                    .collect()
+            };
+            let held = Duration::from_millis(self.random.below(300) + 20);
+            let record = self.place.record.clone();
+            let freeing = thread::spawn(move || {
+                thread::sleep(held);
+                let mut state = record.state.lock().expect("record");
+                for segment in &mut state.segments {
+                    if taken.contains(&(segment.on.clone(), segment.at)) {
+                        segment.usage = Use::Free;
+                    }
+                }
+            });
+            self.burst();
+            self.settle();
+            freeing.join().expect("the pool is freed");
+        }
+        self.compare("read after the pool filled and freed");
+    }
+
+    fn away(&mut self) {
+        self.faults
+            .away
+            .store(self.random.below(70) + 10, Ordering::Release);
+        self.burst();
+        self.settle();
+        if self.random.chance(40) {
+            self.restart();
+        }
+        self.faults.away.store(0, Ordering::Release);
+        self.compare("read after control was away");
+    }
+
+    fn made_twice(&mut self) {
+        let layer = self.name("made");
+        let size = 8 * MIB;
+        let mut content = vec![0u8; size as usize];
+        for _ in 0..self.random.below(6) + 1 {
+            let (at, len) = self.random.range(size);
+            let seed = self.random.next();
+            content[at as usize..(at + len) as usize].copy_from_slice(&pattern(seed, len as usize));
+        }
+        let image = self.place.dir.path().join(format!("{layer}.img"));
+        std::fs::write(&image, &content).expect("an image");
+        let wait = Duration::from_millis(self.random.below(30));
+        self.place
+            .pool
+            .set_delay(Duration::from_micros(self.random.below(1500)));
+        let makers = [self.name("maker"), self.name("maker")];
+        let engines: Vec<Arc<Engine>> = makers
+            .iter()
+            .map(|maker| engine_for(&self.place, maker, &self.faults))
+            .collect();
+        let name = LayerName::from(layer.as_str());
+        let made: Vec<Result<u64, String>> = thread::scope(|scope| {
+            let first = scope.spawn(|| engines[0].import(&name, &image));
+            thread::sleep(wait);
+            let second = engines[1].import(&name, &image);
+            [first.join().expect("a making does not panic"), second]
+                .into_iter()
+                .map(|made| {
+                    made.map(|made| made.data)
+                        .map_err(|error| error.to_string())
+                })
+                .collect()
+        });
+        self.place.pool.set_delay(Duration::ZERO);
+        for engine in engines {
+            engine.stop();
+        }
+        let writers = self
+            .faults
+            .granted
+            .lock()
+            .expect("granted")
+            .get(&AnyLayer::Disk(name.clone()))
+            .cloned()
+            .unwrap_or_default();
+        if writers.len() > 1 {
+            self.fail(&format!(
+                "the layer {layer} was written by {writers:?}, each making it ({made:?})"
+            ));
+        }
+        self.read_elsewhere(&[name], &content, "a layer made twice");
+        for maker in makers {
+            let _ = std::fs::remove_dir_all(self.place.dir.path().join(maker));
+        }
+    }
+
     fn act(&mut self) -> &'static str {
-        let roll = self.random.below(1000);
-        match roll {
-            0..600 => {
+        let long = self.chain_is_long();
+        match self.random.below(1000) {
+            0..560 => {
                 self.write();
                 "write"
             }
-            600..640 => {
+            560..600 => {
                 self.zero();
                 "zero"
             }
-            640..720 => {
+            600..660 => {
                 self.disk.flush().expect("a flush");
                 "flush"
             }
-            720..840 => {
+            660..760 => {
                 self.read();
                 "read"
             }
-            840..900 => {
+            760..800 => {
                 self.disk.flush().expect("a flush");
                 self.settle();
                 "settle"
             }
-            900..920 => {
+            800..820 => {
                 self.restart();
                 "restart"
             }
-            920..945 => {
+            820..840 => {
                 self.stop_while_cleaning();
                 "stop while cleaning"
             }
-            945..960 => {
+            840..852 => {
                 self.stop_after_giving_back();
                 "stop after giving back"
             }
-            960..980 => {
+            852..870 => {
                 self.make_room();
                 "make room"
             }
-            980..990 if self.frozen.len() < FREEZES => {
+            870..878 if !long => {
                 self.freeze();
                 "freeze"
             }
-            980..990 => {
-                self.write();
-                "write"
+            878..898 if !long => {
+                self.drop_halted();
+                "drop"
             }
-            _ if moves() => {
-                self.elsewhere();
-                "elsewhere"
+            898..912 if !long => {
+                self.handover(false);
+                "handover"
+            }
+            912..922 if moves() => {
+                self.failover();
+                "failover"
+            }
+            922..942 => {
+                self.squeeze();
+                "squeeze"
+            }
+            942..958 => {
+                self.away();
+                "control away"
+            }
+            958..968 if self.known.contains(&Known::MadeTwice) => {
+                self.made_twice();
+                "made twice"
+            }
+            968..976 if !long && self.known.contains(&Known::EarlyOpen) => {
+                self.handover(true);
+                "handover opened early"
             }
             _ => {
                 self.write();
@@ -532,7 +976,13 @@ fn seeds() -> Vec<u64> {
 }
 
 fn moves() -> bool {
-    setting("VIRTAX_STRESS_MOVES").is_some_and(|moves| moves == "1")
+    setting("VIRTAX_STRESS_MOVES").is_none_or(|moves| moves != "0")
+}
+
+fn known() -> Vec<Known> {
+    setting("VIRTAX_STRESS_KNOWN").map_or_else(Vec::new, |known| {
+        known.split(',').map(Known::named).collect()
+    })
 }
 
 fn steps() -> usize {
@@ -549,33 +999,36 @@ fn size() -> u64 {
 
 fn one(seed: u64, steps: usize, size: u64) {
     eprintln!(
-        "seed {seed}; rerun it alone with VIRTAX_STRESS_SEED={seed} VIRTAX_STRESS_STEPS={steps} VIRTAX_STRESS_MIB={} VIRTAX_STRESS_MOVES={}",
+        "seed {seed}; rerun it alone with VIRTAX_STRESS_SEED={seed} VIRTAX_STRESS_STEPS={steps} VIRTAX_STRESS_MIB={} VIRTAX_STRESS_MOVES={} VIRTAX_STRESS_KNOWN={}",
         size / MIB,
-        u8::from(moves())
+        u8::from(moves()),
+        setting("VIRTAX_STRESS_KNOWN").unwrap_or_default()
     );
-    let mut run = Run::new(seed, size);
+    let mut run = Run::new(seed, size, known());
     let started = Instant::now();
     for step in 0..steps {
         run.step = step;
         let began = Instant::now();
         let what = run.act();
         let took = began.elapsed();
+        let live = run.live();
         let dir = run
             .place
             .dir
             .path()
             .join(run.node())
             .join("layers")
-            .join(&run.live);
-        let gone = kept_but_gone(&dir, run.place.chunk, &stats(&run.engine, &run.live).live);
-        assert!(
-            gone.is_empty(),
-            "seed {seed} step {step} ({what}): chunks {gone:?} of segments the map reaches are recorded kept but their files are gone"
-        );
+            .join(&live);
+        let gone = kept_but_gone(&dir, run.place.chunk, &stats(&run.engine, &live).live);
+        if !gone.is_empty() {
+            run.fail(&format!(
+                "({what}) chunks {gone:?} of segments the map reaches are recorded kept but their files are gone"
+            ));
+        }
         if !matches!(what, "write" | "zero" | "read" | "flush") {
             eprintln!(
-                "seed {seed} step {step}: {what}: {:?}",
-                stats(&run.engine, &run.live)
+                "seed {seed} step {step}: {what}: {live} {:?}",
+                stats(&run.engine, &live)
             );
         }
         let done = run.done.entry(what).or_default();
@@ -584,9 +1037,10 @@ fn one(seed: u64, steps: usize, size: u64) {
     run.disk.flush().expect("a flush");
     run.settle();
     run.compare("read at the end");
-    let found = stats(&run.engine, &run.live);
+    let live = run.live();
+    let found = stats(&run.engine, &live);
     let reached: u64 = found.live.values().sum();
-    let layer = AnyLayer::Disk(LayerName::from(run.live.as_str()));
+    let layer = AnyLayer::Disk(LayerName::from(live.as_str()));
     let node = NodeName::from(run.node().as_str());
     let (here, elsewhere) = {
         let state = run.place.record.state.lock().expect("record");
@@ -601,29 +1055,31 @@ fn one(seed: u64, steps: usize, size: u64) {
             .count() as u64;
         (here * SEGMENT, (held.len() as u64 - here) * SEGMENT)
     };
-    let lost = run.lost.load(Ordering::Acquire);
-    let moved = run.done.get("elsewhere").map_or(0, |done| done.0);
+    let lost = run.faults.lost.load(Ordering::Acquire);
+    let unanswered = run.faults.unanswered.load(Ordering::Acquire);
     let mut done: Vec<_> = run.done.iter().collect();
     done.sort();
     eprintln!(
-        "seed {seed}: {steps} steps in {:?}: {done:?}; the live layer {} reaches {} MiB; the pool holds {} MiB of it for this worker and {} MiB left held by workers it moved from; {lost} given-back tells lost",
+        "seed {seed}: {steps} steps in {:?}: {done:?}; the live layer {live} reaches {} MiB; the pool holds {} MiB of it for this worker and {} MiB left held by workers it moved from; {lost} given-back tells lost, {unanswered} questions unanswered",
         started.elapsed(),
-        run.live,
         reached / MIB,
         here / MIB,
         elsewhere / MIB,
     );
     let most = reached + reached / 4 + (4 + 2 * 4 + 2 + 2) * SEGMENT;
-    match (moved, lost) {
-        (0, 0) => assert!(
-            here + elsewhere <= most,
-            "seed {seed}: the pool holds {} MiB of the live layer's log for {} MiB its map reaches, over the {} MiB it may",
-            (here + elsewhere) / MIB,
-            reached / MIB,
-            most / MIB
-        ),
+    match (run.moved, lost) {
+        (0, 0) => {
+            if here + elsewhere > most {
+                run.fail(&format!(
+                    "the pool holds {} MiB of the live layer's log for {} MiB its map reaches, over the {} MiB it may",
+                    (here + elsewhere) / MIB,
+                    reached / MIB,
+                    most / MIB
+                ));
+            }
+        }
         _ => eprintln!(
-            "seed {seed}: the pool's bound is not asserted: segments a worker the layer moved from holds are never given back, nor are segments whose given-back tell was lost (known; {} MiB over the {} MiB it may)",
+            "seed {seed}: the pool's bound is not asserted: segments a worker the layer failed over from holds are never given back, nor are segments whose given-back tell was lost (known; {} MiB over the {} MiB it may)",
             (here + elsewhere).saturating_sub(most) / MIB,
             most / MIB
         ),
