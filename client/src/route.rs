@@ -23,6 +23,8 @@ use crate::wait::{self, Waiting, Waits, Words};
 
 pub(crate) const CONNECT_WITHIN: Duration = Duration::from_secs(5);
 const FIRST_PAUSE: Duration = Duration::from_millis(250);
+/// How long a connection to a leader at an address of its own may take before it is not followed.
+const LEADER_WITHIN: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
@@ -268,7 +270,14 @@ impl State {
         }
     }
 
-    fn lead(&mut self, leader: Control, at: SocketAddr) {
+    fn answering(&self, at: SocketAddr) -> Option<Channel> {
+        self.nodes
+            .iter()
+            .find(|(known, _)| *known == at)
+            .and_then(|(_, node)| node.answering())
+    }
+
+    fn lead(&mut self, leader: Control, at: SocketAddr, channel: Channel) {
         if self
             .leading
             .as_ref()
@@ -276,12 +285,6 @@ impl State {
         {
             return;
         }
-        let channel = self
-            .nodes
-            .iter()
-            .find(|(known, _)| *known == at)
-            .and_then(|(_, node)| node.answering())
-            .unwrap_or_else(|| endpoint(at).connect_lazy());
         self.leading = Some(Leading {
             leader,
             at,
@@ -379,13 +382,29 @@ async fn listen(shared: &Shared, channel: Channel, carry: Carry, pause: &mut Dur
     }
 }
 
+/// Follows the leader a control node told of. A leader that is one of the nodes already reached is followed over
+/// that connection; one at another address only once a connection to it has been made: from behind a tunnel or a
+/// proxy the leader's own address may not be reachable, and calls then keep going through the node that answered.
 async fn lead(shared: &Shared, leader: Control) {
-    match tokio::net::lookup_host((leader.at.as_str(), api::PORT))
+    let at = match tokio::net::lookup_host((leader.at.as_str(), api::PORT))
         .await
         .map(|mut found| found.next())
     {
-        Ok(Some(at)) => shared.change(|state| state.lead(leader, at)),
-        Ok(None) => tracing::debug!(at = %leader.at, "the leader has no address"),
-        Err(error) => tracing::debug!(at = %leader.at, %error, "the leader cannot be looked up"),
-    }
+        Ok(Some(at)) => at,
+        Ok(None) => return tracing::debug!(at = %leader.at, "the leader has no address"),
+        Err(error) => {
+            return tracing::debug!(at = %leader.at, %error, "the leader cannot be looked up");
+        }
+    };
+    let reached = shared.lock().answering(at);
+    let channel = match reached {
+        Some(channel) => channel,
+        None => match endpoint(at).connect_timeout(LEADER_WITHIN).connect().await {
+            Ok(channel) => channel,
+            Err(error) => {
+                return tracing::debug!(%at, %error, "the leader cannot be reached; calls go through the node that told of it");
+            }
+        },
+    };
+    shared.change(|state| state.lead(leader, at, channel));
 }

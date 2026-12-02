@@ -21,27 +21,60 @@ pub enum Until {
 /// or about every machine until the one asked for is known (a machine being made has no id before it is made).
 pub struct Following {
     machine: String,
-    events: tonic::Streaming<cluster_api::Event>,
+    events: Events,
     last: Option<u64>,
 }
 
+type Opened = Result<tonic::Streaming<cluster_api::Event>, tonic::Status>;
+
+/// The stream of events: open, or still opening when the operation had to be asked for.
+enum Events {
+    Opening(tokio::task::JoinHandle<Opened>),
+    Open(tonic::Streaming<cluster_api::Event>),
+}
+
+/// How long the operation waits for its stream of events to have started. A stream that starts later is followed
+/// all the same, and the machine is read again once it has, so that nothing done in between is missed.
+const STARTED_WITHIN: std::time::Duration = std::time::Duration::from_millis(250);
+
 pub async fn follow(control: &mut Control, machine: &str) -> Result<Following, Failure> {
-    let events = open(control, Some(machine), None).await?;
     Ok(Following {
         machine: machine.to_owned(),
-        events,
+        events: start(control, Some(machine)).await?,
         last: None,
     })
 }
 
 /// Every machine's events, for a wait whose machine is known only once it is asked for.
 pub async fn follow_all(control: &mut Control) -> Result<Following, Failure> {
-    let events = open(control, None, None).await?;
     Ok(Following {
         machine: String::new(),
-        events,
+        events: start(control, None).await?,
         last: None,
     })
+}
+
+async fn start(control: &mut Control, machine: Option<&str>) -> Result<Events, Failure> {
+    let mut cluster = control.cluster.clone();
+    let request = cluster_api::EventsRequest {
+        after: None,
+        follow: Some(true),
+        machine: machine.map(str::to_owned),
+        node: None,
+    };
+    let mut opening = tokio::spawn(async move {
+        cluster
+            .events(request)
+            .await
+            .map(tonic::Response::into_inner)
+    });
+    match tokio::time::timeout(STARTED_WITHIN, &mut opening).await {
+        Ok(Ok(opened)) => Ok(Events::Open(opened?)),
+        Ok(Err(_)) => Err(Failure::unavailable(
+            "the cluster's events could not be followed",
+        )),
+        Err(_) => Ok(Events::Opening(opening)),
+    }
 }
 
 async fn open(
@@ -161,11 +194,22 @@ impl Following {
 
     /// The next event about the machine; a call-off ends the wait.
     async fn next(&mut self, control: &mut Control) -> Result<(), Failure> {
+        if let Events::Opening(opening) = &mut self.events {
+            let opened = opening
+                .await
+                .map_err(|_| Failure::unavailable("the cluster's events could not be followed"))?;
+            self.events = Events::Open(opened?);
+            return Ok(());
+        }
+        let Events::Open(events) = &mut self.events else {
+            return Ok(());
+        };
         loop {
-            let event = match self.events.message().await {
+            let event = match events.message().await {
                 Ok(Some(event)) => event,
                 Ok(None) | Err(_) => {
-                    self.events = open(control, Some(&self.machine), self.last).await?;
+                    self.events =
+                        Events::Open(open(control, Some(&self.machine), self.last).await?);
                     return Ok(());
                 }
             };
