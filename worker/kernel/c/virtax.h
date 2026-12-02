@@ -26,11 +26,17 @@ void virtax_storage_finish(void *layer);
 void virtax_host_forget(void);
 
 u64 virtax_held_pages(void);
+#define VIRTAX_RUN_PAGES 64
+
 void virtax_away_free_slot(u64 slot);
 int virtax_away_read(u64 slot, struct page *into);
 u64 virtax_away_work(void);
 u64 virtax_away_now(void);
 void virtax_away_kick(void);
+void virtax_away_pause(void);
+void virtax_away_flush_soon(void);
+void virtax_away_flush(void);
+bool virtax_away_listed(void);
 void virtax_away_freed(void);
 u64 virtax_away_seen(void);
 int virtax_away_wait(u64 seen);

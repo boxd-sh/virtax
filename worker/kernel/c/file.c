@@ -61,6 +61,9 @@ struct file *virtax_file_open_away(const char *path, u64 *size)
 	if (IS_ERR(file))
 		return NULL;
 	vfs_fadvise(file, 0, 0, POSIX_FADV_RANDOM);
+	filemap_write_and_wait(file->f_mapping);
+	mapping_set_folio_order_range(file->f_mapping, 0, 0);
+	invalidate_mapping_pages(file->f_mapping, 0, -1);
 	*size = i_size_read(file_inode(file));
 	return file;
 }
@@ -93,6 +96,44 @@ int virtax_file_read_at(struct file *file, u64 index, struct page *page)
 	return error;
 }
 
+int virtax_file_write_run(struct file *file, u64 first, struct page **pages, u32 count)
+{
+	struct bio_vec vectors[VIRTAX_RUN_PAGES];
+	struct iov_iter iterator;
+	loff_t position = (loff_t)first << PAGE_SHIFT;
+	ssize_t done;
+	u32 at;
+
+	if (count == 0 || count > VIRTAX_RUN_PAGES)
+		return -EINVAL;
+	for (at = 0; at < count; at++)
+		bvec_set_page(&vectors[at], pages[at], PAGE_SIZE, 0);
+	iov_iter_bvec(&iterator, ITER_SOURCE, vectors, count, (size_t)count << PAGE_SHIFT);
+	done = vfs_iter_write(file, &iterator, &position, 0);
+	if (done < 0)
+		return done;
+	return done == (ssize_t)count << PAGE_SHIFT ? 0 : -EIO;
+}
+
+int virtax_file_read_run(struct file *file, u64 first, struct page **pages, u32 count)
+{
+	struct bio_vec vectors[VIRTAX_RUN_PAGES];
+	struct iov_iter iterator;
+	loff_t position = (loff_t)first << PAGE_SHIFT;
+	ssize_t done;
+	u32 at;
+
+	if (count == 0 || count > VIRTAX_RUN_PAGES)
+		return -EINVAL;
+	for (at = 0; at < count; at++)
+		bvec_set_page(&vectors[at], pages[at], PAGE_SIZE, 0);
+	iov_iter_bvec(&iterator, ITER_DEST, vectors, count, (size_t)count << PAGE_SHIFT);
+	done = vfs_iter_read(file, &iterator, &position, 0);
+	if (done < 0)
+		return done;
+	return done == (ssize_t)count << PAGE_SHIFT ? 0 : -EIO;
+}
+
 int virtax_file_start(struct file *file, u64 first, u64 last)
 {
 	return filemap_fdatawrite_range(file->f_mapping, (loff_t)first << PAGE_SHIFT,
@@ -105,8 +146,9 @@ int virtax_file_finish(struct file *file, u64 first, u64 last)
 	int error = filemap_fdatawait_range(mapping, (loff_t)first << PAGE_SHIFT,
 					    ((loff_t)(last + 1) << PAGE_SHIFT) - 1);
 
-	invalidate_mapping_pages(mapping, first, last);
-	return error;
+	int dropped = invalidate_inode_pages2_range(mapping, first, last);
+
+	return error ? error : dropped;
 }
 
 struct file *virtax_file_open_direct(const char *path)

@@ -87,6 +87,12 @@ pub fn touch(layer: *Layer, index: u64) void {
     _ = @atomicRmw(u64, &layer.touched[index / 64], .Or, bit, .monotonic);
 }
 
+pub fn isTouched(layer: *const Layer, index: u64) bool {
+    if (index >= layer.pages) return false;
+    const bit = @as(u64, 1) << @intCast(index % 64);
+    return @atomicLoad(u64, &layer.touched[index / 64], .monotonic) & bit != 0;
+}
+
 pub fn untouch(layer: *Layer, index: u64) bool {
     if (index >= layer.pages) return false;
     const bit = @as(u64, 1) << @intCast(index % 64);

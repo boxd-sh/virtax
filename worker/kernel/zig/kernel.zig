@@ -113,6 +113,8 @@ pub const file = struct {
     extern fn virtax_file_open_away(path: [*:0]const u8, size: *u64) ?*File;
     extern fn virtax_file_write_at(to: *File, index: u64, page: *Page) c_int;
     extern fn virtax_file_read_at(from: *File, index: u64, page: *Page) c_int;
+    extern fn virtax_file_read_run(from: *File, first: u64, pages: [*]*Page, count: u32) c_int;
+    extern fn virtax_file_write_run(to: *File, first: u64, pages: [*]*Page, count: u32) c_int;
     extern fn virtax_file_start(of: *File, first: u64, last: u64) c_int;
     extern fn virtax_file_finish(of: *File, first: u64, last: u64) c_int;
     extern fn virtax_file_open_direct(path: [*:0]const u8) ?*File;
@@ -123,6 +125,9 @@ pub const file = struct {
     pub const openAway = virtax_file_open_away;
     pub const writeAt = virtax_file_write_at;
     pub const readAt = virtax_file_read_at;
+    pub const readRun = virtax_file_read_run;
+    pub const writeRun = virtax_file_write_run;
+    pub const run_pages = 64;
     pub const start = virtax_file_start;
     pub const finish = virtax_file_finish;
     pub const openDirect = virtax_file_open_direct;
@@ -140,14 +145,18 @@ pub const inode = struct {
 pub const away = struct {
     extern fn virtax_held_pages() u64;
     extern fn virtax_away_kick() void;
+    extern fn virtax_away_flush_soon() void;
     extern fn virtax_away_freed() void;
     extern fn virtax_away_seen() u64;
     extern fn virtax_away_wait(seen: u64) c_int;
     extern fn virtax_away_now() u64;
+    extern fn virtax_away_pause() void;
     pub const held = virtax_held_pages;
     pub const kick = virtax_away_kick;
+    pub const flush = virtax_away_flush_soon;
     pub const freed = virtax_away_freed;
     pub const seen = virtax_away_seen;
     pub const wait = virtax_away_wait;
     pub const now = virtax_away_now;
+    pub const pause = virtax_away_pause;
 };
