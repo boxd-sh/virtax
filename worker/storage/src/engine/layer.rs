@@ -1041,7 +1041,9 @@ fn clean_segment(
 
 /// Gives back the segments of the log that lie wholly before both
 /// checkpoints and that neither of them, nor the map, reaches: their local
-/// files are deleted and the pool's segments told given back.
+/// files are deleted and the pool's segments told given back. A segment the
+/// pool still holds for the layer is offered again after a restart though
+/// its local file is gone: the tell that gave it back may not have arrived.
 fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
     let candidates: Vec<u32> = {
         let held = layer.checkpoints();
@@ -1060,7 +1062,7 @@ fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                     && !map.live().contains_key(ordinal)
                     && !one.ordinals.contains(ordinal)
                     && !other.ordinals.contains(ordinal)
-                    && layer.store.has_ordinal(*ordinal)
+                    && (layer.store.has_ordinal(*ordinal) || layer.store.place(*ordinal).is_some())
             })
             .collect()
     };

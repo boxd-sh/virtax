@@ -43,7 +43,7 @@ impl Log {
             Some(after) => kept
                 .events
                 .iter()
-                .find(|(_, event)| event.at > after)
+                .find(|(_, event)| after == 0 || event.at > after)
                 .map_or(kept.next, |(sequence, _)| *sequence),
         }
     }

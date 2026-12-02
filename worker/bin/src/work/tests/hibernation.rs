@@ -528,7 +528,7 @@ impl Staged {
         std::fs::write(
             &pools,
             format!(
-                "node = \"worker-0\"\nlocal = \"{}\"\nqueues = 2\n\n[pools.p0]\nfile = \"{}\"\nsize = {POOL}\n",
+                "node = \"worker-0\"\nlocal = \"{}\"\nqueues = 2\npush_before_stop_seconds = 1\n\n[pools.p0]\nfile = \"{}\"\nsize = {POOL}\n",
                 directory.path().join("local").display(),
                 directory.path().join("pool").display(),
             ),
@@ -1295,5 +1295,85 @@ async fn a_hibernation_asked_for_the_instant_a_machine_runs_begins_without_waiti
             .await;
         staged.wake_and_compare("mch-at-once").await;
     }
+    staged.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_point_captured_while_its_machine_was_hibernated_starts_a_machine_with_its_memory_and_state_after_the_wake_and_the_removal()
+ {
+    let staged = Staged::up(24).await;
+    staged.machine("mch-carry-src", SMALL).await;
+    staged.hibernate("mch-carry-src").await;
+    staged
+        .until_phase("mch-carry-src", model::Phase::Hibernated)
+        .await;
+    let saved = staged
+        .states
+        .last("mch-carry-src")
+        .expect("the hibernation saved a state");
+    staged
+        .propose(cluster::change::Change::CaptureMachine(
+            cluster::CaptureMachine {
+                machine: "mch-carry-src".into(),
+                point: "pnt-carry".into(),
+                made: None,
+                described: None,
+                disks: vec![cluster::CapturedDisk {
+                    name: "boot".into(),
+                    disk: "dsk-carry-copy".into(),
+                    live: "lyr-carry-copy".into(),
+                }],
+            },
+        ))
+        .await;
+    staged.wake_and_compare("mch-carry-src").await;
+    staged
+        .propose(cluster::change::Change::StopMachine(cluster::StopMachine {
+            machine: "mch-carry-src".into(),
+            force: true,
+            grace: 0,
+        }))
+        .await;
+    staged
+        .until_phase("mch-carry-src", model::Phase::Stopped)
+        .await;
+    staged
+        .propose(cluster::change::Change::RemoveMachine(
+            cluster::RemoveMachine {
+                machine: "mch-carry-src".into(),
+            },
+        ))
+        .await;
+    staged.disk("dsk-carry-new", SMALL).await;
+    staged
+        .propose(cluster::change::Change::CreateMachine(
+            cluster::CreateMachine {
+                id: "mch-carry-new".into(),
+                made: None,
+                start: Some(model::Start {
+                    from: Some(model::start::From::Point(model::FromPoint {
+                        point: "pnt-carry".into(),
+                        disk: "dsk-carry-new".into(),
+                    })),
+                }),
+                described: None,
+                devices: Vec::new(),
+                on: String::new(),
+            },
+        ))
+        .await;
+    staged
+        .until_phase("mch-carry-new", model::Phase::Running)
+        .await;
+    assert_eq!(
+        staged.memories.wrong(),
+        Vec::<String>::new(),
+        "the new machine's memory is the source's as it was hibernated"
+    );
+    assert_eq!(
+        staged.states.restored_of("mch-carry-new"),
+        vec![saved],
+        "the new machine was taken from the state its source hibernated with"
+    );
     staged.down().await;
 }

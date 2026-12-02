@@ -13,26 +13,47 @@ use crate::{Agreed, Position, apply};
 
 pub struct Repository {
     shared: Option<Arc<Shared>>,
-    overrides: Mutex<Vec<Change>>,
+    overrides: Mutex<Overrides>,
+    merged: Mutex<Option<Merged>>,
+}
+
+#[derive(Default)]
+struct Overrides {
+    changes: Vec<Change>,
+    generation: u64,
+}
+
+/// The agreed state with this node's own changes on top, as last made, and
+/// what it was made from.
+struct Merged {
+    agreed: Arc<State>,
+    generation: u64,
+    state: Arc<State>,
 }
 
 impl Repository {
     pub(crate) fn new(shared: Option<Arc<Shared>>) -> Self {
         Self {
             shared,
-            overrides: Mutex::new(Vec::new()),
+            overrides: Mutex::new(Overrides::default()),
+            merged: Mutex::new(None),
         }
     }
 
     pub fn register(&self, change: Change) {
         if let Ok(mut overrides) = self.overrides.lock() {
-            overrides.push(change);
+            overrides.changes.push(change);
+            overrides.generation += 1;
         }
     }
 
     pub fn forget(&self, change: &Change) {
         if let Ok(mut overrides) = self.overrides.lock() {
-            overrides.retain(|registered| registered != change);
+            let before = overrides.changes.len();
+            overrides.changes.retain(|registered| registered != change);
+            if overrides.changes.len() != before {
+                overrides.generation += 1;
+            }
         }
     }
 
@@ -46,14 +67,44 @@ impl Repository {
         )
     }
 
+    /// The agreed state with this node's own changes on top; see
+    /// [`Repository::merged`].
     pub fn state(&self) -> State {
-        let (_, agreed) = self.agreed();
-        let mut state = State::clone(&agreed);
-        if let Ok(overrides) = self.overrides.lock() {
-            for change in overrides.iter() {
-                let _ = apply::apply(&mut state, change.clone());
+        State::clone(&self.merged())
+    }
+
+    /// The agreed state with this node's own changes on top, made once for
+    /// each agreed state and each change of this node's own and shared by every
+    /// caller until either moves on. The changes and the agreed state are read
+    /// together under the changes' lock, changes first.
+    pub fn merged(&self) -> Arc<State> {
+        let mut merged = self
+            .merged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (generation, changes, agreed) = {
+            let overrides = self
+                .overrides
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (_, agreed) = self.agreed();
+            if let Some(made) = merged.as_ref()
+                && Arc::ptr_eq(&made.agreed, &agreed)
+                && made.generation == overrides.generation
+            {
+                return Arc::clone(&made.state);
             }
-        }
+            (overrides.generation, overrides.changes.clone(), agreed)
+        };
+        let state = match changes.is_empty() {
+            true => Arc::clone(&agreed),
+            false => Arc::new(merge(|| changes, || Arc::clone(&agreed))),
+        };
+        *merged = Some(Merged {
+            agreed,
+            generation,
+            state: Arc::clone(&state),
+        });
         state
     }
 
@@ -127,5 +178,94 @@ impl Repository {
             }
             watch.changed().await.ok()?;
         }
+    }
+}
+
+/// The agreed state with `overrides` on top, reading the overrides first: a
+/// change leaves them only once it is agreed, so what is read holds every
+/// change in one or the other.
+fn merge(overrides: impl FnOnce() -> Vec<Change>, agreed: impl FnOnce() -> Arc<State>) -> State {
+    let overrides = overrides();
+    let agreed = agreed();
+    let mut state = State::clone(&agreed);
+    for change in overrides {
+        let _ = apply::apply(&mut state, change);
+    }
+    state
+}
+
+#[cfg(test)]
+mod merged_tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::proto;
+
+    fn granted(at: u64) -> Change {
+        Change {
+            change: Some(proto::change::Change::Reported(proto::Reported {
+                reported: Some(proto::reported::Reported::Granted(
+                    proto::reported::Granted {
+                        granted: Some(proto::Segment {
+                            on: "pool".into(),
+                            at,
+                            r#use: None,
+                        }),
+                        to: Some(proto::StoredLayerName {
+                            name: Some(proto::stored_layer_name::Name::Disk("lyr_live".into())),
+                        }),
+                        by: "worker-0".into(),
+                    },
+                )),
+                ..Default::default()
+            })),
+        }
+    }
+
+    fn holds(state: &State, at: u64) -> bool {
+        state.segments.iter().any(|segment| {
+            segment.on == "pool"
+                && segment.at == at
+                && matches!(segment.r#use, Some(proto::segment::Use::Held(_)))
+        })
+    }
+
+    #[test]
+    fn a_report_agreed_and_forgotten_between_the_two_reads_is_still_held() {
+        let mut before = State::default();
+        before.volumes.push(proto::Volume {
+            name: "dsk_a".into(),
+            size: 1 << 30,
+            chain: vec![proto::ChainLayer {
+                layer: "lyr_live".into(),
+                is: proto::chain_layer::Is::Live.into(),
+            }],
+            ..Default::default()
+        });
+        let mut after = before.clone();
+        let before = Arc::new(before);
+        let applied = apply::apply(&mut after, granted(7));
+        assert!(matches!(applied, apply::Outcome::Done(_)), "{applied:?}");
+        let after = Arc::new(after);
+        // The report is agreed and forgotten the moment the first of the two
+        // reads is done, whichever it is.
+        let moved = Cell::new(false);
+        let read = || moved.replace(true);
+        let state = merge(
+            || match read() {
+                false => vec![granted(7)],
+                true => Vec::new(),
+            },
+            || match read() {
+                false => Arc::clone(&before),
+                true => Arc::clone(&after),
+            },
+        );
+        assert!(
+            holds(&state, 7),
+            "the place is held, in one or the other: {:?} after {:?}",
+            state.segments,
+            after.segments
+        );
     }
 }

@@ -169,11 +169,50 @@ pub fn host_memory() -> u64 {
     memory_total(&read("/proc/meminfo")).unwrap_or(0)
 }
 
-pub async fn measure<C: Cluster>(
+/// How long one usage report may take before the next one is due anyway.
+pub const DEADLINE: Duration = Duration::from_secs(5);
+
+/// Measures and reports on a thread and runtime of its own, so that a worker
+/// whose other work keeps its runtime busy still says it is there.
+pub async fn on_own_thread<C: Cluster>(
     cluster: Arc<C>,
     stop: CancellationToken,
     putting_away: bool,
     heard: Arc<crate::link::Hearing>,
+) -> anyhow::Result<()> {
+    on_own_thread_every(cluster, stop, putting_away, heard, EVERY).await
+}
+
+async fn on_own_thread_every<C: Cluster>(
+    cluster: Arc<C>,
+    stop: CancellationToken,
+    putting_away: bool,
+    heard: Arc<crate::link::Hearing>,
+    every: Duration,
+) -> anyhow::Result<()> {
+    let (ended, done) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name(String::from("virtax-usage"))
+        .spawn(move || {
+            let ran = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map(|runtime| {
+                    runtime.block_on(measure(cluster, stop, putting_away, heard, every));
+                });
+            let _ = ended.send(ran);
+        })?;
+    done.await
+        .map_err(|_| anyhow::anyhow!("the usage thread ended without saying why"))?
+        .map_err(anyhow::Error::from)
+}
+
+async fn measure<C: Cluster>(
+    cluster: Arc<C>,
+    stop: CancellationToken,
+    putting_away: bool,
+    heard: Arc<crate::link::Hearing>,
+    every: Duration,
 ) {
     let cpus = std::thread::available_parallelism().map_or(1, usize::from);
     let page = page_size();
@@ -183,7 +222,8 @@ pub async fn measure<C: Cluster>(
     let mut before_psi_io = pressure_total(&read("/proc/pressure/io"), "full ");
     let mut before_swap = swap_pages(&read("/proc/vmstat"));
     let mut last_at = Instant::now();
-    let mut every = tokio::time::interval(EVERY);
+    let mut every = tokio::time::interval(every);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     every.tick().await;
     loop {
         tokio::select! {
@@ -246,9 +286,20 @@ pub async fn measure<C: Cluster>(
 
         crate::metered::usage(&usage);
         crate::metered::host(&pressure);
-        cluster.usage(usage).await;
+        if tokio::time::timeout(DEADLINE, cluster.usage(usage))
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                seconds = DEADLINE.as_secs(),
+                "a usage report was not taken in time; the next one goes when it is due"
+            );
+        }
     }
 }
+
+#[cfg(test)]
+mod own_thread_tests;
 
 #[cfg(test)]
 mod tests {

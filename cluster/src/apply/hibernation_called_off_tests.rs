@@ -500,3 +500,97 @@ fn a_late_report_of_a_call_off_never_undoes_the_hibernation_asked_for_after_it()
     );
     assert_eq!(machine.from.as_deref(), Some("m1.hibernate.2"));
 }
+
+fn hibernated(state: &mut proto::State, point: &str, layer: &str, at: u64) {
+    hibernate(state, "m1");
+    taken(state, point, "m1", layer);
+    grant(state, at, Name::State(String::from(point)));
+    done::<proto::Noted>(report(state, Reported::Kept(String::from(point))));
+    transition(state, "m1", Phase::Hibernated);
+}
+
+fn wake(state: &mut proto::State) {
+    done::<proto::Wanted>(apply(
+        state,
+        change(Change::WakeMachine(proto::WakeMachine {
+            machine: String::from("m1"),
+            on: String::new(),
+        })),
+    ));
+    transition(state, "m1", Phase::Running);
+}
+
+#[test]
+fn a_woken_machine_leaves_no_point_of_its_hibernation_behind_and_its_state_room_is_free() {
+    let mut state = cluster();
+    disk(&mut state, "d1");
+    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    transition(&mut state, "m1", Phase::Running);
+    for (round, at) in [(1, 0), (2, 64 << 20)] {
+        let point = format!("m1.hibernate.{round}");
+        hibernated(&mut state, &point, &format!("m1.{round}"), at);
+        assert!(matches!(
+            segment_of(&state, at),
+            Some(proto::segment::Use::Sealed(_))
+        ));
+        wake(&mut state);
+        assert_eq!(state.machines[0].phase(), Phase::Running);
+        assert_eq!(state.machines[0].from, None);
+        assert!(
+            state.taken.iter().all(|known| known.point != point),
+            "round {round}: the point the machine woke from is gone"
+        );
+        assert!(
+            !matches!(segment_of(&state, at), Some(proto::segment::Use::Sealed(_))),
+            "round {round}: the room its state took is given back"
+        );
+    }
+}
+
+#[test]
+fn a_point_captured_while_its_machine_was_hibernated_outlives_the_wake() {
+    let mut state = cluster();
+    disk(&mut state, "d1");
+    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    transition(&mut state, "m1", Phase::Running);
+    hibernated(&mut state, "m1.hibernate.1", "m1.a", 0);
+    let blocks: Vec<proto::CapturedDisk> = state.machines[0]
+        .shape
+        .iter()
+        .flat_map(|shape| &shape.devices)
+        .filter_map(|device| match &device.kind {
+            Some(model::device::Kind::Block(block)) => Some(proto::CapturedDisk {
+                name: block.name.clone(),
+                disk: String::from("d1-copy"),
+                live: String::from("d1-copy-live"),
+            }),
+            _ => None,
+        })
+        .collect();
+    done::<model::Point>(apply(
+        &mut state,
+        change(Change::CaptureMachine(proto::CaptureMachine {
+            machine: String::from("m1"),
+            point: String::from("p1"),
+            made: None,
+            described: None,
+            disks: blocks,
+        })),
+    ));
+    assert_eq!(
+        state.carried.get("p1").map(String::as_str),
+        Some("m1.hibernate.1")
+    );
+    wake(&mut state);
+    assert!(
+        state
+            .taken
+            .iter()
+            .any(|known| known.point == "m1.hibernate.1"),
+        "a point a caller captured from the hibernation keeps what it was made of"
+    );
+    assert!(matches!(
+        segment_of(&state, 0),
+        Some(proto::segment::Use::Sealed(_))
+    ));
+}

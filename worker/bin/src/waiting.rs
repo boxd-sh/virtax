@@ -21,6 +21,9 @@ pub enum Source {
     Variables,
     /// Init has not begun what the machine runs, though the worker keeps asking.
     Begin,
+    /// The cluster refused a place in the pool the worker had granted for one
+    /// of the machine's layers: what was written there is not safe.
+    Pool,
 }
 
 const BETWEEN: &str = "; ";

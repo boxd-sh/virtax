@@ -480,20 +480,6 @@ async fn send_again(
     true
 }
 
-static POOL_SIZES: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-fn pool_sizes_held() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, u64>> {
-    POOL_SIZES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// How large each pool volume is, as the storage server last said.
-pub fn pool_sizes() -> std::collections::BTreeMap<String, u64> {
-    pool_sizes_held().clone()
-}
-
 async fn hear<C: Cluster>(
     cluster: &C,
     heard: &Hearing,
@@ -545,7 +531,11 @@ async fn hear<C: Cluster>(
                         |order| matches!(order, Order::Drop(volume) if volume.0 == dropped.volume),
                     );
                     heard.change(|heard| {
-                        heard.dropped.insert(dropped.volume.into());
+                        heard.dropped.insert(dropped.volume.clone().into());
+                    });
+                    cluster.register(Change::Dropped {
+                        volumes: vec![dropped.volume.into()],
+                        by: cluster.node().clone(),
                     });
                 }
                 T::Fetched(fetched) => {
@@ -565,11 +555,13 @@ async fn hear<C: Cluster>(
                 }
                 T::Sizes(sizes) => {
                     tracing::info!(?sizes, "told the pool volumes' sizes");
-                    let mut known = pool_sizes_held();
-                    for seen in sizes.pools {
-                        let size = known.entry(seen.pool).or_insert(0);
-                        *size = (*size).max(seen.size);
-                    }
+                    cluster.sizes(
+                        sizes
+                            .pools
+                            .into_iter()
+                            .map(|seen| (seen.pool, seen.size))
+                            .collect(),
+                    );
                 }
                 T::Disk(disk) => heard.told_disk(Disk {
                     size: disk.size,
@@ -594,18 +586,21 @@ async fn hear<C: Cluster>(
                     heard.answered(|order| {
                         matches!(order, Order::Freeze { volume: ordered, live: made } if *ordered == volume && *made == live)
                     });
-                    heard.change(|heard| {
-                        heard.frozen.insert(volume.clone(), live.clone());
+                    cluster.register(Change::Frozen {
+                        volume: volume.clone(),
+                        live: live.clone(),
                     });
-                    cluster.register(Change::Frozen { volume, live });
+                    heard.change(|heard| {
+                        heard.frozen.insert(volume, live);
+                    });
                 }
                 T::Kept(kept) => {
                     let point = PointId::from(kept.point);
                     heard.answered(|order| matches!(order, Order::Keep { point: ordered, .. } if *ordered == point));
+                    cluster.register(Change::Kept(point.clone()));
                     heard.change(|heard| {
-                        heard.kept.insert(point.clone());
+                        heard.kept.insert(point);
                     });
-                    cluster.register(Change::Kept(point));
                 }
                 told => match change(told, cluster.node()) {
                     Some(change) => {
@@ -878,6 +873,97 @@ mod tests {
             matches!(answered.to, Some(wire::answered::To::State(_))),
             "{:?}",
             answered.to
+        );
+    }
+
+    /// A cluster that notes, as each change is registered, whether the link
+    /// already shows it as heard.
+    struct Watching {
+        local: Local,
+        heard: Arc<Hearing>,
+        heard_first: Mutex<Vec<bool>>,
+    }
+
+    impl Cluster for Watching {
+        fn node(&self) -> &NodeName {
+            self.local.node()
+        }
+
+        fn state(&self) -> Arc<State> {
+            self.local.state()
+        }
+
+        fn changes(&self) -> watch::Receiver<u64> {
+            self.local.changes()
+        }
+
+        fn position(&self) -> u64 {
+            self.local.position()
+        }
+
+        fn register(&self, change: Change) {
+            let heard_first = self.heard.read(|heard| match &change {
+                Change::Kept(point) => heard.kept.contains(point),
+                Change::Frozen { volume, .. } => heard.frozen.contains_key(volume),
+                _ => false,
+            });
+            self.heard_first.lock().unwrap().push(heard_first);
+        }
+
+        async fn decide(&self, change: Change) -> Result<(), String> {
+            self.local.decide(change).await
+        }
+
+        async fn grant(
+            &self,
+            layer: &AnyLayer,
+        ) -> Result<crate::state::Placed, crate::state::Refused> {
+            self.local.grant(layer).await
+        }
+
+        async fn usage(&self, usage: virtax_cluster::Usage) {
+            self.local.usage(usage).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn what_the_storage_server_tells_is_in_the_cluster_s_state_before_it_is_marked_heard() {
+        let directory = tempfile::tempdir().unwrap();
+        let heard = Arc::new(Hearing::default());
+        let cluster = Watching {
+            local: Local::open(
+                "worker-0".into(),
+                directory.path().join("record.json"),
+                || State::new(64 << 20, Vec::new()),
+            )
+            .unwrap(),
+            heard: Arc::clone(&heard),
+            heard_first: Mutex::default(),
+        };
+        let told =
+            |told: wire::told::Told| wire::talk_answer::Said::Told(wire::Told { told: Some(told) });
+        hear(
+            &cluster,
+            &heard,
+            told(wire::told::Told::Kept(wire::TellKept {
+                point: "mch_a.18ed".into(),
+            })),
+        )
+        .await;
+        hear(
+            &cluster,
+            &heard,
+            told(wire::told::Told::Frozen(wire::TellFrozen {
+                volume: "dsk_a".into(),
+                live: "dsk_a.2".into(),
+            })),
+        )
+        .await;
+        assert!(heard.read(|heard| heard.kept.contains(&PointId::from("mch_a.18ed"))));
+        assert_eq!(
+            cluster.heard_first.lock().unwrap().as_slice(),
+            [false, false],
+            "a point kept and a volume frozen reach the state before anything that waits on them sees them"
         );
     }
 }

@@ -44,3 +44,18 @@ fn a_leader_elected_between_changes_is_told_to_a_stream_that_follows() {
         "the leader's event takes the position it was told at"
     );
 }
+
+#[test]
+fn a_leader_elected_before_any_change_is_applied_is_told_from_the_start() {
+    let log = Log::default();
+    log.add(None, vec![event(0)]);
+    log.add(Some(2), vec![event(2)]);
+    let (all, _) = log.since(log.first(Some(0)));
+    assert_eq!(
+        ats(&all),
+        [0, 2],
+        "after nothing is from the very start, the election before the first change included"
+    );
+    let (later, _) = log.since(log.first(Some(1)));
+    assert_eq!(ats(&later), [2]);
+}

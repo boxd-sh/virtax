@@ -164,7 +164,7 @@ run_kept() {
         systemctl stop "$unit" 2>/dev/null || :
         systemctl reset-failed "$unit" 2>/dev/null || :
         systemd-run --quiet --unit="$unit" --collect \
-            -p Restart=always -p RestartSec=2 -p KillMode=process -p TimeoutStopSec=15 \
+            -p Restart=always -p RestartSec=2 -p KillMode=process -p "TimeoutStopSec=${stop_within:-15}" \
             -p StandardInput=null -p "StandardOutput=append:$log" -p "StandardError=append:$log" \
             --setenv=VIRTAX_LOG="${VIRTAX_LOG:-info}" -- "$@"
         systemctl show -p MainPID --value "$unit" >"$pidfile"
@@ -175,8 +175,8 @@ run_kept() {
 }
 
 units_down() {
-    local node=$1 unit
-    for unit in "virtax-worker-$node" "virtax-storage-$node"; do
+    local node=$1 unit units=${2:-"virtax-worker-$1 virtax-storage-$1"}
+    for unit in $units; do
         if systemctl list-units --all --no-legend "$unit.service" 2>/dev/null | grep -q .; then
             systemctl stop "$unit" 2>/dev/null || :
             systemctl reset-failed "$unit" 2>/dev/null || :
@@ -201,7 +201,7 @@ wait_for() {
 
 storage_up() {
     local node=$1 directory=$remote/run/$1
-    run_kept "virtax-storage-$node" "$directory/storage.log" "$directory/storage.pid" \
+    stop_within=120 run_kept "virtax-storage-$node" "$directory/storage.log" "$directory/storage.pid" \
         "$bin/virtax-worker" storage --config "$directory/storage.toml" \
         --blocks "$directory/storage/blocks.sock" --link "$directory/storage/link.sock"
     started+=("$directory/storage.pid")

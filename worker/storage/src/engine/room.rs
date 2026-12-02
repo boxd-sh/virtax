@@ -13,7 +13,7 @@ use super::format::LayerState;
 use super::layer::{Layer, Phase};
 use super::store::unescaped;
 
-const DROPPED: &str = "%dropped";
+pub(super) const DROPPED: &str = "%dropped";
 
 fn allocated(path: &Path) -> u64 {
     match fs::symlink_metadata(path) {
@@ -42,7 +42,7 @@ fn newest(path: &Path) -> SystemTime {
         .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
-fn deleted(paths: &[PathBuf]) -> u64 {
+pub(super) fn deleted(paths: &[PathBuf]) -> u64 {
     let mut freed = 0;
     for path in paths {
         let size = allocated(path);

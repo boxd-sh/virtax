@@ -14,6 +14,47 @@ fn handed(state: &proto::State) -> Vec<&proto::PoolStretch> {
         .collect()
 }
 
+/// What of the stretches a worker tells is held by no other node: the parts
+/// another node holds are left out, so that no place has two holders.
+pub fn unheld(
+    state: &proto::State,
+    node: &str,
+    told: Vec<proto::PoolStretch>,
+) -> Vec<proto::PoolStretch> {
+    let others: Vec<&proto::PoolStretch> = state
+        .pools
+        .iter()
+        .filter(|(holder, _)| holder.as_str() != node)
+        .flat_map(|(_, pool)| &pool.stretches)
+        .collect();
+    let mut left = told;
+    for other in others {
+        left = left
+            .into_iter()
+            .flat_map(|stretch| {
+                if !overlaps(&stretch, other) {
+                    return vec![stretch];
+                }
+                let mut parts = Vec::new();
+                if stretch.from < other.from {
+                    parts.push(proto::PoolStretch {
+                        to: other.from,
+                        ..stretch.clone()
+                    });
+                }
+                if other.to < stretch.to {
+                    parts.push(proto::PoolStretch {
+                        from: other.to,
+                        ..stretch
+                    });
+                }
+                parts
+            })
+            .collect();
+    }
+    left
+}
+
 fn free_pieces(state: &proto::State, pool: &str, size: u64) -> Vec<proto::PoolStretch> {
     let taken = handed(state);
     (0..size.div_ceil(PIECE))

@@ -36,6 +36,11 @@ pub struct Found {
     pub memory: BTreeMap<u32, PoolPlace>,
     pub state: BTreeMap<u32, PoolPlace>,
     pub checkpoint: BTreeMap<u32, PoolPlace>,
+    /// The node that wrote each segment of the log, as its header says.
+    pub log_writers: BTreeMap<u32, String>,
+    /// Segments the cluster sealed for this layer that hold another layer:
+    /// where, and which layer.
+    pub overwritten: Vec<(PoolName, u64, String)>,
     pub held_here: usize,
     pub held_elsewhere: usize,
     pub sealed: usize,
@@ -180,6 +185,11 @@ impl Pools {
         let (sender, receiver) = mpsc::channel();
         let mut found = Found::default();
         let mut asked = 0;
+        let sealed: std::collections::BTreeSet<(String, u64)> = mine
+            .iter()
+            .filter(|segment| matches!(segment.usage, Use::Sealed { .. }))
+            .map(|segment| (segment.on.to_string(), segment.at))
+            .collect();
         for segment in &mine {
             match &segment.usage {
                 Use::Held { by, .. } if *by == self.node => found.held_here += 1,
@@ -213,7 +223,23 @@ impl Pools {
                 }
             };
             if header.layer != layer.as_str() || header.at != place.at {
-                tracing::debug!(%layer, ?place, other = header.layer, "a segment's header names another layer or place");
+                if sealed.contains(&(place.name.to_string(), place.at)) {
+                    tracing::error!(
+                        %layer,
+                        on = %place.name,
+                        at = place.at,
+                        other = header.layer,
+                        kind = ?header.kind,
+                        ordinal = header.ordinal,
+                        writer = header.node,
+                        "a segment the cluster has sealed for this layer holds another layer: the place in the pool was given twice, and this layer's data there is overwritten"
+                    );
+                    found
+                        .overwritten
+                        .push((place.name.clone(), place.at, header.layer.clone()));
+                } else {
+                    tracing::debug!(%layer, ?place, other = header.layer, "a segment's header names another layer or place");
+                }
                 continue;
             }
             if header.segment != self.segment {
@@ -224,6 +250,11 @@ impl Pools {
                         header.segment, self.segment
                     ),
                 ));
+            }
+            if header.kind == SegmentKind::Log {
+                found
+                    .log_writers
+                    .insert(header.ordinal, header.node.clone());
             }
             let kind = match header.kind {
                 SegmentKind::Log => &mut found.log,
@@ -241,6 +272,15 @@ impl Pools {
                     ),
                 ));
             }
+        }
+        if let Some((on, at, other)) = found.overwritten.first() {
+            return Err(EngineError::Corrupt(
+                layer.clone(),
+                format!(
+                    "its segment at {on}:{at}, sealed for it, holds layer {other}: the place in the pool was given twice ({} such segments)",
+                    found.overwritten.len()
+                ),
+            ));
         }
         Ok(found)
     }

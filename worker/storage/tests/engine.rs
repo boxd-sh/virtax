@@ -1164,6 +1164,7 @@ fn a_live_layer_that_comes_back_to_a_worker_is_not_read_from_what_that_worker_ke
             .warm(&VolumeName::from("v"))
             .expect("warm on worker-0 after a restart"),
     );
+    settle(&engine);
     engine.stop();
     open_on(&place, "worker-2");
     let third = place.worker("worker-2");
@@ -1195,6 +1196,186 @@ fn a_worker_that_restarts_before_it_writes_to_a_layer_it_took_over_goes_on_in_it
         &third
             .warm(&VolumeName::from("v"))
             .expect("warm on worker-2"),
+    );
+}
+
+#[test]
+fn a_drop_on_a_worker_the_volume_is_no_longer_open_on_touches_none_of_its_layers() {
+    let place = Place::small();
+    let mut model = Model::new(8 * MIB);
+    open_on(&place, "worker-0");
+    pushed_on(&place, "worker-0", &mut model, 0, 31);
+    open_on(&place, "worker-1");
+    let other = place.worker("worker-1");
+    let disk = other
+        .warm(&VolumeName::from("v"))
+        .expect("warm on worker-1");
+    model.check(&disk);
+    model.write(&disk, 2 * MIB, &pattern(32, MIB as usize));
+    disk.flush().expect("a flush");
+    let told_before = place.record.told().len();
+    place.record.put("v", 8 * MIB, &[], Some("v-0"), None);
+    let first = place.worker("worker-0");
+    first
+        .drop_volume(&VolumeName::from("v"))
+        .expect("a drop where the volume is not open");
+    open_on(&place, "worker-1");
+    let told: Vec<Told> = {
+        let state = place.record.state.lock().expect("record");
+        state.told[told_before..]
+            .iter()
+            .filter(|(node, _)| node.as_str() == "worker-0")
+            .map(|(_, told)| told.clone())
+            .collect()
+    };
+    assert_eq!(
+        told,
+        vec![Told::Dropped(VolumeName::from("v"))],
+        "the worker the volume is not open on only says it let the volume go"
+    );
+    assert!(
+        first.log_stats(&LayerName::from("v-0")).is_none(),
+        "it opened nothing"
+    );
+    model.write(&disk, 3 * MIB, &pattern(33, MIB as usize));
+    disk.flush().expect("a flush");
+    settle(&other);
+    model.check(&disk);
+    other
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("freeze");
+    settle(&other);
+    place
+        .record
+        .put("copy", 8 * MIB, &["v-0"], Some("copy-0"), None);
+    let third = place.worker("worker-2");
+    model.check(
+        &third
+            .warm(&VolumeName::from("copy"))
+            .expect("warm the copy"),
+    );
+}
+
+#[test]
+fn a_warm_right_behind_a_drop_on_one_storage_server_opens_the_volume_whole_again() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    let mut model = Model::new(size);
+    open_on(&place, "worker-0");
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    scribble(&mut model, &disk, 41, 200);
+    disk.flush().expect("a flush");
+    place.pool.set_delay(Duration::from_millis(100));
+    let told_before = place.record.told().len();
+    let started = std::time::Instant::now();
+    engine
+        .drop_volume(&VolumeName::from("v"))
+        .expect("the drop");
+    let held = started.elapsed();
+    place.pool.set_delay(Duration::ZERO);
+    let live = place.record.told()[told_before..]
+        .iter()
+        .find_map(|told| match told {
+            Told::Frozen { live, .. } => Some(live.clone()),
+            _ => None,
+        })
+        .expect("the drop froze the live layer under a new one");
+    assert!(
+        place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))),
+        "the frozen layer is whole in the pool once the drop is done"
+    );
+    place
+        .record
+        .put("v", size, &["v-0"], Some(live.as_str()), Some("worker-0"));
+    let disk = engine
+        .warm(&VolumeName::from("v"))
+        .expect("warm right after the drop");
+    model.check(&disk);
+    scribble(&mut model, &disk, 42, 50);
+    model.check(&disk);
+    assert!(held > Duration::from_millis(300), "the drop took {held:?}");
+}
+
+#[test]
+fn a_storage_server_told_to_stop_pushes_what_was_written_first() {
+    let place = Place::small();
+    let mut model = Model::new(8 * MIB);
+    open_on(&place, "worker-0");
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        place.pool.set_delay(Duration::from_millis(50));
+        scribble(&mut model, &disk, 51, 300);
+        disk.flush().expect("a flush");
+        assert!(
+            stats(&engine, "v-0").pushed < stats(&engine, "v-0").end,
+            "something is still to be pushed when the stop comes"
+        );
+        assert!(
+            engine.push_then_stop(Duration::from_secs(60)),
+            "everything is pushed before it stops"
+        );
+        place.pool.set_delay(Duration::ZERO);
+    }
+    std::fs::remove_dir_all(place.dir.path().join("worker-0")).expect("worker-0's disk is gone");
+    open_on(&place, "worker-1");
+    let other = place.worker("worker-1");
+    model.check(
+        &other
+            .warm(&VolumeName::from("v"))
+            .expect("warm on worker-1"),
+    );
+}
+
+#[test]
+fn a_sealed_segment_that_holds_another_layer_is_said_given_twice_naming_both() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    for (volume, live, next) in [("v", "v-0", "v-1"), ("w", "w-0", "w-1")] {
+        place
+            .record
+            .put(volume, size, &[], Some(live), Some("worker-0"));
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from(volume)).expect("warm");
+        let mut model = Model::new(size);
+        scribble(&mut model, &disk, 61, 100);
+        engine
+            .freeze(&VolumeName::from(volume), LayerName::from(next))
+            .expect("freeze");
+        settle(&engine);
+        engine.stop();
+    }
+    let at = |layer: &str| {
+        let state = place.record.state.lock().expect("record");
+        state
+            .segments
+            .iter()
+            .find(|segment| {
+                matches!(&segment.usage, Use::Sealed { layer: held } if *held == AnyLayer::Disk(LayerName::from(layer)))
+            })
+            .map(|segment| segment.at)
+            .expect("a sealed segment")
+    };
+    let (ours, theirs) = (at("v-0"), at("w-0"));
+    let mut header = vec![0; 4096];
+    place.pool.read(theirs, &mut header).expect("w-0's header");
+    place
+        .pool
+        .write(ours, &header)
+        .expect("w-0's header over v-0's segment");
+    place
+        .record
+        .put("copy", size, &["v-0"], Some("copy-0"), None);
+    let other = place.worker("worker-1");
+    let refused = other
+        .warm(&VolumeName::from("copy"))
+        .err()
+        .expect("a layer overwritten in the pool is not opened")
+        .to_string();
+    assert!(
+        refused.contains("v-0") && refused.contains("w-0") && refused.contains("given twice"),
+        "{refused}"
     );
 }
 
@@ -2973,3 +3154,115 @@ fn a_live_layer_whose_local_copies_are_dropped_while_reads_go_on_reads_back_whol
 
 #[path = "engine/stress.rs"]
 mod stress;
+
+struct LosingGivenBack {
+    inner: Arc<View>,
+    losing: Arc<AtomicBool>,
+    lost: Arc<AtomicU64>,
+}
+
+impl Cluster for LosingGivenBack {
+    fn volume(&self, volume: &VolumeName) -> Result<(Volume, Vec<Segment>), Asking<NoSuchVolume>> {
+        self.inner.volume(volume)
+    }
+
+    fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
+        self.inner.segment(layer)
+    }
+
+    fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {
+        self.inner.layer(layer)
+    }
+
+    fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
+        self.inner.state(point)
+    }
+
+    fn tell(&self, told: Told) {
+        if matches!(told, Told::GivenBack { .. }) && self.losing.load(Ordering::Acquire) {
+            self.lost.fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+        self.inner.tell(told);
+    }
+}
+
+#[test]
+fn a_segment_given_back_whose_tell_was_lost_is_given_back_again_after_a_restart() {
+    let place = Place::new(2048 * MIB, 4 * MIB, 2 * MIB);
+    let size = 32 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let losing = Arc::new(AtomicBool::new(true));
+    let lost = Arc::new(AtomicU64::new(0));
+    let engine_with = |losing: &Arc<AtomicBool>| {
+        Engine::new(EngineConfig {
+            node: NodeName::from("worker-0"),
+            local: place.dir.path().join("worker-0"),
+            pools: HashMap::from([(
+                PoolName::from("pool-a"),
+                Arc::clone(&place.pool) as Arc<dyn PoolIo>,
+            )]),
+            chunk: place.chunk,
+            segment: place.segment,
+            cluster: Arc::new(LosingGivenBack {
+                inner: place.record.view("worker-0"),
+                losing: Arc::clone(losing),
+                lost: Arc::clone(&lost),
+            }),
+            pieces: virtax_storage::engine::PIECES,
+        })
+        .expect("an engine")
+    };
+    let mut model = Model::new(size);
+    let held_before = {
+        let engine = engine_with(&losing);
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        for round in 0..240u64 {
+            model.write(&disk, (round % 4) * MIB, &pattern(round + 1, MIB as usize));
+            if round % 50 == 49 {
+                disk.flush().expect("a flush");
+                settle(&engine);
+            }
+        }
+        disk.flush().expect("a flush");
+        settle(&engine);
+        assert!(
+            lost.load(Ordering::Acquire) > 0,
+            "segments were given back and their tells lost"
+        );
+        engine.stop();
+        held(&place.record, "v-0")
+    };
+    losing.store(false, Ordering::Release);
+    let engine = engine_with(&losing);
+    let disk = engine
+        .warm(&VolumeName::from("v"))
+        .expect("warm after a restart");
+    model.check(&disk);
+    for round in 0..120u64 {
+        model.write(
+            &disk,
+            8 * MIB + (round % 2) * MIB,
+            &pattern(round + 900, MIB as usize),
+        );
+        if round % 30 == 29 {
+            disk.flush().expect("a flush");
+            settle(&engine);
+        }
+    }
+    disk.flush().expect("a flush");
+    settle(&engine);
+    let found = stats(&engine, "v-0");
+    let reached: u64 = found.live.values().sum();
+    let in_the_pool = held(&place.record, "v-0") as u64 * 4 * MIB;
+    assert!(
+        in_the_pool <= reached + reached / 4 + 16 * 4 * MIB,
+        "the pool holds {} MiB of the log after the restart (it held {} MiB before) for {} MiB the map reaches",
+        in_the_pool / MIB,
+        held_before as u64 * 4,
+        reached / MIB
+    );
+    model.check(&disk);
+}

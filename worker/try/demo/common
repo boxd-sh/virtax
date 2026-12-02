@@ -46,9 +46,31 @@ timings() {
 
 trap timings EXIT
 
+prebuilt_module() {
+    local given=$VIRTAX_TRY_PREBUILT name
+    for name in virtax_host.ko guest-bzImage assets firmware.fd vmlinuz root.ext4 library; do
+        [ -e "$given/$name" ] || { echo "VIRTAX_TRY_PREBUILT: $given has no $name" >&2; exit 1; }
+    done
+    module=$given/virtax_host.ko
+    [ -n "${VIRTAX_TRY_MODULE_SHA256:-}" ] || { echo "VIRTAX_TRY_PREBUILT needs VIRTAX_TRY_MODULE_SHA256, the module's sha256 that passed the gate" >&2; exit 1; }
+    echo "$VIRTAX_TRY_MODULE_SHA256  $module" | sha256sum --check --quiet || { echo "the module in $given is not the one named by VIRTAX_TRY_MODULE_SHA256" >&2; exit 1; }
+    release=$(strings -a "$module" | sed -n 's/^vermagic=//p' | head -n 1 | cut -d' ' -f1)
+    [ -n "$release" ] || { echo "the module in $given names no kernel release" >&2; exit 1; }
+    mkdir -p "$cache"
+    cp "$given/vmlinuz" "$given/root.ext4" "$given/firmware.fd" "$cache/"
+    echo "virtax-demo: the host module, the guest and the firmware come from $given (module sha256 ${VIRTAX_TRY_MODULE_SHA256:0:16}, for $release); nothing of them is built"
+}
+
 build() {
     local started
     started=$(date +%s.%N)
+    if [ -n "${VIRTAX_TRY_PREBUILT:-}" ]; then
+        prebuilt_module
+        cd "$repository"
+        cargo build --release --package virtax-vmm --package virtax-worker --package virtax-stand-in
+        build_s=$(since "$started")
+        return 0
+    fi
     "$repository/worker/vmm/try/guest" "$cache" >/dev/null
     cd "$repository"
     export VIRTAX_KERNEL_HEADERS=$tree/linux
@@ -91,9 +113,29 @@ only_kept_layers() {
     done
 }
 
+tree_sha256() {
+    (cd "$1" && find . -type f -print0 | sort -z | xargs -0 sha256sum) | sha256sum | cut -d' ' -f1
+}
+
+prebuilt_still_same() {
+    local given=$VIRTAX_TRY_PREBUILT pair differs=""
+    for pair in "$module:virtax_host.ko" "$cache/vmlinuz:vmlinuz" "$cache/root.ext4:root.ext4" \
+        "$cache/guest-bzImage:guest-bzImage" "$cache/firmware.fd:firmware.fd"; do
+        if [ "$(sha256sum <"${pair%%:*}")" != "$(sha256sum <"$given/${pair#*:}")" ]; then
+            differs="$differs ${pair#*:}"
+        fi
+    done
+    [ "$(tree_sha256 "$cache/assets")" = "$(tree_sha256 "$given/assets")" ] || differs="$differs assets"
+    [ -z "$differs" ] || { echo "about to ship something else than $given holds:$differs; nothing is shipped" >&2; exit 1; }
+    echo "virtax-demo: what is shipped besides the three binaries is byte for byte what $given holds"
+}
+
 ship() {
     local host=$1 started
     started=$(date +%s.%N)
+    if [ -n "${VIRTAX_TRY_PREBUILT:-}" ]; then
+        prebuilt_still_same
+    fi
     ssh "$host" "test \"\$(uname -r)\" = '$release' || { echo 'the host runs another kernel than $release' >&2; exit 1; }
         $(declare -f only_kept_layers)
         if grep -q '^virtax_host ' /proc/modules; then echo 'a demonstration is running there or was not cleaned up' >&2; exit 1; fi

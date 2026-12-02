@@ -179,6 +179,10 @@ pub fn reporting(change: &Change) -> Reporting {
                 .collect(),
             node: by.0.clone(),
         }),
+        Change::Dropped { volumes, by } => R::Dropped(cluster::reported::Dropped {
+            node: by.0.clone(),
+            volumes: volumes.iter().map(|volume| volume.0.clone()).collect(),
+        }),
         Change::Pushed { .. } => return Reporting::Unreported,
     };
     Reporting::Reported(cluster::Reported {

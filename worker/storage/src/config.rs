@@ -71,6 +71,10 @@ pub enum PoolSource {
     File { path: PathBuf, size: u64 },
 }
 
+/// How long a storage server told to stop pushes before it stops, unless
+/// its configuration says otherwise.
+const PUSH_BEFORE_STOP_SECONDS: u64 = 100;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub node: String,
@@ -79,6 +83,10 @@ pub struct Config {
     pub queues: NonZero<u16>,
     pub pools: BTreeMap<String, PoolSource>,
     pub telemetry: Option<virtax_program::telemetry::TelemetryConfig>,
+    /// How long the storage server, told to stop, goes on pushing what was
+    /// written into the pool before it stops; under the time its unit is
+    /// given to stop.
+    pub push_before_stop: Duration,
 }
 
 #[derive(Deserialize)]
@@ -92,6 +100,7 @@ struct Written {
     #[serde(default)]
     pools: BTreeMap<String, WrittenPool>,
     telemetry: Option<virtax_program::telemetry::TelemetryConfig>,
+    push_before_stop_seconds: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -183,6 +192,11 @@ impl Config {
                 .unwrap_or(NonZero::new(QUEUES).expect("the default is not zero")),
             pools,
             telemetry: written.telemetry,
+            push_before_stop: Duration::from_secs(
+                written
+                    .push_before_stop_seconds
+                    .unwrap_or(PUSH_BEFORE_STOP_SECONDS),
+            ),
         })
     }
 }

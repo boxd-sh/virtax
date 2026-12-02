@@ -12,13 +12,15 @@ use crate::state::{AnyLayer, Change, Placed, Refused, State, Stretch};
 pub trait Cluster: Send + Sync + 'static {
     fn node(&self) -> &NodeName;
 
-    fn state(&self) -> State;
+    /// The cluster as this worker sees it: shared, made once for each change
+    /// and given to everything that looks.
+    fn state(&self) -> Arc<State>;
 
     /// The state as the cluster has agreed it, without this node's own
     /// reports that are still on their way. What another program is told
     /// to rely on, such as a point the storage server is to keep, is taken
     /// from it.
-    fn agreed(&self) -> State {
+    fn agreed(&self) -> Arc<State> {
         self.state()
     }
 
@@ -40,6 +42,10 @@ pub trait Cluster: Send + Sync + 'static {
     fn grant(&self, layer: &AnyLayer) -> impl Future<Output = Result<Placed, Refused>> + Send;
 
     fn usage(&self, usage: Usage) -> impl Future<Output = ()> + Send;
+
+    /// Keeps how large each pool volume is, as this worker's storage server
+    /// last said, for the worker to say to the cluster; a size only grows.
+    fn sizes(&self, _sizes: std::collections::BTreeMap<String, u64>) {}
 
     /// Asks the cluster to hand this worker one more piece of the pool; once
     /// it answers, the piece is in [`State::handed`].
@@ -129,6 +135,11 @@ impl Local {
         })
     }
 
+    #[cfg(test)]
+    pub fn told_usage(&self) -> Option<Usage> {
+        *self.usage.lock().expect("the usage is not poisoned")
+    }
+
     /// Another worker on the same stand-in: it shares the state, and the pool
     /// with it.
     #[cfg(test)]
@@ -188,11 +199,13 @@ impl Cluster for Local {
         &self.node
     }
 
-    fn state(&self) -> State {
-        self.state
-            .lock()
-            .expect("the state is not poisoned")
-            .clone()
+    fn state(&self) -> Arc<State> {
+        Arc::new(
+            self.state
+                .lock()
+                .expect("the state is not poisoned")
+                .clone(),
+        )
     }
 
     fn changes(&self) -> watch::Receiver<u64> {

@@ -239,7 +239,7 @@ impl Server {
         std::fs::write(
             &config,
             format!(
-                "node = \"worker-test\"\nlocal = \"{}\"\nqueues = 2\n\n{pools}",
+                "node = \"worker-test\"\nlocal = \"{}\"\nqueues = 2\npush_before_stop_seconds = 1\n\n{pools}",
                 directory.path().join("local").display(),
             ),
         )
