@@ -398,3 +398,53 @@ fn no_report_from_any_phase_leaves_a_machine_where_nothing_carries_it() {
         }
     }
 }
+
+#[test]
+fn a_stop_asked_at_any_instant_of_any_transition_ends_with_the_machine_stopped() {
+    let transitions = [
+        (Phase::Stopped, Phase::Running),
+        (Phase::Running, Phase::Paused),
+        (Phase::Paused, Phase::Running),
+        (Phase::Running, Phase::Hibernated),
+        (Phase::Paused, Phase::Hibernated),
+        (Phase::Hibernated, Phase::Running),
+    ];
+    for (from, to) in transitions {
+        let mut state = machine_in(on_its_way_to(from, to));
+        assert!(matches!(ask(&mut state, Op::Stop), Outcome::Done(_)));
+        assert_eq!(state.machines[0].wanted(), Phase::Stopped);
+        if to != Phase::Hibernated {
+            transition(&mut state, "m1", to);
+        }
+        assert_eq!(
+            state.machines[0].wanted(),
+            Phase::Stopped,
+            "{from:?} -> {to:?}: the worker's report of {to:?} leaves the stop asked"
+        );
+        if state.machines[0].phase() != Phase::Stopped {
+            transition(&mut state, "m1", Phase::Stopped);
+        }
+        let machine = &state.machines[0];
+        assert_eq!(
+            (machine.phase(), machine.wanted()),
+            (Phase::Stopped, Phase::Stopped),
+            "{from:?} -> {to:?}: a stop asked on the way ends stopped"
+        );
+    }
+}
+
+#[test]
+fn a_machine_stopped_before_it_ever_ran_lets_go_of_its_worker_at_once() {
+    let mut state = machine_in(on_its_way_to(Phase::Stopped, Phase::Running));
+    assert_eq!(state.machines[0].on.as_deref(), Some("w1"));
+    assert!(matches!(ask(&mut state, Op::Stop), Outcome::Done(_)));
+    let machine = &state.machines[0];
+    assert_eq!(
+        (machine.phase(), machine.wanted()),
+        (Phase::Stopped, Phase::Stopped)
+    );
+    assert_eq!(
+        machine.on, None,
+        "nothing ran, so nothing waits for a report"
+    );
+}

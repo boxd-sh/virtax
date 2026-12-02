@@ -98,6 +98,7 @@ fn called_off(machine: &str, off: &cluster_api::MachineCalledOff) -> Failure {
     let doing = match off.doing() {
         machine_called_off::Doing::Move => "move",
         machine_called_off::Doing::Hibernation => "hibernation",
+        machine_called_off::Doing::Start => "start",
     };
     Failure::new(Class::Conflict, "the operation was called off")
         .detail("machine", machine)

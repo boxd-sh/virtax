@@ -735,6 +735,7 @@ async fn a_machine_that_starts_paused_is_told_to_begin_only_once_it_is_resumed()
             if let Some(machine) = state.machines.get_mut(&MachineId::from("m-paused")) {
                 machine.begin = Some(begin_of("m-paused", &[]));
                 machine.wanted = Phase::Paused;
+                machine.on = Some("worker-0".into());
             }
         })
         .unwrap();
@@ -1116,6 +1117,80 @@ async fn a_machine_whose_memory_was_made_short_moves_with_its_merged_layer() {
             .flat_map(|region| &region.layers)
             .all(|layer| state.memory[layer].whole),
         "every layer it moves with, the merged one too, is in the pool"
+    );
+    bench.end().await;
+}
+
+#[tokio::test]
+async fn a_machine_stopped_before_it_ever_ran_lets_go_of_its_worker() {
+    let bench = Bench::new().await;
+    bench
+        .local
+        .change(|state| {
+            lone_machine(state, "m-never", None);
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m-never")) {
+                m.phase = Phase::Stopped;
+                m.wanted = Phase::Stopped;
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bench.local.state().machines[&MachineId::from("m-never")]
+            .on
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine is on no worker once it is stopped");
+    assert_eq!(bench.phase("m-never"), Phase::Stopped);
+    bench.end().await;
+}
+
+#[tokio::test]
+async fn a_machine_waiting_for_its_point_is_let_go_at_once_when_its_start_is_called_off() {
+    let bench = Bench::new().await;
+    let id = MachineId::from("m-orphan");
+    bench
+        .local
+        .change(|state| {
+            lone_machine(state, "m-orphan", None);
+            if let Some(m) = state.machines.get_mut(&id) {
+                m.phase = Phase::Stopped;
+                m.wanted = Phase::Running;
+                m.from = Some(PointId::from("p-never-taken"));
+            }
+        })
+        .unwrap();
+    reason_once(&id, |why| why.contains("p-never-taken")).await;
+    let called_off = Instant::now();
+    bench
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&id) {
+                m.wanted = Phase::Stopped;
+                m.on = None;
+                m.from = None;
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while crate::waiting::holds(&id, crate::waiting::Source::Worker) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the worker no longer says the machine waits: {:?}",
+            crate::waiting::reason(&id, crate::waiting::Source::Worker)
+        )
+    });
+    assert!(
+        called_off.elapsed() < Duration::from_secs(5),
+        "the start stops waiting for the point at once: {:?}",
+        called_off.elapsed()
     );
     bench.end().await;
 }

@@ -894,6 +894,20 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .filter(|(_, asks)| !asks.is_empty())
             .map(|(id, _)| id.clone())
             .collect();
+        for slot in self
+            .slots
+            .iter()
+            .filter(|(id, slot)| {
+                slot.busy.is_some()
+                    && state
+                        .machines
+                        .get(*id)
+                        .is_none_or(|machine| machine.wanted == Phase::Stopped)
+            })
+            .map(|(_, slot)| slot)
+        {
+            slot.stopping.cancel();
+        }
         let ids: BTreeSet<MachineId> = here.iter().chain(&gone).chain(&asked).cloned().collect();
         for id in ids {
             if let Some(slot) = self.slots.get(&id)
@@ -1695,6 +1709,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                             waiting::over(id, waiting::Source::Worker);
                         }
                     }
+                    Err(error) if self.stopping.is_cancelled() && self.running.is_none() => {
+                        tracing::info!(%id, "what the machine was waiting for is left: it is wanted stopped ({error:#})");
+                        waiting::over(id, waiting::Source::Worker);
+                    }
                     Err(error) => {
                         tracing::error!(%id, "{error:#}");
                         waiting::says(id, waiting::Source::Worker, format!("{error:#}"));
@@ -1969,8 +1987,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 };
                 let span = machine_span(span_name, wanted.from.as_ref(), None);
                 let started = Instant::now();
+                let stopping = self.stopping.clone();
                 let res = async {
-                    self.start(state, id, wanted).await?;
+                    unless_stopped(&stopping, self.start(state, id, wanted)).await?;
                     if wanted.wanted == Phase::Running {
                         self.tell(id, wanted);
                     }
@@ -2001,7 +2020,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 if holds {
                     self.give_up_machine(id, Leaving::Stays).await?;
                 }
-                if wanted.phase != Phase::Stopped {
+                if wanted.phase != Phase::Stopped || wanted.on.as_ref() == Some(&self.node()) {
                     self.let_disks_go(id, wanted).await?;
                     self.report(id, Phase::Stopped);
                 }

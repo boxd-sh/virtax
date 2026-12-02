@@ -1,0 +1,257 @@
+segment pool-golden 0 sealed disk golden-0
+segment pool-golden 262144 sealed disk golden-0
+segment pool-golden 524288 sealed disk golden-0
+segment pool-golden 786432 sealed disk golden-0
+segment pool-golden 1048576 sealed disk golden-0
+segment pool-golden 1310720 sealed disk golden-0
+segment pool-golden 1572864 sealed disk golden-0
+segment pool-golden 1835008 sealed disk golden-0
+segment pool-golden 2097152 sealed disk golden-0
+segment pool-golden 2359296 held worker-0 disk golden-1
+segment pool-golden 2621440 held worker-0 disk golden-1
+segment pool-golden 2883584 held worker-0 disk golden-1
+segment pool-golden 3145728 held worker-0 disk golden-1
+segment pool-golden 3407872 held worker-0 disk golden-1
+segment pool-golden 3670016 held worker-0 disk golden-1
+segment pool-golden 3932160 held worker-0 disk golden-1
+segment pool-golden 4194304 held worker-0 disk golden-1
+segment pool-golden 4456448 held worker-0 disk golden-1
+segment pool-golden 4718592 held worker-0 disk golden-1
+segment pool-golden 4980736 held worker-0 disk golden-1
+segment pool-golden 5242880 held worker-0 disk golden-1
+segment pool-golden 5505024 held worker-0 disk golden-1
+segment pool-golden 5767168 held worker-0 disk golden-1
+segment pool-golden 6029312 held worker-0 disk golden-1
+segment pool-golden 6291456 held worker-0 disk golden-1
+segment pool-golden 6553600 held worker-0 disk golden-1
+segment pool-golden 6815744 held worker-0 disk golden-1
+segment pool-golden 7077888 held worker-0 disk golden-1
+segment pool-golden 7340032 held worker-0 disk golden-1
+segment pool-golden 7602176 held worker-0 disk golden-1
+segment pool-golden 7864320 held worker-0 disk golden-1
+segment pool-golden 8126464 held worker-0 disk golden-1
+segment pool-golden 8388608 held worker-0 disk golden-1
+segment pool-golden 8650752 held worker-0 disk golden-1
+segment pool-golden 8912896 held worker-0 disk golden-1
+segment pool-golden 9175040 held worker-0 disk golden-1
+segment pool-golden 9437184 held worker-0 disk golden-1
+segment pool-golden 9699328 held worker-0 disk golden-1
+segment pool-golden 9961472 held worker-0 disk golden-1
+segment pool-golden 10223616 held worker-0 disk golden-1
+segment pool-golden 10485760 held worker-0 disk golden-1
+segment pool-golden 10747904 held worker-0 disk golden-1
+segment pool-golden 11010048 held worker-0 disk golden-1
+segment pool-golden 11272192 held worker-0 disk golden-1
+segment pool-golden 11534336 held worker-0 disk golden-1
+segment pool-golden 11796480 held worker-0 disk golden-1
+segment pool-golden 12058624 held worker-0 disk golden-1
+segment pool-golden 12320768 held worker-0 disk golden-1
+segment pool-golden 12582912 held worker-0 disk golden-1
+segment pool-golden 12845056 sealed memory golden-memory
+segment pool-golden 13107200 sealed memory golden-memory
+segment pool-golden 13369344 sealed memory golden-memory
+segment pool-golden 13631488 sealed memory golden-memory
+segment pool-golden 13893632 sealed state golden-point
+segment pool-golden 14155776 free
+segment pool-golden 14417920 free
+segment pool-golden 14680064 free
+segment pool-golden 14942208 free
+segment pool-golden 15204352 free
+segment pool-golden 15466496 free
+segment pool-golden 15728640 free
+segment pool-golden 15990784 free
+segment pool-golden 16252928 free
+segment pool-golden 16515072 free
+segment pool-golden 16777216 free
+segment pool-golden 17039360 free
+segment pool-golden 17301504 free
+segment pool-golden 17563648 free
+segment pool-golden 17825792 free
+segment pool-golden 18087936 free
+segment pool-golden 18350080 free
+segment pool-golden 18612224 free
+segment pool-golden 18874368 free
+segment pool-golden 19136512 free
+segment pool-golden 19398656 free
+segment pool-golden 19660800 free
+segment pool-golden 19922944 free
+segment pool-golden 20185088 free
+segment pool-golden 20447232 free
+segment pool-golden 20709376 free
+segment pool-golden 20971520 free
+segment pool-golden 21233664 free
+segment pool-golden 21495808 free
+segment pool-golden 21757952 free
+segment pool-golden 22020096 free
+segment pool-golden 22282240 free
+segment pool-golden 22544384 free
+segment pool-golden 22806528 free
+segment pool-golden 23068672 free
+segment pool-golden 23330816 free
+segment pool-golden 23592960 free
+segment pool-golden 23855104 free
+segment pool-golden 24117248 free
+segment pool-golden 24379392 free
+segment pool-golden 24641536 free
+segment pool-golden 24903680 free
+segment pool-golden 25165824 free
+segment pool-golden 25427968 free
+segment pool-golden 25690112 free
+segment pool-golden 25952256 free
+segment pool-golden 26214400 free
+segment pool-golden 26476544 free
+segment pool-golden 26738688 free
+segment pool-golden 27000832 free
+segment pool-golden 27262976 free
+segment pool-golden 27525120 free
+segment pool-golden 27787264 free
+segment pool-golden 28049408 free
+segment pool-golden 28311552 free
+segment pool-golden 28573696 free
+segment pool-golden 28835840 free
+segment pool-golden 29097984 free
+segment pool-golden 29360128 free
+segment pool-golden 29622272 free
+segment pool-golden 29884416 free
+segment pool-golden 30146560 free
+segment pool-golden 30408704 free
+segment pool-golden 30670848 free
+segment pool-golden 30932992 free
+segment pool-golden 31195136 free
+segment pool-golden 31457280 free
+segment pool-golden 31719424 free
+segment pool-golden 31981568 free
+segment pool-golden 32243712 free
+segment pool-golden 32505856 free
+segment pool-golden 32768000 free
+segment pool-golden 33030144 free
+segment pool-golden 33292288 free
+segment pool-golden 33554432 free
+segment pool-golden 33816576 free
+segment pool-golden 34078720 free
+segment pool-golden 34340864 free
+segment pool-golden 34603008 free
+segment pool-golden 34865152 free
+segment pool-golden 35127296 free
+segment pool-golden 35389440 free
+segment pool-golden 35651584 free
+segment pool-golden 35913728 free
+segment pool-golden 36175872 free
+segment pool-golden 36438016 free
+segment pool-golden 36700160 free
+segment pool-golden 36962304 free
+segment pool-golden 37224448 free
+segment pool-golden 37486592 free
+segment pool-golden 37748736 free
+segment pool-golden 38010880 free
+segment pool-golden 38273024 free
+segment pool-golden 38535168 free
+segment pool-golden 38797312 free
+segment pool-golden 39059456 free
+segment pool-golden 39321600 free
+segment pool-golden 39583744 free
+segment pool-golden 39845888 free
+segment pool-golden 40108032 free
+segment pool-golden 40370176 free
+segment pool-golden 40632320 free
+segment pool-golden 40894464 free
+segment pool-golden 41156608 free
+segment pool-golden 41418752 free
+segment pool-golden 41680896 free
+segment pool-golden 41943040 free
+segment pool-golden 42205184 free
+segment pool-golden 42467328 free
+segment pool-golden 42729472 free
+segment pool-golden 42991616 free
+segment pool-golden 43253760 free
+segment pool-golden 43515904 free
+segment pool-golden 43778048 free
+segment pool-golden 44040192 free
+segment pool-golden 44302336 free
+segment pool-golden 44564480 free
+segment pool-golden 44826624 free
+segment pool-golden 45088768 free
+segment pool-golden 45350912 free
+segment pool-golden 45613056 free
+segment pool-golden 45875200 free
+segment pool-golden 46137344 free
+segment pool-golden 46399488 free
+segment pool-golden 46661632 free
+segment pool-golden 46923776 free
+segment pool-golden 47185920 free
+segment pool-golden 47448064 free
+segment pool-golden 47710208 free
+segment pool-golden 47972352 free
+segment pool-golden 48234496 free
+segment pool-golden 48496640 free
+segment pool-golden 48758784 free
+segment pool-golden 49020928 free
+segment pool-golden 49283072 free
+segment pool-golden 49545216 free
+segment pool-golden 49807360 free
+segment pool-golden 50069504 free
+segment pool-golden 50331648 free
+segment pool-golden 50593792 free
+segment pool-golden 50855936 free
+segment pool-golden 51118080 free
+segment pool-golden 51380224 free
+segment pool-golden 51642368 free
+segment pool-golden 51904512 free
+segment pool-golden 52166656 free
+segment pool-golden 52428800 free
+segment pool-golden 52690944 free
+segment pool-golden 52953088 free
+segment pool-golden 53215232 free
+segment pool-golden 53477376 free
+segment pool-golden 53739520 free
+segment pool-golden 54001664 free
+segment pool-golden 54263808 free
+segment pool-golden 54525952 free
+segment pool-golden 54788096 free
+segment pool-golden 55050240 free
+segment pool-golden 55312384 free
+segment pool-golden 55574528 free
+segment pool-golden 55836672 free
+segment pool-golden 56098816 free
+segment pool-golden 56360960 free
+segment pool-golden 56623104 free
+segment pool-golden 56885248 free
+segment pool-golden 57147392 free
+segment pool-golden 57409536 free
+segment pool-golden 57671680 free
+segment pool-golden 57933824 free
+segment pool-golden 58195968 free
+segment pool-golden 58458112 free
+segment pool-golden 58720256 free
+segment pool-golden 58982400 free
+segment pool-golden 59244544 free
+segment pool-golden 59506688 free
+segment pool-golden 59768832 free
+segment pool-golden 60030976 free
+segment pool-golden 60293120 free
+segment pool-golden 60555264 free
+segment pool-golden 60817408 free
+segment pool-golden 61079552 free
+segment pool-golden 61341696 free
+segment pool-golden 61603840 free
+segment pool-golden 61865984 free
+segment pool-golden 62128128 free
+segment pool-golden 62390272 free
+segment pool-golden 62652416 free
+segment pool-golden 62914560 free
+segment pool-golden 63176704 free
+segment pool-golden 63438848 free
+segment pool-golden 63700992 free
+segment pool-golden 63963136 free
+segment pool-golden 64225280 free
+segment pool-golden 64487424 free
+segment pool-golden 64749568 free
+segment pool-golden 65011712 free
+segment pool-golden 65273856 free
+segment pool-golden 65536000 free
+segment pool-golden 65798144 free
+segment pool-golden 66060288 free
+segment pool-golden 66322432 free
+segment pool-golden 66584576 free
+segment pool-golden 66846720 free
+volume golden 4194304 golden-0

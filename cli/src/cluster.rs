@@ -12,6 +12,10 @@ use crate::shown;
 
 pub const INTERRUPTED: u8 = 130;
 
+/// How long `vx cluster events` waits before it follows the events again from the last one it showed, when the
+/// stream breaks or a control node ends it.
+const FOLLOW_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(200);
+
 pub async fn interruptible<T>(work: impl Future<Output = T>) -> Option<T> {
     tokio::select! {
         done = work => Some(done),
@@ -460,6 +464,7 @@ fn told(event: &What) -> String {
             let doing = match off.doing() {
                 api::machine_called_off::Doing::Move => "move",
                 api::machine_called_off::Doing::Hibernation => "hibernation",
+                api::machine_called_off::Doing::Start => "start",
             };
             return format!("{} {doing} called off: {}", off.machine, off.why);
         }
@@ -632,18 +637,23 @@ impl Cluster {
                     }
                 }
                 Self::Events(command) => {
-                    let request = api::EventsRequest {
-                        after: command.after,
-                        follow: None,
-                        machine: command.machine,
-                        node: command.node,
-                    };
-                    let mut events = control.events(request).await?.into_inner();
-                    while let Some(event) = events.message().await? {
-                        out.item(
-                            json::of(&event, "virtax.control.cluster.Event"),
-                            event_row(&event),
-                        );
+                    let mut after = command.after;
+                    loop {
+                        let request = api::EventsRequest {
+                            after,
+                            follow: None,
+                            machine: command.machine.clone(),
+                            node: command.node.clone(),
+                        };
+                        let mut events = control.events(request).await?.into_inner();
+                        while let Ok(Some(event)) = events.message().await {
+                            after = Some(event.at);
+                            out.item(
+                                json::of(&event, "virtax.control.cluster.Event"),
+                                event_row(&event),
+                            );
+                        }
+                        tokio::time::sleep(FOLLOW_AGAIN_AFTER).await;
                     }
                 }
             }

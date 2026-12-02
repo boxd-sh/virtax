@@ -1527,3 +1527,189 @@ async fn a_merge_cut_short_by_a_restart_is_finished_and_leaves_nothing_in_the_po
     staged.wake_and_compare("mch-cut").await;
     staged.down().await;
 }
+
+impl Staged {
+    /// Captures `machine` as `point`, with a frozen copy of its boot disk.
+    async fn capture(&self, machine: &str, point: &str) {
+        self.propose(cluster::change::Change::CaptureMachine(
+            cluster::CaptureMachine {
+                machine: machine.into(),
+                point: point.into(),
+                made: None,
+                described: None,
+                disks: vec![cluster::CapturedDisk {
+                    name: "boot".into(),
+                    disk: format!("dsk-{point}"),
+                    live: format!("lyr-{point}"),
+                }],
+            },
+        ))
+        .await;
+        let ready = tokio::time::timeout(PATIENCE, async {
+            while !self
+                .control
+                .repository()
+                .agreed()
+                .1
+                .points
+                .iter()
+                .any(|found| found.id == point && found.ready)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(ready.is_ok(), "the point {point} is ready in time");
+    }
+
+    async fn stop_and_remove(&self, machine: &str) {
+        self.propose(cluster::change::Change::StopMachine(cluster::StopMachine {
+            machine: machine.into(),
+            force: true,
+            grace: 0,
+        }))
+        .await;
+        self.until_phase(machine, model::Phase::Stopped).await;
+        self.propose(cluster::change::Change::RemoveMachine(
+            cluster::RemoveMachine {
+                machine: machine.into(),
+            },
+        ))
+        .await;
+    }
+
+    /// Makes `machine` from `point` on a copy of the point's own disk, and
+    /// checks it came back as the point was taken: its memory page by page,
+    /// the state it was taken from, and a disk over the point's frozen one.
+    async fn start_from(&self, machine: &str, point: &str, state: &[u8]) {
+        let copy = format!("dsk-{machine}");
+        self.propose(cluster::change::Change::CopyDisk(cluster::CopyDisk {
+            id: copy.clone(),
+            made: None,
+            disk: format!("dsk-{point}"),
+            described: None,
+            live: format!("lyr-{machine}"),
+            source_live: String::new(),
+        }))
+        .await;
+        self.propose(cluster::change::Change::CreateMachine(
+            cluster::CreateMachine {
+                id: machine.into(),
+                made: None,
+                start: Some(model::Start {
+                    from: Some(model::start::From::Point(model::FromPoint {
+                        point: point.into(),
+                        disk: copy.clone(),
+                    })),
+                }),
+                described: None,
+                devices: Vec::new(),
+                on: String::new(),
+            },
+        ))
+        .await;
+        self.until_phase(machine, model::Phase::Running).await;
+        assert_eq!(
+            self.memories.wrong(),
+            Vec::<String>::new(),
+            "{machine}'s memory is the point's, page by page"
+        );
+        assert_eq!(
+            self.states.restored_of(machine),
+            vec![state.to_vec()],
+            "{machine} was taken from the state the point was taken with"
+        );
+        let (_, agreed) = self.control.repository().agreed();
+        let chain = |volume: &str| -> Vec<String> {
+            agreed
+                .volumes
+                .iter()
+                .find(|found| found.name == volume)
+                .map(|found| {
+                    found
+                        .chain
+                        .iter()
+                        .map(|layer| layer.layer.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let frozen = chain(&format!("dsk-{point}"));
+        assert!(!frozen.is_empty(), "the point's disk is kept");
+        assert_eq!(
+            chain(&copy)[..frozen.len()],
+            frozen[..],
+            "{machine}'s disk lies over the point's frozen disk"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_point_captured_while_its_machine_was_hibernated_outlives_a_later_hibernation_and_the_removal()
+ {
+    let staged = Staged::up(30).await;
+    staged.machine("mch-again-src", SMALL).await;
+    staged.hibernate("mch-again-src").await;
+    staged
+        .until_phase("mch-again-src", model::Phase::Hibernated)
+        .await;
+    let saved = staged.states.last("mch-again-src").expect("a state");
+    staged.capture("mch-again-src", "pnt-again").await;
+    staged.wake_and_compare("mch-again-src").await;
+    staged.hibernate("mch-again-src").await;
+    staged
+        .until_phase("mch-again-src", model::Phase::Hibernated)
+        .await;
+    staged.wake_and_compare("mch-again-src").await;
+    staged.stop_and_remove("mch-again-src").await;
+    staged
+        .start_from("mch-again-new", "pnt-again", &saved)
+        .await;
+    staged.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn points_captured_while_hibernated_and_after_the_wake_both_start_machines_as_they_were_taken()
+ {
+    let staged = Staged::up(31).await;
+    staged.machine("mch-twice-src", SMALL).await;
+    staged.hibernate("mch-twice-src").await;
+    staged
+        .until_phase("mch-twice-src", model::Phase::Hibernated)
+        .await;
+    let hibernated = staged.states.last("mch-twice-src").expect("a state");
+    staged.capture("mch-twice-src", "pnt-twice-1").await;
+    staged.wake_and_compare("mch-twice-src").await;
+    staged.capture("mch-twice-src", "pnt-twice-2").await;
+    let running = staged.states.last("mch-twice-src").expect("a state");
+    staged.hibernate("mch-twice-src").await;
+    staged
+        .until_phase("mch-twice-src", model::Phase::Hibernated)
+        .await;
+    staged.wake_and_compare("mch-twice-src").await;
+    staged.stop_and_remove("mch-twice-src").await;
+    staged
+        .start_from("mch-twice-one", "pnt-twice-1", &hibernated)
+        .await;
+    staged
+        .start_from("mch-twice-two", "pnt-twice-2", &running)
+        .await;
+    staged.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_point_captured_while_its_machine_was_hibernated_outlives_the_machine_stopped() {
+    let staged = Staged::up(32).await;
+    staged.machine("mch-stopped-src", SMALL).await;
+    staged.hibernate("mch-stopped-src").await;
+    staged
+        .until_phase("mch-stopped-src", model::Phase::Hibernated)
+        .await;
+    let saved = staged.states.last("mch-stopped-src").expect("a state");
+    staged.capture("mch-stopped-src", "pnt-stopped").await;
+    staged.stop_and_remove("mch-stopped-src").await;
+    staged
+        .start_from("mch-stopped-new", "pnt-stopped", &saved)
+        .await;
+    staged.down().await;
+}

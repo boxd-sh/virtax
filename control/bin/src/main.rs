@@ -89,6 +89,10 @@ enum Command {
     Empty { layer: String },
 }
 
+/// How long a stopping control node gives calls still open: its streams end
+/// at once, and a unary call takes far less than this.
+const STOPPING: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let flags = Flags::parse();
@@ -166,6 +170,13 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
         virtax_program::telemetry::grpc::metrics_only,
     );
     let stop = virtax_program::stop_on_signals()?;
+    {
+        let (told, streams) = (stop.clone(), api.stop.clone());
+        tokio::spawn(async move {
+            told.cancelled().await;
+            streams.cancel();
+        });
+    }
     tokio::spawn(health::check(api.clone(), stop.clone()));
     tokio::spawn(issue::obtain(api.clone(), stop.clone()));
     tokio::spawn(drain::drain(api.clone(), stop.clone()));
@@ -177,7 +188,7 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
     tokio::spawn(own::keep(api.clone(), stop.clone()));
     tokio::spawn(build::tell(api.clone(), stop.clone()));
     tokio::try_join!(
-        virtax_program::serve_tcp(
+        virtax_program::serve_tcp_within(
             virtax_program::server()
                 .add_service(gate.layer(api_layer.layer(ClusterServer::new(api.clone()))))
                 .add_service(gate.layer(api_layer.layer(NetworkServer::new(api.clone()))))
@@ -202,16 +213,19 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
                 .add_service(gate.layer(api_layer.layer(FsServer::new(api)))),
             SocketAddr::new(own.listen, virtax_control_api::PORT),
             stop.clone(),
+            STOPPING,
         ),
-        virtax_program::serve_tcp(
+        virtax_program::serve_tcp_within(
             virtax_program::server().add_service(nodes_layer.layer(nodes)),
             SocketAddr::new(own.listen, ports::NODES),
             stop.clone(),
+            STOPPING,
         ),
-        virtax_program::serve_tcp(
+        virtax_program::serve_tcp_within(
             virtax_program::server().add_service(replica_layer.layer(replica)),
             SocketAddr::new(own.listen, ports::REPLICA),
             stop,
+            STOPPING,
         ),
     )?;
     Ok(())

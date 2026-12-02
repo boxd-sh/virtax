@@ -348,8 +348,8 @@ impl Service for Api {
             Err(status) => Some(Err(status)),
         }));
         let written = self.serial(&machine, typed).await?;
-        Ok(Response::new(Box::pin(
+        Ok(Response::new(Box::pin(self.ending(
             written.map(|piece| piece.map(|bytes| Chunk { bytes })),
-        )))
+        ))))
     }
 }

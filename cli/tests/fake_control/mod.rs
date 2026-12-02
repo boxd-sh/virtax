@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -46,6 +47,8 @@ pub const SECOND: i64 = 1_798_761_600;
 pub fn moment(seconds: i64) -> prost_types::Timestamp {
     prost_types::Timestamp { seconds, nanos: 0 }
 }
+
+static BROKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub struct Fake {
     pub at: String,
@@ -236,7 +239,10 @@ impl Cluster for Answers {
         &self,
         request: Request<EventsRequest>,
     ) -> Result<Response<BoxStream<Event>>, Status> {
-        let after = request.into_inner().after.unwrap_or(0);
+        let request = request.into_inner();
+        let after = request.after.unwrap_or(0);
+        let breaks = self.at == "127.42.0.36" && BROKEN.fetch_add(1, Ordering::SeqCst) == 0;
+        let follows = request.follow != Some(false);
         let events = vec![
             Ok(Event {
                 at: after + 1,
@@ -264,7 +270,26 @@ impl Cluster for Answers {
                 })),
             }),
         ];
-        Ok(Response::new(Box::pin(tokio_stream::iter(events))))
+        let (send, receive) = tokio::sync::mpsc::channel(8);
+        tokio::spawn(async move {
+            for event in events {
+                if send.send(event).await.is_err() {
+                    return;
+                }
+            }
+            if breaks {
+                let _ = send
+                    .send(Err(Status::unavailable("the connection broke")))
+                    .await;
+                return;
+            }
+            if follows {
+                send.closed().await;
+            }
+        });
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(receive),
+        )))
     }
 }
 
@@ -659,6 +684,33 @@ impl Fake {
             .await
             .expect("vx answers in time")
             .expect("vx ends")
+    }
+
+    /// Runs vx until it has written `lines` lines, then ends it: for a command that follows for ever.
+    pub async fn vx_lines(&self, words: &[&str], lines: usize) -> String {
+        use tokio::io::AsyncBufReadExt;
+        let mut child = self
+            .command(words)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("vx runs");
+        let mut out = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+        let mut seen = String::new();
+        let read = async {
+            for _ in 0..lines {
+                match out.next_line().await {
+                    Ok(Some(line)) => {
+                        seen.push_str(&line);
+                        seen.push('\n');
+                    }
+                    _ => break,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(20), read).await;
+        let _ = child.kill().await;
+        seen
     }
 
     pub async fn vx(&self, words: &[&str]) -> Output {

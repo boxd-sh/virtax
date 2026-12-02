@@ -73,6 +73,17 @@ pub async fn serve_tcp(
     at: SocketAddr,
     stop: CancellationToken,
 ) -> Result<(), Error> {
+    serve_tcp_within(router, at, stop, GRACE).await
+}
+
+/// Serves until `stop`, then gives the calls still open `grace` to end
+/// before it closes them.
+pub async fn serve_tcp_within(
+    router: Router,
+    at: SocketAddr,
+    stop: CancellationToken,
+    grace: Duration,
+) -> Result<(), Error> {
     let listener = TcpListener::bind(at)
         .await
         .map_err(|source| Error::Listen {
@@ -89,7 +100,7 @@ pub async fn serve_tcp(
         })
     });
     let served = router.serve_with_incoming_shutdown(accepted, stop.clone().cancelled_owned());
-    within_grace(served, &stop)
+    within_grace(served, &stop, grace)
         .await
         .map_err(|source| Error::Serve {
             at: at.to_string(),
@@ -107,7 +118,7 @@ pub async fn serve_unix(router: Router, at: &Path, stop: CancellationToken) -> R
         UnixListenerStream::new(listener),
         stop.clone().cancelled_owned(),
     );
-    let served = within_grace(served, &stop).await;
+    let served = within_grace(served, &stop, GRACE).await;
     if let Err(error) = std::fs::remove_file(at) {
         tracing::warn!(at = %at.display(), %error, "cannot remove socket");
     }
@@ -120,10 +131,11 @@ pub async fn serve_unix(router: Router, at: &Path, stop: CancellationToken) -> R
 async fn within_grace<T>(
     served: impl Future<Output = Result<(), T>>,
     stop: &CancellationToken,
+    grace: Duration,
 ) -> Result<(), T> {
     let deadline = async {
         stop.cancelled().await;
-        tokio::time::sleep(GRACE).await;
+        tokio::time::sleep(grace).await;
         tracing::warn!("connections still open after the grace period; closing them");
     };
     tokio::select! {

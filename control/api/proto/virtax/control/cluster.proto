@@ -152,6 +152,7 @@ message MachineCalledOff {
   enum Doing {
     DOING_MOVE = 0;
     DOING_HIBERNATION = 1;
+    DOING_START = 2;
   }
   string machine = 1;
   Doing doing = 2;

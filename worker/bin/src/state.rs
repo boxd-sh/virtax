@@ -1189,6 +1189,7 @@ impl State {
             Phase::Stopped => {
                 machine.regions.clear();
                 machine.wanted = Phase::Stopped;
+                machine.on = None;
                 None
             }
             Phase::Hibernated => {

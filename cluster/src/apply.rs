@@ -374,6 +374,7 @@ pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
             settle_copies(state);
             settle_unplaced(state);
             fail_points(state);
+            stop_unstartable(state);
             for machine in state.machines.iter().filter(|machine| stranded(machine)) {
                 tracing::error!(
                     machine = machine.id,
@@ -483,6 +484,10 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
             let machine = &mut state.machines[at];
             if machine.phase() == Phase::Hibernated && machine.on.is_none() {
                 return stop_hibernated(state, change.machine);
+            }
+            if machine.phase() == Phase::Stopped {
+                machine.on = None;
+                machine.waiting = None;
             }
             let asked = (!change.force).then_some(change.grace);
             machine.gently = match stopping {
@@ -2038,6 +2043,7 @@ fn start(state: &mut proto::State, change: proto::StartMachine) -> Applied {
     asked(state, &change.machine, &change.on, &placing);
     let machine = &mut state.machines[at];
     machine.set_wanted(Phase::Running);
+    machine.called_off = None;
     placed(machine, placing);
     Ok(wanted(machine))
 }
@@ -2088,6 +2094,9 @@ fn dropped(state: &mut proto::State, report: &proto::reported::Dropped) -> Appli
 
 #[cfg(test)]
 mod start_tests;
+
+#[cfg(test)]
+mod point_carried_tests;
 
 #[cfg(test)]
 mod point_failed_tests;
@@ -2229,6 +2238,7 @@ fn stayed(state: &mut proto::State, stayed: proto::reported::Stayed) -> Applied 
                 && !stayed.point.is_empty()
                 && machine.from.as_deref() == Some(stayed.point.as_str())
         }
+        proto::Doing::Start => false,
     };
     if !told {
         return Ok(Answer::of(&*machine));
@@ -2547,7 +2557,15 @@ fn remove_point(state: &mut proto::State, change: proto::RemovePoint) -> Applied
         .volumes
         .retain(|volume| !frozen.contains(volume.name.as_str()));
     state.taken.retain(|taken| taken.point != point.id);
-    state.carried.remove(&point.id);
+    if let Some(hidden) = state.carried.remove(&point.id)
+        && !state.carried.values().any(|other| *other == hidden)
+        && !state
+            .machines
+            .iter()
+            .any(|machine| machine.from.as_deref() == Some(hidden.as_str()))
+    {
+        state.taken.retain(|taken| taken.point != hidden);
+    }
     state.point_on.remove(&point.id);
     pool::release(state, &layers, pool::Release::Sealed);
     Ok(removed(point.id))
@@ -2910,9 +2928,12 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
             if hidden && let Some(machine) = owner.map(|at| &mut state.machines[at]) {
                 machine.from = Some(taken.point.clone());
                 let owner = machine.id.clone();
-                state
-                    .taken
-                    .retain(|known| known.machine != owner || known.point == taken.point);
+                let carried: HashSet<String> = state.carried.values().cloned().collect();
+                state.taken.retain(|known| {
+                    known.machine != owner
+                        || known.point == taken.point
+                        || carried.contains(&known.point)
+                });
                 if let Some(known) = state
                     .taken
                     .iter_mut()
@@ -3050,6 +3071,7 @@ fn fail_points(state: &mut proto::State) {
         if let Some(point) = state.points.iter_mut().find(|point| point.id == id) {
             point.failed = Some(why);
         }
+        state.carried.remove(&id);
         state.taken.retain(|taken| taken.point != id);
         state.point_on.remove(&id);
         pool::free(
@@ -3058,6 +3080,64 @@ fn fail_points(state: &mut proto::State) {
                 name: Some(proto::stored_layer_name::Name::State(id)),
             },
             pool::Release::HeldToo,
+        );
+    }
+}
+
+/// A machine made from a point and waiting to start rests stopped, and says
+/// why, once that point has failed or is gone: nothing can start it from it.
+fn stop_unstartable(state: &mut proto::State) {
+    let failed: HashMap<String, String> = state
+        .points
+        .iter()
+        .filter_map(|point| Some((point.id.clone(), point.failed.clone()?)))
+        .collect();
+    let starting: Vec<(usize, String)> = state
+        .machines
+        .iter()
+        .enumerate()
+        .filter(|(_, machine)| {
+            machine.phase() == Phase::Stopped && machine.wanted() == Phase::Running
+        })
+        .filter_map(|(at, machine)| Some((at, machine.from.clone()?)))
+        .collect();
+    for (at, from) in starting {
+        let named = state
+            .carried
+            .iter()
+            .find(|(_, hidden)| **hidden == from)
+            .map_or(from.clone(), |(point, _)| point.clone());
+        let why = match failed.get(&named).or_else(|| failed.get(&from)) {
+            Some(why) => format!("its point {named} failed: {why}"),
+            None if !pool::point_known(state, &from) => {
+                format!("the point it was to carry on from, {named}, is gone")
+            }
+            None => continue,
+        };
+        let machine = &mut state.machines[at];
+        machine.set_wanted(Phase::Stopped);
+        machine.on = None;
+        machine.from = None;
+        machine.waiting = None;
+        machine.called_off = Some(proto::LastCalledOff {
+            doing: proto::Doing::Start.into(),
+            why: why.clone(),
+            at: None,
+        });
+        let id = machine.id.clone();
+        let times = state
+            .called_off
+            .get(&id)
+            .map_or(0, |called_off| called_off.times)
+            .saturating_add(1);
+        state.called_off.insert(
+            id,
+            proto::CalledOff {
+                doing: proto::Doing::Start.into(),
+                why,
+                times,
+                at: None,
+            },
         );
     }
 }
@@ -3163,7 +3243,7 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     let to = transition.to();
     let machine = &mut state.machines[at];
     let woke = machine.phase() == Phase::Hibernated && matches!(to, Phase::Running | Phase::Paused);
-    if machine.phase == machine.wanted {
+    if machine.phase == machine.wanted && to == Phase::Stopped {
         machine.set_wanted(to);
     }
     let short = machine.phase != machine.wanted;

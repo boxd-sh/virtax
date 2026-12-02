@@ -36,18 +36,20 @@ impl Service for Api {
         let answered = self
             .call(&request.machine, &format!("{FILES}Read"), said)
             .await?;
-        Ok(Response::new(Box::pin(answered.map(|piece| {
-            let piece: files::Read = decoded(piece)?;
-            Ok(Read {
-                read: piece.read.map(|read| match read {
-                    files::read::Read::Entry(entry) => read::Read::Entry(entry_of(entry)),
-                    files::read::Read::Chunk(chunk) => read::Read::Bytes(chunk.bytes),
-                    files::read::Read::End(end) => {
-                        read::Read::End(virtax_control_api::fs::End { sent: end.sent })
-                    }
-                }),
-            })
-        }))))
+        Ok(Response::new(Box::pin(self.ending(answered.map(
+            |piece| {
+                let piece: files::Read = decoded(piece)?;
+                Ok(Read {
+                    read: piece.read.map(|read| match read {
+                        files::read::Read::Entry(entry) => read::Read::Entry(entry_of(entry)),
+                        files::read::Read::Chunk(chunk) => read::Read::Bytes(chunk.bytes),
+                        files::read::Read::End(end) => {
+                            read::Read::End(virtax_control_api::fs::End { sent: end.sent })
+                        }
+                    }),
+                })
+            },
+        )))))
     }
 
     async fn write(
@@ -125,9 +127,9 @@ impl Service for Api {
         let answered = self
             .call(&request.machine, &format!("{FILES}List"), said)
             .await?;
-        Ok(Response::new(Box::pin(answered.map(|piece| {
-            decoded::<files::Entry>(piece).map(entry_of)
-        }))))
+        Ok(Response::new(Box::pin(self.ending(answered.map(
+            |piece| decoded::<files::Entry>(piece).map(entry_of),
+        )))))
     }
 
     async fn mkdir(&self, request: Request<MkdirRequest>) -> Result<Response<Entry>, Status> {

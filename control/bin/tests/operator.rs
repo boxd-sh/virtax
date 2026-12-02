@@ -180,7 +180,16 @@ async fn the_operator_makes_and_revokes_keys_on_any_control_node_of_three() {
         };
         assert_eq!(me.person.unwrap().id, "operator");
         for config in &configs {
-            let made = run(config, &["key", "--name", "everywhere"]);
+            let mut made = run(config, &["key", "--name", "everywhere"]);
+            for _ in 0..50 {
+                let leaderless = String::from_utf8_lossy(&made.stderr)
+                    .contains("no control node is leading right now");
+                if made.status.success() || !leaderless {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                made = run(config, &["key", "--name", "everywhere"]);
+            }
             assert!(
                 made.status.success(),
                 "{}",

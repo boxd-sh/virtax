@@ -15,6 +15,7 @@ pub struct Api {
     pub signing: crate::signing::Signing,
     pub events: Arc<crate::events::Log>,
     pub workers: crate::channels::Channels,
+    pub stop: tokio_util::sync::CancellationToken,
 }
 
 impl Api {
@@ -24,6 +25,20 @@ impl Api {
             signing: crate::signing::Signing::default(),
             events: Arc::default(),
             workers: crate::channels::Channels::default(),
+            stop: tokio_util::sync::CancellationToken::new(),
+        }
+    }
+
+    /// A stream that ends the moment this node is told to stop, so that a
+    /// follower does not hold the node's stop for its grace period; it asks
+    /// again, with `after` for events.
+    pub fn ending<S>(&self, stream: S) -> Ending<S>
+    where
+        S: tokio_stream::Stream + Send + 'static,
+    {
+        Ending {
+            stream: Box::pin(stream),
+            stop: Box::pin(self.stop.clone().cancelled_owned()),
         }
     }
 
@@ -137,5 +152,28 @@ impl Api {
             Status::failed_precondition("the configuration has no kek to keep secrets with")
         })?;
         virtax_cluster::kek::seal(key, plain).map_err(|error| Status::internal(error.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod ending_tests;
+
+/// A stream that ends once its node is told to stop; see [`Api::ending`].
+pub struct Ending<S> {
+    stream: std::pin::Pin<Box<S>>,
+    stop: std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
+}
+
+impl<S: tokio_stream::Stream> tokio_stream::Stream for Ending<S> {
+    type Item = S::Item;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        if std::future::Future::poll(self.stop.as_mut(), context).is_ready() {
+            return std::task::Poll::Ready(None);
+        }
+        self.stream.as_mut().poll_next(context)
     }
 }

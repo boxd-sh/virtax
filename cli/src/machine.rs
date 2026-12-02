@@ -308,6 +308,7 @@ fn called_off(off: &LastCalledOff) -> String {
     let doing = match off.doing() {
         Doing::Move => "move",
         Doing::Hibernation => "hibernation",
+        Doing::Start => "start",
     };
     let at = crate::cluster::moment(off.at.as_ref()).map_or_else(String::new, shown::when);
     format!("{doing}, {at}: {}", off.why)
