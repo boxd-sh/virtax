@@ -458,7 +458,7 @@ impl Layer {
     }
 
     /// Whether the layer's log takes, or is about to take, more of the pool
-    /// than its bound: what the map reaches times [`LOG_BOUND_PERCENT`], the segment
+    /// than its bound: what the map reaches and a quarter again, the segment
     /// the log's end is in and the one cleaning copies into, and the
     /// checkpoints'. It counts every place the log holds, the dead segments a
     /// checkpoint still reaches among them, and each segment of the unpushed
@@ -1365,7 +1365,7 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
 /// How large the log may grow in the pool next to what its map reaches, in
 /// hundredths: the guest's writes wait while it is larger, and beyond it
 /// mostly live segments are cleaned too, whatever it costs.
-pub const LOG_BOUND_PERCENT: u64 = 150;
+pub const LOG_BOUND_PERCENT: u64 = 125;
 
 /// The bytes the log may take of the pool when its map reaches `reached`,
 /// at a bound of `percent` hundredths.
@@ -1453,7 +1453,7 @@ pub(super) fn referenced(extents: &[Extent], segment: u64) -> BTreeSet<u32> {
 /// The segment of the log to clean next: of those wholly pushed, the one
 /// with the fewest live bytes, once it is less than half live, or less than
 /// nine tenths live while the segments holding live bytes come to more than
-/// the bound over what the map reaches.
+/// a quarter over what the map reaches.
 fn victim(shared: &Shared, layer: &Layer) -> Option<Victim> {
     let log = layer.log();
     if log.phase != Phase::Live || log.dropped {
