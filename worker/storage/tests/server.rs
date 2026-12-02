@@ -668,9 +668,22 @@ async fn a_kept_state_is_told_kept_and_another_worker_fetches_it_from_the_pool()
     let server = Server::start().await;
     let saved: Vec<u8> = (0..50_000).map(|byte| (byte % 253) as u8).collect();
     let mut worker = server.talk().await;
+    let assets = "5e".repeat(32);
+    let file = server.directory.path().join("seen.assets");
+    {
+        use std::os::unix::fs::FileExt;
+        let seen = std::fs::File::create(&file).expect("a file");
+        seen.write_all_at(&[1u8; 4096], 0).expect("written");
+        seen.write_all_at(&[2u8; 8192], 2 << 20).expect("written");
+        seen.set_len(3 << 20).expect("sized");
+    }
     worker.order(ordered::Order::Keep(virtax_storage::OrderKeep {
         point: "p1".to_owned(),
         state: saved.clone(),
+        seen: Some(virtax_storage::Seen {
+            assets: assets.clone(),
+            file: file.display().to_string(),
+        }),
     }));
     assert_eq!(
         worker.told().await,
@@ -690,21 +703,40 @@ async fn a_kept_state_is_told_kept_and_another_worker_fetches_it_from_the_pool()
     elsewhere.cluster = worker.cluster.clone();
     elsewhere.order(ordered::Order::Fetch(virtax_storage::OrderFetch {
         point: "p1".to_owned(),
+        seen: false,
     }));
     let fetched = told::Told::Fetched(virtax_storage::TellFetched {
         point: "p1".to_owned(),
-        state: saved,
+        state: saved.clone(),
+        seen: None,
     });
     assert_eq!(elsewhere.told().await, fetched);
     elsewhere.order(ordered::Order::Fetch(virtax_storage::OrderFetch {
+        point: "p1".to_owned(),
+        seen: true,
+    }));
+    let told::Told::Fetched(with_assets) = elsewhere.told().await else {
+        panic!("the state is brought with its assets");
+    };
+    assert_eq!(with_assets.state, saved);
+    let brought = with_assets.seen.clone().expect("the assets came with it");
+    assert_eq!(brought.assets, assets);
+    assert_ne!(brought.file, file.display().to_string());
+    assert_eq!(
+        std::fs::read(&brought.file).expect("the assets are a file here"),
+        std::fs::read(&file).expect("read")
+    );
+    let fetched = told::Told::Fetched(with_assets);
+    elsewhere.order(ordered::Order::Fetch(virtax_storage::OrderFetch {
         point: "p2".to_owned(),
+        seen: false,
     }));
     let told::Told::Failed(failed) = elsewhere.told().await else {
         panic!("a point with no state in the pool is told failed");
     };
     assert!(matches!(
         failed.order.and_then(|order| order.order),
-        Some(ordered::Order::Fetch(virtax_storage::OrderFetch { point })) if point == "p2"
+        Some(ordered::Order::Fetch(virtax_storage::OrderFetch { point, .. })) if point == "p2"
     ));
     drop(elsewhere);
     let mut again = other.talk().await;

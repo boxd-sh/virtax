@@ -7,7 +7,9 @@ use std::sync::Arc;
 use vm_memory::mmap::MmapRegion;
 use vm_memory::{FileOffset, VolatileMemory};
 
+use super::Unmade;
 use super::erofs::{Addition, BLOCK, Image, Refused, Store, Unwritable};
+use super::seen::{self, Opened, SeenName, Unseen};
 use super::tree::{Content, Node, Special, Unreadable, io as unread};
 
 const NAME_MAX: usize = 255;
@@ -15,10 +17,10 @@ const NAME_MAX: usize = 255;
 pub struct Mapping(MmapRegion);
 
 impl Mapping {
-    fn private(file: &File) -> io::Result<Self> {
-        let size = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
+    fn private(file: &File, at: u64, bytes: u64) -> io::Result<Self> {
+        let size = usize::try_from(bytes).map_err(io::Error::other)?;
         let region = MmapRegion::build(
-            Some(FileOffset::new(file.try_clone()?, 0)),
+            Some(FileOffset::new(file.try_clone()?, at)),
             size,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_PRIVATE | libc::MAP_NORESERVE,
@@ -33,6 +35,15 @@ impl Mapping {
 
     pub fn bytes(&self) -> u64 {
         self.0.size() as u64
+    }
+
+    fn read_at(&self, at: u64, into: &mut [u8]) -> io::Result<()> {
+        let at = usize::try_from(at).map_err(io::Error::other)?;
+        self.0
+            .get_slice(at, into.len())
+            .map_err(io::Error::other)?
+            .copy_to(into);
+        Ok(())
     }
 }
 
@@ -139,27 +150,62 @@ fn addition(node: Node, path: &Path) -> Result<Addition, Ungained> {
 pub struct Shown {
     mapping: Arc<Mapping>,
     image: Image,
+    name: SeenName,
+    file: PathBuf,
+    gained: bool,
 }
 
 impl Shown {
-    pub(super) fn new(path: &Path, image: Image) -> io::Result<Self> {
-        let file = File::open(path)?;
-        let mapping = Mapping::private(&file)?;
-        if mapping.bytes() != image.bytes() {
-            return Err(io::Error::other(format!(
-                "the image holds {} bytes, not the {} its files need",
-                mapping.bytes(),
-                image.bytes()
-            )));
-        }
+    pub(super) fn new(path: &Path, name: SeenName, opened: Opened) -> io::Result<Self> {
+        let Opened { file, image, at } = opened;
+        let mapping = Mapping::private(&file, at, image.bytes())?;
         Ok(Self {
             mapping: Arc::new(mapping),
             image,
+            name,
+            file: path.to_path_buf(),
+            gained: false,
         })
+    }
+
+    /// The assets in `path`, which must be the very ones named `name`.
+    pub fn open_as(path: &Path, name: &SeenName) -> Result<Self, Unmade> {
+        let opened = seen::opened_as(path, name)?;
+        Self::new(path, name.clone(), opened).map_err(|error| Unmade::Unmappable {
+            path: path.to_path_buf(),
+            error,
+        })
+    }
+
+    /// The assets kept under `cache` as `name`, when this worker has them.
+    pub fn kept(cache: &Path, name: &SeenName) -> Option<Result<Self, Unmade>> {
+        let path = seen::kept(cache, name);
+        path.exists().then(|| Self::open_as(&path, name))
     }
 
     pub fn mapping(&self) -> Arc<Mapping> {
         self.mapping.clone()
+    }
+
+    /// The name of the assets as they were shown, before any gain since.
+    pub fn name(&self) -> &SeenName {
+        &self.name
+    }
+
+    /// The assets as the machine sees them now, as one file under `cache`
+    /// with their name. Only after a gain is a new file written.
+    pub fn seen(&mut self, cache: &Path) -> Result<(SeenName, PathBuf), Unseen> {
+        if self.gained {
+            let header = seen::header(&self.image);
+            let mapping = self.mapping.clone();
+            let read = move |at: u64, into: &mut [u8]| mapping.read_at(at, into);
+            let (name, file) = seen::write(cache, &header, self.image.bytes(), &read)?;
+            tracing::info!(assets = %name, from = %self.name, "the assets with what the machine gained are kept");
+            self.name = name;
+            self.file = file;
+            self.gained = false;
+        }
+        Ok((self.name.clone(), self.file.clone()))
     }
 
     pub fn gain(&mut self, file: &Path, at: &Within) -> Result<(), Ungained> {
@@ -172,6 +218,7 @@ impl Shown {
         let added = self.image.add(&*self.mapping, at.as_path(), &addition);
         match added {
             Ok(()) => {
+                self.gained = true;
                 tracing::info!(at = %at.0.display(), bytes, "the machine's assets gained a file");
                 Ok(())
             }

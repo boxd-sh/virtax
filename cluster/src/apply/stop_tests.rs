@@ -108,13 +108,6 @@ fn disk(state: &mut proto::State, id: &str) {
     ));
 }
 
-fn refused(outcome: Outcome) -> Refusal {
-    match outcome {
-        Outcome::Done(answer) => panic!("done: {answer:?}"),
-        Outcome::Refused(refusal) => refusal,
-    }
-}
-
 #[test]
 fn a_stop_that_is_not_forced_carries_how_long_the_machine_is_given() {
     let mut state = cluster();
@@ -143,6 +136,40 @@ fn a_stop_that_is_not_forced_carries_how_long_the_machine_is_given() {
     transition(&mut state, "m2", Phase::Running);
     let forced: proto::Wanted = done(apply(&mut state, stop("m2", true, 30)));
     assert_eq!(forced.gently, None);
-    let twice = refused(apply(&mut state, stop("m2", false, 10)));
-    assert_eq!(twice.detail_type, "virtax.machine.WrongPhase");
+    done::<proto::Wanted>(apply(&mut state, stop("m2", false, 10)));
+    assert_eq!(
+        state.machines[0].gently, None,
+        "a gentle stop never slows a forced one under way"
+    );
+}
+
+#[test]
+fn a_second_stop_is_taken_and_a_forced_one_ends_a_gentle_one_at_once() {
+    let mut state = cluster();
+    disk(&mut state, "d1");
+    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    transition(&mut state, "m1", Phase::Running);
+    let stop = |force: bool, grace: u64| {
+        change(Change::StopMachine(proto::StopMachine {
+            machine: String::from("m1"),
+            force,
+            grace,
+        }))
+    };
+    done::<proto::Wanted>(apply(&mut state, stop(false, 30)));
+    done::<proto::Wanted>(apply(&mut state, stop(false, 60)));
+    assert_eq!(
+        state.machines[0].gently,
+        Some(30),
+        "the shorter grace stands"
+    );
+    done::<proto::Wanted>(apply(&mut state, stop(true, 0)));
+    assert_eq!(state.machines[0].gently, None);
+    transition(&mut state, "m1", Phase::Stopped);
+    done::<proto::Wanted>(apply(&mut state, stop(false, 10)));
+    assert_eq!(
+        state.machines[0].wanted(),
+        Phase::Stopped,
+        "a stop of a stopped machine changes nothing"
+    );
 }

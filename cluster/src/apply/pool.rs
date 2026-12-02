@@ -22,6 +22,7 @@ pub fn has_segments(state: &proto::State, layer: &proto::StoredLayerName) -> boo
 pub fn point_known(state: &proto::State, point: &str) -> bool {
     state.points.iter().any(|known| known.id == point)
         || state.taken.iter().any(|taken| taken.point == point)
+        || state.carried.values().any(|hidden| hidden == point)
 }
 
 fn referenced(state: &proto::State, layer: &proto::StoredLayerName) -> bool {
@@ -123,6 +124,7 @@ impl Referenced {
             .iter()
             .map(|point| point.id.clone())
             .chain(state.taken.iter().map(|taken| taken.point.clone()))
+            .chain(state.carried.values().cloned())
             .collect();
         Self {
             disks,

@@ -192,8 +192,8 @@ function environmentOf(inside: W | undefined): Environment {
   };
 }
 
-const movingEvery = 500;
-const restartEvery = 250;
+/** How often a wait reads the machine although no event about it came, in case its stream of events is lost. */
+const guardEvery = 3_000;
 
 function pause(ms: number, signal: AbortSignal | undefined): Promise<boolean> {
   return new Promise((resolve) => {
@@ -406,7 +406,7 @@ export class Machines$ implements Machines {
 
   async *watch(machine: Ref<Machine>, options: Cancel = {}): AsyncIterable<Machine> {
     const id = ref(machine);
-    const events = this.wire.stream("Cluster", "Events", { machine: inward("machine", id), follow: true }, options);
+    const events = await this.wire.follow("Cluster", "Events", { machine: inward("machine", id), follow: true }, options);
     yield await this.get(id);
     for await (const event of events) {
       if (event["what"] === "machine_removed" || (event["what"] === "changed" && event["changed"]?.["gone"])) return;
@@ -445,11 +445,64 @@ export class Machines$ implements Machines {
 
   async restart(machine: Ref<Machine>, options: { force?: boolean; grace?: Seconds } = {}): Promise<Wanted> {
     const id = ref(machine);
-    await this.stop(id, options);
-    while (phaseOut((await this.wire.unary("Machine", "Get", { machine: inward("machine", id) }))["phase"]) !== "stopped") {
-      await pause(restartEvery, undefined);
-    }
+    await this.#until(id, () => this.stop(id, options), (now) => (phaseOut(now["phase"]) === "stopped" ? true : undefined));
     return this.start(id);
+  }
+
+  /**
+   * Runs `act`, then waits until `check` answers for the machine. The cluster's events about the machine are followed
+   * from before `act`, and the machine is read again whenever one arrives, so the wait ends as soon as the cluster has
+   * agreed; it is also read every few seconds, and the events followed again from where they stopped, in case they are lost.
+   */
+  async #until<T>(id: MachineId, act: () => Promise<unknown>, check: (placed: W) => T | undefined, signal?: AbortSignal): Promise<T> {
+    const machine = inward("machine", id);
+    const ending = new AbortController();
+    const end = () => ending.abort(signal?.reason);
+    signal?.addEventListener("abort", end, { once: true });
+    let last: number | undefined;
+    const follow = async (): Promise<AsyncIterator<W> | undefined> => {
+      try {
+        const request: W = { follow: true, machine, ...(last !== undefined ? { after: last } : {}) };
+        return (await this.wire.follow("Cluster", "Events", request, { signal: ending.signal }))[Symbol.asyncIterator]();
+      } catch (error) {
+        if (ending.signal.aborted) throw error;
+        return undefined;
+      }
+    };
+    const read = async (): Promise<T | undefined> => check(await this.wire.unary("Machine", "Get", { machine }, { signal: ending.signal }));
+    try {
+      let events = await follow();
+      await act();
+      let done = await read();
+      let pending: Promise<IteratorResult<W>> | undefined;
+      while (done === undefined) {
+        if (events === undefined) {
+          if (!(await pause(guardEvery, ending.signal))) throw ending.signal.reason;
+          events = await follow();
+          done = await read();
+          continue;
+        }
+        pending ??= events.next();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const guard = new Promise<"guard">((resolve) => (timer = setTimeout(() => resolve("guard"), guardEvery)));
+        const got = await Promise.race([pending.then((next) => ({ next }), (error: unknown) => ({ error })), guard]);
+        clearTimeout(timer);
+        if (got !== "guard") {
+          pending = undefined;
+          if ("error" in got || got.next.done) {
+            if (ending.signal.aborted) throw ending.signal.reason;
+            events = await follow();
+          } else if (got.next.value["at"] !== undefined) {
+            last = Number(got.next.value["at"]);
+          }
+        }
+        done = await read();
+      }
+      return done;
+    } finally {
+      signal?.removeEventListener("abort", end);
+      ending.abort();
+    }
   }
 
   pause(machine: Ref<Machine>): Promise<Wanted> {
@@ -479,19 +532,19 @@ export class Machines$ implements Machines {
 
   async *moving(machine: Ref<Machine>, options: Cancel = {}): AsyncIterable<MoveProgress> {
     const id = ref(machine);
-    const placed = (): Promise<W> => this.wire.unary("Machine", "Get", { machine: inward("machine", id) }, options);
-    const first = await placed();
+    const first = await this.wire.unary("Machine", "Get", { machine: inward("machine", id) }, options);
     const to: string | undefined = first["moving"] || undefined;
     if (to === undefined) return;
     const from: string = first["on"] ?? "";
     yield { machine: id, from, to, step: "preparing" };
-    for (;;) {
-      if (!(await pause(movingEvery, options.signal))) return;
-      const now = await placed();
-      if (now["moving"]) continue;
-      yield { machine: id, from, to, step: now["on"] === to ? "done" : "failed" };
-      return;
+    let step: "done" | "failed";
+    try {
+      step = await this.#until(id, async () => {}, (now) => (now["moving"] ? undefined : now["on"] === to ? "done" : "failed"), options.signal);
+    } catch (error) {
+      if (options.signal?.aborted) return;
+      throw error;
     }
+    yield { machine: id, from, to, step };
   }
 
   async addDevice(machine: Ref<Machine>, device: Device): Promise<Machine> {

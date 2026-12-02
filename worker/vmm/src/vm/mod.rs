@@ -102,6 +102,7 @@ pub struct Vm {
     memory: Option<(usize, Arc<Plugged>)>,
     told: tokio::sync::watch::Receiver<u64>,
     given: Arc<virtio::balloon::Given>,
+    kernel: bool,
 }
 
 const BAR: u64 = 0x8000;
@@ -668,6 +669,7 @@ impl Vm {
             memory,
             told,
             given,
+            kernel: matches!(fittings.boot, crate::fitting::Boot::Kernel { .. }),
         })
     }
 
@@ -774,7 +776,19 @@ impl Vm {
 
     pub fn resume(&self) {
         lock(&self.root).thaw();
+        if self.kernel
+            && let Err(error) = self.tell_resumed()
+        {
+            tracing::warn!("the machine is resumed without its clock put right: {error:#}");
+        }
         self.processors.resume();
+    }
+
+    fn tell_resumed(&self) -> anyhow::Result<()> {
+        if comeback::resumed(&self.maker.guest)? {
+            arch::tell_module(&self.vm).context("cannot tell the machine it was resumed")?;
+        }
+        Ok(())
     }
 
     pub fn save(&self) -> anyhow::Result<saved::State> {
@@ -818,6 +832,7 @@ impl Vm {
                 pci_address,
             }),
             devices,
+            assets: String::new(),
         })
     }
 

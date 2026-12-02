@@ -76,6 +76,7 @@ async fn brings_a_machine_up_and_follows_its_console() {
             }],
         }),
         fittings: Some(Fittings {
+            seen: None,
             boot: Some(fittings::Boot::Kernel(KernelBoot {
                 kernel: wanted("VIRTAX_TRY_KERNEL"),
                 command_line,

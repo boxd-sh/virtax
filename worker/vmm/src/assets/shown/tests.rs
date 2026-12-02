@@ -65,8 +65,8 @@ impl Made {
         path
     }
 
-    fn image(&self) -> PathBuf {
-        self.assets.image(self.cache.path()).expect("made")
+    fn image(&self) -> Vec<u8> {
+        crate::assets::seen::plain(&self.assets.image(self.cache.path()).expect("made"))
     }
 }
 
@@ -79,7 +79,7 @@ fn a_gained_file_is_seen_in_that_machines_mapping_only() {
     let made = made();
     let mut first = made.assets.shown(made.cache.path()).expect("shown");
     let second = made.assets.shown(made.cache.path()).expect("shown");
-    let cached = fs::read(made.image()).expect("read");
+    let cached = made.image();
     let library = b"a newer library\n".repeat(1000);
     first
         .gain(&made.file("library", &library), &at("init/0123abcd"))
@@ -100,7 +100,7 @@ fn a_gained_file_is_seen_in_that_machines_mapping_only() {
     let theirs = seen(&second.mapping());
     assert_eq!(theirs, cached);
     assert_eq!(extracted(&theirs, Path::new("init/0123abcd")), None);
-    assert_eq!(fs::read(made.image()).expect("read"), cached);
+    assert_eq!(made.image(), cached);
 }
 
 #[test]
@@ -413,4 +413,25 @@ fn only_a_path_inside_the_assets_is_a_place() {
     ] {
         assert!(bad.parse::<Within>().is_err(), "{bad:?}");
     }
+}
+
+#[test]
+fn assets_opened_again_from_their_file_gain_as_the_made_ones_do() {
+    let made = made();
+    let mut shown = made.assets.shown(made.cache.path()).expect("shown");
+    let (name, file) = shown.seen(made.cache.path()).expect("seen");
+    let mut again = Shown::open_as(&file, &name).expect("opened again");
+    let library = b"a library gained after a carry-on\n".repeat(300);
+    let file = made.file("library", &library);
+    again.gain(&file, &at("init/4567ef01")).expect("gained");
+    shown.gain(&file, &at("init/4567ef01")).expect("gained");
+    let carried = seen(&again.mapping());
+    assert_eq!(
+        extracted(&carried, Path::new("init/4567ef01")),
+        Some(library)
+    );
+    assert!(
+        carried == seen(&shown.mapping()),
+        "the same gain makes the same bytes"
+    );
 }

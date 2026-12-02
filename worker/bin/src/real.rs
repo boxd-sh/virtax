@@ -1626,7 +1626,6 @@ mod tests {
         for change in 0..CHANGES {
             agreed.segments[change].at += 1 << 40;
             let state = Arc::new(agreed.clone());
-            let looked = std::time::Instant::now();
             for _ in 0..MACHINES {
                 let view = shared_view(&made, Arc::clone(&state), |state| {
                     builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1634,17 +1633,12 @@ mod tests {
                 });
                 assert_eq!(view.machines.len(), MACHINES);
             }
-            let pass = looked.elapsed();
-            assert!(
-                pass < one_build * 3 / 2 + Duration::from_millis(2),
-                "{MACHINES} machines looking at change {change} took {pass:?}, one build takes {one_build:?}"
+            assert_eq!(
+                builds.load(std::sync::atomic::Ordering::SeqCst),
+                change + 1,
+                "{MACHINES} machines looking at change {change} share one view of it"
             );
         }
-        assert_eq!(
-            builds.load(std::sync::atomic::Ordering::SeqCst),
-            CHANGES,
-            "one view for each change"
-        );
         println!(
             "virtax-try: {CHANGES} changes, {MACHINES} machines looking at each: {:?} a change; one build of the view {one_build:?}",
             started.elapsed() / CHANGES as u32

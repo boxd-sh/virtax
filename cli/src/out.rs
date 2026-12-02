@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::failure::Failure;
+use crate::json::Json;
 use crate::shown;
 
 const BOLD: &str = "\x1b[1m";
@@ -197,9 +198,9 @@ impl Out {
         self.stderr.styled
     }
 
-    pub fn answer(&self, json: Value, view: View) {
+    pub fn answer(&self, json: impl Into<Json>, view: View) {
         let text = if self.json {
-            let mut text = serde_json::to_string_pretty(&json).unwrap_or_default();
+            let mut text = serde_json::to_string_pretty(&json.into().value()).unwrap_or_default();
             text.push('\n');
             text
         } else {
@@ -208,9 +209,9 @@ impl Out {
         write_out(text.as_bytes());
     }
 
-    pub fn item(&self, json: Value, view: View) {
+    pub fn item(&self, json: impl Into<Json>, view: View) {
         let text = if self.json {
-            let mut text = serde_json::to_string(&json).unwrap_or_default();
+            let mut text = serde_json::to_string(&json.into().value()).unwrap_or_default();
             text.push('\n');
             text
         } else {

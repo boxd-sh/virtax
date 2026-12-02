@@ -9,6 +9,8 @@ use virtax_cluster::proto::{Doing, LastCalledOff, Placed, Wanted, placed};
 use virtax_machine::proto::{self as model, Phase as ProtoPhase, device, egress};
 
 use crate::Ran;
+use crate::arrive;
+use crate::cluster::interruptible;
 use crate::completion::{self, Thing};
 use crate::cx::Cx;
 use crate::failure::Failure;
@@ -35,19 +37,19 @@ pub enum Machine {
     #[command(about = "Remove a stopped or hibernated machine; its disks stay")]
     Remove(Id),
     #[command(about = "Start a stopped machine")]
-    Start(Id),
+    Start(Lifecycled),
     #[command(about = "Stop a machine: it loses its memory and keeps its disks")]
     Stop(Stop),
     #[command(about = "Pause a running machine, keeping its memory")]
-    Pause(Id),
+    Pause(Lifecycled),
     #[command(about = "Resume a paused machine")]
-    Resume(Id),
+    Resume(Lifecycled),
     #[command(
         about = "Hibernate a running or paused machine: its memory is put away and it stops using a worker"
     )]
-    Hibernate(Id),
+    Hibernate(Lifecycled),
     #[command(about = "Wake a hibernated machine where it left off")]
-    Wake(Id),
+    Wake(Lifecycled),
     #[command(about = "Capture a point: the machine's memory and disks at one instant")]
     Capture(Capture),
     #[command(about = "Move a running machine to another worker without stopping it")]
@@ -306,6 +308,7 @@ fn called_off(off: &LastCalledOff) -> String {
     let doing = match off.doing() {
         Doing::Move => "move",
         Doing::Hibernation => "hibernation",
+        Doing::Start => "start",
     };
     let at = crate::cluster::moment(off.at.as_ref()).map_or_else(String::new, shown::when);
     format!("{doing}, {at}: {}", off.why)
@@ -481,6 +484,8 @@ pub struct Create {
     pub services: Services,
     #[command(flatten)]
     pub describe: Describe,
+    #[command(flatten)]
+    pub waits: Waits,
 }
 
 impl Create {
@@ -494,14 +499,25 @@ impl Create {
             devices: self.making.devices()?,
             on: self.making.on.clone(),
         };
-        let made = cx
-            .control()
-            .await?
-            .machine
-            .create(request)
-            .await?
-            .into_inner();
-        placed_answer(cx, &made, machine_item(&made))
+        let out = cx.out;
+        let control = cx.control().await?;
+        let following = match self.waits.wait {
+            true => Some(arrive::follow_all(control).await?),
+            false => None,
+        };
+        let made = control.machine.create(request).await?.into_inner();
+        let Some(following) = following else {
+            return placed_answer(cx, &made, machine_item(&made));
+        };
+        let saying = format!("Creating machine {}", made.id);
+        let until = arrive::Until::Phase(ProtoPhase::Running);
+        match interruptible(following.of(&made.id).until(control, out, &saying, until)).await {
+            Some(arrived) => {
+                let running = arrived?.0;
+                placed_answer(cx, &running, machine_item(&running))
+            }
+            None => Ok(INTERRUPTED),
+        }
     }
 }
 
@@ -650,9 +666,28 @@ fn wanted_answer(cx: &Cx, doing: &str, wanted: &Wanted) -> Ran {
     Ok(0)
 }
 
-async fn lifecycle(lifecycle: Lifecycle, id: Id, cx: &mut Cx) -> Ran {
+#[derive(Args)]
+pub struct Waits {
+    #[arg(long, help = "wait until it is done")]
+    pub wait: bool,
+}
+
+#[derive(Args)]
+pub struct Lifecycled {
+    #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
+    pub machine: String,
+    #[command(flatten)]
+    pub waits: Waits,
+}
+
+async fn lifecycle(lifecycle: Lifecycle, id: Lifecycled, cx: &mut Cx) -> Ran {
     let machine = id.machine;
-    let client = &mut cx.control().await?.machine;
+    let control = cx.control().await?;
+    let following = match id.waits.wait {
+        true => Some(arrive::follow(control, &machine).await?),
+        false => None,
+    };
+    let client = &mut control.machine;
     let (doing, wanted) = match lifecycle {
         Lifecycle::Start => (
             "Starting",
@@ -669,7 +704,26 @@ async fn lifecycle(lifecycle: Lifecycle, id: Id, cx: &mut Cx) -> Ran {
         ),
         Lifecycle::Wake => ("Waking", client.wake(api::WakeRequest { machine }).await),
     };
-    wanted_answer(cx, doing, &wanted?.into_inner())
+    let wanted = wanted?.into_inner();
+    match following {
+        Some(following) => waited(cx, following, doing, &wanted).await,
+        None => wanted_answer(cx, doing, &wanted),
+    }
+}
+
+async fn waited(cx: &mut Cx, following: arrive::Following, doing: &str, wanted: &Wanted) -> Ran {
+    let out = cx.out;
+    let control = cx.control().await?;
+    let saying = format!("{doing} machine {}", wanted.machine);
+    let until = arrive::Until::Phase(wanted.wanted());
+    match interruptible(following.until(control, out, &saying, until)).await {
+        Some(arrived) => {
+            let arrived = arrived?;
+            out.answer(arrived.json(), arrived.phase_view());
+            Ok(0)
+        }
+        None => Ok(INTERRUPTED),
+    }
 }
 
 #[derive(Args)]
@@ -684,23 +738,27 @@ pub struct Stop {
         help = "how long it has to shut down before it is ended; 10s unless given"
     )]
     pub grace: Option<u64>,
+    #[command(flatten)]
+    pub waits: Waits,
 }
 
 impl Stop {
     async fn run(self, cx: &mut Cx) -> Ran {
+        let control = cx.control().await?;
+        let following = match self.waits.wait {
+            true => Some(arrive::follow(control, &self.machine).await?),
+            false => None,
+        };
         let request = api::StopRequest {
             machine: self.machine,
             force: self.force.then_some(true),
             grace: self.grace,
         };
-        let wanted = cx
-            .control()
-            .await?
-            .machine
-            .stop(request)
-            .await?
-            .into_inner();
-        wanted_answer(cx, "Stopping", &wanted)
+        let wanted = control.machine.stop(request).await?.into_inner();
+        match following {
+            Some(following) => waited(cx, following, "Stopping", &wanted).await,
+            None => wanted_answer(cx, "Stopping", &wanted),
+        }
     }
 }
 
@@ -741,23 +799,36 @@ pub struct Move {
         add = completion::thing(Thing::Node)
     )]
     pub to: Option<String>,
+    #[command(flatten)]
+    pub waits: Waits,
 }
 
 impl Move {
     async fn run(self, cx: &mut Cx) -> Ran {
+        let out = cx.out;
+        let control = cx.control().await?;
+        let following = match self.waits.wait {
+            true => Some(arrive::follow(control, &self.machine).await?),
+            false => None,
+        };
         let request = api::MoveRequest {
             machine: self.machine,
             to: self.to,
         };
-        let machine = cx
-            .control()
-            .await?
-            .machine
-            .r#move(request)
-            .await?
-            .into_inner();
-        let view = View::Text(format!("The machine {} is moving.", machine.id));
-        placed_answer(cx, &machine, view)
+        let machine = control.machine.r#move(request).await?.into_inner();
+        let Some(following) = following else {
+            let view = View::Text(format!("The machine {} is moving.", machine.id));
+            return placed_answer(cx, &machine, view);
+        };
+        let saying = format!("Moving machine {}", machine.id);
+        match interruptible(following.until(control, out, &saying, arrive::Until::Moved)).await {
+            Some(arrived) => {
+                let arrived = arrived?;
+                out.answer(arrived.json(), arrived.on_view());
+                Ok(0)
+            }
+            None => Ok(INTERRUPTED),
+        }
     }
 }
 

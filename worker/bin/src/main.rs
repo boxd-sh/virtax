@@ -719,6 +719,7 @@ async fn serve<C: cluster::Cluster>(
         },
     })?
     .with_guests(guests)
+    .with_longest(usize::try_from(own.longest())?)
     .with_library(
         flags
             .assets

@@ -3,7 +3,7 @@ use virtax_machine::VolumeName;
 
 use crate::engine::{
     AnyLayer, Chain, LayerName, LocalLayer, NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName,
-    PointId, PoolFull, PoolName, Segment, Told, Use, Volume,
+    PointId, PoolFull, PoolName, SeenFile, Segment, Told, Use, Volume,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -215,6 +215,20 @@ pub fn state_answer(
     }
 }
 
+pub fn seen_out(seen: &SeenFile) -> crate::Seen {
+    crate::Seen {
+        assets: seen.assets.clone(),
+        file: seen.file.display().to_string(),
+    }
+}
+
+pub fn seen_in(seen: crate::Seen) -> SeenFile {
+    SeenFile {
+        assets: seen.assets,
+        file: seen.file.into(),
+    }
+}
+
 pub fn told(told: &Told) -> crate::Told {
     crate::Told {
         told: Some(match told {
@@ -224,10 +238,13 @@ pub fn told(told: &Told) -> crate::Told {
             Told::Kept(point) => crate::told::Told::Kept(crate::TellKept {
                 point: point.as_str().to_owned(),
             }),
-            Told::Fetched { point, state } => crate::told::Told::Fetched(crate::TellFetched {
-                point: point.as_str().to_owned(),
-                state: state.clone(),
-            }),
+            Told::Fetched { point, state, seen } => {
+                crate::told::Told::Fetched(crate::TellFetched {
+                    point: point.as_str().to_owned(),
+                    state: state.clone(),
+                    seen: seen.as_ref().map(seen_out),
+                })
+            }
             Told::Dropped(volume) => crate::told::Told::Dropped(crate::TellDropped {
                 volume: volume.as_str().to_owned(),
             }),
@@ -274,13 +291,26 @@ pub fn told(told: &Told) -> crate::Told {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Order {
     Warm(VolumeName),
-    Freeze { volume: VolumeName, live: LayerName },
+    Freeze {
+        volume: VolumeName,
+        live: LayerName,
+    },
     Save(MemoryLayerName),
     Bring(Vec<MemoryLayerName>),
-    Keep { point: PointId, state: Vec<u8> },
-    Fetch(PointId),
+    Keep {
+        point: PointId,
+        state: Vec<u8>,
+        seen: Option<SeenFile>,
+    },
+    Fetch {
+        point: PointId,
+        seen: bool,
+    },
     Drop(VolumeName),
-    Grow { volume: VolumeName, size: u64 },
+    Grow {
+        volume: VolumeName,
+        size: u64,
+    },
     Forget(Vec<LocalLayer>),
     Local,
 }
@@ -302,8 +332,12 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
         Some(crate::ordered::Order::Keep(keep)) => Ok(Order::Keep {
             point: point_id(keep.point)?,
             state: keep.state,
+            seen: keep.seen.map(seen_in),
         }),
-        Some(crate::ordered::Order::Fetch(fetch)) => point_id(fetch.point).map(Order::Fetch),
+        Some(crate::ordered::Order::Fetch(fetch)) => Ok(Order::Fetch {
+            point: point_id(fetch.point)?,
+            seen: fetch.seen,
+        }),
         Some(crate::ordered::Order::Drop(drop)) => volume_name(drop.volume).map(Order::Drop),
         Some(crate::ordered::Order::Forget(forget)) => forget
             .layers

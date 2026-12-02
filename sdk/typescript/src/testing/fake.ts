@@ -147,6 +147,7 @@ export async function fake(handlers: Handlers, at: { address?: string; port?: nu
         implementation[method] = async (call: any) => {
           record(call, call.request);
           if (!handler) return call.emit("error", unimplemented(name));
+          if (shape.responseStream && !shape.requestStream) call.sendMetadata(new grpc.Metadata());
           try {
             await handler(call);
             if (!call.writableEnded) call.end();

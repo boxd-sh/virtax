@@ -239,6 +239,7 @@ message LastCalledOff {
 enum Doing {
   DOING_MOVE = 0;
   DOING_HIBERNATION = 1;
+  DOING_START = 2;
 }
 
 // The last move or hibernation of a machine that was called off, and why;

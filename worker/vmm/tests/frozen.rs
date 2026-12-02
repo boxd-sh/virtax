@@ -224,6 +224,7 @@ fn take(
                 .collect(),
         }),
         fittings: Some(Fittings {
+            seen: None,
             boot: Some(fittings::Boot::Kernel(KernelBoot {
                 kernel: kernel.to_owned(),
                 command_line,

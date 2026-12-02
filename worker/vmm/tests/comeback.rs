@@ -105,6 +105,7 @@ fn start(
     storage: &Storage,
     out: mpsc::UnboundedSender<Vec<u8>>,
     state: Option<&virtax_vmm::proto::saved::State>,
+    paused: bool,
 ) -> Vm {
     let (endings, _ended) = mpsc::unbounded_channel::<Ending>();
     let setup = Setup {
@@ -120,7 +121,122 @@ fn start(
         Some(state) => Beginning::Carry(state),
         None => Beginning::Boot,
     };
-    Vm::start(setup, beginning).expect("the machine starts")
+    match paused {
+        true => Vm::start_paused(setup, beginning),
+        false => Vm::start(setup, beginning),
+    }
+    .expect("the machine starts")
+}
+
+struct Try {
+    _directory: tempfile::TempDir,
+    machine: Machine,
+    fittings: Fittings,
+    storage: Storage,
+    backing: Backing,
+}
+
+impl Try {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().expect("a directory is made");
+        let disk = directory.path().join("boot.ext4");
+        std::fs::copy(wanted("VIRTAX_TRY_ROOT"), &disk).expect("the root is copied");
+        let size = 512 << 20;
+        let boot = BlockName::from("boot");
+        let machine = Machine {
+            id: MachineId::from("virtax-try-comeback"),
+            cpus: 2,
+            memory: Bytes(size),
+            most: Most {
+                cpus: 2,
+                memory: Bytes(size),
+            },
+            blocks: Blocks {
+                first: Block {
+                    name: boot.clone(),
+                    volume: VolumeName::from("virtax-try-comeback"),
+                },
+                rest: Vec::new(),
+            },
+            boot: Boot {
+                by: By::Kernel,
+                block: boot.clone(),
+            },
+            nets: Vec::new(),
+        };
+        let fittings = Fittings {
+            boot: fitting::Boot::Kernel {
+                kernel: wanted("VIRTAX_TRY_KERNEL").into(),
+                command_line: "console=ttyS0 root=/dev/vda rw init=/init panic=-1".into(),
+                initramfs: None,
+            },
+            taps: Default::default(),
+            memory: None,
+            files: [(boot, disk.display().to_string().into())].into(),
+            state: None,
+            seen: None,
+            assets: None,
+        };
+        let storage = Storage::new(
+            &directory.path().join("no-storage.sock"),
+            tokio::runtime::Handle::current(),
+        );
+        let backing = Backing::File(Arc::new(memory::plain(size).expect("memory is made")));
+        Self {
+            _directory: directory,
+            machine,
+            fittings,
+            storage,
+            backing,
+        }
+    }
+
+    async fn start(
+        &self,
+        state: Option<virtax_vmm::proto::saved::State>,
+        paused: bool,
+    ) -> (Vm, Console) {
+        let (console, out) = Console::open();
+        let (machine, fittings, backing, storage) = (
+            self.machine.clone(),
+            self.fittings.clone(),
+            self.backing.clone(),
+            self.storage.clone(),
+        );
+        let vm = tokio::task::spawn_blocking(move || {
+            start(
+                &machine,
+                &fittings,
+                &backing,
+                &storage,
+                out,
+                state.as_ref(),
+                paused,
+            )
+        })
+        .await
+        .expect("the machine's start is not cancelled");
+        (vm, console)
+    }
+}
+
+async fn loaded(vm: &Vm, console: &mut Console) {
+    console.wait(UP).await;
+    let loaded = console
+        .run(
+            vm,
+            "insmod /virtax_guest.ko && cat /sys/kernel/virtax/restored",
+            "loaded",
+        )
+        .await;
+    println!("\nvirtax-try: the guest module is loaded: {loaded}");
+}
+
+fn saved(vm: &Vm) -> virtax_vmm::proto::saved::State {
+    virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
+        &vm.save().expect("the machine is saved"),
+    ))
+    .expect("the state comes back as it was saved")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -128,95 +244,23 @@ fn start(
 async fn a_machine_carried_on_is_told_and_puts_its_clock_and_randomness_right() {
     virtax_program::logs();
     let asleep = Duration::from_secs(wanted("VIRTAX_TRY_ASLEEP").parse().unwrap());
-    let directory = tempfile::tempdir().unwrap();
-    let disk = directory.path().join("boot.ext4");
-    std::fs::copy(wanted("VIRTAX_TRY_ROOT"), &disk).unwrap();
-    let size = 512 << 20;
-    let boot = BlockName::from("boot");
-    let machine = Machine {
-        id: MachineId::from("virtax-try-comeback"),
-        cpus: 2,
-        memory: Bytes(size),
-        most: Most {
-            cpus: 2,
-            memory: Bytes(size),
-        },
-        blocks: Blocks {
-            first: Block {
-                name: boot.clone(),
-                volume: VolumeName::from("virtax-try-comeback"),
-            },
-            rest: Vec::new(),
-        },
-        boot: Boot {
-            by: By::Kernel,
-            block: boot.clone(),
-        },
-        nets: Vec::new(),
-    };
-    let fittings = Fittings {
-        boot: fitting::Boot::Kernel {
-            kernel: wanted("VIRTAX_TRY_KERNEL").into(),
-            command_line: "console=ttyS0 root=/dev/vda rw init=/init panic=-1".into(),
-            initramfs: None,
-        },
-        taps: Default::default(),
-        memory: None,
-        files: [(boot, disk.display().to_string().into())].into(),
-        state: None,
-        assets: None,
-    };
-    let storage = Storage::new(
-        &directory.path().join("no-storage.sock"),
-        tokio::runtime::Handle::current(),
-    );
-    let backing = Backing::File(Arc::new(memory::plain(size).unwrap()));
-
-    let (mut console, out) = Console::open();
-    let vm = {
-        let (machine, fittings, backing, storage) = (
-            machine.clone(),
-            fittings.clone(),
-            backing.clone(),
-            storage.clone(),
-        );
-        tokio::task::spawn_blocking(move || {
-            start(&machine, &fittings, &backing, &storage, out, None)
-        })
-        .await
-        .unwrap()
-    };
-    console.wait(UP).await;
-    let loaded = console
-        .run(
-            &vm,
-            "insmod /virtax_guest.ko && cat /sys/kernel/virtax/restored",
-            "loaded",
-        )
-        .await;
-    println!("\nvirtax-try: the guest module is loaded: {loaded}");
+    let machine = Try::new();
+    let (vm, mut console) = machine.start(None, false).await;
+    loaded(&vm, &mut console).await;
     let generation = "od -An -tx1 -j $((0xd1000)) -N16 /dev/mem | tr -d ' \\n'";
     let first = console.run(&vm, generation, "generation").await;
     let before = seconds(&console.run(&vm, "date +%s", "before").await);
 
     vm.pause();
-    let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
-        &vm.save().expect("the machine is saved"),
-    ))
-    .unwrap();
+    let state = saved(&vm);
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
     println!(
         "\nvirtax-try: the machine is saved at {before} and gone; carrying it on in {asleep:?}"
     );
     tokio::time::sleep(asleep).await;
 
-    let (mut console, out) = Console::open();
     let host = host_seconds();
-    let vm = tokio::task::spawn_blocking(move || {
-        start(&machine, &fittings, &backing, &storage, out, Some(&state))
-    })
-    .await
-    .unwrap();
+    let (vm, mut console) = machine.start(Some(state), false).await;
     let told = console.wait(TOLD).await;
     println!("\nvirtax-try: init was told: {told}");
     let after = seconds(&console.run(&vm, "date +%s", "after").await);
@@ -249,5 +293,108 @@ async fn a_machine_carried_on_is_told_and_puts_its_clock_and_randomness_right() 
         logged.contains("crng reseeded due to virtual machine fork"),
         "{logged}"
     );
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+}
+
+async fn dmesg(vm: &Vm, console: &mut Console) -> String {
+    let logged = console
+        .run(
+            vm,
+            "dmesg | grep -E 'virtax_guest|virtual machine fork|NMI' | tr '\\n' '|'",
+            "logged",
+        )
+        .await;
+    println!("virtax-try: the kernel logged {logged}");
+    logged
+}
+
+fn told(console: &Console) -> usize {
+    console
+        .seen
+        .lock()
+        .expect("the lock is not poisoned")
+        .matches(TOLD)
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine with the guest module: needs root, KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT and VIRTAX_TRY_ASLEEP"]
+async fn a_machine_resumed_after_a_pause_has_the_host_s_clock_and_nothing_more() {
+    virtax_program::logs();
+    let asleep = Duration::from_secs(wanted("VIRTAX_TRY_ASLEEP").parse().unwrap());
+    let machine = Try::new();
+    let (vm, mut console) = machine.start(None, false).await;
+    loaded(&vm, &mut console).await;
+    let generation = "od -An -tx1 -j $((0xd1000)) -N16 /dev/mem | tr -d ' \\n'";
+    let first = console.run(&vm, generation, "generation").await;
+    let before = seconds(&console.run(&vm, "date +%s", "before").await);
+
+    vm.pause();
+    println!("\nvirtax-try: paused at {before}; resuming in {asleep:?}");
+    tokio::time::sleep(asleep).await;
+    let host = host_seconds();
+    vm.resume();
+    let after = seconds(&console.run(&vm, "date +%s", "after").await);
+    println!("virtax-try: the clock was {before} before, {after} after, the host's {host}");
+    assert!(
+        after >= host && after <= host + 2,
+        "the clock is not the host's"
+    );
+    let second = console.run(&vm, generation, "generation").await;
+    assert_eq!(
+        first.split_whitespace().nth(2),
+        second.split_whitespace().nth(2),
+        "a resume changed the generation"
+    );
+    let restored = console
+        .run(&vm, "cat /sys/kernel/virtax/restored", "restored")
+        .await;
+    assert!(restored.ends_with("0 booted"), "{restored}");
+    let logged = dmesg(&vm, &mut console).await;
+    assert!(logged.contains("resumed 1: clock set"), "{logged}");
+    assert!(!logged.contains("random bytes given"), "{logged}");
+    assert!(!logged.contains("virtual machine fork"), "{logged}");
+    assert!(
+        !logged.contains("NMI received for unknown reason"),
+        "{logged}"
+    );
+    assert_eq!(told(&console), 0, "init was told of a resume");
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine with the guest module: needs root, KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT and VIRTAX_TRY_ASLEEP"]
+async fn a_machine_carried_on_paused_and_resumed_is_told_once_with_the_host_s_clock() {
+    virtax_program::logs();
+    let asleep = Duration::from_secs(wanted("VIRTAX_TRY_ASLEEP").parse().unwrap());
+    let machine = Try::new();
+    let (vm, mut console) = machine.start(None, false).await;
+    loaded(&vm, &mut console).await;
+    let before = seconds(&console.run(&vm, "date +%s", "before").await);
+    vm.pause();
+    let state = saved(&vm);
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+
+    let (vm, mut console) = machine.start(Some(state), true).await;
+    println!("\nvirtax-try: carried on paused at {before}; resuming in {asleep:?}");
+    tokio::time::sleep(asleep).await;
+    let host = host_seconds();
+    vm.resume();
+    let told_line = console.wait(TOLD).await;
+    println!("\nvirtax-try: init was told: {told_line}");
+    let after = seconds(&console.run(&vm, "date +%s", "after").await);
+    println!("virtax-try: the clock was {before} before, {after} after, the host's {host}");
+    assert!(
+        after >= host && after <= host + 2,
+        "the clock is not the host's"
+    );
+    let logged = dmesg(&vm, &mut console).await;
+    assert!(logged.contains("carried 1: clock set"), "{logged}");
+    assert!(!logged.contains("resumed 1:"), "{logged}");
+    assert!(
+        !logged.contains("NMI received for unknown reason"),
+        "{logged}"
+    );
+    assert_eq!(told(&console), 1, "init was told other than once");
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
 }

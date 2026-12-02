@@ -15,6 +15,7 @@ pub const Failure = enum(u32) {
     layer_in_use = 6,
     region_in_use = 7,
     layer_incomplete = 8,
+    not_together = 9,
 };
 
 pub const Is = enum(u32) {
@@ -78,6 +79,15 @@ pub const Freeze = extern struct {
     failure: Failure,
     reserved: u32,
     own: Name,
+    region: Region,
+};
+
+pub const Merge = extern struct {
+    failure: Failure,
+    count: u32,
+    layers: [most_layers]Name,
+    as: Name,
+    missing: Name,
     region: Region,
 };
 
@@ -178,6 +188,7 @@ pub const control = struct {
     pub const forget = readWrite(10, Forget);
     pub const put_away = readWrite(11, PutAway);
     pub const held = readWrite(12, Held);
+    pub const merge = readWrite(13, Merge);
 };
 
 pub const memory = struct {
@@ -192,7 +203,7 @@ pub const storage = struct {
 };
 
 comptime {
-    for (.{ Import, Create, Export, Map, Freeze, Written, Receive, Holds, Remove, Forget, PutAway, Held, Open, Runs, Take }) |T| {
+    for (.{ Import, Create, Export, Map, Freeze, Merge, Written, Receive, Holds, Remove, Forget, PutAway, Held, Open, Runs, Take }) |T| {
         if (@sizeOf(T) >= 1 << 14) @compileError("an ioctl argument must stay under 16 KiB");
     }
 }

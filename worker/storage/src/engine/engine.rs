@@ -178,11 +178,24 @@ impl Engine {
                 on: on.clone(),
             });
         }
-        let mut frozen = Vec::with_capacity(record.chain.frozen.len());
-        for name in &record.chain.frozen {
+        let mut chain = record.chain.clone();
+        if let Some(live) = &record.chain.live
+            && self.froze_here(live, &segments)?
+        {
+            let fresh = fresh_live(volume);
+            tracing::warn!(%volume, layer = %live, %fresh, "this worker froze the volume's live layer and the cluster did not hear of it; it is told again");
+            self.shared.tell(Told::Frozen {
+                volume: volume.clone(),
+                live: fresh.clone(),
+            });
+            chain.frozen.push(live.clone());
+            chain.live = Some(fresh);
+        }
+        let mut frozen = Vec::with_capacity(chain.frozen.len());
+        for name in &chain.frozen {
             frozen.push(self.frozen_layer(name, &segments)?);
         }
-        let live = match &record.chain.live {
+        let live = match &chain.live {
             Some(name) => Some(self.live_layer(name, &segments)?),
             None => None,
         };
@@ -556,6 +569,13 @@ impl Engine {
         }
         let any = AnyLayer::Disk(name.clone());
         let found = self.shared.pools.find(&any, segments)?;
+        if let Some(by) = found.map_writers.values().next() {
+            tracing::error!(layer = %name, by, "a layer the volume's record has live is whole in the pool; it is not opened");
+            return Err(EngineError::FrozenInPool {
+                layer: name.clone(),
+                by: by.clone(),
+            });
+        }
         let end = found
             .log
             .keys()
@@ -571,6 +591,19 @@ impl Engine {
         self.remember(&layer);
         self.start_pushing(&layer);
         Ok(layer)
+    }
+
+    /// Whether layer `name`, which the volume's record has live, is whole in
+    /// the pool from a map this worker wrote: this worker froze it, and the
+    /// cluster did not hear so.
+    fn froze_here(&self, name: &LayerName, segments: &[Segment]) -> Result<bool, EngineError> {
+        let found = self
+            .shared
+            .pools
+            .find(&AnyLayer::Disk(name.clone()), segments)?;
+        let here = self.shared.pools.node.as_str();
+        Ok(!found.map_writers.is_empty()
+            && found.map_writers.values().all(|by| by.as_str() == here))
     }
 
     pub(super) fn fresh_layer(&self, name: &LayerName) -> Result<Arc<Layer>, EngineError> {
@@ -661,14 +694,26 @@ impl Engine {
 
     pub fn drop_volume(&self, volume: &VolumeName) -> Result<(), EngineError> {
         if self.disk(volume).is_none() {
-            let record = match self.shared.cluster.volume(volume) {
-                Ok((record, _)) => record,
+            let (record, segments) = match self.shared.cluster.volume(volume) {
+                Ok(found) => found,
                 Err(Asking::No(_)) => {
                     self.shared.tell(Told::Dropped(volume.clone()));
                     return Ok(());
                 }
                 Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
             };
+            if let Some(live) = &record.chain.live
+                && self.froze_here(live, &segments)?
+            {
+                let fresh = fresh_live(volume);
+                tracing::warn!(%volume, layer = %live, %fresh, "this worker froze the volume's live layer and the cluster did not hear of it; it is told again");
+                self.shared.tell(Told::Frozen {
+                    volume: volume.clone(),
+                    live: fresh,
+                });
+                self.shared.tell(Told::Dropped(volume.clone()));
+                return Ok(());
+            }
             let open_here = record.open.as_ref() == Some(&self.shared.pools.node);
             let left_here = record
                 .chain

@@ -14,8 +14,8 @@ use std::path::Path;
 pub use control::{Control, Held, Keeping};
 pub use failures::{
     CreateFailure, Error, ExportFailure, ForgetFailure, FreezeFailure, LayerExists, LayerInUse,
-    LayerIncomplete, NoSuchLayer, NoSuchMemory, NoSuchRegion, NotShared, OutgoingFailure,
-    RegionInUse, RemoveFailure, Unencodable,
+    LayerIncomplete, MergeFailure, NoSuchLayer, NoSuchMemory, NoSuchRegion, NotShared, NotTogether,
+    OutgoingFailure, RegionInUse, RemoveFailure, Unencodable,
 };
 pub use memory::Memory;
 pub use names::{BadName, MemoryLayerName, MemoryName, RegionName};

@@ -125,7 +125,7 @@ mod tests {
             .expect("an answer")
             .into_inner();
         assert_eq!(
-            json::of(&me, "virtax.control.access.MeAnswer"),
+            json::of(&me, "virtax.control.access.MeAnswer").value(),
             serde_json::json!({"person": {"id": "p-1", "email": "a@example.com"}, "with": "k"})
         );
 

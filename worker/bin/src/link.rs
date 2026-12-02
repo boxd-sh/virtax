@@ -47,13 +47,26 @@ impl TryFrom<wire::AnyLayer> for LocalLayer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Order {
     Warm(VolumeName),
-    Freeze { volume: VolumeName, live: LayerName },
+    Freeze {
+        volume: VolumeName,
+        live: LayerName,
+    },
     Save(MemoryLayerName),
     Bring(Vec<MemoryLayerName>),
-    Keep { point: PointId, state: Saved },
-    Fetch(PointId),
+    Keep {
+        point: PointId,
+        state: Saved,
+        seen: Option<SeenFile>,
+    },
+    Fetch {
+        point: PointId,
+        seen: bool,
+    },
     Drop(VolumeName),
-    Grow { volume: VolumeName, size: u64 },
+    Grow {
+        volume: VolumeName,
+        size: u64,
+    },
     Forget(Vec<LocalLayer>),
     Local,
 }
@@ -84,11 +97,18 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
             Order::Bring(layers) => O::Bring(wire::OrderBring {
                 layers: layers.into_iter().map(|layer| layer.0).collect(),
             }),
-            Order::Keep { point, state } => O::Keep(wire::OrderKeep {
+            Order::Keep { point, state, seen } => O::Keep(wire::OrderKeep {
                 point: point.0,
                 state: state.0,
+                seen: seen.map(|seen| wire::Seen {
+                    assets: seen.assets,
+                    file: seen.file.display().to_string(),
+                }),
             }),
-            Order::Fetch(point) => O::Fetch(wire::OrderFetch { point: point.0 }),
+            Order::Fetch { point, seen } => O::Fetch(wire::OrderFetch {
+                point: point.0,
+                seen,
+            }),
             Order::Drop(volume) => O::Drop(wire::OrderDrop { volume: volume.0 }),
             Order::Grow { volume, size } => O::Grow(wire::OrderGrow {
                 volume: volume.0,
@@ -119,8 +139,12 @@ impl TryFrom<wire::Ordered> for Order {
             O::Keep(keep) => Order::Keep {
                 point: keep.point.into(),
                 state: Saved(keep.state),
+                seen: keep.seen.map(SeenFile::from),
             },
-            O::Fetch(fetch) => Order::Fetch(fetch.point.into()),
+            O::Fetch(fetch) => Order::Fetch {
+                point: fetch.point.into(),
+                seen: fetch.seen,
+            },
             O::Drop(drop) => Order::Drop(drop.volume.into()),
             O::Forget(forget) => Order::Forget(
                 forget
@@ -138,12 +162,30 @@ impl TryFrom<wire::Ordered> for Order {
     }
 }
 
+/// An oci machine's assets exactly as it saw them, as one file on this
+/// worker, with their name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeenFile {
+    pub assets: String,
+    pub file: PathBuf,
+}
+
+impl From<wire::Seen> for SeenFile {
+    fn from(seen: wire::Seen) -> Self {
+        Self {
+            assets: seen.assets,
+            file: seen.file.into(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Heard {
     pub failed: Vec<(Order, String)>,
     pub warm: BTreeSet<VolumeName>,
     pub dropped: BTreeSet<VolumeName>,
     pub fetched: BTreeMap<PointId, Saved>,
+    pub seen: BTreeMap<PointId, SeenFile>,
     pub frozen: BTreeMap<VolumeName, LayerName>,
     pub local: Option<Vec<LocalLayer>>,
     pub kept: BTreeSet<PointId>,
@@ -188,7 +230,7 @@ impl Order {
             | Order::Save(_)
             | Order::Bring(_)
             | Order::Keep { .. }
-            | Order::Fetch(_)
+            | Order::Fetch { .. }
             | Order::Drop(_) => true,
             Order::Grow { .. } | Order::Forget(_) | Order::Local => false,
         }
@@ -200,7 +242,7 @@ impl Order {
     /// another layer, so those are given once only.
     pub fn is_repeatable(&self) -> bool {
         match self {
-            Order::Warm(_) | Order::Keep { .. } | Order::Fetch(_) | Order::Drop(_) => true,
+            Order::Warm(_) | Order::Keep { .. } | Order::Fetch { .. } | Order::Drop(_) => true,
             Order::Freeze { .. }
             | Order::Save(_)
             | Order::Bring(_)
@@ -342,8 +384,9 @@ impl Link {
                 heard.warm.remove(volume);
                 heard.dropped.remove(volume);
             }),
-            Order::Fetch(point) => self.heard.change(|heard| {
+            Order::Fetch { point, .. } => self.heard.change(|heard| {
                 heard.fetched.remove(point);
+                heard.seen.remove(point);
             }),
             Order::Freeze { .. }
             | Order::Save(_)
@@ -354,8 +397,8 @@ impl Link {
             | Order::Local => {}
         }
         match &order {
-            Order::Keep { point, state } => {
-                tracing::info!(%point, bytes = state.0.len(), "ordering the storage server to keep a point's state");
+            Order::Keep { point, state, seen } => {
+                tracing::info!(%point, bytes = state.0.len(), assets = ?seen.as_ref().map(|seen| &seen.assets), "ordering the storage server to keep a point's state");
             }
             order => tracing::info!(?order, "ordering the storage server"),
         }
@@ -540,7 +583,7 @@ async fn hear<C: Cluster>(
                 }
                 T::Fetched(fetched) => {
                     heard.answered(
-                        |order| matches!(order, Order::Fetch(point) if point.0 == fetched.point),
+                        |order| matches!(order, Order::Fetch { point, .. } if point.0 == fetched.point),
                     );
                     tracing::info!(
                         point = fetched.point,
@@ -548,9 +591,11 @@ async fn hear<C: Cluster>(
                         "told fetched"
                     );
                     heard.change(|heard| {
-                        heard
-                            .fetched
-                            .insert(fetched.point.into(), Saved(fetched.state));
+                        let point = PointId::from(fetched.point);
+                        if let Some(seen) = fetched.seen {
+                            heard.seen.insert(point.clone(), SeenFile::from(seen));
+                        }
+                        heard.fetched.insert(point, Saved(fetched.state));
                     });
                 }
                 T::Sizes(sizes) => {

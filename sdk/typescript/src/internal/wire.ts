@@ -560,6 +560,31 @@ export class Wire {
     return this.#answers(`${service}.${name}`, open, signal, waiting, true);
   }
 
+  /** Opens a server stream and answers once the server has started it, so that what happens from then on is in it. */
+  async follow(service: string, name: string, request: object, cancel?: Cancel): Promise<AsyncIterable<any>> {
+    const found = method(service, name);
+    const { call: options, signal } = this.#options(cancel);
+    const waiting = new Waiting();
+    const client = await this.#ready(waiting, signal);
+    const call = client.makeServerStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, request, this.#metadata, options);
+    call.on("error", () => {});
+    if (signal?.aborted) call.cancel();
+    else signal?.addEventListener("abort", () => call.cancel(), { once: true });
+    await new Promise<void>((resolve, reject) => {
+      const started = () => {
+        call.off("error", failed);
+        resolve();
+      };
+      const failed = (error: grpc.ServiceError) => {
+        call.off("metadata", started);
+        reject(this.#failed(error));
+      };
+      call.once("metadata", started);
+      call.once("error", failed);
+    });
+    return this.#answers(`${service}.${name}`, async () => call, signal, waiting, false);
+  }
+
   duplex(service: string, name: string, cancel?: Cancel): Duplex {
     const found = method(service, name);
     const { call: options, signal } = this.#options(cancel);

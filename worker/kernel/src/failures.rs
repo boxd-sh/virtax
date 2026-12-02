@@ -86,6 +86,24 @@ pub enum FreezeFailure {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the layers do not lie one on the other in the region's chain")]
+pub struct NotTogether {
+    pub region: RegionName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MergeFailure {
+    #[error(transparent)]
+    NoSuchRegion(NoSuchRegion),
+    #[error(transparent)]
+    NoSuchLayer(NoSuchLayer),
+    #[error(transparent)]
+    LayerExists(LayerExists),
+    #[error(transparent)]
+    NotTogether(NotTogether),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RemoveFailure {
     #[error(transparent)]
     NoSuchRegion(NoSuchRegion),

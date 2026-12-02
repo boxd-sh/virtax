@@ -230,6 +230,7 @@ async fn boots_a_machine_and_follows_what_it_does() {
                     .collect(),
             }),
             fittings: Some(Fittings {
+                seen: None,
                 boot: Some(fittings::Boot::Kernel(KernelBoot {
                     kernel,
                     command_line,

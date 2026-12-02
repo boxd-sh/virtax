@@ -9,13 +9,21 @@ const Page = extern struct {
     sequence: u64,
     time: u64,
     random: [random_length]u8,
+    knows: u32,
+    reserved: u32,
+    resumes: u64,
+    resumed: u64,
 };
+
+const knows_resumes: u32 = 1;
 
 const Taken = extern struct {
     sequence: u64,
     time: u64,
     why: u32,
     random: [random_length]u8,
+    resumes: u64,
+    resumed: u64,
 };
 
 const Why = enum(u32) {
@@ -35,10 +43,20 @@ export fn virtax_guest_sequence(page: *const volatile Page) callconv(.c) u64 {
     return page.sequence;
 }
 
+export fn virtax_guest_resumes(page: *const volatile Page) callconv(.c) u64 {
+    return page.resumes;
+}
+
+export fn virtax_guest_know_resumes(page: *volatile Page) callconv(.c) void {
+    page.knows |= knows_resumes;
+}
+
 export fn virtax_guest_take(page: *volatile Page, taken: *Taken) callconv(.c) void {
     taken.sequence = page.sequence;
     taken.time = page.time;
     taken.why = page.why;
+    taken.resumes = page.resumes;
+    taken.resumed = page.resumed;
     for (&taken.random, 0..) |*byte, at| {
         byte.* = page.random[at];
         page.random[at] = 0;

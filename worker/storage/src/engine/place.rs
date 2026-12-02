@@ -38,6 +38,8 @@ pub struct Found {
     pub checkpoint: BTreeMap<u32, PoolPlace>,
     /// The node that wrote each segment of the log, as its header says.
     pub log_writers: BTreeMap<u32, String>,
+    /// The node that wrote each segment of the map, as its header says.
+    pub map_writers: BTreeMap<u32, String>,
     /// Segments the cluster sealed for this layer that hold another layer:
     /// where, and which layer.
     pub overwritten: Vec<(PoolName, u64, String)>,
@@ -251,10 +253,18 @@ impl Pools {
                     ),
                 ));
             }
-            if header.kind == SegmentKind::Log {
-                found
-                    .log_writers
-                    .insert(header.ordinal, header.node.clone());
+            match header.kind {
+                SegmentKind::Log => {
+                    found
+                        .log_writers
+                        .insert(header.ordinal, header.node.clone());
+                }
+                SegmentKind::Map => {
+                    found
+                        .map_writers
+                        .insert(header.ordinal, header.node.clone());
+                }
+                SegmentKind::Memory | SegmentKind::State | SegmentKind::Checkpoint => {}
             }
             let kind = match header.kind {
                 SegmentKind::Log => &mut found.log,

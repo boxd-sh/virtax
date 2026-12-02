@@ -91,6 +91,7 @@ async fn a_machine_by_firmware_stopped_gently_powers_itself_off_and_its_vmm_then
             nets: Vec::new(),
         }),
         fittings: Some(Fittings {
+            seen: None,
             boot: Some(fittings::Boot::Firmware(FirmwareBoot {
                 firmware: wanted("VIRTAX_TRY_FIRMWARE"),
             })),

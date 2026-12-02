@@ -10,7 +10,7 @@ use virtax_machine::VolumeName;
 
 use crate::engine::{
     AnyLayer, Asking, Cluster, LayerName, NoSuchLayer, NoSuchPoint, NoSuchVolume, PointId,
-    PoolFull, PoolName, Segment, Told, Volume,
+    PoolFull, PoolName, SeenFile, Segment, Told, Volume,
 };
 use crate::orders::Orders;
 use crate::wire;
@@ -30,7 +30,7 @@ enum Served {
 struct Said {
     served: BTreeMap<VolumeName, Served>,
     kept: BTreeSet<PointId>,
-    fetched: BTreeMap<PointId, Vec<u8>>,
+    fetched: BTreeMap<PointId, (Vec<u8>, Option<SeenFile>)>,
     frozen: BTreeMap<VolumeName, LayerName>,
     pushed: BTreeMap<LayerName, u64>,
     whole: HashSet<AnyLayer>,
@@ -52,8 +52,9 @@ impl Said {
             Told::Kept(point) => {
                 self.kept.insert(point.clone());
             }
-            Told::Fetched { point, state } => {
-                self.fetched.insert(point.clone(), state.clone());
+            Told::Fetched { point, state, seen } => {
+                self.fetched
+                    .insert(point.clone(), (state.clone(), seen.clone()));
             }
             Told::Frozen { volume, live } => {
                 self.frozen.insert(volume.clone(), live.clone());
@@ -94,10 +95,14 @@ impl Said {
             Served::Dropped => Told::Dropped(volume.clone()),
         });
         let kept = self.kept.iter().cloned().map(Told::Kept);
-        let fetched = self.fetched.iter().map(|(point, state)| Told::Fetched {
-            point: point.clone(),
-            state: state.clone(),
-        });
+        let fetched = self
+            .fetched
+            .iter()
+            .map(|(point, (state, seen))| Told::Fetched {
+                point: point.clone(),
+                state: state.clone(),
+                seen: seen.clone(),
+            });
         let given_back = self
             .given_back
             .iter()

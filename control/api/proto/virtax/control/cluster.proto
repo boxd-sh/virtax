@@ -124,6 +124,7 @@ message Event {
     LeaderElected leader_elected = 20;
     Changed changed = 21;
     MachineCalledOff machine_called_off = 22;
+    PointFailed point_failed = 23;
   }
 }
 
@@ -141,10 +142,17 @@ message MachinePhase {
   virtax.machine.Phase to = 3;
 }
 
+message PointFailed {
+  string point = 1;
+  string of = 2;
+  string why = 3;
+}
+
 message MachineCalledOff {
   enum Doing {
     DOING_MOVE = 0;
     DOING_HIBERNATION = 1;
+    DOING_START = 2;
   }
   string machine = 1;
   Doing doing = 2;

@@ -1,6 +1,7 @@
 const abi = @import("abi.zig");
 const Away = @import("Away.zig");
 const freeze = @import("freeze.zig");
+const merge = @import("merge.zig");
 const kernel = @import("kernel.zig");
 const names = @import("names.zig");
 const runs = @import("runs.zig");
@@ -101,6 +102,29 @@ fn freezeRegion(argument: *abi.Freeze) c_int {
     return done(argument);
 }
 
+fn mergeLayers(argument: *abi.Merge) c_int {
+    if (!names.isValid(&argument.as) or argument.count == 0 or argument.count > abi.most_layers) return -E.INVAL;
+    const region = Region.find(&argument.region.name) orelse return failed(argument, .no_such_region);
+    if (Layer.find(&argument.as) != null) return failed(argument, .layer_exists);
+    const merged = argument.layers[0..argument.count];
+    for (merged) |*name| {
+        if (Layer.find(name) == null) {
+            argument.missing = name.*;
+            return failed(argument, .no_such_layer);
+        }
+    }
+    const at = merge.find(region.chain, merged) orelse return failed(argument, .not_together);
+    for (region.chain.layers[at .. at + argument.count]) |layer| {
+        if (layer.is == .own or layer.origin == .file or !layer.isWhole()) return -E.INVAL;
+    }
+    merge.region(region, at, argument.count, argument.as) catch |failure| return switch (failure) {
+        error.OutOfMemory => -E.NOMEM,
+        error.Unreadable => -E.IO,
+    };
+    region.describe(&argument.region);
+    return done(argument);
+}
+
 fn writtenPages(argument: *abi.Written) c_int {
     const region = Region.find(&argument.region) orelse return failed(argument, .no_such_region);
     const answer = written.list(region, argument.runs, argument.capacity, &argument.count);
@@ -155,6 +179,7 @@ export fn virtax_control_ioctl(command: u32, argument: [*]u8) callconv(.c) c_int
         abi.control.forget => forgetLayer(@ptrCast(@alignCast(argument))),
         abi.control.put_away => putAway(@ptrCast(@alignCast(argument))),
         abi.control.held => Away.held(@ptrCast(@alignCast(argument))),
+        abi.control.merge => mergeLayers(@ptrCast(@alignCast(argument))),
         else => -E.NOTTY,
     };
 }

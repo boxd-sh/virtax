@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use virtax_host_module::MemoryName;
 use virtax_machine::{BlockName, By, HostFile, Machine, NetName, NoTap, WrongFittings};
 
-use crate::assets::Assets;
+use crate::assets::{Assets, SeenName};
 use crate::proto;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -80,7 +80,14 @@ pub struct Fittings {
     pub memory: Option<MemoryName>,
     pub files: BTreeMap<BlockName, HostFile>,
     pub state: Option<Saved>,
+    pub seen: Option<SeenFile>,
     pub assets: Option<Assets>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeenFile {
+    pub assets: SeenName,
+    pub file: PathBuf,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -100,6 +107,8 @@ pub enum Unreadable {
     NoAssets,
     #[error(transparent)]
     Memory(#[from] virtax_host_module::BadName),
+    #[error(transparent)]
+    Seen(#[from] crate::assets::seen::NotAName),
     #[error("a net carries packets of 68 to 65535 bytes, not {0}")]
     Largest(u32),
 }
@@ -141,6 +150,15 @@ impl TryFrom<proto::Fittings> for Fittings {
                 .map(|file| (BlockName::from(file.block), HostFile::from(file.file)))
                 .collect(),
             state: fittings.state.map(|state| Saved(state.bytes)),
+            seen: fittings
+                .seen
+                .map(|seen| -> Result<_, Unreadable> {
+                    Ok(SeenFile {
+                        assets: seen.assets.parse()?,
+                        file: PathBuf::from(seen.file),
+                    })
+                })
+                .transpose()?,
             assets: fittings
                 .assets
                 .map(|assets| {

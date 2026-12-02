@@ -44,12 +44,17 @@ const NMI: u32 = 0b100 << 8;
 pub fn tell(vm: &VmFd, hotplug: &Hotplug, how: &Boot) -> anyhow::Result<()> {
     hotplug.raise(Event::Generation)?;
     if let Boot::Kernel { .. } = how {
-        vm.signal_msi(kvm_msi {
-            address_lo: FIRST_PROCESSOR,
-            data: NMI,
-            ..Default::default()
-        })?;
+        tell_module(vm)?;
     }
+    Ok(())
+}
+
+pub fn tell_module(vm: &VmFd) -> anyhow::Result<()> {
+    vm.signal_msi(kvm_msi {
+        address_lo: FIRST_PROCESSOR,
+        data: NMI,
+        ..Default::default()
+    })?;
     Ok(())
 }
 

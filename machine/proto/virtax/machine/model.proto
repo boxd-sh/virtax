@@ -250,6 +250,13 @@ message Point {
   repeated string tags = 8;
   google.protobuf.Timestamp made = 9;
   Inside inside = 10;
+  // Why the point can never become ready; absent while it can.
+  optional string failed = 11;
+}
+
+message PointFailed {
+  string point = 1;
+  string why = 2;
 }
 
 message NoSuchNetwork {

@@ -6,6 +6,7 @@ use std::time::Duration;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
+use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::{TcpListenerStream, UnixListenerStream};
 use tokio_util::sync::CancellationToken;
 use tonic::transport::server::Router;
@@ -79,10 +80,15 @@ pub async fn serve_tcp(
             source,
         })?;
     tracing::info!(%at, "listening");
-    let served = router.serve_with_incoming_shutdown(
-        TcpListenerStream::new(listener),
-        stop.clone().cancelled_owned(),
-    );
+    // Every answer's trailers go out at once: with Nagle's algorithm on, a unary answer's trailers wait for the
+    // caller's delayed acknowledgement of its data, some 40 ms on every call.
+    let accepted = TcpListenerStream::new(listener).map(|stream| {
+        stream.and_then(|stream| {
+            stream.set_nodelay(true)?;
+            Ok(stream)
+        })
+    });
+    let served = router.serve_with_incoming_shutdown(accepted, stop.clone().cancelled_owned());
     within_grace(served, &stop)
         .await
         .map_err(|source| Error::Serve {

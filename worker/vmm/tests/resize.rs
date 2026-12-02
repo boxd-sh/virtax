@@ -197,6 +197,7 @@ async fn a_running_machine_grows_and_shrinks_and_carries_on_at_its_size() {
         nets: Vec::new(),
     };
     let fittings = Fittings {
+        seen: None,
         boot: fitting::Boot::Kernel {
             kernel: wanted("VIRTAX_TRY_KERNEL").into(),
             command_line: "console=ttyS0 root=/dev/vda rw init=/init panic=-1".into(),

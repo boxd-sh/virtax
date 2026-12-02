@@ -34,7 +34,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     found.sort();
     found.push(PathBuf::from("google/protobuf/timestamp.proto"));
-    let files = protox::compile(&found, ROOTS)?;
+    let mut files = protox::compile(&found, ROOTS)?;
+    for file in &mut files.file {
+        file.source_code_info = None;
+    }
     let out = PathBuf::from(std::env::var("OUT_DIR")?).join("api.bin");
     fs::write(out, prost::Message::encode_to_vec(&files))?;
     Ok(())

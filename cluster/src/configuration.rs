@@ -464,6 +464,9 @@ pub struct Own {
     pub overcommit: Overcommit,
     #[serde(default)]
     pub put_away: Option<PutAway>,
+    /// How many layers a region of a machine's memory may have before the
+    /// worker merges some of them into one; 8 unless given.
+    pub longest: Option<u32>,
 }
 
 /// Where a worker puts its machines' memory away, how much room it has there,
@@ -538,6 +541,12 @@ impl Own {
     pub fn worker(&self) -> WorkerConfig {
         self.spare
             .map_or_else(WorkerConfig::default, |spare| WorkerConfig { spare })
+    }
+
+    /// How many layers a region of a machine's memory may have before the
+    /// worker makes it shorter.
+    pub fn longest(&self) -> u32 {
+        self.longest.unwrap_or(8)
     }
 }
 

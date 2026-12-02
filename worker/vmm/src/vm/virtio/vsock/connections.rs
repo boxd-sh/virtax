@@ -155,6 +155,7 @@ pub struct Connections {
     next_port: u32,
     open: HashMap<Key, Connection>,
     due: VecDeque<(Key, Op, u32)>,
+    signs: tokio::sync::watch::Sender<u64>,
 }
 
 impl Default for Connections {
@@ -164,6 +165,7 @@ impl Default for Connections {
             next_port: FIRST_PORT,
             open: HashMap::new(),
             due: VecDeque::new(),
+            signs: tokio::sync::watch::channel(0).0,
         }
     }
 }
@@ -185,6 +187,20 @@ impl Connections {
 
     pub fn ready(&mut self) {
         self.driver = Driver::Ready;
+        self.sign();
+    }
+
+    /// Counts the signs that something in the machine may listen now: its
+    /// driver became ready, or it opened a connection to the host, as init
+    /// does once it listens. Nothing on the host listens, so such a
+    /// connection is refused all the same.
+    pub fn signs(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.signs.subscribe()
+    }
+
+    fn sign(&self) {
+        self.signs
+            .send_modify(|signs| *signs = signs.wrapping_add(1));
     }
 
     pub fn reset(&mut self) {
@@ -227,6 +243,9 @@ impl Connections {
             }
         };
         let Some(connection) = self.open.get_mut(&key) else {
+            if op == Op::Request {
+                self.sign();
+            }
             if op != Op::Rst {
                 self.owe(key, Op::Rst, 0);
             }
@@ -776,5 +795,22 @@ mod tests {
         connections.release(key);
         assert_eq!(connections.count(), 0);
         assert!(connections.connect(PORT).is_err());
+    }
+
+    #[test]
+    fn a_ready_driver_and_a_connection_from_the_machine_are_signs_that_it_may_listen() {
+        let mut connections = Connections::default();
+        let mut signs = connections.signs();
+        signs.mark_unchanged();
+        connections.ready();
+        assert!(signs.has_changed().expect("the sender lives"));
+        signs.mark_unchanged();
+        let knock = Key {
+            host: PORT,
+            guest: 50_000,
+        };
+        connections.receive(&guest(knock, Op::Request, 0, 0), &[]);
+        assert!(signs.has_changed().expect("the sender lives"));
+        assert_eq!(sent(&mut connections), vec![(Op::Rst, 0, vec![])]);
     }
 }

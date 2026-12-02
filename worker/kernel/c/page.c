@@ -19,6 +19,11 @@ void virtax_page_put(struct page *page)
 	put_page(page);
 }
 
+void virtax_page_get(struct page *page)
+{
+	get_page(page);
+}
+
 bool virtax_page_mapped(struct page *page)
 {
 	return folio_mapped(page_folio(page));

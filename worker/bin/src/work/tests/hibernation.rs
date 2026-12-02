@@ -97,6 +97,7 @@ struct Kept {
     brought: Vec<MemoryLayerName>,
     saved: Vec<MemoryLayerName>,
     wrong: Vec<String>,
+    merged: usize,
 }
 
 /// The host's memory module, as the worker and the storage server see it: a
@@ -164,6 +165,36 @@ impl Memory for Memories {
             name: region.clone(),
             under,
             own: own.clone(),
+        })
+    }
+
+    fn merge(
+        &self,
+        region: &RegionName,
+        layers: &[MemoryLayerName],
+        as_: &MemoryLayerName,
+    ) -> anyhow::Result<Made> {
+        let mut kept = self.kept.lock().unwrap();
+        let (under, own, size) = kept
+            .regions
+            .get(region)
+            .cloned()
+            .ok_or_else(|| anyhow!("no such region {region}"))?;
+        let at = under
+            .windows(layers.len())
+            .position(|window| window == layers)
+            .ok_or_else(|| anyhow!("the layers do not lie one on the other in {region}"))?;
+        let mut merged = under[..at].to_vec();
+        merged.push(as_.clone());
+        merged.extend_from_slice(&under[at + layers.len()..]);
+        kept.here.insert(as_.clone(), size);
+        kept.merged += 1;
+        kept.regions
+            .insert(region.clone(), (merged.clone(), own.clone(), size));
+        Ok(Made {
+            name: region.clone(),
+            under: merged,
+            own,
         })
     }
 
@@ -1375,5 +1406,124 @@ async fn a_point_captured_while_its_machine_was_hibernated_starts_a_machine_with
         vec![saved],
         "the new machine was taken from the state its source hibernated with"
     );
+    staged.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_hibernated_and_woken_more_times_than_a_region_may_have_layers_keeps_its_memory_short()
+ {
+    let staged = Staged::up(25).await;
+    staged.machine("mch-short", SMALL).await;
+    let mut deepest = 0;
+    for _ in 0..66 {
+        staged.hibernate("mch-short").await;
+        staged
+            .until_phase("mch-short", model::Phase::Hibernated)
+            .await;
+        staged.wake_and_compare("mch-short").await;
+        let depth = staged
+            .memories
+            .kept
+            .lock()
+            .unwrap()
+            .regions
+            .values()
+            .map(|(under, _, _)| under.len() + 1)
+            .max()
+            .unwrap_or(0);
+        deepest = deepest.max(depth);
+    }
+    assert!(
+        staged.memories.kept.lock().unwrap().merged > 0,
+        "the machine's layers were merged"
+    );
+    assert!(
+        deepest <= 64,
+        "a region never had more layers than the host module allows: {deepest}"
+    );
+    staged.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_cut_short_by_a_restart_is_finished_and_leaves_nothing_in_the_pool() {
+    let mut staged = Staged::up(26).await;
+    staged.machine("mch-cut", SMALL).await;
+    for _ in 0..7 {
+        staged.hibernate("mch-cut").await;
+        staged
+            .until_phase("mch-cut", model::Phase::Hibernated)
+            .await;
+        staged.wake_and_compare("mch-cut").await;
+    }
+    staged.hibernate("mch-cut").await;
+    staged
+        .until_phase("mch-cut", model::Phase::Hibernated)
+        .await;
+    staged.memories.holding_saves.store(true, Ordering::SeqCst);
+    staged.wake_and_compare("mch-cut").await;
+    tokio::time::timeout(PATIENCE, async {
+        while staged.memories.kept.lock().unwrap().merged == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine's layers are merged in the host module");
+    staged.restart_worker().await;
+    staged.memories.holding_saves.store(false, Ordering::SeqCst);
+    let chain = |staged: &Staged| -> Vec<String> {
+        let kept = staged.memories.kept.lock().unwrap();
+        let (under, own, _) = kept.regions.values().next().cloned().expect("a region");
+        under
+            .iter()
+            .chain(std::iter::once(&own))
+            .map(|layer| layer.0.clone())
+            .collect()
+    };
+    let agreed_regions = |staged: &Staged| -> Vec<String> {
+        staged
+            .control
+            .repository()
+            .agreed()
+            .1
+            .regions
+            .iter()
+            .filter(|region| region.machine == "mch-cut")
+            .flat_map(|region| region.layers.clone())
+            .collect()
+    };
+    tokio::time::timeout(PATIENCE, async {
+        while agreed_regions(&staged) != chain(&staged) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the cluster's regions come to the chain the host module has");
+    let named: BTreeSet<String> = chain(&staged).into_iter().collect();
+    let left: Vec<String> = staged
+        .control
+        .repository()
+        .agreed()
+        .1
+        .layers
+        .iter()
+        .filter_map(|stored| match &stored.layer.as_ref()?.name {
+            Some(cluster::stored_layer_name::Name::Memory(layer))
+                if layer.starts_with("mch-cut") && !named.contains(layer) =>
+            {
+                Some(layer.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        left,
+        Vec::<String>::new(),
+        "no layer of the machine that the chain no longer has is left in the pool"
+    );
+    staged.hibernate("mch-cut").await;
+    staged
+        .until_phase("mch-cut", model::Phase::Hibernated)
+        .await;
+    staged.wake_and_compare("mch-cut").await;
     staged.down().await;
 }

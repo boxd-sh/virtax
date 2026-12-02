@@ -346,6 +346,14 @@ pub struct StateHeader {
     pub tag: u64,
     pub len: u64,
     pub crc: u32,
+    pub assets: Option<AssetsPart>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssetsPart {
+    pub name: [u8; 64],
+    pub len: u64,
+    pub crc: u32,
 }
 
 impl StateHeader {
@@ -357,6 +365,11 @@ impl StateHeader {
         put.u64(8, self.tag);
         put.u64(16, self.len);
         put.u32(24, self.crc);
+        if let Some(assets) = &self.assets {
+            put.u64(32, assets.len);
+            put.u32(40, assets.crc);
+            put.bytes(48, &assets.name);
+        }
         sealed_block(&mut block);
         block
     }
@@ -364,10 +377,21 @@ impl StateHeader {
     pub fn decode(block: &[u8]) -> Result<Self, FormatError> {
         opened_block(block, b"VXSV")?;
         let get = Get { bytes: block };
+        let len = get.u64(32)?;
+        let assets = if len == 0 {
+            None
+        } else {
+            Some(AssetsPart {
+                name: block[48..112].try_into().expect("64 bytes"),
+                len,
+                crc: get.u32(40)?,
+            })
+        };
         Ok(Self {
             tag: get.u64(8)?,
             len: get.u64(16)?,
             crc: get.u32(24)?,
+            assets,
         })
     }
 }

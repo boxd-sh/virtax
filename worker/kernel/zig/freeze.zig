@@ -24,13 +24,13 @@ pub fn region(frozen: *Region, name: abi.Name) Error!void {
     protectAll(frozen);
 }
 
-fn retire(chain: *Chain) void {
+pub fn retire(chain: *Chain) void {
     chain.depth = abi.most_layers;
     for (&chain.layers) |*layer| layer.* = @ptrFromInt(0xdead_0000_0000_0000);
     kernel.heap.free(chain);
 }
 
-fn waitForFaults(frozen: *Region) void {
+pub fn waitForFaults(frozen: *Region) void {
     var bucket: u32 = 0;
     while (bucket < Region.buckets) : (bucket += 1) {
         kernel.lock.holdBucket(frozen.table, bucket);

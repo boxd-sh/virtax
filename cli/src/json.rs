@@ -1,8 +1,39 @@
 use serde_json::Value;
 use virtax_client::shape;
 
-pub fn of<M: prost::Message>(message: &M, name: &str) -> Value {
-    shape::answer(message, name)
+/// An answer in the form `--json` prints it, shaped only when it is printed: reading the API's
+/// descriptors costs more than the call itself, and a view does not need them.
+pub enum Json {
+    Encoded { bytes: Vec<u8>, name: String },
+    Shaped(Value),
+    Later(Box<dyn FnOnce() -> Value>),
+}
+
+impl Json {
+    pub fn value(self) -> Value {
+        match self {
+            Self::Encoded { bytes, name } => shape::answer_bytes(&bytes, &name),
+            Self::Shaped(value) => value,
+            Self::Later(make) => make(),
+        }
+    }
+
+    pub fn later(make: impl FnOnce() -> Value + 'static) -> Self {
+        Self::Later(Box::new(make))
+    }
+}
+
+impl From<Value> for Json {
+    fn from(value: Value) -> Self {
+        Self::Shaped(value)
+    }
+}
+
+pub fn of<M: prost::Message>(message: &M, name: &str) -> Json {
+    Json::Encoded {
+        bytes: message.encode_to_vec(),
+        name: name.to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -25,7 +56,7 @@ mod tests {
             nanos: 0,
         };
         assert_eq!(
-            of(&at, "google.protobuf.Timestamp"),
+            of(&at, "google.protobuf.Timestamp").value(),
             Value::String("2026-11-30T01:03:12Z".into())
         );
     }

@@ -259,21 +259,7 @@ impl Service for Api {
 
     async fn r#move(&self, request: Request<MoveRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
-        let machine = self.machine(&request.machine)?;
-        if !matches!(
-            virtax_machine::proto::Phase::try_from(machine.wanted),
-            Ok(virtax_machine::proto::Phase::Running | virtax_machine::proto::Phase::Paused)
-        ) {
-            return Err(failure::failure(
-                Code::FailedPrecondition,
-                "the machine cannot do this in the phase it is in",
-                "virtax.machine.WrongPhase",
-                &virtax_machine::proto::WrongPhase {
-                    phase: machine.wanted,
-                    toward: None,
-                },
-            ));
-        }
+        self.machine(&request.machine)?;
         self.propose(Change::MoveMachine(MoveMachine {
             machine: request.machine,
             to: request.to.unwrap_or_default(),

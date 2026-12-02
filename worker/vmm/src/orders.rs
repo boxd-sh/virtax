@@ -15,7 +15,7 @@ use virtax_machine::{
 };
 use virtax_program::failure;
 
-use crate::assets::{Shown, Ungained, Unmade, Within};
+use crate::assets::{SeenName, Shown, Ungained, Unmade, Unseen, Within};
 use crate::fitting::{Fittings, Largest, Mismatch, Saved, Tap, TapName};
 use crate::proto::{self, vmm_server};
 use crate::storage::Storage;
@@ -140,6 +140,90 @@ fn no_assets() -> Status {
         "virtax.vmm.NoAssets",
         &proto::NoAssets {},
     )
+}
+
+fn other_assets(taken: &SeenName, handed: Option<&SeenName>) -> Status {
+    let said = match handed {
+        Some(handed) => format!(
+            "the state was taken on the assets {taken}, and the ones handed over with it are {handed}"
+        ),
+        None => {
+            format!("the state was taken on the assets {taken}, and none were handed over with it")
+        }
+    };
+    failure(
+        Code::FailedPrecondition,
+        said,
+        "virtax.vmm.OtherAssets",
+        &proto::OtherAssets {
+            taken: taken.to_string(),
+            handed: handed.map(ToString::to_string),
+        },
+    )
+}
+
+fn unseen(error: Unseen) -> Status {
+    Status::unavailable(format!("{:#}", anyhow::Error::from(error)))
+}
+
+/// The assets a state named `taken` was taken on: the handed ones, the ones
+/// made from the machine's directories, or the ones this worker kept under
+/// that name, whichever is the very same; never others.
+pub fn carried(
+    fittings: &Fittings,
+    taken: &SeenName,
+    cache: &std::path::Path,
+) -> Result<Shown, Status> {
+    if let Some(seen) = &fittings.seen {
+        if seen.assets != *taken {
+            return Err(other_assets(taken, Some(&seen.assets)));
+        }
+        return Shown::open_as(&seen.file, taken).map_err(|error| match error {
+            Unmade::Unseen(Unseen::Other { found, .. }) => other_assets(taken, Some(&found)),
+            error => unshown(error),
+        });
+    }
+    let own = match &fittings.assets {
+        Some(assets) => Some(assets.shown(cache).map_err(unshown)?),
+        None => None,
+    };
+    if let Some(own) = own {
+        if own.name() == taken {
+            return Ok(own);
+        }
+        return match Shown::kept(cache, taken) {
+            Some(Ok(kept)) => Ok(kept),
+            Some(Err(error)) => {
+                tracing::warn!(assets = %taken, error = %anyhow::Error::from(error), "the assets kept under this name cannot be shown");
+                Err(other_assets(taken, Some(own.name())))
+            }
+            None => Err(other_assets(taken, Some(own.name()))),
+        };
+    }
+    match Shown::kept(cache, taken) {
+        Some(Ok(kept)) => Ok(kept),
+        Some(Err(error)) => Err(unshown(error)),
+        None => Err(other_assets(taken, None)),
+    }
+}
+
+fn taken_on(fittings: &Fittings) -> Option<SeenName> {
+    let state = crate::saved::decode(&fittings.state.as_ref()?.0).ok()?;
+    if state.assets.is_empty() {
+        if fittings.assets.is_some() {
+            tracing::warn!(
+                "the state names no assets: it was saved by an older vmm, and the machine is carried on over the assets made from its directories"
+            );
+        }
+        return None;
+    }
+    match state.assets.parse() {
+        Ok(name) => Some(name),
+        Err(error) => {
+            tracing::warn!(%error, "the state names its assets wrongly");
+            None
+        }
+    }
 }
 
 fn ungained(at: &str, error: Ungained) -> Status {
@@ -493,6 +577,16 @@ impl vmm_server::Vmm for Orders {
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let fittings = Fittings::try_from(request.fittings.unwrap_or_default())
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let assets = match taken_on(&fittings) {
+            Some(taken) => {
+                let (fittings, cache) = (fittings.clone(), self.shared.assets.clone());
+                let shown = tokio::task::spawn_blocking(move || carried(&fittings, &taken, &cache))
+                    .await
+                    .map_err(|error| Status::internal(format!("an order failed: {error}")))??;
+                Some(shown)
+            }
+            None => None,
+        };
         let mut holding = lock(&self.shared.holding);
         if matches!(*holding, Holding::Busy(_)) {
             return Err(failure(
@@ -546,7 +640,7 @@ impl vmm_server::Vmm for Orders {
             run: 0,
             boots: 0,
             vm: None,
-            assets: None,
+            assets,
             channel: None,
         };
         if let Some(sink) = &self.shared.telemetry {
@@ -668,20 +762,46 @@ impl vmm_server::Vmm for Orders {
         _request: Request<proto::SaveRequest>,
     ) -> Result<Response<proto::Saved>, Status> {
         self.blocking(|shared| {
-            let holding = lock(&shared.holding);
-            let Holding::Busy(held) = &*holding else {
+            let mut holding = lock(&shared.holding);
+            let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
             let (Phase::Paused, Some(vm)) = (held.phase, &held.vm) else {
                 return Err(wrong_phase(held.phase));
             };
             let started = std::time::Instant::now();
-            let state = vm
+            let mut state = vm
                 .save()
                 .map_err(|error| cannot_save(format!("{error:#}")))?;
+            if let Some(shown) = held.shown(&shared.assets).map_err(unshown)? {
+                let (name, _) = shown.seen(&shared.assets).map_err(unseen)?;
+                state.assets = name.to_string();
+            }
             let bytes = crate::saved::encode(&state);
             tracing::info!(machine = %held.machine.id, bytes = bytes.len(), took = ?started.elapsed(), "saved the machine's state");
             Ok(Response::new(proto::Saved { bytes }))
+        })
+        .await
+    }
+
+    async fn seen(
+        &self,
+        _request: Request<proto::SeenRequest>,
+    ) -> Result<Response<proto::Seen>, Status> {
+        self.blocking(|shared| {
+            let mut holding = lock(&shared.holding);
+            let Holding::Busy(held) = &mut *holding else {
+                return Err(unoccupied());
+            };
+            let shown = held
+                .shown(&shared.assets)
+                .map_err(unshown)?
+                .ok_or_else(no_assets)?;
+            let (name, file) = shown.seen(&shared.assets).map_err(unseen)?;
+            Ok(Response::new(proto::Seen {
+                assets: name.to_string(),
+                file: file.display().to_string(),
+            }))
         })
         .await
     }
@@ -1094,3 +1214,6 @@ fn no_such_device(name: &str) -> Status {
         },
     )
 }
+
+#[cfg(test)]
+mod tests;

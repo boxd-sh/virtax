@@ -27,37 +27,66 @@ struct virtax_taken {
 	u64 time;
 	u32 why;
 	u8 random[VIRTAX_RANDOM];
+	u64 resumes;
+	u64 resumed;
 };
 
 int virtax_guest_ready(const struct virtax_page *page);
 u64 virtax_guest_sequence(const struct virtax_page *page);
+u64 virtax_guest_resumes(const struct virtax_page *page);
+void virtax_guest_know_resumes(struct virtax_page *page);
 void virtax_guest_take(struct virtax_page *page, struct virtax_taken *taken);
 const char *virtax_guest_why(u32 why);
 void virtax_guest_forget(struct virtax_taken *taken);
 
 static struct virtax_page *page;
 static atomic64_t seen;
+static atomic64_t seen_resumes;
 static DEFINE_MUTEX(lock);
 static u64 last_sequence;
+static u64 last_resumes;
 static u32 last_why;
 static struct kobject *directory;
+
+static void set_clock(u64 time, struct timespec64 *clock, int *set)
+{
+	*clock = ns_to_timespec64(time);
+	*set = do_settimeofday64(clock);
+}
 
 static void restore(struct work_struct *work)
 {
 	struct virtax_taken taken;
 	struct timespec64 clock;
 	struct pid *init;
+	bool carried;
 	int set, told = -ESRCH;
 
 	mutex_lock(&lock);
 	virtax_guest_take(page, &taken);
-	clock = ns_to_timespec64(taken.time);
-	set = do_settimeofday64(&clock);
+	carried = taken.sequence != last_sequence;
+	if (!carried && taken.resumes == last_resumes) {
+		virtax_guest_forget(&taken);
+		mutex_unlock(&lock);
+		return;
+	}
+	if (!carried) {
+		set_clock(taken.resumed, &clock, &set);
+		virtax_guest_forget(&taken);
+		last_resumes = taken.resumes;
+		mutex_unlock(&lock);
+		pr_info("resumed %llu: clock %s to %ptTs\n", taken.resumes,
+			set ? "not set" : "set", &clock.tv_sec);
+		return;
+	}
+	set_clock(taken.resumes != last_resumes ? max(taken.time, taken.resumed) : taken.time,
+		  &clock, &set);
 	add_hwgenerator_randomness(taken.random, sizeof(taken.random),
 				   sizeof(taken.random) * 8, false);
 	virtax_guest_forget(&taken);
 	last_sequence = taken.sequence;
 	last_why = taken.why;
+	last_resumes = taken.resumes;
 	mutex_unlock(&lock);
 
 	init = find_get_pid(1);
@@ -80,12 +109,19 @@ static void queue(struct irq_work *work)
 
 static DEFINE_IRQ_WORK(queueing, queue);
 
+static bool changed(atomic64_t *seen_value, u64 now)
+{
+	u64 before = atomic64_read(seen_value);
+
+	return now != before && atomic64_cmpxchg(seen_value, before, now) == before;
+}
+
 static int nmi(unsigned int type, struct pt_regs *regs)
 {
-	u64 now = virtax_guest_sequence(page);
-	u64 before = atomic64_read(&seen);
+	bool carried = changed(&seen, virtax_guest_sequence(page));
+	bool resumed = changed(&seen_resumes, virtax_guest_resumes(page));
 
-	if (now == before || atomic64_cmpxchg(&seen, before, now) != before)
+	if (!carried && !resumed)
 		return NMI_DONE;
 	irq_work_queue(&queueing);
 	return NMI_HANDLED;
@@ -117,6 +153,8 @@ static int __init virtax_guest_init(void)
 	}
 	atomic64_set(&seen, virtax_guest_sequence(page));
 	last_sequence = atomic64_read(&seen);
+	atomic64_set(&seen_resumes, virtax_guest_resumes(page));
+	last_resumes = atomic64_read(&seen_resumes);
 	directory = kobject_create_and_add("virtax", kernel_kobj);
 	if (!directory) {
 		error = -ENOMEM;
@@ -128,6 +166,7 @@ static int __init virtax_guest_init(void)
 	error = register_nmi_handler(NMI_LOCAL, nmi, 0, "virtax");
 	if (error)
 		goto remove;
+	virtax_guest_know_resumes(page);
 	pr_info("ready at sequence %llu\n", last_sequence);
 	return 0;
 remove:
@@ -149,4 +188,4 @@ static void __exit virtax_guest_exit(void)
 module_init(virtax_guest_init);
 module_exit(virtax_guest_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("virtax in an oci machine: puts the clock and randomness right when the machine is carried on, then tells init");
+MODULE_DESCRIPTION("virtax in an oci machine: puts the clock and randomness right when the machine is carried on, then tells init; puts the clock right alone when it is resumed");

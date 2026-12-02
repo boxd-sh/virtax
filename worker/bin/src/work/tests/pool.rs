@@ -411,6 +411,14 @@ impl Pool {
         })
     }
 
+    /// Whether worker `index` sees, in its own view, the room the cluster
+    /// handed it: its view is its own copy of the state, and may be a moment
+    /// behind the control node's.
+    fn sees_its_room(&self, index: usize) -> bool {
+        let node = crate::names::NodeName::from(format!("worker-{index}").as_str());
+        !self.workers[index].state().pieces_of(&node).is_empty()
+    }
+
     async fn until(&self, what: &str, mut done: impl FnMut(&Self) -> bool) {
         let met = tokio::time::timeout(PATIENCE, async {
             while !done(self) {
@@ -452,7 +460,7 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
     .await;
     pool.until(
         "worker-1, started with nothing, is handed a piece",
-        |pool| pool.held("worker-1") == PIECE,
+        |pool| pool.held("worker-1") == PIECE && pool.sees_its_room(1),
     )
     .await;
 
@@ -651,7 +659,7 @@ async fn a_worker_whose_segments_come_and_go_grants_again_where_they_were_given_
     let pool = Pool::up(1).await;
     pool.until(
         "worker-1, started with nothing, is handed a piece",
-        |pool| pool.held("worker-1") == PIECE,
+        |pool| pool.held("worker-1") == PIECE && pool.sees_its_room(1),
     )
     .await;
     pool.propose(cluster::change::Change::CreateDisk(cluster::CreateDisk {
@@ -718,7 +726,7 @@ async fn grants_from_many_tasks_while_their_reports_are_agreed_never_give_one_pl
     let pool = Pool::up(2).await;
     pool.until(
         "worker-1, started with nothing, is handed a piece",
-        |pool| pool.held("worker-1") == PIECE,
+        |pool| pool.held("worker-1") == PIECE && pool.sees_its_room(1),
     )
     .await;
     let writer = Arc::clone(&pool.workers[1]);
