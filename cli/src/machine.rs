@@ -447,12 +447,8 @@ pub fn point_item(point: &model::Point) -> View {
     })
 }
 
-fn becomes(wanted: &Wanted) -> View {
-    View::Text(format!(
-        "The machine {} will be {}.",
-        wanted.machine,
-        phase_word(wanted.wanted())
-    ))
+fn becomes(doing: &str, wanted: &Wanted) -> View {
+    View::Text(format!("{doing} machine {}", wanted.machine))
 }
 
 fn placed_answer(cx: &Cx, machine: &Placed, view: View) -> Ran {
@@ -648,23 +644,32 @@ async fn remove(id: Id, cx: &mut Cx) -> Ran {
     Ok(0)
 }
 
-fn wanted_answer(cx: &Cx, wanted: &Wanted) -> Ran {
-    cx.out.answer(json::of(wanted, WANTED), becomes(wanted));
+fn wanted_answer(cx: &Cx, doing: &str, wanted: &Wanted) -> Ran {
+    cx.out
+        .answer(json::of(wanted, WANTED), becomes(doing, wanted));
     Ok(0)
 }
 
 async fn lifecycle(lifecycle: Lifecycle, id: Id, cx: &mut Cx) -> Ran {
     let machine = id.machine;
     let client = &mut cx.control().await?.machine;
-    let wanted = match lifecycle {
-        Lifecycle::Start => client.start(api::StartRequest { machine }).await,
-        Lifecycle::Pause => client.pause(api::PauseRequest { machine }).await,
-        Lifecycle::Resume => client.resume(api::ResumeRequest { machine }).await,
-        Lifecycle::Hibernate => client.hibernate(api::HibernateRequest { machine }).await,
-        Lifecycle::Wake => client.wake(api::WakeRequest { machine }).await,
-    }?
-    .into_inner();
-    wanted_answer(cx, &wanted)
+    let (doing, wanted) = match lifecycle {
+        Lifecycle::Start => (
+            "Starting",
+            client.start(api::StartRequest { machine }).await,
+        ),
+        Lifecycle::Pause => ("Pausing", client.pause(api::PauseRequest { machine }).await),
+        Lifecycle::Resume => (
+            "Resuming",
+            client.resume(api::ResumeRequest { machine }).await,
+        ),
+        Lifecycle::Hibernate => (
+            "Hibernating",
+            client.hibernate(api::HibernateRequest { machine }).await,
+        ),
+        Lifecycle::Wake => ("Waking", client.wake(api::WakeRequest { machine }).await),
+    };
+    wanted_answer(cx, doing, &wanted?.into_inner())
 }
 
 #[derive(Args)]
@@ -695,7 +700,7 @@ impl Stop {
             .stop(request)
             .await?
             .into_inner();
-        wanted_answer(cx, &wanted)
+        wanted_answer(cx, "Stopping", &wanted)
     }
 }
 

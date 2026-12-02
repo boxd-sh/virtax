@@ -713,3 +713,94 @@ async fn a_hibernation_whose_first_wait_fails_after_its_state_was_kept_completes
     );
     bench.end().await;
 }
+
+#[tokio::test]
+async fn a_machine_that_starts_paused_is_told_to_begin_only_once_it_is_resumed() {
+    let bench = Bench::new().await;
+    bench.create("m-paused", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-paused", Phase::Running)).await;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-paused".into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    want(&bench.local, phase_of("m-paused", Phase::Stopped)).await;
+    let before = begun_of(&bench.processes.begun, "m-paused").len();
+    bench
+        .local
+        .change(|state| {
+            if let Some(machine) = state.machines.get_mut(&MachineId::from("m-paused")) {
+                machine.begin = Some(begin_of("m-paused", &[]));
+                machine.wanted = Phase::Paused;
+            }
+        })
+        .unwrap();
+    want(&bench.local, phase_of("m-paused", Phase::Paused)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        begun_of(&bench.processes.begun, "m-paused").len(),
+        before,
+        "a paused machine has not begun"
+    );
+    assert_eq!(
+        bench.processes.called_not_running("m-paused"),
+        0,
+        "a paused machine is not told to begin: its init cannot answer"
+    );
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-paused".into(),
+            phase: Phase::Running,
+        },
+    )
+    .await;
+    told_times(&bench.processes.begun, "m-paused", before + 1).await;
+    bench.end().await;
+}
+
+#[test]
+fn the_same_begin_encoded_in_another_order_is_the_same_thing_asked() {
+    use prost::Message;
+    let entry = |key: &str, value: &str| {
+        let mut one = init::BeginRequest {
+            machine: String::from("m-begin"),
+            ..Default::default()
+        };
+        one.env.insert(key.to_owned(), value.as_bytes().to_vec());
+        one.encode_to_vec()
+    };
+    let (a, b) = (entry("A", "1"), entry("B", "2"));
+    let one: Vec<u8> = a.iter().chain(&b).copied().collect();
+    let other: Vec<u8> = b.iter().chain(&a).copied().collect();
+    assert_ne!(one, other, "the bytes differ");
+    let machine = |begin: Vec<u8>| Machine {
+        most: None,
+        shape: Shape {
+            cpus: 1,
+            memory: 64 * MIB,
+            boot: "root".into(),
+            nets: Vec::new(),
+        },
+        boot: Boot::Firmware {
+            firmware: "/firmware.fd".into(),
+        },
+        disks: Vec::new(),
+        on: Some("worker-0".into()),
+        phase: Phase::Stopped,
+        wanted: Phase::Running,
+        from: None,
+        regions: Vec::new(),
+        begin: Some(begin),
+        moving: None,
+        gently: None,
+    };
+    assert_eq!(
+        super::super::asked(&machine(one)),
+        super::super::asked(&machine(other)),
+        "a start that fails is backed off however the begin's maps were encoded"
+    );
+}

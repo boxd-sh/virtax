@@ -140,6 +140,45 @@ pub fn where_open<'a>(
         .find_map(|volume| volume.open.clone())
 }
 
+pub fn where_held<'a>(
+    state: &proto::State,
+    disks: impl IntoIterator<Item = &'a str>,
+) -> Option<(String, String)> {
+    let disks: Vec<&str> = disks.into_iter().collect();
+    state
+        .volumes
+        .iter()
+        .filter(|volume| disks.contains(&volume.name.as_str()))
+        .find_map(|volume| Some((volume.name.clone(), volume.held.clone()?)))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Placing {
+    On(String),
+    Waits(String),
+}
+
+pub fn to_start(
+    state: &proto::State,
+    given: &str,
+    need: Need,
+    disks: &[String],
+) -> Result<Placing, Refusal> {
+    let disks = || disks.iter().map(String::as_str);
+    if !given.is_empty() {
+        worker_at(state, given)?;
+    }
+    if let Some((volume, holder)) = where_held(state, disks()) {
+        if (given.is_empty() || given == holder) && check(state, &holder, need).is_ok() {
+            return Ok(Placing::On(holder));
+        }
+        return Ok(Placing::Waits(format!(
+            "it waits for its disk {volume} to be let go by {holder}"
+        )));
+    }
+    near(state, given, need, where_open(state, disks())).map(Placing::On)
+}
+
 pub fn near(
     state: &proto::State,
     given: &str,
@@ -180,17 +219,24 @@ pub fn capacity(state: &mut proto::State, change: proto::Capacity) -> Applied {
     if change.memory_reclaimable.is_some() {
         member.memory_reclaimable = change.memory_reclaimable;
     }
-    if change.memory_put_away.is_some() || change.put_away_room.is_some() {
+    if change.put_away_told || change.memory_put_away.is_some() || change.put_away_room.is_some() {
         member.memory_put_away = change.memory_put_away;
         member.put_away_room = change.put_away_room;
+    }
+    if change.disk_told || change.disk.is_some() {
+        member.disk = change.disk;
+        member.disk_used = change.disk_used;
+        member.disk_unpushed = change.disk_unpushed;
+        member.disk_cached = change.disk_cached;
     }
     let answer = Answer::of(&*member);
     super::room::seen(state, &change.volumes);
     if !change.pool.is_empty() && !state.pools.contains_key(&change.node) {
+        let stretches = super::room::unheld(state, &change.node, change.pool);
         state.pools.insert(
             change.node,
             proto::WorkerPool {
-                stretches: change.pool,
+                stretches,
                 segment: change.segment,
             },
         );

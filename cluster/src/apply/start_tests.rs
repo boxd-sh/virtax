@@ -139,6 +139,13 @@ fn a_stopped_machine_is_on_no_worker_and_a_start_places_it_anew() {
     ));
     transition(&mut state, "m1", Phase::Stopped);
     assert_eq!(state.machines[0].on, None);
+    done::<proto::Noted>(report(
+        &mut state,
+        Reported::Dropped(proto::reported::Dropped {
+            node: String::from("w1"),
+            volumes: vec![String::from("d1")],
+        }),
+    ));
     let start = |on: &str| {
         change(Change::StartMachine(proto::StartMachine {
             machine: String::from("m1"),

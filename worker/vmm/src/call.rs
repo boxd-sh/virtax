@@ -53,9 +53,17 @@ impl Decoder for Raw {
     }
 }
 
+/// How often the connection to init is pinged, and how long an answer may
+/// take, so that a connection the machine dropped without a word is found
+/// dead and the next call opens a new one.
+const PING: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub fn channel(connector: Connector) -> Channel {
     Endpoint::from_static("http://machine")
         .max_frame_size(FRAME)
+        .http2_keep_alive_interval(PING)
+        .keep_alive_timeout(PING)
+        .keep_alive_while_idle(true)
         .connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
             let connector = connector.clone();
             async move { connector.connect(PORT).await.map(TokioIo::new) }

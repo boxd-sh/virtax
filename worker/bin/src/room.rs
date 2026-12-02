@@ -8,7 +8,8 @@ use crate::cluster::Cluster;
 
 /// How often the worker looks at its room in the pool when nothing changes.
 const LOOK: Duration = Duration::from_secs(5);
-/// How long the worker waits before it asks again when the pool had nothing.
+/// How long the worker waits before it asks again when the pool had nothing,
+/// unless it sees the pool's room change sooner.
 const FULL: Duration = Duration::from_secs(30);
 
 /// Keeps this worker's room in the pool: asks the cluster for a piece before
@@ -16,20 +17,22 @@ const FULL: Duration = Duration::from_secs(30);
 /// has more than it needs.
 pub async fn tend<C: Cluster>(cluster: Arc<C>, stop: CancellationToken) {
     let mut changes = cluster.changes();
-    let mut again: Option<Instant> = None;
+    let mut again: Option<(Instant, u64)> = None;
     loop {
         let node = cluster.node().clone();
         let state = cluster.state();
-        let may_ask = again.is_none_or(|at| Instant::now() >= at);
+        let may_ask =
+            again.is_none_or(|(at, unhanded)| Instant::now() >= at || state.unhanded() != unhanded);
         if state.room_wanted(&node) && may_ask {
+            tracing::info!("this worker asks the cluster for room in the pool");
             match cluster.room().await {
                 Ok(()) => {
                     again = None;
                     continue;
                 }
                 Err(why) => {
-                    tracing::warn!(%why, "the cluster hands no room of the pool now; asking again later");
-                    again = Some(Instant::now() + FULL);
+                    tracing::warn!(%why, "the cluster hands no room of the pool now; asking again when it has more, or later");
+                    again = Some((Instant::now() + FULL, state.unhanded()));
                 }
             }
         } else if let Some(piece) = state.spare(&node) {

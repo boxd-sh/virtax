@@ -93,9 +93,27 @@ module_down() {
     loaded=""
 }
 
+telemetry_of_common() {
+    awk '
+        /^[[:space:]]*\[/ {
+            inside = 0
+            header = $0
+            if (header ~ /^[[:space:]]*\[[[:space:]]*common\.telemetry([.][^]]*)?[[:space:]]*\]/) {
+                inside = 1
+                sub(/common\.telemetry/, "telemetry", header)
+                print ""
+                print header
+            }
+            next
+        }
+        inside { print }
+    ' "$1"
+}
+
 identity() {
     local node=$1 directory=$remote/run/$1
     mkdir -p "$directory/storage" "$directory/work"
+    (umask 077 && : >"$directory/storage.toml")
     {
         echo "node = \"$node\""
         echo "local = \"$directory/local\""
@@ -106,7 +124,11 @@ identity() {
         echo
         echo "[pools.storage-2]"
         echo "nguid = \"$storage_2\""
+        if [ -f "$bin/common.toml" ]; then
+            telemetry_of_common "$bin/common.toml"
+        fi
     } >"$directory/storage.toml"
+    chmod 600 "$directory/storage.toml"
     local second_from=$((512 * gib)) second_to=$((1024 * gib))
     [ "$second_to" -le "$storage_2_size" ] || second_to=$storage_2_size
     {

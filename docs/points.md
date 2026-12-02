@@ -55,9 +55,9 @@ $ vx point remove pnt_6f2b9c0e4a7d4183b5e9
 
 ```text
 $ vx machine hibernate mch_4e2d81f6a09c4b37d512
-The machine mch_4e2d81f6a09c4b37d512 will be hibernated.
+Hibernating machine mch_4e2d81f6a09c4b37d512
 $ vx machine wake mch_4e2d81f6a09c4b37d512
-The machine mch_4e2d81f6a09c4b37d512 will be running.
+Waking machine mch_4e2d81f6a09c4b37d512
 ```
 
 A hibernated machine's memory is put in the pool, and the machine stops using a worker: no processors and no memory there. It stays the same machine, with its id, name, devices, disks and addresses. When it wakes, it carries on where it left off on whichever worker has room, which need not be the one it left.

@@ -24,6 +24,7 @@ mod alter;
 mod disks;
 mod hibernation;
 mod machines;
+mod pool;
 mod services;
 
 const MIB: u64 = 1 << 20;
@@ -134,6 +135,7 @@ struct Held {
     ran: bool,
     held_taps: Vec<String>,
     boots: u64,
+    called_not_running: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -527,6 +529,7 @@ impl Vmm for FakeVmm {
             .map(|(_, phase)| *phase)
             == Some(machine::Phase::Running.into());
         if !running {
+            self.0.lock().unwrap().called_not_running += 1;
             return Err(Status::failed_precondition("the machine does not run"));
         }
         if self.2.load(std::sync::atomic::Ordering::Acquire) {
@@ -593,6 +596,23 @@ struct FakeProcesses {
 }
 
 impl FakeProcesses {
+    /// How many calls into init the vmm of `machine` refused because the
+    /// machine did not run.
+    fn called_not_running(&self, machine: &str) -> usize {
+        self.running
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(_, vmm)| vmm.0.lock().unwrap())
+            .filter(|held| {
+                held.holding
+                    .as_ref()
+                    .is_some_and(|(holding, _)| holding.id == machine)
+            })
+            .map(|held| held.called_not_running)
+            .sum()
+    }
+
     fn count(&self) -> usize {
         self.running.lock().unwrap().len()
     }
@@ -687,6 +707,7 @@ struct Here {
     grown: Vec<(String, u64)>,
     warming_slowly: BTreeSet<String>,
     saving_slowly: bool,
+    dropping_slowly: bool,
     keeping_fails: bool,
     keeping_nothing: bool,
     refused_keeps: usize,
@@ -718,6 +739,7 @@ impl FakeStorage {
         match order {
             O::Warm(warm) => here.warming_slowly.contains(&warm.volume),
             O::Save(_) => here.saving_slowly,
+            O::Drop(_) => here.dropping_slowly,
             _ => false,
         }
     }
@@ -3749,6 +3771,40 @@ async fn a_start_waiting_for_its_disk_holds_up_no_other_machine_and_what_is_want
     .expect("m is stopped once its start is done, as was wanted meanwhile");
     want(&bench.local, phase_of("m", Phase::Stopped)).await;
     assert_eq!(bench.phase("n"), Phase::Running);
+    bench.end().await;
+}
+
+#[tokio::test]
+async fn a_stopped_machine_is_said_stopped_only_once_its_disks_are_let_go() {
+    let bench = Bench::new().await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench.here.lock().unwrap().dropping_slowly = true;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_ne!(
+        bench.phase("m"),
+        Phase::Stopped,
+        "m is not said stopped while its storage server still has its disk"
+    );
+    bench.here.lock().unwrap().dropping_slowly = false;
+    want(&bench.local, phase_of("m", Phase::Stopped)).await;
+    assert!(
+        bench
+            .here
+            .lock()
+            .unwrap()
+            .dropped
+            .contains(&"m.root".to_owned()),
+        "its disk was let go before it was said stopped"
+    );
     bench.end().await;
 }
 

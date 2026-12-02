@@ -51,6 +51,9 @@ pub struct Volume {
     pub frozen: Vec<LayerName>,
     pub live: Option<LayerName>,
     pub open: Option<NodeName>,
+    /// The worker that still has the volume, until it says it let it go.
+    #[serde(default)]
+    pub held: Option<NodeName>,
 }
 
 impl Volume {
@@ -385,6 +388,10 @@ pub enum Change {
         segments: Vec<(PoolVolumeName, u64)>,
         by: NodeName,
     },
+    Dropped {
+        volumes: Vec<VolumeName>,
+        by: NodeName,
+    },
     Whole(AnyLayer),
     Here {
         layer: MemoryLayerName,
@@ -421,11 +428,13 @@ pub enum Change {
         to: NodeName,
         from: PointId,
     },
-    /// A move or a hibernation of the machine is called off, and why.
+    /// A move or a hibernation of the machine is called off, and why; a
+    /// hibernation is named by its point.
     Stayed {
         machine: MachineId,
         why: String,
         doing: Doing,
+        point: Option<PointId>,
     },
     Waiting {
         machine: MachineId,
@@ -516,6 +525,7 @@ impl State {
                 frozen: over.to_vec(),
                 live: Some(live.clone()),
                 open: None,
+                held: None,
             },
         );
         Ok(live)
@@ -545,6 +555,7 @@ impl State {
             frozen: source.frozen.clone(),
             live: None,
             open: None,
+            held: None,
         };
         match self.volumes.contains_key(&as_) {
             true => Err(Refused::Exists(format!("volume {as_}"))),
@@ -867,7 +878,11 @@ impl State {
                 name: name.0.clone(),
                 size: volume.size,
                 chain,
-                open: volume.open.as_ref().map(|node| node.0.clone()),
+                open: volume
+                    .held
+                    .as_ref()
+                    .or(volume.open.as_ref())
+                    .map(|node| node.0.clone()),
             },
             segments,
         ))
@@ -966,6 +981,16 @@ impl State {
                     is: LayerIs::Live { pushed: 0 },
                     segments: Vec::new(),
                 });
+                Ok(())
+            }
+            Change::Dropped { volumes, by } => {
+                for name in volumes {
+                    if let Some(volume) = self.volumes.get_mut(name)
+                        && volume.held.as_ref() == Some(by)
+                    {
+                        volume.held = None;
+                    }
+                }
                 Ok(())
             }
             Change::GivenBack {
@@ -1091,12 +1116,16 @@ impl State {
             Change::Stayed {
                 machine,
                 doing: Doing::Hibernation,
+                point,
                 ..
             } => {
                 let found = self
                     .machines
                     .get_mut(machine)
                     .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?;
+                if point.is_none() || found.from != *point {
+                    return Ok(());
+                }
                 if found.wanted == Phase::Hibernated
                     && matches!(found.phase, Phase::Running | Phase::Paused)
                 {
@@ -1149,15 +1178,11 @@ impl State {
         machine.phase = to;
         let disks = machine.disks.clone();
         let mut forgotten = None;
-        let called_off = matches!(to, Phase::Running | Phase::Paused)
-            && was != Phase::Hibernated
-            && machine.wanted == Phase::Hibernated;
-        if called_off {
-            machine.wanted = to;
-        }
         let open = match to {
             Phase::Running | Phase::Paused => {
-                forgotten = machine.from.take().filter(|_| was == Phase::Hibernated);
+                if was == Phase::Hibernated {
+                    forgotten = machine.from.take();
+                }
                 machine.on = Some(on.clone());
                 Some(on.clone())
             }
@@ -1177,24 +1202,11 @@ impl State {
                 volume.open = open.clone();
             }
         }
-        let mut gone: Vec<PointId> = forgotten.into_iter().collect();
-        if called_off {
-            gone.extend(
-                self.points
-                    .iter()
-                    .filter(|(_, point)| {
-                        point.of == *id
-                            && point.kept == Kept::ForTheMachineAlone
-                            && point.taken.is_some()
-                    })
-                    .map(|(point, _)| point.clone()),
-            );
-        }
-        for point in gone {
-            if let Some(gone) = self.points.remove(&point) {
-                for disk in gone.taken.into_iter().flat_map(|taken| taken.disks) {
-                    self.volumes.remove(&disk.volume);
-                }
+        if let Some(point) = forgotten
+            && let Some(gone) = self.points.remove(&point)
+        {
+            for disk in gone.taken.into_iter().flat_map(|taken| taken.disks) {
+                self.volumes.remove(&disk.volume);
             }
         }
         Ok(())
@@ -1392,6 +1404,7 @@ mod tests {
                 frozen: Vec::new(),
                 live: Some(live.clone()),
                 open: None,
+                held: None,
             },
         );
         state.layers.insert(
@@ -1649,6 +1662,37 @@ mod tests {
                 segments: Vec::new(),
             },
         );
+    }
+
+    #[test]
+    fn a_volume_held_by_a_worker_is_answered_open_there_until_that_worker_lets_it_go() {
+        let mut state = state();
+        frozen_base(&mut state);
+        let name = VolumeName::from("m.root");
+        state
+            .add_volume(name.clone(), MIB, &["base".into()])
+            .unwrap();
+        state.volumes.get_mut(&name).unwrap().held = Some("worker-1".into());
+        let open = |state: &State| state.volume(&name).unwrap().0.open;
+        assert_eq!(open(&state), Some("worker-1".to_owned()));
+        state
+            .apply(&Change::Dropped {
+                volumes: vec![name.clone()],
+                by: "worker-2".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            open(&state),
+            Some("worker-1".to_owned()),
+            "another worker's Dropped changes nothing"
+        );
+        state
+            .apply(&Change::Dropped {
+                volumes: vec![name.clone()],
+                by: "worker-1".into(),
+            })
+            .unwrap();
+        assert_eq!(open(&state), None);
     }
 
     #[test]

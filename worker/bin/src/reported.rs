@@ -122,6 +122,7 @@ pub fn reporting(change: &Change) -> Reporting {
             machine,
             why,
             doing,
+            point,
         } => R::Stayed(cluster::reported::Stayed {
             machine: machine.0.clone(),
             why: why.clone(),
@@ -131,7 +132,10 @@ pub fn reporting(change: &Change) -> Reporting {
             }
             .into(),
             at: None,
-            point: String::new(),
+            point: point
+                .as_ref()
+                .map(|point| point.0.clone())
+                .unwrap_or_default(),
         }),
         Change::Waiting { machine, why } => R::Waiting(cluster::reported::Waiting {
             machine: machine.0.clone(),
@@ -174,6 +178,10 @@ pub fn reporting(change: &Change) -> Reporting {
                 })
                 .collect(),
             node: by.0.clone(),
+        }),
+        Change::Dropped { volumes, by } => R::Dropped(cluster::reported::Dropped {
+            node: by.0.clone(),
+            volumes: volumes.iter().map(|volume| volume.0.clone()).collect(),
         }),
         Change::Pushed { .. } => return Reporting::Unreported,
     };

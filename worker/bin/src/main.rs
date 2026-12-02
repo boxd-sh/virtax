@@ -755,10 +755,7 @@ async fn serve<C: cluster::Cluster>(
             .map_err(anyhow::Error::from)
         },
         worker.work(stop.clone()),
-        async {
-            measure::measure(cluster.clone(), stop.clone(), putting_away, heard).await;
-            anyhow::Ok(())
-        },
+        async { measure::on_own_thread(cluster.clone(), stop.clone(), putting_away, heard).await },
         async {
             if let Some(names) = names {
                 names.await;

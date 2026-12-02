@@ -608,7 +608,7 @@ async fn list_and_start() {
     let output = vx(api, &["machine", "list", "--phase", "paused"], b"").await;
     assert_eq!(text(&output.stdout), "No machines.\n");
     let output = vx(api, &["machine", "start", "m-1"], b"").await;
-    assert_eq!(text(&output.stdout), "The machine m-1 will be running.\n");
+    assert_eq!(text(&output.stdout), "Starting machine m-1\n");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -849,6 +849,10 @@ async fn stop_sends_force_and_grace() {
     ] {
         let output = vx(api, words, b"").await;
         assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+        assert_eq!(
+            text(&output.stdout),
+            format!("Stopping machine {}\n", words[2])
+        );
     }
     let stopped = STOPPED
         .lock()

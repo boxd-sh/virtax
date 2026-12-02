@@ -239,38 +239,92 @@ impl Engine {
         found.held_elsewhere == 0 && found.sealed == 0
     }
 
-    /// Whether this worker's local copy of live layer `name` is where its log
-    /// goes on, though another worker holds segments of it: this worker took
-    /// the layer over from the pool (its record's `local_from` is where its
-    /// own part of the log begins), and the pool has nothing of the log at or
-    /// after that point that this worker has not got. A local copy left from
-    /// before the layer went to another worker and came back is not: the
-    /// other worker's segments lie past it.
-    fn local_is_current(&self, name: &LayerName, found: &Found) -> bool {
+    /// Whether this worker's local copy of layer `name` may be read as the
+    /// layer: its record names the layer, and no segment of the layer's log
+    /// in the pool was written by another node at or after where this copy
+    /// began to be its own (`local_from`). A copy left from before another
+    /// worker wrote the layer is never read; the layer is read from the pool.
+    /// For a live layer, also nothing of the log in the pool from there on
+    /// lies past this copy's last segment.
+    fn local_store_fits(&self, name: &LayerName, found: &Found, live: bool) -> Result<(), String> {
         let dir = self.shared.layers_root.join(escaped(name.as_str()));
         let Some(state) = fs::read(dir.join("layer"))
             .ok()
             .and_then(|record| LayerState::decode(&record).ok())
             .filter(|state| state.layer == name.as_str() && state.segment == self.shared.segment)
         else {
-            return false;
+            return Err("its record does not name this layer".to_owned());
         };
-        if state.local_from == u64::MAX {
-            return false;
+        let own_from = match state.local_from {
+            u64::MAX => u64::MAX,
+            from => from / self.shared.segment,
+        };
+        let here = self.shared.pools.node.as_str();
+        if let Some((ordinal, writer)) = found
+            .log_writers
+            .iter()
+            .find(|(ordinal, writer)| writer.as_str() != here && u64::from(**ordinal) >= own_from)
+        {
+            return Err(format!(
+                "{writer} wrote segment {ordinal} of its log, at or after where this copy began to be this worker's own ({})",
+                state.local_from
+            ));
         }
-        let own_from = state.local_from / self.shared.segment;
+        if !live {
+            return Ok(());
+        }
         let last_local = fs::read_dir(&dir).ok().and_then(|entries| {
             entries
                 .filter_map(Result::ok)
                 .filter_map(|entry| entry.file_name().to_str()?.parse::<u64>().ok())
                 .max()
         });
-        found
+        match found
             .log
             .keys()
             .map(|ordinal| u64::from(*ordinal))
             .filter(|ordinal| *ordinal >= own_from)
-            .all(|ordinal| last_local.is_some_and(|last| ordinal <= last))
+            .find(|ordinal| last_local.is_none_or(|last| *ordinal > last))
+        {
+            Some(ordinal) => Err(format!(
+                "the pool has segment {ordinal} of its log, past this copy's last ({last_local:?})"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Sets aside this worker's copy of `name` when it may not be read as the
+    /// layer, so that the layer is opened from the pool.
+    fn set_aside_unless_fits(
+        &self,
+        name: &LayerName,
+        found: &Found,
+        live: bool,
+    ) -> Result<bool, EngineError> {
+        if !LayerStore::exists(&self.shared.layers_root, name.as_str()) {
+            return Ok(false);
+        }
+        let why = match self.local_store_fits(name, found, live) {
+            Ok(()) => return Ok(true),
+            Err(why) => why,
+        };
+        let dir = self.shared.layers_root.join(escaped(name.as_str()));
+        let aside = self.shared.layers_root.join(super::room::DROPPED);
+        static ASIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let away = aside.join(format!(
+            "aside-{}-{}",
+            ASIDE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            escaped(name.as_str())
+        ));
+        tracing::warn!(layer = %name, why, "this worker's copy of a layer is set aside, and the layer is read from the pool");
+        fs::create_dir_all(&aside)
+            .and_then(|()| fs::rename(&dir, &away))
+            .map_err(|source| EngineError::Io {
+                what: format!("setting aside {}", dir.display()),
+                source,
+            })?;
+        super::room::deleted(&[away]);
+        Ok(false)
     }
 
     fn frozen_layer(
@@ -300,7 +354,7 @@ impl Engine {
             return Ok(layer);
         }
         let mine = self.holds_all(&found);
-        if mine && LayerStore::exists(&self.shared.layers_root, name.as_str()) {
+        if self.set_aside_unless_fits(name, &found, true)? {
             let layer = self.recovered(name, &found, Phase::Sealed)?;
             self.remember(&layer);
             self.start_pushing(&layer);
@@ -348,6 +402,7 @@ impl Engine {
             }
             Err(error) => return Err(error),
         };
+        self.set_aside_unless_fits(name, found, false)?;
         let store = LayerStore::open(
             &self.shared.layers_root,
             name.as_str(),
@@ -506,8 +561,7 @@ impl Engine {
             .keys()
             .next_back()
             .map_or(0, |last| (u64::from(*last) + 1) * self.shared.segment);
-        let local = LayerStore::exists(&self.shared.layers_root, name.as_str());
-        let layer = if local && (self.holds_all(&found) || self.local_is_current(name, &found)) {
+        let layer = if self.set_aside_unless_fits(name, &found, true)? {
             self.recovered(name, &found, Phase::Live)?
         } else if !found.log.is_empty() {
             self.replayed(name, &found, end, Phase::Live)?
@@ -615,13 +669,17 @@ impl Engine {
                 }
                 Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
             };
+            let open_here = record.open.as_ref() == Some(&self.shared.pools.node);
             let left_here = record
                 .chain
                 .frozen
                 .iter()
                 .chain(&record.chain.live)
                 .any(|layer| LayerStore::exists(&self.shared.layers_root, layer.as_str()));
-            if !left_here {
+            if !open_here || !left_here {
+                if left_here {
+                    tracing::info!(%volume, open = ?record.open, "a volume that is not open here is let go without opening it again");
+                }
                 self.shared.tell(Told::Dropped(volume.clone()));
                 return Ok(());
             }

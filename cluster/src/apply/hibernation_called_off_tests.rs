@@ -158,6 +158,22 @@ fn segment_of(state: &proto::State, at: u64) -> Option<&proto::segment::Use> {
         .and_then(|segment| segment.r#use.as_ref())
 }
 
+fn stayed(state: &mut proto::State, machine: &str, point: &str, why: &str) {
+    done::<proto::Placed>(report(
+        state,
+        Reported::Stayed(proto::reported::Stayed {
+            machine: String::from(machine),
+            why: String::from(why),
+            doing: proto::Doing::Hibernation.into(),
+            point: String::from(point),
+            at: Some(prost_types::Timestamp {
+                seconds: 1_000,
+                nanos: 0,
+            }),
+        }),
+    ));
+}
+
 #[test]
 fn a_hibernation_called_off_leaves_no_point_behind_and_the_next_one_goes_through() {
     let mut state = cluster();
@@ -177,7 +193,12 @@ fn a_hibernation_called_off_leaves_no_point_behind_and_the_next_one_goes_through
             .iter()
             .any(|known| known.point == "m1.hibernate.1")
     );
-    transition(&mut state, "m1", Phase::Running);
+    stayed(
+        &mut state,
+        "m1",
+        "m1.hibernate.1",
+        "its state could not be saved",
+    );
     assert_eq!(
         state.machines[0].wanted(),
         Phase::Running,
@@ -228,7 +249,12 @@ fn a_hibernation_called_off_after_its_point_was_kept_drops_the_point_and_its_roo
         Some(proto::segment::Use::Sealed(_))
     ));
     assert!(state.taken.iter().any(|known| known.kept));
-    transition(&mut state, "m1", Phase::Running);
+    stayed(
+        &mut state,
+        "m1",
+        "m1.hibernate.1",
+        "its state could not be saved",
+    );
     let machine = &state.machines[0];
     assert_eq!(machine.phase(), Phase::Running);
     assert_eq!(machine.wanted(), Phase::Running);
@@ -266,7 +292,12 @@ fn a_paused_machine_whose_hibernation_is_called_off_stays_paused_and_is_wanted_p
     transition(&mut state, "m1", Phase::Paused);
     hibernate(&mut state, "m1");
     taken(&mut state, "m1.hibernate.1", "m1", "m1.a");
-    transition(&mut state, "m1", Phase::Paused);
+    stayed(
+        &mut state,
+        "m1",
+        "m1.hibernate.1",
+        "its state could not be saved",
+    );
     assert_eq!(state.machines[0].phase(), Phase::Paused);
     assert_eq!(state.machines[0].wanted(), Phase::Paused);
     assert!(state.taken.is_empty());
@@ -274,25 +305,8 @@ fn a_paused_machine_whose_hibernation_is_called_off_stays_paused_and_is_wanted_p
     assert_eq!(state.machines[0].wanted(), Phase::Hibernated);
 }
 
-fn stayed(state: &mut proto::State, machine: &str, doing: proto::Doing, why: &str) {
-    done::<proto::Placed>(report(
-        state,
-        Reported::Stayed(proto::reported::Stayed {
-            machine: String::from(machine),
-            why: String::from(why),
-            doing: doing.into(),
-            point: String::new(),
-            at: Some(prost_types::Timestamp {
-                seconds: 1_000,
-                nanos: 0,
-            }),
-        }),
-    ));
-}
-
 #[test]
-fn a_worker_that_says_why_it_calls_a_hibernation_off_calls_it_off_and_the_why_is_kept_in_either_order()
- {
+fn a_worker_that_says_why_it_calls_a_hibernation_off_calls_it_off_and_each_call_off_is_kept() {
     let mut state = cluster();
     disk(&mut state, "d1");
     done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
@@ -307,7 +321,7 @@ fn a_worker_that_says_why_it_calls_a_hibernation_off_calls_it_off_and_the_why_is
     stayed(
         &mut state,
         "m1",
-        proto::Doing::Hibernation,
+        "m1.hibernate.1",
         "its state could not be saved",
     );
     assert_eq!(state.machines[0].wanted(), Phase::Running);
@@ -330,8 +344,12 @@ fn a_worker_that_says_why_it_calls_a_hibernation_off_calls_it_off_and_the_why_is
     hibernate(&mut state, "m1");
     taken(&mut state, "m1.hibernate.2", "m1", "m1.b");
     transition(&mut state, "m1", Phase::Running);
-    assert_eq!(state.machines[0].wanted(), Phase::Running);
-    stayed(&mut state, "m1", proto::Doing::Hibernation, "it ran on");
+    assert_eq!(
+        state.machines[0].wanted(),
+        Phase::Hibernated,
+        "a phase told alone calls nothing off"
+    );
+    stayed(&mut state, "m1", "m1.hibernate.2", "it ran on");
     assert_eq!(state.machines[0].wanted(), Phase::Running);
     assert_eq!(state.called_off["m1"].times, 2, "each call-off is told");
     assert_eq!(state.called_off["m1"].why, "it ran on");
@@ -348,7 +366,7 @@ fn a_worker_that_says_why_it_calls_a_hibernation_off_calls_it_off_and_the_why_is
         state.called_off.is_empty() && state.machines[0].called_off.is_none(),
         "a hibernation that goes through forgets the last call-off"
     );
-    stayed(&mut state, "m1", proto::Doing::Hibernation, "late");
+    stayed(&mut state, "m1", "m1.hibernate.3", "late");
     assert_eq!(state.machines[0].phase(), Phase::Hibernated);
     assert!(
         state.called_off.is_empty(),
@@ -379,7 +397,7 @@ fn a_machine_shows_its_last_call_off_with_why_and_when_until_it_is_stopped() {
     stayed(
         &mut state,
         "m1",
-        proto::Doing::Hibernation,
+        "m1.hibernate.1",
         "its state could not be saved",
     );
     let shown = state.machines[0]
@@ -394,6 +412,20 @@ fn a_machine_shows_its_last_call_off_with_why_and_when_until_it_is_stopped() {
         state.machines[0].called_off.is_some(),
         "the phase told with the call-off keeps it"
     );
+    hibernate(&mut state, "m1");
+    assert!(
+        state.machines[0].called_off.is_none(),
+        "a new hibernation asked for is never shown beside the old call-off"
+    );
+    taken(&mut state, "m1.hibernate.2", "m1", "m1.b");
+    stayed(&mut state, "m1", "m1.hibernate.2", "it ran on");
+    assert_eq!(
+        state.machines[0]
+            .called_off
+            .as_ref()
+            .map(|off| off.why.as_str()),
+        Some("it ran on")
+    );
     done::<proto::Wanted>(apply(
         &mut state,
         change(Change::StopMachine(proto::StopMachine {
@@ -404,4 +436,161 @@ fn a_machine_shows_its_last_call_off_with_why_and_when_until_it_is_stopped() {
     transition(&mut state, "m1", Phase::Stopped);
     assert!(state.machines[0].called_off.is_none(), "a stop forgets it");
     assert!(state.called_off.is_empty());
+}
+
+#[test]
+fn a_late_report_of_a_call_off_never_undoes_the_hibernation_asked_for_after_it() {
+    let mut state = cluster();
+    disk(&mut state, "d1");
+    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    transition(&mut state, "m1", Phase::Running);
+    hibernate(&mut state, "m1");
+    taken(&mut state, "m1.hibernate.1", "m1", "m1.a");
+    stayed(
+        &mut state,
+        "m1",
+        "m1.hibernate.1",
+        "its state could not be saved",
+    );
+    assert_eq!(state.machines[0].wanted(), Phase::Running);
+
+    hibernate(&mut state, "m1");
+    transition(&mut state, "m1", Phase::Running);
+    assert_eq!(
+        state.machines[0].wanted(),
+        Phase::Hibernated,
+        "the call-off's late phase report leaves the new wish"
+    );
+    stayed(
+        &mut state,
+        "m1",
+        "m1.hibernate.1",
+        "its state could not be saved",
+    );
+    assert_eq!(
+        state.machines[0].wanted(),
+        Phase::Hibernated,
+        "the same call-off told again leaves it"
+    );
+    stayed(&mut state, "m1", "", "a call-off that names no hibernation");
+    assert_eq!(
+        state.machines[0].wanted(),
+        Phase::Hibernated,
+        "nor does one that names none"
+    );
+    assert_eq!(state.called_off["m1"].times, 1);
+
+    taken(&mut state, "m1.hibernate.2", "m1", "m1.b");
+    stayed(&mut state, "m1", "m1.hibernate.1", "late again");
+    assert_eq!(
+        state.machines[0].from.as_deref(),
+        Some("m1.hibernate.2"),
+        "a call-off of the earlier hibernation leaves the one going on"
+    );
+    grant(&mut state, 0, Name::State(String::from("m1.hibernate.2")));
+    done::<proto::Noted>(report(
+        &mut state,
+        Reported::Kept(String::from("m1.hibernate.2")),
+    ));
+    transition(&mut state, "m1", Phase::Hibernated);
+    let machine = &state.machines[0];
+    assert_eq!(
+        (machine.phase(), machine.wanted()),
+        (Phase::Hibernated, Phase::Hibernated)
+    );
+    assert_eq!(machine.from.as_deref(), Some("m1.hibernate.2"));
+}
+
+fn hibernated(state: &mut proto::State, point: &str, layer: &str, at: u64) {
+    hibernate(state, "m1");
+    taken(state, point, "m1", layer);
+    grant(state, at, Name::State(String::from(point)));
+    done::<proto::Noted>(report(state, Reported::Kept(String::from(point))));
+    transition(state, "m1", Phase::Hibernated);
+}
+
+fn wake(state: &mut proto::State) {
+    done::<proto::Wanted>(apply(
+        state,
+        change(Change::WakeMachine(proto::WakeMachine {
+            machine: String::from("m1"),
+            on: String::new(),
+        })),
+    ));
+    transition(state, "m1", Phase::Running);
+}
+
+#[test]
+fn a_woken_machine_leaves_no_point_of_its_hibernation_behind_and_its_state_room_is_free() {
+    let mut state = cluster();
+    disk(&mut state, "d1");
+    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    transition(&mut state, "m1", Phase::Running);
+    for (round, at) in [(1, 0), (2, 64 << 20)] {
+        let point = format!("m1.hibernate.{round}");
+        hibernated(&mut state, &point, &format!("m1.{round}"), at);
+        assert!(matches!(
+            segment_of(&state, at),
+            Some(proto::segment::Use::Sealed(_))
+        ));
+        wake(&mut state);
+        assert_eq!(state.machines[0].phase(), Phase::Running);
+        assert_eq!(state.machines[0].from, None);
+        assert!(
+            state.taken.iter().all(|known| known.point != point),
+            "round {round}: the point the machine woke from is gone"
+        );
+        assert!(
+            !matches!(segment_of(&state, at), Some(proto::segment::Use::Sealed(_))),
+            "round {round}: the room its state took is given back"
+        );
+    }
+}
+
+#[test]
+fn a_point_captured_while_its_machine_was_hibernated_outlives_the_wake() {
+    let mut state = cluster();
+    disk(&mut state, "d1");
+    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    transition(&mut state, "m1", Phase::Running);
+    hibernated(&mut state, "m1.hibernate.1", "m1.a", 0);
+    let blocks: Vec<proto::CapturedDisk> = state.machines[0]
+        .shape
+        .iter()
+        .flat_map(|shape| &shape.devices)
+        .filter_map(|device| match &device.kind {
+            Some(model::device::Kind::Block(block)) => Some(proto::CapturedDisk {
+                name: block.name.clone(),
+                disk: String::from("d1-copy"),
+                live: String::from("d1-copy-live"),
+            }),
+            _ => None,
+        })
+        .collect();
+    done::<model::Point>(apply(
+        &mut state,
+        change(Change::CaptureMachine(proto::CaptureMachine {
+            machine: String::from("m1"),
+            point: String::from("p1"),
+            made: None,
+            described: None,
+            disks: blocks,
+        })),
+    ));
+    assert_eq!(
+        state.carried.get("p1").map(String::as_str),
+        Some("m1.hibernate.1")
+    );
+    wake(&mut state);
+    assert!(
+        state
+            .taken
+            .iter()
+            .any(|known| known.point == "m1.hibernate.1"),
+        "a point a caller captured from the hibernation keeps what it was made of"
+    );
+    assert!(matches!(
+        segment_of(&state, 0),
+        Some(proto::segment::Use::Sealed(_))
+    ));
 }

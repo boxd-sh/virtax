@@ -213,3 +213,186 @@ fn memory_put_away_and_its_room_are_recorded_together_when_either_moves() {
         "first said"
     );
 }
+
+#[test]
+fn a_worker_s_own_disk_is_recorded_when_first_said_and_when_it_moves_by_more_than_a_little() {
+    let told = |member: &crate::proto::Member, used: u64| {
+        capacity_told(
+            member,
+            None,
+            &Default::default(),
+            "w",
+            &crate::proto::Usage {
+                disk: Some(1000 * GIB),
+                disk_used: Some(used),
+                disk_unpushed: Some(used / 2),
+                disk_cached: Some(used / 4),
+                ..usage(None)
+            },
+        )
+    };
+    let first = told(&member(None), 100 * GIB).expect("first said");
+    assert_eq!(
+        (
+            first.disk,
+            first.disk_used,
+            first.disk_unpushed,
+            first.disk_cached
+        ),
+        (
+            Some(1000 * GIB),
+            Some(100 * GIB),
+            Some(50 * GIB),
+            Some(25 * GIB)
+        )
+    );
+    let mut state = crate::proto::State::default();
+    let joined = crate::apply::apply(
+        &mut state,
+        crate::proto::Change {
+            change: Some(crate::proto::change::Change::Join(crate::proto::JoinNode {
+                name: String::from("w"),
+                at: String::from("10.0.0.1"),
+                kind: crate::proto::NodeKind::Worker as i32,
+            })),
+        },
+    );
+    assert!(matches!(joined, crate::apply::Outcome::Done(_)));
+    let applied = crate::apply::apply(
+        &mut state,
+        crate::proto::Change {
+            change: Some(crate::proto::change::Change::Capacity(first)),
+        },
+    );
+    assert!(matches!(applied, crate::apply::Outcome::Done(_)));
+    let recorded = state.members[0].clone();
+    assert_eq!(recorded.disk_used, Some(100 * GIB));
+    assert_eq!(recorded.disk_cached, Some(25 * GIB));
+    assert!(
+        told(&recorded, 100 * GIB + 512 * (1 << 20)).is_none(),
+        "half a GiB of a hundred is not told"
+    );
+    assert_eq!(
+        told(&recorded, 102 * GIB).and_then(|capacity| capacity.disk_used),
+        Some(102 * GIB),
+        "two GiB of a hundred is, however large the disk"
+    );
+}
+
+fn joined_worker() -> crate::proto::State {
+    let mut state = crate::proto::State::default();
+    let joined = crate::apply::apply(
+        &mut state,
+        crate::proto::Change {
+            change: Some(crate::proto::change::Change::Join(crate::proto::JoinNode {
+                name: String::from("w"),
+                at: String::from("10.0.0.1"),
+                kind: crate::proto::NodeKind::Worker as i32,
+            })),
+        },
+    );
+    assert!(matches!(joined, crate::apply::Outcome::Done(_)));
+    state
+}
+
+fn record(state: &mut crate::proto::State, usage: &crate::proto::Usage) -> bool {
+    let member = state.members[0].clone();
+    let Some(capacity) = capacity_told(&member, None, &Default::default(), "w", usage) else {
+        return false;
+    };
+    let applied = crate::apply::apply(
+        state,
+        crate::proto::Change {
+            change: Some(crate::proto::change::Change::Capacity(capacity)),
+        },
+    );
+    assert!(matches!(applied, crate::apply::Outcome::Done(_)));
+    true
+}
+
+#[test]
+fn memory_put_away_is_recorded_on_its_own_scale_and_cleared_when_no_longer_told() {
+    let mut state = joined_worker();
+    let large = |away: Option<u64>, room: Option<u64>| crate::proto::Usage {
+        cpus: 64,
+        memory_total: 755 * GIB,
+        memory_put_away: away,
+        put_away_room: room,
+        ..Default::default()
+    };
+    assert!(record(&mut state, &large(Some(0), Some(12 * GIB))));
+    let mib = 1 << 20;
+    assert!(
+        record(
+            &mut state,
+            &large(Some(6687 * mib), Some(12 * GIB - 6687 * mib))
+        ),
+        "6.53 GiB put away on a 755 GiB worker is told: from nothing it always is"
+    );
+    assert_eq!(state.members[0].memory_put_away, Some(6687 * mib));
+    assert!(
+        !record(
+            &mut state,
+            &large(Some(6700 * mib), Some(12 * GIB - 6700 * mib))
+        ),
+        "13 MiB more is not"
+    );
+    assert!(
+        record(
+            &mut state,
+            &large(Some(6800 * mib), Some(12 * GIB - 6800 * mib))
+        ),
+        "a hundred MiB more is: more than 64 MiB and a hundredth of it"
+    );
+    assert!(record(&mut state, &large(None, None)));
+    assert_eq!(
+        (
+            state.members[0].memory_put_away,
+            state.members[0].put_away_room
+        ),
+        (None, None),
+        "a worker that no longer tells it has it cleared"
+    );
+    assert!(!record(&mut state, &large(None, None)));
+}
+
+#[test]
+fn a_small_figure_of_a_large_disk_is_recorded_on_its_own_scale_and_cleared_when_no_longer_told() {
+    let mut state = joined_worker();
+    let disk = |unpushed: u64| crate::proto::Usage {
+        cpus: 64,
+        memory_total: 512 * GIB,
+        disk: Some(7 * 1024 * GIB),
+        disk_used: Some(3 * 1024 * GIB),
+        disk_unpushed: Some(unpushed),
+        disk_cached: Some(2 * 1024 * GIB),
+        ..Default::default()
+    };
+    assert!(record(&mut state, &disk(2 * GIB)));
+    assert!(
+        record(&mut state, &disk(3 * GIB)),
+        "a GiB more not in the pool yet is told on a 7 TiB disk"
+    );
+    assert_eq!(state.members[0].disk_unpushed, Some(3 * GIB));
+    assert!(record(&mut state, &disk(0)), "down to nothing always is");
+    assert_eq!(state.members[0].disk_unpushed, Some(0));
+    assert!(record(
+        &mut state,
+        &crate::proto::Usage {
+            cpus: 64,
+            memory_total: 512 * GIB,
+            ..Default::default()
+        }
+    ));
+    let member = &state.members[0];
+    assert_eq!(
+        (
+            member.disk,
+            member.disk_used,
+            member.disk_unpushed,
+            member.disk_cached
+        ),
+        (None, None, None, None),
+        "a worker that no longer tells its disk has it cleared"
+    );
+}

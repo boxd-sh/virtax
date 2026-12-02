@@ -1,6 +1,6 @@
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use prost::Message;
@@ -18,6 +18,9 @@ const STOP: &str = "/virtax.init.Init/Stop";
 const PATIENCE: Duration = Duration::from_secs(120);
 const AGAIN: Duration = Duration::from_secs(1);
 const FIRST_PAUSE: Duration = Duration::from_millis(50);
+/// How long one try of begin may take before it is taken as failed and tried
+/// again: a connection to init that went dead without a word never answers.
+const TRY: Duration = Duration::from_secs(20);
 const LONGEST: Duration = Duration::from_secs(60);
 
 fn run(run: &model::Run) -> init::Run {
@@ -178,16 +181,31 @@ pub async fn stop(socket: &std::path::Path, grace: Duration) -> anyhow::Result<(
 
 pub async fn tell(machine: String, socket: PathBuf, told: init::BeginRequest) {
     let begin = told.encode_to_vec();
-    let started = Instant::now();
+    keep_asking(machine, || once(&socket, &begin)).await;
+}
+
+/// Asks init to begin until it has, each try bounded by [`TRY`], whether the
+/// machine has just booted or was carried on from a point.
+async fn keep_asking<F, Asked>(machine: String, ask: F)
+where
+    F: Fn() -> Asked,
+    Asked: std::future::Future<Output = anyhow::Result<init::BeginAnswer>>,
+{
+    let started = tokio::time::Instant::now();
     let mut pause = FIRST_PAUSE;
     let mut warned = false;
     let mut tries: u32 = 0;
     loop {
         tries += 1;
-        match once(&socket, &begin).await {
+        let tried = match tokio::time::timeout(TRY, ask()).await {
+            Ok(tried) => tried,
+            Err(_) => Err(anyhow!("init did not answer within {TRY:?}")),
+        };
+        match tried {
             Ok(answer) => {
                 tracing::info!(%machine, began = answer.began, tries, took_ms = started.elapsed().as_millis(), "init began what the machine runs");
                 let id = MachineId::from(machine.as_str());
+                waiting::over(&id, waiting::Source::Begin);
                 match unset(&answer.unset) {
                     Some(why) => waiting::says(&id, waiting::Source::Variables, why),
                     None => waiting::over(&id, waiting::Source::Variables),
@@ -198,11 +216,19 @@ pub async fn tell(machine: String, socket: PathBuf, told: init::BeginRequest) {
                 tracing::warn!(%machine, "init did not answer the first begin; trying again: {error:#}");
             }
             Err(error) if warned || started.elapsed() < PATIENCE => {
-                tracing::debug!(%machine, "init does not answer yet: {error:#}");
+                tracing::info!(%machine, tries, "init does not answer yet: {error:#}");
             }
             Err(error) => {
                 warned = true;
-                tracing::warn!(%machine, "init has not begun what the machine runs; trying again for as long as it runs: {error:#}");
+                tracing::warn!(%machine, tries, "init has not begun what the machine runs; trying again for as long as it runs: {error:#}");
+                waiting::says(
+                    &MachineId::from(machine.as_str()),
+                    waiting::Source::Begin,
+                    format!(
+                        "init in the machine has not begun its command after {tries} tries in {} s; the worker keeps asking: {error:#}",
+                        started.elapsed().as_secs()
+                    ),
+                );
             }
         }
         tokio::time::sleep(pause).await;
@@ -229,6 +255,8 @@ fn longer(pause: Duration) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     struct OneSecret;
@@ -327,6 +355,68 @@ mod tests {
         };
         assert_eq!(run(&named).stop_signal.as_deref(), Some("RTMIN+3"));
         assert_eq!(run(&model::Run::default()).stop_signal, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_begin_that_fails_and_then_hangs_is_tried_again_until_init_answers() {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting = Arc::clone(&asked);
+        let ask = move || {
+            let tries = counting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                match tries {
+                    0 => Err(anyhow!("h2 protocol error: http2 error")),
+                    1 => std::future::pending().await,
+                    _ => Ok(init::BeginAnswer {
+                        began: "mch_carried".into(),
+                        unset: Vec::new(),
+                    }),
+                }
+            }
+        };
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(3600),
+            keep_asking("mch_carried".into(), ask),
+        )
+        .await
+        .expect("init is asked again after a try that hangs, and begins");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(
+            started.elapsed() >= TRY,
+            "the hanging try was given up after its bound"
+        );
+        assert!(started.elapsed() < TRY + Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_machine_whose_init_never_begins_says_why_it_waits_and_stops_saying_once_it_has() {
+        let id = MachineId::from("mch_silent");
+        let answering = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let answers = Arc::clone(&answering);
+        let ask = move || {
+            let answers = answers.load(std::sync::atomic::Ordering::SeqCst);
+            async move {
+                match answers {
+                    true => Ok(init::BeginAnswer {
+                        began: "mch_silent".into(),
+                        unset: Vec::new(),
+                    }),
+                    false => std::future::pending().await,
+                }
+            }
+        };
+        let asking = tokio::spawn(keep_asking("mch_silent".into(), ask));
+        tokio::time::sleep(PATIENCE + TRY * 2).await;
+        let said =
+            waiting::reason(&id, waiting::Source::Begin).expect("the machine says why it waits");
+        assert!(said.contains("has not begun"), "{said}");
+        answering.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(LONGEST + TRY, asking)
+            .await
+            .expect("it begins once init answers")
+            .unwrap();
+        assert_eq!(waiting::reason(&id, waiting::Source::Begin), None);
     }
 
     #[test]

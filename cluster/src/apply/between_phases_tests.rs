@@ -275,3 +275,98 @@ fn a_paused_machine_on_a_worker_is_moved_and_one_between_phases_is_not() {
         "a paused machine is moved"
     );
 }
+
+fn taken(state: &mut proto::State, point: &str, layer: &str) {
+    done::<proto::Noted>(report(
+        state,
+        Reported::Taken(proto::TakenHere {
+            point: String::from(point),
+            of: Some(proto::Taken {
+                memory: vec![proto::MemoryRegion {
+                    at: 0,
+                    size: 1 << 20,
+                    layers: vec![String::from(layer)],
+                }],
+                disks: Vec::new(),
+            }),
+            machine: String::from("m1"),
+        }),
+    ));
+}
+
+#[test]
+fn a_paused_machine_that_is_moved_arrives_paused_and_is_at_rest_where_it_landed() {
+    let mut state = made();
+    done::<proto::Member>(apply(
+        &mut state,
+        change(Change::Join(proto::JoinNode {
+            name: String::from("w2"),
+            at: String::from("10.0.0.2"),
+            kind: proto::NodeKind::Worker as i32,
+        })),
+    ));
+    transition(&mut state, "m1", Phase::Running);
+    done::<proto::Wanted>(ask(
+        &mut state,
+        Change::PauseMachine(proto::PauseMachine {
+            machine: String::from("m1"),
+        }),
+    ));
+    transition(&mut state, "m1", Phase::Paused);
+    let moving: proto::Placed = done(ask(&mut state, moved()));
+    assert_eq!(moving.moving.as_deref(), Some("w2"));
+    taken(&mut state, "m1.move.1", "m1.a");
+    done::<proto::Placed>(report(
+        &mut state,
+        Reported::Moved(proto::reported::Moved {
+            machine: String::from("m1"),
+            to: String::from("w2"),
+            from: String::from("m1.move.1"),
+        }),
+    ));
+    assert_eq!(state.machines[0].from.as_deref(), Some("m1.move.1"));
+    done::<proto::Placed>(report(
+        &mut state,
+        Reported::Transition(proto::Transition {
+            machine: String::from("m1"),
+            to: Phase::Paused as i32,
+            on: String::from("w2"),
+        }),
+    ));
+    let machine = &state.machines[0];
+    assert_eq!(
+        (
+            machine.phase(),
+            machine.wanted(),
+            machine.on.as_deref(),
+            machine.moving.as_deref(),
+            machine.from.as_deref()
+        ),
+        (Phase::Paused, Phase::Paused, Some("w2"), None, None),
+        "a paused machine has arrived once the worker it moved to says it is paused there, and carries no point on"
+    );
+    done::<proto::Wanted>(ask(&mut state, hibernate()));
+    taken(&mut state, "m1.hibernate.1", "m1.b");
+    assert_eq!(
+        state.machines[0].from.as_deref(),
+        Some("m1.hibernate.1"),
+        "its next hibernation gets its point"
+    );
+    done::<proto::Placed>(report(
+        &mut state,
+        Reported::Transition(proto::Transition {
+            machine: String::from("m1"),
+            to: Phase::Hibernated as i32,
+            on: String::from("w2"),
+        }),
+    ));
+    assert_eq!(state.machines[0].phase(), Phase::Hibernated);
+    done::<proto::Wanted>(ask(
+        &mut state,
+        Change::WakeMachine(proto::WakeMachine {
+            machine: String::from("m1"),
+            on: String::new(),
+        }),
+    ));
+    assert_eq!(state.machines[0].wanted(), Phase::Running);
+}

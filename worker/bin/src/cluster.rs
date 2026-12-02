@@ -26,6 +26,13 @@ pub trait Cluster: Send + Sync + 'static {
 
     fn position(&self) -> u64;
 
+    /// A number that grows whenever this node's view of the state changes:
+    /// a change agreed, or a report of this node's own made or forgotten,
+    /// which moves the view without moving [`Cluster::position`].
+    fn generation(&self) -> u64 {
+        self.position()
+    }
+
     fn register(&self, change: Change);
 
     fn decide(&self, change: Change) -> impl Future<Output = Result<(), String>> + Send;
@@ -33,6 +40,10 @@ pub trait Cluster: Send + Sync + 'static {
     fn grant(&self, layer: &AnyLayer) -> impl Future<Output = Result<Placed, Refused>> + Send;
 
     fn usage(&self, usage: Usage) -> impl Future<Output = ()> + Send;
+
+    /// Keeps how large each pool volume is, as this worker's storage server
+    /// last said, for the worker to say to the cluster; a size only grows.
+    fn sizes(&self, _sizes: std::collections::BTreeMap<String, u64>) {}
 
     /// Asks the cluster to hand this worker one more piece of the pool; once
     /// it answers, the piece is in [`State::handed`].
@@ -120,6 +131,11 @@ impl Local {
             changed: Arc::new(watch::Sender::new(0)),
             usage: Mutex::new(None),
         })
+    }
+
+    #[cfg(test)]
+    pub fn told_usage(&self) -> Option<Usage> {
+        *self.usage.lock().expect("the usage is not poisoned")
     }
 
     /// Another worker on the same stand-in: it shares the state, and the pool

@@ -687,6 +687,15 @@ message Capacity {
   repeated PoolStretch pool = 9;
   uint64 segment = 10;
   repeated PoolSeen volumes = 11;
+  // The worker's own disk for local data; set together when any of them moved.
+  optional uint64 disk = 12;
+  optional uint64 disk_used = 13;
+  optional uint64 disk_unpushed = 14;
+  optional uint64 disk_cached = 15;
+  // The put-away figures and the disk figures are told: they are recorded
+  // as given, and one not given is cleared.
+  bool put_away_told = 16;
+  bool disk_told = 17;
 }
 
 message PoolSeen {

@@ -20,6 +20,13 @@ firmware() {
 
 guest() {
     local work=${VIRTAX_GUEST_LINUX:-$HOME/work/guestlinux} assets=$cache/assets version
+    if [ -n "${VIRTAX_TRY_PREBUILT:-}" ]; then
+        cp "$VIRTAX_TRY_PREBUILT/guest-bzImage" "$cache/guest-bzImage"
+        rm -rf "$assets"
+        cp -a "$VIRTAX_TRY_PREBUILT/assets" "$assets"
+        library=$(cat "$VIRTAX_TRY_PREBUILT/library")
+        return 0
+    fi
     version=$(sed -n 's/^version=//p' "$repository/guest/linux/build")
     [ -f "$work/bzImage" ] && [ -d "$work/linux-$version" ] || "$repository/guest/linux/build" "$work" >&2
     cp "$work/bzImage" "$cache/guest-bzImage"

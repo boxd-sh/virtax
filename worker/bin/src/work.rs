@@ -230,7 +230,7 @@ struct Shared<C, P> {
     expecting: Mutex<BTreeMap<MachineId, Expected>>,
     using: Mutex<BTreeMap<MemoryLayerName, usize>>,
     routed: Mutex<Option<virtax_network::Routes>>,
-    called_off: Mutex<BTreeSet<MachineId>>,
+    called_off: Mutex<BTreeMap<MachineId, PointId>>,
     bringing: Mutex<BTreeMap<MemoryLayerName, Instant>>,
     silences: Silences,
     sent: Mutex<BTreeMap<PointId, Saved>>,
@@ -263,7 +263,7 @@ struct Slot {
     seen: Option<Seen>,
     busy: Option<tokio::task::JoinHandle<Back>>,
     quiet: Option<u64>,
-    trying: Option<Box<Machine>>,
+    trying: Option<Box<Asked>>,
     failing: Option<Failing>,
     stopping: CancellationToken,
 }
@@ -271,7 +271,7 @@ struct Slot {
 /// The work for a machine failed, `tries` times in a row, for what was
 /// `asked` of it; it is not tried again before `next`.
 struct Failing {
-    asked: Box<Machine>,
+    asked: Box<Asked>,
     tries: u32,
     next: Instant,
 }
@@ -283,12 +283,28 @@ impl Failing {
 }
 
 /// What is asked of a machine, without what its work reports of it.
-fn asked(wanted: &Machine) -> Machine {
-    Machine {
-        on: None,
-        phase: Phase::Stopped,
-        regions: Vec::new(),
-        ..wanted.clone()
+/// What is asked of a machine, without what its work reports of it, and
+/// with what init is to begin with read rather than as bytes: the bytes of
+/// the same begin differ from one reading of the state to the next, as its
+/// maps are encoded in no set order.
+#[derive(Debug, Clone, PartialEq)]
+struct Asked {
+    machine: Machine,
+    begin: Option<virtax_init_proto::init::BeginRequest>,
+}
+
+fn asked(wanted: &Machine) -> Asked {
+    Asked {
+        machine: Machine {
+            on: None,
+            phase: Phase::Stopped,
+            regions: Vec::new(),
+            begin: None,
+            ..wanted.clone()
+        },
+        begin: wanted.begin.as_deref().and_then(|begin| {
+            <virtax_init_proto::init::BeginRequest as prost::Message>::decode(begin).ok()
+        }),
     }
 }
 
@@ -681,7 +697,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// has. The work is woken when the task ends, so that what follows from
     /// it, and what was wanted of the machine meanwhile, is done then; a
     /// reconcile that changed nothing is quiet until the state moves on.
-    fn hand_out(&mut self, id: &MachineId, job: Job, state: &Arc<State>, at: u64) {
+    /// `seen` is the generation of this worker's view of the cluster that
+    /// `state` was read at: a reconcile that changed nothing is quiet only
+    /// until the view moves on, by a change agreed or by a report of this
+    /// worker's own made or forgotten.
+    fn hand_out(&mut self, id: &MachineId, job: Job, state: &Arc<State>, at: u64, seen: u64) {
         let slot = self.slots.entry(id.clone()).or_default();
         slot.trying = match &job {
             Job::Reconcile { wanted, .. } => Some(Box::new(asked(wanted))),
@@ -712,8 +732,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 && !back.failed
                 && was == now
                 && back.captured.is_empty()
-                && shared.parts.cluster.position() == at;
-            back.quiet = quiet.then_some(at);
+                && shared.parts.cluster.generation() == seen;
+            back.quiet = quiet.then_some(seen);
             let _ = shared.wake.send(());
             back
         }));
@@ -721,6 +741,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 
     async fn pass(&mut self, ticked: bool) {
         self.reap().await;
+        let seen = self.shared.parts.cluster.generation();
         let position = self.shared.parts.cluster.position();
         let state = Arc::new(self.shared.parts.cluster.state());
         let node = self.shared.node();
@@ -787,7 +808,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             if let Some(slot) = self.slots.get(&id)
                 && (slot.busy.is_some()
                     || (!ticked
-                        && slot.quiet == Some(position)
+                        && slot.quiet == Some(seen)
                         && !gone.contains(&id)
                         && !asked.contains(&id)))
             {
@@ -827,7 +848,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     }
                 }
             };
-            self.hand_out(&id, job, &state, position);
+            self.hand_out(&id, job, &state, position, seen);
         }
         self.asks.retain(|_, asks| !asks.is_empty());
         self.slots
@@ -1378,21 +1399,37 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         warmed
     }
 
-    async fn drop_volumes(&self, volumes: &[VolumeName]) {
+    /// Orders the storage server to let `volumes` go and waits until it
+    /// has: each one's live layer frozen, whole in the pool and given up.
+    async fn drop_volumes(&self, volumes: &[VolumeName]) -> anyhow::Result<()> {
         for volume in volumes {
             self.parts.link.order(Order::Drop(volume.clone()));
         }
-        let dropped = self
-            .until(
-                DROPPING,
-                "its disks to be let go",
-                |order| matches!(order, Order::Drop(volume) if volumes.contains(volume)),
-                |_, heard| volumes.iter().all(|volume| heard.dropped.contains(volume)),
-            )
-            .await;
-        if let Err(error) = dropped {
-            tracing::warn!("{error:#}");
+        self.until(
+            DROPPING,
+            "its disks to be let go",
+            |order| matches!(order, Order::Drop(volume) if volumes.contains(volume)),
+            |_, heard| volumes.iter().all(|volume| heard.dropped.contains(volume)),
+        )
+        .await
+    }
+
+    /// Lets the disks of a machine that stopped go, so that no other worker
+    /// opens them while this one still has them.
+    async fn let_disks_go(&self, id: &MachineId, wanted: &Machine) -> anyhow::Result<()> {
+        let volumes: Vec<VolumeName> = wanted
+            .disks
+            .iter()
+            .map(|disk| disk.volume.clone())
+            .collect();
+        self.drop_volumes(&volumes)
+            .await
+            .context("the machine's disks are not let go yet")?;
+        if let Some(entry) = lock(&self.held).0.get_mut(id) {
+            entry.volumes.clear();
         }
+        self.keep_held();
+        Ok(())
     }
 
     async fn fetch(&self, point: &PointId) -> anyhow::Result<Saved> {
@@ -1753,7 +1790,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         wanted: &Machine,
     ) -> anyhow::Result<()> {
         let local = self.running.as_ref().map(|running| running.phase);
-        if wanted.wanted != Phase::Hibernated {
+        if wanted.wanted != Phase::Hibernated || !self.called_off(state, id) {
             lock(&self.called_off).remove(id);
         }
         use tracing::Instrument;
@@ -1804,7 +1841,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 let started = Instant::now();
                 let res = async {
                     self.start(state, id, wanted).await?;
-                    self.tell(id, wanted);
+                    if wanted.wanted == Phase::Running {
+                        self.tell(id, wanted);
+                    }
                     match wanted.wanted {
                         Phase::Paused => {
                             if self.running.as_ref().map(|running| running.phase)
@@ -1833,6 +1872,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     self.give_up_machine(id, Leaving::Stays).await?;
                 }
                 if wanted.phase != Phase::Stopped {
+                    self.let_disks_go(id, wanted).await?;
                     self.report(id, Phase::Stopped);
                 }
             }
@@ -1840,11 +1880,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 if matches!(wanted.phase, Phase::Running | Phase::Paused) {
                     tracing::warn!(%id, "the machine has no vmm here to hibernate; it is stopped");
                     self.give_up_machine(id, Leaving::Stays).await?;
+                    self.let_disks_go(id, wanted).await?;
                     self.report(id, Phase::Stopped);
                 }
             }
             (Some(Phase::Stopped | Phase::Hibernated), _) => {
                 self.give_up_machine(id, Leaving::Stays).await?;
+                self.let_disks_go(id, wanted).await?;
                 self.report(id, Phase::Stopped);
             }
             (Some(phase), Phase::Stopped) => {
@@ -1865,6 +1907,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     };
                     self.order(Steer::Stop { power_button }).await?;
                     self.give_up_machine(id, Leaving::Stays).await?;
+                    self.let_disks_go(id, wanted).await?;
                     self.report(id, Phase::Stopped);
                     Ok::<_, anyhow::Error>(())
                 }
@@ -1878,7 +1921,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 res?;
             }
             (Some(phase @ (Phase::Running | Phase::Paused)), Phase::Hibernated)
-                if lock(&self.called_off).contains(id) =>
+                if lock(&self.called_off).contains_key(id) =>
             {
                 if phase == Phase::Running {
                     self.alter(state, id, wanted).await;
@@ -2706,7 +2749,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .is_none_or(|running| running.phase != Phase::Paused)
                 {
                     let error = anyhow!("it has run on since its state was taken");
-                    return self.call_off(state, id, &error).await;
+                    return self.call_off(state, id, &point, &error).await;
                 }
                 let sent = lock(&self.sent).get(&point).cloned();
                 match sent {
@@ -2716,7 +2759,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         match unless_stopped(&stopping, self.state_again()).await {
                             Ok(again) => taken.state = again,
                             Err(error) if stopping.is_cancelled() => return Err(error),
-                            Err(error) => return self.call_off(state, id, &error).await,
+                            Err(error) => return self.call_off(state, id, &point, &error).await,
                         }
                     }
                 }
@@ -2767,7 +2810,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             if self.stopping.is_cancelled() {
                 return Err(error);
             }
-            return self.call_off(state, id, &error).await;
+            return self.call_off(state, id, &point, &error).await;
         }
         self.give_up_machine(id, Leaving::Leaves).await?;
         lock(&self.sent).remove(&point);
@@ -2829,16 +2872,29 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
     }
 
+    /// Whether the hibernation of `id` that this worker called off is still
+    /// the one the cluster has: its point is still there. Once the cluster
+    /// has dropped it, a wish to hibernate the machine is a new one, though
+    /// the wish never read otherwise in between.
+    fn called_off(&self, state: &State, id: &MachineId) -> bool {
+        lock(&self.called_off)
+            .get(id)
+            .is_some_and(|point| state.points.contains_key(point))
+    }
+
     /// Calls off the hibernation of `id`, whose state could not be taken
     /// again: the machine goes on as the cluster last knew it, running or
-    /// paused, says why it is not hibernated, and reports that phase again,
-    /// by which the cluster drops the hibernation's point. The wish that stands is
-    /// not tried again on this worker; once the machine is wanted otherwise,
-    /// a later wish to hibernate it is.
+    /// paused, and the cluster is told, once, that the hibernation is called
+    /// off and why; by that the wish goes back to that phase and the
+    /// hibernation's point is dropped. Nothing else is reported of it: the
+    /// machine's phase in the cluster never changed while it was held, and a
+    /// second report that calls it off could land after a new wish to
+    /// hibernate and undo it.
     async fn call_off(
         &mut self,
         state: &State,
         id: &MachineId,
+        point: &PointId,
         why: &anyhow::Error,
     ) -> anyhow::Result<()> {
         let before = state
@@ -2858,11 +2914,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             machine: id.clone(),
             why: said.clone(),
             doing: crate::state::Doing::Hibernation,
+            point: Some(point.clone()),
         });
-        if matches!(before, Phase::Running | Phase::Paused) {
-            self.report(id, before);
-        }
-        lock(&self.called_off).insert(id.clone());
+        lock(&self.called_off).insert(id.clone(), point.clone());
         crate::metered::called_off(crate::metered::CalledOff::Hibernate);
         tracing::warn!(%id, "the hibernation is called off: {why:#}");
         bail!("its hibernation was called off: {said}")
@@ -2974,7 +3028,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .iter()
             .map(|disk| disk.volume.clone())
             .collect();
-        self.drop_volumes(&volumes).await;
+        self.drop_volumes(&volumes)
+            .await
+            .context("the machine's disks are not let go in time; the move is called off")?;
         let dropped = still.elapsed();
         self.send_ahead(id, wanted, to, &layers, &volumes).await?;
         if dropped > STILL_AFTER {
@@ -3253,6 +3309,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             machine: id.clone(),
             why: why.to_owned(),
             doing: crate::state::Doing::Move,
+            point: None,
         });
         crate::metered::called_off(crate::metered::CalledOff::Move);
     }
@@ -3296,7 +3353,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             }
             Leaving::Leaves => {
-                self.drop_volumes(&held.volumes).await;
+                self.drop_volumes(&held.volumes).await?;
                 lock(&self.held).0.remove(id);
             }
         }
@@ -3390,7 +3447,7 @@ async fn unless_stopped<T>(
 fn failed_again(
     id: &MachineId,
     before: Option<Failing>,
-    asked: Box<Machine>,
+    asked: Box<Asked>,
     has_vmm: bool,
 ) -> Failing {
     let tries = before

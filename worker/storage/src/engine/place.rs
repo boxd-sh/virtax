@@ -36,6 +36,8 @@ pub struct Found {
     pub memory: BTreeMap<u32, PoolPlace>,
     pub state: BTreeMap<u32, PoolPlace>,
     pub checkpoint: BTreeMap<u32, PoolPlace>,
+    /// The node that wrote each segment of the log, as its header says.
+    pub log_writers: BTreeMap<u32, String>,
     pub held_here: usize,
     pub held_elsewhere: usize,
     pub sealed: usize,
@@ -224,6 +226,11 @@ impl Pools {
                         header.segment, self.segment
                     ),
                 ));
+            }
+            if header.kind == SegmentKind::Log {
+                found
+                    .log_writers
+                    .insert(header.ordinal, header.node.clone());
             }
             let kind = match header.kind {
                 SegmentKind::Log => &mut found.log,

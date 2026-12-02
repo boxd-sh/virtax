@@ -15,8 +15,8 @@ use virtax_control_api::cluster::cluster_server::Cluster as Service;
 use virtax_control_api::cluster::{
     DrainRequest, Event, EventsRequest, ExcludeRequest, IncludeRequest, JoinRequest,
     LeadershipAnswer, LeadershipRequest, LeaveAnswer, LeaveRequest, NoSuchNode, NodeAnswer,
-    NodeRequest, NodesAnswer, NodesRequest, UndrainRequest, VersionAnswer, VersionRequest, changed,
-    event, node_answer,
+    NodeRequest, NodesAnswer, NodesRequest, PoolAnswer, PoolRequest, UndrainRequest, VersionAnswer,
+    VersionRequest, changed, event, node_answer,
 };
 
 use crate::api::Api;
@@ -145,6 +145,10 @@ impl Service for Api {
             tracing::warn!(%error, "the leader still sends changes to the node that left");
         }
         Ok(Response::new(LeaveAnswer { left: left.left }))
+    }
+
+    async fn pool(&self, _request: Request<PoolRequest>) -> Result<Response<PoolAnswer>, Status> {
+        Ok(Response::new(pool::seen(&self.state())))
     }
 
     async fn version(
@@ -335,6 +339,9 @@ fn changes<T: PartialEq>(
 
 #[cfg(test)]
 mod differences_tests;
+mod pool;
+#[cfg(test)]
+mod pool_tests;
 
 pub fn differences(before: &State, after: &State) -> Vec<event::What> {
     use event::What;

@@ -302,6 +302,9 @@ message State {
   // The last move or hibernation of each machine that was called off, by
   // machine id: the cluster's own record, from which the events tell it.
   map<string, CalledOff> called_off = 37;
+  // The worker a start or wake named, by machine id, while the machine waits
+  // for its disk to be let go by another worker.
+  map<string, string> asked_on = 38;
 }
 
 message Listener {
@@ -416,6 +419,12 @@ message Reported {
     // other than the machine's current hibernation changes nothing.
     string point = 5;
   }
+  // A worker let these volumes go: each one's live layer is whole in the
+  // pool and the worker no longer has it.
+  message Dropped {
+    string node = 1;
+    repeated string volumes = 2;
+  }
   message GivenBack {
     StoredLayerName layer = 1;
     repeated SegmentAt segments = 2;
@@ -459,6 +468,7 @@ message Reported {
     RoomWanted room_wanted = 20;
     RoomGiven room_given = 21;
     GivenBack given_back = 22;
+    Dropped dropped = 23;
   }
   string by = 100;
   uint64 incarnation = 101;

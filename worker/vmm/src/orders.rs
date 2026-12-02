@@ -421,6 +421,14 @@ impl Shared {
 
 type Answers<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
+/// Whether a call failed on its way to init rather than in init.
+fn broken(status: &Status) -> bool {
+    matches!(
+        status.code(),
+        Code::Unavailable | Code::Cancelled | Code::Unknown
+    )
+}
+
 fn until_stopped<T: Send + 'static>(
     answers: impl Stream<Item = Result<T, Status>> + Send + 'static,
     stopping: &CancellationToken,
@@ -737,7 +745,7 @@ impl vmm_server::Vmm for Orders {
         &self,
         request: Request<Streaming<proto::CallRequest>>,
     ) -> Result<Response<Answers<proto::Characters>>, Status> {
-        let channel = {
+        let (run, channel) = {
             let mut holding = lock(&self.shared.holding);
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
@@ -745,20 +753,33 @@ impl vmm_server::Vmm for Orders {
             let (Phase::Running, Some(vm)) = (held.phase, &held.vm) else {
                 return Err(wrong_phase(held.phase));
             };
-            match &held.channel {
+            let channel = match &held.channel {
                 Some((run, channel)) if *run == held.run => channel.clone(),
                 _ => {
                     let channel = crate::call::channel(vm.connector());
                     held.channel = Some((held.run, channel.clone()));
                     channel
                 }
-            }
+            };
+            (held.run, channel)
         };
         let parent = request
             .extensions()
             .get::<virtax_program::telemetry::grpc::ExtractedContext>()
             .map(|cx| cx.0.clone());
-        crate::call::call_with_parent(channel, request.into_inner(), parent).await
+        let called = crate::call::call_with_parent(channel, request.into_inner(), parent).await;
+        if let Err(status) = &called
+            && broken(status)
+        {
+            let mut holding = lock(&self.shared.holding);
+            if let Holding::Busy(held) = &mut *holding
+                && held.channel.as_ref().is_some_and(|(of, _)| *of == run)
+            {
+                tracing::info!(%status, "the connection to init failed; the next call opens a new one");
+                held.channel = None;
+            }
+        }
+        called
     }
 
     async fn telemetry(

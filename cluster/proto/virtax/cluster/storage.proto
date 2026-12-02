@@ -24,6 +24,9 @@ message Volume {
   uint64 size = 2;
   repeated ChainLayer chain = 3;
   optional string open = 4;
+  // The worker that still has the volume: from when a worker opens it until
+  // that worker says it let it go, whatever its machine's phase.
+  optional string held = 5;
 }
 
 message Segment {

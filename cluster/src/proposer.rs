@@ -378,6 +378,24 @@ fn in_use_moved(recorded: Option<u64>, told: u64, total: u64) -> bool {
     recorded.abs_diff(told) > IN_USE_STEP.max(total / 100)
 }
 
+const FIGURE_STEP: u64 = 64 << 20;
+
+/// Whether a figure a worker tells has moved enough to be recorded: by more
+/// than a hundredth of itself and 64 MiB, to or from nothing, or not told
+/// any more.
+fn figure_moved(recorded: Option<u64>, told: Option<u64>) -> bool {
+    match (recorded, told) {
+        (None, None) => false,
+        (Some(_), None) | (None, Some(_)) => true,
+        (Some(recorded), Some(told)) => {
+            recorded != told
+                && (recorded == 0
+                    || told == 0
+                    || recorded.abs_diff(told) > FIGURE_STEP.max(recorded.max(told) / 100))
+        }
+    }
+}
+
 pub(crate) fn capacity_told(
     member: &crate::proto::Member,
     kept: Option<&crate::proto::WorkerPool>,
@@ -397,12 +415,16 @@ pub(crate) fn capacity_told(
         true => (usage.memory_in_use, usage.memory_reclaimable),
         false => (None, None),
     };
-    let away = moved(member.memory_put_away, usage.memory_put_away)
-        || moved(member.put_away_room, usage.put_away_room);
+    let away = figure_moved(member.memory_put_away, usage.memory_put_away)
+        || figure_moved(member.put_away_room, usage.put_away_room);
     let (put_away, room) = match away {
         true => (usage.memory_put_away, usage.put_away_room),
         false => (None, None),
     };
+    let disk = member.disk != usage.disk
+        || figure_moved(member.disk_used, usage.disk_used)
+        || figure_moved(member.disk_unpushed, usage.disk_unpushed)
+        || figure_moved(member.disk_cached, usage.disk_cached);
     let overcommit = usage
         .overcommit
         .filter(|told| member.overcommit.as_ref() != Some(told));
@@ -412,7 +434,7 @@ pub(crate) fn capacity_told(
             .get(&volume.pool)
             .is_none_or(|size| volume.size > *size)
     });
-    (sized || memory || away || overcommit.is_some() || pool || grown).then(|| {
+    (sized || memory || away || overcommit.is_some() || pool || grown || disk).then(|| {
         crate::proto::Capacity {
             node: from.to_owned(),
             cpus: usage.cpus,
@@ -422,6 +444,8 @@ pub(crate) fn capacity_told(
             memory_reclaimable: reclaimable,
             memory_put_away: put_away,
             put_away_room: room,
+            put_away_told: away,
+            disk_told: disk,
             pool: if pool { usage.pool.clone() } else { Vec::new() },
             segment: if pool { usage.segment } else { 0 },
             volumes: if grown {
@@ -429,6 +453,10 @@ pub(crate) fn capacity_told(
             } else {
                 Vec::new()
             },
+            disk: usage.disk.filter(|_| disk),
+            disk_used: usage.disk_used.filter(|_| disk),
+            disk_unpushed: usage.disk_unpushed.filter(|_| disk),
+            disk_cached: usage.disk_cached.filter(|_| disk),
         }
     })
 }
