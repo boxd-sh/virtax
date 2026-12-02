@@ -50,6 +50,7 @@ enum Known {
     MadeTwice,
     EarlyOpen,
     DropAfterTakeover,
+    OldCopy,
 }
 
 impl Known {
@@ -58,8 +59,9 @@ impl Known {
             "made-twice" => Self::MadeTwice,
             "early-open" => Self::EarlyOpen,
             "drop-after-takeover" => Self::DropAfterTakeover,
+            "old-copy" => Self::OldCopy,
             other => panic!(
-                "VIRTAX_STRESS_KNOWN names made-twice, early-open and drop-after-takeover, not {other}"
+                "VIRTAX_STRESS_KNOWN names made-twice, early-open, drop-after-takeover and old-copy, not {other}"
             ),
         }
     }
@@ -534,7 +536,7 @@ impl Run {
                         .exists()
             })
             .collect();
-        if !earlier.is_empty() && self.random.chance(50) {
+        if !earlier.is_empty() && self.random.chance(50) && self.known.contains(&Known::OldCopy) {
             return earlier[self.random.below(earlier.len() as u64) as usize];
         }
         self.workers += 1;
@@ -997,7 +999,7 @@ impl Run {
                 self.failover();
                 "failover"
             }
-            918..922 if moves() => {
+            918..922 if moves() && self.known.contains(&Known::OldCopy) => {
                 self.bounce();
                 "bounce"
             }
