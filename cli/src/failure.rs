@@ -187,6 +187,37 @@ impl From<tonic::Status> for Failure {
     }
 }
 
+impl From<virtax::Error> for Failure {
+    fn from(error: virtax::Error) -> Self {
+        if let virtax::Error::Transport(virtax::Transport::Broken { source }) = &error {
+            let said = source
+                .downcast_ref::<tonic::Status>()
+                .map_or_else(|| source.to_string(), |status| status.message().to_owned());
+            return Self::unavailable(said);
+        }
+        let class = match error.class() {
+            Some(virtax::Class::Invalid) => Class::Invalid,
+            Some(virtax::Class::Missing) => Class::Missing,
+            Some(virtax::Class::Conflict) => Class::Conflict,
+            Some(virtax::Class::Exhausted) => Class::Exhausted,
+            Some(virtax::Class::Forbidden) => Class::Forbidden,
+            Some(virtax::Class::Unavailable) | None => Class::Unavailable,
+        };
+        let details = match serde_json::to_value(&error) {
+            Ok(Value::Object(fields)) => fields
+                .into_iter()
+                .filter(|(name, _)| name != "failure" && name != "reason")
+                .collect(),
+            _ => Vec::new(),
+        };
+        Self {
+            class,
+            reason: error.reason().into_owned(),
+            details,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use clap::{Arg, Command};

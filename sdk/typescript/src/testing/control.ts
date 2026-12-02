@@ -178,6 +178,16 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
   };
   const referred = (storeId: string, name?: string) =>
     [...state.credentials.values()].some((one) => one["secret"]?.["store"] === storeId && (name === undefined || one["secret"]["name"] === name));
+  const seen = (storeId: string, name: string): W => ({
+    store: storeId,
+    name,
+    used_by: [
+      ...[...state.machines.values()]
+        .filter((m) => Object.values(m["inside"]?.["environment"]?.["env"] ?? {}).some((value: any) => value?.["secret"]?.["store"] === storeId && value["secret"]["name"] === name))
+        .map((m) => m["id"]),
+      ...[...state.credentials.values()].filter((one) => one["secret"]?.["store"] === storeId && one["secret"]["name"] === name).map((one) => one["id"]),
+    ],
+  });
   const running = (m: W, ...phases: string[]) => {
     if (!phases.includes(m["phase"])) throw new Failed("conflict", "the machine cannot do this in the phase it is in", { phase: m["phase"] });
   };
@@ -381,6 +391,15 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
   const handlers: Handlers = {
     "Cluster.Nodes": () => ({ controls: state.controls, members: state.members, leader: "control-1" }),
     "Cluster.Version": () => ({ build: "fake", differing: [] }),
+    "Cluster.Totals": () => ({
+      workers: state.members.filter((member: W) => member["node"]["worker"]).length,
+      machines: state.machines.size,
+      cpus: state.members.reduce((all: number, member: W) => all + (member["cpus"] ?? 0), 0),
+      memory: state.members.reduce((all: number, member: W) => all + (member["memory_total"] ?? 0), 0),
+      memory_used: state.members.reduce((all: number, member: W) => all + (member["memory_in_use"] ?? 0), 0),
+      pool: 64 * 1024 ** 3,
+      pool_used: 16 * 1024 ** 3,
+    }),
     "Cluster.Pool": () => ({
       volumes: [
         {
@@ -744,6 +763,15 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       if (!s["secrets"].includes(request["secret"]["name"])) throw new Failed("missing", "no such secret", { secret: request["secret"] });
       s["secrets"] = s["secrets"].filter((name: string) => name !== request["secret"]["name"]);
       return s;
+    },
+    "Secret.Get": ({ request }) => {
+      const s = store(request["secret"]["store"]);
+      if (!s["secrets"].includes(request["secret"]["name"])) throw new Failed("missing", "no such secret", { secret: request["secret"] });
+      return seen(s["id"], request["secret"]["name"]);
+    },
+    "Secret.List": ({ request }) => {
+      const s = store(request["store"]);
+      return { secrets: s["secrets"].map((name: string) => seen(s["id"], name)) };
     },
     "Secret.RemoveStore": ({ request }) => {
       store(request["store"]);

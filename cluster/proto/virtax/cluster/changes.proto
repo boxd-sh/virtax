@@ -6,6 +6,7 @@ import "google/protobuf/timestamp.proto";
 import "virtax/machine/model.proto";
 import "virtax/cluster/access.proto";
 import "virtax/cluster/ingress.proto";
+import "virtax/cluster/storage.proto";
 
 enum NodeKind {
   NODE_KIND_INGRESS = 0;
@@ -416,6 +417,38 @@ message NotItsWorker {
   string node = 2;
 }
 
+// The switch of a moving machine to the worker it moves to: the one change
+// the worker it leaves proposes while the machine is held still. It names
+// what it expects of the cluster's state, and is refused when any of it is
+// not so.
+message Switch {
+  message Volume {
+    string volume = 1;
+    // The volume's live layer, still live, as the worker left it.
+    string live = 2;
+    // The end of the live layer's log, and the last sequence written to it.
+    uint64 end = 3;
+    uint64 sequence = 4;
+    // Every place of the live layer the leaving worker holds.
+    repeated Segment held = 5;
+  }
+  string machine = 1;
+  string from = 2;
+  string to = 3;
+  // Each of the machine's volumes, every one of them.
+  repeated Volume volumes = 4;
+  // The last report the leaving worker made of the machine or its volumes
+  // before the switch: it is applied first.
+  uint64 incarnation = 5;
+  uint64 sequence = 6;
+}
+
+// The switch was refused: the machine runs on where it is.
+message NotSwitched {
+  string machine = 1;
+  string why = 2;
+}
+
 message NoSuchKey {
   string key = 1;
 }
@@ -744,6 +777,17 @@ message CertificateIssued {
 message CertificateFailed {
   string certificate = 1;
   string why = 2;
+}
+
+// An order made with an ACME authority for a certificate, kept until the
+// authority answers it: its URL, the certificate's key once it is made for
+// the order's finalize, sealed with the kek, and when it was made. An empty
+// url forgets the order.
+message CertificateOrdered {
+  string certificate = 1;
+  string url = 2;
+  bytes key = 3;
+  int64 at = 4;
 }
 
 message Prove {

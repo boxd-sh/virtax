@@ -6,7 +6,7 @@ import { Labels } from "@/ui/labels";
 import { Moment } from "@/ui/moment";
 import { PageHeading } from "@/ui/page-heading";
 import { SelectField } from "@/ui/select-field";
-import { DataTable } from "@/ui/table";
+import { DataTable, type Column } from "@/ui/table";
 import { api } from "../console";
 import { Behind, useKept } from "../current";
 import { about } from "../about";
@@ -17,6 +17,15 @@ import { diskActions, forEachDisk, type DiskForm } from "./actions";
 import { listed } from "./listed";
 import { NewDisk } from "./new";
 import { DiskSheet, openWith } from "./sheet";
+
+export const diskColumns: Column<Disk>[] = [
+  { heading: "Name", shows: (disk) => called(disk, disk.id), sorts: (disk) => called(disk, disk.id), waits: "word" },
+  { heading: "State", shows: (disk) => <DiskMark disk={disk} />, waits: "mark" },
+  { heading: "Size", shows: (disk) => <ByteCount of={disk.size} />, sorts: (disk) => disk.size, waits: "number", align: "end" },
+  { heading: "Image", shows: (disk) => disk.says?.image, sorts: (disk) => disk.says?.image ?? "", waits: "id", mono: true },
+  { heading: "Made", shows: (disk) => <Moment at={new Date(disk.made)} form="ago" />, sorts: (disk) => new Date(disk.made), waits: "word" },
+  { heading: "Labels", shows: (disk) => <Labels labels={disk.labels} tags={disk.tags} />, waits: "chips" },
+];
 
 export function Disks({ place }: { place: Extract<Place, { at: "disks" }> }) {
   const { narrowing, narrow, order, sort, only, keep } = listed(place, { by: "Name", going: "up" });
@@ -52,14 +61,7 @@ export function Disks({ place }: { place: Extract<Place, { at: "disks" }> }) {
         rows={disks.state === "ready" ? { ...disks, value: disks.value.disks } : disks}
         noun={["disk", "disks"]}
         id={(disk) => disk.id}
-        columns={[
-          { heading: "Name", shows: (disk) => called(disk, disk.id), sorts: (disk) => called(disk, disk.id), waits: "word" },
-          { heading: "State", shows: (disk) => <DiskMark disk={disk} />, waits: "mark" },
-          { heading: "Size", shows: (disk) => <ByteCount of={disk.size} />, sorts: (disk) => disk.size, waits: "number", align: "end" },
-          { heading: "Image", shows: (disk) => disk.says?.image, sorts: (disk) => disk.says?.image ?? "", waits: "id", mono: true },
-          { heading: "Made", shows: (disk) => <Moment at={new Date(disk.made)} form="ago" />, sorts: (disk) => new Date(disk.made), waits: "word" },
-          { heading: "Labels", shows: (disk) => <Labels labels={disk.labels} tags={disk.tags} />, waits: "chips" },
-        ]}
+        columns={diskColumns}
         order={order}
         sort={sort}
         open={(disk) => go({ ...place, open: disk.id })}

@@ -176,14 +176,14 @@ async fn hosted(
     let preface = Preface::of(host.proxy_protocol, ends);
     match &host.mode {
         Mode::Pass => {
-            let at = machine::reach(&view, &host.to).map_err(Unanswered::from)?;
+            let at = machine::reach(&view, host.to.as_ref()).map_err(Unanswered::from)?;
             let mut machine = machine::dial(at, preface).await?;
             machine.write_all(&seen).await.map_err(Refused::Broken)?;
             copy(&mut stream, &mut machine).await?;
         }
         Mode::Tls { certificate } => {
             let config = server_config(view.certificate(certificate), certificate, Inside::Bytes)?;
-            let at = machine::reach(&view, &host.to).map_err(Unanswered::from)?;
+            let at = machine::reach(&view, host.to.as_ref()).map_err(Unanswered::from)?;
             let mut machine = machine::dial(at, preface).await?;
             let mut tls = StartHandshake::from_parts(accepted, stream)
                 .into_stream(config)

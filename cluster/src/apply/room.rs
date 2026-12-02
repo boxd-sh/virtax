@@ -84,10 +84,19 @@ pub fn wanted(state: &mut proto::State, report: proto::reported::RoomWanted) -> 
         })
         .and_then(|free| free.into_iter().next())
         .ok_or_else(|| Refusal::from(proto::PoolFull {}))?;
+    let segment = state
+        .pools
+        .values()
+        .map(|pool| pool.segment)
+        .max()
+        .unwrap_or(0);
     state
         .pools
         .entry(report.node)
-        .or_default()
+        .or_insert_with(|| proto::WorkerPool {
+            stretches: Vec::new(),
+            segment,
+        })
         .stretches
         .push(piece.clone());
     Ok(Answer::of(&proto::RoomHanded { piece: Some(piece) }))
@@ -142,3 +151,6 @@ pub fn seen(state: &mut proto::State, volumes: &[proto::PoolSeen]) {
         *size = (*size).max(volume.size);
     }
 }
+
+#[cfg(test)]
+mod segment_tests;

@@ -231,6 +231,12 @@ pub fn capacity(state: &mut proto::State, change: proto::Capacity) -> Applied {
     }
     let answer = Answer::of(&*member);
     super::room::seen(state, &change.volumes);
+    if change.segment != 0
+        && let Some(pool) = state.pools.get_mut(&change.node)
+        && pool.segment == 0
+    {
+        pool.segment = change.segment;
+    }
     if !change.pool.is_empty() && !state.pools.contains_key(&change.node) {
         let stretches = super::room::unheld(state, &change.node, change.pool);
         state.pools.insert(

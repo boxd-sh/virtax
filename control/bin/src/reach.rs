@@ -26,8 +26,10 @@ pub mod proto {
 
 use proto::reach_client::ReachClient;
 use proto::{
-    CallRequest, CallStart, Chunk, ConsoleRequest, ConsoleStart, call_request, console_request,
+    CallRequest, CallStart, Chunk, ConsoleRequest, ConsoleStart, NotMoving, ProgressRequest,
+    call_request, console_request,
 };
+use virtax_control_api::machine::{MoveProgress, move_progress};
 
 pub type Pieces = Pin<Box<dyn Stream<Item = Result<Vec<u8>, Status>> + Send>>;
 
@@ -67,7 +69,127 @@ fn translated(status: Status, machine: &str) -> Status {
     }
 }
 
+pub fn not_moving(machine: &str) -> Status {
+    failure::failure(
+        Code::FailedPrecondition,
+        "the machine is not moving",
+        "virtax.worker.NotMoving",
+        &NotMoving {
+            machine: machine.to_owned(),
+        },
+    )
+}
+
+pub type Progress = Pin<Box<dyn Stream<Item = Result<MoveProgress, Status>> + Send>>;
+
+/// What the worker says of a move, as the control API says it: until it is
+/// done or failed, and as unreachable when the worker stops telling before.
+pub fn relayed(
+    told: impl Stream<Item = Result<proto::MoveProgress, Status>> + Send + 'static,
+    machine: &str,
+) -> Progress {
+    let machine = machine.to_owned();
+    let (send, receive) = mpsc::channel(16);
+    tokio::spawn(async move {
+        let mut told = Box::pin(told);
+        loop {
+            let next = match told.next().await {
+                Some(Ok(said)) => {
+                    let step = match said.step() {
+                        proto::move_progress::Step::Preparing => move_progress::Step::Preparing,
+                        proto::move_progress::Step::CopyingMemory => {
+                            move_progress::Step::CopyingMemory
+                        }
+                        proto::move_progress::Step::SwitchingOver => {
+                            move_progress::Step::SwitchingOver
+                        }
+                        proto::move_progress::Step::Done => move_progress::Step::Done,
+                        proto::move_progress::Step::Failed => move_progress::Step::Failed,
+                    };
+                    let ended = matches!(
+                        step,
+                        move_progress::Step::Done | move_progress::Step::Failed
+                    );
+                    let said = MoveProgress {
+                        machine: said.machine,
+                        from: said.from,
+                        to: said.to,
+                        step: step as i32,
+                        round: said.round,
+                        remaining: said.remaining,
+                        held_still: said.held_still,
+                        why: said.why,
+                    };
+                    if send.send(Ok(said)).await.is_err() || ended {
+                        return;
+                    }
+                    continue;
+                }
+                Some(Err(status)) => translated(status, &machine),
+                None => unreachable(&machine),
+            };
+            let _ = send.send(Err(next)).await;
+            return;
+        }
+    });
+    Box::pin(ReceiverStream::new(receive))
+}
+
 impl Api {
+    /// The worker a machine is on, and a way to reach it there.
+    fn worker_of(
+        &self,
+        machine: &str,
+        on: Option<&String>,
+    ) -> Result<(ReachClient<InterceptedService<Channel, Carry>>, String), Status> {
+        let state = self.state();
+        let at = on
+            .and_then(|on| {
+                state.members.iter().find_map(|member| {
+                    match member.node.as_ref()?.kind.as_ref()? {
+                        learner::Kind::Worker(worker) if &worker.name == on => {
+                            Some(worker.at.clone())
+                        }
+                        _ => None,
+                    }
+                })
+            })
+            .ok_or_else(|| unreachable(machine))?;
+        let channel = self
+            .workers
+            .to(&at, virtax_cluster::ports::WORKERS)
+            .map_err(|_| unreachable(machine))?;
+        let proof = NodeProof::new(self.cluster.common().node_key.as_ref());
+        Ok((ReachClient::with_interceptor(channel, proof.carry()), at))
+    }
+
+    /// How the move of a machine goes, as the worker it is leaving tells it.
+    pub async fn progress(&self, machine: &str) -> Result<Progress, Status> {
+        let state = self.state();
+        let placed = state
+            .machines
+            .iter()
+            .find(|placed| placed.id == machine)
+            .ok_or_else(|| no_such_machine(machine))?;
+        if placed.moving.is_none() {
+            return Err(not_moving(machine));
+        }
+        let (mut reach, at) = self.worker_of(machine, placed.on.as_ref())?;
+        let told = reach
+            .progress(ProgressRequest {
+                machine: machine.to_owned(),
+            })
+            .await
+            .map_err(|status| {
+                if lost(&status) {
+                    self.workers.forget(&at);
+                }
+                translated(status, machine)
+            })?
+            .into_inner();
+        Ok(relayed(told, machine))
+    }
+
     fn reach(
         &self,
         machine: &str,
@@ -254,3 +376,6 @@ impl Api {
         })))
     }
 }
+
+#[cfg(test)]
+mod progress_tests;

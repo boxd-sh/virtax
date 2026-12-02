@@ -32,3 +32,21 @@ fn broke(status: &tonic::Status) -> bool {
         tonic::Code::Unavailable | tonic::Code::Cancelled | tonic::Code::Unknown
     )
 }
+
+/// The same for a call made through the Rust SDK: it is asked again when no answer came.
+pub async fn asked_again_sdk<T, Answer>(mut ask: impl FnMut() -> Answer) -> Result<T, Failure>
+where
+    Answer: Future<Output = Result<T, virtax::Error>>,
+{
+    let mut broken = 0;
+    loop {
+        match ask().await {
+            Ok(answer) => return Ok(answer),
+            Err(virtax::Error::Transport(_)) if broken < AGAIN => {
+                broken += 1;
+                tokio::time::sleep(PAUSE).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}

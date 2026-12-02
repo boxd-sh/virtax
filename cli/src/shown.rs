@@ -74,8 +74,11 @@ pub fn port_target(to: &PortTarget) -> String {
     format!("{}:{}:{}", to.machine, to.net, to.port)
 }
 
-pub fn host_target(to: &HostTarget) -> String {
-    format!("{}:{}", to.machine, to.port)
+pub fn host_target(to: Option<&HostTarget>) -> String {
+    to.map_or_else(
+        || "nothing".to_owned(),
+        |to| format!("{}:{}", to.machine, to.port),
+    )
 }
 
 pub fn address(at: &str, port: u16, protocol: &str) -> String {
@@ -209,3 +212,6 @@ mod tests {
         assert_eq!(processors(0), "0 processors");
     }
 }
+
+#[cfg(test)]
+mod nothing_tests;

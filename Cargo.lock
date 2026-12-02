@@ -5127,6 +5127,7 @@ dependencies = [
  "virtax-control-api",
  "virtax-machine",
  "virtax-program",
+ "virtax-sdk",
 ]
 
 [[package]]
@@ -5235,8 +5236,11 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "clap",
  "hickory-proto",
+ "http",
+ "http-body-util",
  "instant-acme",
  "libc",
  "prost",
@@ -5516,6 +5520,23 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "url",
+]
+
+[[package]]
+name = "virtax-sdk"
+version = "0.0.0"
+dependencies = [
+ "prost",
+ "prost-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "virtax-client",
+ "virtax-cluster-proto",
+ "virtax-control-api",
+ "virtax-machine",
 ]
 
 [[package]]

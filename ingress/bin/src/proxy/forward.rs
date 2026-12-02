@@ -47,7 +47,7 @@ const HOP_BY_HOP: [HeaderName; 6] = [
 ];
 
 pub enum Upstream {
-    Machine(HostTarget),
+    Machine(Option<HostTarget>),
     Console(Controls),
 }
 
@@ -99,7 +99,7 @@ impl Forwarding {
         let at = match &self.to {
             Upstream::Machine(to) => {
                 let view = self.learned.borrow().clone();
-                match machine::reach(&view, to) {
+                match machine::reach(&view, to.as_ref()) {
                     Ok(at) => at.to_string(),
                     Err(unreachable) => return unanswered(Gone::from(&unreachable)),
                 }
@@ -270,6 +270,7 @@ impl From<&Unreachable> for Gone {
         match unreachable {
             Unreachable::NotRunning { .. } => Self::Stopped,
             Unreachable::Unknown(_) | Unreachable::NoAddress(_) => Self::Nowhere,
+            Unreachable::Nothing => Self::Silent,
         }
     }
 }

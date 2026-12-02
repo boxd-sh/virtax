@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use super::proto;
 use proto::segment::Use;
@@ -92,10 +93,32 @@ pub fn free(state: &mut proto::State, layer: &proto::StoredLayerName, release: R
     }
 }
 
+/// A hash for the sets the collection only asks "is it in?", which is many
+/// times faster than the default one over the names of every segment's layer.
+#[derive(Default, Clone, Copy)]
+struct Quick(u64);
+
+impl Hasher for Quick {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(word))
+                .wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type Quickly = BuildHasherDefault<Quick>;
+
 struct Referenced {
-    disks: HashSet<String>,
-    memory: HashSet<String>,
-    states: HashSet<String>,
+    disks: HashSet<String, Quickly>,
+    memory: HashSet<String, Quickly>,
+    states: HashSet<String, Quickly>,
 }
 
 impl Referenced {
@@ -176,6 +199,8 @@ pub fn given_back(state: &mut proto::State, report: &proto::reported::GivenBack)
 }
 
 #[cfg(test)]
+mod collect_oracle_tests;
+#[cfg(test)]
 mod given_back_tests;
 
 pub fn collect(state: &mut proto::State) {
@@ -213,7 +238,7 @@ pub fn collect(state: &mut proto::State) {
     super::images::settle(state);
     super::images::forget_unmade(state);
     let referenced = Referenced::of(state);
-    let members: HashSet<String> = members(state).into_iter().map(String::from).collect();
+    let members: HashSet<String, Quickly> = members(state).into_iter().map(String::from).collect();
     for segment in &mut state.segments {
         let free = match &segment.r#use {
             Some(Use::Sealed(sealed)) => sealed
@@ -229,22 +254,50 @@ pub fn collect(state: &mut proto::State) {
             segment.r#use = Some(Use::Free(proto::segment::Free {}));
         }
     }
-    let used: HashSet<proto::StoredLayerName> = state
-        .segments
-        .iter()
-        .filter_map(layer_of)
-        .cloned()
-        .collect();
+    let used = used(state, &referenced);
+    let mut at = 0;
     state.layers.retain_mut(|known| {
+        let used = used.get(at).copied().unwrap_or(false);
+        at += 1;
         let Some(layer) = known.layer.as_ref() else {
             return false;
         };
-        if referenced.holds(layer) || used.contains(layer) {
+        if used || referenced.holds(layer) {
             return true;
         }
         known.whole = false;
         !known.here.is_empty()
     });
+}
+
+/// For each of the state's layers, whether it is named, not referenced, and
+/// still has a segment held or sealed for it; the segments are looked
+/// through only for the layers that are not referenced.
+fn used(state: &proto::State, referenced: &Referenced) -> Vec<bool> {
+    let mut asked: HashMap<&proto::StoredLayerName, bool, Quickly> = state
+        .layers
+        .iter()
+        .filter_map(|known| known.layer.as_ref())
+        .filter(|layer| !referenced.holds(layer))
+        .map(|layer| (layer, false))
+        .collect();
+    if !asked.is_empty() {
+        for layer in state.segments.iter().filter_map(layer_of) {
+            if let Some(found) = asked.get_mut(layer) {
+                *found = true;
+            }
+        }
+    }
+    state
+        .layers
+        .iter()
+        .map(|known| {
+            known
+                .layer
+                .as_ref()
+                .is_some_and(|layer| asked.get(layer) == Some(&true))
+        })
+        .collect()
 }
 
 pub fn seal(state: &mut proto::State, layer: &proto::StoredLayerName) {

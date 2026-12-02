@@ -1,15 +1,12 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use clap::{Args, ValueEnum};
+use virtax::Bytes;
 
 use crate::completion::{self, Thing};
 use crate::failure::Failure;
-use virtax_machine::proto;
 
-use crate::words::{
-    self, Action, BlockDevice, Describe, Filter, Inner, NetDevice, Ports, Protocol, Redescribe,
-    Rule, Services,
-};
+use crate::words::{self, Action, BlockDevice, Inner, NetDevice, Ports, Protocol, Rule, Services};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Kind {
@@ -147,120 +144,126 @@ fn first_given<const N: usize>(given: [(&str, bool); N]) -> Option<String> {
         .find_map(|(flag, given)| given.then(|| flag.to_owned()))
 }
 
-fn labels(pairs: &[(String, String)]) -> HashMap<String, String> {
-    pairs
-        .iter()
-        .cloned()
-        .collect::<BTreeMap<_, _>>()
-        .into_iter()
-        .collect()
+/// Gives an SDK builder the name, labels and tags of `--name`, `--label` and `--tag`.
+macro_rules! described {
+    ($builder:expr, $flags:expr) => {{
+        let flags: &$crate::words::Describe = $flags;
+        let mut builder = $builder;
+        if let Some(name) = &flags.name {
+            builder = builder.name(name.clone());
+        }
+        for (key, value) in &flags.label {
+            builder = builder.label(key.clone(), value.clone());
+        }
+        for tag in &flags.tag {
+            builder = builder.tag(tag.clone());
+        }
+        builder
+    }};
 }
 
-pub fn described(flags: &Describe) -> proto::Described {
-    proto::Described {
-        name: flags.name.clone(),
-        labels: (!flags.label.is_empty()).then(|| proto::Labels {
-            labels: labels(&flags.label),
-        }),
-        tags: (!flags.tag.is_empty()).then(|| proto::Tags {
-            tags: flags.tag.clone(),
-        }),
+/// Gives an SDK builder what `--name`, `--label`, `--tag`, `--no-labels` and `--no-tags` say.
+macro_rules! redescribed {
+    ($builder:expr, $flags:expr) => {{
+        let flags: &$crate::words::Redescribe = $flags;
+        let mut builder = $crate::making::described!($builder, &flags.describe);
+        if flags.no_labels {
+            builder = builder.labels(Vec::<(String, String)>::new());
+        }
+        if flags.no_tags {
+            builder = builder.tags(Vec::<String>::new());
+        }
+        builder
+    }};
+}
+
+/// Narrows an SDK list by `--name`, `--label` and `--tag`.
+macro_rules! filtered {
+    ($builder:expr, $flags:expr) => {{
+        let flags: &$crate::words::Filter = $flags;
+        let mut builder = $builder;
+        if let Some(name) = &flags.name {
+            builder = builder.name(name.clone());
+        }
+        for (key, value) in &flags.label {
+            builder = builder.label(key.clone(), value.clone());
+        }
+        for tag in &flags.tag {
+            builder = builder.tag(tag.clone());
+        }
+        builder
+    }};
+}
+
+pub(crate) use {described, filtered, redescribed};
+
+pub fn block(device: &BlockDevice) -> virtax::Block {
+    let block = virtax::Block::new(device.name.clone(), device.disk.clone());
+    match &device.mount_at {
+        Some(path) => block.mount_at(path.clone()),
+        None => block,
     }
 }
 
-pub fn redescribed(flags: &Redescribe) -> proto::Described {
-    let mut described = described(&flags.describe);
-    if flags.no_labels {
-        described.labels = Some(proto::Labels::default());
-    }
-    if flags.no_tags {
-        described.tags = Some(proto::Tags::default());
-    }
-    described
-}
-
-pub fn matching(flags: &Filter) -> proto::Matching {
-    proto::Matching {
-        name: flags.name.clone(),
-        labels: labels(&flags.label),
-        tags: flags.tag.clone(),
+pub fn net(device: &NetDevice) -> virtax::Net {
+    let net = virtax::Net::new(device.name.clone(), device.network.clone());
+    match &device.address {
+        Some(address) => net.address(address.clone()),
+        None => net,
     }
 }
 
-pub fn block(device: &BlockDevice) -> proto::Device {
-    proto::Device {
-        kind: Some(proto::device::Kind::Block(proto::BlockDevice {
-            name: device.name.clone(),
-            disk: device.disk.clone(),
-            mount_at: device.mount_at.clone(),
-        })),
-    }
-}
-
-pub fn everything() -> proto::Egress {
-    proto::Egress {
-        egress: Some(proto::egress::Egress::Everything(true)),
-    }
-}
-
-pub fn net(device: &NetDevice) -> proto::Device {
-    proto::Device {
-        kind: Some(proto::device::Kind::Net(proto::NetDevice {
-            name: device.name.clone(),
-            network: device.network.clone(),
-            address: device.address.clone(),
-            egress: Some(everything()),
-            names: Vec::new(),
-        })),
-    }
-}
-
-pub fn rule(rule: &Rule) -> proto::Rule {
-    let action = match rule.action {
-        Action::Allow => proto::rule::Action::Allow,
-        Action::Deny => proto::rule::Action::Deny,
+pub fn rule(rule: &Rule) -> virtax::Rule {
+    let mut made = match rule.action {
+        Action::Allow => virtax::Rule::allow(rule.block.clone()),
+        Action::Deny => virtax::Rule::deny(rule.block.clone()),
     };
-    let protocol = rule.protocol.map(|protocol| match protocol {
-        Protocol::Tcp => proto::rule::Protocol::Tcp,
-        Protocol::Udp => proto::rule::Protocol::Udp,
-        Protocol::Icmp => proto::rule::Protocol::Icmp,
-    });
-    let ports = rule
-        .ports
-        .iter()
-        .map(|ports| proto::PortOrRange {
-            port_or_range: Some(match *ports {
-                Ports::One(port) => proto::port_or_range::PortOrRange::Port(port.into()),
-                Ports::Span(from, to) => {
-                    proto::port_or_range::PortOrRange::Ports(proto::PortRange {
-                        from: from.into(),
-                        to: to.into(),
-                    })
-                }
-            }),
-        })
-        .collect();
-    proto::Rule {
-        action: action.into(),
-        to: rule.block.clone(),
-        protocol: protocol.map(Into::into),
-        ports,
+    if let Some(protocol) = rule.protocol {
+        made = made.protocol(match protocol {
+            Protocol::Tcp => virtax::Protocol::Tcp,
+            Protocol::Udp => virtax::Protocol::Udp,
+            Protocol::Icmp => virtax::Protocol::Icmp,
+        });
     }
+    for ports in &rule.ports {
+        made = made.ports(match *ports {
+            Ports::One(port) => virtax::Ports::One(port),
+            Ports::Span(from, to) => virtax::Ports::Span(from, to),
+        });
+    }
+    made
 }
 
-pub fn kind(kind: Kind) -> proto::Kind {
+pub fn kind(kind: Kind) -> virtax::Kind {
     match kind {
-        Kind::Oci => proto::Kind::Oci,
-        Kind::Efi => proto::Kind::Efi,
+        Kind::Oci => virtax::Kind::Oci,
+        Kind::Efi => virtax::Kind::Efi,
     }
 }
 
-fn when_it_ends(when: WhenItEnds) -> proto::WhenItEnds {
+fn when_it_ends(when: WhenItEnds) -> virtax::WhenItEnds {
     match when {
-        WhenItEnds::Stop => proto::WhenItEnds::Stop,
-        WhenItEnds::Restart => proto::WhenItEnds::Restart,
-        WhenItEnds::RestartOnFailure => proto::WhenItEnds::RestartOnFailure,
+        WhenItEnds::Stop => virtax::WhenItEnds::Stop,
+        WhenItEnds::Restart => virtax::WhenItEnds::Restart,
+        WhenItEnds::RestartOnFailure => virtax::WhenItEnds::RestartOnFailure,
     }
+}
+
+/// What a machine starts from, as the flags say it.
+pub enum Start {
+    Oci {
+        disk: String,
+        size: virtax::Size,
+        inside: Box<virtax::Inside>,
+    },
+    Efi {
+        disk: String,
+        size: virtax::Size,
+    },
+    Point {
+        point: String,
+        disk: String,
+    },
 }
 
 impl Making {
@@ -291,14 +294,18 @@ impl Making {
         ])
     }
 
-    fn size(&self) -> proto::Size {
+    fn size(&self) -> virtax::Size {
         let cpus = self.cpus.unwrap_or(1);
         let memory = self.memory.unwrap_or(ONE_GIB);
-        let most = (self.most_cpus.is_some() || self.most_memory.is_some()).then(|| proto::Most {
-            cpus: self.most_cpus.unwrap_or(cpus),
-            memory: self.most_memory.unwrap_or(memory),
-        });
-        proto::Size { cpus, memory, most }
+        let size = virtax::Size::new(cpus, Bytes::new(memory));
+        if self.most_cpus.is_none() && self.most_memory.is_none() {
+            return size;
+        }
+        size.most(
+            virtax::Most::new()
+                .cpus(self.most_cpus.unwrap_or(cpus))
+                .memory(Bytes::new(self.most_memory.unwrap_or(memory))),
+        )
     }
 
     fn inside(
@@ -306,19 +313,17 @@ impl Making {
         args: &[String],
         inner: &Inner,
         services: &Services,
-    ) -> Result<proto::Inside, Failure> {
-        Ok(proto::Inside {
-            run: Some(proto::Run {
-                command: self.command.clone(),
-                args: args.to_vec(),
-                workdir: self.workdir.clone(),
-                user: self.user.clone(),
-                when_it_ends: self.when_it_ends.map(|when| when_it_ends(when).into()),
-                stop_signal: self.stop_signal.clone(),
-            }),
-            environment: Some(environment(inner)?),
-            services: self::services(&self.service, services)?,
-        })
+    ) -> Result<virtax::Inside, Failure> {
+        let mut inside = virtax::Inside::default();
+        inside.run.command.clone_from(&self.command);
+        inside.run.args = args.to_vec();
+        inside.run.workdir.clone_from(&self.workdir);
+        inside.run.user.clone_from(&self.user);
+        inside.run.when_it_ends = self.when_it_ends.map(when_it_ends);
+        inside.run.stop_signal.clone_from(&self.stop_signal);
+        inside.environment = environment(inner)?;
+        inside.services = self::services(&self.service, services)?;
+        Ok(inside)
     }
 
     pub fn start(
@@ -327,38 +332,35 @@ impl Making {
         args: &[String],
         inner: &Inner,
         services: &Services,
-    ) -> Result<proto::Start, Failure> {
+    ) -> Result<Start, Failure> {
         let inside = self.inner(inner, services, args);
         if let Some(point) = &self.point {
             if let Some(taken) = self.sized().or(inside) {
                 return Err(not_from_point(taken));
             }
-            return Ok(proto::Start {
-                from: Some(proto::start::From::Point(proto::FromPoint {
-                    point: point.clone(),
-                    disk: disk.to_owned(),
-                })),
+            return Ok(Start::Point {
+                point: point.clone(),
+                disk: disk.to_owned(),
             });
         }
-        let size = Some(self.size());
-        let from = match self.kind {
+        let size = self.size();
+        Ok(match self.kind {
             Some(Kind::Efi) => match inside {
                 Some(flag) => return Err(nothing_inside(flag)),
-                None => proto::start::From::Efi(proto::FromEfi {
+                None => Start::Efi {
                     disk: disk.to_owned(),
                     size,
-                }),
+                },
             },
-            Some(Kind::Oci) | None => proto::start::From::Oci(Box::new(proto::FromOci {
+            Some(Kind::Oci) | None => Start::Oci {
                 disk: disk.to_owned(),
                 size,
-                inside: Some(self.inside(args, inner, services)?),
-            })),
-        };
-        Ok(proto::Start { from: Some(from) })
+                inside: Box::new(self.inside(args, inner, services)?),
+            },
+        })
     }
 
-    pub fn devices(&self) -> Result<Vec<proto::Device>, Failure> {
+    pub fn devices(&self) -> Result<Vec<virtax::Device>, Failure> {
         if let Some((unknown, _)) = self
             .known_as
             .iter()
@@ -371,68 +373,53 @@ impl Making {
         }
         let nets = self.net.iter().map(|device| {
             let mut made = net(device);
-            if let Some(proto::device::Kind::Net(net)) = made.kind.as_mut() {
-                net.names = self
-                    .known_as
-                    .iter()
-                    .filter(|(of, _)| *of == device.name)
-                    .map(|(_, name)| name.clone())
-                    .collect();
+            for (_, name) in self.known_as.iter().filter(|(of, _)| *of == device.name) {
+                made = made.found_as(name.clone());
             }
-            made
+            virtax::Device::Net(made)
         });
-        Ok(self.block.iter().map(block).chain(nets).collect())
+        Ok(self
+            .block
+            .iter()
+            .map(|device| virtax::Device::Block(block(device)))
+            .chain(nets)
+            .collect())
     }
 }
 
-fn secret(word: &str) -> Result<proto::SecretRef, Failure> {
+fn secret(word: &str) -> Result<virtax::SecretRef, Failure> {
     let secret = words::secret(word).map_err(Failure::invalid)?;
-    Ok(proto::SecretRef {
-        store: secret.store,
-        name: secret.name,
-    })
+    Ok(virtax::SecretRef::new(secret.store, secret.name))
 }
 
-pub fn environment(flags: &Inner) -> Result<proto::Environment, Failure> {
-    let mut env = HashMap::new();
-    let plain = flags.env.iter().map(|(name, value)| {
-        Ok::<_, Failure>((name, proto::env_value::EnvValue::Value(value.clone())))
-    });
+pub fn environment(flags: &Inner) -> Result<virtax::Environment, Failure> {
+    let mut environment = virtax::Environment::new();
+    let plain = flags
+        .env
+        .iter()
+        .map(|(name, value)| Ok::<_, Failure>((name, virtax::EnvValue::Text(value.clone()))));
     let secrets = flags
         .env_secret
         .iter()
-        .map(|(name, word)| Ok((name, proto::env_value::EnvValue::Secret(secret(word)?))));
+        .map(|(name, word)| Ok((name, virtax::EnvValue::Secret(secret(word)?))));
     for variable in plain.chain(secrets) {
         let (name, value) = variable?;
-        let value = proto::EnvValue {
-            env_value: Some(value),
-        };
-        if env.insert(name.clone(), value).is_some() {
+        if environment.env.insert(name.clone(), value).is_some() {
             return Err(Failure::invalid(format!(
                 "the variable '{name}' is given twice"
             )));
         }
     }
-    let files = flags
-        .file
-        .iter()
-        .map(|(path, word)| {
-            Ok(proto::SecretFile {
-                path: path.clone(),
-                secret: Some(secret(word)?),
-                mode: None,
-                user: None,
-            })
-        })
-        .collect::<Result<_, Failure>>()?;
-    Ok(proto::Environment {
-        env,
-        env_from: flags.env_from.clone(),
-        files,
-    })
+    for (path, word) in &flags.file {
+        environment = environment.file(virtax::SecretFile::new(path.clone(), secret(word)?));
+    }
+    for store in &flags.env_from {
+        environment = environment.env_from(store.clone());
+    }
+    Ok(environment)
 }
 
-pub fn services(names: &[String], flags: &Services) -> Result<Vec<proto::UsesService>, Failure> {
+pub fn services(names: &[String], flags: &Services) -> Result<Vec<virtax::UsesService>, Failure> {
     let mut configs = BTreeMap::new();
     for (service, text) in &flags.config {
         if !names.contains(service) {
@@ -449,9 +436,12 @@ pub fn services(names: &[String], flags: &Services) -> Result<Vec<proto::UsesSer
     }
     Ok(names
         .iter()
-        .map(|service| proto::UsesService {
-            service: service.clone(),
-            config: configs.get(service).cloned(),
+        .map(|service| {
+            let uses = virtax::UsesService::new(service.clone());
+            match configs.get(service) {
+                Some(config) => uses.config(config.clone()),
+                None => uses,
+            }
         })
         .collect())
 }

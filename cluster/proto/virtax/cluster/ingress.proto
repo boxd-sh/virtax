@@ -355,6 +355,16 @@ message KeptCertificate {
   string chain = 3;
   optional string alone = 4;
   bool renewing = 5;
+  // The order made for it that the authority may still answer.
+  Ordered ordered = 6;
+}
+
+message Ordered {
+  string url = 1;
+  // The key the order is finalized with, sealed; empty before finalize.
+  bytes key = 2;
+  // When the order was made, in seconds since the epoch.
+  int64 at = 3;
 }
 
 message OwnName {

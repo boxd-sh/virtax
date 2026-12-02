@@ -62,6 +62,48 @@ export function nudge(): void {
   for (const one of nudges) one();
 }
 
+function plain(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function keyed(items: readonly unknown[]): Map<string, unknown> | undefined {
+  const byId = new Map<string, unknown>();
+  for (const item of items) {
+    if (!plain(item) || typeof item.id !== "string" || byId.has(item.id)) return undefined;
+    byId.set(item.id, item);
+  }
+  return byId;
+}
+
+export function shared<T>(before: unknown, after: T): T {
+  if (Object.is(before, after)) return after;
+  if (Array.isArray(before) && Array.isArray(after)) {
+    const byId = before.length > 0 && after.length > 0 ? keyed(before) : undefined;
+    let same = before.length === after.length;
+    const out = after.map((item: unknown, at) => {
+      const earlier = byId !== undefined && plain(item) && typeof item.id === "string" ? byId.get(item.id) : before[at];
+      const kept = shared(earlier, item);
+      if (kept !== before[at]) same = false;
+      return kept;
+    });
+    return (same ? before : out) as T;
+  }
+  if (plain(before) && plain(after)) {
+    const keys = Object.keys(after);
+    let same = keys.length === Object.keys(before).length;
+    const out: Record<string, unknown> = {};
+    for (const key of keys) {
+      const kept = shared(before[key], after[key]);
+      if (!Object.prototype.hasOwnProperty.call(before, key) || kept !== before[key]) same = false;
+      out[key] = kept;
+    }
+    return (same ? before : out) as T;
+  }
+  return after;
+}
+
 export type Kept<T> = Loading<T> & { again: () => void; behind?: Date; lately?: Failure };
 
 export function useKept<Answer>(ask: () => Promise<Answer>, about: readonly About[], keys: readonly unknown[]): Kept<Exclude<Answer, Failure>> {
@@ -87,7 +129,7 @@ export function useKept<Answer>(ask: () => Promise<Answer>, about: readonly Abou
               : { loading: { state: "failed", failure: answer as Failure } },
           );
         } else {
-          setState({ loading: { state: "ready", value: answer as Value, again: false }, last: new Date() });
+          setState((now) => ({ loading: { state: "ready", value: shared(now.loading.state === "ready" ? now.loading.value : undefined, answer as Value), again: false }, last: new Date() }));
         }
       },
       (error: unknown) => {

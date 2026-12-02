@@ -2,14 +2,15 @@ use std::collections::BTreeMap;
 
 use clap::{Args, Subcommand, ValueEnum};
 
-use virtax_cluster::proto as cluster;
-use virtax_control_api::{port as api, range as ranges};
+use serde_json::json;
 
 use crate::Ran;
 use crate::about;
 use crate::completion::{self, Thing};
 use crate::cx::Cx;
-use crate::json;
+use crate::json::Json;
+use crate::machine::answer;
+use crate::making::{described, filtered, redescribed};
 use crate::out::{Item, Table, View};
 use crate::shown;
 use crate::words::{self, Describe, Filter, PortTarget, Ports, Redescribe};
@@ -39,16 +40,9 @@ pub struct RangeGet {
 
 impl RangeGet {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let control = cx.control().await?;
-        let range = control
-            .range
-            .get(ranges::GetRequest { range: self.name })
-            .await?
-            .into_inner();
-        cx.out.answer(
-            json::of(&range, "virtax.cluster.Range"),
-            range_item(&range_seen(&range)),
-        );
+        let range = cx.client().await?.ranges().get(self.name).await?;
+        cx.out
+            .answer(answer(&range), range_item(&range_seen(&range)));
         Ok(0)
     }
 }
@@ -58,15 +52,10 @@ pub struct RangeList {}
 
 impl RangeList {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let control = cx.control().await?;
-        let answer = control
-            .range
-            .list(ranges::ListRequest {})
-            .await?
-            .into_inner();
-        let seen: Vec<RangeSeen> = answer.ranges.iter().map(range_seen).collect();
+        let ranges = cx.client().await?.ranges().list().await?;
+        let seen: Vec<RangeSeen> = ranges.iter().map(range_seen).collect();
         cx.out.answer(
-            json::of(&answer, "virtax.control.range.ListAnswer"),
+            Json::from(json!({ "ranges": answer(&ranges).value() })),
             range_table(&seen),
         );
         Ok(0)
@@ -144,21 +133,24 @@ pub struct Allocate {
 
 impl Allocate {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::AllocateRequest {
-            range: self.range,
-            protocol: match self.protocol {
-                Protocol::Tcp => cluster::Protocol::Tcp,
-                Protocol::Udp => cluster::Protocol::Udp,
-            }
-            .into(),
-            address: self.address,
-            port: self.port.map(about::port_or_range),
-            to: self.to.as_ref().map(target),
-            from: about::blocks(self.from),
-            described: Some(about::described(&self.describe)),
+        let protocol = match self.protocol {
+            Protocol::Tcp => virtax::PortProtocol::Tcp,
+            Protocol::Udp => virtax::PortProtocol::Udp,
         };
-        let control = cx.control().await?;
-        let port = control.port.allocate(request).await?.into_inner();
+        let mut allocate = cx.client().await?.ports().allocate(self.range, protocol);
+        if let Some(address) = self.address {
+            allocate = allocate.address(address);
+        }
+        if let Some(port) = self.port {
+            allocate = allocate.port(match port {
+                Ports::One(one) => virtax::Ports::One(one),
+                Ports::Span(from, to) => virtax::Ports::Span(from, to),
+            });
+        }
+        if let Some(to) = &self.to {
+            allocate = allocate.to(target(to));
+        }
+        let port = described!(allocate.from(self.from), &self.describe).await?;
         answer_port(cx, &port);
         Ok(0)
     }
@@ -172,12 +164,7 @@ pub struct Get {
 
 impl Get {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let control = cx.control().await?;
-        let port = control
-            .port
-            .get(api::GetRequest { port: self.id })
-            .await?
-            .into_inner();
+        let port = cx.client().await?.ports().get(self.id).await?;
         answer_port(cx, &port);
         Ok(0)
     }
@@ -199,16 +186,17 @@ pub struct List {
 
 impl List {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::ListRequest {
-            range: self.range,
-            machine: self.machine,
-            matching: Some(about::matching(&self.filter)),
-        };
-        let control = cx.control().await?;
-        let answer = control.port.list(request).await?.into_inner();
-        let seen: Vec<PortSeen> = answer.ports.iter().map(port_seen).collect();
+        let mut list = filtered!(cx.client().await?.ports().list(), &self.filter);
+        if let Some(range) = self.range {
+            list = list.range(range);
+        }
+        if let Some(machine) = self.machine {
+            list = list.machine(machine);
+        }
+        let ports = list.await?;
+        let seen: Vec<PortSeen> = ports.iter().map(port_seen).collect();
         cx.out.answer(
-            json::of(&answer, "virtax.control.port.ListAnswer"),
+            Json::from(json!({ "ports": answer(&ports).value() })),
             port_table(&seen),
         );
         Ok(0)
@@ -225,12 +213,8 @@ pub struct Update {
 
 impl Update {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::UpdateRequest {
-            port: self.id,
-            described: Some(about::redescribed(&self.redescribe)),
-        };
-        let control = cx.control().await?;
-        let port = control.port.update(request).await?.into_inner();
+        let update = cx.client().await?.port(self.id).update();
+        let port = redescribed!(update, &self.redescribe).await?;
         answer_port(cx, &port);
         Ok(0)
     }
@@ -251,14 +235,9 @@ pub struct Route {
 
 impl Route {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::PointRequest {
-            port: self.id,
-            to: self.to.as_ref().map(target),
-        };
-        let control = cx.control().await?;
-        let port = control.port.point(request).await?.into_inner();
-        cx.out
-            .answer(json::of(&port, PUBLIC_PORT), routed(&port_seen(&port)));
+        let to = self.to.as_ref().map(target);
+        let port = cx.client().await?.port(self.id).point(to).await?;
+        cx.out.answer(answer(&port), routed(&port_seen(&port)));
         Ok(0)
     }
 }
@@ -276,14 +255,8 @@ pub struct Allow {
 
 impl Allow {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::AllowRequest {
-            port: self.id,
-            from: about::blocks(self.from),
-        };
-        let control = cx.control().await?;
-        let port = control.port.allow(request).await?.into_inner();
-        cx.out
-            .answer(json::of(&port, PUBLIC_PORT), allowed(&port_seen(&port)));
+        let port = cx.client().await?.port(self.id).allow(self.from).await?;
+        cx.out.answer(answer(&port), allowed(&port_seen(&port)));
         Ok(0)
     }
 }
@@ -296,79 +269,62 @@ pub struct Release {
 
 impl Release {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let control = cx.control().await?;
-        let answer = control
-            .port
-            .release(api::ReleaseRequest { port: self.id })
-            .await?
-            .into_inner();
+        let gone = cx.client().await?.port(self.id).release().await?;
         cx.out.answer(
-            json::of(&answer, "virtax.control.port.ReleaseAnswer"),
-            released(&answer.released),
+            Json::from(json!({ "released": gone.as_str() })),
+            released(gone.as_str()),
         );
         Ok(0)
     }
 }
 
-const PUBLIC_PORT: &str = "virtax.cluster.PublicPort";
-
-fn answer_port(cx: &Cx, port: &cluster::PublicPort) {
-    cx.out
-        .answer(json::of(port, PUBLIC_PORT), port_item(&port_seen(port)));
+fn answer_port(cx: &Cx, port: &virtax::PublicPort) {
+    cx.out.answer(answer(port), port_item(&port_seen(port)));
 }
 
-fn target(to: &PortTarget) -> cluster::Target {
-    cluster::Target {
-        machine: to.machine.clone(),
-        net: to.net.clone(),
-        port: u32::from(to.port),
-    }
+fn target(to: &PortTarget) -> virtax::Target {
+    virtax::Target::new(to.machine.clone(), to.net.clone(), to.port)
 }
 
-fn range_seen(range: &cluster::Range) -> RangeSeen {
+fn range_seen(range: &virtax::Range) -> RangeSeen {
     RangeSeen {
-        name: range.name.clone(),
-        used_for: match range.r#use() {
-            cluster::RangeUse::Ports => "ports",
-            cluster::RangeUse::Hosts => "hosts",
-        }
-        .to_owned(),
+        name: range.name.to_string(),
+        used_for: range.used_for.to_string(),
         blocks: range.blocks.clone(),
         given: range
             .only
             .iter()
-            .map(|span| format!("{}-{}", span.from, span.to))
+            .map(|span| match *span {
+                virtax::Ports::Span(from, to) => format!("{from}-{to}"),
+                virtax::Ports::One(one) => format!("{one}-{one}"),
+            })
             .collect(),
         held: range
             .held
             .iter()
             .map(|one| Held {
                 address: one.address.clone(),
-                by: one.by.clone(),
+                by: one.by.to_string(),
             })
             .collect(),
     }
 }
 
-fn port_seen(port: &cluster::PublicPort) -> PortSeen {
+fn port_seen(port: &virtax::PublicPort) -> PortSeen {
     PortSeen {
-        id: port.id.clone(),
+        id: port.id.to_string(),
         name: about::named(&port.name),
-        range: port.range.clone(),
+        range: port.range.to_string(),
         address: port.address.clone(),
-        port: about::port(port.port),
-        protocol: match port.protocol() {
-            cluster::Protocol::Tcp => "tcp",
-            cluster::Protocol::Udp => "udp",
-        }
-        .to_owned(),
+        port: port.port,
+        protocol: port.protocol.to_string(),
         to: port.to.as_ref().map(|to| PortTarget {
-            machine: to.machine.clone(),
+            machine: to.machine.to_string(),
             net: to.net.clone(),
-            port: about::port(to.port),
+            port: to.port,
         }),
         from: port.from.clone(),
-        labels: about::sorted(&port.labels),
+        labels: port.labels.clone(),
         tags: port.tags.clone(),
     }
 }

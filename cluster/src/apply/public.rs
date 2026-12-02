@@ -1004,6 +1004,7 @@ pub(super) fn certificate_issued(
     kept.chain = issued.chain;
     kept.key = issued.key;
     kept.renewing = false;
+    kept.ordered = None;
     let certificate = kept.certificate.get_or_insert_with(Default::default);
     certificate.set_state(proto::certificate::State::Issued);
     certificate.why = None;
@@ -1024,6 +1025,25 @@ pub(super) fn certificate_failed(
     }
     certificate.why = Some(failed.why);
     Ok(Answer::of(&*certificate))
+}
+
+pub(super) fn certificate_ordered(
+    state: &mut proto::State,
+    ordered: proto::CertificateOrdered,
+) -> Applied {
+    let at = certificate_at(state, &ordered.certificate)?;
+    let kept = &mut state.certificates[at];
+    kept.ordered = match ordered.url.is_empty() {
+        true => None,
+        false => Some(proto::Ordered {
+            url: ordered.url,
+            key: ordered.key,
+            at: ordered.at,
+        }),
+    };
+    Ok(Answer::of(
+        &*kept.certificate.get_or_insert_with(Default::default),
+    ))
 }
 
 fn certificate_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
@@ -1215,6 +1235,11 @@ mod resolves_tests;
 
 #[cfg(test)]
 mod either_tests;
+
+#[cfg(test)]
+mod host_removed_tests;
+#[cfg(test)]
+mod ordered_tests;
 
 pub(super) fn host_resolved(state: &mut proto::State, change: proto::HostResolved) -> Applied {
     let at = host_at(state, &change.host)?;
@@ -1658,6 +1683,11 @@ pub(super) fn forget_machine(state: &mut proto::State, machine: &str) {
     for port in &mut state.ports {
         if port.to.as_ref().is_some_and(|to| to.machine == machine) {
             port.to = None;
+        }
+    }
+    for host in &mut state.hosts {
+        if host.to.as_ref().is_some_and(|to| to.machine == machine) {
+            host.to = None;
         }
     }
     for kept in &mut state.gateways {

@@ -1,11 +1,14 @@
 import type { Bytes, Cancel, Described, DiskId, Duplex, Json, MachineId, Matching, NetworkId, NodeName, Ref, Seconds, ServiceName } from "../common.js";
-import type { Egress, Rule } from "../network.js";
+import type { Egress, Network, Rule } from "../network.js";
+import type { Disk } from "../disk.js";
 import type { Point } from "../point.js";
 import type { SecretRef } from "../secret.js";
 import type { GuestChannel } from "../services.js";
 import { channelOver } from "./channel.js";
 import type { MachineFs } from "../fs.js";
 import type {
+  Arrival,
+  Waiting,
   BlockState,
   CreateMachine,
   Device,
@@ -280,6 +283,26 @@ function runIn(options: W): W {
   return out;
 }
 
+type Until = { phase: Phase } | "moved";
+type Doing = "move" | "hibernation" | "start";
+
+function judged(now: Machine, until: Until, asked: Doing | undefined): Arrival | undefined {
+  if (asked !== undefined && now.calledOff?.doing === asked) return { calledOff: now, doing: now.calledOff.doing, why: now.calledOff.why };
+  if (until === "moved") {
+    if (now.wanted !== "running" && now.wanted !== "paused") return { overtaken: now };
+    return now.moving === undefined && (now.phase === "running" || now.phase === "paused") ? { arrived: now } : undefined;
+  }
+  if (now.wanted !== until.phase) return { overtaken: now };
+  return now.phase === until.phase ? { arrived: now } : undefined;
+}
+
+/** Whether an event speaks of the machine; every one does when the events followed are the machine's own. */
+function about(event: W, machine: string | undefined): boolean {
+  if (machine === undefined) return true;
+  const body: W = event[event["what"]] ?? {};
+  return body["machine"] === machine || body["id"] === machine || body["of"] === machine;
+}
+
 export class Machines$ implements Machines {
   readonly device: DeviceBuilders = {
     block: (options) => ({
@@ -308,8 +331,11 @@ export class Machines$ implements Machines {
     return machineOut(wire);
   }
 
-  create(options: any): Promise<any>;
-  async create(options: CreateMachine): Promise<Machine> {
+  create(options: any, waiting?: any): Promise<any>;
+  async create(options: CreateMachine, waiting?: Waiting): Promise<Machine | Arrival> {
+    if (waiting?.wait) {
+      return this.#arrive(undefined, async () => (await this.create(options)).id, { phase: "running" }, "start", waiting.signal);
+    }
     const given = options as W;
     const from = given["from"] as W;
     const request: W = {
@@ -357,10 +383,14 @@ export class Machines$ implements Machines {
   async *watch(machine: Ref<Machine>, options: Cancel = {}): AsyncIterable<Machine> {
     const id = ref(machine);
     const events = await this.wire.follow("Cluster", "Events", { machine: inward("machine", id), follow: true }, options);
-    yield await this.get(id);
+    let given = await this.get(id);
+    yield given;
     for await (const event of events) {
       if (event["what"] === "machine_removed" || (event["what"] === "changed" && event["changed"]?.["gone"])) return;
-      yield await this.get(id);
+      const now = await this.get(id);
+      if (JSON.stringify(now) === JSON.stringify(given)) continue;
+      given = now;
+      yield now;
     }
   }
 
@@ -385,18 +415,34 @@ export class Machines$ implements Machines {
     return { machine: outward("machine", answer["machine"]), wanted: phaseOut(answer["wanted"]) };
   }
 
-  start(machine: Ref<Machine>): Promise<Wanted> {
-    return this.#wanted("Start", machine);
-  }
-
-  stop(machine: Ref<Machine>, options: { force?: boolean; grace?: Seconds } = {}): Promise<Wanted> {
-    return this.#wanted("Stop", machine, { ...(options.force !== undefined ? { force: options.force } : {}), ...(options.grace !== undefined ? { grace: options.grace } : {}) });
-  }
-
-  async restart(machine: Ref<Machine>, options: { force?: boolean; grace?: Seconds } = {}): Promise<Wanted> {
+  #lifecycle(operation: string, machine: Ref<Machine>, until: Until, asked: Doing | undefined, waiting?: Waiting, extra: W = {}): Promise<Wanted | Arrival> {
+    if (!waiting?.wait) return this.#wanted(operation, machine, extra);
     const id = ref(machine);
-    await this.#until(id, () => this.stop(id, options), (now) => (phaseOut(now["phase"]) === "stopped" ? true : undefined));
-    return this.start(id);
+    return this.#arrive(id, async () => this.#wanted(operation, id, extra), until, asked, waiting.signal);
+  }
+
+  start(machine: any, waiting?: any): Promise<any>;
+  start(machine: Ref<Machine>, waiting?: Waiting): Promise<Wanted | Arrival> {
+    return this.#lifecycle("Start", machine, { phase: "running" }, "start", waiting);
+  }
+
+  stop(machine: any, options?: any): Promise<any>;
+  stop(machine: Ref<Machine>, options: { force?: boolean; grace?: Seconds } & Partial<Waiting> = {}): Promise<Wanted | Arrival> {
+    const extra = { ...(options.force !== undefined ? { force: options.force } : {}), ...(options.grace !== undefined ? { grace: options.grace } : {}) };
+    return this.#lifecycle("Stop", machine, { phase: "stopped" }, undefined, options.wait ? (options as Waiting) : undefined, extra);
+  }
+
+  restart(machine: any, options?: any): Promise<any>;
+  async restart(machine: Ref<Machine>, options: { force?: boolean; grace?: Seconds } & Partial<Waiting> = {}): Promise<Wanted | Arrival> {
+    const id = ref(machine);
+    const { wait, signal, ...stopping } = options;
+    await this.#until(id, () => this.stop(id, stopping), (now) => (phaseOut(now["phase"]) === "stopped" ? true : undefined), signal);
+    return wait ? this.start(id, { wait, ...(signal ? { signal } : {}) }) : this.start(id);
+  }
+
+  /** Runs `act`, then waits until the machine is where `until` says, and says how that ended. */
+  #arrive(id: MachineId | undefined, act: () => Promise<unknown>, until: Until, asked: Doing | undefined, signal?: AbortSignal): Promise<Arrival> {
+    return this.#until(id, act, (placed) => judged(machineOut(placed), until, asked), signal);
   }
 
   /**
@@ -404,15 +450,15 @@ export class Machines$ implements Machines {
    * from before `act`, and the machine is read again whenever one arrives, so the wait ends as soon as the cluster has
    * agreed; it is also read every few seconds, and the events followed again from where they stopped, in case they are lost.
    */
-  async #until<T>(id: MachineId, act: () => Promise<unknown>, check: (placed: W) => T | undefined, signal?: AbortSignal): Promise<T> {
-    const machine = inward("machine", id);
+  async #until<T>(id: MachineId | undefined, act: () => Promise<unknown>, check: (placed: W) => T | undefined, signal?: AbortSignal): Promise<T> {
+    let machine = id === undefined ? undefined : inward("machine", id);
     const ending = new AbortController();
     const end = () => ending.abort(signal?.reason);
     signal?.addEventListener("abort", end, { once: true });
     let last: number | undefined;
     const follow = async (): Promise<AsyncIterator<W> | undefined> => {
       try {
-        const request: W = { follow: true, machine, ...(last !== undefined ? { after: last } : {}) };
+        const request: W = { follow: true, ...(machine !== undefined ? { machine } : {}), ...(last !== undefined ? { after: last } : {}) };
         return (await this.wire.follow("Cluster", "Events", request, { signal: ending.signal }))[Symbol.asyncIterator]();
       } catch (error) {
         if (ending.signal.aborted) throw error;
@@ -422,7 +468,8 @@ export class Machines$ implements Machines {
     const read = async (): Promise<T | undefined> => check(await this.wire.unary("Machine", "Get", { machine }, { signal: ending.signal }));
     try {
       let events = await follow();
-      await act();
+      const made = await act();
+      machine ??= inward("machine", made as MachineId);
       let done = await read();
       let pending: Promise<IteratorResult<W>> | undefined;
       while (done === undefined) {
@@ -442,8 +489,9 @@ export class Machines$ implements Machines {
           if ("error" in got || got.next.done) {
             if (ending.signal.aborted) throw ending.signal.reason;
             events = await follow();
-          } else if (got.next.value["at"] !== undefined) {
-            last = Number(got.next.value["at"]);
+          } else {
+            if (got.next.value["at"] !== undefined) last = Number(got.next.value["at"]);
+            if (!about(got.next.value, machine)) continue;
           }
         }
         done = await read();
@@ -455,20 +503,24 @@ export class Machines$ implements Machines {
     }
   }
 
-  pause(machine: Ref<Machine>): Promise<Wanted> {
-    return this.#wanted("Pause", machine);
+  pause(machine: any, waiting?: any): Promise<any>;
+  pause(machine: Ref<Machine>, waiting?: Waiting): Promise<Wanted | Arrival> {
+    return this.#lifecycle("Pause", machine, { phase: "paused" }, undefined, waiting);
   }
 
-  resume(machine: Ref<Machine>): Promise<Wanted> {
-    return this.#wanted("Resume", machine);
+  resume(machine: any, waiting?: any): Promise<any>;
+  resume(machine: Ref<Machine>, waiting?: Waiting): Promise<Wanted | Arrival> {
+    return this.#lifecycle("Resume", machine, { phase: "running" }, undefined, waiting);
   }
 
-  hibernate(machine: Ref<Machine>): Promise<Wanted> {
-    return this.#wanted("Hibernate", machine);
+  hibernate(machine: any, waiting?: any): Promise<any>;
+  hibernate(machine: Ref<Machine>, waiting?: Waiting): Promise<Wanted | Arrival> {
+    return this.#lifecycle("Hibernate", machine, { phase: "hibernated" }, "hibernation", waiting);
   }
 
-  wake(machine: Ref<Machine>): Promise<Wanted> {
-    return this.#wanted("Wake", machine);
+  wake(machine: any, waiting?: any): Promise<any>;
+  wake(machine: Ref<Machine>, waiting?: Waiting): Promise<Wanted | Arrival> {
+    return this.#lifecycle("Wake", machine, { phase: "running" }, "start", waiting);
   }
 
   capture(machine: any, options?: Described): Promise<any>;
@@ -476,8 +528,12 @@ export class Machines$ implements Machines {
     return pointOut(await this.wire.unary("Machine", "Capture", { machine: inward("machine", ref(machine)), ...describing(options) }));
   }
 
-  async move(machine: Ref<Machine>, options: { to?: NodeName } & Cancel = {}): Promise<Machine> {
-    return this.out(await this.wire.unary("Machine", "Move", { machine: inward("machine", ref(machine)), ...(options.to !== undefined ? { to: options.to } : {}) }, options));
+  move(machine: any, options?: any): Promise<any>;
+  async move(machine: Ref<Machine>, options: { to?: NodeName } & Cancel & Partial<Waiting> = {}): Promise<Machine | Arrival> {
+    const id = ref(machine);
+    const request = { machine: inward("machine", id), ...(options.to !== undefined ? { to: options.to } : {}) };
+    if (options.wait) return this.#arrive(id, () => this.wire.unary("Machine", "Move", request), "moved", "move", options.signal);
+    return this.out(await this.wire.unary("Machine", "Move", request, options));
   }
 
   async *moving(machine: Ref<Machine>, options: Cancel = {}): AsyncIterable<MoveProgress> {
@@ -498,9 +554,17 @@ export class Machines$ implements Machines {
   }
 
   async addDevice(machine: Ref<Machine>, device: Device): Promise<Machine> {
+    return this.out(await this.wire.unary("Machine", "Plug", { machine: inward("machine", ref(machine)), device: deviceIn(device) }));
+  }
+
+  async addBlock(machine: Ref<Machine>, options: { disk: Ref<Disk>; mountAt?: string }): Promise<Machine> {
     const id = ref(machine);
-    const named = device.name !== "" ? device : { ...device, name: await this.#nextName(id, device.kind) };
-    return this.out(await this.wire.unary("Machine", "Plug", { machine: inward("machine", id), device: deviceIn(named) }));
+    return this.addDevice(id, this.device.block({ ...options, name: await this.#nextName(id, "block") }));
+  }
+
+  async addNet(machine: Ref<Machine>, options: { network: Ref<Network>; ip?: string; egress?: Egress; names?: readonly string[] }): Promise<Machine> {
+    const id = ref(machine);
+    return this.addDevice(id, this.device.net({ ...options, name: await this.#nextName(id, "net") }));
   }
 
   async #nextName(machine: MachineId, kind: "block" | "net"): Promise<string> {

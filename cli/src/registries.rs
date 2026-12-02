@@ -1,22 +1,17 @@
 use clap::{Args, Subcommand};
-use virtax_control_api::registry::{self as api, create_request, update_request};
-use virtax_machine::proto::{self as model, RegistryCredential};
+use serde_json::json;
+use virtax::{Password, RegistryCredential};
 
 use crate::Ran;
 use crate::completion::{self, Thing};
 use crate::cx::Cx;
 use crate::failure::Failure;
-use crate::json;
+use crate::json::Json;
+use crate::machine::answer;
+use crate::making::{described, filtered, redescribed};
 use crate::out::{Item, Table, View};
-use crate::storage::{about, described, matching, named, redescribed, standard_input};
+use crate::storage::{named, standard_input};
 use crate::words::{self, Describe, Filter, Redescribe, SecretRef};
-
-const CREDENTIAL: &str = "virtax.machine.RegistryCredential";
-
-enum Password {
-    Text(String),
-    Secret(model::SecretRef),
-}
 
 #[derive(Args)]
 pub struct PasswordFlags {
@@ -37,10 +32,10 @@ impl PasswordFlags {
             (Some(_), true) => Err(Failure::invalid(
                 "give --password or --password-stdin, not both",
             )),
-            (Some(secret), false) => Ok(Some(Password::Secret(model::SecretRef {
-                store: secret.store,
-                name: secret.name,
-            }))),
+            (Some(secret), false) => Ok(Some(Password::Secret(virtax::SecretRef::new(
+                secret.store,
+                secret.name,
+            )))),
             (None, true) => Ok(Some(Password::Text(standard_input()?))),
             (None, false) => Ok(None),
         }
@@ -52,14 +47,15 @@ fn credential_item(one: &RegistryCredential) -> View {
         Some(secret) => format!("from the secret {}/{}", secret.store, secret.name),
         None => "kept, never shown".to_owned(),
     };
-    let mut fields = vec![
+    let fields = vec![
         ("ID", one.id.as_str().into()),
         ("Registry", one.registry.as_str().into()),
         ("User name", one.username.as_str().into()),
         ("Password", password.into()),
         ("Name", named(&one.name)),
+        ("Labels", crate::shown::labelled(&one.labels).into()),
+        ("Tags", one.tags.clone().into()),
     ];
-    fields.extend(about(&one.labels, &one.tags));
     View::Item(Item { fields })
 }
 
@@ -140,72 +136,64 @@ impl RegistryCredentials {
         let out = cx.out;
         match self {
             Self::Create(command) => {
-                let password = match command.password.given()? {
-                    Some(Password::Text(text)) => create_request::Password::Text(text),
-                    Some(Password::Secret(secret)) => create_request::Password::Secret(secret),
-                    None => {
-                        return Err(Failure::invalid(
-                            "give the password with --password or --password-stdin",
-                        ));
-                    }
+                let Some(password) = command.password.given()? else {
+                    return Err(Failure::invalid(
+                        "give the password with --password or --password-stdin",
+                    ));
                 };
-                let request = api::CreateRequest {
-                    registry: command.registry,
-                    username: command.username,
-                    password: Some(password),
-                    described: Some(described(command.describe)),
-                };
-                let control = &mut cx.control().await?.registry;
-                let made = control.create(request).await?.into_inner();
-                out.answer(json::of(&made, CREDENTIAL), credential_item(&made));
+                let create = cx.client().await?.registry_credentials().create(
+                    command.registry,
+                    command.username,
+                    password,
+                );
+                let made = described!(create, &command.describe).await?;
+                out.answer(answer(&made), credential_item(&made));
             }
             Self::Get(command) => {
-                let control = &mut cx.control().await?.registry;
-                let request = api::GetRequest {
-                    credential: command.id,
-                };
-                let one = control.get(request).await?.into_inner();
-                out.answer(json::of(&one, CREDENTIAL), credential_item(&one));
+                let one = cx
+                    .client()
+                    .await?
+                    .registry_credentials()
+                    .get(command.id)
+                    .await?;
+                out.answer(answer(&one), credential_item(&one));
             }
             Self::List(command) => {
-                let control = &mut cx.control().await?.registry;
-                let request = api::ListRequest {
-                    matching: Some(matching(command.filter)),
-                    registry: command.registry,
-                };
-                let answer = control.list(request).await?.into_inner();
+                let mut list = filtered!(
+                    cx.client().await?.registry_credentials().list(),
+                    &command.filter
+                );
+                if let Some(registry) = command.registry {
+                    list = list.registry(registry);
+                }
+                let credentials = list.await?;
                 out.answer(
-                    json::of(&answer, "virtax.control.registry.ListAnswer"),
-                    credential_table(&answer.credentials),
+                    Json::from(json!({ "credentials": answer(&credentials).value() })),
+                    credential_table(&credentials),
                 );
             }
             Self::Update(command) => {
-                let password = command.password.given()?.map(|given| match given {
-                    Password::Text(text) => update_request::Password::Text(text),
-                    Password::Secret(secret) => update_request::Password::Secret(secret),
-                });
-                let request = api::UpdateRequest {
-                    credential: command.id,
-                    username: command.username,
-                    password,
-                    described: Some(redescribed(command.redescribe)),
-                };
-                let control = &mut cx.control().await?.registry;
-                let one = control.update(request).await?.into_inner();
-                out.answer(json::of(&one, CREDENTIAL), credential_item(&one));
+                let password = command.password.given()?;
+                let mut update = cx.client().await?.registry_credential(command.id).update();
+                if let Some(username) = command.username {
+                    update = update.username(username);
+                }
+                if let Some(password) = password {
+                    update = update.password(password);
+                }
+                let one = redescribed!(update, &command.redescribe).await?;
+                out.answer(answer(&one), credential_item(&one));
             }
             Self::Remove(command) => {
-                let control = &mut cx.control().await?.registry;
-                let request = api::RemoveRequest {
-                    credential: command.id,
-                };
-                let answer = control.remove(request).await?.into_inner();
+                let gone = cx
+                    .client()
+                    .await?
+                    .registry_credential(command.id)
+                    .remove()
+                    .await?;
                 out.answer(
-                    json::of(&answer, "virtax.control.registry.RemoveAnswer"),
-                    View::Text(format!(
-                        "Removed the registry credentials {}.",
-                        answer.removed
-                    )),
+                    Json::from(json!({ "removed": gone.as_str() })),
+                    View::Text(format!("Removed the registry credentials {gone}.")),
                 );
             }
         }

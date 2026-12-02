@@ -8,7 +8,7 @@ use crate::up::{ReleaseManifest, kernel_check};
 const INSTALL_NODE: &str = include_str!("../node/install-node.sh");
 
 /// install-node.sh's `host_module_for`, as it stands in the script, run on its own.
-fn host_module_for(unpack: &Path, running: &str) -> (bool, String, String) {
+pub(crate) fn host_module_for(unpack: &Path, running: &str) -> (bool, String, String) {
     let start = INSTALL_NODE
         .find("host_module_for() {")
         .expect("install-node.sh has host_module_for");
@@ -36,7 +36,7 @@ fn host_module_for(unpack: &Path, running: &str) -> (bool, String, String) {
     )
 }
 
-fn module(unpack: &Path, kernel: &str) {
+pub(crate) fn module(unpack: &Path, kernel: &str) {
     let dir = unpack.join("modules").join(kernel);
     std::fs::create_dir_all(&dir).expect("a module directory");
     std::fs::write(dir.join("virtax_host.ko"), b"ko").expect("a module");
@@ -100,7 +100,7 @@ fn the_manifest_lists_kernels_and_still_reads_an_older_one() {
 }
 
 /// The worker preflight's kernel check, run with a stand-in `uname` that answers `running`.
-fn checked(running: &str, kernels: &[&str]) -> (bool, String) {
+pub(crate) fn checked(running: &str, kernels: &[&str]) -> (bool, String) {
     let bin = TempDir::new().expect("a directory");
     let uname = bin.path().join("uname");
     std::fs::write(&uname, format!("#!/bin/sh\necho {running}\n")).expect("a uname");
@@ -144,7 +144,7 @@ fn the_preflight_accepts_a_listed_kernel_and_refuses_another_in_the_same_words()
 
 /// Runs install-node.sh as a worker with stand-in commands: `uname` answers `running`, `curl` serves a release whose
 /// manifest lists `listed`, and every command that changes a host only records that it was called.
-fn install_node_as_worker(running: &str, listed: &[&str]) -> (i32, String, Vec<String>) {
+pub(crate) fn install_node_as_worker(running: &str, listed: &[&str]) -> (i32, String, Vec<String>) {
     let dir = TempDir::new().expect("a directory");
     let bin = dir.path().join("bin");
     let served = dir.path().join("served");
@@ -232,7 +232,7 @@ fn install_node_as_worker(running: &str, listed: &[&str]) -> (i32, String, Vec<S
     )
 }
 
-fn changed(calls: &[String]) -> Vec<&String> {
+pub(crate) fn changed(calls: &[String]) -> Vec<&String> {
     calls
         .iter()
         .filter(|call| !call.starts_with("curl "))

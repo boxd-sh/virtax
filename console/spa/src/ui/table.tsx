@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { getCoreRowModel, getFilteredRowModel, getSortedRowModel, useReactTable, type ColumnDef, type SortingFn } from "@tanstack/react-table";
 import { ArrowDownIcon, ArrowUpIcon, Loader2 } from "lucide-react";
 import { alike } from "@/ui/lib/alike";
@@ -55,6 +55,129 @@ function typing(target: EventTarget | null): boolean {
   return element !== null && (element.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(element.tagName));
 }
 
+const rowHeight = 36;
+const beyond = 12;
+const firstDrawn = 40;
+
+type Drawn = { from: number; to: number };
+
+function drawnFor(count: number, view: { top: number; bottom: number }, tall: number, now: Drawn): Drawn {
+  const first = Math.max(0, Math.floor(view.top / tall));
+  const last = Math.min(count, Math.ceil(view.bottom / tall));
+  if (last <= first) return now.from === 0 && now.to === Math.min(count, firstDrawn) ? now : { from: 0, to: Math.min(count, firstDrawn) };
+  const covered = now.from <= Math.max(0, first - 2) && now.to >= Math.min(count, last + 2);
+  if (covered && now.to <= count) return now;
+  return { from: Math.max(0, first - beyond), to: Math.min(count, last + beyond) };
+}
+
+function scrollerOf(element: HTMLElement): HTMLElement | undefined {
+  for (let at: HTMLElement | null = element.parentElement; at; at = at.parentElement) {
+    if (at.scrollHeight > at.clientHeight && /(auto|scroll)/.test(getComputedStyle(at).overflowY)) return at;
+  }
+  return undefined;
+}
+
+function seenPart(scroller: HTMLElement | undefined): { top: number; bottom: number } {
+  const height = window.innerHeight || document.documentElement.clientHeight;
+  if (!scroller) return { top: 0, bottom: height };
+  const box = scroller.getBoundingClientRect();
+  return { top: Math.max(box.top, 0), bottom: Math.min(box.bottom, height) };
+}
+
+function fitWidths(table: HTMLElement, columns: number, lead: number, widths: number[]): void {
+  const rows = [...table.querySelectorAll<HTMLTableRowElement>("tbody > tr[data-at], tfoot > tr")];
+  const first = rows[0]?.cells[lead];
+  if (!first) return;
+  const style = getComputedStyle(first);
+  const padding = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+  const inners = rows.flatMap((row) =>
+    Array.from({ length: columns }, (_, at) => {
+      const inner = row.cells[at + lead]?.firstElementChild;
+      return inner instanceof HTMLElement ? [{ inner, at }] : [];
+    }).flat(),
+  );
+  for (const { inner } of inners) inner.style.width = "max-content";
+  const measured = inners.map(({ inner, at }) => ({ at, width: inner.getBoundingClientRect().width + padding }));
+  for (const { inner } of inners) inner.style.width = "";
+  for (const { at, width } of measured) if (width > (widths[at] ?? 0)) widths[at] = width;
+  const heads = table.querySelectorAll<HTMLTableCellElement>("thead > tr > th");
+  for (let at = 0; at < columns; at++) {
+    const head = heads[at + lead];
+    const width = widths[at];
+    const wanted = width === undefined ? undefined : `${width.toFixed(3)}px`;
+    if (head && wanted !== undefined && head.style.minWidth !== wanted) head.style.minWidth = wanted;
+  }
+}
+
+function useDrawn(body: RefObject<HTMLElement | null>, count: number): { drawn: Drawn; tall: number; reveal: (at: number) => void } {
+  const [tall, setTall] = useState(rowHeight);
+  const [drawn, setDrawn] = useState<Drawn>(() => ({ from: 0, to: Math.min(count, firstDrawn) }));
+  const latest = useRef({ count, tall, drawn });
+  latest.current = { count, tall, drawn };
+
+  const scroller = useRef<HTMLElement | undefined>(undefined);
+  const measure = useCallback((now: boolean) => {
+    const element = body.current;
+    if (!element || !element.isConnected) return;
+    const { count, tall, drawn } = latest.current;
+    if (!now || (scroller.current !== undefined && !scroller.current.contains(element))) scroller.current = scrollerOf(element);
+    const seen = seenPart(scroller.current);
+    const top = element.getBoundingClientRect().top;
+    const next = drawnFor(count, { top: seen.top - top, bottom: seen.bottom - top }, tall, drawn);
+    if (next === drawn) return;
+    latest.current.drawn = next;
+    setDrawn(next);
+  }, [body]);
+
+  const drawnAny = drawn.to > drawn.from;
+  useLayoutEffect(() => {
+    if (!drawnAny) return;
+    const row = body.current?.querySelector<HTMLElement>("tr[data-at]");
+    const height = row?.getBoundingClientRect().height ?? 0;
+    if (height > 0 && Math.abs(height - tall) > 0.5) setTall(height);
+  }, [body, drawnAny, tall]);
+
+  useLayoutEffect(() => {
+    measure(false);
+  }, [measure, count, tall]);
+
+  useEffect(() => {
+    const element = body.current;
+    if (!element) return;
+    const onScroll = (event: Event) => {
+      const target = event.target;
+      if (target === document || (target instanceof Node && target.contains(element))) measure(true);
+    };
+    const onResize = () => measure(false);
+    document.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    window.addEventListener("resize", onResize);
+    const watching = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(onResize);
+    watching?.observe(element);
+    return () => {
+      document.removeEventListener("scroll", onScroll, { capture: true });
+      window.removeEventListener("resize", onResize);
+      watching?.disconnect();
+    };
+  }, [body, measure]);
+
+  const reveal = useCallback((at: number) => {
+    const element = body.current;
+    if (!element) return;
+    const scroller = scrollerOf(element);
+    const seen = seenPart(scroller);
+    const head = element.parentElement?.querySelector("thead")?.getBoundingClientRect().height ?? 0;
+    const { tall } = latest.current;
+    const top = element.getBoundingClientRect().top + at * tall;
+    const bottom = top + tall;
+    const by = top < seen.top + head ? top - seen.top - head : bottom > seen.bottom ? bottom - seen.bottom : 0;
+    if (by === 0) return;
+    if (scroller) scroller.scrollTop += by;
+    else window.scrollBy(0, by);
+  }, [body]);
+
+  return { drawn, tall, reveal };
+}
+
 export function DataTable<Row>({
   rows,
   columns,
@@ -101,16 +224,19 @@ export function DataTable<Row>({
   const chosen = useMemo(() => new Set((selected ?? []).map(id)), [selected, id]);
   const { busy } = useActing();
 
+  const latestColumns = useRef(columns);
+  latestColumns.current = columns;
+  const shape = columns.map((column) => `${column.heading}\u0000${column.sorts ? "sorts" : ""}`).join("\n");
   const defs = useMemo<ColumnDef<Row>[]>(
     () =>
-      columns.map((column) => ({
+      latestColumns.current.map((column) => ({
         id: column.heading,
         header: column.heading,
-        accessorFn: column.sorts ?? (() => ""),
+        accessorFn: column.sorts ? (row: Row) => latestColumns.current.find((one) => one.heading === column.heading)?.sorts?.(row) ?? "" : () => "",
         enableSorting: column.sorts !== undefined,
         sortingFn: compare as SortingFn<Row>,
       })),
-    [columns],
+    [shape],
   );
 
   const data = useMemo(() => (face?.state === "ready" ? face.value : []), [face]);
@@ -147,12 +273,17 @@ export function DataTable<Row>({
   const shown = useMemo(() => shownRows.map((row) => row.original), [shownRows]);
 
   const box = useRef<HTMLDivElement>(null);
+  const body = useRef<HTMLTableSectionElement>(null);
+  const listing = face?.state === "ready" && shown.length > 0;
+  const { drawn: asked, tall, reveal } = useDrawn(body, listing ? shown.length : 0);
+  const drawn = { from: Math.min(asked.from, shown.length), to: Math.min(asked.to, shown.length) };
   const pressed = useRef<number | undefined>(undefined);
   const [cursor, setCursor] = useState<number | undefined>();
   const known = useRef<Set<string>>(new Set());
   useEffect(() => {
     known.current = new Set(data.map(id));
-  }, [data, id]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data]);
 
   useEffect(() => {
     if (face?.state !== "ready" || !selected || !select || selected.length === 0) return;
@@ -211,16 +342,51 @@ export function DataTable<Row>({
   };
 
   useEffect(() => {
-    if (cursor === undefined) return;
-    box.current?.querySelector<HTMLElement>(`[data-at="${cursor}"]`)?.scrollIntoView({ block: "nearest" });
-  }, [cursor]);
+    if (cursor !== undefined) reveal(cursor);
+  }, [cursor, reveal]);
 
   const lookKey = columns.map((column) => `${column.align ?? ""} ${column.mono ? "mono" : ""}`).join("\n");
   const looks = useMemo<Look[]>(() => columns.map(({ align, mono }) => ({ align, mono })), [lookKey]);
 
+  const widest = useMemo(() => {
+    const found = new Set<Row>();
+    for (const column of latestColumns.current) {
+      if (!column.sorts) continue;
+      let longest = -1;
+      let chosen: Row | undefined;
+      for (const row of data) {
+        const value = column.sorts(row);
+        if (value instanceof Date) break;
+        const length = String(value).length;
+        if (length > longest) {
+          longest = length;
+          chosen = row;
+        }
+      }
+      if (chosen !== undefined) found.add(chosen);
+    }
+    return [...found];
+  }, [data, shape]);
+
+  const lead = selecting ? 1 : 0;
+  const headings = columns.map((column) => column.heading).join("\n");
+  const fitted = useRef<{ headings: string; widths: number[] }>({ headings, widths: [] });
+  useEffect(() => {
+    if (!listing) return;
+    const later = window.setTimeout(() => {
+      const table = body.current?.parentElement;
+      if (!table) return;
+      if (fitted.current.headings !== headings) fitted.current = { headings, widths: [] };
+      fitWidths(table, columns.length, lead, fitted.current.widths);
+    }, 150);
+    return () => window.clearTimeout(later);
+  }, [drawn.from, drawn.to, data, headings, listing, lead, columns.length]);
+
   const hands = useRef<Hands>({ press: () => {}, tick: () => {}, does: () => undefined });
+  const byKey = useMemo(() => new Map(shown.map((row) => [id(row), row])),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [shown]);
   useLayoutEffect(() => {
-    const byKey = new Map(shown.map((row) => [id(row), row]));
     hands.current = {
       press: (key, at, event) => {
         setCursor(at);
@@ -241,7 +407,6 @@ export function DataTable<Row>({
     };
   });
 
-  const lead = selecting ? 1 : 0;
   const trail = actions ? 1 : 0;
   const span = columns.length + lead + trail;
   const cell = "px-m";
@@ -315,7 +480,7 @@ export function DataTable<Row>({
     </TableRow>
   );
 
-  const body =
+  const rendered =
     face === undefined || face.state === "waiting" ? (
       waiting(face === undefined)
     ) : face.state === "failed" ? (
@@ -342,7 +507,10 @@ export function DataTable<Row>({
         />,
       )
     ) : (
-      shownRows.map((tableRow, at) => {
+      <>
+        {drawn.from > 0 && <Spacer rows={drawn.from} tall={tall} span={span} />}
+        {shownRows.slice(drawn.from, drawn.to).map((tableRow, index) => {
+        const at = drawn.from + index;
         const row = tableRow.original;
         const key = id(row);
         return (
@@ -363,7 +531,9 @@ export function DataTable<Row>({
             hands={hands}
           />
         );
-      })
+        })}
+        {drawn.to < shown.length && <Spacer rows={shown.length - drawn.to} tall={tall} span={span} />}
+      </>
     );
 
   return (
@@ -371,11 +541,12 @@ export function DataTable<Row>({
       {narrowing && narrow && seen ? <FilterBar narrowing={narrowing} set={narrow} seen={seen} noun={noun[1]} more={more} moreNarrowed={moreNarrowed} /> : more}
       <div ref={box} tabIndex={0} onKeyDown={keys} onBlur={(event) => !box.current?.contains(event.relatedTarget as Node) && setCursor(undefined)} data-table-box className={cn("group/table min-w-0 overflow-x-auto rounded-s outline-none focus-visible:ring-[3px] focus-visible:ring-focus", anySelected && "[[data-fills]>&]:pb-[calc(var(--spacing-bar)+2*var(--spacing-xl))]")}>
         <div className="grid">
-          <table data-slot="table" className="w-full border-separate border-spacing-0 text-body [grid-area:1/1]">
+          <table data-slot="table" aria-rowcount={listing ? shown.length + 1 : undefined} className="w-full border-separate border-spacing-0 text-body [grid-area:1/1]">
             {head}
-            <TableBody className={cn(lines, leaving && fadesIn)} style={leaving ? fadeLength : undefined}>
-              {body}
+            <TableBody ref={body} className={cn(lines, leaving && fadesIn)} style={leaving ? fadeLength : undefined}>
+              {rendered}
             </TableBody>
+            {listing && <Widest rows={widest} columns={columns} looks={looks} selecting={selecting} actions={actions !== undefined} />}
           </table>
           {leaving && (
             <table aria-hidden className={cn("w-full border-separate border-spacing-0 text-body [grid-area:1/1] [&_thead]:invisible", fadesOut)} style={fadeLength}>
@@ -391,6 +562,32 @@ export function DataTable<Row>({
 }
 
 type Look = { align?: "start" | "end"; mono?: boolean };
+
+function Spacer({ rows, tall, span }: { rows: number; tall: number; span: number }) {
+  return (
+    <tr aria-hidden data-spacer style={{ height: rows * tall }}>
+      <td colSpan={span} style={{ padding: 0, border: 0 }} />
+    </tr>
+  );
+}
+
+function Widest<Row>({ rows, columns, looks, selecting, actions }: { rows: Row[]; columns: Column<Row>[]; looks: Look[]; selecting: boolean; actions: boolean }) {
+  return (
+    <tfoot aria-hidden>
+      {rows.map((row, index) => (
+        <tr key={index} style={{ visibility: "collapse" }}>
+          {selecting && <td className="w-[36px] py-0 pr-0 pl-m" />}
+          {columns.map((column, at) => (
+            <td key={column.heading} className={cn("px-m py-0 whitespace-nowrap text-body", looks[at]?.mono && "font-mono text-small", looks[at]?.align === "end" && "text-right tabular-nums")}>
+              <div className="max-w-[360px] truncate">{column.shows(row)}</div>
+            </td>
+          ))}
+          {actions && <td className="w-[44px] pr-s pl-0"><span className="inline-block size-small" /></td>}
+        </tr>
+      ))}
+    </tfoot>
+  );
+}
 
 type Hands = {
   press: (key: string, at: number, event: MouseEvent) => void;
@@ -437,6 +634,7 @@ const DataRow = memo(function DataRow({ name, at, cells, looks, menu, on, workin
   return (
     <TableRow
       data-at={at}
+      aria-rowindex={at + 2}
       data-state={on ? "selected" : undefined}
       aria-selected={selecting ? on : undefined}
       onClick={(event) => hands.current.press(name, at, event)}

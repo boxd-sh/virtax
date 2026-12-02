@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -s inherit_errexit
 
 if [ $# -ne 1 ]; then
     echo "usage: release/build <version>" >&2
@@ -43,20 +44,78 @@ target_dir=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_d
 bin_dir="$target_dir/release"
 
 modinfo_bin=$(command -v modinfo || echo /sbin/modinfo)
+
+# A kernel tree at one commit, configured as release/config-<release> and built as far as a module build needs: with
+# CONFIG_MODVERSIONS the module carries the CRC of every kernel symbol it uses, which only a build of the kernel itself
+# gives (vmlinux.symvers). It is built as worker/kernel/try/headers builds it, with the compiler the workers' kernel
+# was built with, and kept under the target directory so that a later release of the same tree reuses it. The tree is
+# fetched over plain https with whatever credentials git is given for it.
+prepare_tree() {
+    local kernel_release=$1 repository=$2 branch=$3 commit=$4
+    local config="$here/config-$kernel_release"
+    local tree="$target_dir/release-cache/kernels/$kernel_release"
+    if [ ! -f "$config" ]; then
+        echo "release/kernels builds $kernel_release from a tree, and release/config-$kernel_release is missing" >&2
+        exit 1
+    fi
+    local stamp="$commit $(sha256sum <"$config" | cut -d' ' -f1)"
+    if [ -f "$tree/prepared" ] && [ "$(cat "$tree/prepared")" = "$stamp" ]; then
+        printf '%s\n' "$tree/linux"
+        return 0
+    fi
+    rm -rf "$tree"
+    mkdir -p "$tree/linux"
+    say "fetching $repository at $commit ($branch) for kernel $kernel_release" >&2
+    if ! {
+        git -C "$tree/linux" init --quiet &&
+            GIT_TERMINAL_PROMPT=0 git -C "$tree/linux" fetch --quiet --depth 1 "$repository" "$commit" &&
+            git -C "$tree/linux" checkout --quiet FETCH_HEAD
+    } </dev/null >&2; then
+        local named=${repository#https://github.com/}
+        echo "the release needs read access to ${named%.git} to build the host module for $kernel_release, and $commit could not be fetched from $repository" >&2
+        exit 1
+    fi
+    cp "$config" "$tree/config"
+    say "building kernel $kernel_release for its symbol versions" >&2
+    docker run --rm -v "$tree:/work" -w /work/linux debian:12 bash -c "
+        set -euo pipefail
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends build-essential bc bison flex libelf-dev libssl-dev cpio git kmod openssl python3 rsync zstd dwarves gawk >/dev/null
+        git config --global --add safe.directory /work/linux
+        cp /work/config .config
+        make olddefconfig >/dev/null
+        make -j\$(nproc) bzImage >/dev/null
+        make modules_prepare >/dev/null
+        cp vmlinux.symvers Module.symvers
+        test \"\$(cat include/config/kernel.release)\" = '$kernel_release'
+        chown -R $(id -u):$(id -g) /work
+    " </dev/null >&2
+    printf '%s\n' "$stamp" >"$tree/prepared"
+    printf '%s\n' "$tree/linux"
+}
 modules_stage="$scratch/modules"
 kernel_releases=()
-while read -r package; do
+while read -r package tree_release repository branch commit; do
     case "$package" in '' | '#'*) continue ;; esac
-    kernel_release=${package#linux-headers-}
+    if [ "$package" = tree ]; then
+        kernel_release=$tree_release
+        package="the tree $repository at $commit"
+    else
+        kernel_release=${package#linux-headers-}
+    fi
     if [ "$(printf '%s\n' 6.17 "${kernel_release%%-*}" | sort -V | head -n 1)" != 6.17 ]; then
         echo "$package is for kernel $kernel_release: this kernel cannot install a page in a fault with vmf_insert_page_mkwrite; the host module needs 6.17 or later" >&2
         exit 1
     fi
-    headers="/usr/src/$package"
-    if [ ! -d "$headers" ]; then
-        say "installing $package"
-        sudo apt-get update -qq </dev/null
-        sudo apt-get install -y -qq --no-install-recommends "$package" </dev/null
+    if [ -n "$commit" ]; then
+        headers=$(prepare_tree "$kernel_release" "$repository" "$branch" "$commit")
+    else
+        headers="/usr/src/$package"
+        if [ ! -d "$headers" ]; then
+            say "installing $package"
+            sudo apt-get update -qq </dev/null
+            sudo apt-get install -y -qq --no-install-recommends "$package" </dev/null
+        fi
     fi
 
     say "building virtax_host.ko for kernel $kernel_release"

@@ -2,16 +2,19 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 
 use clap::{Args, Subcommand};
-use virtax_control_api::{disk, network, point};
-use virtax_machine::proto::{self as model, Described, Labels, Matching, Tags};
+use serde_json::json;
+use virtax::{DiskState as Readiness, PointState};
+use virtax_machine::proto::{Described, Labels, Matching, Tags};
 
 use crate::Ran;
-use crate::again::asked_again;
+use crate::again::asked_again_sdk;
 use crate::cluster::{INTERRUPTED, interruptible};
 use crate::completion::{self, Thing};
 use crate::cx::Cx;
 use crate::failure::{Class, Failure};
-use crate::json;
+use crate::json::Json;
+use crate::machine::answer;
+use crate::making::{described as describe, filtered, redescribed as redescribe};
 use crate::out::{Item, Shown, Status, Table, View};
 use crate::shown;
 use crate::words::{self, Describe, Filter, Redescribe, SecretRef};
@@ -63,16 +66,23 @@ pub fn named(name: &str) -> Shown {
     }
 }
 
-fn network_item(network: &model::Network) -> View {
+fn about_of(labels: &BTreeMap<String, String>, tags: &[String]) -> [(&'static str, Shown); 2] {
+    [
+        ("Labels", shown::labelled(labels).into()),
+        ("Tags", tags.to_vec().into()),
+    ]
+}
+
+fn network_item(network: &virtax::Network) -> View {
     let mut fields = vec![
         ("ID", network.id.as_str().into()),
         ("Name", named(&network.name)),
     ];
-    fields.extend(about(&network.labels, &network.tags));
+    fields.extend(about_of(&network.labels, &network.tags));
     View::Item(Item { fields })
 }
 
-fn network_table(networks: &[model::Network]) -> View {
+fn network_table(networks: &[virtax::Network]) -> View {
     View::Table(Table {
         headings: vec!["ID", "NAME"],
         rows: networks
@@ -92,12 +102,12 @@ enum DiskState {
 }
 
 impl DiskState {
-    fn of(disk: &model::Disk) -> Self {
-        match (disk.failed.is_some(), disk.ready, disk.frozen) {
-            (true, _, _) => Self::Failed,
-            (false, false, _) => Self::Making,
-            (false, true, true) => Self::Frozen,
-            (false, true, false) => Self::Ready,
+    fn of(disk: &virtax::Disk) -> Self {
+        match (&disk.state, disk.frozen) {
+            (Readiness::Failed { .. }, _) => Self::Failed,
+            (Readiness::Making { .. }, _) => Self::Making,
+            (Readiness::Ready, true) => Self::Frozen,
+            (Readiness::Ready, false) => Self::Ready,
         }
     }
 
@@ -111,7 +121,7 @@ impl DiskState {
     }
 }
 
-fn disk_item(disk: &model::Disk) -> View {
+fn disk_item(disk: &virtax::Disk) -> View {
     let says = disk.says.as_ref();
     let command = says
         .map(|says| {
@@ -123,28 +133,32 @@ fn disk_item(disk: &model::Disk) -> View {
                 .join(" ")
         })
         .filter(|command| !command.is_empty());
-    let mut variables: Vec<String> = says
+    let variables: Vec<String> = says
         .map(|says| says.env.keys().cloned().collect())
         .unwrap_or_default();
-    variables.sort();
+    let (failed, waiting) = match &disk.state {
+        Readiness::Failed { why } => (Some(why.clone()), None),
+        Readiness::Making { waiting } => (None, waiting.clone()),
+        _ => (None, None),
+    };
     let mut fields = vec![
         ("ID", disk.id.as_str().into()),
         ("Name", named(&disk.name)),
-        ("Size", shown::bytes(disk.size).into()),
+        ("Size", shown::bytes(disk.size.get()).into()),
         ("State", DiskState::of(disk).word().into()),
-        ("Failed", disk.failed.clone().into()),
-        ("Waiting for", disk.waiting.clone().into()),
+        ("Failed", failed.into()),
+        ("Waiting for", waiting.into()),
         ("Image", says.map(|says| says.image.clone()).into()),
         ("Command", command.into()),
         ("Workdir", says.and_then(|says| says.workdir.clone()).into()),
         ("User", says.and_then(|says| says.user.clone()).into()),
         ("Variables", variables.into()),
     ];
-    fields.extend(about(&disk.labels, &disk.tags));
+    fields.extend(about_of(&disk.labels, &disk.tags));
     View::Item(Item { fields })
 }
 
-fn disk_table(disks: &[model::Disk]) -> View {
+fn disk_table(disks: &[virtax::Disk]) -> View {
     View::Table(Table {
         headings: vec!["ID", "NAME", "SIZE", "STATE", "IMAGE"],
         rows: disks
@@ -153,7 +167,7 @@ fn disk_table(disks: &[model::Disk]) -> View {
                 vec![
                     disk.id.as_str().into(),
                     named(&disk.name),
-                    shown::bytes(disk.size).into(),
+                    shown::bytes(disk.size.get()).into(),
                     DiskState::of(disk).word().into(),
                     disk.says.as_ref().map(|says| says.image.clone()).into(),
                 ]
@@ -163,34 +177,24 @@ fn disk_table(disks: &[model::Disk]) -> View {
     })
 }
 
-fn kind(point: &model::Point) -> Shown {
-    let Some(shape) = point.shape.as_ref() else {
-        return Shown::None;
-    };
-    match model::Kind::try_from(shape.kind) {
-        Ok(model::Kind::Oci) => "oci".into(),
-        Ok(model::Kind::Efi) => "efi".into(),
-        Err(_) => Shown::None,
-    }
+fn ready(point: &virtax::Point) -> bool {
+    matches!(point.state, PointState::Ready)
 }
 
-pub fn point_item(point: &model::Point) -> View {
-    let shape = point.shape.as_ref();
+pub fn point_item(point: &virtax::Point) -> View {
+    let failed = match &point.state {
+        PointState::Failed { why } => Some(why.clone()),
+        _ => None,
+    };
     let mut fields = vec![
         ("ID", point.id.as_str().into()),
         ("Name", named(&point.name)),
         ("Machine", point.of.as_str().into()),
-        ("Ready", shown::yes(point.ready).into()),
-        ("Failed", point.failed.clone().into()),
-        ("Kind", kind(point)),
-        (
-            "Processors",
-            shape.map(|shape| shape.cpus.to_string()).into(),
-        ),
-        (
-            "Memory",
-            shape.map(|shape| shown::bytes(shape.memory)).into(),
-        ),
+        ("Ready", shown::yes(ready(point)).into()),
+        ("Failed", failed.into()),
+        ("Kind", point.shape.kind.as_str().into()),
+        ("Processors", point.shape.cpus.to_string().into()),
+        ("Memory", shown::bytes(point.shape.memory.get()).into()),
         (
             "Disks",
             point
@@ -201,11 +205,11 @@ pub fn point_item(point: &model::Point) -> View {
                 .into(),
         ),
     ];
-    fields.extend(about(&point.labels, &point.tags));
+    fields.extend(about_of(&point.labels, &point.tags));
     View::Item(Item { fields })
 }
 
-fn point_table(points: &[model::Point]) -> View {
+fn point_table(points: &[virtax::Point]) -> View {
     View::Table(Table {
         headings: vec!["ID", "NAME", "MACHINE", "KIND", "READY"],
         rows: points
@@ -215,8 +219,8 @@ fn point_table(points: &[model::Point]) -> View {
                     point.id.as_str().into(),
                     named(&point.name),
                     point.of.as_str().into(),
-                    kind(point),
-                    shown::yes(point.ready).into(),
+                    point.shape.kind.as_str().into(),
+                    shown::yes(ready(point)).into(),
                 ]
             })
             .collect(),
@@ -224,9 +228,9 @@ fn point_table(points: &[model::Point]) -> View {
     })
 }
 
-const NETWORK: &str = "virtax.machine.Network";
-const DISK: &str = "virtax.machine.Disk";
-const POINT: &str = "virtax.machine.Point";
+fn removed(id: &str) -> Json {
+    Json::from(json!({ "removed": id }))
+}
 
 #[derive(Args)]
 pub struct NetworkId {
@@ -271,58 +275,33 @@ pub enum Network {
 impl Network {
     pub async fn run(self, cx: &mut Cx) -> Ran {
         let out = cx.out;
-        let control = &mut cx.control().await?.network;
+        let client = cx.client().await?;
         match self {
             Self::Create(command) => {
-                let made = control
-                    .create(network::CreateRequest {
-                        described: Some(described(command.describe)),
-                    })
-                    .await?
-                    .into_inner();
-                out.answer(json::of(&made, NETWORK), network_item(&made));
+                let made = describe!(client.networks().create(), &command.describe).await?;
+                out.answer(answer(&made), network_item(&made));
             }
             Self::Get(command) => {
-                let network = control
-                    .get(network::GetRequest {
-                        network: command.id,
-                    })
-                    .await?
-                    .into_inner();
-                out.answer(json::of(&network, NETWORK), network_item(&network));
+                let network = client.networks().get(command.id).await?;
+                out.answer(answer(&network), network_item(&network));
             }
             Self::List(command) => {
-                let answer = control
-                    .list(network::ListRequest {
-                        matching: Some(matching(command.filter)),
-                    })
-                    .await?
-                    .into_inner();
+                let networks = filtered!(client.networks().list(), &command.filter).await?;
                 out.answer(
-                    json::of(&answer, "virtax.control.network.ListAnswer"),
-                    network_table(&answer.networks),
+                    Json::from(json!({ "networks": answer(&networks).value() })),
+                    network_table(&networks),
                 );
             }
             Self::Update(command) => {
-                let network = control
-                    .update(network::UpdateRequest {
-                        network: command.id,
-                        described: Some(redescribed(command.redescribe)),
-                    })
-                    .await?
-                    .into_inner();
-                out.answer(json::of(&network, NETWORK), network_item(&network));
+                let update = client.network(command.id).update();
+                let network = redescribe!(update, &command.redescribe).await?;
+                out.answer(answer(&network), network_item(&network));
             }
             Self::Remove(command) => {
-                let answer = control
-                    .remove(network::RemoveRequest {
-                        network: command.id,
-                    })
-                    .await?
-                    .into_inner();
+                let gone = client.network(command.id).remove().await?;
                 out.answer(
-                    json::of(&answer, "virtax.control.network.RemoveAnswer"),
-                    View::Text(format!("Removed the network {}.", answer.removed)),
+                    removed(gone.as_str()),
+                    View::Text(format!("Removed the network {gone}.")),
                 );
             }
         }
@@ -372,8 +351,17 @@ pub struct DiskFromImage {
     password_stdin: bool,
 }
 
+/// How a disk from an image signs in to its registry.
+enum SignIn {
+    Credential(String),
+    As {
+        username: String,
+        password: virtax::Password,
+    },
+}
+
 impl DiskFromImage {
-    fn inline(&self) -> Result<Option<disk::Credentials>, Failure> {
+    fn signed_in(&self) -> Result<Option<SignIn>, Failure> {
         let password_given = self.password.is_some() || self.password_stdin;
         if self.username.is_none() && password_given {
             return Err(Failure::invalid("a password needs --username"));
@@ -388,21 +376,21 @@ impl DiskFromImage {
                 "give --credentials, or --username with a password, not both",
             ));
         }
+        if let Some(credential) = &self.credentials {
+            return Ok(Some(SignIn::Credential(credential.clone())));
+        }
         let Some(username) = self.username.clone() else {
             return Ok(None);
         };
         let password = match (&self.password, self.password_stdin) {
-            (Some(secret), _) => disk::credentials::Password::Secret(model::SecretRef {
-                store: secret.store.clone(),
-                name: secret.name.clone(),
-            }),
-            (None, true) => disk::credentials::Password::Text(standard_input()?),
-            (None, false) => disk::credentials::Password::Text(String::new()),
+            (Some(secret), _) => virtax::Password::Secret(virtax::SecretRef::new(
+                secret.store.clone(),
+                secret.name.clone(),
+            )),
+            (None, true) => virtax::Password::Text(standard_input()?),
+            (None, false) => virtax::Password::Text(String::new()),
         };
-        Ok(Some(disk::Credentials {
-            username,
-            password: Some(password),
-        }))
+        Ok(Some(SignIn::As { username, password }))
     }
 }
 
@@ -491,116 +479,101 @@ fn never_ready(disk: &str, why: &str) -> Failure {
 
 impl Disk {
     pub async fn run(self, cx: &mut Cx) -> Ran {
-        let credentials = match &self {
-            Self::FromImage(command) => command.inline()?,
+        let signed_in = match &self {
+            Self::FromImage(command) => command.signed_in()?,
             _ => None,
         };
         let out = cx.out;
-        let control = &mut cx.control().await?.disk;
-        let (disk, view): (model::Disk, fn(&model::Disk) -> View) = match self {
+        let client = cx.client().await?.clone();
+        let disks = client.disks();
+        let (disk, view): (virtax::Disk, fn(&virtax::Disk) -> View) = match self {
             Self::Create(command) => {
-                let request = disk::CreateRequest {
-                    size: command.amount,
-                    described: Some(described(command.describe)),
-                };
-                (control.create(request).await?.into_inner(), disk_item)
+                let create = disks.create(virtax::Bytes::new(command.amount));
+                (describe!(create, &command.describe).await?, disk_item)
             }
             Self::FromImage(command) => {
-                let request = disk::FromImageRequest {
-                    image: command.image,
-                    credentials,
-                    credential: command.credentials,
-                    described: Some(described(command.describe)),
+                let mut from = disks.from_image(command.image);
+                from = match signed_in {
+                    Some(SignIn::Credential(credential)) => from.credential(credential),
+                    Some(SignIn::As { username, password }) => from.sign_in(username, password),
+                    None => from,
                 };
-                (control.from_image(request).await?.into_inner(), disk_item)
+                (describe!(from, &command.describe).await?, disk_item)
             }
             Self::FromUrl(command) => {
-                let request = disk::FromUrlRequest {
-                    url: command.url,
-                    described: Some(described(command.describe)),
-                };
-                (control.from_url(request).await?.into_inner(), disk_item)
+                let from = disks.from_url(command.url);
+                (describe!(from, &command.describe).await?, disk_item)
             }
             Self::Copy(command) => {
-                let request = disk::CopyRequest {
-                    disk: command.id,
-                    described: Some(described(command.describe)),
-                };
-                (control.copy(request).await?.into_inner(), disk_item)
+                let copy = client.disk(command.id).copy();
+                (describe!(copy, &command.describe).await?, disk_item)
             }
             Self::Grow(command) => {
-                let request = disk::GrowRequest {
-                    disk: command.id,
-                    size: command.to,
-                };
-                let grown = |disk: &model::Disk| {
+                let grown = |disk: &virtax::Disk| {
                     View::Text(format!(
                         "The disk {} is {}.",
                         disk.id,
-                        shown::bytes(disk.size)
+                        shown::bytes(disk.size.get())
                     ))
                 };
-                (control.grow(request).await?.into_inner(), grown)
+                let disk = client
+                    .disk(command.id)
+                    .grow(virtax::Bytes::new(command.to))
+                    .await?;
+                (disk, grown)
             }
-            Self::Get(command) => {
-                let request = disk::GetRequest { disk: command.id };
-                (control.get(request).await?.into_inner(), disk_item)
-            }
+            Self::Get(command) => (disks.get(command.id).await?, disk_item),
             Self::Update(command) => {
-                let request = disk::UpdateRequest {
-                    disk: command.id,
-                    described: Some(redescribed(command.redescribe)),
-                };
-                (control.update(request).await?.into_inner(), disk_item)
+                let update = client.disk(command.id).update();
+                (redescribe!(update, &command.redescribe).await?, disk_item)
             }
             Self::Wait(command) => {
                 out.status(
                     Status::Doing,
                     &format!("Waiting for the disk {}…", command.id),
                 );
-                let request = disk::ReadyRequest { disk: command.id };
-                let disks = control.clone();
-                let Some(waited) = interruptible(asked_again(|| {
-                    let mut asked = disks.clone();
-                    let request = request.clone();
-                    async move { asked.ready(request).await }
+                let waited = client.disk(command.id);
+                let Some(waited) = interruptible(asked_again_sdk(|| {
+                    let waited = waited.clone();
+                    async move { waited.ready().await }
                 }))
                 .await
                 else {
                     return Ok(INTERRUPTED);
                 };
                 let disk = waited?;
-                if let Some(why) = &disk.failed {
-                    return Err(never_ready(&disk.id, why));
+                if let Readiness::Failed { why } = &disk.state {
+                    return Err(never_ready(disk.id.as_str(), why));
                 }
                 let ready =
-                    |disk: &model::Disk| View::Text(format!("The disk {} is ready.", disk.id));
+                    |disk: &virtax::Disk| View::Text(format!("The disk {} is ready.", disk.id));
                 (disk, ready)
             }
             Self::List(command) => {
-                let request = disk::ListRequest {
-                    frozen: command.frozen.then_some(true),
-                    unused: command.unused.then_some(true),
-                    matching: Some(matching(command.filter)),
-                };
-                let answer = control.list(request).await?.into_inner();
+                let mut list = filtered!(disks.list(), &command.filter);
+                if command.frozen {
+                    list = list.frozen(true);
+                }
+                if command.unused {
+                    list = list.unused();
+                }
+                let disks = list.await?;
                 out.answer(
-                    json::of(&answer, "virtax.control.disk.ListAnswer"),
-                    disk_table(&answer.disks),
+                    Json::from(json!({ "disks": answer(&disks).value() })),
+                    disk_table(&disks),
                 );
                 return Ok(0);
             }
             Self::Remove(command) => {
-                let request = disk::RemoveRequest { disk: command.id };
-                let answer = control.remove(request).await?.into_inner();
+                let gone = client.disk(command.id).remove().await?;
                 out.answer(
-                    json::of(&answer, "virtax.control.disk.RemoveAnswer"),
-                    View::Text(format!("Removed the disk {}.", answer.removed)),
+                    removed(gone.as_str()),
+                    View::Text(format!("Removed the disk {gone}.")),
                 );
                 return Ok(0);
             }
         };
-        out.answer(json::of(&disk, DISK), view(&disk));
+        out.answer(answer(&disk), view(&disk));
         Ok(0)
     }
 }
@@ -650,50 +623,44 @@ pub enum Point {
 impl Point {
     pub async fn run(self, cx: &mut Cx) -> Ran {
         let out = cx.out;
-        let control = &mut cx.control().await?.point;
+        let client = cx.client().await?.clone();
         match self {
             Self::Get(command) => {
-                let request = point::GetRequest { point: command.id };
-                let point = control.get(request).await?.into_inner();
-                out.answer(json::of(&point, POINT), point_item(&point));
+                let point = client.points().get(command.id).await?;
+                out.answer(answer(&point), point_item(&point));
             }
             Self::List(command) => {
-                let request = point::ListRequest {
-                    of: command.machine,
-                    matching: Some(matching(command.filter)),
-                };
-                let answer = control.list(request).await?.into_inner();
+                let mut list = filtered!(client.points().list(), &command.filter);
+                if let Some(machine) = command.machine {
+                    list = list.of(machine);
+                }
+                let points = list.await?;
                 out.answer(
-                    json::of(&answer, "virtax.control.point.ListAnswer"),
-                    point_table(&answer.points),
+                    Json::from(json!({ "points": answer(&points).value() })),
+                    point_table(&points),
                 );
             }
             Self::Update(command) => {
-                let request = point::UpdateRequest {
-                    point: command.id,
-                    described: Some(redescribed(command.redescribe)),
-                };
-                let point = control.update(request).await?.into_inner();
-                out.answer(json::of(&point, POINT), point_item(&point));
+                let update = client.point(command.id).update();
+                let point = redescribe!(update, &command.redescribe).await?;
+                out.answer(answer(&point), point_item(&point));
             }
             Self::Wait(command) => {
                 out.status(
                     Status::Doing,
                     &format!("Waiting for the point {}…", command.id),
                 );
-                let request = point::ReadyRequest { point: command.id };
-                let points = control.clone();
-                let Some(waited) = interruptible(asked_again(|| {
-                    let mut asked = points.clone();
-                    let request = request.clone();
-                    async move { asked.ready(request).await }
+                let waited = client.point(command.id);
+                let Some(waited) = interruptible(asked_again_sdk(|| {
+                    let waited = waited.clone();
+                    async move { waited.ready().await }
                 }))
                 .await
                 else {
                     return Ok(INTERRUPTED);
                 };
                 let point = waited?;
-                if let Some(why) = &point.failed {
+                if let PointState::Failed { why } = &point.state {
                     return Err(Failure::new(
                         Class::Conflict,
                         "the point could not be kept, and never becomes ready",
@@ -702,16 +669,15 @@ impl Point {
                     .detail("why", why.as_str()));
                 }
                 out.answer(
-                    json::of(&point, POINT),
+                    answer(&point),
                     View::Text(format!("The point {} is ready.", point.id)),
                 );
             }
             Self::Remove(command) => {
-                let request = point::RemoveRequest { point: command.id };
-                let answer = control.remove(request).await?.into_inner();
+                let gone = client.point(command.id).remove().await?;
                 out.answer(
-                    json::of(&answer, "virtax.control.point.RemoveAnswer"),
-                    View::Text(format!("Removed the point {}.", answer.removed)),
+                    removed(gone.as_str()),
+                    View::Text(format!("Removed the point {gone}.")),
                 );
             }
         }

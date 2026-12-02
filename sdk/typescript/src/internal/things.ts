@@ -1,12 +1,13 @@
 import type { Cancel, Bytes, Described, DiskId, Matching, NetworkId, Ref, SecretName, StoreId } from "../common.js";
 import type { Disk, Disks } from "../disk.js";
+import type { Waiting } from "../machine.js";
 import type { EfiImage, EfiResume, Images, OciImage, OciResume } from "../image.js";
 import type { Network, Networks } from "../network.js";
 import type { EfiPoint, OciPoint } from "../point.js";
 import type { RegistryCredential } from "../registry.js";
-import type { SecretRef, SecretStore, Secrets } from "../secret.js";
+import type { Secret, SecretRef, SecretStore, Secrets } from "../secret.js";
 import { VirtaxError } from "../errors.js";
-import { bytes, describing, described, matching, present, ref } from "./convert.js";
+import { bytes, describing, described, matching, present, ref, time } from "./convert.js";
 import { inward, outward } from "./ids.js";
 import { mac, secretRefIn, type Machines$ } from "./machines.js";
 import { passwordIn } from "./registries.js";
@@ -77,12 +78,17 @@ function unmade(wire: W): void {
 export class Disks$ implements Disks {
   constructor(private readonly wire: Wire) {}
 
-  async create(options: { size: Bytes } & Described): Promise<Disk> {
-    return diskOut(await this.wire.unary("Disk", "Create", { size: options.size, ...describing(options) }));
+  async create(options: { size: Bytes } & Described, waiting?: Waiting): Promise<Disk> {
+    return this.#waited(await this.wire.unary("Disk", "Create", { size: options.size, ...describing(options) }), waiting);
   }
 
-  async copy(disk: Ref<Disk>, options: Described = {}): Promise<Disk> {
-    return diskOut(await this.wire.unary("Disk", "Copy", { disk: inward("disk", ref(disk)), ...describing(options) }));
+  async copy(disk: Ref<Disk>, options: Described = {}, waiting?: Waiting): Promise<Disk> {
+    return this.#waited(await this.wire.unary("Disk", "Copy", { disk: inward("disk", ref(disk)), ...describing(options) }), waiting);
+  }
+
+  async #waited(made: W, waiting?: Waiting): Promise<Disk> {
+    if (!waiting?.wait) return diskOut(made);
+    return diskOut(await this.readyRaw(outward("disk", made["id"]), waiting));
   }
 
   async grow(disk: Ref<Disk>, options: { size: Bytes }): Promise<Disk> {
@@ -181,6 +187,15 @@ export class Images$ implements Images {
   }
 }
 
+function secretOut(wire: W): Secret {
+  return {
+    store: outward("store", wire["store"]),
+    name: wire["name"],
+    ...(present(wire, "set") && wire["set"] ? { set: time(wire["set"]) } : {}),
+    usedBy: wire["used_by"] ?? [],
+  };
+}
+
 export function storeOut(wire: W): SecretStore {
   return { ...described(wire), id: outward("store", wire["id"]), secrets: [...(wire["secrets"] ?? [])] };
 }
@@ -226,6 +241,14 @@ export class Secrets$ implements Secrets {
 
   async remove(secret: SecretRef): Promise<void> {
     await this.wire.unary("Secret", "Remove", { secret: secretRefIn(secret) });
+  }
+
+  async get(secret: SecretRef): Promise<Secret> {
+    return secretOut(await this.wire.unary("Secret", "Get", { secret: secretRefIn(secret) }));
+  }
+
+  async list(store: Ref<SecretStore>): Promise<Secret[]> {
+    return ((await this.wire.unary("Secret", "List", { store: inward("store", ref(store)) }))["secrets"] ?? []).map(secretOut);
   }
 
   ref(store: Ref<SecretStore>, name: SecretName): SecretRef {

@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod boxd_kernel_tests;
 mod control_api;
 #[cfg(test)]
 mod kernels_tests;

@@ -1,4 +1,5 @@
-use virtax_client::{Api, Proof, Waiting};
+use virtax::{Client, Proof};
+use virtax_client::{Api, Waiting};
 
 use crate::api;
 use crate::failure::Failure;
@@ -8,37 +9,54 @@ pub type Control = virtax_client::Services;
 
 pub struct Cx {
     pub out: Out,
+    client: Option<Client>,
     control: Option<Control>,
 }
 
 impl Cx {
     pub fn new(out: Out) -> Self {
-        Self { out, control: None }
+        Self {
+            out,
+            client: None,
+            control: None,
+        }
     }
 
-    pub async fn control(&mut self) -> Result<&mut Control, Failure> {
-        let control = match self.control.take() {
-            Some(control) => control,
+    /// The SDK's client, which the commands that stand on it use.
+    pub async fn client(&mut self) -> Result<&Client, Failure> {
+        let client = match self.client.take() {
+            Some(client) => client,
             None => {
                 let name = api::api()?;
                 let proof = api::proof(&name)?;
-                let control = reach(&name, Some(proof)).await?;
-                say_when_waiting(&control, self.out);
-                control
+                let client = reach(&name, Some(proof)).await?;
+                say_when_waiting(&client, self.out);
+                client
             }
         };
-        Ok(self.control.insert(control))
+        Ok(self.client.insert(client))
+    }
+
+    /// The raw services of the same connection, for the commands that do not stand on the SDK yet.
+    pub async fn control(&mut self) -> Result<&mut Control, Failure> {
+        if self.control.is_none() {
+            let services = self.client().await?.services().clone();
+            self.control = Some(services);
+        }
+        self.control
+            .as_mut()
+            .ok_or_else(|| Failure::unavailable("the control API cannot be reached"))
     }
 
     pub async fn unproven(&self, api: &Api) -> Result<Control, Failure> {
-        let control = reach(api, None).await?;
-        say_when_waiting(&control, self.out);
-        Ok(control)
+        let client = reach(api, None).await?;
+        say_when_waiting(&client, self.out);
+        Ok(client.services().clone())
     }
 }
 
-fn say_when_waiting(control: &Control, out: Out) {
-    let mut waiting = control.waiting();
+fn say_when_waiting(client: &Client, out: Out) {
+    let mut waiting = client.waiting();
     tokio::spawn(async move {
         let mut was = Waiting::default();
         while waiting.changed().await.is_ok() {
@@ -54,9 +72,15 @@ fn say_when_waiting(control: &Control, out: Out) {
     });
 }
 
-async fn reach(api: &Api, proof: Option<Proof>) -> Result<Control, Failure> {
-    api.reach(proof).await.map_err(|unreachable| {
-        Failure::unavailable(unreachable.to_string()).detail("api", api.to_string())
+async fn reach(api: &Api, proof: Option<Proof>) -> Result<Client, Failure> {
+    let reached = match proof {
+        Some(proof) => Client::connect(api, proof).await,
+        None => Client::signing_in(api).await,
+    };
+    reached.map_err(|failed| {
+        let said = std::error::Error::source(&failed)
+            .map_or_else(|| failed.to_string(), ToString::to_string);
+        Failure::unavailable(said).detail("api", api.to_string())
     })
 }
 
@@ -115,9 +139,12 @@ mod tests {
         );
         let api: Api = at.parse().expect("an API name");
 
-        let mut proven = reach(&api, Some("k-1".parse().expect("a proof")))
+        let key: virtax::ApiKey = "k-1".parse().expect("a key");
+        let mut proven = reach(&api, Some(key.into()))
             .await
-            .expect("the API");
+            .expect("the API")
+            .services()
+            .clone();
         let me = proven
             .access
             .me(MeRequest {})
@@ -129,7 +156,7 @@ mod tests {
             serde_json::json!({"person": {"id": "p-1", "email": "a@example.com"}, "with": "k"})
         );
 
-        let mut unproven = reach(&api, None).await.expect("the API");
+        let mut unproven = reach(&api, None).await.expect("the API").services().clone();
         let failure = Failure::from(
             unproven
                 .access

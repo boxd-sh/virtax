@@ -1,5 +1,8 @@
 #![cfg(test)]
 
+#[path = "hosts/nothing.rs"]
+mod nothing;
+
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};

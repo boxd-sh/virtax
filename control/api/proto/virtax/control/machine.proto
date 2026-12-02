@@ -26,6 +26,7 @@ service Machine {
   rpc Egress(EgressRequest) returns (virtax.cluster.Placed);
   rpc Names(NamesRequest) returns (virtax.cluster.Placed);
   rpc Console(stream ConsoleRequest) returns (stream Chunk);
+  rpc Moving(MovingRequest) returns (stream MoveProgress);
 }
 
 message Chunk {
@@ -144,4 +145,33 @@ message ConsoleRequest {
     string machine = 1;
     Chunk typed = 2;
   }
+}
+
+message MovingRequest {
+  string machine = 1;
+}
+
+// How a move is going, as the worker the machine is leaving tells it.
+message MoveProgress {
+  enum Step {
+    STEP_PREPARING = 0;
+    STEP_COPYING_MEMORY = 1;
+    STEP_SWITCHING_OVER = 2;
+    STEP_DONE = 3;
+    STEP_FAILED = 4;
+  }
+  string machine = 1;
+  string from = 2;
+  string to = 3;
+  Step step = 4;
+  // Which round of its memory has just been sent, from 0.
+  optional uint32 round = 5;
+  // Bytes of memory still to send. It falls as rounds go by, and rises when
+  // the machine writes faster than it is copied.
+  optional uint64 remaining = 6;
+  // Milliseconds the machine was held still for the switch, once it has been.
+  optional uint64 held_still = 7;
+  // In plain words, why it failed: the words the cluster's events give for a
+  // move that is called off.
+  optional string why = 8;
 }

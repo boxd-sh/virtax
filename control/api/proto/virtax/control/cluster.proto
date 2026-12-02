@@ -19,6 +19,7 @@ service Cluster {
   rpc Events(EventsRequest) returns (stream Event);
   rpc Version(VersionRequest) returns (VersionAnswer);
   rpc Pool(PoolRequest) returns (PoolAnswer);
+  rpc Totals(TotalsRequest) returns (Totals);
 }
 
 message NoSuchNode {
@@ -280,4 +281,25 @@ message PoolHandedTo {
   string node = 1;
   uint64 handed = 2;
   uint64 used = 3;
+}
+
+message TotalsRequest {}
+
+// What the cluster as a whole has and uses, added up from its nodes and its
+// pool.
+message Totals {
+  // The workers that are members.
+  uint32 workers = 1;
+  // The machines there are, in any phase.
+  uint32 machines = 2;
+  // The processors of all workers, as far as they have said.
+  uint64 cpus = 3;
+  // Bytes of memory of all workers.
+  uint64 memory = 4;
+  // Bytes of memory in use on all workers, as they last said.
+  uint64 memory_used = 5;
+  // Bytes of every volume of the pool.
+  uint64 pool = 6;
+  // Bytes of the pool layers hold.
+  uint64 pool_used = 7;
 }
