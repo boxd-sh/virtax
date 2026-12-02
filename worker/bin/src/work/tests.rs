@@ -120,11 +120,13 @@ impl crate::proto::workers_server::Workers for TakesPages {
 mod bounded;
 mod calledoff;
 mod disks;
+mod forgotten;
 mod handover;
 mod hibernation;
 mod lacking;
 mod last;
 mod machines;
+mod overtaken;
 mod pages;
 mod pool;
 mod reaching;
@@ -144,6 +146,7 @@ struct Module {
     written: Vec<u64>,
     pages: BTreeMap<(String, u64), Vec<u8>>,
     unmapped: Vec<String>,
+    in_use: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 #[derive(Default, Clone)]
@@ -264,7 +267,13 @@ impl Memory for FakeMemory {
     }
 
     fn remove(&self, region: &RegionName) -> anyhow::Result<Outcome> {
-        Ok(match self.0.lock().unwrap().regions.remove(region) {
+        let mut module = self.0.lock().unwrap();
+        if module.regions.contains_key(region)
+            && module.in_use.as_ref().is_some_and(|in_use| in_use())
+        {
+            return Ok(Outcome::InUse);
+        }
+        Ok(match module.regions.remove(region) {
             Some(_) => Outcome::Done,
             None => Outcome::Missing,
         })
@@ -474,6 +483,7 @@ struct StartsOf {
     /// A vmm built ahead refuses the state it is given as one of a machine
     /// built otherwise.
     unfit: std::sync::atomic::AtomicBool,
+    gate: overtaken::Gate,
 }
 
 type Starts = Arc<StartsOf>;
@@ -537,6 +547,7 @@ impl Vmm for FakeVmm {
         &self,
         _: Request<vmm::HoldingRequest>,
     ) -> Result<Response<vmm::HoldingAnswer>, Status> {
+        self.6.gate.pass(overtaken::Step::Holding).await;
         let holding = match self.busy() {
             Ok(busy) => vmm::holding_answer::Holding::Busy(busy.into_inner()),
             Err(_) => vmm::holding_answer::Holding::Spare(vmm::Spare {}),
@@ -623,6 +634,7 @@ impl Vmm for FakeVmm {
                 machine::Phase::Stopped.into(),
             ));
         }
+        self.6.gate.pass(overtaken::Step::Take).await;
         self.busy()
     }
 
@@ -692,6 +704,7 @@ impl Vmm for FakeVmm {
         &self,
         request: Request<vmm::StartRequest>,
     ) -> Result<Response<vmm::Busy>, Status> {
+        self.6.gate.pass(overtaken::Step::Start).await;
         self.6
             .asked
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
