@@ -195,7 +195,6 @@ fn by(state: &mut proto::State, node: &str, reported: Reported) -> Outcome {
 #[derive(Debug, Clone, Copy)]
 enum Arm {
     Frozen,
-    GrantedForTheDisk,
     Transition,
     Regions,
     Waiting,
@@ -206,15 +205,6 @@ fn arm(arm: Arm, node: &str) -> Reported {
         Arm::Frozen => Reported::Frozen(proto::reported::Frozen {
             frozen: String::from("d1"),
             live: String::from("d1-next"),
-        }),
-        Arm::GrantedForTheDisk => Reported::Granted(proto::reported::Granted {
-            granted: Some(proto::Segment {
-                on: String::from("pool-a"),
-                at: piece_of(node),
-                r#use: None,
-            }),
-            to: Some(disk_layer("d1-live")),
-            by: String::from(node),
         }),
         Arm::Transition => Reported::Transition(proto::Transition {
             machine: String::from("m1"),
@@ -234,13 +224,7 @@ fn arm(arm: Arm, node: &str) -> Reported {
 
 #[test]
 fn a_report_that_writes_a_machine_or_its_volume_is_taken_only_from_the_worker_that_has_it() {
-    for arm_ in [
-        Arm::Frozen,
-        Arm::GrantedForTheDisk,
-        Arm::Transition,
-        Arm::Regions,
-        Arm::Waiting,
-    ] {
+    for arm_ in [Arm::Frozen, Arm::Transition, Arm::Regions, Arm::Waiting] {
         for reporter in [
             Reporter::Holder,
             Reporter::MovingTo,
@@ -271,26 +255,26 @@ fn a_report_that_writes_a_machine_or_its_volume_is_taken_only_from_the_worker_th
 }
 
 #[test]
-fn a_worker_is_granted_segments_only_inside_its_own_pieces() {
-    let mut state = holding(Reporter::Holder);
-    let outcome = by(
-        &mut state,
-        "w1",
-        Reported::Granted(proto::reported::Granted {
-            granted: Some(proto::Segment {
-                on: String::from("pool-a"),
-                at: piece_of("w2"),
-                r#use: None,
+fn a_grant_from_a_worker_without_the_volume_or_outside_its_pieces_is_still_recorded() {
+    for (node, at) in [("w3", piece_of("w3")), ("w1", piece_of("w2"))] {
+        let mut state = holding(Reporter::Holder);
+        let outcome = by(
+            &mut state,
+            node,
+            Reported::Granted(proto::reported::Granted {
+                granted: Some(proto::Segment {
+                    on: String::from("pool-a"),
+                    at,
+                    r#use: None,
+                }),
+                to: Some(disk_layer("d1-live")),
+                by: String::from(node),
             }),
-            to: Some(disk_layer("d1-live")),
-            by: String::from("w1"),
-        }),
-    );
-    match outcome {
-        Outcome::Refused(refusal) => assert_eq!(refusal.detail_type, "virtax.cluster.NotItsPlace"),
-        Outcome::Done(answer) => {
-            panic!("a segment in another worker's piece is refused: {answer:?}")
-        }
+        );
+        assert!(
+            matches!(outcome, Outcome::Done(_)),
+            "its worker has written there already: refusing would leave a written place free"
+        );
     }
 }
 

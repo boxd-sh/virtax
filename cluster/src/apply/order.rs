@@ -22,8 +22,18 @@ pub fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied 
         }),
     }
     its_worker(state, &reported)?;
-    its_volume(state, &reported)?;
-    its_place(state, &reported)?;
+    if matches!(reported.reported, Some(Reported::Granted(_))) {
+        if let Err(refusal) =
+            its_volume(state, &reported).and_then(|()| its_place(state, &reported))
+        {
+            tracing::error!(
+                refused = refusal.detail_type,
+                "a grant that would be refused is recorded: its worker has written there already"
+            );
+        }
+    } else {
+        its_volume(state, &reported)?;
+    }
     super::reported(state, reported)
 }
 
