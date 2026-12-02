@@ -62,6 +62,20 @@ pub trait Memory: Send + Sync + 'static {
         Ok(Vec::new())
     }
 
+    /// The pages of `region` from `from`, `into.len()` bytes, read into
+    /// `into` while the machine runs, without its vmm: answers the runs that
+    /// are zeros, which `into` does not hold, or none when the host module
+    /// cannot read a region.
+    fn read(
+        &self,
+        region: &RegionName,
+        from: u64,
+        into: &mut [u8],
+    ) -> anyhow::Result<Option<Vec<(u64, u64)>>> {
+        let _ = (region, from, into);
+        Ok(None)
+    }
+
     /// The pages `layer` has of its own: runs of (start in the region, bytes).
     fn holds(&self, layer: &MemoryLayerName) -> anyhow::Result<Vec<(u64, u64)>> {
         let _ = layer;
@@ -380,6 +394,26 @@ impl Memory for Module {
             .written(&region_name(region)?, Bytes(size))?
             .map_err(|_| anyhow::anyhow!("no such region {region}"))?;
         Ok(runs.iter().map(|run| (run.from.0, run.size.0)).collect())
+    }
+
+    fn read(
+        &self,
+        region: &RegionName,
+        from: u64,
+        into: &mut [u8],
+    ) -> anyhow::Result<Option<Vec<(u64, u64)>>> {
+        let pages = module::Pages {
+            from: Bytes(from),
+            size: Bytes(into.len() as u64),
+        };
+        match control()?.read(&region_name(region)?, pages, into) {
+            Ok(Ok(zeros)) => Ok(Some(
+                zeros.iter().map(|run| (run.from.0, run.size.0)).collect(),
+            )),
+            Ok(Err(_)) => Err(anyhow::anyhow!("no such region {region}")),
+            Err(error) if error.raw_os_error() == Some(libc::ENOTTY) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn holds(&self, name: &MemoryLayerName) -> anyhow::Result<Vec<(u64, u64)>> {

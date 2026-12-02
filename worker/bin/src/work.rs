@@ -4395,7 +4395,26 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             tracing::info!(%id, %to, layers = deepest, "its memory has too many layers for the rounds' freeze: the move goes to the switch");
             return Ok(());
         }
-        let (frozen, frozen_for) = self.freeze_round(id, wanted).await?;
+        let readable = {
+            let first = lock(&self.held)
+                .0
+                .get(id)
+                .and_then(|held| held.regions.first().map(|region| region.name.clone()));
+            match first {
+                Some(region) => self
+                    .parts
+                    .memory
+                    .read(&region, 0, &mut [0u8; straight::PAGE as usize])
+                    .context("the host module cannot read the machine's memory")?
+                    .is_some(),
+                None => false,
+            }
+        };
+        let (frozen, frozen_for) = if readable {
+            (Vec::new(), Duration::ZERO)
+        } else {
+            self.freeze_round(id, wanted).await?
+        };
         for layer in &frozen {
             if lock(&self.saving).insert(layer.clone()) {
                 self.parts.link.order(Order::Save(layer.clone()));
@@ -4428,7 +4447,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let state = self.parts.cluster.state();
         let mut runs = Vec::new();
         for region in &held.regions {
-            for layer in &region.under {
+            let own = readable.then_some(&region.own);
+            for layer in region.under.iter().chain(own) {
                 if state.memory.get(layer).is_some_and(|found| found.whole) {
                     continue;
                 }
@@ -4442,9 +4462,21 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             }
         }
-        let reader = memory
-            .reader(&memory_name(id))
-            .context("the machine's memory cannot be read to be sent")?;
+        let reader: Arc<dyn crate::memory::PagesOut> = if readable {
+            Arc::new(straight::ByRegion {
+                memory: Arc::clone(&memory),
+                regions: held
+                    .regions
+                    .iter()
+                    .map(|region| (region.name.clone(), region.at, region.size))
+                    .collect(),
+            })
+        } else {
+            memory
+                .reader(&memory_name(id))
+                .context("the machine's memory cannot be read to be sent")?
+        };
+        let reader = straight::Timed::new(reader);
         let Some(peer) = peer else {
             return self.saved_before_rounds(id, &frozen).await;
         };
@@ -4453,17 +4485,21 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .map(|layer| layer.0.as_str())
             .collect::<Vec<_>>()
             .join(",");
-        tracing::info!(%id, %to, frozen_us = frozen_for.as_micros(), over = %over, "the move's rounds begin: its memory goes straight to the other worker");
+        tracing::info!(%id, %to, read_by_region = readable, frozen_us = frozen_for.as_micros(), over = %over, "the move's rounds begin: its memory goes straight to the other worker");
         let mut round = 0;
         let mut before = None;
         loop {
             let units = straight::units(&runs);
-            let sent = straight::send_round(&peer, Arc::clone(&reader), units, &id.0, round, &over)
+            let reading: Arc<dyn crate::memory::PagesOut> = reader.clone();
+            let sent = straight::send_round(&peer, reading, units, &id.0, round, &over)
                 .await
                 .with_context(|| {
                     format!("round {round} of the machine's memory did not reach {to}")
                 })?;
+            let read = reader.taken();
+            let asked = Instant::now();
             runs = written(&memory)?;
+            let written_took = asked.elapsed();
             let left: u64 = runs.iter().map(|run| run.len).sum();
             let next = straight::next(
                 round,
@@ -4482,6 +4518,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 zero_bytes = sent.zeros,
                 ms = sent.took.as_millis(),
                 mb_per_s = format!("{:.0}", sent.rate() / 1e6),
+                read_us = read.as_micros(),
+                written_us = written_took.as_micros(),
                 left_bytes = left,
                 "a round of the move went straight to the other worker"
             );

@@ -342,3 +342,73 @@ pub async fn send_last(
     sent.took = started.elapsed();
     Ok((sent, ready.ready_us))
 }
+
+/// Reads through `inner` and counts how long the reads took, so that a round
+/// can say how much of it was reading.
+pub struct Timed {
+    pub inner: Arc<dyn PagesOut>,
+    pub took_ns: AtomicU64,
+}
+
+impl Timed {
+    pub fn new(inner: Arc<dyn PagesOut>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            took_ns: AtomicU64::new(0),
+        })
+    }
+
+    /// How long the reads took since this was last asked.
+    pub fn taken(&self) -> Duration {
+        Duration::from_nanos(self.took_ns.swap(0, Ordering::Relaxed))
+    }
+}
+
+impl PagesOut for Timed {
+    fn read(&self, at: u64, into: &mut [u8]) -> anyhow::Result<()> {
+        let started = Instant::now();
+        let read = self.inner.read(at, into);
+        self.took_ns.fetch_add(
+            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        read
+    }
+}
+
+/// A machine's memory read region by region through the host module, without
+/// its vmm, while it runs: what the module answers as zeros is made zeros.
+pub struct ByRegion {
+    pub memory: Arc<dyn crate::memory::Memory>,
+    /// Each region: its name, where it starts in the machine's memory, its
+    /// size.
+    pub regions: Vec<(crate::names::RegionName, u64, u64)>,
+}
+
+impl PagesOut for ByRegion {
+    fn read(&self, at: u64, into: &mut [u8]) -> anyhow::Result<()> {
+        let mut done = 0usize;
+        while done < into.len() {
+            let here = at + done as u64;
+            let (name, start, size) = self
+                .regions
+                .iter()
+                .find(|(_, start, size)| here >= *start && here < start + size)
+                .ok_or_else(|| anyhow!("no region of the machine holds its memory at {here}"))?;
+            let len = usize::try_from(start + size - here)?.min(into.len() - done);
+            let part = &mut into[done..done + len];
+            let from = here - start;
+            let zeros = self
+                .memory
+                .read(name, from, part)?
+                .ok_or_else(|| anyhow!("the host module cannot read a region"))?;
+            for (zero, length) in zeros {
+                let first = usize::try_from(zero.saturating_sub(from))?;
+                let end = (first + usize::try_from(length)?).min(part.len());
+                part[first.min(end)..end].fill(0);
+            }
+            done += len;
+        }
+        Ok(())
+    }
+}

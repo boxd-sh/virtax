@@ -1,6 +1,7 @@
 use super::super::straight::{self, Next, Piece, Run};
 use super::handover::Peered;
 use super::*;
+use crate::memory::PagesOut;
 
 #[test]
 fn the_rounds_end_by_boxds_rule() {
@@ -293,4 +294,105 @@ async fn a_moving_machines_first_round_names_it_the_round_and_the_layer_its_page
     let _ = serving.await;
     let _ = peer_serving.await;
     answering.abort();
+}
+
+/// A host module that can read regions: each region's pages hold their own
+/// offset's low byte, and its first page is all zeros.
+struct Readable;
+
+impl Memory for Readable {
+    fn create(&self, _: u64, _: &[MemoryLayerName], _: &MemoryLayerName) -> anyhow::Result<Made> {
+        unimplemented!()
+    }
+    fn map(&self, _: &RegionName, _: &str, _: u64) -> anyhow::Result<()> {
+        unimplemented!()
+    }
+    fn freeze(&self, _: &RegionName, _: &MemoryLayerName) -> anyhow::Result<Made> {
+        unimplemented!()
+    }
+    fn merge(
+        &self,
+        _: &RegionName,
+        _: &[MemoryLayerName],
+        _: &MemoryLayerName,
+    ) -> anyhow::Result<Made> {
+        unimplemented!()
+    }
+    fn receive(&self, _: &MemoryLayerName, _: u64) -> anyhow::Result<crate::memory::Received> {
+        unimplemented!()
+    }
+    fn remove(&self, _: &RegionName) -> anyhow::Result<crate::memory::Outcome> {
+        unimplemented!()
+    }
+    fn forget(&self, _: &MemoryLayerName) -> anyhow::Result<crate::memory::Outcome> {
+        unimplemented!()
+    }
+    fn held(&self, _: &MemoryLayerName) -> anyhow::Result<u64> {
+        unimplemented!()
+    }
+    fn write(&self, _: &str, _: u64, _: &[u8]) -> anyhow::Result<()> {
+        unimplemented!()
+    }
+    fn zero(&self, _: &str, _: u64, _: u64) -> anyhow::Result<()> {
+        unimplemented!()
+    }
+    fn unmap(&self, _: &str) {}
+    fn read(
+        &self,
+        _: &RegionName,
+        from: u64,
+        into: &mut [u8],
+    ) -> anyhow::Result<Option<Vec<(u64, u64)>>> {
+        let mut zeros = Vec::new();
+        for (index, byte) in into.iter_mut().enumerate() {
+            *byte = 0xee;
+            let at = from + index as u64;
+            if at >= 4096 {
+                *byte = (at & 0xff) as u8 | 1;
+            }
+        }
+        if from < 4096 {
+            zeros.push((from, 4096 - from));
+        }
+        Ok(Some(zeros))
+    }
+}
+
+#[test]
+fn pages_read_region_by_region_are_zeros_where_the_module_says_and_cross_regions() {
+    let reader = straight::ByRegion {
+        memory: Arc::new(Readable),
+        regions: vec![
+            (RegionName::from("low"), 0, 8192),
+            (RegionName::from("high"), 1 << 20, 8192),
+        ],
+    };
+    let mut page = vec![0u8; 4096];
+    reader.read(0, &mut page).unwrap();
+    assert!(
+        page.iter().all(|byte| *byte == 0),
+        "a run the module calls zeros is zeros"
+    );
+    let mut more = vec![0u8; 4096];
+    reader.read(4096, &mut more).unwrap();
+    assert_eq!(more[0], 1, "a page the module reads is as it reads it");
+    assert!(
+        reader.read(8192, &mut more).is_err(),
+        "no region holds what lies between the regions"
+    );
+    let timed = straight::Timed::new(Arc::new(reader));
+    timed.read(1 << 20, &mut page).unwrap();
+    assert!(
+        page.iter().all(|byte| *byte == 0),
+        "the second region's first page is zeros too"
+    );
+    assert!(
+        timed.taken() > Duration::ZERO,
+        "a timed read says how long it took"
+    );
+    assert_eq!(
+        timed.taken(),
+        Duration::ZERO,
+        "and starts again from nothing"
+    );
 }
