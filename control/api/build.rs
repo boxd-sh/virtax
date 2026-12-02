@@ -34,7 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "#[allow(clippy::large_enum_variant)]",
         )
         .extern_path(".virtax.machine", "::virtax_machine::proto")
-        .extern_path(".virtax.cluster", "::virtax_cluster::proto")
+        .extern_path(".virtax.cluster", "::virtax_cluster_proto")
         .compile_fds(files)?;
     Ok(())
 }

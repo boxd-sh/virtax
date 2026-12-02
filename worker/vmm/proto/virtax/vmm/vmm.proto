@@ -9,6 +9,9 @@ service Vmm {
   rpc Hold(HoldRequest) returns (Spare);
   rpc Take(TakeRequest) returns (Busy);
   rpc Start(StartRequest) returns (Busy);
+  rpc Prepare(PrepareRequest) returns (Busy);
+  rpc Restore(RestoreRequest) returns (Busy);
+  rpc Throttle(ThrottleRequest) returns (Busy);
   rpc Stop(StopRequest) returns (Busy);
   rpc Pause(PauseRequest) returns (Busy);
   rpc Resume(ResumeRequest) returns (Busy);
@@ -47,6 +50,52 @@ message Busy {
   virtax.machine.Machine holding = 1;
   virtax.machine.Phase phase = 2;
   uint64 boots = 3;
+  // What the machine is built as, while this vmm has it built: what a vmm a
+  // move goes to prepares it as.
+  AsBuilt built = 4;
+  // Whether the machine is prepared and waits for its state.
+  bool prepared = 5;
+  // The blocks whose link to the storage server went down while the machine
+  // ran and that the vmm could not get back; none in a sound machine.
+  repeated string lost = 6;
+}
+
+// What a vmm builds a machine as; a saved state only fits a machine built
+// the same.
+message AsBuilt {
+  uint64 memory = 1;
+  uint32 room_cpus = 2;
+  uint64 room_memory = 3;
+  uint32 queues = 4;
+  repeated uint32 present = 5;
+  bool reporting = 6;
+  // Each disk's device, by the block's name, and its count of queues.
+  repeated BlockQueues blocks = 7;
+}
+
+message BlockQueues {
+  string name = 1;
+  uint32 queues = 2;
+}
+
+message PrepareRequest {
+  virtax.machine.Machine machine = 1;
+  Fittings fittings = 2;
+  AsBuilt built = 3;
+}
+
+message RestoreRequest {
+  bytes state = 1;
+  optional bool paused = 2;
+}
+
+message ThrottleRequest {
+  // The part of the time the machine's processors run: just above 0 to 1.
+  double share = 1;
+}
+
+message NotAsBuilt {
+  AsBuilt prepared = 1;
 }
 
 message HoldingAnswer {

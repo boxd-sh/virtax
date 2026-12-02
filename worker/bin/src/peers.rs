@@ -13,9 +13,44 @@ pub type Client = wire::workers_client::WorkersClient<
 
 #[derive(Debug)]
 pub enum Asked {
-    Expect { machine: MachineId, from: NodeName },
+    Expect {
+        machine: MachineId,
+        from: NodeName,
+        /// How the machine is built where it runs now, as its vmm there
+        /// says: what the vmm kept for it here is built ahead as.
+        built: Option<virtax_vmm::AsBuilt>,
+    },
     Bring(wire::Coming),
-    Forget { machine: MachineId, from: NodeName },
+    Forget {
+        machine: MachineId,
+        from: NodeName,
+    },
+    /// A round's pages from one sender: written by a task of their own, so
+    /// that several senders write at once, and answered with what they held.
+    Pages(Box<Pages>),
+    /// The last of a moving machine, sent while it is held still: its state
+    /// and its last pages, answered once it is ready to run here.
+    Last(Box<Last>),
+    /// The move is agreed: the machine runs here at once; answered once it
+    /// does.
+    Run {
+        machine: MachineId,
+        ran: oneshot::Sender<Result<u64, String>>,
+    },
+}
+
+#[derive(Debug)]
+pub struct Last {
+    pub first: wire::LastChunk,
+    pub rest: tonic::Streaming<wire::LastChunk>,
+    pub ready: oneshot::Sender<Result<u64, String>>,
+}
+
+#[derive(Debug)]
+pub struct Pages {
+    pub first: wire::PageChunk,
+    pub rest: tonic::Streaming<wire::PageChunk>,
+    pub held: oneshot::Sender<Result<u64, String>>,
 }
 
 #[derive(Debug)]
@@ -58,10 +93,15 @@ impl Workers for Peers {
         &self,
         request: Request<wire::ExpectRequest>,
     ) -> Result<Response<wire::ExpectAnswer>, Status> {
-        let wire::ExpectRequest { machine, from } = request.into_inner();
+        let wire::ExpectRequest {
+            machine,
+            from,
+            built,
+        } = request.into_inner();
         self.ask(Asked::Expect {
             machine: machine.as_str().into(),
             from: from.as_str().into(),
+            built,
         })
         .await?;
         Ok(Response::new(wire::ExpectAnswer { expecting: machine }))
@@ -92,19 +132,71 @@ impl Workers for Peers {
 
     async fn pages(
         &self,
-        _request: Request<tonic::Streaming<wire::PageChunk>>,
+        request: Request<tonic::Streaming<wire::PageChunk>>,
     ) -> Result<Response<wire::PagesHeld>, Status> {
-        Err(Status::unimplemented(
-            "this worker does not take a moving machine's pages straight yet",
-        ))
+        let mut rest = request.into_inner();
+        let first = rest.message().await?.ok_or_else(|| {
+            Status::invalid_argument("a call of pages carries at least one chunk")
+        })?;
+        let (machine, round) = (first.machine.clone(), first.round);
+        let (held, written) = oneshot::channel();
+        self.ask(Asked::Pages(Box::new(Pages { first, rest, held })))
+            .await?;
+        let bytes = written
+            .await
+            .map_err(|_| Status::unavailable("this worker stopped before it held the pages"))?
+            .map_err(Status::failed_precondition)?;
+        Ok(Response::new(wire::PagesHeld {
+            machine,
+            round,
+            bytes,
+        }))
     }
 
     async fn last(
         &self,
-        _request: Request<tonic::Streaming<wire::LastChunk>>,
+        request: Request<tonic::Streaming<wire::LastChunk>>,
     ) -> Result<Response<wire::LastReady>, Status> {
+        let mut rest = request.into_inner();
+        let first = rest
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("a call of last carries at least one chunk"))?;
+        let machine = first.machine.clone();
+        let (ready, readied) = oneshot::channel();
+        self.ask(Asked::Last(Box::new(Last { first, rest, ready })))
+            .await?;
+        let ready_us = readied
+            .await
+            .map_err(|_| Status::unavailable("this worker stopped before the machine was ready"))?
+            .map_err(Status::failed_precondition)?;
+        Ok(Response::new(wire::LastReady { machine, ready_us }))
+    }
+
+    async fn run(
+        &self,
+        request: Request<wire::RunRequest>,
+    ) -> Result<Response<wire::RunAnswer>, Status> {
+        let wire::RunRequest { machine, .. } = request.into_inner();
+        let (ran, done) = oneshot::channel();
+        self.ask(Asked::Run {
+            machine: machine.as_str().into(),
+            ran,
+        })
+        .await?;
+        let ran_us = done
+            .await
+            .map_err(|_| Status::unavailable("this worker stopped before the machine ran"))?
+            .map_err(Status::failed_precondition)?;
+        Ok(Response::new(wire::RunAnswer { machine, ran_us }))
+    }
+
+    async fn pushed(
+        &self,
+        _request: Request<wire::PushedRequest>,
+    ) -> Result<Response<wire::PushedAnswer>, Status> {
         Err(Status::unimplemented(
-            "this worker does not take the last of a moving machine straight yet",
+            "this worker does not follow a moving machine's disks yet",
         ))
     }
 }

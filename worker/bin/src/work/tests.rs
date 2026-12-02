@@ -22,16 +22,117 @@ use crate::state::{Boot, Net, Shape, Source, Step, Stretch, Wanted};
 
 mod ahead;
 mod alter;
+
+/// A worker's peers as the tests serve them: what `Peers` answers, and a
+/// round of pages taken and counted, since the worker a machine moves to is
+/// not the one under test.
+struct TakesPages(
+    crate::peers::Peers,
+    Arc<Mutex<Vec<crate::proto::PageChunk>>>,
+);
+
+#[tonic::async_trait]
+impl crate::proto::workers_server::Workers for TakesPages {
+    async fn expect(
+        &self,
+        request: Request<crate::proto::ExpectRequest>,
+    ) -> Result<Response<crate::proto::ExpectAnswer>, Status> {
+        self.0.expect(request).await
+    }
+
+    async fn bring(
+        &self,
+        request: Request<crate::proto::Coming>,
+    ) -> Result<Response<crate::proto::BringAnswer>, Status> {
+        self.0.bring(request).await
+    }
+
+    async fn forget(
+        &self,
+        request: Request<crate::proto::ForgetRequest>,
+    ) -> Result<Response<crate::proto::ForgetAnswer>, Status> {
+        self.0.forget(request).await
+    }
+
+    async fn pages(
+        &self,
+        request: Request<Streaming<crate::proto::PageChunk>>,
+    ) -> Result<Response<crate::proto::PagesHeld>, Status> {
+        let mut chunks = request.into_inner();
+        let (mut machine, mut round, mut bytes) = (String::new(), 0, 0);
+        while let Some(chunk) = chunks.message().await? {
+            if !chunk.machine.is_empty() {
+                machine.clone_from(&chunk.machine);
+                round = chunk.round;
+            }
+            bytes += chunk.data.len() as u64 + chunk.zeros;
+            self.1.lock().unwrap().push(chunk);
+        }
+        Ok(Response::new(crate::proto::PagesHeld {
+            machine,
+            round,
+            bytes,
+        }))
+    }
+
+    async fn last(
+        &self,
+        request: Request<Streaming<crate::proto::LastChunk>>,
+    ) -> Result<Response<crate::proto::LastReady>, Status> {
+        let mut chunks = request.into_inner();
+        let mut machine = String::new();
+        while let Some(chunk) = chunks.message().await? {
+            if !chunk.machine.is_empty() {
+                machine.clone_from(&chunk.machine);
+            }
+            self.1.lock().unwrap().push(crate::proto::PageChunk {
+                machine: chunk.machine,
+                round: u32::MAX,
+                at: chunk.at,
+                data: chunk.data,
+                zeros: chunk.zeros,
+                over: String::new(),
+            });
+        }
+        Ok(Response::new(crate::proto::LastReady {
+            machine,
+            ready_us: 1,
+        }))
+    }
+
+    async fn run(
+        &self,
+        request: Request<crate::proto::RunRequest>,
+    ) -> Result<Response<crate::proto::RunAnswer>, Status> {
+        Ok(Response::new(crate::proto::RunAnswer {
+            machine: request.into_inner().machine,
+            ran_us: 1,
+        }))
+    }
+
+    async fn pushed(
+        &self,
+        request: Request<crate::proto::PushedRequest>,
+    ) -> Result<Response<crate::proto::PushedAnswer>, Status> {
+        self.0.pushed(request).await
+    }
+}
 mod bounded;
+mod calledoff;
 mod disks;
 mod handover;
 mod hibernation;
 mod lacking;
+mod last;
 mod machines;
+mod pages;
 mod pool;
 mod reaching;
+mod regions;
 mod services;
+mod signed;
 mod stocking;
+mod straight;
 
 const MIB: u64 = 1 << 20;
 
@@ -41,6 +142,8 @@ struct Module {
     layers: BTreeSet<MemoryLayerName>,
     counter: u64,
     written: Vec<u64>,
+    pages: BTreeMap<(String, u64), Vec<u8>>,
+    unmapped: Vec<String>,
 }
 
 #[derive(Default, Clone)]
@@ -131,6 +234,28 @@ impl Memory for FakeMemory {
         })
     }
 
+    fn write(&self, memory: &str, at: u64, data: &[u8]) -> anyhow::Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .pages
+            .insert((memory.to_owned(), at), data.to_vec());
+        Ok(())
+    }
+
+    fn zero(&self, memory: &str, at: u64, len: u64) -> anyhow::Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .pages
+            .insert((memory.to_owned(), at), vec![0; usize::try_from(len)?]);
+        Ok(())
+    }
+
+    fn unmap(&self, memory: &str) {
+        self.0.lock().unwrap().unmapped.push(memory.to_owned());
+    }
+
     fn receive(&self, layer: &MemoryLayerName, _: u64) -> anyhow::Result<crate::memory::Received> {
         Ok(match self.0.lock().unwrap().layers.insert(layer.clone()) {
             true => crate::memory::Received::Made,
@@ -177,12 +302,19 @@ impl Memory for FakeMemory {
 struct Held {
     holding: Option<(machine::Machine, i32)>,
     taken_with_state: bool,
+    taken_state: Option<Vec<u8>>,
     did: Vec<Did>,
     ran: bool,
     held_taps: Vec<String>,
     boots: u64,
     called_not_running: usize,
     resumed_not_paused: usize,
+    /// How the machine was built ahead in this vmm, with its memory.
+    prepared: Option<(vmm::AsBuilt, Option<String>)>,
+    /// The state the machine built ahead was given.
+    restored: Option<Vec<u8>>,
+    /// The blocks the vmm says it cannot get back.
+    lost: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,12 +462,18 @@ impl States {
     }
 }
 
-/// Whether the stand-in vmms refuse to start their machine, and how many
-/// starts they were asked for.
+/// Whether the stand-in vmms refuse to start their machine or to resume it,
+/// and how many starts they were asked for.
 #[derive(Default)]
 struct StartsOf {
     refusing: std::sync::atomic::AtomicBool,
+    refusing_resume: std::sync::atomic::AtomicBool,
     asked: std::sync::atomic::AtomicUsize,
+    /// The vmms are of a build that cannot be built ahead for a machine.
+    old: std::sync::atomic::AtomicBool,
+    /// A vmm built ahead refuses the state it is given as one of a machine
+    /// built otherwise.
+    unfit: std::sync::atomic::AtomicBool,
 }
 
 type Starts = Arc<StartsOf>;
@@ -359,6 +497,8 @@ impl FakeVmm {
             holding: Some(machine),
             phase,
             boots: held.boots,
+            lost: held.lost.clone(),
+            ..Default::default()
         }))
     }
 
@@ -422,6 +562,11 @@ impl Vmm for FakeVmm {
                 .fittings
                 .as_ref()
                 .is_some_and(|fittings| fittings.state.is_some());
+            held.taken_state = request
+                .fittings
+                .as_ref()
+                .and_then(|fittings| fittings.state.as_ref())
+                .map(|state| state.bytes.clone());
             let machine = request
                 .machine
                 .as_ref()
@@ -481,6 +626,68 @@ impl Vmm for FakeVmm {
         self.busy()
     }
 
+    async fn prepare(
+        &self,
+        request: Request<vmm::PrepareRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
+        if self.6.old.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Status::unimplemented("this vmm builds no machine ahead"));
+        }
+        let request = request.into_inner();
+        {
+            let mut held = self.0.lock().unwrap();
+            if held.holding.is_some() {
+                return Err(Status::failed_precondition(
+                    "this vmm already has a machine",
+                ));
+            }
+            held.prepared = Some((
+                request.built.unwrap_or_default(),
+                request
+                    .fittings
+                    .as_ref()
+                    .and_then(|fittings| fittings.memory.clone()),
+            ));
+            held.holding = Some((
+                request.machine.unwrap_or_default(),
+                machine::Phase::Stopped.into(),
+            ));
+        }
+        self.busy()
+    }
+
+    async fn restore(
+        &self,
+        request: Request<vmm::RestoreRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
+        let request = request.into_inner();
+        {
+            let mut held = self.0.lock().unwrap();
+            let Some((built, _)) = held.prepared.clone() else {
+                return Err(Status::failed_precondition("this vmm has no machine"));
+            };
+            if self.6.unfit.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(virtax_program::failure(
+                    tonic::Code::FailedPrecondition,
+                    "the state is of a machine built otherwise than the one prepared",
+                    "virtax.vmm.NotAsBuilt",
+                    &vmm::NotAsBuilt {
+                        prepared: Some(built),
+                    },
+                ));
+            }
+            held.restored = Some(request.state);
+        }
+        match request.paused {
+            Some(true) => self.to(machine::Phase::Paused),
+            Some(false) | None => {
+                self.0.lock().unwrap().ran = true;
+                self.ran_strictly();
+                self.to(machine::Phase::Running)
+            }
+        }
+    }
+
     async fn start(
         &self,
         request: Request<vmm::StartRequest>,
@@ -516,6 +723,15 @@ impl Vmm for FakeVmm {
     }
 
     async fn resume(&self, _: Request<vmm::ResumeRequest>) -> Result<Response<vmm::Busy>, Status> {
+        if self
+            .6
+            .refusing_resume
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Status::failed_precondition(
+                "the machine cannot start: block boot cannot be had back",
+            ));
+        }
         {
             let mut held = self.0.lock().unwrap();
             if held
@@ -809,6 +1025,16 @@ impl FakeProcesses {
             .count()
     }
 
+    /// The states the vmms took their machines with.
+    fn taken_states(&self) -> Vec<Vec<u8>> {
+        self.running
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|(_, vmm)| vmm.0.lock().unwrap().taken_state.clone())
+            .collect()
+    }
+
     fn taken_with_state(&self) -> usize {
         self.running
             .lock()
@@ -891,6 +1117,7 @@ struct Here {
     grown: Vec<(String, u64)>,
     warming_slowly: BTreeSet<String>,
     saving_slowly: bool,
+    brings: Vec<String>,
     fetches: Vec<String>,
     freezes: usize,
     dropping_slowly: bool,
@@ -1060,11 +1287,18 @@ impl FakeStorage {
                 }))]
             }
             O::Save(save) => vec![whole(wire::any_layer::Kind::Memory(save.layer))],
-            O::Bring(bring) => bring
-                .layers
-                .into_iter()
-                .map(|layer| told(wire::told::Told::Here(wire::TellHere { layer })))
-                .collect(),
+            O::Bring(bring) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .brings
+                    .extend(bring.layers.iter().cloned());
+                bring
+                    .layers
+                    .into_iter()
+                    .map(|layer| told(wire::told::Told::Here(wire::TellHere { layer })))
+                    .collect()
+            }
             O::Forget(forget) => {
                 let mut here = self.here.lock().unwrap();
                 here.local.retain(|layer| !forget.layers.contains(layer));
@@ -3493,6 +3727,7 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
         tonic::Request::new(crate::proto::ExpectRequest {
             machine: "m".into(),
             from: "worker-0".into(),
+            built: None,
         })
     };
 
@@ -3958,8 +4193,8 @@ async fn a_machine_that_writes_much_is_moved_in_rounds_until_one_leaves_little()
     );
     assert_eq!(
         state.volumes[&VolumeName::from("m.root")].frozen.len(),
-        3,
-        "a round that left much is followed by another, then the switch"
+        2,
+        "a moving machine is frozen once before its rounds, which send its memory straight, and once at the switch"
     );
     assert!(
         sockets.read().unwrap().contains_key(&MachineId::from("m")),
@@ -4617,4 +4852,47 @@ async fn a_machine_woken_where_its_assets_come_out_the_same_fetches_none() {
     want(&bench.local, phase_of("m", Phase::Running)).await;
     assert_eq!(bench.here.lock().unwrap().fetched_seen, 0);
     bench.end().await;
+}
+
+#[tokio::test]
+async fn a_block_its_vmm_cannot_get_back_is_the_machines_trouble_until_it_has_it_again() {
+    let bench = Bench::new().await;
+    bench.create("lost-block", "10.64.0.5").await;
+    want(&bench.local, phase_of("lost-block", Phase::Running)).await;
+    let id = MachineId::from("lost-block");
+    let lose = |lost: Vec<String>| {
+        for (_, vmm) in bench.processes.running.lock().unwrap().values() {
+            let mut held = vmm.0.lock().unwrap();
+            if held
+                .holding
+                .as_ref()
+                .is_some_and(|(machine, _)| machine.id == "lost-block")
+            {
+                held.lost.clone_from(&lost);
+            }
+        }
+    };
+    lose(vec!["root".into()]);
+    let said = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(said) = crate::waiting::reason(&id, crate::waiting::Source::Lost) {
+                break said;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a lost block is shown as the machine's trouble");
+    assert!(said.contains("block root cannot be had back"), "{said}");
+
+    lose(Vec::new());
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while crate::waiting::holds(&id, crate::waiting::Source::Lost) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the trouble is over once the vmm has the block again");
+    bench.stop.cancel();
+    bench.working.await.unwrap().unwrap();
 }

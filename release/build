@@ -42,25 +42,47 @@ cargo build --release \
 target_dir=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 bin_dir="$target_dir/release"
 
-say "locating virtax_host.ko"
-host_module=$(
-    cargo build --release --package virtax-host-module --message-format=json |
-        sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' |
-        tail -n 1
-)/module/virtax_host.ko
-
-if [ ! -f "$host_module" ]; then
-    echo "virtax_host.ko was not found at $host_module" >&2
-    exit 1
-fi
-
 modinfo_bin=$(command -v modinfo || echo /sbin/modinfo)
-kernel_release=$("$modinfo_bin" -F vermagic "$host_module" | awk '{print $1}')
-if [ -z "$kernel_release" ]; then
-    echo "could not read vermagic kernel release from $host_module" >&2
+modules_stage="$scratch/modules"
+kernel_releases=()
+while read -r package; do
+    case "$package" in '' | '#'*) continue ;; esac
+    kernel_release=${package#linux-headers-}
+    if [ "$(printf '%s\n' 6.17 "${kernel_release%%-*}" | sort -V | head -n 1)" != 6.17 ]; then
+        echo "$package is for kernel $kernel_release: this kernel cannot install a page in a fault with vmf_insert_page_mkwrite; the host module needs 6.17 or later" >&2
+        exit 1
+    fi
+    headers="/usr/src/$package"
+    if [ ! -d "$headers" ]; then
+        say "installing $package"
+        sudo apt-get update -qq </dev/null
+        sudo apt-get install -y -qq --no-install-recommends "$package" </dev/null
+    fi
+
+    say "building virtax_host.ko for kernel $kernel_release"
+    host_module=$(
+        VIRTAX_KERNEL_HEADERS=$headers cargo build --release --package virtax-host-module --message-format=json </dev/null |
+            sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' |
+            tail -n 1
+    )/module/virtax_host.ko
+    if [ ! -f "$host_module" ]; then
+        echo "virtax_host.ko was not found at $host_module" >&2
+        exit 1
+    fi
+    built_for=$("$modinfo_bin" -F vermagic "$host_module" | awk '{print $1}')
+    if [ "$built_for" != "$kernel_release" ]; then
+        echo "virtax_host.ko for $package was built for kernel ${built_for:-unknown}, not $kernel_release" >&2
+        exit 1
+    fi
+    mkdir -p "$modules_stage/$kernel_release"
+    install -m 0644 "$host_module" "$modules_stage/$kernel_release/virtax_host.ko"
+    kernel_releases+=("$kernel_release")
+done <"$here/kernels"
+if [ ${#kernel_releases[@]} -eq 0 ]; then
+    echo "release/kernels lists no kernel headers package" >&2
     exit 1
 fi
-say "virtax_host.ko built for kernel $kernel_release"
+say "virtax_host.ko built for kernels ${kernel_releases[*]}"
 
 say "packaging virtax-server-linux-x86_64.tar.gz"
 server_stage="$scratch/server"
@@ -68,7 +90,7 @@ mkdir -p "$server_stage/bin" "$server_stage/systemd"
 for bin in virtax-control virtax-console virtax-worker virtax-vmm virtax-ingress; do
     install -m 0755 "$bin_dir/$bin" "$server_stage/bin/$bin"
 done
-install -m 0644 "$host_module" "$server_stage/virtax_host.ko"
+cp -R "$modules_stage" "$server_stage/modules"
 install -m 0755 "$repo/installer/node/install-node.sh" "$server_stage/install-node.sh"
 for unit in "$repo"/installer/node/systemd/*.service; do
     install -m 0644 "$unit" "$server_stage/systemd/$(basename "$unit")"
@@ -112,10 +134,12 @@ say "packaging @virtax/sdk"
 "$here/build-sdk" "$version"
 
 say "writing manifest.json and SHA256SUMS"
+kernel_list=$(printf '"%s", ' "${kernel_releases[@]}")
 cat >"$out/manifest.json" <<MANIFEST
 {
   "version": "$version",
-  "kernel_release": "$kernel_release",
+  "kernel_release": "${kernel_releases[0]}",
+  "kernel_releases": [${kernel_list%, }],
   "guest_library": "$guest_library"
 }
 MANIFEST

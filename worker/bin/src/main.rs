@@ -593,7 +593,7 @@ async fn run_loaded(
                 false => None,
             };
             let nodes = real.clone();
-            serve(
+            let served = serve(
                 real,
                 network,
                 nodes.cluster(),
@@ -602,7 +602,9 @@ async fn run_loaded(
                 vmm_telemetry,
                 stop,
             )
-            .await?;
+            .await;
+            nodes.cluster().stop().await;
+            served?;
         }
     }
     Ok(())
@@ -728,7 +730,7 @@ async fn serve<C: cluster::Cluster>(
     let worker = work::Worker::new(work::Parts {
         cluster: cluster.clone(),
         link,
-        memory: Arc::new(memory::Module),
+        memory: Arc::new(memory::Module::default()),
         processes,
         paths,
         spare: usize::try_from(own.worker().spare)?,

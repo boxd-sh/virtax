@@ -42,8 +42,8 @@ impl Api {
         }
     }
 
-    pub fn state(&self) -> State {
-        self.cluster.repository().state()
+    pub fn state(&self) -> Arc<State> {
+        self.cluster.repository().merged()
     }
 
     pub async fn propose<A: Message + Default>(&self, change: change::Change) -> Result<A, Status> {

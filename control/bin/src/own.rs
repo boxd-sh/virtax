@@ -84,7 +84,7 @@ pub async fn keep(api: Api, stop: CancellationToken) {
                 continue;
             }
         };
-        let current = api.state().own_names;
+        let current = api.state().own_names.clone();
         let same = current.len() == names.len()
             && names
                 .iter()

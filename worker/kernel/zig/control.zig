@@ -6,6 +6,8 @@ const kernel = @import("kernel.zig");
 const names = @import("names.zig");
 const runs = @import("runs.zig");
 const written = @import("written.zig");
+const read = @import("read.zig");
+const write = @import("write.zig");
 const Layer = @import("Layer.zig");
 const Memory = @import("Memory.zig");
 const Region = @import("Region.zig");
@@ -127,7 +129,7 @@ fn mergeLayers(argument: *abi.Merge) c_int {
 
 fn writtenPages(argument: *abi.Written) c_int {
     const region = Region.find(&argument.region) orelse return failed(argument, .no_such_region);
-    const answer = written.list(region, argument.runs, argument.capacity, &argument.count);
+    const answer = written.list(region, argument.from, argument.runs, argument.capacity, &argument.count, &argument.next);
     if (answer != 0) return answer;
     return done(argument);
 }
@@ -143,6 +145,7 @@ fn removeRegion(argument: *abi.Remove) c_int {
     if (region.memory) |memory| {
         if (memory.isTaken()) return failed(argument, .region_in_use);
     }
+    if (region.isPinned()) return failed(argument, .region_in_use);
     region.unlist();
     if (region.memory) |memory| memory.drop(region);
     region.destroy();
@@ -163,7 +166,46 @@ fn forgetLayer(argument: *abi.Forget) c_int {
     return done(argument);
 }
 
+fn readPages(argument: *abi.Read) c_int {
+    kernel.lock.hold();
+    const region = Region.find(&argument.region) orelse {
+        kernel.lock.release();
+        return failed(argument, .no_such_region);
+    };
+    const taken: ?*Memory = if (region.memory) |memory| (if (memory.isTaken()) memory else null) else null;
+    if (taken) |memory| {
+        memory.pin();
+        kernel.lock.release();
+    }
+    defer if (taken) |memory| memory.unpin() else kernel.lock.release();
+    const answer = read.pages(region, argument.from / kernel.page_size, argument.size / kernel.page_size, argument.buffer, argument.zeros, argument.capacity, &argument.count);
+    if (answer != 0) return answer;
+    return done(argument);
+}
+
+fn writePages(argument: *abi.Write) c_int {
+    kernel.lock.hold();
+    const region = Region.find(&argument.region) orelse {
+        kernel.lock.release();
+        return failed(argument, .no_such_region);
+    };
+    if (region.memory) |memory| {
+        if (memory.isTaken()) {
+            kernel.lock.release();
+            return failed(argument, .region_in_use);
+        }
+    }
+    region.pin();
+    kernel.lock.release();
+    defer region.unpin();
+    const answer = write.pages(region, argument.from / kernel.page_size, argument.size / kernel.page_size, argument.buffer, &argument.written);
+    if (answer != 0) return answer;
+    return done(argument);
+}
+
 export fn virtax_control_ioctl(command: u32, argument: [*]u8) callconv(.c) c_int {
+    if (command == abi.control.read) return readPages(@ptrCast(@alignCast(argument)));
+    if (command == abi.control.write) return writePages(@ptrCast(@alignCast(argument)));
     kernel.lock.hold();
     defer kernel.lock.release();
     return switch (command) {

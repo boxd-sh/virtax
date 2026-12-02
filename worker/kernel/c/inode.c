@@ -3,6 +3,9 @@
 #include <linux/mount.h>
 #include <linux/pseudo_fs.h>
 
+#include <linux/mm.h>
+#include <linux/pagemap.h>
+
 #include "virtax.h"
 
 #define VIRTAX_MAGIC 0x76697274
@@ -24,6 +27,11 @@ void virtax_inode_free(struct inode *inode)
 void virtax_zap(struct inode *inode, u64 first, u64 count)
 {
 	unmap_mapping_range(inode->i_mapping, (loff_t)first << PAGE_SHIFT, (loff_t)count << PAGE_SHIFT, 1);
+}
+
+void virtax_protect(struct inode *inode, u64 first, u64 count)
+{
+	wp_shared_mapping_range(inode->i_mapping, first, count);
 }
 
 static int virtax_init_fs_context(struct fs_context *context)

@@ -15,8 +15,18 @@ pub trait Cluster: Send + Sync + 'static {
     fn node(&self) -> &NodeName;
 
     /// The cluster as this worker sees it: shared, made once for each change
-    /// and given to everything that looks.
+    /// and given to everything that looks. The places of the pool this
+    /// worker granted or gave back are in it once the cluster agrees them:
+    /// what needs them before that has [`Cluster::granted_to`].
     fn state(&self) -> Arc<State>;
+
+    /// The places of the pool this worker granted to `layer` that the
+    /// agreed state does not hold yet: what an answer to the storage server
+    /// adds to [`Cluster::state`], so that it never misses a place of a layer
+    /// whose only trace is a grant still on its way.
+    fn granted_to(&self, _layer: &AnyLayer) -> Vec<crate::state::Placed> {
+        Vec::new()
+    }
 
     /// The state as the cluster has agreed it, without this node's own
     /// reports that are still on their way. What another program is told

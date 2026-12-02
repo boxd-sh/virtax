@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package virtax.worker;
 
+import "virtax/vmm/vmm.proto";
+
 service Workers {
   rpc Expect(ExpectRequest) returns (ExpectAnswer);
   rpc Bring(Coming) returns (BringAnswer);
@@ -13,11 +15,21 @@ service Workers {
   // The last of a moving machine, sent while it is held still: its state and
   // the pages it wrote since the last round.
   rpc Last(stream LastChunk) returns (LastReady);
+  // The cluster agreed that a moving machine is on this worker: it runs now,
+  // without waiting for this worker's view of the cluster to show it.
+  rpc Run(RunRequest) returns (RunAnswer);
+  // How far a moving machine's disk is in the pool, as the worker it runs on
+  // pushed it, so that this worker follows the disk's live layer ahead.
+  rpc Pushed(PushedRequest) returns (PushedAnswer);
 }
 
 message ExpectRequest {
   string machine = 1;
   string from = 2;
+  // How the machine is built where it runs now, as its vmm there says: what
+  // the vmm kept for it here is prepared as. Without it the machine is taken
+  // and started at the carry-on, as before.
+  virtax.vmm.AsBuilt built = 3;
 }
 
 message ExpectAnswer {
@@ -95,6 +107,10 @@ message PageChunk {
   bytes data = 4;
   // Instead of data: this many bytes from `at` are all zeros, and only named.
   uint64 zeros = 5;
+  // In the first chunk of round 0 only: the source's frozen layers whose pages
+  // round 0 sends, one per region of the machine's memory, joined by commas,
+  // which the pages kept on the worker the machine moves to stand for.
+  string over = 6;
 }
 
 message PagesHeld {
@@ -119,4 +135,27 @@ message LastReady {
   // How long the worker took from the first chunk to having the machine ready
   // to run, in microseconds.
   uint64 ready_us = 2;
+}
+
+message RunRequest {
+  string machine = 1;
+  // The position of the agreed change in the cluster's log.
+  uint64 at = 2;
+}
+
+message RunAnswer {
+  string machine = 1;
+  // From the call to the machine running, in microseconds.
+  uint64 ran_us = 2;
+}
+
+message PushedRequest {
+  string machine = 1;
+  string volume = 2;
+  // The end of the disk's live layer log that is in the pool.
+  uint64 through = 3;
+}
+
+message PushedAnswer {
+  string volume = 1;
 }

@@ -1,4 +1,4 @@
-import type { Bytes, Cancel, Described, DiskId, Duplex, Json, MachineId, Matching, NetworkId, NodeName, PortId, HostId, Ref, Seconds, ServiceName } from "../common.js";
+import type { Bytes, Cancel, Described, DiskId, Duplex, Json, MachineId, Matching, NetworkId, NodeName, Ref, Seconds, ServiceName } from "../common.js";
 import type { Egress, Rule } from "../network.js";
 import type { Point } from "../point.js";
 import type { SecretRef } from "../secret.js";
@@ -210,21 +210,15 @@ function pause(ms: number, signal: AbortSignal | undefined): Promise<boolean> {
   });
 }
 
-export interface Around {
-  disks: Map<string, number>;
-  public: Map<string, ({ port: PortId } | { host: HostId })[]>;
-}
-
-export function machineOut(wire: W, around: Around): Machine {
+export function machineOut(wire: W): Machine {
   const shape = shapeOut(wire["shape"]);
   const id = outward("machine", wire["id"]);
   const devices: DeviceState[] = shape.devices.map((device): DeviceState => {
     if (device.kind === "block") {
-      const state: { kind: "block"; name: string; disk: DiskId; size: Bytes; boot: boolean; mountAt?: string } = {
+      const state: { kind: "block"; name: string; disk: DiskId; boot: boolean; mountAt?: string } = {
         kind: "block",
         name: device.name,
         disk: device.disk,
-        size: around.disks.get(device.disk) ?? 0,
         boot: device.name === "boot",
       };
       if (device.mountAt !== undefined) state.mountAt = device.mountAt;
@@ -239,7 +233,6 @@ export function machineOut(wire: W, around: Around): Machine {
       mac: ip === "" ? "" : mac(ip),
       egress: device.egress ?? true,
       names: device.names ?? [],
-      public: around.public.get(`${id}/${device.name}`) ?? [],
     };
   });
   const common = {
@@ -311,51 +304,8 @@ export class Machines$ implements Machines {
     this.fs = new Files(wire);
   }
 
-  async around(machines: W[]): Promise<Around> {
-    const disks = new Map<string, number>();
-    const wanted = new Set<string>();
-    for (const machine of machines) {
-      for (const device of machine["shape"]?.["devices"] ?? []) if (device["block"]) wanted.add(device["block"]["disk"]);
-    }
-    const sizes = async (): Promise<void> => {
-      if (wanted.size === 0) return;
-      if (machines.length === 1) {
-        const found = await Promise.all([...wanted].map((disk) => this.wire.unary("Disk", "Get", { disk }).catch(() => undefined)));
-        for (const disk of found) if (disk) disks.set(outward("disk", disk["id"]), disk["size"]);
-        return;
-      }
-      for (const disk of (await this.wire.unary("Disk", "List", {}))["disks"] ?? []) disks.set(outward("disk", disk["id"]), disk["size"]);
-    };
-    const publics = new Map<string, ({ port: PortId } | { host: HostId })[]>();
-    const add = (key: string, entry: { port: PortId } | { host: HostId }) => publics.set(key, [...(publics.get(key) ?? []), entry]);
-    const one = machines.length === 1 ? { machine: machines[0]!["id"] } : {};
-    const [, ports, hosts] = await Promise.all([
-      sizes(),
-      this.wire.unary("Port", "List", one).catch(() => ({ ports: [] })),
-      this.wire.unary("Host", "List", one).catch(() => ({ hosts: [] })),
-    ]);
-    for (const port of ports["ports"] ?? []) {
-      if (port["to"]) add(`${outward("machine", port["to"]["machine"])}/${port["to"]["net"]}`, { port: outward("port", port["id"]) });
-    }
-    const firstNet = new Map<string, string>();
-    for (const machine of machines) {
-      const net = (machine["shape"]?.["devices"] ?? []).find((device: W) => device["net"]);
-      if (net) firstNet.set(machine["id"], net["net"]["name"]);
-    }
-    for (const host of hosts["hosts"] ?? []) {
-      const net = host["to"] && firstNet.get(host["to"]["machine"]);
-      if (net) add(`${outward("machine", host["to"]["machine"])}/${net}`, { host: outward("host", host["id"]) });
-    }
-    return { disks, public: publics };
-  }
-
-  async out(wire: W): Promise<Machine> {
-    return machineOut(wire, await this.around([wire]));
-  }
-
-  async outAll(wires: W[]): Promise<Machine[]> {
-    const around = await this.around(wires);
-    return wires.map((wire) => machineOut(wire, around));
+  out(wire: W): Machine {
+    return machineOut(wire);
   }
 
   create(options: any): Promise<any>;
@@ -398,7 +348,7 @@ export class Machines$ implements Machines {
     if (options.kind !== undefined) request["kind"] = enumValue(options.kind, "kind");
     if (options.network !== undefined) request["network"] = inward("network", options.network);
     if (options.disk !== undefined) request["disk"] = inward("disk", options.disk);
-    return this.outAll((await this.wire.unary("Machine", "List", request))["machines"] ?? []);
+    return ((await this.wire.unary("Machine", "List", request))["machines"] ?? []).map(machineOut);
   }
 
   update = async (machine: Ref<Machine>, as: Described): Promise<Machine> =>

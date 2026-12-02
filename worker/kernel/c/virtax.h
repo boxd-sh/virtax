@@ -27,6 +27,13 @@ void virtax_host_forget(void);
 
 u64 virtax_held_pages(void);
 void virtax_away_free_slot(u64 slot);
+int virtax_page_to_user(u64 to, struct page *page);
+int virtax_page_from_user(struct page *page, u64 from);
+int virtax_store_set(struct xarray *store, u64 index, struct page *page);
+struct page *virtax_zero_page(void);
+struct page *virtax_store_unzero(struct xarray *store, u64 index, struct page *page);
+bool virtax_page_is_zero(struct page *page);
+void virtax_resched(void);
 int virtax_away_read(u64 slot, struct page *into);
 u64 virtax_away_work(void);
 u64 virtax_away_now(void);

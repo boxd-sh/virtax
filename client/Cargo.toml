@@ -19,7 +19,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 tonic = { workspace = true, features = ["tls-ring", "tls-native-roots"] }
 tracing.workspace = true
-virtax-cluster.workspace = true
+virtax-cluster-proto.workspace = true
 virtax-control-api.workspace = true
 
 [build-dependencies]

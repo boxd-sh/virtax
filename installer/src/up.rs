@@ -12,11 +12,44 @@ use crate::state::ClusterState;
 const INSTALL_NODE_SCRIPT: &str = include_str!("../node/install-node.sh");
 
 #[derive(Debug, Deserialize)]
-struct ReleaseManifest {
-    version: String,
-    kernel_release: String,
+pub(crate) struct ReleaseManifest {
+    pub(crate) version: String,
+    /// The one kernel a release from before `kernel_releases` was built for.
+    #[serde(default)]
+    kernel_release: Option<String>,
+    #[serde(default)]
+    kernel_releases: Vec<String>,
     #[allow(dead_code)]
     guest_library: String,
+}
+
+impl ReleaseManifest {
+    /// The kernels this release carries the host module for.
+    pub(crate) fn kernels(&self) -> Vec<String> {
+        if self.kernel_releases.is_empty() {
+            self.kernel_release.iter().cloned().collect()
+        } else {
+            self.kernel_releases.clone()
+        }
+    }
+}
+
+/// The worker's check that the running kernel is one this release carries the host module for.
+pub(crate) fn kernel_check(version: &str, kernels: &[String]) -> String {
+    let allowed = kernels
+        .iter()
+        .map(|kernel| shell_quote(kernel))
+        .collect::<Vec<_>>()
+        .join("|");
+    let named = kernels.join(", ");
+    let refusal = shell_quote(&format!(
+        "and release {version} has the host module only for kernels {named}"
+    ));
+    format!(
+        r#"running=$(uname -r)
+case "$running" in {allowed}) ;; *) echo "this host runs kernel $running, "{refusal} >&2; exit 1 ;; esac
+"#
+    )
 }
 
 pub async fn run(cluster_path: &Path, state_dir: Option<&Path>, dry_run: bool) -> Result<()> {
@@ -38,8 +71,9 @@ pub async fn run(cluster_path: &Path, state_dir: Option<&Path>, dry_run: bool) -
     let base_url = spec.release.url.trim_end_matches('/');
     let manifest = fetch_manifest(base_url, &spec.release.version).await?;
     println!(
-        "virtax-install: target release {} (pinned worker kernel {})",
-        manifest.version, manifest.kernel_release
+        "virtax-install: target release {} (worker kernels {})",
+        manifest.version,
+        manifest.kernels().join(", ")
     );
 
     preflight(&spec, &manifest).await?;
@@ -132,8 +166,8 @@ async fn preflight(spec: &ClusterSpec, manifest: &ReleaseManifest) -> Result<()>
     for node in &spec.worker {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let kernel = manifest.kernel_release.clone();
-        checks.spawn(async move { preflight_host(&name, &target, Some(&kernel)).await });
+        let check = kernel_check(&manifest.version, &manifest.kernels());
+        checks.spawn(async move { preflight_host(&name, &target, Some(&check)).await });
     }
     for node in &spec.ingress {
         let name = node.name.clone();
@@ -141,10 +175,26 @@ async fn preflight(spec: &ClusterSpec, manifest: &ReleaseManifest) -> Result<()>
         checks.spawn(async move { preflight_host(&name, &target, None).await });
     }
 
+    // Every node is checked before any is changed, and every failure is named, not only the first.
+    let mut failed = Vec::new();
     while let Some(joined) = checks.join_next().await {
-        joined.context("preflight task panicked")??;
+        if let Err(error) = joined.context("preflight task panicked")? {
+            failed.push(format!("{error:#}"));
+        }
     }
-    Ok(())
+    preflight_refusal(failed)
+}
+
+/// One refusal naming every node the preflight found wrong, or none.
+pub(crate) fn preflight_refusal(mut failed: Vec<String>) -> Result<()> {
+    if failed.is_empty() {
+        return Ok(());
+    }
+    failed.sort();
+    bail!(
+        "preflight refused the rollout before any node was changed:\n  {}",
+        failed.join("\n  ")
+    )
 }
 
 async fn preflight_host(name: &str, target: &str, worker_kernel: Option<&str>) -> Result<()> {
@@ -159,14 +209,12 @@ command -v systemctl >/dev/null 2>&1 || { echo "systemd (systemctl) is required"
 "#,
     );
 
-    if let Some(expected_kernel) = worker_kernel {
-        let quoted_kernel = shell_quote(expected_kernel);
-        script.push_str(&format!(
-            r#"[ -e /dev/kvm ] || {{ echo "/dev/kvm is missing on worker host" >&2; exit 1; }}
-running=$(uname -r)
-[ "$running" = {quoted_kernel} ] || {{ echo "kernel mismatch: host runs $running, release virtax_host.ko requires {expected_kernel}" >&2; exit 1; }}
-"#
-        ));
+    if let Some(kernel_check) = worker_kernel {
+        script.push_str(
+            r#"[ -e /dev/kvm ] || { echo "/dev/kvm is missing on worker host" >&2; exit 1; }
+"#,
+        );
+        script.push_str(kernel_check);
     }
 
     ssh::run_stdin(target, "sh -s", script.as_bytes())

@@ -42,6 +42,9 @@ impl Default for Record {
     }
 }
 
+#[path = "server/attach_again.rs"]
+mod attach_again;
+
 #[derive(Clone, Default)]
 struct FakeCluster(Arc<Mutex<Record>>);
 

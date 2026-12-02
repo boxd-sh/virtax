@@ -2,11 +2,13 @@ import type { Client, OciMachine } from "@virtax/sdk";
 
 export async function lookInside(client: Client, machine: OciMachine): Promise<void> {
   const main = await client.machine.net(machine, "main");
-  console.log(`${machine.name} is ${main.ip} (${main.mac}) on ${main.network}`, main.public);
+  console.log(`${machine.name} is ${main.ip} (${main.mac}) on ${main.network}`);
+  console.log("public ports", await client.port.list({ machine: machine.id }));
+  console.log("hosts", await client.host.list({ machine: machine.id }));
 
   for (const device of (await client.machine.get(machine.id)).devices) {
     if (device.kind === "net") console.log(device.name, device.ip, device.traffic);
-    else console.log(device.name, device.disk, device.size, device.io);
+    else console.log(device.name, device.disk, (await client.disk.get(device.disk)).size, device.io);
   }
 
   const { code, output } = await client.machine.exec(machine, ["uname", "-a"], { timeout: 10 });

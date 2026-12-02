@@ -1059,7 +1059,7 @@ mod tests {
     use std::collections::HashMap;
 
     use serde_json::json;
-    use virtax_cluster::proto as cluster;
+    use virtax_cluster_proto as cluster;
     use virtax_control_api as api;
     use virtax_machine::proto as machine;
 

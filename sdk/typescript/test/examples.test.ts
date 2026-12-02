@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { connect, failed, GiB, VirtaxError, type Client, type Network, type OciMachine, type OciPoint } from "@virtax/sdk";
+import { connect, failed, GiB, VirtaxError, type Client, type DiskId, type Network, type OciMachine, type OciPoint } from "@virtax/sdk";
 import { control, type Control } from "../src/testing/control.js";
 import { program, tool } from "../examples/access.js";
 import { windows } from "../examples/efi.js";
@@ -74,7 +74,9 @@ test("fresh-machine: a network, a disk, secrets and two machines from images", a
   const inner = machine.devices.find((device) => device.name === "inner");
   expect(inner).toMatchObject({ kind: "net", ip: "10.232.4.98", mac: "02:00:0a:e8:04:62", egress: false });
   expect(machine.devices.find((device) => device.name === "boot")).toMatchObject({ kind: "block", boot: true });
-  expect(machine.devices.find((device) => device.name === "data")).toMatchObject({ kind: "block", size: GiB(100), mountAt: "/data" });
+  const data = machine.devices.find((device) => device.name === "data");
+  expect(data).toMatchObject({ kind: "block", mountAt: "/data" });
+  expect((await client.disk.get((data as { disk: DiskId }).disk)).size).toBe(GiB(100));
 });
 
 test("access: a program with a key, and a tool that pairs and makes a key", async () => {
@@ -142,7 +144,7 @@ test("ingress: ranges, the four ways to a public port, cutting over, a custom do
   await cutOver(client, port!, forked);
   await onlyTheOffice(client, port!);
   expect(await client.port.get(port!.id)).toMatchObject({ to: { machine: forked.id, net: "main", port: 5432 }, from: ["192.0.2.0/24"] });
-  expect((await client.machine.net(forked, "main")).public).toEqual([{ port: port!.id }]);
+  expect((await client.port.list({ machine: forked.id })).map((one) => one.id)).toEqual([port!.id]);
   await quietly(() => customDomain(client, machine));
   expect(await client.host.list({ machine: machine.id })).toHaveLength(2);
   await quietly(() => website(client, machine, "www.example.org", { issuer: "letsencrypt-http" }));

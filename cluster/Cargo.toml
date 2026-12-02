@@ -24,6 +24,7 @@ toml.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
 virtax-machine.workspace = true
+virtax-cluster-proto.workspace = true
 tracing.workspace = true
 opentelemetry = { workspace = true, optional = true }
 virtax-program = { workspace = true, features = ["config"] }
@@ -36,9 +37,7 @@ tokio-util.workspace = true
 virtax-program = { workspace = true, features = ["testing"] }
 
 [build-dependencies]
-protox.workspace = true
 sha2.workspace = true
-tonic-prost-build.workspace = true
 
 [features]
 telemetry = ["dep:opentelemetry", "virtax-program/otel"]

@@ -110,9 +110,14 @@ static ACCOUNTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn account(api: &Api, issuer: &Acme) -> Result<Account, String> {
     let _one_at_a_time = ACCOUNTS.lock().await;
-    let kept = api.state().accounts.into_iter().find(|account| {
-        account.issuer == issuer.name.as_str() && account.directory == issuer.directory
-    });
+    let kept = api
+        .state()
+        .accounts
+        .iter()
+        .find(|account| {
+            account.issuer == issuer.name.as_str() && account.directory == issuer.directory
+        })
+        .cloned();
     if let Some(kept) = kept {
         let plain = api
             .open(&kept.credentials)

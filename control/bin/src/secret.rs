@@ -63,7 +63,8 @@ impl Service for Api {
         let store = request.into_inner().store;
         self.state()
             .stores
-            .into_iter()
+            .iter()
+            .cloned()
             .filter_map(|kept| kept.store)
             .find(|kept| kept.id == store)
             .map(Response::new)
@@ -78,7 +79,8 @@ impl Service for Api {
         let stores = self
             .state()
             .stores
-            .into_iter()
+            .iter()
+            .cloned()
             .filter_map(|kept| kept.store)
             .filter(|store| matches(store, matching.as_ref()))
             .collect();

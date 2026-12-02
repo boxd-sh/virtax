@@ -109,7 +109,8 @@ impl Api {
     fn key(&self, person: &str, id: &str) -> Result<ApiKey, Status> {
         self.state()
             .keys
-            .into_iter()
+            .iter()
+            .cloned()
             .filter_map(|kept| kept.key)
             .find(|key| key.id == id && key.of == person)
             .ok_or_else(|| no_such_key(id))
@@ -229,7 +230,7 @@ impl Service for Api {
         let pairing = self
             .state()
             .pairings
-            .into_iter()
+            .iter()
             .find(|pairing| {
                 pairing.code == code
                     && pairing.approved.is_none()
@@ -237,6 +238,7 @@ impl Service for Api {
                         (until.seconds, until.nanos) > (now.seconds, now.nanos)
                     })
             })
+            .cloned()
             .ok_or_else(no_such_pairing)?;
         Ok(Response::new(PairingAnswer {
             what: pairing.what,
@@ -382,7 +384,8 @@ impl Service for Api {
         let keys = self
             .state()
             .keys
-            .into_iter()
+            .iter()
+            .cloned()
             .filter_map(|kept| kept.key)
             .filter(|key| key.of == caller.person)
             .filter(|key| matches(key, matching.as_ref()))

@@ -5,6 +5,7 @@ import type { Point } from "../src/api/types/model";
 import type { Event } from "../src/api/types/control";
 import { about, matches } from "../src/console/about";
 import { EventWords, stress } from "../src/console/cluster/event";
+import { machineFrom, pointActions, startsMachines } from "../src/console/points/actions";
 import { stillComing } from "../src/console/points/sheet";
 
 const base = { at: 1, time: "2026-12-02T05:10:00Z" };
@@ -35,6 +36,17 @@ describe("a point that can never become ready", () => {
     expect(stillComing(point)).toBe(true);
     expect(stillComing({ ...point, ready: true })).toBe(false);
     expect(stillComing({ ...point, failed: "its machine stopped before all of the point was kept" })).toBe(false);
+  });
+
+  test("neither its sheet, its menu nor its row in the machine's points offers a machine from it", () => {
+    const lost = { ...point, failed: "its machine stopped before all of the point was kept" };
+    const offers = (one: Point) => pointActions(one, () => {}).some((action) => action !== "line" && action.label === "New machine from this point");
+    expect(startsMachines(point)).toBe(true);
+    expect(offers(point)).toBe(true);
+    expect(startsMachines(lost)).toBe(false);
+    expect(offers(lost)).toBe(false);
+    expect(machineFrom(point).map((action) => action.label)).toEqual(["New machine from this point"]);
+    expect(machineFrom(lost)).toEqual([]);
   });
 });
 

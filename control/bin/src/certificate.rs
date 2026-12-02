@@ -132,7 +132,8 @@ impl Service for Api {
         let request = request.into_inner();
         self.state()
             .certificates
-            .into_iter()
+            .iter()
+            .cloned()
             .filter_map(|kept| kept.certificate)
             .find(|certificate| certificate.id == request.certificate)
             .map(Response::new)
@@ -153,7 +154,7 @@ impl Service for Api {
             certificates: self
                 .state()
                 .certificates
-                .into_iter()
+                .iter().cloned()
                 .filter_map(|kept| kept.certificate)
                 .filter(|certificate| {
                     request.issuer.as_ref().is_none_or(|issuer| {

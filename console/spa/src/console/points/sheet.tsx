@@ -19,7 +19,7 @@ import { Describe } from "../describe";
 import { PointMark } from "../marks";
 import { close, go } from "../places";
 import { called, shortened } from "../words";
-import { pointActions } from "./actions";
+import { pointActions, startsMachines } from "./actions";
 
 type Frozen = { name: BlockName; disk: DiskId; mountAt?: string };
 
@@ -95,9 +95,11 @@ export function PointSheet({ id }: { id: PointId }) {
       actions={
         shown && (
           <>
-            <Button emphasis="primary" does={() => go({ at: "machines", open: { new: { point: id } } })}>
-              New machine from this point
-            </Button>
+            {startsMachines(shown) && (
+              <Button emphasis="primary" does={() => go({ at: "machines", open: { new: { point: id } } })}>
+                New machine from this point
+              </Button>
+            )}
             <ActionMenu actions={pointActions(shown, () => setDescribing(true))} />
           </>
         )

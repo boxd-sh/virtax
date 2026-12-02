@@ -21,14 +21,15 @@ export VIRTAX_KERNEL_HEADERS=$tree/linux
 test=$(cargo test --package virtax-host-module --test memory --no-run --message-format=json |
     grep -o '"executable":"[^"]*/memory-[^"]*"' | cut -d'"' -f4)
 release=$(cat "$tree/linux/include/config/kernel.release")
-module=""
-for built in $(ls -t target/debug/build/virtax-host-module/*/out/module/virtax_host.ko); do
+module=${VIRTAX_TRY_MODULE:-}
+for built in $(test -n "$module" || ls -t target/debug/build/virtax-host-module/*/out/module/virtax_host.ko); do
     if [ "$(modinfo -F vermagic "$built" | cut -d' ' -f1)" = "$release" ]; then
         module=$built
         break
     fi
 done
 test -n "$module" || { echo "no module was built for $release" >&2; exit 1; }
+[ "$(modinfo -F vermagic "$module" | cut -d' ' -f1)" = "$release" ] || { echo "$module was not built for $release" >&2; exit 1; }
 
 initramfs=$(mktemp -d)
 trap 'rm -rf "$initramfs"' EXIT

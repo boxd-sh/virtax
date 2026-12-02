@@ -1,0 +1,52 @@
+#!/bin/bash
+set -euo pipefail
+
+# Runs the host module's memory suite in a VM booted from a stock Ubuntu
+# kernel, the way in-vm runs it on boxd's own tree: the kernel image and its
+# headers come from Ubuntu's archive as packages, are unpacked (not
+# installed), and are laid out as in-vm expects. The stock kernel builds in
+# what the VM needs (virtio-blk, ext4, the serial console), so no modules are
+# taken. Needs an Ubuntu machine whose apt sources carry the series.
+# Takes a series (6.17, 7.0: its newest generic kernel in the archive) or an
+# exact release (6.17.0-42-generic).
+given=${1:-6.17}
+case "$given" in
+*-generic) release=$given ;;
+[0-9]*.[0-9]*)
+    release=$(apt-cache search --names-only "^linux-image-unsigned-$given\.0-[0-9]+-generic\$" |
+        sed -n 's/^linux-image-unsigned-\([^ ]*\) .*/\1/p' | sort -V | tail -n 1)
+    test -n "$release" || { echo "the archive has no generic kernel of the $given series" >&2; exit 1; }
+    ;;
+*)
+    echo "usage: $(basename "$0") [SERIES such as 6.17 | RELEASE such as 6.17.0-42-generic]" >&2
+    exit 2
+    ;;
+esac
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
+version=${release%-generic}
+tree=$cache/stock/$release
+
+if [ ! -f "$tree/vmlinuz" ]; then
+    rm -rf "$tree"
+    mkdir -p "$tree/debs" "$tree/root"
+    (
+        cd "$tree/debs"
+        apt-get download "linux-image-unsigned-$release" "linux-headers-$release"
+        common=$(apt-cache depends "linux-headers-$release" | sed -n 's/^ *Depends: \(linux-.*-headers-.*\)$/\1/p' | head -n 1)
+        test -n "$common" || { echo "the headers of $release name no common headers package" >&2; exit 1; }
+        apt-get download "$common"
+    )
+    for package in "$tree"/debs/*.deb; do
+        dpkg-deb -x "$package" "$tree/root"
+    done
+    ln -s "root/usr/src/linux-headers-$release" "$tree/linux"
+    ln -s "root/boot/vmlinuz-$release" "$tree/vmlinuz"
+fi
+test "$(cat "$tree/linux/include/config/kernel.release")" = "$release" || {
+    echo "the headers unpacked in $tree are not those of $release" >&2
+    exit 1
+}
+echo "virtax-try: the module's memory suite on stock $release (Ubuntu $version)"
+exec "$here/in-vm" "$tree"

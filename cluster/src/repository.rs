@@ -15,12 +15,34 @@ pub struct Repository {
     shared: Option<Arc<Shared>>,
     overrides: Mutex<Overrides>,
     merged: Mutex<Option<Merged>>,
+    light: Mutex<Option<Merged>>,
 }
 
 #[derive(Default)]
 struct Overrides {
     changes: Vec<Change>,
     generation: u64,
+    /// Moves only with a change that is not of the pool: see
+    /// [`Repository::merged_light`].
+    light_generation: u64,
+}
+
+/// Whether `change` is one of the pool's: a place granted or given back.
+/// Those come by the thousand under load, and nothing that reads the light
+/// view needs this node's own that are not agreed yet.
+fn of_the_pool(change: &Change) -> bool {
+    matches!(
+        &change.change,
+        Some(crate::proto::change::Change::Reported(
+            crate::proto::Reported {
+                reported: Some(
+                    crate::proto::reported::Reported::Granted(_)
+                        | crate::proto::reported::Reported::GivenBack(_)
+                ),
+                ..
+            }
+        ))
+    )
 }
 
 /// The agreed state with this node's own changes on top, as last made, and
@@ -37,23 +59,48 @@ impl Repository {
             shared,
             overrides: Mutex::new(Overrides::default()),
             merged: Mutex::new(None),
+            light: Mutex::new(None),
         }
     }
 
     pub fn register(&self, change: Change) {
         if let Ok(mut overrides) = self.overrides.lock() {
+            if !of_the_pool(&change) {
+                overrides.light_generation += 1;
+            }
             overrides.changes.push(change);
             overrides.generation += 1;
         }
     }
 
     pub fn forget(&self, change: &Change) {
-        if let Ok(mut overrides) = self.overrides.lock() {
-            let before = overrides.changes.len();
-            overrides.changes.retain(|registered| registered != change);
-            if overrides.changes.len() != before {
-                overrides.generation += 1;
+        if let Ok(mut overrides) = self.overrides.lock()
+            && let Some(at) = overrides
+                .changes
+                .iter()
+                .position(|registered| registered == change)
+        {
+            overrides.changes.remove(at);
+            overrides.generation += 1;
+            if !of_the_pool(change) {
+                overrides.light_generation += 1;
             }
+        }
+    }
+
+    /// How many of this node's own changes are on their way.
+    pub fn pending(&self) -> usize {
+        self.overrides
+            .lock()
+            .map_or(0, |overrides| overrides.changes.len())
+    }
+
+    /// Waits until this node's copy of the state has stopped and is kept, for
+    /// at most `patience`; at once on a node that keeps no copy.
+    pub async fn stopped(&self, patience: std::time::Duration) -> bool {
+        match &self.shared {
+            Some(shared) => shared.stopped(patience).await,
+            None => true,
         }
     }
 
@@ -101,6 +148,48 @@ impl Repository {
             false => Arc::new(merge(|| changes, || Arc::clone(&agreed))),
         };
         *merged = Some(Merged {
+            agreed,
+            generation,
+            state: Arc::clone(&state),
+        });
+        state
+    }
+
+    /// The agreed state with this node's own changes on top, except the
+    /// pool's that are not agreed yet: made once for each agreed state and
+    /// each change of this node's own that is not of the pool, so the places
+    /// it grants and gives back, however many, neither make it again nor are
+    /// replayed into it. What reads it sees those only once they are agreed.
+    pub fn merged_light(&self) -> Arc<State> {
+        let mut light = self
+            .light
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (generation, changes, agreed) = {
+            let overrides = self
+                .overrides
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (_, agreed) = self.agreed();
+            if let Some(made) = light.as_ref()
+                && Arc::ptr_eq(&made.agreed, &agreed)
+                && made.generation == overrides.light_generation
+            {
+                return Arc::clone(&made.state);
+            }
+            let changes: Vec<Change> = overrides
+                .changes
+                .iter()
+                .filter(|change| !of_the_pool(change))
+                .cloned()
+                .collect();
+            (overrides.light_generation, changes, agreed)
+        };
+        let state = match changes.is_empty() {
+            true => Arc::clone(&agreed),
+            false => Arc::new(merge(|| changes, || Arc::clone(&agreed))),
+        };
+        *light = Some(Merged {
             agreed,
             generation,
             state: Arc::clone(&state),
@@ -267,6 +356,163 @@ mod merged_tests {
             "the place is held, in one or the other: {:?} after {:?}",
             state.segments,
             after.segments
+        );
+    }
+}
+
+#[cfg(test)]
+mod light_tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::proto;
+    use crate::raft::Shared;
+
+    const SEGMENT: u64 = 64 << 20;
+
+    fn report(reported: proto::reported::Reported) -> Change {
+        Change {
+            change: Some(proto::change::Change::Reported(proto::Reported {
+                reported: Some(reported),
+                ..Default::default()
+            })),
+        }
+    }
+
+    fn granted(at: u64) -> Change {
+        report(proto::reported::Reported::Granted(
+            proto::reported::Granted {
+                granted: Some(proto::Segment {
+                    on: "pool".into(),
+                    at,
+                    r#use: None,
+                }),
+                to: Some(proto::StoredLayerName {
+                    name: Some(proto::stored_layer_name::Name::Disk("lyr_live".into())),
+                }),
+                by: "worker-0".into(),
+                also: Vec::new(),
+            },
+        ))
+    }
+
+    fn given_back(at: u64) -> Change {
+        report(proto::reported::Reported::GivenBack(
+            proto::reported::GivenBack {
+                layer: Some(proto::StoredLayerName {
+                    name: Some(proto::stored_layer_name::Name::Disk("lyr_0".into())),
+                }),
+                segments: vec![proto::SegmentAt {
+                    on: "pool".into(),
+                    at,
+                }],
+                node: "worker-0".into(),
+            },
+        ))
+    }
+
+    fn transition(machine: &str) -> Change {
+        report(proto::reported::Reported::Transition(proto::Transition {
+            machine: machine.into(),
+            to: virtax_machine::proto::Phase::Running.into(),
+            on: "worker-0".into(),
+        }))
+    }
+
+    /// A cluster's state with `segments` places of the pool held.
+    fn holding(segments: u64) -> Repository {
+        let state = State {
+            segments: (0..segments)
+                .map(|index| proto::Segment {
+                    on: "pool".into(),
+                    at: index * SEGMENT,
+                    r#use: Some(proto::segment::Use::Held(proto::segment::Held {
+                        by: "worker-0".into(),
+                        layer: Some(proto::StoredLayerName {
+                            name: Some(proto::stored_layer_name::Name::Disk(format!(
+                                "lyr_{}",
+                                index % 500
+                            ))),
+                        }),
+                    })),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        Repository::new(Some(Arc::new(Shared::holding(state))))
+    }
+
+    #[test]
+    fn a_pending_grant_or_give_back_neither_makes_the_light_view_again_nor_is_in_it() {
+        let repository = holding(4);
+        let first = repository.merged_light();
+        repository.register(granted(100 * SEGMENT));
+        repository.register(given_back(0));
+        let light = repository.merged_light();
+        assert!(
+            Arc::ptr_eq(&first, &light),
+            "the light view is the one made before"
+        );
+        let merged = repository.merged();
+        let held = |state: &State, at: u64| {
+            state.segments.iter().any(|segment| {
+                segment.at == at && matches!(segment.r#use, Some(proto::segment::Use::Held(_)))
+            })
+        };
+        assert!(!held(&merged, 0), "the full view has the give-back");
+        assert!(
+            held(&light, 0),
+            "a give-back on its way keeps its place held in the light view until it is agreed"
+        );
+        assert!(
+            !held(&light, 100 * SEGMENT),
+            "a grant on its way is not in the light view"
+        );
+        repository.register(transition("mch_a"));
+        assert!(
+            !Arc::ptr_eq(&first, &repository.merged_light()),
+            "a change that is not of the pool makes it again"
+        );
+        repository.forget(&granted(100 * SEGMENT));
+        let after = repository.merged_light();
+        assert!(Arc::ptr_eq(&after, &repository.merged_light()));
+        repository.forget(&given_back(0));
+        assert!(
+            Arc::ptr_eq(&after, &repository.merged_light()),
+            "forgetting what is of the pool does not make it again"
+        );
+    }
+
+    fn build(repository: &Repository, round: usize) -> Duration {
+        repository.register(transition(&format!("mch_{round}")));
+        let started = Instant::now();
+        drop(repository.merged_light());
+        started.elapsed()
+    }
+
+    #[test]
+    fn the_light_view_costs_the_same_however_many_of_the_pool_s_reports_are_pending() {
+        const SEGMENTS: u64 = 22_000;
+        const PENDING: u64 = 5_000;
+        let repository = holding(SEGMENTS);
+        let quiet: Duration = (0..5)
+            .map(|round| build(&repository, round))
+            .min()
+            .unwrap_or_default();
+        for index in 0..PENDING {
+            repository.register(granted((SEGMENTS + index) * SEGMENT));
+        }
+        let busy: Duration = (5..10)
+            .map(|round| build(&repository, round))
+            .min()
+            .unwrap_or_default();
+        println!(
+            "virtax-try: the light view at {SEGMENTS} segments: {quiet:?} with no grant pending, {busy:?} with {PENDING}"
+        );
+        assert!(
+            busy < quiet * 3 + Duration::from_millis(5),
+            "{PENDING} pending grants made the light view cost {busy:?}, against {quiet:?} with none"
         );
     }
 }

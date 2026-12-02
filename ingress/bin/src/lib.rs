@@ -105,11 +105,13 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         virtax_cluster::proto::METHODS,
         metrics_only,
     );
-    virtax_program::serve_tcp(
+    let served = virtax_program::serve_tcp(
         Server::builder().add_service(replica_layer.layer(cluster.replica())),
         SocketAddr::new(own.listen, ports::REPLICA),
         stop,
     )
-    .await?;
+    .await;
+    cluster.stop().await;
+    served?;
     Ok(())
 }

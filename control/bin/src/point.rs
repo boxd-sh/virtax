@@ -27,8 +27,9 @@ impl Service for Api {
         let request = request.into_inner();
         self.state()
             .points
-            .into_iter()
+            .iter()
             .find(|point| point.id == request.point)
+            .cloned()
             .map(Response::new)
             .ok_or_else(|| no_such_point(&request.point))
     }
@@ -38,9 +39,10 @@ impl Service for Api {
         let points = self
             .state()
             .points
-            .into_iter()
-            .filter(|point| request.of.as_ref().is_none_or(|of| &point.of == of))
-            .filter(|point| matches(point, request.matching.as_ref()))
+            .iter()
+            .filter(|&point| request.of.as_ref().is_none_or(|of| &point.of == of))
+            .filter(|&point| matches(point, request.matching.as_ref()))
+            .cloned()
             .collect();
         Ok(Response::new(ListAnswer { points }))
     }

@@ -73,6 +73,10 @@ pub const store = struct {
     extern fn virtax_store_drop(of: *Store, index: u64, page: *Page) bool;
     extern fn virtax_store_next_page(of: *Store, index: *u64) bool;
     extern fn virtax_store_read(of: *Store, index: u64, bounce: *Page) ?*Page;
+    extern fn virtax_store_set(of: *Store, index: u64, page: *Page) c_int;
+    extern fn virtax_store_unzero(of: *Store, index: u64, page: *Page) ?*Page;
+    pub const set = virtax_store_set;
+    pub const unzero = virtax_store_unzero;
     pub const new = virtax_store_new;
     pub const free = virtax_store_free;
     pub const get = virtax_store_get;
@@ -94,6 +98,14 @@ pub const page = struct {
     extern fn virtax_page_new() ?*Page;
     extern fn virtax_page_copy(to: *Page, from: *Page) void;
     extern fn virtax_page_put(put: *Page) void;
+    extern fn virtax_page_to_user(to: u64, page: *Page) c_int;
+    extern fn virtax_page_from_user(page: *Page, from: u64) c_int;
+    pub const fromUser = virtax_page_from_user;
+    extern fn virtax_page_is_zero(page: *Page) bool;
+    extern fn virtax_resched() void;
+    pub const toUser = virtax_page_to_user;
+    pub const isZero = virtax_page_is_zero;
+    pub const resched = virtax_resched;
     extern fn virtax_page_get(held: *Page) void;
     extern fn virtax_page_mapped(which: *Page) bool;
     extern fn virtax_zero_page() *Page;
@@ -128,9 +140,11 @@ pub const inode = struct {
     extern fn virtax_inode_new() ?*Inode;
     extern fn virtax_inode_free(which: *Inode) void;
     extern fn virtax_zap(of: *Inode, first: u64, count: u64) void;
+    extern fn virtax_protect(of: *Inode, first: u64, count: u64) void;
     pub const new = virtax_inode_new;
     pub const free = virtax_inode_free;
     pub const zap = virtax_zap;
+    pub const protect = virtax_protect;
 };
 
 pub const away = struct {

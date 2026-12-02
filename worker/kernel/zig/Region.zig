@@ -17,6 +17,7 @@ writable: [*]u64,
 words: u64,
 table: *kernel.Buckets,
 memory: ?*Memory,
+pins: u32,
 at: u64,
 next: ?*Region,
 sibling: ?*Region,
@@ -65,6 +66,7 @@ pub fn create(under: []const *Layer, name: abi.Name, pages: u64) error{OutOfMemo
         .words = words,
         .table = table,
         .memory = null,
+        .pins = 0,
         .at = 0,
         .next = all,
         .sibling = null,
@@ -108,6 +110,24 @@ pub fn describe(region: *const Region, into: *abi.Region) void {
 
 pub fn zap(region: *const Region, first: u64, count: u64) void {
     if (region.memory) |memory| kernel.inode.zap(memory.inode, region.firstPage() + first, count);
+}
+
+/// Held while pages are laid into the region without the module's lock: a
+/// pinned region is not removed.
+pub fn pin(region: *Region) void {
+    _ = @atomicRmw(u32, &region.pins, .Add, 1, .acq_rel);
+}
+
+pub fn unpin(region: *Region) void {
+    _ = @atomicRmw(u32, &region.pins, .Sub, 1, .acq_rel);
+}
+
+pub fn isPinned(region: *Region) bool {
+    return @atomicLoad(u32, &region.pins, .acquire) != 0;
+}
+
+pub fn protect(region: *const Region, first: u64, count: u64) void {
+    if (region.memory) |memory| kernel.inode.protect(memory.inode, region.firstPage() + first, count);
 }
 
 pub fn markReleased(region: *Region, index: u64) void {

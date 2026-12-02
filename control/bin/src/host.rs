@@ -84,8 +84,9 @@ impl Service for Api {
         let request = request.into_inner();
         self.state()
             .hosts
-            .into_iter()
+            .iter()
             .find(|host| host.id == request.host)
+            .cloned()
             .map(Response::new)
             .ok_or_else(|| refused(&NoSuchHost { host: request.host }))
     }
@@ -96,19 +97,20 @@ impl Service for Api {
             hosts: self
                 .state()
                 .hosts
-                .into_iter()
-                .filter(|host| {
+                .iter()
+                .filter(|&host| {
                     request.machine.as_ref().is_none_or(|machine| {
                         host.to.as_ref().is_some_and(|to| to.machine == *machine)
                     })
                 })
-                .filter(|host| {
+                .filter(|&host| {
                     request
                         .certificate
                         .as_ref()
                         .is_none_or(|certificate| host.certificate.as_ref() == Some(certificate))
                 })
-                .filter(|host| matches(host, request.matching.as_ref()))
+                .filter(|host| matches(*host, request.matching.as_ref()))
+                .cloned()
                 .collect(),
         }))
     }

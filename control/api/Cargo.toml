@@ -11,7 +11,7 @@ prost-types.workspace = true
 thiserror.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
-virtax-cluster.workspace = true
+virtax-cluster-proto.workspace = true
 virtax-machine.workspace = true
 
 [build-dependencies]

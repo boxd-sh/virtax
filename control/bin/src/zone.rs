@@ -32,8 +32,9 @@ impl Service for Api {
         let request = request.into_inner();
         self.state()
             .zones
-            .into_iter()
+            .iter()
             .find(|zone| zone.id == request.zone)
+            .cloned()
             .map(Response::new)
             .ok_or_else(|| refused(&NoSuchZone { zone: request.zone }))
     }

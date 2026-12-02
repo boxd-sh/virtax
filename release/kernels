@@ -1,0 +1,5 @@
+# The Ubuntu kernel headers packages the host module is built for, one per line; each release carries
+# modules/<kernel release>/virtax_host.ko for every entry. Only kernels of 6.17 or newer: below that the module
+# refuses to load (worker/kernel/c/main.c), so release/build refuses the entry.
+linux-headers-6.17.0-42-generic
+linux-headers-7.0.0-44-generic

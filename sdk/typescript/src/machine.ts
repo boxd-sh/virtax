@@ -1,4 +1,4 @@
-import type { Bytes, Cancel, Described, DiskId, Duplex, HostId, Json, MachineId, Matching, NetworkId, NodeName, PortId, Ref, Seconds, ServiceName, Update } from "./common.js";
+import type { Bytes, Cancel, Described, DiskId, Duplex, Json, MachineId, Matching, NetworkId, NodeName, Ref, Seconds, ServiceName, Update } from "./common.js";
 import type { Disk } from "./disk.js";
 import type { EfiImage, EfiResume, OciImage, OciResume } from "./image.js";
 import type { Egress, Network } from "./network.js";
@@ -29,7 +29,6 @@ export interface BlockState {
   readonly kind: "block";
   readonly name: string;
   readonly disk: DiskId;
-  readonly size: Bytes;
   readonly boot: boolean;
   readonly mountAt?: string;
   readonly io?: { readonly read: Bytes; readonly written: Bytes };
@@ -43,7 +42,6 @@ export interface NetState {
   readonly mac: string;
   readonly egress: Egress;
   readonly names: readonly string[];
-  readonly public: readonly ({ port: PortId } | { host: HostId })[];
   readonly traffic?: { readonly received: Bytes; readonly sent: Bytes };
 }
 

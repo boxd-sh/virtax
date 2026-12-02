@@ -45,8 +45,9 @@ impl Service for Api {
         let request = request.into_inner();
         self.state()
             .ports
-            .into_iter()
+            .iter()
             .find(|port| port.id == request.port)
+            .cloned()
             .map(Response::new)
             .ok_or_else(|| refused(&NoSuchPort { port: request.port }))
     }
@@ -57,19 +58,20 @@ impl Service for Api {
             ports: self
                 .state()
                 .ports
-                .into_iter()
-                .filter(|port| {
+                .iter()
+                .filter(|&port| {
                     request
                         .range
                         .as_ref()
                         .is_none_or(|range| *range == port.range)
                 })
-                .filter(|port| {
+                .filter(|&port| {
                     request.machine.as_ref().is_none_or(|machine| {
                         port.to.as_ref().is_some_and(|to| to.machine == *machine)
                     })
                 })
-                .filter(|port| matches(port, request.matching.as_ref()))
+                .filter(|port| matches(*port, request.matching.as_ref()))
+                .cloned()
                 .collect(),
         }))
     }

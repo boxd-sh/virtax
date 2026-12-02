@@ -10,7 +10,7 @@ import { Behind, useKept } from "../current";
 import { about } from "../about";
 import { PointMark } from "../marks";
 import { go } from "../places";
-import { forEachPoint } from "../points/actions";
+import { forEachPoint, machineFrom } from "../points/actions";
 import { called } from "../words";
 import { doing } from "./actions";
 
@@ -48,7 +48,7 @@ export function MachinePoints({ machine }: { machine: Placed }) {
         sort={setOrder}
         columns={columns}
         open={(point) => go({ at: "points", open: point.id })}
-        actions={(point) => [{ label: "New machine from this point", does: async () => go({ at: "machines", open: { new: { point: point.id } } }) }]}
+        actions={machineFrom}
         each={forEachPoint}
         selected={selected}
         select={setSelected}

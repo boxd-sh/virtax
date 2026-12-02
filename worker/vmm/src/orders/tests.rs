@@ -298,3 +298,71 @@ async fn what_a_machine_gained_is_seen_under_a_new_name_and_carries_on() {
         .expect("the gained assets open");
     assert!(opened.image.bytes() > 0);
 }
+
+fn shape() -> Shape {
+    Shape {
+        size: 1 << 30,
+        queues: 2,
+        room: Room {
+            cpus: 4,
+            memory: 2 << 30,
+        },
+        present: vec![true, true, false, true],
+        reporting: true,
+        blocks: vec![("data".into(), 2), ("root".into(), 1)],
+    }
+}
+
+#[test]
+fn a_machine_s_shape_comes_back_as_it_was_built() {
+    let built = as_built(&shape());
+    assert_eq!(built.present, vec![0, 1, 3]);
+    assert_eq!(shape_of(&built).expect("a shape"), shape());
+}
+
+#[test]
+fn a_shape_without_processors_or_queues_is_refused() {
+    let mut built = as_built(&shape());
+    built.room_cpus = 0;
+    assert_eq!(
+        shape_of(&built).err().map(|status| status.code()),
+        Some(tonic::Code::InvalidArgument)
+    );
+    let mut built = as_built(&shape());
+    built.blocks[0].queues = 0;
+    assert_eq!(
+        shape_of(&built).err().map(|status| status.code()),
+        Some(tonic::Code::InvalidArgument)
+    );
+}
+
+#[tokio::test]
+async fn a_machine_taken_but_not_prepared_is_not_restored_nor_throttled() {
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let orders = orders_in(cache.path());
+    orders
+        .take(Request::new(taking(&two.second, None, None)))
+        .await
+        .expect("the machine is taken");
+    let restored = orders
+        .restore(Request::new(proto::RestoreRequest {
+            state: Vec::new(),
+            paused: None,
+        }))
+        .await
+        .expect_err("nothing is prepared");
+    assert_eq!(restored.code(), tonic::Code::FailedPrecondition);
+    let throttled = orders
+        .throttle(Request::new(proto::ThrottleRequest { share: 0.5 }))
+        .await
+        .expect_err("a machine that does not run is not throttled");
+    assert_eq!(throttled.code(), tonic::Code::FailedPrecondition);
+    for share in [0.0, -1.0, 1.5, f64::NAN] {
+        let refused = orders
+            .throttle(Request::new(proto::ThrottleRequest { share }))
+            .await
+            .expect_err("a share out of range is refused");
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{share}");
+    }
+}

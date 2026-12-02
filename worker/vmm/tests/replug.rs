@@ -247,7 +247,7 @@ async fn a_machine_booted_by_kernel_keeps_its_net_when_carried_on_and_nets_plug_
             "a machine started paused ran"
         );
         println!("\nvirtax-try: started paused from the state: 3 s later it has run nothing");
-        vm.resume();
+        vm.resume().expect("the machine resumes");
         let awake = console.wait("virtax-try: awake-42").await;
         println!("virtax-try: resumed, it answers what was typed while it was paused: {awake}");
     }

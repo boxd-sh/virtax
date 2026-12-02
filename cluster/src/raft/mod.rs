@@ -110,8 +110,10 @@ pub async fn start(
     network: Network,
 ) -> Result<(Raft, Arc<Shared>), Unstarted> {
     std::fs::create_dir_all(keep).map_err(Unstarted::Log)?;
-    let log = Log::open(&keep.join("log")).map_err(Unstarted::Log)?;
-    let machine = Machine::open(&keep.join("state.sqlite")).map_err(Unstarted::State)?;
+    let mut log = Log::open(&keep.join("log")).map_err(Unstarted::Log)?;
+    let machine = Machine::open(&keep.join("state.sqlite"), &mut log)
+        .await
+        .map_err(Unstarted::State)?;
     let shared = machine.shared();
     let config = openraft::Config {
         cluster_name: "virtax".to_owned(),

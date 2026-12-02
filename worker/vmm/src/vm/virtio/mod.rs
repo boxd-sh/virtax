@@ -99,15 +99,38 @@ pub struct Activation {
     pub queues: Vec<Option<Active>>,
 }
 
-pub struct Changes(Box<dyn Fn() + Send>);
+/// What a device tells its machine of itself: that its configuration
+/// changed, and that its link to what serves it broke while it ran.
+#[derive(Clone)]
+pub struct Changes {
+    raise: Arc<dyn Fn() + Send + Sync>,
+    broken: Arc<dyn Fn() + Send + Sync>,
+}
 
 impl Changes {
-    pub fn new(raise: impl Fn() + Send + 'static) -> Self {
-        Self(Box::new(raise))
+    pub fn new(raise: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            raise: Arc::new(raise),
+            broken: Arc::new(|| {}),
+        }
+    }
+
+    pub fn with_broken(
+        raise: impl Fn() + Send + Sync + 'static,
+        broken: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            raise: Arc::new(raise),
+            broken: Arc::new(broken),
+        }
     }
 
     pub fn raise(&self) {
-        (self.0)();
+        (self.raise)();
+    }
+
+    pub fn broken(&self) {
+        (self.broken)();
     }
 }
 
@@ -122,6 +145,10 @@ pub trait Backend: Send {
     fn quiesce(&mut self) -> anyhow::Result<Positions>;
     fn reset(&mut self);
     fn watch(&mut self, _changes: Changes) {}
+    /// Joins a device made before its backend could be had to that backend.
+    fn join(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
     fn adopt(&mut self, _saved: &[u8]) -> bool {
         false
     }
@@ -163,6 +190,9 @@ pub struct Transport {
     label: Label,
     stale: bool,
     held: Option<Positions>,
+    /// Whether the device's backend was lost and could not be had back: the
+    /// machine must not run on with it as if it answered.
+    lost: bool,
     config: Config,
     msix_at: usize,
     msix: Arc<Msix>,
@@ -238,6 +268,7 @@ impl Transport {
             label,
             stale: false,
             held: None,
+            lost: false,
             config,
             msix_at,
             msix,
@@ -439,9 +470,22 @@ impl Transport {
                 Some((setting.used >> 32) as u32),
             );
             queue.set_event_idx(event_idx);
-            if let Some(Some(position)) = positions.get(index) {
-                queue.set_next_avail(position.next_avail);
-                queue.set_next_used(position.next_used);
+            match positions.get(index) {
+                Some(Some(position)) => {
+                    queue.set_next_avail(position.next_avail);
+                    queue.set_next_used(position.next_used);
+                }
+                _ if activated != Activated::ByDriver => {
+                    let used = queue
+                        .used_idx(&self.memory, std::sync::atomic::Ordering::Acquire)
+                        .map_err(|error| {
+                            anyhow::anyhow!("the used ring cannot be read: {error:?}")
+                        })?
+                        .0;
+                    queue.set_next_avail(used);
+                    queue.set_next_used(used);
+                }
+                _ => {}
             }
             queue.set_ready(true);
             anyhow::ensure!(
@@ -497,18 +541,61 @@ impl Transport {
 
     pub fn quiesce(&mut self) -> anyhow::Result<()> {
         if self.held.is_none() && self.running() {
-            self.held = Some(self.backend.quiesce()?);
+            match self.backend.quiesce() {
+                Ok(positions) => self.held = Some(positions),
+                Err(error) if self.label.kind == saved::Kind::Block => {
+                    tracing::error!(error = format!("{error:#}"), device = %self.label.name, "a block's queues cannot be stopped; it goes on from the last request the machine was answered");
+                    self.lost = true;
+                    self.held = Some(vec![None; self.settings.len()]);
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }
 
     pub fn thaw(&mut self) {
-        if let Some(positions) = self.held.take()
-            && let Err(error) = self.activate(Activated::AfterPause, &positions)
-        {
-            tracing::warn!(error = format!("{error:#}"), device = %self.label.name, "a device cannot go on");
-            self.status |= NEEDS_RESET;
+        let Some(positions) = self.held.take() else {
+            return;
+        };
+        match self.activate(Activated::AfterPause, &positions) {
+            Ok(()) => self.lost = false,
+            Err(error) => {
+                tracing::error!(error = format!("{error:#}"), device = %self.label.name, "a device cannot go on; it is lost until it can be had back");
+                self.held = Some(positions);
+                self.lost = true;
+            }
         }
+    }
+
+    /// Sets a running device going again after its backend's link broke:
+    /// the backend is joined again and each queue goes on from the last
+    /// request the machine was answered, so what was asked and not answered
+    /// is carried out.
+    pub fn repair(&mut self) {
+        if !self.running() {
+            return;
+        }
+        if self.held.is_some() {
+            if self.lost {
+                self.thaw();
+            }
+            return;
+        }
+        match self.activate(Activated::AfterPause, &[]) {
+            Ok(()) => {
+                self.lost = false;
+                tracing::info!(device = %self.label.name, "a device whose link broke goes on");
+            }
+            Err(error) => {
+                tracing::error!(error = format!("{error:#}"), device = %self.label.name, "a device whose link broke cannot go on; it is lost until it can be had back");
+                self.lost = true;
+            }
+        }
+    }
+
+    pub fn lost(&self) -> bool {
+        self.lost
     }
 
     pub fn save(&mut self) -> anyhow::Result<saved::Device> {
@@ -635,6 +722,13 @@ impl Transport {
             );
         }
         self.place_notifications();
+        if self.label.kind == saved::Kind::Block
+            && self.status & DRIVER_OK != 0
+            && self.status & NEEDS_RESET != 0
+        {
+            tracing::info!(device = %name, "a block left needing a reset when its link went down goes on where its requests stood");
+            self.status &= !NEEDS_RESET;
+        }
         if self.running() {
             self.activate(Activated::FromState, &positions)
                 .with_context(|| format!("{name} cannot go on"))?;
@@ -662,6 +756,22 @@ fn vendor(kind: u8, offset: u64, size: u64, multiplier: Option<u32>) -> Vec<u8> 
 }
 
 impl Function for Transport {
+    fn join(&mut self) -> anyhow::Result<()> {
+        self.backend.join()
+    }
+
+    fn queues(&self) -> usize {
+        self.settings.len()
+    }
+
+    fn lost(&self) -> bool {
+        Transport::lost(self)
+    }
+
+    fn repair(&mut self) {
+        Transport::repair(self);
+    }
+
     fn label(&self) -> &Label {
         &self.label
     }

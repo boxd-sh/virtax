@@ -200,6 +200,16 @@ impl Memory for Memories {
         })
     }
 
+    fn write(&self, _: &str, _: u64, _: &[u8]) -> anyhow::Result<()> {
+        bail!("pages are not written here")
+    }
+
+    fn zero(&self, _: &str, _: u64, _: u64) -> anyhow::Result<()> {
+        bail!("pages are not written here")
+    }
+
+    fn unmap(&self, _: &str) {}
+
     fn receive(&self, layer: &MemoryLayerName, size: u64) -> anyhow::Result<Received> {
         let mut kept = self.kept.lock().unwrap();
         let pages = usize::try_from(size.div_ceil(PAGE as u64))?;

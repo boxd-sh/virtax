@@ -4,6 +4,7 @@ members = [
     "cli",
     "client",
     "cluster",
+    "cluster/protocol",
     "console/bin",
     "control/api",
     "control/bin",
@@ -39,6 +40,7 @@ publish = false
 [workspace.dependencies]
 virtax-client = { path = "client" }
 virtax-cluster = { path = "cluster" }
+virtax-cluster-proto = { path = "cluster/protocol" }
 virtax-control-api = { path = "control/api" }
 virtax-host-module = { path = "worker/kernel" }
 virtax-images = { path = "worker/images" }
