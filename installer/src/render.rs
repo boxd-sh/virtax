@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use virtax_cluster::Configuration;
+use virtax_cluster::configuration::{MoveReader, MoveWay};
+use virtax_cluster::{Configuration, Overcommit};
 
 use crate::spec::{
-    ClusterSpec, ControlNode, IngressNode, NamespacePoolSpec, NvmeTargetSpec, TelemetrySpec,
+    ClusterSpec, ControlNode, IngressNode, NvmeTargetSpec, StoragePoolSpec, TelemetrySpec,
     WorkerNode,
 };
 use crate::state::ClusterState;
@@ -52,7 +53,7 @@ pub fn render_all(spec: &ClusterSpec, state: &ClusterState) -> Result<RenderedCl
 
     let mut workers = Vec::with_capacity(spec.worker.len());
     for node in &spec.worker {
-        let worker_toml = render_node_toml(&common, own_for_worker(node))?;
+        let worker_toml = render_node_toml(&common, own_for_worker(node)?)?;
         validate_virtax_config(&node.name, &worker_toml)?;
         let storage_toml = render_storage_toml(node, spec.cluster.telemetry.as_ref())?;
         let worker_env = render_worker_env(node)?;
@@ -138,6 +139,33 @@ fn build_common_table(
     if let Some(sign_in) = &spec.cluster.sign_in {
         common.insert("sign_in".to_owned(), sign_in.clone());
     }
+    if let Some(sessions_last) = spec.cluster.sessions_last {
+        common.insert(
+            "sessions_last".to_owned(),
+            toml::Value::Integer(
+                i64::try_from(sessions_last)
+                    .context("cluster.sessions_last exceeds TOML integer range")?,
+            ),
+        );
+    }
+    if let Some(dead_after) = spec.cluster.dead_after {
+        common.insert(
+            "dead_after".to_owned(),
+            toml::Value::Integer(
+                i64::try_from(dead_after)
+                    .context("cluster.dead_after exceeds TOML integer range")?,
+            ),
+        );
+    }
+    if let Some(left_behind) = spec.cluster.left_behind {
+        common.insert(
+            "left_behind".to_owned(),
+            toml::Value::Integer(
+                i64::try_from(left_behind)
+                    .context("cluster.left_behind exceeds TOML integer range")?,
+            ),
+        );
+    }
     if !spec.cluster.host_services.is_empty() {
         common.insert(
             "host_services".to_owned(),
@@ -210,7 +238,7 @@ fn own_for_control(node: &ControlNode) -> Result<toml::map::Map<String, toml::Va
     Ok(own)
 }
 
-fn own_for_worker(node: &WorkerNode) -> toml::map::Map<String, toml::Value> {
+fn own_for_worker(node: &WorkerNode) -> Result<toml::map::Map<String, toml::Value>> {
     let mut own = toml::map::Map::new();
     own.insert("name".to_owned(), toml::Value::String(node.name.clone()));
     own.insert("at".to_owned(), toml::Value::String(node.at.to_string()));
@@ -221,11 +249,76 @@ fn own_for_worker(node: &WorkerNode) -> toml::map::Map<String, toml::Value> {
     if let Some(spare) = node.spare {
         own.insert("spare".to_owned(), toml::Value::Integer(i64::from(spare)));
     }
+    if let Some(overcommit) = node.overcommit {
+        let value = match overcommit {
+            Overcommit::Times(times) => toml::Value::Float(times),
+            Overcommit::Disabled => toml::Value::String("disabled".to_owned()),
+        };
+        own.insert("overcommit".to_owned(), value);
+    }
+    if let Some(put_away) = &node.put_away {
+        let file = put_away
+            .file
+            .to_str()
+            .with_context(|| format!("worker '{}' put_away.file must be valid UTF-8", node.name))?;
+        let mut table = toml::map::Map::new();
+        table.insert("file".to_owned(), toml::Value::String(file.to_owned()));
+        table.insert(
+            "size".to_owned(),
+            toml::Value::Integer(i64::try_from(put_away.size.0).with_context(|| {
+                format!(
+                    "worker '{}' put_away.size exceeds TOML integer range",
+                    node.name
+                )
+            })?),
+        );
+        if let Some(keep) = put_away.keep {
+            table.insert(
+                "keep".to_owned(),
+                toml::Value::Integer(i64::try_from(keep.0).with_context(|| {
+                    format!(
+                        "worker '{}' put_away.keep exceeds TOML integer range",
+                        node.name
+                    )
+                })?),
+            );
+        }
+        own.insert("put_away".to_owned(), toml::Value::Table(table));
+    }
+    if let Some(longest) = node.longest {
+        own.insert(
+            "longest".to_owned(),
+            toml::Value::Integer(i64::from(longest)),
+        );
+    }
+    if let Some(move_way) = node.move_way {
+        let way = match move_way {
+            MoveWay::Straight => "straight",
+            MoveWay::Pool => "pool",
+        };
+        own.insert("move_way".to_owned(), toml::Value::String(way.to_owned()));
+    }
+    if let Some(move_reader) = node.move_reader {
+        let reader = match move_reader {
+            MoveReader::Mapping => "mapping",
+            MoveReader::Module => "module",
+        };
+        own.insert(
+            "move_reader".to_owned(),
+            toml::Value::String(reader.to_owned()),
+        );
+    }
+    if let Some(move_self_check) = node.move_self_check {
+        own.insert(
+            "move_self_check".to_owned(),
+            toml::Value::Boolean(move_self_check),
+        );
+    }
     own.insert(
         "keep".to_owned(),
         toml::Value::String("/var/lib/virtax".to_owned()),
     );
-    own
+    Ok(own)
 }
 
 fn own_for_ingress(node: &IngressNode) -> Result<toml::map::Map<String, toml::Value>> {
@@ -270,9 +363,46 @@ fn validate_virtax_config(node: &str, text: &str) -> Result<()> {
     let parsed: Configuration = toml::from_str(text).with_context(|| {
         format!("rendered configuration for node '{node}' is not valid for Virtax")
     })?;
+    if let Some(telemetry) = &parsed.common.telemetry {
+        virtax_program::telemetry::config::validate_config(telemetry).with_context(|| {
+            format!("rendered telemetry configuration for node '{node}' is not valid for Virtax")
+        })?;
+    }
+    validate_issuers(&parsed.common)?;
     parsed.check().with_context(|| {
         format!("rendered configuration for node '{node}' failed Virtax checks")
     })?;
+    Ok(())
+}
+
+fn validate_issuers(common: &virtax_cluster::Common) -> Result<()> {
+    let names: Vec<&str> = common
+        .issuers
+        .iter()
+        .map(|issuer| issuer.name().as_str())
+        .collect();
+    let check_ref = |field: &str, wanted: &str| -> Result<()> {
+        if !names.contains(&wanted) {
+            bail!(
+                "{field} {wanted:?} does not match any configured issuer (configured: {})",
+                names.join(", ")
+            );
+        }
+        Ok(())
+    };
+    if let Some(default_issuer) = &common.default_issuer {
+        check_ref("cluster.default_issuer", default_issuer.as_str())?;
+    }
+    if let Some(issuer) = common.api.as_ref().and_then(|api| api.issuer.as_ref()) {
+        check_ref("cluster.api.issuer", issuer.as_str())?;
+    }
+    if let Some(issuer) = common
+        .console
+        .as_ref()
+        .and_then(|console| console.issuer.as_ref())
+    {
+        check_ref("cluster.console.issuer", issuer.as_str())?;
+    }
     Ok(())
 }
 
@@ -285,20 +415,45 @@ struct StorageToml<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     queues: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    push_before_stop_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     telemetry: Option<&'a TelemetrySpec>,
-    target: &'a NvmeTargetSpec,
-    pools: &'a BTreeMap<String, NamespacePoolSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<&'a NvmeTargetSpec>,
+    pools: BTreeMap<&'a str, RenderedStoragePool<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum RenderedStoragePool<'a> {
+    Namespace { nguid: &'a str },
+    File { file: &'a str, size: u64 },
 }
 
 fn render_storage_toml(node: &WorkerNode, telemetry: Option<&TelemetrySpec>) -> Result<String> {
+    let pools = node
+        .storage
+        .pools
+        .iter()
+        .map(|(name, pool)| {
+            let rendered = match pool {
+                StoragePoolSpec::Namespace { nguid } => RenderedStoragePool::Namespace { nguid },
+                StoragePoolSpec::File { file, size } => {
+                    RenderedStoragePool::File { file, size: size.0 }
+                }
+            };
+            (name.as_str(), rendered)
+        })
+        .collect();
     let storage = StorageToml {
         node: &node.name,
         local: &node.storage.local,
         chunk: node.storage.chunk,
         queues: node.storage.queues.map(std::num::NonZero::get),
+        push_before_stop_seconds: node.storage.push_before_stop_seconds,
         telemetry,
-        target: &node.storage.target,
-        pools: &node.storage.pools,
+        target: node.storage.target.as_ref(),
+        pools,
     };
     toml::to_string_pretty(&storage).with_context(|| {
         format!(
@@ -310,11 +465,21 @@ fn render_storage_toml(node: &WorkerNode, telemetry: Option<&TelemetrySpec>) -> 
 
 fn render_worker_env(node: &WorkerNode) -> Result<String> {
     let mut args = Vec::new();
-    args.push("--outside".to_owned());
-    args.push(node.outside.clone());
+    if let Some(outside) = &node.outside {
+        args.push("--outside".to_owned());
+        args.push(outside.clone());
+    }
     for stretch in node.resolved_stretches()? {
         args.push("--stretch".to_owned());
         args.push(stretch.to_flag_value());
+    }
+    if let Some(scratch) = &node.scratch {
+        args.push("--scratch".to_owned());
+        args.push(scratch.clone());
+    }
+    if let Some(vmm_assets) = &node.vmm_assets {
+        args.push("--vmm-assets".to_owned());
+        args.push(vmm_assets.clone());
     }
     Ok(format!("VIRTAX_WORKER_ARGS=\"{}\"\n", args.join(" ")))
 }

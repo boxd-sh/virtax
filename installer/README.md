@@ -90,7 +90,7 @@ virtax-sdk = { version = "0.1", registry = "virtax" }
    chmod +x virtax-install-darwin-arm64
    ```
 
-2. Generate a starter `cluster.toml` and fill in your hosts, NVMe-oF storage pools, and disjoint per-worker `stretches` (e.g. `storage-1:0..512GiB`, `storage-1:512GiB..1TiB`):
+2. Generate a starter `cluster.toml` and fill in your hosts and NVMe-oF storage pools (workers automatically claim and return 64 GiB pool pieces from the cluster, or you can optionally pin initial `stretches`):
 
    ```sh
    ./virtax-install-darwin-arm64 init
@@ -111,7 +111,7 @@ virtax-sdk = { version = "0.1", registry = "virtax" }
 ### What `up` does
 
 - Persists generated secrets (`kek`, `node-key`, default self-signed CA if no custom issuers are set, and the operator `api-key`) in `.virtax-state/` next to `cluster.toml` (gitignored, mode `0700`/`0600`).
-- Validates worker `stretches` across all workers so no two workers allocate from overlapping byte ranges of the same NVMe namespace.
+- Validates any explicit worker `stretches` across all workers so no two workers allocate from overlapping byte ranges of the same NVMe namespace (when `stretches` is omitted, the cluster dynamically assigns and reclaims pool pieces).
 - Runs parallel SSH preflight checks on all hosts (Ubuntu/Debian, `x86_64`, passwordless `sudo`, `systemd`, plus `/dev/kvm` and exact kernel match for `virtax_host.ko` on workers).
 - Converges `virtax-control.service` and `virtax-console.service` on control nodes, skipping nodes that are already up to date.
 - Opens an ephemeral `ssh -L` tunnel to the control plane leader (so private-network control APIs work over SSH without public exposure).

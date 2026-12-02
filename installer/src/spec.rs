@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use virtax_cluster::Overcommit;
+use virtax_cluster::configuration::{MoveReader, MoveWay, PutAway, Size};
 
 pub const DEFAULT_RELEASE_URL: &str = "https://storage.googleapis.com/virtax-releases";
 
@@ -68,11 +70,17 @@ pub struct ClusterConfig {
     pub console: Option<toml::Value>,
     /// Optional OIDC sign-in provider (`[cluster.sign_in]`)
     pub sign_in: Option<toml::Value>,
+    /// How long browser/OIDC sessions remain valid in seconds (defaults to 30 days)
+    pub sessions_last: Option<u64>,
     /// Optional certificate issuers (`[[cluster.issuers]]`); if omitted, a self-signed CA issuer `"default"` is generated
     #[serde(default)]
     pub issuers: Vec<toml::Value>,
     /// Name of the default certificate issuer (defaults to `"default"` when no custom issuers are supplied)
     pub default_issuer: Option<String>,
+    /// Seconds without a heartbeat before a node is considered dead (defaults to 30)
+    pub dead_after: Option<u64>,
+    /// Seconds a moved machine's existing outbound connections keep forwarding via its old worker (defaults to 3600)
+    pub left_behind: Option<u64>,
     /// Optional host services (`[[cluster.host_services]]`)
     #[serde(default)]
     pub host_services: Vec<toml::Value>,
@@ -224,13 +232,31 @@ pub struct WorkerNode {
     /// Listen IP (defaults to `at`)
     pub listen: Option<IpAddr>,
     /// Outbound network interface for VM egress NAT (e.g. "eth0", "ens3")
-    pub outside: String,
-    /// Spare capacity reserved by worker (defaults to 2)
+    pub outside: Option<String>,
+    /// Number of VMM processes started in advance on this worker (defaults to 2)
     pub spare: Option<u32>,
-    /// Disjoint byte slices of shared NVMe pools owned by this worker for segment allocation
-    /// (e.g. ["storage-1:0..512GiB"] or ["storage-1:0:549755813888"])
+    /// Memory overcommit ratio (`>= 1.0`, or `"disabled"`; defaults to `2.0`)
+    pub overcommit: Option<Overcommit>,
+    /// Optional host-module swap file for cold guest memory pages (`{ file, size, keep? }`)
+    pub put_away: Option<PutAway>,
+    /// Maximum memory layer chain length per region before background merge (defaults to 8)
+    pub longest: Option<u32>,
+    /// How machines move away from this worker: `"straight"` (live rounds, default) or `"pool"`
+    pub move_way: Option<MoveWay>,
+    /// How a moving machine's memory is read: `"mapping"` (default) or `"module"`
+    pub move_reader: Option<MoveReader>,
+    /// Whether host-module move reads are cross-checked against a mapping (default false)
+    pub move_self_check: Option<bool>,
+    /// Optional directory for OCI image conversion scratch files (`--scratch`)
+    pub scratch: Option<String>,
+    /// Optional directory for VMM assets cache (`--vmm-assets`)
+    pub vmm_assets: Option<String>,
+    /// Optional initial byte slices of shared NVMe pools owned by this worker
+    /// (e.g. ["storage-1:0..512GiB"] or ["storage-1:0:549755813888"]).
+    /// Omit to let the cluster dynamically assign and reclaim 64 GiB pool pieces.
+    #[serde(default)]
     pub stretches: Vec<String>,
-    /// NVMe-oF storage configuration
+    /// Storage configuration (NVMe-oF namespaces or file-backed pools)
     pub storage: WorkerStorageSpec,
 }
 
@@ -268,8 +294,11 @@ pub struct WorkerStorageSpec {
     pub local: String,
     pub chunk: Option<u64>,
     pub queues: Option<NonZeroU16>,
-    pub target: NvmeTargetSpec,
-    pub pools: BTreeMap<String, NamespacePoolSpec>,
+    /// Seconds the storage server keeps pushing unpushed writes to the pool on shutdown (defaults to 100)
+    pub push_before_stop_seconds: Option<u64>,
+    /// Shared NVMe-oF TCP target (required when any pool uses `nguid`)
+    pub target: Option<NvmeTargetSpec>,
+    pub pools: BTreeMap<String, StoragePoolSpec>,
 }
 
 fn default_storage_local() -> String {
@@ -284,15 +313,16 @@ pub struct NvmeTargetSpec {
     pub host_nqn: String,
     pub host_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub connections: Option<usize>,
+    pub connections: Option<NonZeroUsize>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub timeout_seconds: Option<u64>,
+    pub timeout_seconds: Option<NonZeroU64>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct NamespacePoolSpec {
-    pub nguid: String,
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum StoragePoolSpec {
+    Namespace { nguid: String },
+    File { file: String, size: Size },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -383,28 +413,59 @@ impl ClusterSpec {
         for node in &self.worker {
             check_unique_name(&mut names, &node.name, "worker")?;
             check_non_empty(&node.ssh, "worker.ssh", &node.name)?;
-            check_non_empty(&node.outside, "worker.outside", &node.name)?;
-            if node.outside.chars().any(char::is_whitespace) {
-                bail!(
-                    "worker '{}' outside interface {:?} cannot contain whitespace",
-                    node.name,
-                    node.outside
-                );
+            if let Some(outside) = &node.outside {
+                check_non_empty(outside, "worker.outside", &node.name)?;
+                if outside.chars().any(char::is_whitespace) {
+                    bail!(
+                        "worker '{}' outside interface {:?} cannot contain whitespace",
+                        node.name,
+                        outside
+                    );
+                }
             }
-            if node.stretches.is_empty() {
-                bail!("worker '{}' must declare at least one stretch", node.name);
+            if let Some(scratch) = &node.scratch {
+                check_non_empty(scratch, "worker.scratch", &node.name)?;
+                if scratch.chars().any(char::is_whitespace) {
+                    bail!(
+                        "worker '{}' scratch path {:?} cannot contain whitespace",
+                        node.name,
+                        scratch
+                    );
+                }
             }
-            if node.storage.target.paths.is_empty() {
-                bail!(
-                    "worker '{}' storage.target.paths must contain at least one NVMe-oF endpoint",
-                    node.name
-                );
+            if let Some(vmm_assets) = &node.vmm_assets {
+                check_non_empty(vmm_assets, "worker.vmm_assets", &node.name)?;
+                if vmm_assets.chars().any(char::is_whitespace) {
+                    bail!(
+                        "worker '{}' vmm_assets path {:?} cannot contain whitespace",
+                        node.name,
+                        vmm_assets
+                    );
+                }
             }
-            normalize_uuid_hex(
-                &node.storage.target.host_id,
-                "storage.target.host_id",
-                &node.name,
-            )?;
+            if let Some(put_away) = &node.put_away {
+                let file = put_away.file.to_str().ok_or_else(|| {
+                    anyhow::anyhow!("worker '{}' put_away.file must be valid UTF-8", node.name)
+                })?;
+                check_non_empty(file, "worker.put_away.file", &node.name)?;
+                if put_away.size.0 == 0 {
+                    bail!(
+                        "worker '{}' put_away.size must be greater than zero",
+                        node.name
+                    );
+                }
+            }
+            if let Some(target) = &node.storage.target {
+                if target.paths.is_empty() {
+                    bail!(
+                        "worker '{}' storage.target.paths must contain at least one NVMe-oF endpoint",
+                        node.name
+                    );
+                }
+                check_non_empty(&target.subsystem, "storage.target.subsystem", &node.name)?;
+                check_non_empty(&target.host_nqn, "storage.target.host_nqn", &node.name)?;
+                normalize_uuid_hex(&target.host_id, "storage.target.host_id", &node.name)?;
+            }
             if let Some(chunk) = node.storage.chunk
                 && (chunk == 0 || !chunk.is_multiple_of(4096))
             {
@@ -415,19 +476,42 @@ impl ClusterSpec {
             }
             if node.storage.pools.is_empty() {
                 bail!(
-                    "worker '{}' must configure at least one NVMe namespace pool under storage.pools",
+                    "worker '{}' must configure at least one pool under storage.pools",
                     node.name
                 );
             }
 
             let mut pool_nguids = BTreeMap::new();
             for (pool_name, pool) in &node.storage.pools {
-                let normalized = normalize_uuid_hex(
-                    &pool.nguid,
-                    &format!("storage.pools.{pool_name}.nguid"),
-                    &node.name,
-                )?;
-                pool_nguids.insert(pool_name.as_str(), normalized);
+                match pool {
+                    StoragePoolSpec::Namespace { nguid } => {
+                        if node.storage.target.is_none() {
+                            bail!(
+                                "worker '{}' storage pool '{pool_name}' uses an NVMe namespace, so [worker.storage.target] is required",
+                                node.name
+                            );
+                        }
+                        let normalized = normalize_uuid_hex(
+                            nguid,
+                            &format!("storage.pools.{pool_name}.nguid"),
+                            &node.name,
+                        )?;
+                        pool_nguids.insert(pool_name.as_str(), normalized);
+                    }
+                    StoragePoolSpec::File { file, size } => {
+                        check_non_empty(
+                            file,
+                            &format!("storage.pools.{pool_name}.file"),
+                            &node.name,
+                        )?;
+                        if size.0 == 0 {
+                            bail!(
+                                "worker '{}' storage.pools.{pool_name}.size must be greater than zero",
+                                node.name
+                            );
+                        }
+                    }
+                }
             }
 
             for stretch in node.resolved_stretches()? {
@@ -518,7 +602,7 @@ fn normalize_uuid_hex(value: &str, field: &str, node: &str) -> Result<String> {
 pub fn parse_stretch(
     node: &str,
     stretch: &str,
-    pools: &BTreeMap<String, NamespacePoolSpec>,
+    pools: &BTreeMap<String, StoragePoolSpec>,
 ) -> Result<ResolvedStretch> {
     if stretch.chars().any(char::is_whitespace) {
         bail!("worker '{node}' stretch {stretch:?} cannot contain whitespace");

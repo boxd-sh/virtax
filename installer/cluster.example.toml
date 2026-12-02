@@ -43,6 +43,11 @@ version = "latest"
 # Upstream DNS servers that workers forward external VM DNS queries to.
 name_servers = ["1.1.1.1", "8.8.8.8"]
 
+# Optional cluster-wide timing knobs (in seconds):
+# sessions_last = 2592000          # console/OIDC session TTL (default: 30 days)
+# dead_after = 30                  # heartbeat timeout before marking a node dead (default: 30)
+# left_behind = 3600               # how long a moved VM's outbound flows stay forwarded via its old worker (default: 3600)
+
 # Public IP ranges that Virtax allocates when users expose VMs via the CLI (`vx`),
 # web console, or TypeScript SDK:
 #   - use = "ports": raw TCP/UDP port forwards (`vx port`) and SSH gateways (`vx gateway`).
@@ -95,8 +100,8 @@ blocks = ["203.0.113.11/32"]
 # admit = { domains = ["example.com"], emails = ["admin@other.com"] }
 
 # Optional: TLS certificate issuers used for [cluster.api], [cluster.console],
-# and user HTTPS hosts (`vx host`). Supports `kind = "acme"` (Let's Encrypt)
-# and `kind = "ca"` (private CA).
+# and user HTTPS hosts (`vx host`). Supports `kind = "acme"` (Let's Encrypt,
+# ZeroSSL, etc.) and `kind = "ca"` (private CA with optional `days`).
 #
 # If omitted, `virtax-install` generates a self-signed CA issuer named "default"
 # in `.virtax-state/` so TLS works immediately for testing.
@@ -107,7 +112,31 @@ blocks = ["203.0.113.11/32"]
 # name = "letsencrypt"
 # directory = "https://acme-v02.api.letsencrypt.org/directory"
 # email = "ops@example.com"
-# challenge = ["http-01", "dns-01"]
+# challenges = ["http-01", "dns-01"]
+# # Optional External Account Binding (EAB), e.g. for ZeroSSL:
+# # Inline:
+# # account = { key_id = "your-eab-kid", key = "your-eab-hmac-key" }
+# # Or kept in a TOML file on the control node(s) (`key_id = "..."`, `key = "..."`)
+# # so only virtax-control reads it (workers and ingress never open this file):
+# # account = { file = "/etc/virtax/zerossl-eab.toml" }
+
+# Optional: cluster-managed host services (containers run on workers at fixed
+# overlay IPs) and guest services (hooks run inside machines on capture/wake/start).
+#
+# [[cluster.host_services]]
+# name = "metadata"
+# at = "10.64.0.10"
+# image = "ghcr.io/example/metadata:latest"
+# # command = ["/usr/local/bin/metadata"]
+# # args = ["--port", "8080"]
+# # variables = { ENV = "prod", API_TOKEN = { store = "default", name = "metadata-token" } }
+#
+# [[cluster.guest_services]]
+# name = "agent"
+# image = "ghcr.io/example/guest-agent:latest"
+# command = ["/usr/local/bin/agent"]
+# hooks = ["after-start-from-point", "after-wake"]   # also: "before-capture"
+# # keeps = "/var/lib/agent"
 
 # Optional: OpenTelemetry OTLP export for traces, metrics, and logs across all
 # cluster daemons (control, console, worker, vmm, storage, and ingress).
@@ -144,36 +173,58 @@ at = "10.20.63.10"
 # -----------------------------------------------------------------------------
 # Worker nodes (optional — omit to test a control-only cluster first)
 # -----------------------------------------------------------------------------
-# Ubuntu/Debian x86_64 hosts with KVM (/dev/kvm) and the Ubuntu generic kernel
-# version matching the release's prebuilt `virtax_host.ko` (checked in preflight).
+# Ubuntu/Debian x86_64 hosts with KVM (/dev/kvm) and a kernel version matching
+# one of the release's prebuilt `virtax_host.ko` modules (checked in preflight).
 # Runs `virtax-storage.service` and `virtax-worker.service` (spawns `virtax-vmm`
 # per VM).
 [[worker]]
 name = "worker-0"
 ssh = "ubuntu@10.20.63.20"
-# Worker's underlay IPv4 address (used for VM overlay tunneling and worker gRPC :7402).
+# Worker's underlay IPv4 address (used for VM overlay tunneling and worker gRPC :7403).
 at = "10.20.63.20"
-# Host network interface with a default route, used for VM outbound internet NAT.
+# Optional: IP to bind worker ports on (defaults to `at`).
+# listen = "10.20.63.20"
+# Optional: host network interface with a default route, used for VM outbound internet NAT.
 outside = "eth0"
-# Spare capacity headroom reserved on this worker (defaults to 2).
+# Number of VMM processes started in advance on this worker (defaults to 2).
 spare = 2
-# Disjoint byte slices ("stretches") of shared NVMe-oF namespaces owned by this
-# worker for allocating new storage segments.
-#
-# Why offsets? Every worker attaches to the same raw NVMe namespaces (no filesystem)
-# so any worker can read frozen VM disks/snapshots from anywhere, while each worker
-# allocates new segments strictly inside its own byte slice to avoid write races
-# (e.g. on a 1 TiB volume: worker-0 gets `0..512GiB`, worker-1 gets `512GiB..1TiB`).
+# Optional: memory overcommit multiplier (>= 1.0) or "disabled" (defaults to 2.0).
+# overcommit = 2.0
+# Optional: host-module swap file for cold guest memory pages. Once machines hold
+# more than `keep` bytes of RAM (defaults to host RAM minus max(2 GiB, RAM/16)),
+# untouched pages spill into `file` (preallocated to `size`).
+# put_away = { file = "/var/lib/virtax/put-away", size = "64GiB" }
+# # put_away = { file = "/var/lib/virtax/put-away", size = "64GiB", keep = "100GiB" }
+# Optional: max memory layer chain length per region before background merge (defaults to 8).
+# longest = 8
+# Optional: how machines move away from this worker:
+#   - "straight" (default): live migration sending memory pages in rounds while running.
+#   - "pool": pause and hand over through the shared storage pool with no rounds.
+# move_way = "straight"
+# Optional: scratch directory for OCI image conversion (defaults to /var/lib/virtax/worker/scratch).
+# scratch = "/var/lib/virtax/worker/scratch"
+# Optional: VMM assets cache directory (`--vmm-assets`).
+# vmm_assets = "/var/lib/virtax/vmm-assets"
+# Optional: initial byte slices ("stretches") of shared NVMe-oF namespaces owned
+# by this worker. Omit to let the cluster dynamically assign and reclaim 64 GiB
+# pieces from the shared pool automatically.
 #
 # Accepts human sizes (`POOL:FROM..TO`, e.g. KiB/MiB/GiB/TiB) or raw bytes (`POOL:FROM:TO`).
-# `virtax-install` validates that no two workers overlap on the same NVMe NGUID.
-stretches = ["storage-1:0..512GiB"]
+# When set, `virtax-install` validates that no two workers overlap on the same NVMe NGUID.
+# stretches = ["storage-1:0..512GiB"]
 
 [worker.storage]
 # Local directory on the worker for write-back segment caching before flushing to NVMe-oF.
 local = "/var/lib/virtax/storage"
+# Optional: storage chunk size in bytes (non-zero multiple of 4096).
+# chunk = 8388608
+# Optional: number of virtio-blk queues (defaults to 4).
+# queues = 4
+# Optional: seconds to keep flushing unpushed writes to the pool on shutdown (defaults to 100;
+# virtax-storage.service has TimeoutStopSec=120s).
+# push_before_stop_seconds = 100
 
-# Shared NVMe-oF TCP target reachable from this worker.
+# Shared NVMe-oF TCP target reachable from this worker (required for `nguid` pools).
 [worker.storage.target]
 # One or more NVMe-oF controller endpoints (`ip:port`, typically port 4420).
 paths = ["10.248.213.180:4420", "10.248.213.181:4420"]
@@ -183,11 +234,20 @@ subsystem = "nqn.2024-08.example:virtax-block"
 host_nqn = "nqn.2014-08.example:worker-0"
 # Unique 32-hex-digit (UUID) NVMe host ID for this worker.
 host_id = "9927973b-576a-4b2a-a9dc-46476fbd21e1"
+# Optional: NVMe-oF TCP connections per controller (defaults to 4).
+# connections = 4
+# Optional: NVMe-oF command timeout in seconds (defaults to 30).
+# timeout_seconds = 30
 
-# Named NVMe namespaces on the target above. Keys (e.g. `storage-1`) are the pool
-# names referenced in `stretches`. Each `nguid` is the namespace's 32-hex-digit NGUID.
+# Named storage pools. Each pool is either a shared NVMe namespace (`nguid`,
+# 32 hex digits) on `[worker.storage.target]` or a local file-backed pool
+# (`file` + `size`, e.g. for single-node/dev testing).
 [worker.storage.pools.storage-1]
 nguid = "ce523a37-6d45-4c82-8c87-26be7a23ffe0"
+# Example file-backed pool (omit `[worker.storage.target]` if only using file pools):
+# [worker.storage.pools.local-dev]
+# file = "/var/lib/virtax/pool.img"
+# size = "64GiB"
 
 # -----------------------------------------------------------------------------
 # Ingress nodes (optional — required once you expose public hosts/ports/DNS/API)

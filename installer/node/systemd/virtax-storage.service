@@ -13,7 +13,7 @@ ExecStart=/usr/local/bin/virtax-worker storage --config /etc/virtax/storage.toml
 ExecStartPost=/bin/sh -c 'for _ in $(seq 1 300); do [ -S /run/virtax/storage/link.sock ] && [ -S /run/virtax/storage/blocks.sock ] && exit 0; sleep 0.1; done; echo "virtax storage sockets did not appear" >&2; exit 1'
 Restart=on-failure
 RestartSec=2s
-TimeoutStopSec=90s
+TimeoutStopSec=120s
 LimitNOFILE=1048576
 
 [Install]
