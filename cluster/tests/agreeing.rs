@@ -186,6 +186,11 @@ async fn a_learner_whose_copy_was_lost_learns_everything_again() {
         propose(&control.cluster, network("net-0")).await;
         control
             .cluster
+            .settled(PATIENCE)
+            .await
+            .unwrap_or_else(|error| panic!("{error:#}"));
+        control
+            .cluster
             .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
                 name: virtax_cluster::NodeName::from("worker-0".to_owned()),
                 at: virtax_cluster::NodeAddress::from(at.to_string()),
@@ -236,6 +241,11 @@ async fn a_learner_on_an_empty_copy_is_told_of_the_state_a_snapshot_gives_it_wit
         let at = all[11];
         let worker = learner(&common, at, keep.path()).await;
         propose(&control.cluster, network("net-0")).await;
+        control
+            .cluster
+            .settled(PATIENCE)
+            .await
+            .unwrap_or_else(|error| panic!("{error:#}"));
         control
             .cluster
             .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
@@ -290,6 +300,11 @@ async fn a_learner_hears_each_change_with_the_trace_it_was_proposed_with() {
         let at = all[13];
         let worker = learner(&common, at, keep.path()).await;
         propose(&control.cluster, network("net-0")).await;
+        control
+            .cluster
+            .settled(PATIENCE)
+            .await
+            .unwrap_or_else(|error| panic!("{error:#}"));
         control
             .cluster
             .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {

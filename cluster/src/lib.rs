@@ -10,6 +10,8 @@ pub mod proposer;
 pub mod raft;
 pub mod replica;
 pub mod repository;
+#[cfg(feature = "testing")]
+mod testing;
 mod traced;
 
 use std::collections::BTreeMap;

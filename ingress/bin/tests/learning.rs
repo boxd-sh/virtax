@@ -102,6 +102,11 @@ async fn an_ingress_node_on_an_empty_copy_serves_the_state_a_snapshot_gave_it_wi
         propose(&control.cluster, "net-0").await;
         control
             .cluster
+            .settled(PATIENCE)
+            .await
+            .unwrap_or_else(|error| panic!("{error:#}"));
+        control
+            .cluster
             .learns(&ingress_node(ingress_at))
             .await
             .expect("the leader takes the ingress node");

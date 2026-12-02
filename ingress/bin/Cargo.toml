@@ -51,6 +51,7 @@ tokio = { workspace = true, features = ["test-util"] }
 rcgen.workspace = true
 tempfile.workspace = true
 virtax-program = { workspace = true, features = ["testing"] }
+virtax-cluster = { workspace = true, features = ["telemetry", "testing"] }
 
 [lints]
 workspace = true

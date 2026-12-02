@@ -43,6 +43,7 @@ tonic-prost-build.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 virtax-program = { workspace = true, features = ["testing"] }
+virtax-cluster = { workspace = true, features = ["telemetry", "testing"] }
 
 [lints]
 workspace = true

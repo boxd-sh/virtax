@@ -648,6 +648,10 @@ impl Staged {
         .await
         .expect("the control node leads");
         control
+            .settled(PATIENCE)
+            .await
+            .unwrap_or_else(|error| panic!("{error:#}"));
+        control
             .learns(&Learner::Worker(virtax_cluster::Worker {
                 name: NodeName::from("worker-0".to_owned()),
                 at: NodeAddress::from(worker_at.to_string()),

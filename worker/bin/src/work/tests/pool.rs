@@ -233,6 +233,10 @@ impl Pool {
             .await
             .unwrap();
             serve_cluster(real.cluster(), at, false, &stop);
+            control
+                .settled(PATIENCE)
+                .await
+                .unwrap_or_else(|error| panic!("{error:#}"));
             control.learns(&worker).await.unwrap();
             workers.push(real);
         }

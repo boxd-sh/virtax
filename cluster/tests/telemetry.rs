@@ -151,13 +151,14 @@ async fn propose(
 }
 
 async fn learns(control: &Cluster, learner: &Learner) {
-    tokio::time::timeout(PATIENCE, async {
-        while control.learns(learner).await.is_err() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("the leader takes the learner in time");
+    control
+        .settled(PATIENCE)
+        .await
+        .unwrap_or_else(|error| panic!("{error:#}"));
+    control
+        .learns(learner)
+        .await
+        .unwrap_or_else(|error| panic!("the leader does not take the learner: {error:#}"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
