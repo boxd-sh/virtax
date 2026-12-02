@@ -22,7 +22,90 @@ pub fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied 
         }),
     }
     its_worker(state, &reported)?;
+    its_volume(state, &reported)?;
+    its_place(state, &reported)?;
     super::reported(state, reported)
+}
+
+fn volume_written(state: &proto::State, reported: &proto::Reported) -> Option<String> {
+    match &reported.reported {
+        Some(Reported::Frozen(frozen)) => Some(frozen.frozen.clone()),
+        Some(Reported::Granted(granted)) => match granted.to.as_ref()?.name.as_ref()? {
+            proto::stored_layer_name::Name::Disk(layer) => state
+                .volumes
+                .iter()
+                .find(|volume| volume.chain.iter().any(|known| known.layer == *layer))
+                .map(|volume| volume.name.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn its_volume(state: &proto::State, reported: &proto::Reported) -> Result<(), Refusal> {
+    let Some(name) = volume_written(state, reported) else {
+        return Ok(());
+    };
+    let Some(volume) = state.volumes.iter().find(|volume| volume.name == name) else {
+        return Ok(());
+    };
+    let Some(holder) = volume.held.as_deref().or(volume.open.as_deref()) else {
+        return Ok(());
+    };
+    let by = reported.by.as_str();
+    let moving_here = state.machines.iter().any(|machine| {
+        machine.moving.as_deref() == Some(by)
+            && super::blocks(machine.shape.as_ref()).any(|block| block.disk == name)
+    });
+    if holder == by || moving_here {
+        return Ok(());
+    }
+    tracing::warn!(
+        volume = name,
+        by,
+        holder,
+        report = ?reported.reported,
+        "a report that writes a volume from a worker that does not have it is refused"
+    );
+    Err(proto::NotItsVolume {
+        volume: name,
+        node: reported.by.clone(),
+    }
+    .into())
+}
+
+fn its_place(state: &proto::State, reported: &proto::Reported) -> Result<(), Refusal> {
+    let Some(Reported::Granted(granted)) = &reported.reported else {
+        return Ok(());
+    };
+    let Some(segment) = granted.granted.as_ref() else {
+        return Ok(());
+    };
+    let Some(pool) = state
+        .pools
+        .get(&granted.by)
+        .filter(|pool| !pool.stretches.is_empty())
+    else {
+        return Ok(());
+    };
+    let inside = pool.stretches.iter().any(|stretch| {
+        stretch.pool == segment.on && (stretch.from..stretch.to).contains(&segment.at)
+    });
+    if inside {
+        return Ok(());
+    }
+    tracing::warn!(
+        node = granted.by,
+        on = segment.on,
+        at = segment.at,
+        "a segment outside the pieces its worker was handed is refused"
+    );
+    Err(proto::NotItsPlace {
+        node: granted.by.clone(),
+        on: segment.on.clone(),
+        at: segment.at,
+    }
+    .into())
 }
 
 fn its_worker(state: &proto::State, reported: &proto::Reported) -> Result<(), Refusal> {

@@ -416,6 +416,17 @@ message NotItsWorker {
   string node = 2;
 }
 
+message NotItsVolume {
+  string volume = 1;
+  string node = 2;
+}
+
+message NotItsPlace {
+  string node = 1;
+  string on = 2;
+  uint64 at = 3;
+}
+
 message NoSuchKey {
   string key = 1;
 }

@@ -184,6 +184,8 @@ failures! {
     proto::NotWorker => "virtax.cluster.NotWorker", Invalid, "the node is not a worker";
     proto::PoolFull => "virtax.cluster.PoolFull", Exhausted, "the pool has no room left to hand out";
     proto::NotItsWorker => "virtax.cluster.NotItsWorker", Forbidden, "only the worker the machine is on, or is moving to, reports of it";
+    proto::NotItsVolume => "virtax.cluster.NotItsVolume", Forbidden, "only the worker that has the volume, or a machine on it is moving to, writes it";
+    proto::NotItsPlace => "virtax.cluster.NotItsPlace", Forbidden, "a worker is granted segments only inside the pieces it was handed";
     proto::NoSuchKey => "virtax.cluster.NoSuchKey", Missing, "no such API key";
     proto::Malformed => "virtax.cluster.Malformed", Invalid, "the change does not carry what applying it needs";
     proto::NotWaiting => "virtax.cluster.NotWaiting", Missing, "nothing of that is waiting; it may have taken too long";
@@ -2094,6 +2096,9 @@ fn dropped(state: &mut proto::State, report: &proto::reported::Dropped) -> Appli
 
 #[cfg(test)]
 mod start_tests;
+
+#[cfg(test)]
+mod reporter_tests;
 
 #[cfg(test)]
 mod point_carried_tests;
