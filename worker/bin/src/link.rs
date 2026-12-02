@@ -575,7 +575,9 @@ async fn hear<C: Cluster>(
                         |order| matches!(order, Order::Drop(volume) if volume.0 == dropped.volume),
                     );
                     heard.change(|heard| {
-                        heard.dropped.insert(dropped.volume.clone().into());
+                        let volume = VolumeName::from(dropped.volume.clone());
+                        heard.frozen.remove(&volume);
+                        heard.dropped.insert(volume);
                     });
                     cluster.register(Change::Dropped {
                         volumes: vec![dropped.volume.into()],
@@ -878,6 +880,9 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
         to: Some(to),
     }
 }
+
+#[cfg(test)]
+mod dropped_tests;
 
 #[cfg(test)]
 mod tests {

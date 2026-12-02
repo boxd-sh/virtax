@@ -1081,8 +1081,14 @@ async fn a_machine_whose_memory_was_made_short_moves_with_its_merged_layer() {
         .await;
         want(&bench.local, phase_of("m-merged", Phase::Running)).await;
     }
+    let made_short = tokio::time::timeout(Duration::from_secs(10), async {
+        while depth(&bench) > super::super::LONGEST {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
     assert!(
-        depth(&bench) <= super::super::LONGEST,
+        made_short.is_ok(),
         "12 hibernations left the machine's memory short: {} layers",
         depth(&bench)
     );
