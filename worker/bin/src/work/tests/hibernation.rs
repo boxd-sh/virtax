@@ -1297,3 +1297,5 @@ async fn a_hibernation_asked_for_the_instant_a_machine_runs_begins_without_waiti
     }
     staged.down().await;
 }
+
+mod pairs;
