@@ -4,6 +4,8 @@ set -euo pipefail
 role=""
 base_url=""
 version=""
+drained=0
+vmm_changed=0
 restart_control=0
 restart_console=0
 restart_storage=0
@@ -12,7 +14,7 @@ restart_ingress=0
 daemon_reload=0
 
 usage() {
-    echo "usage: install-node.sh --role <control|worker|ingress> --base-url <url> --version <version> [--restart <service>]" >&2
+    echo "usage: install-node.sh --role <control|worker|ingress> --base-url <url> --version <version> [--restart <service>] [--drained]" >&2
     exit 2
 }
 
@@ -58,6 +60,10 @@ while [ $# -gt 0 ]; do
     --restart)
         mark_restart "${2:-}"
         shift 2
+        ;;
+    --drained)
+        drained=1
+        shift
         ;;
     *)
         usage
@@ -146,6 +152,7 @@ install_binary() {
         restart_worker=1
         ;;
     virtax-vmm)
+        vmm_changed=1
         restart_worker=1
         ;;
     virtax-ingress)
@@ -557,6 +564,9 @@ worker)
         if systemctl is-active --quiet virtax-worker.service; then
             systemctl stop virtax-worker.service
         fi
+        if [ "$drained" -eq 1 ] && [ "$vmm_changed" -eq 1 ]; then
+            systemctl kill --kill-who=all --signal=SIGTERM virtax-worker.service 2>/dev/null || true
+        fi
         if systemctl is-active --quiet virtax-storage.service; then
             systemctl restart virtax-storage.service
         else
@@ -566,7 +576,16 @@ worker)
         say "virtax-storage and virtax-worker restarted"
     else
         ensure_service virtax-storage.service 0
-        ensure_service virtax-worker.service "$restart_worker"
+        if [ "$drained" -eq 1 ] && [ "$vmm_changed" -eq 1 ]; then
+            if systemctl is-active --quiet virtax-worker.service; then
+                systemctl stop virtax-worker.service
+            fi
+            systemctl kill --kill-who=all --signal=SIGTERM virtax-worker.service 2>/dev/null || true
+            systemctl start virtax-worker.service
+            say "virtax-worker restarted (refreshed spare VMMs)"
+        else
+            ensure_service virtax-worker.service "$restart_worker"
+        fi
     fi
     ;;
 ingress)

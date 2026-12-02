@@ -16,6 +16,7 @@ use crate::up::{
 };
 
 const INSTALL_NODE: &str = include_str!("../node/install-node.sh");
+const WORKER_UNIT: &str = include_str!("../node/systemd/virtax-worker.service");
 
 fn worker_member(
     name: &str,
@@ -323,6 +324,24 @@ fn run_service_convergence(
     restart_flags: &[&str],
     daemon_reload: bool,
 ) -> (bool, Vec<String>) {
+    run_service_convergence_with_vmm(
+        role,
+        active_units,
+        restart_flags,
+        daemon_reload,
+        false,
+        false,
+    )
+}
+
+fn run_service_convergence_with_vmm(
+    role: &str,
+    active_units: &[&str],
+    restart_flags: &[&str],
+    daemon_reload: bool,
+    drained: bool,
+    vmm_changed: bool,
+) -> (bool, Vec<String>) {
     let mark_start = INSTALL_NODE
         .find("mark_restart() {")
         .expect("install-node.sh has mark_restart");
@@ -366,7 +385,9 @@ fn run_service_convergence(
     }
 
     let script = format!(
-        "set -euo pipefail\nrole='{role}'\nrestart_control=0\nrestart_console=0\nrestart_storage=0\nrestart_worker=0\nrestart_ingress=0\ndaemon_reload={}\nsay() {{ :; }}\n{}\n{}\n{}",
+        "set -euo pipefail\nrole='{role}'\ndrained={}\nvmm_changed={}\nrestart_control=0\nrestart_console=0\nrestart_storage=0\nrestart_worker=0\nrestart_ingress=0\ndaemon_reload={}\nsay() {{ :; }}\n{}\n{}\n{}",
+        usize::from(drained),
+        usize::from(vmm_changed),
         usize::from(daemon_reload),
         &INSTALL_NODE[mark_start..mark_end],
         restart_invocations,
@@ -493,5 +514,64 @@ fn install_node_does_not_restart_active_unchanged_control_or_ingress_services() 
     assert!(
         !calls.iter().any(|c| c.starts_with("restart ")),
         "{calls:?}"
+    );
+}
+
+#[test]
+fn worker_systemd_unit_preserves_running_vmms_across_worker_restarts() {
+    assert!(
+        WORKER_UNIT
+            .lines()
+            .any(|line| line.trim() == "KillMode=process"),
+        "virtax-worker.service must set KillMode=process"
+    );
+    assert!(
+        WORKER_UNIT
+            .lines()
+            .any(|line| line.trim() == "RuntimeDirectoryPreserve=yes"),
+        "virtax-worker.service must preserve /run/virtax/vmm sockets"
+    );
+}
+
+#[test]
+fn install_node_refreshes_spare_vmms_only_when_drained_and_vmm_changed() {
+    // Undrained worker with vmm_changed=1 must NEVER kill VMMs.
+    let (ok, calls) = run_service_convergence_with_vmm(
+        "worker",
+        &["virtax-storage.service", "virtax-worker.service"],
+        &["virtax-worker.service"],
+        false,
+        false,
+        true,
+    );
+    assert!(ok);
+    assert!(
+        !calls.iter().any(|c| c.starts_with("kill ")),
+        "undrained worker must not kill VMMs: {calls:?}"
+    );
+
+    // Drained worker with vmm_changed=1 stops worker, signals idle spare VMMs, then starts worker.
+    let (ok, calls) = run_service_convergence_with_vmm(
+        "worker",
+        &["virtax-storage.service", "virtax-worker.service"],
+        &["virtax-storage.service"],
+        false,
+        true,
+        true,
+    );
+    assert!(ok);
+    let ops: Vec<&str> = calls
+        .iter()
+        .filter(|c| !c.starts_with("enable "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        ops,
+        vec![
+            "stop virtax-worker.service",
+            "kill --kill-who=all --signal=SIGTERM virtax-worker.service",
+            "restart virtax-storage.service",
+            "start virtax-worker.service",
+        ]
     );
 }
