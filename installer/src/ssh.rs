@@ -90,16 +90,18 @@ pub async fn write_root_file(
     remote_path: &str,
     contents: &str,
     mode: &str,
-) -> Result<()> {
+) -> Result<bool> {
+    let expected_mode = mode.trim_start_matches('0');
     let cmd = format!(
-        "sudo sh -eu -c 'dest=$1; mode=$2; mkdir -p \"$(dirname \"$dest\")\"; tmp=$(mktemp \"$dest.XXXXXX\"); if cat >\"$tmp\" && chmod \"$mode\" \"$tmp\" && mv -f \"$tmp\" \"$dest\"; then exit 0; else rm -f \"$tmp\"; exit 1; fi' _ {} {}",
+        "sudo sh -eu -c 'dest=$1; mode=$2; want_mode=$3; mkdir -p \"$(dirname \"$dest\")\"; tmp=$(mktemp \"$dest.XXXXXX\"); trap \"rm -f \\\"$tmp\\\"\" EXIT; cat >\"$tmp\"; if [ -f \"$dest\" ] && cmp -s \"$tmp\" \"$dest\"; then cur_mode=$(stat -c \"%a\" \"$dest\" 2>/dev/null || echo \"\"); if [ \"$cur_mode\" = \"$want_mode\" ]; then echo unchanged; exit 0; fi; fi; chmod \"$mode\" \"$tmp\"; mv -f \"$tmp\" \"$dest\"; trap - EXIT; echo changed' _ {} {} {}",
         shell_quote(remote_path),
         shell_quote(mode),
+        shell_quote(expected_mode),
     );
-    run_stdin(target, &cmd, contents.as_bytes())
+    let output = run_stdin(target, &cmd, contents.as_bytes())
         .await
         .with_context(|| format!("failed to write {remote_path} on {target}"))?;
-    Ok(())
+    Ok(output.stdout.trim() == "changed")
 }
 
 pub struct Tunnel {

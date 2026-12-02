@@ -113,9 +113,13 @@ virtax-sdk = { version = "0.1", registry = "virtax" }
 - Persists generated secrets (`kek`, `node-key`, default self-signed CA if no custom issuers are set, and the operator `api-key`) in `.virtax-state/` next to `cluster.toml` (gitignored, mode `0700`/`0600`).
 - Validates worker `stretches` across all workers so no two workers allocate from overlapping byte ranges of the same NVMe namespace.
 - Runs parallel SSH preflight checks on all hosts (Ubuntu/Debian, `x86_64`, passwordless `sudo`, `systemd`, plus `/dev/kvm` and exact kernel match for `virtax_host.ko` on workers).
-- Installs and starts `virtax-control.service` and `virtax-console.service` on control nodes.
+- Converges `virtax-control.service` and `virtax-console.service` on control nodes, skipping nodes that are already up to date.
 - Opens an ephemeral `ssh -L` tunnel to the control plane leader (so private-network control APIs work over SSH without public exposure).
-- Installs and starts `virtax-storage.service` + `virtax-worker.service` on workers and `virtax-ingress.service` on ingress nodes, then joins each learner via the control plane's `Cluster/Join` gRPC RPC.
+- Reconciles workers safely:
+  1. Installs, starts, and joins new workers first (`Cluster/Join`), waiting until each reports healthy capacity.
+  2. Probes existing workers and skips unchanged ones without restarting services or touching `virtax_host.ko`. When a worker needs an upgrade or config change (worker, storage, guest bundle, or kmod), drains it first (`Cluster/Drain`), waits until drained, applies changes, waits for it to come back healthy, and undrains it (`Cluster/Undrain`).
+  3. Drains and removes workers deleted from `cluster.toml` (`Cluster/Drain` → `Cluster/Leave`).
+- Reconciles ingress nodes (joining new ones, skipping unchanged ones, and removing deleted ones via `Cluster/Leave`).
 
 ## 4. Automated releases (GitHub Actions)
 

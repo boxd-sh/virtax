@@ -4,10 +4,41 @@ set -euo pipefail
 role=""
 base_url=""
 version=""
+restart_control=0
+restart_console=0
+restart_storage=0
+restart_worker=0
+restart_ingress=0
+daemon_reload=0
 
 usage() {
-    echo "usage: install-node.sh --role <control|worker|ingress> --base-url <url> --version <version>" >&2
+    echo "usage: install-node.sh --role <control|worker|ingress> --base-url <url> --version <version> [--restart <service>]" >&2
     exit 2
+}
+
+mark_restart() {
+    case "$1" in
+    virtax-control.service)
+        restart_control=1
+        ;;
+    virtax-console.service)
+        restart_console=1
+        ;;
+    virtax-storage.service)
+        restart_storage=1
+        restart_worker=1
+        ;;
+    virtax-worker.service)
+        restart_worker=1
+        ;;
+    virtax-ingress.service)
+        restart_ingress=1
+        ;;
+    *)
+        echo "unknown service for --restart: $1" >&2
+        exit 2
+        ;;
+    esac
 }
 
 while [ $# -gt 0 ]; do
@@ -22,6 +53,10 @@ while [ $# -gt 0 ]; do
         ;;
     --version)
         version=${2:-}
+        shift 2
+        ;;
+    --restart)
+        mark_restart "${2:-}"
         shift 2
         ;;
     *)
@@ -93,13 +128,41 @@ fetch_verified() {
 
 install_binary() {
     local src=$1 name=$2
-    install -m 0755 "$src" "/usr/local/bin/$name.new"
-    mv -f "/usr/local/bin/$name.new" "/usr/local/bin/$name"
+    local dest="/usr/local/bin/$name"
+    if [ -x "$dest" ] && cmp -s "$src" "$dest"; then
+        return 0
+    fi
+    install -m 0755 "$src" "$dest.new"
+    mv -f "$dest.new" "$dest"
+    case "$name" in
+    virtax-control)
+        restart_control=1
+        ;;
+    virtax-console)
+        restart_console=1
+        ;;
+    virtax-worker)
+        restart_storage=1
+        restart_worker=1
+        ;;
+    virtax-vmm)
+        restart_worker=1
+        ;;
+    virtax-ingress)
+        restart_ingress=1
+        ;;
+    esac
 }
 
 install_unit() {
     local src=$1 name=$2
-    install -m 0644 "$src" "/etc/systemd/system/$name"
+    local dest="/etc/systemd/system/$name"
+    if [ -f "$dest" ] && cmp -s "$src" "$dest"; then
+        return 0
+    fi
+    install -m 0644 "$src" "$dest"
+    daemon_reload=1
+    mark_restart "$name"
 }
 
 install_server_bundle() {
@@ -236,6 +299,8 @@ install_host_module() {
         fi
         install -m 0644 "$module" "$dest"
         /sbin/depmod -a "$running"
+        restart_storage=1
+        restart_worker=1
     fi
 
     printf 'virtax_host\n' >/etc/modules-load.d/virtax.conf
@@ -269,6 +334,7 @@ install_guest_bundle() {
     mv "$staging" /usr/share/virtax/guest
     rm -rf /usr/share/virtax/guest.old
     printf '%s\n' "$version" >"$stamp"
+    restart_worker=1
 }
 
 ensure_bpffs() {
@@ -306,6 +372,7 @@ ensure_amd_avic() {
     if systemctl is-active --quiet virtax-worker.service 2>/dev/null; then
         say "stopping virtax-worker to reload kvm_amd with avic=1"
         systemctl stop virtax-worker.service
+        restart_worker=1
     fi
 
     if ! /sbin/rmmod kvm_amd; then
@@ -393,6 +460,7 @@ ensure_intel_apicv() {
     if systemctl is-active --quiet virtax-worker.service 2>/dev/null; then
         say "stopping virtax-worker to reload kvm_intel with APICv/IPIv enabled"
         systemctl stop virtax-worker.service
+        restart_worker=1
     fi
 
     if ! /sbin/rmmod kvm_intel; then
@@ -444,6 +512,12 @@ fetch_sums
 install_server_bundle
 
 if [ "$role" = "worker" ]; then
+    if [ ! -f /etc/modules-load.d/virtax.conf ]; then
+        printf 'virtax_host\n' >/etc/modules-load.d/virtax.conf
+    fi
+    if ! grep -q '^virtax_host ' /proc/modules; then
+        /sbin/modprobe virtax_host
+    fi
     ensure_amd_avic
     ensure_intel_apicv
     ensure_bpffs
@@ -454,24 +528,48 @@ if [ "$role" = "ingress" ]; then
     ensure_bpffs
 fi
 
-systemctl daemon-reload
+if [ "$daemon_reload" -eq 1 ]; then
+    systemctl daemon-reload
+fi
+
+ensure_service() {
+    local unit=$1 should_restart=$2
+    systemctl enable "$unit" >/dev/null
+    if ! systemctl is-active --quiet "$unit"; then
+        systemctl start "$unit"
+        say "$unit started"
+    elif [ "$should_restart" -eq 1 ]; then
+        systemctl restart "$unit"
+        say "$unit restarted"
+    else
+        say "$unit is already up to date"
+    fi
+}
 
 case "$role" in
 control)
-    systemctl enable virtax-control.service virtax-console.service >/dev/null
-    systemctl restart virtax-control.service
-    systemctl restart virtax-console.service
-    say "virtax-control and virtax-console are active"
+    ensure_service virtax-control.service "$restart_control"
+    ensure_service virtax-console.service "$restart_console"
     ;;
 worker)
     systemctl enable virtax-storage.service virtax-worker.service >/dev/null
-    systemctl restart virtax-storage.service
-    systemctl restart virtax-worker.service
-    say "virtax-storage and virtax-worker are active"
+    if [ "$restart_storage" -eq 1 ]; then
+        if systemctl is-active --quiet virtax-worker.service; then
+            systemctl stop virtax-worker.service
+        fi
+        if systemctl is-active --quiet virtax-storage.service; then
+            systemctl restart virtax-storage.service
+        else
+            systemctl start virtax-storage.service
+        fi
+        systemctl start virtax-worker.service
+        say "virtax-storage and virtax-worker restarted"
+    else
+        ensure_service virtax-storage.service 0
+        ensure_service virtax-worker.service "$restart_worker"
+    fi
     ;;
 ingress)
-    systemctl enable virtax-ingress.service >/dev/null
-    systemctl restart virtax-ingress.service
-    say "virtax-ingress is active"
+    ensure_service virtax-ingress.service "$restart_ingress"
     ;;
 esac

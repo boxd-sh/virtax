@@ -3,6 +3,8 @@ mod boxd_kernel_tests;
 mod control_api;
 #[cfg(test)]
 mod kernels_tests;
+#[cfg(test)]
+mod reconcile_tests;
 mod render;
 mod spec;
 mod ssh;
@@ -43,13 +45,15 @@ const UP_AFTER_HELP: &str = "\
 Rollout sequence:
   1. Validate cluster.toml and every rendered Virtax node config locally.
   2. Preflight all hosts over SSH in parallel (OS, arch, sudo, KVM, worker kernel match).
-  3. Install & start control nodes (virtax-control + virtax-console) and mint an operator API key.
+  3. Converge control nodes (skipping nodes that are already up to date) and mint an operator API key.
   4. Tunnel to the Raft leader over SSH (works with private-network control planes).
-  5. Install & start workers (virtax-storage + virtax-worker + virtax_host.ko) and ingress nodes,
-     then join each learner to the cluster via Cluster/Join.
+  5. Add and join new workers first (waiting until healthy), then upgrade existing workers that
+     changed one by one (draining VMs off each worker before updating worker, storage, or kmod,
+     then undraining), then drain and remove workers deleted from cluster.toml.
+  6. Converge ingress nodes (joining new ones, skipping unchanged ones, and removing deleted ones).
 
-Re-running `up` is idempotent and can be used to apply config changes, add nodes, or roll out
-a new release version.";
+Re-running `up` is safe and idempotent: unchanged nodes are not restarted, upgraded workers are
+drained first, added nodes are joined, and removed nodes are drained and left cleanly.";
 
 #[derive(Parser)]
 #[command(
@@ -84,6 +88,9 @@ enum Command {
         /// Validate cluster.toml, initialize state, and render node configs without touching remote hosts
         #[arg(long)]
         dry_run: bool,
+        /// Seconds to wait for each worker to finish draining before failing
+        #[arg(long, default_value_t = 600)]
+        drain_timeout: u64,
     },
 }
 
@@ -123,7 +130,16 @@ async fn main() -> ExitCode {
             cluster,
             state,
             dry_run,
-        } => up::run(&cluster, state.as_deref(), dry_run).await,
+            drain_timeout,
+        } => {
+            up::run(
+                &cluster,
+                state.as_deref(),
+                dry_run,
+                std::time::Duration::from_secs(drain_timeout),
+            )
+            .await
+        }
     };
 
     match result {

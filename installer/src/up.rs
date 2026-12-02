@@ -1,15 +1,22 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use virtax_cluster::proto::{Member, Membership};
 
-use crate::control_api::ControlSession;
-use crate::render::{RenderedCluster, render_all};
+use crate::control_api::{ControlSession, MemberKind, member_name_and_kind};
+use crate::render::{
+    RenderedCluster, RenderedControl, RenderedIngress, RenderedWorker, render_all,
+};
 use crate::spec::ClusterSpec;
 use crate::ssh::{self, shell_quote};
 use crate::state::ClusterState;
 
 const INSTALL_NODE_SCRIPT: &str = include_str!("../node/install-node.sh");
+const WORKER_READY_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ReleaseManifest {
@@ -52,7 +59,99 @@ case "$running" in {allowed}) ;; *) echo "this host runs kernel $running, "{refu
     )
 }
 
-pub async fn run(cluster_path: &Path, state_dir: Option<&Path>, dry_run: bool) -> Result<()> {
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProbeResult {
+    /// Reasons requiring a restart/reload (and therefore a worker drain first).
+    pub(crate) drain_reasons: Vec<String>,
+    /// Reasons requiring only starting inactive services or mounting prerequisites.
+    pub(crate) start_reasons: Vec<String>,
+}
+
+impl ProbeResult {
+    pub(crate) fn is_up_to_date(&self) -> bool {
+        self.drain_reasons.is_empty() && self.start_reasons.is_empty()
+    }
+
+    pub(crate) fn needs_drain(&self) -> bool {
+        !self.drain_reasons.is_empty()
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        self.drain_reasons
+            .iter()
+            .chain(&self.start_reasons)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReconcilePlan {
+    pub(crate) workers_to_add: Vec<String>,
+    pub(crate) workers_existing: Vec<String>,
+    pub(crate) workers_to_remove: Vec<String>,
+    pub(crate) ingress_to_add: Vec<String>,
+    pub(crate) ingress_existing: Vec<String>,
+    pub(crate) ingress_to_remove: Vec<String>,
+}
+
+pub(crate) fn plan_reconcile(spec: &ClusterSpec, members: &[Member]) -> ReconcilePlan {
+    let mut member_workers = BTreeSet::new();
+    let mut member_ingress = BTreeSet::new();
+    for member in members {
+        match member_name_and_kind(member) {
+            Some((name, MemberKind::Worker)) => {
+                member_workers.insert(name);
+            }
+            Some((name, MemberKind::Ingress)) => {
+                member_ingress.insert(name);
+            }
+            None => {}
+        }
+    }
+
+    let mut plan = ReconcilePlan::default();
+
+    let mut spec_workers = BTreeSet::new();
+    for node in &spec.worker {
+        spec_workers.insert(node.name.as_str());
+        if member_workers.contains(node.name.as_str()) {
+            plan.workers_existing.push(node.name.clone());
+        } else {
+            plan.workers_to_add.push(node.name.clone());
+        }
+    }
+    for existing in &member_workers {
+        if !spec_workers.contains(existing) {
+            plan.workers_to_remove.push((*existing).to_owned());
+        }
+    }
+
+    let mut spec_ingress = BTreeSet::new();
+    for node in &spec.ingress {
+        spec_ingress.insert(node.name.as_str());
+        if member_ingress.contains(node.name.as_str()) {
+            plan.ingress_existing.push(node.name.clone());
+        } else {
+            plan.ingress_to_add.push(node.name.clone());
+        }
+    }
+    for existing in &member_ingress {
+        if !spec_ingress.contains(existing) {
+            plan.ingress_to_remove.push((*existing).to_owned());
+        }
+    }
+
+    plan
+}
+
+pub async fn run(
+    cluster_path: &Path,
+    state_dir: Option<&Path>,
+    dry_run: bool,
+    drain_timeout: Duration,
+) -> Result<()> {
     let spec = ClusterSpec::load(cluster_path)?;
     let state_path = match state_dir {
         Some(path) => path.to_path_buf(),
@@ -92,8 +191,28 @@ pub async fn run(cluster_path: &Path, state_dir: Option<&Path>, dry_run: bool) -
         session.leader_name()
     );
 
-    install_workers(&spec, &rendered, base_url, &manifest.version, &session).await?;
-    install_ingress(&spec, &rendered, base_url, &manifest.version, &session).await?;
+    let initial_nodes = session.nodes().await?;
+    let plan = plan_reconcile(&spec, &initial_nodes.members);
+
+    reconcile_workers(
+        &spec,
+        &rendered,
+        &plan,
+        base_url,
+        &manifest.version,
+        &session,
+        drain_timeout,
+    )
+    .await?;
+    reconcile_ingress(
+        &spec,
+        &rendered,
+        &plan,
+        base_url,
+        &manifest.version,
+        &session,
+    )
+    .await?;
 
     let nodes = session.nodes().await?;
     session.close().await;
@@ -231,25 +350,44 @@ async fn install_controls(
     version: &str,
 ) -> Result<()> {
     for (node, files) in spec.control.iter().zip(&rendered.controls) {
+        let probe = probe_control(&node.ssh, version, files)
+            .await
+            .with_context(|| format!("failed to probe control node '{}'", node.name))?;
+        if probe.is_up_to_date() {
+            println!(
+                "virtax-install: control node '{}' is already up to date (release {version})",
+                node.name
+            );
+            continue;
+        }
         println!(
-            "virtax-install: installing control node '{}' on {}...",
-            node.name, node.ssh
+            "virtax-install: converging control node '{}' on {} ({})...",
+            node.name,
+            node.ssh,
+            probe.summary()
         );
-        ssh::write_root_file(
+        let control_changed = ssh::write_root_file(
             &node.ssh,
             "/etc/virtax/control.toml",
             &files.control_toml,
             "0600",
         )
         .await?;
-        ssh::write_root_file(
+        let console_changed = ssh::write_root_file(
             &node.ssh,
             "/etc/virtax/console.env",
             &files.console_env,
             "0644",
         )
         .await?;
-        run_node_installer(&node.ssh, "control", base_url, version).await?;
+        let mut restarts = Vec::new();
+        if control_changed {
+            restarts.push("virtax-control.service");
+        }
+        if console_changed {
+            restarts.push("virtax-console.service");
+        }
+        run_node_installer(&node.ssh, "control", base_url, version, &restarts).await?;
         wait_for_tcp(&node.ssh, &node.at, virtax_control_api::PORT, &node.name).await?;
     }
     Ok(())
@@ -294,40 +432,33 @@ exit 1
     Ok(())
 }
 
-async fn install_workers(
+async fn reconcile_workers(
     spec: &ClusterSpec,
     rendered: &RenderedCluster,
+    plan: &ReconcilePlan,
     base_url: &str,
     version: &str,
     session: &ControlSession,
+    drain_timeout: Duration,
 ) -> Result<()> {
-    for (node, files) in spec.worker.iter().zip(&rendered.workers) {
+    let by_name: BTreeMap<&str, (&crate::spec::WorkerNode, &RenderedWorker)> = spec
+        .worker
+        .iter()
+        .zip(&rendered.workers)
+        .map(|(node, files)| (node.name.as_str(), (node, files)))
+        .collect();
+
+    // 1. Add and join new workers first so capacity is online before draining any existing or removed worker.
+    for name in &plan.workers_to_add {
+        let &(node, files) = by_name
+            .get(name.as_str())
+            .with_context(|| format!("worker '{name}' missing from cluster spec"))?;
         println!(
-            "virtax-install: installing worker node '{}' on {}...",
+            "virtax-install: adding worker node '{}' on {}...",
             node.name, node.ssh
         );
-        ssh::write_root_file(
-            &node.ssh,
-            "/etc/virtax/worker.toml",
-            &files.worker_toml,
-            "0600",
-        )
-        .await?;
-        ssh::write_root_file(
-            &node.ssh,
-            "/etc/virtax/storage.toml",
-            &files.storage_toml,
-            "0600",
-        )
-        .await?;
-        ssh::write_root_file(
-            &node.ssh,
-            "/etc/virtax/worker.env",
-            &files.worker_env,
-            "0644",
-        )
-        .await?;
-        run_node_installer(&node.ssh, "worker", base_url, version).await?;
+        let restarts = write_worker_configs(&node.ssh, files).await?;
+        run_node_installer(&node.ssh, "worker", base_url, version, &restarts).await?;
         wait_for_tcp(
             &node.ssh,
             &node.at.to_string(),
@@ -344,37 +475,157 @@ async fn install_workers(
         } else {
             println!("  worker '{}' is already a cluster member", node.name);
         }
+        session
+            .wait_for_worker_ready(&node.name, WORKER_READY_TIMEOUT)
+            .await?;
+        println!("  worker '{}' is healthy and ready", node.name);
     }
+
+    // 2. Converge existing workers one by one, skipping unchanged ones and draining before any upgrade/restart.
+    for name in &plan.workers_existing {
+        let &(node, files) = by_name
+            .get(name.as_str())
+            .with_context(|| format!("worker '{name}' missing from cluster spec"))?;
+        let probe = probe_worker(&node.ssh, version, files)
+            .await
+            .with_context(|| format!("failed to probe worker node '{}'", node.name))?;
+        if probe.is_up_to_date() {
+            println!(
+                "virtax-install: worker '{}' is already up to date (release {version})",
+                node.name
+            );
+            continue;
+        }
+
+        if probe.needs_drain() {
+            println!(
+                "virtax-install: upgrading worker '{}' on {} ({})...",
+                node.name,
+                node.ssh,
+                probe.summary()
+            );
+
+            let current_nodes = session.nodes().await?;
+            let was_serving = current_nodes
+                .members
+                .iter()
+                .find(|member| {
+                    member_name_and_kind(member) == Some((node.name.as_str(), MemberKind::Worker))
+                })
+                .is_some_and(|member| member.membership() == Membership::Serving);
+
+            session.drain_and_wait(&node.name, drain_timeout).await?;
+
+            let restarts = write_worker_configs(&node.ssh, files).await?;
+            run_node_installer(&node.ssh, "worker", base_url, version, &restarts).await?;
+            wait_for_tcp(
+                &node.ssh,
+                &node.at.to_string(),
+                virtax_cluster::ports::WORKERS,
+                &node.name,
+            )
+            .await?;
+            session
+                .wait_for_worker_ready(&node.name, WORKER_READY_TIMEOUT)
+                .await?;
+
+            if was_serving {
+                session.undrain_worker(&node.name).await?;
+                println!("  undrained worker '{}'", node.name);
+            } else {
+                println!(
+                    "  worker '{}' was already drained before rollout; leaving it drained (run 'vx node undrain {}' to return it to service)",
+                    node.name, node.name
+                );
+            }
+        } else {
+            println!(
+                "virtax-install: converging worker '{}' on {} ({})...",
+                node.name,
+                node.ssh,
+                probe.summary()
+            );
+            run_node_installer(&node.ssh, "worker", base_url, version, &[]).await?;
+            wait_for_tcp(
+                &node.ssh,
+                &node.at.to_string(),
+                virtax_cluster::ports::WORKERS,
+                &node.name,
+            )
+            .await?;
+            session
+                .wait_for_worker_ready(&node.name, WORKER_READY_TIMEOUT)
+                .await?;
+        }
+    }
+
+    // 3. Drain and leave workers removed from cluster.toml.
+    for name in &plan.workers_to_remove {
+        println!("virtax-install: removing worker '{name}' (no longer in cluster.toml)...");
+        session.drain_and_wait(name, drain_timeout).await?;
+        if session.leave(name).await? {
+            println!("  worker '{name}' left cluster");
+        } else {
+            println!("  worker '{name}' was already removed from cluster");
+        }
+    }
+
     Ok(())
 }
 
-async fn install_ingress(
+async fn write_worker_configs(target: &str, files: &RenderedWorker) -> Result<Vec<&'static str>> {
+    let worker_toml_changed = ssh::write_root_file(
+        target,
+        "/etc/virtax/worker.toml",
+        &files.worker_toml,
+        "0600",
+    )
+    .await?;
+    let storage_toml_changed = ssh::write_root_file(
+        target,
+        "/etc/virtax/storage.toml",
+        &files.storage_toml,
+        "0600",
+    )
+    .await?;
+    let worker_env_changed =
+        ssh::write_root_file(target, "/etc/virtax/worker.env", &files.worker_env, "0644").await?;
+
+    let mut restarts = Vec::new();
+    if storage_toml_changed {
+        restarts.push("virtax-storage.service");
+    }
+    if worker_toml_changed || worker_env_changed {
+        restarts.push("virtax-worker.service");
+    }
+    Ok(restarts)
+}
+
+async fn reconcile_ingress(
     spec: &ClusterSpec,
     rendered: &RenderedCluster,
+    plan: &ReconcilePlan,
     base_url: &str,
     version: &str,
     session: &ControlSession,
 ) -> Result<()> {
-    for (node, files) in spec.ingress.iter().zip(&rendered.ingress) {
+    let by_name: BTreeMap<&str, (&crate::spec::IngressNode, &RenderedIngress)> = spec
+        .ingress
+        .iter()
+        .zip(&rendered.ingress)
+        .map(|(node, files)| (node.name.as_str(), (node, files)))
+        .collect();
+
+    for name in &plan.ingress_to_add {
+        let &(node, files) = by_name
+            .get(name.as_str())
+            .with_context(|| format!("ingress '{name}' missing from cluster spec"))?;
         println!(
-            "virtax-install: installing ingress node '{}' on {}...",
+            "virtax-install: adding ingress node '{}' on {}...",
             node.name, node.ssh
         );
-        ssh::write_root_file(
-            &node.ssh,
-            "/etc/virtax/ingress.toml",
-            &files.ingress_toml,
-            "0600",
-        )
-        .await?;
-        ssh::write_root_file(
-            &node.ssh,
-            "/etc/virtax/ingress.env",
-            &files.ingress_env,
-            "0644",
-        )
-        .await?;
-        run_node_installer(&node.ssh, "ingress", base_url, version).await?;
+        let restarts = write_ingress_configs(&node.ssh, files).await?;
+        run_node_installer(&node.ssh, "ingress", base_url, version, &restarts).await?;
 
         let joined = session.join_ingress(&node.name, &node.at).await?;
         if joined {
@@ -383,16 +634,82 @@ async fn install_ingress(
             println!("  ingress '{}' is already a cluster member", node.name);
         }
     }
+
+    for name in &plan.ingress_existing {
+        let &(node, files) = by_name
+            .get(name.as_str())
+            .with_context(|| format!("ingress '{name}' missing from cluster spec"))?;
+        let probe = probe_ingress(&node.ssh, version, files)
+            .await
+            .with_context(|| format!("failed to probe ingress node '{}'", node.name))?;
+        if probe.is_up_to_date() {
+            println!(
+                "virtax-install: ingress '{}' is already up to date (release {version})",
+                node.name
+            );
+            continue;
+        }
+        println!(
+            "virtax-install: converging ingress node '{}' on {} ({})...",
+            node.name,
+            node.ssh,
+            probe.summary()
+        );
+        let restarts = write_ingress_configs(&node.ssh, files).await?;
+        run_node_installer(&node.ssh, "ingress", base_url, version, &restarts).await?;
+    }
+
+    for name in &plan.ingress_to_remove {
+        println!("virtax-install: removing ingress '{name}' (no longer in cluster.toml)...");
+        if session.leave(name).await? {
+            println!("  ingress '{name}' left cluster");
+        } else {
+            println!("  ingress '{name}' was already removed from cluster");
+        }
+    }
+
     Ok(())
 }
 
-async fn run_node_installer(target: &str, role: &str, base_url: &str, version: &str) -> Result<()> {
-    let cmd = format!(
+async fn write_ingress_configs(target: &str, files: &RenderedIngress) -> Result<Vec<&'static str>> {
+    let ingress_toml_changed = ssh::write_root_file(
+        target,
+        "/etc/virtax/ingress.toml",
+        &files.ingress_toml,
+        "0600",
+    )
+    .await?;
+    let ingress_env_changed = ssh::write_root_file(
+        target,
+        "/etc/virtax/ingress.env",
+        &files.ingress_env,
+        "0644",
+    )
+    .await?;
+    let mut restarts = Vec::new();
+    if ingress_toml_changed || ingress_env_changed {
+        restarts.push("virtax-ingress.service");
+    }
+    Ok(restarts)
+}
+
+async fn run_node_installer(
+    target: &str,
+    role: &str,
+    base_url: &str,
+    version: &str,
+    restarts: &[&str],
+) -> Result<()> {
+    let mut cmd = format!(
         "sudo bash -s -- --role {} --base-url {} --version {}",
         shell_quote(role),
         shell_quote(base_url),
         shell_quote(version)
     );
+    for service in restarts {
+        cmd.push_str(" --restart ");
+        cmd.push_str(&shell_quote(service));
+    }
     let output = ssh::run_stdin(target, &cmd, INSTALL_NODE_SCRIPT.as_bytes())
         .await
         .with_context(|| format!("install-node.sh ({role}) failed on {target}"))?;
@@ -402,6 +719,198 @@ async fn run_node_installer(target: &str, role: &str, base_url: &str, version: &
         }
     }
     Ok(())
+}
+
+pub(crate) fn sha256_hex(contents: &str) -> String {
+    let digest = Sha256::digest(contents.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn file_check_snippet(path: &str, contents: &str, mode: &str, label: &str) -> String {
+    let expected_sum = sha256_hex(contents);
+    let expected_mode = mode.trim_start_matches('0');
+    format!(
+        "check_file {} {} {} {}\n",
+        shell_quote(path),
+        shell_quote(&expected_sum),
+        shell_quote(expected_mode),
+        shell_quote(label),
+    )
+}
+
+const PROBE_HELPERS: &str = r#"set -eu
+check_file() {
+    path=$1
+    want_sum=$2
+    want_mode=$3
+    label=$4
+    if [ ! -f "$path" ]; then
+        echo "drain:$label missing"
+        return
+    fi
+    cur_sum=$(sha256sum "$path" | awk '{print $1}')
+    cur_mode=$(stat -c '%a' "$path" 2>/dev/null || echo "")
+    if [ "$cur_sum" != "$want_sum" ] || [ "$cur_mode" != "$want_mode" ]; then
+        echo "drain:$label changed"
+    fi
+}
+check_stamp() {
+    stamp=$1
+    want=$2
+    label=$3
+    if [ ! -f "$stamp" ]; then
+        echo "drain:$label not installed"
+        return
+    fi
+    cur=$(cat "$stamp" 2>/dev/null || echo "")
+    if [ "$cur" != "$want" ]; then
+        echo "drain:$label $cur -> $want"
+    fi
+}
+check_service() {
+    unit=$1
+    if ! systemctl is-active --quiet "$unit" 2>/dev/null; then
+        echo "start:$unit inactive"
+    fi
+}
+"#;
+
+pub(crate) fn control_probe_script(version: &str, files: &RenderedControl) -> String {
+    let mut script = String::from(PROBE_HELPERS);
+    script.push_str(&file_check_snippet(
+        "/etc/virtax/control.toml",
+        &files.control_toml,
+        "0600",
+        "control.toml",
+    ));
+    script.push_str(&file_check_snippet(
+        "/etc/virtax/console.env",
+        &files.console_env,
+        "0644",
+        "console.env",
+    ));
+    script.push_str(&format!(
+        "check_stamp /var/lib/virtax/installed-server-version-control {} 'server release'\n",
+        shell_quote(version)
+    ));
+    script.push_str(
+        "[ -x /usr/local/bin/virtax-control ] && [ -x /usr/local/bin/virtax-console ] || echo 'drain:control binaries missing'\n",
+    );
+    script.push_str("check_service virtax-control.service\n");
+    script.push_str("check_service virtax-console.service\n");
+    script
+}
+
+pub(crate) fn worker_probe_script(version: &str, files: &RenderedWorker) -> String {
+    let mut script = String::from(PROBE_HELPERS);
+    script.push_str(&file_check_snippet(
+        "/etc/virtax/worker.toml",
+        &files.worker_toml,
+        "0600",
+        "worker.toml",
+    ));
+    script.push_str(&file_check_snippet(
+        "/etc/virtax/storage.toml",
+        &files.storage_toml,
+        "0600",
+        "storage.toml",
+    ));
+    script.push_str(&file_check_snippet(
+        "/etc/virtax/worker.env",
+        &files.worker_env,
+        "0644",
+        "worker.env",
+    ));
+    script.push_str(&format!(
+        "check_stamp /var/lib/virtax/installed-server-version-worker {} 'server release'\n",
+        shell_quote(version)
+    ));
+    script.push_str(
+        "[ -x /usr/local/bin/virtax-worker ] && [ -x /usr/local/bin/virtax-vmm ] && [ -f \"/lib/modules/$(uname -r)/extra/virtax_host.ko\" ] || echo 'drain:worker binaries or kmod missing'\n",
+    );
+    script.push_str(&format!(
+        "check_stamp /var/lib/virtax/installed-guest-version {} 'guest bundle'\n",
+        shell_quote(version)
+    ));
+    script.push_str(
+        "[ -f /usr/share/virtax/guest/manifest ] || echo 'drain:guest manifest missing'\n",
+    );
+    script.push_str(
+        "grep -q '^virtax_host ' /proc/modules || echo 'drain:virtax_host module not loaded'\n",
+    );
+    script.push_str("mountpoint -q /sys/fs/bpf || echo 'start:/sys/fs/bpf not mounted'\n");
+    script.push_str("check_service virtax-storage.service\n");
+    script.push_str("check_service virtax-worker.service\n");
+    script
+}
+
+pub(crate) fn ingress_probe_script(version: &str, files: &RenderedIngress) -> String {
+    let mut script = String::from(PROBE_HELPERS);
+    script.push_str(&file_check_snippet(
+        "/etc/virtax/ingress.toml",
+        &files.ingress_toml,
+        "0600",
+        "ingress.toml",
+    ));
+    script.push_str(&file_check_snippet(
+        "/etc/virtax/ingress.env",
+        &files.ingress_env,
+        "0644",
+        "ingress.env",
+    ));
+    script.push_str(&format!(
+        "check_stamp /var/lib/virtax/installed-server-version-ingress {} 'server release'\n",
+        shell_quote(version)
+    ));
+    script
+        .push_str("[ -x /usr/local/bin/virtax-ingress ] || echo 'drain:ingress binary missing'\n");
+    script.push_str("mountpoint -q /sys/fs/bpf || echo 'start:/sys/fs/bpf not mounted'\n");
+    script.push_str("check_service virtax-ingress.service\n");
+    script
+}
+
+pub(crate) fn parse_probe_output(stdout: &str) -> ProbeResult {
+    let mut result = ProbeResult::default();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(reason) = trimmed.strip_prefix("drain:") {
+            result.drain_reasons.push(reason.to_owned());
+        } else if let Some(reason) = trimmed.strip_prefix("start:") {
+            result.start_reasons.push(reason.to_owned());
+        }
+    }
+    result
+}
+
+async fn probe_control(
+    target: &str,
+    version: &str,
+    files: &RenderedControl,
+) -> Result<ProbeResult> {
+    let script = control_probe_script(version, files);
+    let output = ssh::run_stdin(target, "sudo sh -s", script.as_bytes()).await?;
+    Ok(parse_probe_output(&output.stdout))
+}
+
+async fn probe_worker(target: &str, version: &str, files: &RenderedWorker) -> Result<ProbeResult> {
+    let script = worker_probe_script(version, files);
+    let output = ssh::run_stdin(target, "sudo sh -s", script.as_bytes()).await?;
+    Ok(parse_probe_output(&output.stdout))
+}
+
+async fn probe_ingress(
+    target: &str,
+    version: &str,
+    files: &RenderedIngress,
+) -> Result<ProbeResult> {
+    let script = ingress_probe_script(version, files);
+    let output = ssh::run_stdin(target, "sudo sh -s", script.as_bytes()).await?;
+    Ok(parse_probe_output(&output.stdout))
 }
 
 async fn wait_for_tcp(target: &str, host: &str, port: u16, node_name: &str) -> Result<()> {
