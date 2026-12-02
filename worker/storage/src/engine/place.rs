@@ -160,6 +160,19 @@ impl Pools {
             }
         }
         let place = self.place(&segment)?;
+        self.retake(place, kind, ordinal, layer)
+    }
+
+    /// Takes again for `layer` a place this worker holds for it already and
+    /// that the layer no longer reads: its header is written anew, as `kind`
+    /// segment `ordinal`, before anything else is written there.
+    pub fn retake(
+        &self,
+        place: PoolPlace,
+        kind: SegmentKind,
+        ordinal: u32,
+        layer: &AnyLayer,
+    ) -> Result<PoolPlace, EngineError> {
         let header = self.header(kind, ordinal, layer, &place)?;
         let mut tries = 0;
         loop {

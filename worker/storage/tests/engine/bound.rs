@@ -2,12 +2,21 @@ use std::collections::BTreeSet;
 
 use super::*;
 
-const SEGMENT: u64 = MIB;
+fn segment_size() -> u64 {
+    std::env::var("VIRTAX_BOUND_SEGMENT_MIB")
+        .ok()
+        .and_then(|mib| mib.parse().ok())
+        .unwrap_or(1)
+        * MIB
+}
+
 const LAYER: &str = "v-0";
 
 #[derive(Default)]
 struct Peak {
     most: u64,
+    told: u64,
+    granted: u64,
     at_most: Option<Vec<u64>>,
     samples: u64,
 }
@@ -37,6 +46,7 @@ impl Cluster for Watching {
 
     fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
         let granted = self.inner.segment(layer);
+        self.peak.lock().expect("peak").granted += 1;
         self.sample();
         granted
     }
@@ -53,6 +63,7 @@ impl Cluster for Watching {
         let given_back = matches!(told, Told::GivenBack { .. });
         self.inner.tell(told);
         if given_back {
+            self.peak.lock().expect("peak").told += 1;
             self.sample();
         }
     }
@@ -70,12 +81,12 @@ struct Made {
 }
 
 fn made_of(stats: &virtax_storage::engine::LogStats, held: u64) -> Made {
-    let last = stats.end.saturating_sub(1) / SEGMENT;
+    let last = stats.end.saturating_sub(1) / segment_size();
     let written: BTreeSet<u32> = (0..=last as u32)
         .filter(|ordinal| !stats.given_back.contains(ordinal))
         .collect();
     let live = stats.live.len() as u64;
-    let older = stats.older_checkpoint.map_or(0, |at| at / SEGMENT);
+    let older = stats.older_checkpoint.map_or(0, |at| at / segment_size());
     let dead: Vec<u32> = written
         .iter()
         .copied()
@@ -98,7 +109,7 @@ fn made_of(stats: &virtax_storage::engine::LogStats, held: u64) -> Made {
         givable,
         waiting,
         checkpoints: stats.checkpoint_segments,
-        unpushed: (stats.end - stats.pushed.min(stats.end)).div_ceil(SEGMENT),
+        unpushed: (stats.end - stats.pushed.min(stats.end)).div_ceil(segment_size()),
     }
 }
 
@@ -109,7 +120,7 @@ fn a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at
         .and_then(|mib| mib.parse().ok())
         .unwrap_or(128)
         * MIB;
-    let place = Place::new(6 * size, SEGMENT, MIB / 2);
+    let place = Place::new(6 * size, segment_size(), segment_size() / 2);
     let rounds: u64 = std::env::var("VIRTAX_BOUND_ROUNDS")
         .ok()
         .and_then(|rounds| rounds.parse().ok())
@@ -204,7 +215,7 @@ fn a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at
     });
     let took = started.elapsed();
     let peak = peak.lock().expect("peak");
-    let bound = (size + size / 4) / SEGMENT + 2 + 2;
+    let bound = (size + size / 4) / segment_size() + 2 + 2;
     let in_flight = 16;
     let worst = worst.expect("samples");
     let last = engine
@@ -225,8 +236,8 @@ fn a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at
         rounds + 1,
         written as f64 / MIB as f64 / took.as_secs_f64(),
         peak.most,
-        peak.most * SEGMENT / MIB,
-        (peak.most * SEGMENT) as f64 / size as f64,
+        peak.most * segment_size() / MIB,
+        (peak.most * segment_size()) as f64 / size as f64,
         peak.samples,
         worst.held,
         worst.live,
@@ -238,6 +249,20 @@ fn a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at
         worst.unpushed,
     );
     assert_eq!(last.escapes, 0, "no write gave up waiting");
+    eprintln!(
+        "the layer told of its given-back segments {} times in {:?}, for {} segments it freed; it was granted {} segments: {:.2} reports a second",
+        peak.told,
+        took,
+        last.given_back.len(),
+        peak.granted,
+        (peak.told + peak.granted) as f64 / took.as_secs_f64()
+    );
+    let given = last.given_back.len() as u64;
+    assert!(
+        peak.told <= took.as_secs() + 2 + given / 4,
+        "a layer tells of its given-back segments once a second, or once four wait: {} times in {took:?} for {given} segments",
+        peak.told
+    );
     assert!(
         peak.most <= bound + in_flight,
         "the pool held {} segments of the log at its most, over the bound of {bound} and {in_flight} for what the newest checkpoint still reaches and what is in flight",

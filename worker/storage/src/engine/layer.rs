@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use super::EngineError;
-use super::cluster::{AnyLayer, LayerName, Told};
+use super::cluster::{AnyLayer, LayerName, PoolName, Told};
 use super::extents::{ExtentMap, Piece, Place};
 use super::format::{
     BLOCK, BLOCK_U64, Descriptor, EXTENT_BYTES, Entry, EntryKind, Extent, MAX_ENTRIES, MapHeader,
@@ -49,6 +49,8 @@ pub struct Layer {
     checkpoints: Mutex<Checkpoints>,
     readers: RwLock<()>,
     given_back: Mutex<BTreeSet<u32>>,
+    untold: Mutex<Untold>,
+    spare: Mutex<Vec<PoolPlace>>,
     last_read: std::sync::atomic::AtomicU64,
     written: std::sync::atomic::AtomicU64,
     spent: [std::sync::atomic::AtomicU64; 4],
@@ -193,6 +195,8 @@ impl Layer {
             checkpoints: Mutex::new(Checkpoints::default()),
             readers: RwLock::new(()),
             given_back: Mutex::new(BTreeSet::new()),
+            untold: Mutex::new(Untold::default()),
+            spare: Mutex::new(Vec::new()),
             last_read: std::sync::atomic::AtomicU64::new(now_ms()),
             written: std::sync::atomic::AtomicU64::new(0),
             spent: Default::default(),
@@ -322,7 +326,12 @@ impl Layer {
     /// writes wait while it does.
     fn over_bound(&self) -> bool {
         let segment = self.store.segment_size();
-        let held = self.store.places_held();
+        let held = self.store.places_held()
+            + self
+                .spare
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len() as u64;
         let checkpoints = {
             let held = self.checkpoints();
             (held.places[0].len() + held.places[1].len()) as u64
@@ -344,8 +353,32 @@ impl Layer {
         since != 0 && now_ms().saturating_sub(since) >= long.as_millis() as u64
     }
 
+    fn has_untold(&self) -> bool {
+        !self
+            .untold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .segments
+            .is_empty()
+    }
+
     fn judge(&self) {
         let over = self.over_bound();
+        if over {
+            let spare: Vec<PoolPlace> = std::mem::take(
+                &mut *self
+                    .spare
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            if !spare.is_empty() {
+                self.untold
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .segments
+                    .extend(spare.into_iter().map(|place| (place.name, place.at)));
+            }
+        }
         if self
             .throttled
             .swap(over, std::sync::atomic::Ordering::AcqRel)
@@ -971,7 +1004,14 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                     break None;
                 }
                 if log.dropped {
+                    drop(log);
+                    tell_given_back(shared, layer, Telling::Now);
                     return;
+                }
+                if layer.has_untold() {
+                    drop(log);
+                    tell_given_back(shared, layer, Telling::Due);
+                    log = layer.log();
                 }
                 let throttled = layer.throttled.load(std::sync::atomic::Ordering::Acquire);
                 if throttled {
@@ -1006,7 +1046,10 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                 );
                 res.map(|()| Some(to))
             }
-            None => finish(shared, layer).map(|()| None),
+            None => {
+                tell_given_back(shared, layer, Telling::Now);
+                finish(shared, layer).map(|()| None)
+            }
         };
         match done {
             Ok(Some(to)) => {
@@ -1327,7 +1370,17 @@ fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
         match layer.store.give_back(ordinal) {
             Ok(place) => {
                 layer.given_back().insert(ordinal);
-                segments.extend(place.map(|place| (place.name, place.at)));
+                if let Some(place) = place {
+                    let mut spare = layer
+                        .spare
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let throttled = layer.throttled.load(std::sync::atomic::Ordering::Acquire);
+                    match spare.len() < SPARE_MOST && !throttled {
+                        true => spare.push(place),
+                        false => segments.push((place.name, place.at)),
+                    }
+                }
             }
             Err(error) => {
                 tracing::warn!(layer = %layer.name, ordinal, %error, "a segment of the log was not given back");
@@ -1337,6 +1390,72 @@ fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
     if segments.is_empty() {
         return;
     }
+    layer
+        .untold
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .segments
+        .extend(segments);
+    tell_given_back(shared, layer, Telling::Due);
+}
+
+/// Segments given back that the cluster has not been told of yet, and when
+/// it was last told.
+#[derive(Default)]
+struct Untold {
+    segments: Vec<(PoolName, u64)>,
+    told: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Telling {
+    Due,
+    Now,
+}
+
+/// How many places of the pool a live layer keeps for its own next writes,
+/// of those its cleaning freed, rather than give them back to the cluster:
+/// about a second of what a hot disk's cleaning frees at 64 MiB a segment,
+/// so that its turnover asks the cluster for nothing, and few enough that
+/// the bound in the pool has room for them.
+const SPARE_MOST: usize = 4;
+
+/// How often a layer tells the cluster of the segments it gave back, at most.
+const TELL_EVERY: Duration = Duration::from_secs(1);
+
+/// Tells the cluster of every segment given back since the last tell (and,
+/// `Now`, of the places kept spare, which the layer will not write again): when
+/// asked to `Now`, or when `Due`: once a second, or sooner once as many wait
+/// as a layer keeps spare, so that a layer whose log is cleaned fast tells of
+/// many segments at once and the pool does not hold many it no longer needs.
+fn tell_given_back(shared: &Shared, layer: &Layer, telling: Telling) {
+    if telling == Telling::Now {
+        let spare: Vec<PoolPlace> = std::mem::take(
+            &mut *layer
+                .spare
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        layer
+            .untold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .segments
+            .extend(spare.into_iter().map(|place| (place.name, place.at)));
+    }
+    let segments = {
+        let mut untold = layer
+            .untold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let due = untold.told.is_none_or(|told| told.elapsed() >= TELL_EVERY)
+            || untold.segments.len() >= SPARE_MOST;
+        if untold.segments.is_empty() || (telling == Telling::Due && !due) {
+            return;
+        }
+        untold.told = Some(Instant::now());
+        std::mem::take(&mut untold.segments)
+    };
     tracing::info!(layer = %layer.name, segments = segments.len(), "segments of the log nothing reads any more are given back");
     shared.tell(Told::GivenBack {
         layer: layer.name.clone(),
@@ -1356,10 +1475,22 @@ fn push_range(
         Some(place) => place,
         None => {
             let any = AnyLayer::Disk(layer.name.clone());
-            let segment = shared.segment_waiting(&any)?;
-            let place = shared
-                .pools
-                .take(segment, SegmentKind::Log, ordinal, &any)?;
+            let spare = layer
+                .spare
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pop();
+            let place = match spare {
+                Some(place) => shared
+                    .pools
+                    .retake(place, SegmentKind::Log, ordinal, &any)?,
+                None => {
+                    let segment = shared.segment_waiting(&any)?;
+                    shared
+                        .pools
+                        .take(segment, SegmentKind::Log, ordinal, &any)?
+                }
+            };
             layer.store.set_place(ordinal, place.clone());
             place
         }
