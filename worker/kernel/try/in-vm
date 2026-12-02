@@ -36,6 +36,8 @@ tar -xzf "$cache/alpine.tar.gz" -C "$initramfs"
 cp "$module" "$initramfs/virtax_host.ko"
 cp "$test" "$initramfs/memory-test"
 echo "${VIRTAX_TRY_FILTER:-}" >"$initramfs/filter"
+echo "${VIRTAX_TRY_ROUNDS:-1}" >"$initramfs/rounds"
+echo "${VIRTAX_TRY_STALL_SECONDS:-600}" >"$initramfs/stall"
 echo "VIRTAX_TRY_PAGES=${VIRTAX_TRY_PAGES:-} VIRTAX_TRY_THREADS=${VIRTAX_TRY_THREADS:-} VIRTAX_TRY_FREEZE_MIB=${VIRTAX_TRY_FREEZE_MIB:-} VIRTAX_TRY_FREEZE_SECONDS=${VIRTAX_TRY_FREEZE_SECONDS:-}" >"$initramfs/environment"
 for library in $(ldd "$test" | grep -o '/[^ ]*'); do
     mkdir -p "$initramfs$(dirname "$library")"
@@ -53,7 +55,40 @@ mkdir -p /disk && mount -t ext4 /dev/vda /disk && echo "virtax-try: a disk for p
 echo "virtax-try: running $(uname -r)"
 insmod /virtax_host.ko && echo "virtax-try: loaded: $(grep virtax /proc/modules)"
 ls -l /dev/virtax-*
-env $(cat /environment) VIRTAX_TRY_QUIET=1 VIRTAX_TRY_DIR=/tmp VIRTAX_TRY_AWAY_DIR=/disk /memory-test --ignored --nocapture --test-threads 1 $(cat /filter) && echo "virtax-try: the test passed"
+stalled() {
+    echo "virtax-try: round $1 has run for $2 s: every task's kernel stack follows"
+    for task in /proc/[0-9]*/task/[0-9]*; do
+        state=$(cut -d' ' -f3 "$task/stat" 2>/dev/null)
+        name=$(cat "$task/comm" 2>/dev/null)
+        case "$name" in memory-test|virtax*|kworker*) ;; *) [ "$state" = D ] || continue ;; esac
+        echo "--- $task $name $state $(cat "$task/wchan" 2>/dev/null)"
+        cat "$task/stack" 2>/dev/null
+    done
+    echo w >/proc/sysrq-trigger
+}
+rounds=$(cat /rounds)
+round=1
+passed=0
+while [ "$round" -le "$rounds" ]; do
+    env $(cat /environment) VIRTAX_TRY_QUIET=1 VIRTAX_TRY_DIR=/tmp VIRTAX_TRY_AWAY_DIR=/disk /memory-test --ignored --nocapture --test-threads 1 $(cat /filter) &
+    test=$!
+    waited=0
+    while kill -0 "$test" 2>/dev/null; do
+        sleep 1
+        waited=$((waited + 1))
+        if [ "$waited" -eq "$(cat /stall)" ]; then
+            stalled "$round" "$waited"
+        fi
+    done
+    if wait "$test"; then
+        passed=$((passed + 1))
+        echo "virtax-try: round $round of $rounds passed in $waited s"
+    else
+        echo "virtax-try: round $round of $rounds failed after $waited s"
+    fi
+    round=$((round + 1))
+done
+[ "$passed" -eq "$rounds" ] && echo "virtax-try: the test passed"
 rmmod virtax_host && echo "virtax-try: unloaded"
 if [ -e /sys/kernel/debug/kmemleak ]; then
     echo scan >/sys/kernel/debug/kmemleak

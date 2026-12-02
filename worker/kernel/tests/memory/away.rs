@@ -10,10 +10,16 @@ use crate::mapping::{Address, Mapping};
 
 const MIB: u64 = 1 << 20;
 
+fn word_of(tag: u64, index: u64, word: u64) -> u64 {
+    (tag << 48) ^ (index << 12) ^ word
+}
+
 fn pattern(tag: u64, index: u64) -> Vec<u8> {
-    (0..PAGE / 8)
-        .flat_map(|word| ((tag << 48) ^ (index << 12) ^ word).to_le_bytes())
-        .collect()
+    let mut page = vec![0u8; PAGE as usize];
+    for (word, bytes) in (0..).zip(page.chunks_exact_mut(8)) {
+        bytes.copy_from_slice(&word_of(tag, index, word).to_le_bytes());
+    }
+    page
 }
 
 fn fill(mapping: &Mapping, tag: u64, index: u64) {
@@ -21,17 +27,25 @@ fn fill(mapping: &Mapping, tag: u64, index: u64) {
 }
 
 fn fill_at(address: &Address, tag: u64, index: u64) {
-    let page = pattern(tag, index);
     let offset = usize::try_from(index * PAGE).expect("the test machine can do this");
-    // SAFETY: the page lies inside the live, writable mapping, and the source is a whole page.
-    unsafe {
-        std::ptr::copy_nonoverlapping(page.as_ptr(), address.0.add(offset), page.len());
+    // SAFETY: the page lies inside the live, writable mapping, and a mapping's pages are aligned for u64.
+    let words = unsafe { address.0.add(offset).cast::<u64>() };
+    for word in 0..PAGE / 8 {
+        let at = usize::try_from(word).expect("the test machine can do this");
+        // SAFETY: the word lies inside the page above.
+        unsafe { words.add(at).write(word_of(tag, index, word).to_le()) };
     }
+}
+
+fn reads_as(page: &[u8], tag: u64, index: u64) -> bool {
+    (0..)
+        .zip(page.chunks_exact(8))
+        .all(|(word, bytes)| bytes == word_of(tag, index, word).to_le_bytes())
 }
 
 fn whole(mapping: &Mapping, tag: u64, pages: u64) -> u64 {
     (0..pages)
-        .filter(|&index| mapping.page(index) != pattern(tag, index).as_slice())
+        .filter(|&index| !reads_as(mapping.page(index), tag, index))
         .count() as u64
 }
 
@@ -381,7 +395,10 @@ impl Resident {
             .write(true)
             .open(&file.0)
             .expect("the test machine can do this");
-        let size = opened.metadata().expect("the test machine can do this").len();
+        let size = opened
+            .metadata()
+            .expect("the test machine can do this")
+            .len();
         let length = usize::try_from(size).expect("the test machine can do this");
         // SAFETY: a shared read-only mapping of the file, only ever given to mincore and unmapped on drop.
         let address = unsafe {
@@ -394,7 +411,12 @@ impl Resident {
                 0,
             )
         };
-        assert_ne!(address, libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
+        assert_ne!(
+            address,
+            libc::MAP_FAILED,
+            "{}",
+            std::io::Error::last_os_error()
+        );
         Self {
             address,
             pages: length / PAGE as usize,
@@ -404,7 +426,13 @@ impl Resident {
     fn bytes(&self) -> u64 {
         let mut vector = vec![0u8; self.pages];
         // SAFETY: the vector has one byte for each page of the mapping.
-        let answer = unsafe { libc::mincore(self.address, self.pages * PAGE as usize, vector.as_mut_ptr()) };
+        let answer = unsafe {
+            libc::mincore(
+                self.address,
+                self.pages * PAGE as usize,
+                vector.as_mut_ptr(),
+            )
+        };
         assert_eq!(answer, 0, "{}", std::io::Error::last_os_error());
         vector.iter().filter(|byte| **byte & 1 != 0).count() as u64 * PAGE
     }
@@ -447,13 +475,21 @@ fn pages_go_out_and_come_back_fast_with_little_of_the_file_in_the_host_cache_at_
     let file = File::made("speed", 1024 * MIB);
     let keep = 128 * MIB;
     let resident = Resident::of(&file);
-    let _away = put_away(&control, &file, keep);
+    ordered(&control, Some(&file.host()), None).expect("the test machine can do this");
+    let _away = PuttingAway {
+        control: &control,
+        file: &file,
+    };
     let (region, mapping) = mapped(&control, REGION, &[], &format!("speed-{run}"));
+    let started = Instant::now();
+    for index in 0..REGION {
+        fill(&mapping, 7, index);
+    }
+    let filled = started.elapsed();
     let (out, cached_out) = watched(&resident, || {
+        ordered(&control, Some(&file.host()), Some(Bytes(keep)))
+            .expect("the test machine can do this");
         let started = Instant::now();
-        for index in 0..REGION {
-            fill(&mapping, 7, index);
-        }
         while held(&control).in_memory.0 > keep {
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -466,10 +502,11 @@ fn pages_go_out_and_come_back_fast_with_little_of_the_file_in_the_host_cache_at_
     });
     assert_eq!(wrong, 0, "every page comes back as it was written");
     println!(
-        "virtax-try: {} MiB put away at {:.0} MiB/s and brought back at {:.0} MiB/s (each page alone and synchronous: 37 MB/s); at most {} KiB of the file in the host's page cache while putting away and {} KiB while bringing back, against a bound of {} KiB",
+        "virtax-try: {} MiB put away at {:.0} MiB/s and brought back at {:.0} MiB/s, against {:.0} MiB/s for this test writing its pages with nothing put away; at most {} KiB of the file in the host's page cache while putting away and {} KiB while bringing back, against a bound of {} KiB",
         out.0 / MIB,
         mib_per_second(out.0, out.1),
         mib_per_second(out.0, back),
+        mib_per_second(REGION * PAGE, filled),
         cached_out / 1024,
         cached_back / 1024,
         CACHE_BOUND / 1024
@@ -534,6 +571,72 @@ fn a_page_put_away_a_moment_ago_reads_right_while_its_batch_may_still_be_written
     stop_putting_away(&control);
 }
 
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_layer_removed_frozen_or_forgotten_while_its_pages_are_written_back_gives_every_slot_back() {
+    const REGION: u64 = 96 * MIB / PAGE;
+    const FILE: u64 = 256 * MIB;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("gone", FILE);
+    let keep = 16 * MIB;
+    let _away = put_away(&control, &file, keep);
+    let stop = AtomicBool::new(false);
+    let readings = std::thread::scope(|scope| {
+        let poller = scope.spawn(|| {
+            let mut readings = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                let now = held(&control);
+                assert!(
+                    now.put_away.0 + now.room.0 <= FILE,
+                    "what is put away and the room left never add up to more than the file: {now:?}"
+                );
+                readings += 1;
+            }
+            readings
+        });
+        for round in 0..4 {
+            let (region, mapping) = mapped(&control, REGION, &[], &format!("gone-{round}-{run}"));
+            for index in 0..REGION {
+                fill(&mapping, round, index);
+            }
+            removed(&control, vec![(region, mapping)]);
+        }
+        let (region, mapping) = mapped(&control, REGION, &[], &format!("gone-frozen-{run}"));
+        for index in 0..REGION {
+            fill(&mapping, 9, index);
+        }
+        let frozen = freeze(&control, &region);
+        let shared = frozen_layer(&frozen);
+        assert_eq!(
+            whole(&mapping, 9, REGION),
+            0,
+            "a region frozen while its pages are put away reads as written"
+        );
+        removed(&control, vec![(frozen, mapping)]);
+        forgotten(&control, [&shared]);
+        stop.store(true, Ordering::Release);
+        poller.join().expect("the poller does not panic")
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut now = held(&control);
+    while (now.put_away.0 != 0 || now.in_memory.0 != 0 || now.room.0 != FILE)
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+        now = held(&control);
+    }
+    assert_eq!(
+        (now.put_away, now.in_memory, now.room),
+        (Bytes(0), Bytes(0), Bytes(FILE)),
+        "every slot of the removed and forgotten layers is free again: {now:?}"
+    );
+    println!(
+        "virtax-try: five regions removed while their pages were written back, one frozen and forgotten: every slot came back, {readings} readings of the counts on the way"
+    );
+    stop_putting_away(&control);
+}
+
 const FILLER: &str = "VIRTAX_TRY_AWAY_FILLER";
 
 #[test]
@@ -557,7 +660,12 @@ fn handed_memory_is_filled_until_killed() {
             0,
         )
     };
-    assert_ne!(address, libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
+    assert_ne!(
+        address,
+        libc::MAP_FAILED,
+        "{}",
+        std::io::Error::last_os_error()
+    );
     let memory = Address(address.cast());
     let mut out = std::io::stdout();
     for index in 0..size as u64 / PAGE {
