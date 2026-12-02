@@ -56,14 +56,17 @@ echo "virtax-try: running $(uname -r)"
 insmod /virtax_host.ko && echo "virtax-try: loaded: $(grep virtax /proc/modules)"
 ls -l /dev/virtax-*
 stalled() {
-    echo "virtax-try: round $1 has run for $2 s: every task's kernel stack follows"
-    for task in /proc/[0-9]*/task/[0-9]*; do
-        state=$(cut -d' ' -f3 "$task/stat" 2>/dev/null)
-        name=$(cat "$task/comm" 2>/dev/null)
-        case "$name" in memory-test|virtax*|kworker*) ;; *) [ "$state" = D ] || continue ;; esac
-        echo "--- $task $name $state $(cat "$task/wchan" 2>/dev/null)"
-        cat "$task/stack" 2>/dev/null
+    echo "virtax-try: round $1 has run for $2 s: the kernel stack of every thread of the test, of virtax-away and of every task in D state follows"
+    for process in /proc/[0-9]*; do
+        case "$(cat "$process/comm" 2>/dev/null)" in memory-test|virtax*) every=1 ;; *) every="" ;; esac
+        for task in "$process"/task/[0-9]*; do
+            [ -n "$every" ] || [ "$(cut -d' ' -f3 "$task/stat" 2>/dev/null)" = D ] || continue
+            echo "--- $task $(cat "$task/comm" 2>/dev/null) $(cut -d' ' -f3 "$task/stat" 2>/dev/null) $(cat "$task/wchan" 2>/dev/null) syscall: $(cat "$task/syscall" 2>/dev/null)"
+            cat "$task/stack" 2>/dev/null
+        done
     done
+    echo 7 >/proc/sys/kernel/printk
+    echo l >/proc/sysrq-trigger
     echo w >/proc/sysrq-trigger
 }
 rounds=$(cat /rounds)
@@ -76,7 +79,7 @@ while [ "$round" -le "$rounds" ]; do
     while kill -0 "$test" 2>/dev/null; do
         sleep 1
         waited=$((waited + 1))
-        if [ "$waited" -eq "$(cat /stall)" ]; then
+        if [ "$waited" -ge "$(cat /stall)" ] && [ $(((waited - $(cat /stall)) % 60)) -eq 0 ] && [ "$waited" -le $(($(cat /stall) + 120)) ]; then
             stalled "$round" "$waited"
         fi
     done

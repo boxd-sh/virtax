@@ -16,8 +16,8 @@ fn word_of(tag: u64, index: u64, word: u64) -> u64 {
 
 fn pattern(tag: u64, index: u64) -> Vec<u8> {
     let mut page = vec![0u8; PAGE as usize];
-    for (word, bytes) in (0..).zip(page.chunks_exact_mut(8)) {
-        bytes.copy_from_slice(&word_of(tag, index, word).to_le_bytes());
+    for (word, bytes) in (0..).zip(page.as_chunks_mut::<8>().0) {
+        *bytes = word_of(tag, index, word).to_le_bytes();
     }
     page
 }
@@ -39,8 +39,8 @@ fn fill_at(address: &Address, tag: u64, index: u64) {
 
 fn reads_as(page: &[u8], tag: u64, index: u64) -> bool {
     (0..)
-        .zip(page.chunks_exact(8))
-        .all(|(word, bytes)| bytes == word_of(tag, index, word).to_le_bytes())
+        .zip(page.as_chunks::<8>().0)
+        .all(|(word, bytes)| *bytes == word_of(tag, index, word).to_le_bytes())
 }
 
 fn whole(mapping: &Mapping, tag: u64, pages: u64) -> u64 {
@@ -511,13 +511,13 @@ fn pages_go_out_and_come_back_fast_with_little_of_the_file_in_the_host_cache_at_
         cached_back / 1024,
         CACHE_BOUND / 1024
     );
+    removed(&control, vec![(region, mapping)]);
+    stop_putting_away(&control);
     assert!(
         cached_out <= CACHE_BOUND && cached_back <= CACHE_BOUND,
         "the host's page cache holds at most {} KiB of the file: {cached_out} and {cached_back} bytes",
         CACHE_BOUND / 1024
     );
-    removed(&control, vec![(region, mapping)]);
-    stop_putting_away(&control);
 }
 
 #[test]
@@ -682,35 +682,45 @@ fn handed_memory_is_filled_until_killed() {
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn a_worker_killed_while_pages_are_put_away_loses_nothing_its_machine_wrote() {
-    use std::io::BufRead;
-    use std::os::fd::AsRawFd;
-    const REGION: u64 = 256 * MIB / PAGE;
     let run = std::process::id();
     let control = Control::open().unwrap();
     let file = File::made("killed", 512 * MIB);
     let keep = 64 * MIB;
     let _away = put_away(&control, &file, keep);
-    let (region, mapping) = mapped(&control, REGION, &[], &format!("killed-{run}"));
-    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    for (round, eighths) in [6u64, 4, 5, 7, 6].into_iter().enumerate() {
+        killed_once(&control, keep, &format!("killed-{round}-{run}"), eighths);
+    }
+    stop_putting_away(&control);
+}
+
+fn killed_once(control: &Control, keep: u64, name: &str, eighths: u64) {
+    use std::io::BufRead;
+    use std::os::fd::AsRawFd;
+    const REGION: u64 = 256 * MIB / PAGE;
+    let (region, mapping) = mapped(control, REGION, &[], name);
+    let (ours, theirs) =
+        std::os::unix::net::UnixStream::pair().expect("the test machine can do this");
     // SAFETY: clearing close-on-exec on a descriptor this process owns, so that the child inherits it.
     let inherited = unsafe { libc::fcntl(theirs.as_raw_fd(), libc::F_SETFD, 0) };
     assert_eq!(inherited, 0);
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--ignored",
-            "--exact",
-            "away::handed_memory_is_filled_until_killed",
-            "--nocapture",
-            "--test-threads",
-            "1",
-        ])
-        .env(FILLER, format!("{},{}", theirs.as_raw_fd(), mapping.size))
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child =
+        std::process::Command::new(std::env::current_exe().expect("the test machine can do this"))
+            .args([
+                "--ignored",
+                "--exact",
+                "away::handed_memory_is_filled_until_killed",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env(FILLER, format!("{},{}", theirs.as_raw_fd(), mapping.size))
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("the test machine can do this");
     drop(theirs);
     crate::handing::send_descriptor(&ours, mapping.memory.file().as_raw_fd());
-    let lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let lines =
+        std::io::BufReader::new(child.stdout.take().expect("the test machine can do this")).lines();
     let (counts, counted) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for line in lines {
@@ -724,7 +734,7 @@ fn a_worker_killed_while_pages_are_put_away_loses_nothing_its_machine_wrote() {
     });
     let started = Instant::now();
     let mut written = 0u64;
-    while written < REGION * 3 / 4 {
+    while written < REGION * eighths / 8 {
         match counted.recv_timeout(Duration::from_secs(5)) {
             Ok(count) => written = count,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -732,7 +742,7 @@ fn a_worker_killed_while_pages_are_put_away_loses_nothing_its_machine_wrote() {
                     "virtax-try: the filler has written {} MiB after {:?}; {:?}",
                     written * PAGE / MIB,
                     started.elapsed(),
-                    held(&control)
+                    held(control)
                 );
                 assert!(
                     started.elapsed() < Duration::from_secs(120),
@@ -743,8 +753,21 @@ fn a_worker_killed_while_pages_are_put_away_loses_nothing_its_machine_wrote() {
         }
     }
     child.kill().expect("the filler is killed");
-    let _ = child.wait();
-    let at_kill = held(&control);
+    let killed = Instant::now();
+    while child
+        .try_wait()
+        .expect("the test machine can do this")
+        .is_none()
+    {
+        assert!(
+            killed.elapsed() < Duration::from_secs(30),
+            "a filler killed while it put pages away for room ends: it has not after {:?}; {:?}",
+            killed.elapsed(),
+            held(control)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let at_kill = held(control);
     assert!(
         at_kill.put_away.0 > 0 || at_kill.in_memory.0 > keep,
         "pages were being put away when the filler was killed: {at_kill:?}"
@@ -755,10 +778,10 @@ fn a_worker_killed_while_pages_are_put_away_loses_nothing_its_machine_wrote() {
         "every page the killed process wrote reads as it wrote it"
     );
     println!(
-        "virtax-try: a process killed after writing {} MiB while {} MiB was put away: every page it wrote reads back",
+        "virtax-try: a process killed after writing {} MiB while {} MiB was put away ended within {:?}, and every page it wrote reads back",
         written * PAGE / MIB,
-        at_kill.put_away.0 / MIB
+        at_kill.put_away.0 / MIB,
+        killed.elapsed()
     );
-    removed(&control, vec![(region, mapping)]);
-    stop_putting_away(&control);
+    removed(control, vec![(region, mapping)]);
 }
