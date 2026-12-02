@@ -74,7 +74,7 @@ impl Said {
                     .or_default()
                     .extend(segments.iter().cloned());
             }
-            Told::Local(_) | Told::Disk(_) => {}
+            Told::Local(_) | Told::Disk(_) | Told::Waiting(_) => {}
         }
     }
 

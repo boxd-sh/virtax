@@ -563,6 +563,28 @@ async fn hear<C: Cluster>(
                             .collect(),
                     );
                 }
+                T::Waiting(waiting) => {
+                    let volumes: std::collections::BTreeSet<String> =
+                        waiting.volumes.into_iter().collect();
+                    let state = cluster.state();
+                    for (id, machine) in &state.machines {
+                        if machine.on.as_ref() != Some(cluster.node()) {
+                            continue;
+                        }
+                        match machine
+                            .disks
+                            .iter()
+                            .any(|disk| volumes.contains(&disk.volume.0))
+                        {
+                            true => crate::waiting::says(
+                                id,
+                                crate::waiting::Source::PoolRoom,
+                                "its disk waits for room in the pool to be freed",
+                            ),
+                            false => crate::waiting::over(id, crate::waiting::Source::PoolRoom),
+                        }
+                    }
+                }
                 T::Disk(disk) => heard.told_disk(Disk {
                     size: disk.size,
                     used: disk.used,
@@ -670,7 +692,8 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Fetched(_)
         | T::Local(_)
         | T::Sizes(_)
-        | T::Disk(_) => {
+        | T::Disk(_)
+        | T::Waiting(_) => {
             return None;
         }
     })

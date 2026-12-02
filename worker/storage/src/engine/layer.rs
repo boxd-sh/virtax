@@ -54,6 +54,7 @@ pub struct Layer {
     spent: [std::sync::atomic::AtomicU64; 4],
     throttled: std::sync::atomic::AtomicBool,
     escapes: std::sync::atomic::AtomicU64,
+    waiting_since: std::sync::atomic::AtomicU64,
 }
 
 fn now_ms() -> u64 {
@@ -197,6 +198,7 @@ impl Layer {
             spent: Default::default(),
             throttled: std::sync::atomic::AtomicBool::new(false),
             escapes: std::sync::atomic::AtomicU64::new(0),
+            waiting_since: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -333,6 +335,15 @@ impl Layer {
         THROTTLE && held > bound + checkpoints
     }
 
+    /// Whether a write has waited at least `long` for the log to come within
+    /// its bound in the pool, and waits still.
+    pub fn waiting_for(&self, long: Duration) -> bool {
+        let since = self
+            .waiting_since
+            .load(std::sync::atomic::Ordering::Relaxed);
+        since != 0 && now_ms().saturating_sub(since) >= long.as_millis() as u64
+    }
+
     fn judge(&self) {
         let over = self.over_bound();
         if self
@@ -428,6 +439,10 @@ impl Layer {
             && log.phase == Phase::Live
             && !log.dropped
         {
+            if !waited {
+                self.waiting_since
+                    .store(now_ms().max(1), std::sync::atomic::Ordering::Relaxed);
+            }
             waited = true;
             if started.elapsed() > THROTTLE_MOST {
                 self.escapes
@@ -445,6 +460,8 @@ impl Layer {
         if waited {
             crate::metered::waited(started, false);
         }
+        self.waiting_since
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         if log.phase != Phase::Live {
             return Err(AppendError::Sealed);
         }

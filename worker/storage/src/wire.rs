@@ -248,6 +248,12 @@ pub fn told(told: &Told) -> crate::Told {
             Told::Local(layers) => crate::told::Told::Local(crate::TellLocal {
                 layers: layers.iter().map(local_layer_out).collect(),
             }),
+            Told::Waiting(volumes) => crate::told::Told::Waiting(crate::TellWaiting {
+                volumes: volumes
+                    .iter()
+                    .map(|volume| volume.as_str().to_owned())
+                    .collect(),
+            }),
             Told::Disk(usage) => crate::told::Told::Disk(crate::TellDisk {
                 size: usage.size,
                 used: usage.used,
