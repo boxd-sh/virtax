@@ -11,7 +11,9 @@ use super::cluster::{
 use super::disk::{Chain, Disk};
 use super::extents::ExtentMap;
 use super::format::{BLOCK, BLOCK_U64, LayerState, MapHeader, Pushed, decode_extents, tag};
-use super::layer::{Layer, Log, LogStats, Phase, keep_clean, newest_checkpoint, push, replay};
+use super::layer::{
+    Layer, Log, LogStats, Phase, give_back_spare, keep_clean, newest_checkpoint, push, replay,
+};
 use super::place::{Found, Stream};
 use super::shared::Shared;
 use super::store::{LayerStore, Opening, StoreError, escaped, unescaped};
@@ -839,6 +841,7 @@ impl Engine {
             }
         }
         layer.dropped();
+        give_back_spare(&self.shared, layer);
         layer.store.fetches_ended();
         if let Ok(mut layers) = self.layers.lock() {
             layers.remove(&layer.name);
@@ -908,6 +911,7 @@ impl Engine {
             return remove_dir(&self.shared.layers_root.join(escaped(name.as_str())), name);
         };
         layer.dropped();
+        give_back_spare(&self.shared, &layer);
         layer.store.fetches_ended();
         if let Ok(mut pushing) = self.pushing.lock() {
             pushing.retain(|held| !Arc::ptr_eq(held, &layer));
@@ -989,6 +993,11 @@ impl Engine {
     }
 
     pub fn stop(&self) {
+        if let Ok(pushing) = self.pushing.lock() {
+            for layer in pushing.iter() {
+                give_back_spare(&self.shared, layer);
+            }
+        }
         self.shared.halt();
         if let Ok(pushing) = self.pushing.lock() {
             for layer in pushing.iter() {

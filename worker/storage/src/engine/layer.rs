@@ -1420,6 +1420,13 @@ enum Telling {
 /// the bound in the pool has room for them.
 const SPARE_MOST: usize = 4;
 
+/// Gives back every place the layer kept spare and tells the cluster at once
+/// of everything given back: before the layer stops being written, so that
+/// nothing stays held for a layer that no longer writes.
+pub(super) fn give_back_spare(shared: &Shared, layer: &Layer) {
+    tell_given_back(shared, layer, Telling::Now);
+}
+
 /// How often a layer tells the cluster of the segments it gave back, at most.
 const TELL_EVERY: Duration = Duration::from_secs(1);
 

@@ -3291,11 +3291,11 @@ fn a_segment_given_back_whose_tell_was_lost_is_given_back_again_after_a_restart(
         }
         disk.flush().expect("a flush");
         settle(&engine);
+        engine.stop();
         assert!(
             lost.load(Ordering::Acquire) > 0,
             "segments were given back and their tells lost"
         );
-        engine.stop();
         held(&place.record, "v-0")
     };
     losing.store(false, Ordering::Release);

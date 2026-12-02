@@ -77,6 +77,73 @@ struct Faults {
     unanswered: AtomicU64,
     asked: Mutex<u64>,
     granted: Mutex<HashMap<AnyLayer, BTreeSet<NodeName>>>,
+    crash_at_header: AtomicBool,
+    crashed: AtomicBool,
+    headers_crashed: AtomicU64,
+}
+
+/// The pool as the worker sees it, which can crash the worker right after
+/// it writes a segment's header: every write after that fails.
+struct Crashing {
+    pool: Arc<FilePool>,
+    faults: Arc<Faults>,
+    segment: u64,
+}
+
+impl Crashing {
+    fn down(&self) -> Result<(), PoolFailure> {
+        match self.faults.crashed.load(Ordering::Acquire) {
+            true => Err(PoolFailure("the worker crashed".to_owned())),
+            false => Ok(()),
+        }
+    }
+}
+
+impl PoolIo for Crashing {
+    fn size(&self) -> u64 {
+        self.pool.size()
+    }
+
+    fn block(&self) -> u32 {
+        self.pool.block()
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        self.pool.read(at, into)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        self.down()?;
+        let written = self.pool.write(at, data);
+        if at.is_multiple_of(self.segment)
+            && self.faults.crash_at_header.swap(false, Ordering::AcqRel)
+        {
+            self.faults.crashed.store(true, Ordering::Release);
+            self.faults.headers_crashed.fetch_add(1, Ordering::AcqRel);
+        }
+        written
+    }
+
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        self.down()?;
+        self.pool.write_zeroes(at, len)
+    }
+
+    fn flush(&self) -> Result<(), PoolFailure> {
+        self.down()?;
+        self.pool.flush()
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        self.pool.read_then(at, len, done);
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        match self.down() {
+            Ok(()) => self.pool.write_then(at, data, done),
+            Err(failure) => done(Err(failure)),
+        }
+    }
 }
 
 impl Faults {
@@ -178,7 +245,11 @@ impl Cluster for Control {
 fn engine_for(place: &Place, node: &str, faults: &Arc<Faults>) -> Arc<Engine> {
     let pools: HashMap<PoolName, Arc<dyn PoolIo>> = HashMap::from([(
         PoolName::from("pool-a"),
-        Arc::clone(&place.pool) as Arc<dyn PoolIo>,
+        Arc::new(Crashing {
+            pool: Arc::clone(&place.pool),
+            faults: Arc::clone(faults),
+            segment: place.segment,
+        }) as Arc<dyn PoolIo>,
     )]);
     Engine::new(EngineConfig {
         node: NodeName::from(node),
@@ -803,6 +874,48 @@ impl Run {
         self.compare(what);
     }
 
+    fn crash_at_header(&mut self) {
+        for _ in 0..self.random.below(3) + 1 {
+            self.burst();
+        }
+        self.disk.flush().expect("a flush");
+        self.settle();
+        self.faults.crash_at_header.store(true, Ordering::Release);
+        let started = Instant::now();
+        while !self.faults.crashed.load(Ordering::Acquire)
+            && started.elapsed() < Duration::from_secs(10)
+        {
+            for _ in 0..self.random.below(8) + 1 {
+                self.write();
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.faults.crash_at_header.store(false, Ordering::Release);
+        self.engine.stop();
+        self.faults.crashed.store(false, Ordering::Release);
+        self.reopen(self.node);
+        self.compare("replayed after a crash right after a segment's header was written");
+    }
+
+    fn crash_with_spares(&mut self) {
+        for _ in 0..self.random.below(3) + 1 {
+            self.burst();
+            self.settle();
+        }
+        *self.faults.halting.lock().expect("halting") = Some(Halting {
+            at: 0,
+            seen: 0,
+            lose: true,
+        });
+        self.faults.crashed.store(true, Ordering::Release);
+        self.engine.stop();
+        self.faults.crashed.store(false, Ordering::Release);
+        self.faults.halting.lock().expect("halting").take();
+        self.faults.halt.store(false, Ordering::Release);
+        self.reopen(self.node);
+        self.compare("replayed after a crash while freed places waited to be written again");
+    }
+
     fn failover(&mut self) {
         let to = self.target();
         self.fail_over_to(to, "opened on another worker after a failover");
@@ -994,9 +1107,17 @@ impl Run {
                 self.bounce();
                 "bounce"
             }
-            922..942 => {
+            922..934 => {
                 self.squeeze();
                 "squeeze"
+            }
+            934..938 => {
+                self.crash_at_header();
+                "crash at a header"
+            }
+            938..942 => {
+                self.crash_with_spares();
+                "crash with spares"
             }
             942..958 => {
                 self.away();
@@ -1129,11 +1250,12 @@ fn one(seed: u64, steps: usize, size: u64) {
     let mut done: Vec<_> = run.done.iter().collect();
     done.sort();
     eprintln!(
-        "seed {seed}: {steps} steps in {:?}: {done:?}; the live layer {live} reaches {} MiB; the pool holds {} MiB of it for this worker and {} MiB left held by workers it moved from; {lost} given-back tells lost, {unanswered} questions unanswered",
+        "seed {seed}: {steps} steps in {:?}: {done:?}; the live layer {live} reaches {} MiB; the pool holds {} MiB of it for this worker and {} MiB left held by workers it moved from; {lost} given-back tells lost, {unanswered} questions unanswered, {} crashes right after a header",
         started.elapsed(),
         reached / MIB,
         here / MIB,
         elsewhere / MIB,
+        run.faults.headers_crashed.load(Ordering::Acquire),
     );
     let most = reached + reached / 4 + (4 + 2 * 4 + 2 + 2) * SEGMENT;
     match (run.moved, lost) {
