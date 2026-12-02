@@ -11,7 +11,7 @@ use super::cluster::{
 use super::disk::{Chain, Disk};
 use super::extents::ExtentMap;
 use super::format::{BLOCK, BLOCK_U64, LayerState, MapHeader, Pushed, decode_extents, tag};
-use super::layer::{Layer, Log, LogStats, Phase, newest_checkpoint, push, replay};
+use super::layer::{Layer, Log, LogStats, Phase, keep_clean, newest_checkpoint, push, replay};
 use super::place::{Found, Stream};
 use super::shared::Shared;
 use super::store::{LayerStore, Opening, StoreError, escaped, unescaped};
@@ -233,6 +233,14 @@ impl Engine {
             .spawn(format!("virtax-push-{}", layer.name), move || {
                 push(&shared, &pushed)
             });
+        if layer.phase() == Phase::Live {
+            let shared = Arc::clone(&self.shared);
+            let cleaned = Arc::clone(layer);
+            self.shared
+                .spawn(format!("virtax-clean-{}", layer.name), move || {
+                    keep_clean(&shared, &cleaned)
+                });
+        }
     }
 
     fn holds_all(&self, found: &Found) -> bool {

@@ -3242,3 +3242,6 @@ fn a_segment_given_back_whose_tell_was_lost_is_given_back_again_after_a_restart(
     );
     model.check(&disk);
 }
+
+#[path = "engine/bound.rs"]
+mod bound;

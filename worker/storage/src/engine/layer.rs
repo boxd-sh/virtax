@@ -17,7 +17,6 @@ use super::shared::Shared;
 use super::store::{LayerStore, StoreError};
 
 const MAX_PAYLOAD: u64 = 4 << 20;
-const PUSH_ROUND: u64 = 64 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -52,6 +51,9 @@ pub struct Layer {
     given_back: Mutex<BTreeSet<u32>>,
     last_read: std::sync::atomic::AtomicU64,
     written: std::sync::atomic::AtomicU64,
+    spent: [std::sync::atomic::AtomicU64; 4],
+    throttled: std::sync::atomic::AtomicBool,
+    escapes: std::sync::atomic::AtomicU64,
 }
 
 fn now_ms() -> u64 {
@@ -105,6 +107,21 @@ pub struct LogStats {
     pub checkpoint: u64,
     pub replayed_from: u64,
     pub given_back: BTreeSet<u32>,
+    /// Where the newest written checkpoint is; nothing at or after it is
+    /// given back.
+    pub older_checkpoint: Option<u64>,
+    /// The pool's segments that hold the two checkpoints.
+    pub checkpoint_segments: u64,
+    /// The segments of the log the newest checkpoint reaches that the map
+    /// does not.
+    pub pinned: BTreeSet<u32>,
+    /// How long the push thread spent pushing, writing checkpoints, giving
+    /// back and cleaning.
+    pub spent: [Duration; 4],
+    /// How many of the guest's writes waited the longest a write waits for
+    /// the log to come within its bound, and went on over it.
+    pub escapes: u64,
+    pub throttled: bool,
 }
 
 /// A run of the map to move: `sectors` from `sector`, at `from` in the log,
@@ -177,6 +194,9 @@ impl Layer {
             given_back: Mutex::new(BTreeSet::new()),
             last_read: std::sync::atomic::AtomicU64::new(now_ms()),
             written: std::sync::atomic::AtomicU64::new(0),
+            spent: Default::default(),
+            throttled: std::sync::atomic::AtomicBool::new(false),
+            escapes: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -294,6 +314,48 @@ impl Layer {
         held.replayed_from = replayed_from;
     }
 
+    /// Whether the layer's log takes more of the pool than its bound: what
+    /// the map reaches and a quarter again, the segment the log's end is in
+    /// and the one cleaning copies into, and the checkpoints'. The guest's
+    /// writes wait while it does.
+    fn over_bound(&self) -> bool {
+        let segment = self.store.segment_size();
+        let pushed = self.log().pushed;
+        let pushed_segments = pushed.div_ceil(segment);
+        let given = self
+            .given_back()
+            .iter()
+            .filter(|ordinal| u64::from(**ordinal) < pushed_segments)
+            .count() as u64;
+        let checkpoints = {
+            let held = self.checkpoints();
+            (held.places[0].len() + held.places[1].len()) as u64
+        };
+        let reached: u64 = match self.map.read() {
+            Ok(map) => map.live().values().sum(),
+            Err(poisoned) => poisoned.into_inner().live().values().sum(),
+        };
+        let held = pushed_segments.saturating_sub(given);
+        let bound = (reached / LOG_BOUND.1 * LOG_BOUND.0).div_ceil(segment) + 2;
+        THROTTLE && held > bound + checkpoints
+    }
+
+    fn judge(&self) {
+        let over = self.over_bound();
+        if self
+            .throttled
+            .swap(over, std::sync::atomic::Ordering::AcqRel)
+            && !over
+        {
+            self.changed.notify_all();
+        }
+    }
+
+    fn spend(&self, on: usize, since: Instant) {
+        let nanos = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.spent[on].fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn stats(&self) -> LogStats {
         let (end, pushed) = {
             let log = self.log();
@@ -303,9 +365,22 @@ impl Layer {
             Ok(map) => map.live().clone(),
             Err(poisoned) => poisoned.into_inner().live().clone(),
         };
-        let (checkpoint, replayed_from) = {
+        let (checkpoint, replayed_from, older_checkpoint, checkpoint_segments, pinned) = {
             let held = self.checkpoints();
-            (held.at, held.replayed_from)
+            let newest = held.refs.iter().flatten().max_by_key(|refs| refs.at);
+            let older = newest.map(|refs| refs.at);
+            let pinned: BTreeSet<u32> = newest
+                .into_iter()
+                .flat_map(|refs| refs.ordinals.iter().copied())
+                .filter(|ordinal| !live.contains_key(ordinal))
+                .collect();
+            (
+                held.at,
+                held.replayed_from,
+                older,
+                (held.places[0].len() + held.places[1].len()) as u64,
+                pinned,
+            )
         };
         LogStats {
             end,
@@ -314,6 +389,14 @@ impl Layer {
             checkpoint,
             replayed_from,
             given_back: self.given_back().clone(),
+            older_checkpoint,
+            checkpoint_segments,
+            pinned,
+            escapes: self.escapes.load(std::sync::atomic::Ordering::Relaxed),
+            throttled: self.throttled.load(std::sync::atomic::Ordering::Relaxed),
+            spent: std::array::from_fn(|at| {
+                Duration::from_nanos(self.spent[at].load(std::sync::atomic::Ordering::Relaxed))
+            }),
         }
     }
 
@@ -346,6 +429,21 @@ impl Layer {
 
     pub fn append(&self, writes: &[Write<'_>]) -> Result<(), AppendError> {
         let mut log = self.log();
+        let started = Instant::now();
+        while self.throttled.load(std::sync::atomic::Ordering::Acquire)
+            && log.phase == Phase::Live
+            && !log.dropped
+        {
+            if started.elapsed() > THROTTLE_MOST {
+                self.escapes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+            log = match self.changed.wait_timeout(log, Duration::from_millis(20)) {
+                Ok((log, _)) => log,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
         if log.phase != Phase::Live {
             return Err(AppendError::Sealed);
         }
@@ -731,8 +829,9 @@ fn checkpoint(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: u64) {
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let stream = BLOCK_U64 + map.len() as u64 * EXTENT_BYTES as u64;
-            let gap = (4 * shared.segment).max(4 * stream);
-            if log.end.saturating_sub(held.at) >= gap {
+            let gap = shared.segment.max(4 * stream);
+            let throttled = layer.throttled.load(std::sync::atomic::Ordering::Acquire);
+            if log.end.saturating_sub(held.at) >= gap || (throttled && log.end > held.at) {
                 held.pending = Some(Snapshot {
                     extents: map.extents(),
                     end: log.end,
@@ -848,7 +947,7 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                 }
                 if log.pushed < log.end {
                     let until = log.ends.get(&ordinal).copied().unwrap_or(log.end);
-                    break Some((log.pushed, until.min(log.pushed + PUSH_ROUND)));
+                    break Some((log.pushed, until.min(log.pushed + segment)));
                 }
                 if log.phase == Phase::Sealed {
                     break None;
@@ -856,7 +955,20 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                 if log.dropped {
                     return;
                 }
-                log = match layer.changed.wait_timeout(log, Duration::from_secs(1)) {
+                let throttled = layer.throttled.load(std::sync::atomic::Ordering::Acquire);
+                if throttled {
+                    let pushed = log.pushed;
+                    drop(log);
+                    checkpoint(shared, layer, pushed);
+                    give_back(shared, layer);
+                    layer.judge();
+                    log = layer.log();
+                }
+                let idle = match throttled {
+                    true => Duration::from_millis(20),
+                    false => Duration::from_secs(1),
+                };
+                log = match layer.changed.wait_timeout(log, idle) {
                     Ok((log, _)) => log,
                     Err(poisoned) => poisoned.into_inner().0,
                 };
@@ -866,6 +978,7 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
             Some((from, to)) => {
                 let started = std::time::Instant::now();
                 let res = push_range(shared, layer, from, to);
+                layer.spend(0, started);
                 crate::metered::pushed(
                     match &res {
                         Ok(()) => crate::metered::Moved::Bytes(to.saturating_sub(from)),
@@ -901,13 +1014,14 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                     log.failure = None;
                 }
                 layer.changed.notify_all();
+                let started = Instant::now();
                 checkpoint(shared, layer, to);
+                layer.spend(1, started);
+                let started = Instant::now();
                 give_back(shared, layer);
-                clean(
-                    shared,
-                    layer,
-                    layer.written.swap(0, std::sync::atomic::Ordering::Relaxed),
-                );
+                layer.judge();
+                layer.spend(2, started);
+
                 if told_at.elapsed() >= Duration::from_secs(60) {
                     told_at = Instant::now();
                     let stats = layer.stats();
@@ -939,6 +1053,10 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
 /// How large the log may grow next to what its map reaches, as a fraction:
 /// beyond it, mostly live segments are cleaned too, whatever it costs.
 const LOG_BOUND: (u64, u64) = (5, 4);
+/// Whether the guest's writes wait while the log is over its bound.
+const THROTTLE: bool = true;
+/// The longest a guest's write waits for the log to come within its bound.
+const THROTTLE_MOST: Duration = Duration::from_secs(10);
 /// The most a cleaning pass copies for each byte written, over the bound.
 const CLEAN_MOST: u64 = 8;
 /// What a pass may take as written over the bound, as a share of a segment,
@@ -981,7 +1099,8 @@ fn victim(shared: &Shared, layer: &Layer) -> Option<Victim> {
     let live = map.live();
     let reached: u64 = live.values().sum();
     let holding = live.len() as u64 * shared.segment;
-    let over = holding > reached / LOG_BOUND.1 * LOG_BOUND.0 + 4 * shared.segment;
+    let over = holding > reached / LOG_BOUND.1 * LOG_BOUND.0 + 4 * shared.segment
+        || layer.throttled.load(std::sync::atomic::Ordering::Acquire);
     let most = match over {
         true => shared.segment / 10 * 9,
         false => shared.segment / 2,
@@ -1020,6 +1139,36 @@ fn allowance(written: u64, segment: u64, victim: &Victim) -> u64 {
 /// end, for the `written` bytes the guest wrote since the last pass (see
 /// [`allowance`]), so that the segments hold nothing a read needs and can be
 /// given back behind a checkpoint.
+/// Cleans the live layer's log as the guest writes, on a thread of its own,
+/// so that pushing the log, and so the checkpoints that free its dead
+/// segments, never wait for cleaning.
+pub fn keep_clean(shared: &Arc<Shared>, layer: &Arc<Layer>) {
+    loop {
+        {
+            let log = layer.log();
+            if shared.is_stopped() || log.dropped || log.phase != Phase::Live {
+                return;
+            }
+            if layer.written.load(std::sync::atomic::Ordering::Relaxed) == 0
+                && !layer.throttled.load(std::sync::atomic::Ordering::Acquire)
+            {
+                drop(layer.changed.wait_timeout(log, Duration::from_millis(100)));
+            }
+        }
+        if shared.is_stopped() {
+            return;
+        }
+        let started = Instant::now();
+        clean(
+            shared,
+            layer,
+            layer.written.swap(0, std::sync::atomic::Ordering::Relaxed),
+        );
+        layer.judge();
+        layer.spend(3, started);
+    }
+}
+
 fn clean(shared: &Arc<Shared>, layer: &Arc<Layer>, written: u64) {
     let mut budget = None;
     loop {
@@ -1106,18 +1255,20 @@ fn clean_segment(
     Ok(moved)
 }
 
-/// Gives back the segments of the log that lie wholly before both
-/// checkpoints and that neither of them, nor the map, reaches: their local
-/// files are deleted and the pool's segments told given back. A segment the
+/// Gives back the segments of the log that lie wholly before the newest
+/// written checkpoint and that neither it nor the map reaches: their local
+/// files are deleted and the pool's segments told given back. The older
+/// checkpoint is not needed: the next one is written over its slot, and
+/// should that write be torn, the newest is read back. A segment the
 /// pool still holds for the layer is offered again after a restart though
 /// its local file is gone: the tell that gave it back may not have arrived.
 fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
     let candidates: Vec<u32> = {
         let held = layer.checkpoints();
-        let (Some(one), Some(other)) = (&held.refs[0], &held.refs[1]) else {
+        let Some(newest) = held.refs.iter().flatten().max_by_key(|refs| refs.at) else {
             return;
         };
-        let before = layer.store.ordinal(one.at.min(other.at));
+        let before = layer.store.ordinal(newest.at);
         let given_back = layer.given_back().clone();
         let map = layer
             .map
@@ -1127,8 +1278,7 @@ fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
             .filter(|ordinal| {
                 !given_back.contains(ordinal)
                     && !map.live().contains_key(ordinal)
-                    && !one.ordinals.contains(ordinal)
-                    && !other.ordinals.contains(ordinal)
+                    && !newest.ordinals.contains(ordinal)
                     && (layer.store.has_ordinal(*ordinal) || layer.store.place(*ordinal).is_some())
             })
             .collect()
