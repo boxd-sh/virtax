@@ -47,7 +47,7 @@ static int virtax_memory_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	if (!file->private_data || !(vma->vm_flags & VM_SHARED))
 		return -EINVAL;
-	vm_flags_set(vma, VM_DONTEXPAND);
+	vm_flags_set(vma, VM_DONTEXPAND | VM_MIXEDMAP);
 	vma->vm_ops = &virtax_memory_vm_operations;
 	return 0;
 }

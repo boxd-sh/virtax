@@ -437,15 +437,18 @@ impl Resident {
         vector
     }
 
-    fn bytes(&self) -> u64 {
+    fn bytes(&self) -> Cached {
         let first = self.present();
         let second = self.present();
-        first
-            .iter()
-            .zip(&second)
-            .filter(|(before, after)| **before & **after & 1 != 0)
-            .count() as u64
-            * PAGE
+        Cached {
+            both: first
+                .iter()
+                .zip(&second)
+                .filter(|(before, after)| **before & **after & 1 != 0)
+                .count() as u64
+                * PAGE,
+            one: first.iter().filter(|byte| **byte & 1 != 0).count() as u64 * PAGE,
+        }
     }
 }
 
@@ -456,16 +459,31 @@ impl Drop for Resident {
     }
 }
 
-fn watched<T>(resident: &Resident, work: impl FnOnce() -> T) -> (T, u64) {
+#[derive(Clone, Copy, Default)]
+struct Cached {
+    both: u64,
+    one: u64,
+}
+
+impl Cached {
+    fn most(self, other: Self) -> Self {
+        Self {
+            both: self.both.max(other.both),
+            one: self.one.max(other.one),
+        }
+    }
+}
+
+fn watched<T>(resident: &Resident, work: impl FnOnce() -> T) -> (T, Cached) {
     let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let watcher = scope.spawn(|| {
-            let mut most = 0;
+            let mut most = Cached::default();
             while !done.load(Ordering::Acquire) {
-                most = most.max(resident.bytes());
+                most = most.most(resident.bytes());
                 std::thread::sleep(Duration::from_millis(1));
             }
-            most.max(resident.bytes())
+            most.most(resident.bytes())
         });
         let answer = work();
         done.store(true, Ordering::Release);
@@ -513,21 +531,25 @@ fn pages_go_out_and_come_back_fast_with_little_of_the_file_in_the_host_cache_at_
     });
     assert_eq!(wrong, 0, "every page comes back as it was written");
     println!(
-        "virtax-try: {} MiB put away at {:.0} MiB/s and brought back at {:.0} MiB/s, against {:.0} MiB/s for this test writing its pages with nothing put away; at most {} KiB of the file in the host's page cache while putting away and {} KiB while bringing back, against a bound of {} KiB",
+        "virtax-try: {} MiB put away at {:.0} MiB/s and brought back at {:.0} MiB/s, against {:.0} MiB/s for this test writing its pages with nothing put away; of the file in the host's page cache, at most {} KiB found by two mincore walks in a row (and {} KiB by one) while putting away and {} KiB ({} KiB) while bringing back, against a bound of {} KiB",
         out.0 / MIB,
         mib_per_second(out.0, out.1),
         mib_per_second(out.0, back),
         mib_per_second(REGION * PAGE, filled),
-        cached_out / 1024,
-        cached_back / 1024,
+        cached_out.both / 1024,
+        cached_out.one / 1024,
+        cached_back.both / 1024,
+        cached_back.one / 1024,
         CACHE_BOUND / 1024
     );
     removed(&control, vec![(region, mapping)]);
     stop_putting_away(&control);
     assert!(
-        cached_out <= CACHE_BOUND && cached_back <= CACHE_BOUND,
-        "the host's page cache holds at most {} KiB of the file: {cached_out} and {cached_back} bytes",
-        CACHE_BOUND / 1024
+        cached_out.both <= CACHE_BOUND && cached_back.both <= CACHE_BOUND,
+        "the host's page cache holds at most {} KiB of the file: {} and {} bytes",
+        CACHE_BOUND / 1024,
+        cached_out.both,
+        cached_back.both
     );
 }
 

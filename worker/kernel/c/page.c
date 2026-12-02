@@ -46,6 +46,13 @@ vm_fault_t virtax_insert(struct vm_fault *vmf, struct page *page, bool write)
 }
 #endif
 
+bool virtax_insert_near(struct vm_fault *vmf, long offset, struct page *page)
+{
+	unsigned long address = vmf->address + offset * (long)PAGE_SIZE;
+
+	return vm_insert_page(vmf->vma, address, page) == 0;
+}
+
 int virtax_pages_init(void)
 {
 	virtax_zero = virtax_page_new();

@@ -241,7 +241,7 @@ fn bringOne(layer: *Layer, index: u64, slot: u64) Layer.Error!?*kernel.Page {
     return found;
 }
 
-const run_pages = kernel.file.run_pages;
+pub const run_pages = kernel.file.run_pages;
 
 fn headroom() u64 {
     const limit = keeping();

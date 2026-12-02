@@ -30,6 +30,7 @@ u64 virtax_held_pages(void);
 #define VIRTAX_RUN_PAGES 64
 
 void virtax_away_free_slot(u64 slot);
+bool virtax_insert_near(struct vm_fault *vmf, long offset, struct page *page);
 void virtax_file_tidy(struct file *file, u64 listed);
 u64 virtax_file_cached(struct file *file);
 int virtax_away_read(u64 slot, struct page *into);
