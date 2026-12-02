@@ -480,20 +480,6 @@ async fn send_again(
     true
 }
 
-static POOL_SIZES: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-fn pool_sizes_held() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, u64>> {
-    POOL_SIZES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// How large each pool volume is, as the storage server last said.
-pub fn pool_sizes() -> std::collections::BTreeMap<String, u64> {
-    pool_sizes_held().clone()
-}
-
 async fn hear<C: Cluster>(
     cluster: &C,
     heard: &Hearing,
@@ -569,11 +555,13 @@ async fn hear<C: Cluster>(
                 }
                 T::Sizes(sizes) => {
                     tracing::info!(?sizes, "told the pool volumes' sizes");
-                    let mut known = pool_sizes_held();
-                    for seen in sizes.pools {
-                        let size = known.entry(seen.pool).or_insert(0);
-                        *size = (*size).max(seen.size);
-                    }
+                    cluster.sizes(
+                        sizes
+                            .pools
+                            .into_iter()
+                            .map(|seen| (seen.pool, seen.size))
+                            .collect(),
+                    );
                 }
                 T::Disk(disk) => heard.told_disk(Disk {
                     size: disk.size,

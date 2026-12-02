@@ -241,44 +241,61 @@ impl Pool {
             running: None,
             stop,
         };
-        for (index, real) in pool.workers.clone().into_iter().enumerate() {
-            let at = Ipv4Addr::new(127, b, c, 151 + 3 * place + index as u8);
-            pool.propose(cluster::change::Change::Join(cluster::JoinNode {
-                name: format!("worker-{index}"),
-                at: at.to_string(),
-                kind: cluster::NodeKind::Worker as i32,
-            }))
+        pool.bring_up(0, Ipv4Addr::new(127, b, c, 151 + 3 * place))
             .await;
-            let tending = pool.stop.child_token();
-            tokio::spawn(crate::room::tend(Arc::clone(&real), tending.clone()));
-            pool.tending.push(tending);
-            tokio::spawn({
-                let (real, stop) = (Arc::clone(&real), pool.stop.clone());
-                async move {
-                    while !stop.is_cancelled() {
-                        real.usage(virtax_cluster::Usage {
-                            load: 0.0,
-                            cpu: 0.0,
-                            memory: 0.0,
-                            cpus: 8,
-                            memory_total: 32 << 30,
-                            memory_in_use: None,
-                            memory_reclaimable: None,
-                            memory_put_away: None,
-                            put_away_room: None,
-                            disk: None,
-                            disk_used: None,
-                            disk_unpushed: None,
-                            disk_cached: None,
-                        })
-                        .await;
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                    }
-                }
-            });
-        }
         pool.start_worker_0();
+        pool.until(
+            "the cluster records worker-0's stretch and the pool's sizes before worker-1 comes",
+            |pool| {
+                let agreed = pool.agreed();
+                agreed.pools.contains_key("worker-0")
+                    && agreed.pool_sizes.get("p0") == Some(&P0)
+                    && agreed.pool_sizes.get("p1") == Some(&P1)
+            },
+        )
+        .await;
+        pool.bring_up(1, Ipv4Addr::new(127, b, c, 152 + 3 * place))
+            .await;
         pool
+    }
+
+    /// Joins worker `index` to the cluster, and starts its room in the pool
+    /// and its usage reports, as its program does.
+    async fn bring_up(&mut self, index: usize, at: Ipv4Addr) {
+        let real = Arc::clone(&self.workers[index]);
+        self.propose(cluster::change::Change::Join(cluster::JoinNode {
+            name: format!("worker-{index}"),
+            at: at.to_string(),
+            kind: cluster::NodeKind::Worker as i32,
+        }))
+        .await;
+        let tending = self.stop.child_token();
+        tokio::spawn(crate::room::tend(Arc::clone(&real), tending.clone()));
+        self.tending.push(tending);
+        tokio::spawn({
+            let stop = self.stop.clone();
+            async move {
+                while !stop.is_cancelled() {
+                    real.usage(virtax_cluster::Usage {
+                        load: 0.0,
+                        cpu: 0.0,
+                        memory: 0.0,
+                        cpus: 8,
+                        memory_total: 32 << 30,
+                        memory_in_use: None,
+                        memory_reclaimable: None,
+                        memory_put_away: None,
+                        put_away_room: None,
+                        disk: None,
+                        disk_used: None,
+                        disk_unpushed: None,
+                        disk_cached: None,
+                    })
+                    .await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+        });
     }
 
     /// worker-0's storage server and work loop, which make disks.
@@ -693,5 +710,43 @@ async fn a_worker_whose_segments_come_and_go_grants_again_where_they_were_given_
         PIECE,
         "the worker needed no more room than one piece"
     );
+    pool.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grants_from_many_tasks_while_their_reports_are_agreed_never_give_one_place_twice() {
+    let pool = Pool::up(2).await;
+    pool.until(
+        "worker-1, started with nothing, is handed a piece",
+        |pool| pool.held("worker-1") == PIECE,
+    )
+    .await;
+    let writer = Arc::clone(&pool.workers[1]);
+    let tasks: Vec<_> = (0..8)
+        .map(|task| {
+            let writer = Arc::clone(&writer);
+            tokio::spawn(async move {
+                let layer = AnyLayer::Memory(MemoryLayerName::from(format!("mch_many.{task}")));
+                let mut placed = Vec::new();
+                for _ in 0..96 {
+                    match writer.grant(&layer).await {
+                        Ok(segment) => placed.push((segment.on, segment.at)),
+                        Err(why) => panic!("a grant failed: {why}"),
+                    }
+                    tokio::task::yield_now().await;
+                }
+                placed
+            })
+        })
+        .collect();
+    let mut seen = BTreeMap::new();
+    for (task, running) in tasks.into_iter().enumerate() {
+        for place in running.await.expect("the task ends") {
+            if let Some(other) = seen.insert(place.clone(), task) {
+                panic!("{place:?} was granted to task {other} and to task {task}");
+            }
+        }
+    }
+    assert_eq!(seen.len(), 8 * 96);
     pool.down().await;
 }

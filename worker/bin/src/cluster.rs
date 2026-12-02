@@ -41,6 +41,10 @@ pub trait Cluster: Send + Sync + 'static {
 
     fn usage(&self, usage: Usage) -> impl Future<Output = ()> + Send;
 
+    /// Keeps how large each pool volume is, as this worker's storage server
+    /// last said, for the worker to say to the cluster; a size only grows.
+    fn sizes(&self, _sizes: std::collections::BTreeMap<String, u64>) {}
+
     /// Asks the cluster to hand this worker one more piece of the pool; once
     /// it answers, the piece is in [`State::handed`].
     fn room(&self) -> impl Future<Output = Result<(), String>> + Send {

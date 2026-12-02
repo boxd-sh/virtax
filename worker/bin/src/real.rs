@@ -105,6 +105,7 @@ pub struct Real {
     overcommit: std::sync::OnceLock<virtax_cluster::Overcommit>,
     flag_ignored: std::sync::atomic::AtomicBool,
     triggers: Option<crate::triggers::Triggers>,
+    sizes: Mutex<BTreeMap<String, u64>>,
 }
 
 /// What a worker tells the control nodes of itself: its usage, its size, how
@@ -114,6 +115,7 @@ fn usage_request(
     usage: &Usage,
     overcommit: virtax_cluster::Overcommit,
     stretches: &[Stretch],
+    sizes: &BTreeMap<String, u64>,
 ) -> cluster::UsageRequest {
     cluster::UsageRequest {
         from: node.0.clone(),
@@ -137,8 +139,9 @@ fn usage_request(
                 })
                 .collect(),
             segment: virtax_storage::engine::SEGMENT,
-            volumes: crate::link::pool_sizes()
-                .into_iter()
+            volumes: sizes
+                .iter()
+                .map(|(pool, size)| (pool.clone(), *size))
                 .map(|(pool, size)| cluster::PoolSeen { pool, size })
                 .collect(),
             disk: usage.disk,
@@ -206,6 +209,7 @@ impl Real {
             usage: Mutex::new(BTreeMap::new()),
             overcommit: std::sync::OnceLock::new(),
             flag_ignored: std::sync::atomic::AtomicBool::new(false),
+            sizes: Mutex::new(BTreeMap::new()),
             proof: proof.clone(),
             triggers,
         });
@@ -323,6 +327,12 @@ async fn report_in_order(
                     }
                 }
             };
+            if let Some(virtax_cluster::apply::Outcome::Refused(refusal)) = outcome.as_ref()
+                && let Some(cluster::reported::Reported::Granted(granted)) =
+                    &report.reported.reported
+            {
+                refused_grant(&repository.agreed().1, granted, &refusal.reason);
+            }
             tracing::debug!(sequence, ?outcome, "the cluster took a report");
             if let Some(registered) = &report.registered {
                 repository.forget(registered);
@@ -367,6 +377,108 @@ fn maker(members: &[cluster::Member]) -> Option<&str> {
             cluster::learner::Kind::Ingress(_) => None,
         })
         .min()
+}
+
+/// Drops from `granted` every place the agreed state holds, and only those:
+/// a place this worker granted is no longer its own to watch once the cluster
+/// has agreed it, and never before.
+fn keep_until_agreed(granted: &mut BTreeSet<(PoolVolumeName, u64)>, agreed: &cluster::State) {
+    let held: BTreeSet<(&str, u64)> = agreed
+        .segments
+        .iter()
+        .filter(|segment| {
+            matches!(
+                segment.r#use,
+                Some(segment::Use::Held(_) | segment::Use::Sealed(_))
+            )
+        })
+        .map(|segment| (segment.on.as_str(), segment.at))
+        .collect();
+    granted.retain(|(on, at)| !held.contains(&(on.0.as_str(), *at)));
+}
+
+/// A place in the pool this worker granted, and its storage server may have
+/// written, that the cluster refused: said as an error, with what holds the
+/// place, and as the reason the machine the layer belongs to waits.
+fn refused_grant(agreed: &cluster::State, granted: &cluster::reported::Granted, why: &str) {
+    let Some(place) = granted.granted.as_ref() else {
+        return;
+    };
+    let layer = granted
+        .to
+        .as_ref()
+        .and_then(|layer| layer.name.as_ref())
+        .map(|name| match name {
+            stored_layer_name::Name::Disk(name) => format!("disk layer {name}"),
+            stored_layer_name::Name::Memory(name) => format!("memory layer {name}"),
+            stored_layer_name::Name::State(point) => format!("the state of point {point}"),
+        })
+        .unwrap_or_else(|| String::from("a layer it does not name"));
+    let holder = agreed
+        .segments
+        .iter()
+        .find(|segment| segment.on == place.on && segment.at == place.at)
+        .and_then(|segment| segment.r#use.as_ref())
+        .map(|held| match held {
+            segment::Use::Held(held) => format!(
+                "held by {} for {:?}",
+                held.by,
+                held.layer.as_ref().and_then(|layer| layer.name.as_ref())
+            ),
+            segment::Use::Sealed(sealed) => format!(
+                "sealed for {:?}",
+                sealed.layer.as_ref().and_then(|layer| layer.name.as_ref())
+            ),
+            segment::Use::Free(_) => String::from("free"),
+        })
+        .unwrap_or_else(|| String::from("not known to the cluster"));
+    tracing::error!(
+        layer,
+        on = place.on,
+        at = place.at,
+        holder,
+        why,
+        "the cluster refused a place in the pool this worker granted: what was written there is not safe"
+    );
+    let machines: Vec<String> = match granted.to.as_ref().and_then(|layer| layer.name.as_ref()) {
+        Some(stored_layer_name::Name::Disk(name)) => {
+            let disks: Vec<&str> = agreed
+                .volumes
+                .iter()
+                .filter(|volume| volume.chain.iter().any(|held| held.layer == *name))
+                .map(|volume| volume.name.as_str())
+                .collect();
+            agreed
+                .machines
+                .iter()
+                .filter(|machine| {
+                    machine
+                        .shape
+                        .iter()
+                        .flat_map(|shape| &shape.devices)
+                        .any(|device| {
+                            matches!(&device.kind, Some(device::Kind::Block(block)) if disks.contains(&block.disk.as_str()))
+                        })
+                })
+                .map(|machine| machine.id.clone())
+                .collect()
+        }
+        Some(stored_layer_name::Name::Memory(name) | stored_layer_name::Name::State(name)) => name
+            .split_once('.')
+            .map(|(machine, _)| vec![machine.to_owned()])
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    for machine in machines {
+        crate::waiting::says(
+            &MachineId::from(machine.as_str()),
+            crate::waiting::Source::Pool,
+            format!(
+                "the cluster refused place {}:{} in the pool for {layer} ({holder}): {why}; what was written there is not safe",
+                place.on, place.at
+            ),
+        );
+    }
 }
 
 fn after_refusal(
@@ -457,6 +569,14 @@ impl Cluster for Real {
         self.report_and_wait(reported).await
     }
 
+    fn sizes(&self, told: BTreeMap<String, u64>) {
+        let mut sizes = self.sizes.lock().expect("the sizes are not poisoned");
+        for (pool, size) in told {
+            let known = sizes.entry(pool).or_insert(0);
+            *known = (*known).max(size);
+        }
+    }
+
     async fn room(&self) -> Result<(), String> {
         self.report_now(cluster::Reported {
             reported: Some(cluster::reported::Reported::RoomWanted(
@@ -532,10 +652,12 @@ impl Cluster for Real {
             .lock()
             .expect("the grants are not poisoned")
             .clone();
-        // A grant this worker made is kept here only until the view holds it:
-        // from then on the view says whether the place is in use, and a place
-        // given back may be granted again.
-        granted.retain(|place| !state.occupied.contains(place));
+        // A place this worker granted is kept here until the AGREED state holds
+        // it, never because a report on its way holds it: the agreed state only
+        // moves on, so from then on every view holds it until its give-back is
+        // agreed, and only then may it be granted again.
+        let (_, agreed) = self.cluster.repository().agreed();
+        keep_until_agreed(&mut granted, &agreed);
         let placed = match layer {
             AnyLayer::Disk(name) => {
                 state.layers.entry(name.clone()).or_insert_with(|| Layer {
@@ -668,7 +790,18 @@ impl Cluster for Real {
     }
 
     async fn usage(&self, usage: Usage) {
-        let request = usage_request(&self.node, &usage, self.overcommit(), &self.stretches);
+        let sizes = self
+            .sizes
+            .lock()
+            .expect("the sizes are not poisoned")
+            .clone();
+        let request = usage_request(
+            &self.node,
+            &usage,
+            self.overcommit(),
+            &self.stretches,
+            &sizes,
+        );
         let Some(control) = self
             .cluster
             .leader()
@@ -1266,6 +1399,34 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_granted_place_stays_this_worker_s_to_watch_until_the_agreed_state_holds_it() {
+        let place = (PoolVolumeName::from("storage-1"), 64 << 20);
+        let mut granted = BTreeSet::from([place.clone()]);
+        let mut agreed = cluster::State::default();
+        keep_until_agreed(&mut granted, &agreed);
+        assert!(
+            granted.contains(&place),
+            "a report on its way, or one agreed and not yet seen, keeps it"
+        );
+        agreed.segments.push(cluster::Segment {
+            on: "storage-1".into(),
+            at: 64 << 20,
+            r#use: Some(segment::Use::Held(segment::Held {
+                by: "worker-0".into(),
+                layer: None,
+            })),
+        });
+        keep_until_agreed(&mut granted, &agreed);
+        assert!(granted.is_empty(), "the agreed state holds it from now on");
+        agreed.segments[0].r#use = Some(segment::Use::Free(segment::Free {}));
+        keep_until_agreed(&mut granted, &agreed);
+        assert!(
+            granted.is_empty(),
+            "given back and agreed: it may be granted again"
+        );
+    }
 
     #[test]
     fn a_worker_uses_its_started_stretches_only_where_the_cluster_handed_no_one_else_room() {
@@ -1969,6 +2130,7 @@ mod tests {
                 },
                 overcommit,
                 &[],
+                &BTreeMap::new(),
             )
             .usage
             .and_then(|usage| usage.overcommit)
@@ -2017,6 +2179,7 @@ mod tests {
                 from: 0,
                 to: 4 << 40,
             }],
+            &BTreeMap::from([("storage-2".to_owned(), 8 << 40)]),
         )
         .usage
         .expect("a usage");
@@ -2029,6 +2192,14 @@ mod tests {
             }]
         );
         assert_eq!(usage.segment, virtax_storage::engine::SEGMENT);
+        assert_eq!(
+            usage.volumes,
+            [cluster::PoolSeen {
+                pool: "storage-2".into(),
+                size: 8 << 40,
+            }],
+            "each worker says the sizes its own storage server told it"
+        );
     }
 
     #[tokio::test]

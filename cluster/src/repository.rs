@@ -46,15 +46,19 @@ impl Repository {
         )
     }
 
+    /// The agreed state with this node's own changes on top. The changes are
+    /// copied and the agreed state read under the changes' lock, changes first:
+    /// a change is forgotten only once it is agreed, so what is read holds it
+    /// in one or the other, never in neither.
     pub fn state(&self) -> State {
-        let (_, agreed) = self.agreed();
-        let mut state = State::clone(&agreed);
-        if let Ok(overrides) = self.overrides.lock() {
-            for change in overrides.iter() {
-                let _ = apply::apply(&mut state, change.clone());
-            }
-        }
-        state
+        let (overrides, agreed) = {
+            let held = self
+                .overrides
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (held.clone(), self.agreed().1)
+        };
+        merged(|| overrides, || agreed)
     }
 
     pub async fn reached(&self, at: Position) {
@@ -127,5 +131,94 @@ impl Repository {
             }
             watch.changed().await.ok()?;
         }
+    }
+}
+
+/// The agreed state with `overrides` on top, reading the overrides first: a
+/// change leaves them only once it is agreed, so what is read holds every
+/// change in one or the other.
+fn merged(overrides: impl FnOnce() -> Vec<Change>, agreed: impl FnOnce() -> Arc<State>) -> State {
+    let overrides = overrides();
+    let agreed = agreed();
+    let mut state = State::clone(&agreed);
+    for change in overrides {
+        let _ = apply::apply(&mut state, change);
+    }
+    state
+}
+
+#[cfg(test)]
+mod merged_tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::proto;
+
+    fn granted(at: u64) -> Change {
+        Change {
+            change: Some(proto::change::Change::Reported(proto::Reported {
+                reported: Some(proto::reported::Reported::Granted(
+                    proto::reported::Granted {
+                        granted: Some(proto::Segment {
+                            on: "pool".into(),
+                            at,
+                            r#use: None,
+                        }),
+                        to: Some(proto::StoredLayerName {
+                            name: Some(proto::stored_layer_name::Name::Disk("lyr_live".into())),
+                        }),
+                        by: "worker-0".into(),
+                    },
+                )),
+                ..Default::default()
+            })),
+        }
+    }
+
+    fn holds(state: &State, at: u64) -> bool {
+        state.segments.iter().any(|segment| {
+            segment.on == "pool"
+                && segment.at == at
+                && matches!(segment.r#use, Some(proto::segment::Use::Held(_)))
+        })
+    }
+
+    #[test]
+    fn a_report_agreed_and_forgotten_between_the_two_reads_is_still_held() {
+        let mut before = State::default();
+        before.volumes.push(proto::Volume {
+            name: "dsk_a".into(),
+            size: 1 << 30,
+            chain: vec![proto::ChainLayer {
+                layer: "lyr_live".into(),
+                is: proto::chain_layer::Is::Live.into(),
+            }],
+            ..Default::default()
+        });
+        let mut after = before.clone();
+        let before = Arc::new(before);
+        let applied = apply::apply(&mut after, granted(7));
+        assert!(matches!(applied, apply::Outcome::Done(_)), "{applied:?}");
+        let after = Arc::new(after);
+        // The report is agreed and forgotten the moment the first of the two
+        // reads is done, whichever it is.
+        let moved = Cell::new(false);
+        let read = || moved.replace(true);
+        let state = merged(
+            || match read() {
+                false => vec![granted(7)],
+                true => Vec::new(),
+            },
+            || match read() {
+                false => Arc::clone(&before),
+                true => Arc::clone(&after),
+            },
+        );
+        assert!(
+            holds(&state, 7),
+            "the place is held, in one or the other: {:?} after {:?}",
+            state.segments,
+            after.segments
+        );
     }
 }
