@@ -291,6 +291,7 @@ fn about(event: &Event, machine: Option<&str>, node: Option<&str>) -> bool {
         Some(What::MachineCalledOff(e)) => (Some(&e.machine), vec![]),
         Some(What::PointCaptured(e)) => (Some(&e.of), vec![]),
         Some(What::PointReady(e)) => (Some(&e.of), vec![]),
+        Some(What::PointFailed(e)) => (Some(&e.of), vec![]),
         Some(What::PointRemoved(e)) => (Some(&e.of), vec![]),
         Some(What::NodeJoined(e)) => (None, vec![&e.node]),
         Some(What::NodeLeft(e)) => (None, vec![&e.node]),
@@ -348,8 +349,9 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
     use virtax_control_api::cluster::{
         Changed, DiskCreated, DiskReady, DiskRemoved, MachineCalledOff, MachineCreated,
         MachineMoved, MachinePhase, MachineRemoved, NetworkCreated, NetworkRemoved, NodeHealth,
-        NodeJoined, NodeLeft, NodeMembership, NodePlacement, PointCaptured, PointReady,
-        PointRemoved, changed, machine_called_off, node_health, node_membership, node_placement,
+        NodeJoined, NodeLeft, NodeMembership, NodePlacement, PointCaptured, PointFailed,
+        PointReady, PointRemoved, changed, machine_called_off, node_health, node_membership,
+        node_placement,
     };
     let mut events = Vec::new();
 
@@ -452,6 +454,13 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
                 point: id.to_string(),
                 of: point.of.clone(),
             })),
+            Some(was) if was.failed.is_none() && point.failed.is_some() => {
+                events.push(What::PointFailed(PointFailed {
+                    point: id.to_string(),
+                    of: point.of.clone(),
+                    why: point.failed.clone().unwrap_or_default(),
+                }));
+            }
             Some(was) if was != point => events.push(What::Changed(Changed {
                 of: changed::Of::Point as i32,
                 id: id.to_string(),

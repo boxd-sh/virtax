@@ -117,6 +117,7 @@ async fn a_call_goes_to_the_machine_and_back() {
             nets: Vec::new(),
         }),
         fittings: Some(Fittings {
+            seen: None,
             boot: Some(fittings::Boot::Kernel(KernelBoot {
                 kernel,
                 command_line: "console=ttyS0 root=/dev/vda ro init=/init panic=-1".into(),

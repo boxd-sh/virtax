@@ -106,6 +106,31 @@ pub struct Real {
     flag_ignored: std::sync::atomic::AtomicBool,
     triggers: Option<crate::triggers::Triggers>,
     sizes: Mutex<BTreeMap<String, u64>>,
+    views: Views,
+    agreed_views: Views,
+}
+
+/// The worker's view last made, and the state of the cluster it was made of.
+type Views = Mutex<Option<(Arc<cluster::State>, Arc<State>)>>;
+
+/// The view of `of`: made by `build` the first time this state of the cluster
+/// is looked at, and shared by every later look until the state moves on.
+fn shared_view(
+    made: &Views,
+    of: Arc<cluster::State>,
+    build: impl FnOnce(&cluster::State) -> State,
+) -> Arc<State> {
+    let mut made = made
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((from, view)) = made.as_ref()
+        && Arc::ptr_eq(from, &of)
+    {
+        return Arc::clone(view);
+    }
+    let view = Arc::new(build(&of));
+    *made = Some((of, Arc::clone(&view)));
+    view
 }
 
 /// What a worker tells the control nodes of itself: its usage, its size, how
@@ -210,6 +235,8 @@ impl Real {
             overcommit: std::sync::OnceLock::new(),
             flag_ignored: std::sync::atomic::AtomicBool::new(false),
             sizes: Mutex::new(BTreeMap::new()),
+            views: Mutex::new(None),
+            agreed_views: Mutex::new(None),
             proof: proof.clone(),
             triggers,
         });
@@ -228,6 +255,12 @@ impl Real {
         &self.cluster
     }
 
+    /// The worker's view of `of`, made once for each state of the cluster and
+    /// shared by every caller until the state moves on.
+    fn view_of(&self, made: &Views, of: Arc<cluster::State>) -> Arc<State> {
+        shared_view(made, of, |state| self.view(state))
+    }
+
     /// The worker's view of `agreed`, a state of the cluster.
     fn view(&self, agreed: &cluster::State) -> State {
         let mut state = from_cluster(agreed, &self.fitted);
@@ -242,19 +275,7 @@ impl Real {
                 "the cluster records this worker's pieces of the pool; the stretches it was started with are not used"
             );
         }
-        let maker = agreed
-            .members
-            .iter()
-            .filter(|member| {
-                member.health() == cluster::Health::Alive
-                    && member.membership() == cluster::Membership::Serving
-            })
-            .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
-                cluster::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
-                cluster::learner::Kind::Ingress(_) => None,
-            })
-            .min();
-        match maker == Some(self.node.0.as_str()) {
+        match maker(&agreed.members) == Some(self.node.0.as_str()) {
             true => state
                 .making
                 .values_mut()
@@ -374,6 +395,21 @@ async fn report_in_order(
             }
         }
     }
+}
+
+/// The worker that makes the disks still to be made: the one with the
+/// lowest name among the workers that are members of the cluster, whatever
+/// their health. A worker called dead keeps making what it began; the making
+/// passes to another worker only once it has left the cluster, so that no
+/// two workers ever make the same disk.
+fn maker(members: &[cluster::Member]) -> Option<&str> {
+    members
+        .iter()
+        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
+            cluster::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
+            cluster::learner::Kind::Ingress(_) => None,
+        })
+        .min()
 }
 
 /// Drops from `granted` every place the agreed state holds, and only those:
@@ -607,12 +643,14 @@ impl Cluster for Real {
         &self.node
     }
 
-    fn state(&self) -> State {
-        self.view(&self.cluster.repository().state())
+    fn state(&self) -> Arc<State> {
+        let merged = self.cluster.repository().merged();
+        self.view_of(&self.views, merged)
     }
 
-    fn agreed(&self) -> State {
-        self.view(&self.cluster.repository().agreed().1)
+    fn agreed(&self) -> Arc<State> {
+        let (_, agreed) = self.cluster.repository().agreed();
+        self.view_of(&self.agreed_views, agreed)
     }
 
     fn changes(&self) -> watch::Receiver<u64> {
@@ -643,7 +681,7 @@ impl Cluster for Real {
 
     async fn grant(&self, layer: &AnyLayer) -> Result<Placed, Refused> {
         let _turn = self.granting.lock().await;
-        let mut state = self.state();
+        let mut state = State::clone(&self.state());
         let mut granted = self
             .granted
             .lock()
@@ -1266,8 +1304,15 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
             })
             .collect(),
     };
+    let carrier = |point: &str| -> String {
+        agreed
+            .carried
+            .get(point)
+            .cloned()
+            .unwrap_or_else(|| point.to_owned())
+    };
     for point in &agreed.points {
-        let found = taken.get(point.id.as_str());
+        let found = taken.get(carrier(&point.id).as_str());
         let (shape, _) = shape(point.shape.as_ref());
         state.points.insert(
             point.id.as_str().into(),
@@ -1333,8 +1378,15 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
         );
     }
     for (point, placed) in states {
-        if let Some(found) = state.points.get_mut(&point) {
-            found.segments.push(placed);
+        let carrying = agreed
+            .carried
+            .iter()
+            .filter(|(_, hidden)| PointId::from(hidden.as_str()) == point)
+            .map(|(carried, _)| PointId::from(carried.as_str()));
+        for each in std::iter::once(point.clone()).chain(carrying) {
+            if let Some(found) = state.points.get_mut(&each) {
+                found.segments.push(placed.clone());
+            }
         }
     }
     state.images = agreed
@@ -1475,6 +1527,183 @@ mod tests {
             recorded.pieces_of(&worker_a),
             [started[1].clone()],
             "once the cluster records its pieces, they are what it uses"
+        );
+    }
+
+    /// A cluster as large as a busy worker sees: `machines` machines with a
+    /// disk of three layers each, and `segments` segments spread over them.
+    pub(crate) fn busy_cluster(machines: usize, segments: usize) -> cluster::State {
+        let mut state = cluster::State::default();
+        for index in 0..machines {
+            let disk = format!("dsk_{index:04}");
+            let layers = [
+                format!("img_{index:04}"),
+                format!("lyr_{index:04}_a"),
+                format!("lyr_{index:04}_b"),
+            ];
+            state.volumes.push(cluster::Volume {
+                name: disk.clone(),
+                size: 10 << 30,
+                chain: vec![
+                    ChainLayer {
+                        layer: layers[0].clone(),
+                        is: chain_layer::Is::Frozen.into(),
+                    },
+                    ChainLayer {
+                        layer: layers[1].clone(),
+                        is: chain_layer::Is::Frozen.into(),
+                    },
+                    ChainLayer {
+                        layer: layers[2].clone(),
+                        is: chain_layer::Is::Live.into(),
+                    },
+                ],
+                open: Some(format!("worker-{}", index % 2)),
+                ..Default::default()
+            });
+            for layer in &layers[..2] {
+                state.layers.push(cluster::StoredLayer {
+                    layer: disk_name(layer),
+                    whole: true,
+                    here: Vec::new(),
+                });
+            }
+            state.machines.push(cluster::Placed {
+                id: format!("mch_{index:04}"),
+                on: Some(format!("worker-{}", index % 2)),
+                phase: model::Phase::Running.into(),
+                wanted: model::Phase::Running.into(),
+                shape: Some(model::Shape {
+                    cpus: 2,
+                    memory: 2 << 30,
+                    kind: model::Kind::Oci.into(),
+                    devices: vec![model::Device {
+                        kind: Some(device::Kind::Block(model::BlockDevice {
+                            name: "root".into(),
+                            disk: disk.clone(),
+                            mount_at: None,
+                        })),
+                    }],
+                    ..Default::default()
+                }),
+                inside: Some(model::Inside {
+                    run: Some(model::Run {
+                        command: vec!["/bin/true".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        for index in 0..segments {
+            let machine = index % machines.max(1);
+            let layer = format!("lyr_{machine:04}_{}", ["a", "b"][index % 2]);
+            state.segments.push(cluster::Segment {
+                on: format!("storage-{}", index % 2),
+                at: (index as u64) << 26,
+                r#use: Some(segment::Use::Held(segment::Held {
+                    by: format!("worker-{}", machine % 2),
+                    layer: disk_name(&layer),
+                })),
+            });
+        }
+        state
+    }
+
+    #[test]
+    fn a_busy_cluster_s_view_is_made_once_for_each_change_however_many_machines_look() {
+        const MACHINES: usize = 50;
+        const CHANGES: usize = 10;
+        let fitted = fitted();
+        let mut agreed = busy_cluster(MACHINES, 5000);
+        let made = Mutex::new(None);
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        let once = std::time::Instant::now();
+        drop(from_cluster(&agreed, &fitted));
+        let one_build = once.elapsed();
+        let started = std::time::Instant::now();
+        for change in 0..CHANGES {
+            agreed.segments[change].at += 1 << 40;
+            let state = Arc::new(agreed.clone());
+            let looked = std::time::Instant::now();
+            for _ in 0..MACHINES {
+                let view = shared_view(&made, Arc::clone(&state), |state| {
+                    builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    from_cluster(state, &fitted)
+                });
+                assert_eq!(view.machines.len(), MACHINES);
+            }
+            let pass = looked.elapsed();
+            assert!(
+                pass < one_build * 3 / 2 + Duration::from_millis(2),
+                "{MACHINES} machines looking at change {change} took {pass:?}, one build takes {one_build:?}"
+            );
+        }
+        assert_eq!(
+            builds.load(std::sync::atomic::Ordering::SeqCst),
+            CHANGES,
+            "one view for each change"
+        );
+        println!(
+            "virtax-try: {CHANGES} changes, {MACHINES} machines looking at each: {:?} a change; one build of the view {one_build:?}",
+            started.elapsed() / CHANGES as u32
+        );
+    }
+
+    #[test]
+    #[ignore = "prints how long each part of building a worker's view takes"]
+    fn what_a_worker_s_view_of_a_busy_cluster_costs() {
+        let agreed = busy_cluster(50, 5000);
+        let fitted = fitted();
+        let time = |what: &str, mut work: Box<dyn FnMut()>| {
+            let started = std::time::Instant::now();
+            for _ in 0..20 {
+                work();
+            }
+            println!("virtax-try: {what}: {:?} each", started.elapsed() / 20);
+        };
+        time(
+            "the cluster state cloned",
+            Box::new(|| drop(std::hint::black_box(agreed.clone()))),
+        );
+        time(
+            "the worker's view built",
+            Box::new(|| drop(std::hint::black_box(from_cluster(&agreed, &fitted)))),
+        );
+        let view = from_cluster(&agreed, &fitted);
+        time(
+            "the worker's view cloned",
+            Box::new(|| drop(std::hint::black_box(view.clone()))),
+        );
+        let granted = |at: u64| cluster::Change {
+            change: Some(cluster::change::Change::Reported(cluster::Reported {
+                reported: Some(cluster::reported::Reported::Granted(
+                    cluster::reported::Granted {
+                        granted: Some(cluster::Segment {
+                            on: "storage-0".into(),
+                            at,
+                            r#use: None,
+                        }),
+                        to: disk_name("lyr_0000_b"),
+                        by: "worker-0".into(),
+                    },
+                )),
+                ..Default::default()
+            })),
+        };
+        let pending: Vec<cluster::Change> = (0..100)
+            .map(|index| granted((1 << 40) + (index << 26)))
+            .collect();
+        time(
+            "100 pending reports applied",
+            Box::new(|| {
+                let mut state = agreed.clone();
+                for change in &pending {
+                    let _ = virtax_cluster::apply::apply(&mut state, change.clone());
+                }
+                drop(std::hint::black_box(state));
+            }),
         );
     }
 
@@ -1861,6 +2090,59 @@ mod tests {
             size: 0,
             credentials: None,
         }
+    }
+
+    fn worker_member(
+        name: &str,
+        health: cluster::Health,
+        membership: cluster::Membership,
+    ) -> cluster::Member {
+        cluster::Member {
+            node: Some(cluster::Learner {
+                kind: Some(cluster::learner::Kind::Worker(cluster::Worker {
+                    name: name.to_owned(),
+                    at: String::new(),
+                })),
+            }),
+            membership: membership.into(),
+            health: health.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_maker_stays_the_maker_when_it_is_called_dead_and_changes_only_once_it_has_left() {
+        use cluster::{Health, Membership};
+        let mut members = vec![
+            worker_member("worker-1", Health::Alive, Membership::Serving),
+            worker_member("worker-0", Health::Alive, Membership::Serving),
+        ];
+        assert_eq!(maker(&members), Some("worker-0"));
+        members[1].health = Health::Dead.into();
+        assert_eq!(
+            maker(&members),
+            Some("worker-0"),
+            "a worker called dead keeps the making it began"
+        );
+        members[1].membership = Membership::Draining.into();
+        assert_eq!(maker(&members), Some("worker-0"), "so does one draining");
+        members.remove(1);
+        assert_eq!(
+            maker(&members),
+            Some("worker-1"),
+            "the making passes on once the maker has left"
+        );
+        members.push(cluster::Member {
+            node: Some(cluster::Learner {
+                kind: Some(cluster::learner::Kind::Ingress(Default::default())),
+            }),
+            ..Default::default()
+        });
+        assert_eq!(
+            maker(&members),
+            Some("worker-1"),
+            "an ingress node never makes"
+        );
     }
 
     #[test]

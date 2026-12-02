@@ -148,6 +148,7 @@ async fn a_machine_gives_back_the_memory_it_frees() {
         nets: Vec::new(),
     };
     let fittings = Fittings {
+        seen: None,
         boot: fitting::Boot::Kernel {
             kernel: wanted("VIRTAX_TRY_KERNEL").into(),
             command_line: "console=ttyS0 root=/dev/vda rw init=/init panic=-1".into(),

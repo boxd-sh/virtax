@@ -428,6 +428,7 @@ fn what(event: &What) -> &'static str {
         What::DiskRemoved(_) => "disk-removed",
         What::PointCaptured(_) => "point-captured",
         What::PointReady(_) => "point-ready",
+        What::PointFailed(_) => "point-failed",
         What::PointRemoved(_) => "point-removed",
         What::NetworkCreated(_) => "network-created",
         What::NetworkRemoved(_) => "network-removed",
@@ -469,6 +470,9 @@ fn told(event: &What) -> String {
         What::DiskRemoved(event) => &event.disk,
         What::PointCaptured(event) => &event.point,
         What::PointReady(event) => &event.point,
+        What::PointFailed(event) => {
+            return format!("{}: {}", event.point, event.why);
+        }
         What::PointRemoved(event) => &event.point,
         What::NetworkCreated(event) => &event.network,
         What::NetworkRemoved(event) => &event.network,

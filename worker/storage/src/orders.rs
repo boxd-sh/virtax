@@ -7,7 +7,7 @@ use virtax_host_module::MemoryLayerName;
 use virtax_machine::VolumeName;
 
 use crate::blocks::Blocks;
-use crate::engine::{Engine, EngineError, LayerName, LocalLayer, PointId, Refused, Told};
+use crate::engine::{Engine, EngineError, LayerName, LocalLayer, PointId, Refused, SeenFile, Told};
 use crate::link::Link;
 use crate::memory::Module;
 use crate::wire::{self, Order};
@@ -23,13 +23,26 @@ enum Subject {
 #[derive(Debug, Clone)]
 enum Job {
     Warm(VolumeName),
-    Freeze { volume: VolumeName, live: LayerName },
+    Freeze {
+        volume: VolumeName,
+        live: LayerName,
+    },
     Save(MemoryLayerName),
     Bring(MemoryLayerName),
-    Keep { point: PointId, state: Vec<u8> },
-    Fetch(PointId),
+    Keep {
+        point: PointId,
+        state: Vec<u8>,
+        seen: Option<SeenFile>,
+    },
+    Fetch {
+        point: PointId,
+        seen: bool,
+    },
     Drop(VolumeName),
-    Grow { volume: VolumeName, size: u64 },
+    Grow {
+        volume: VolumeName,
+        size: u64,
+    },
     Forget(Vec<LocalLayer>),
     Local,
 }
@@ -42,7 +55,7 @@ impl Job {
             | Self::Drop(volume)
             | Self::Grow { volume, .. } => Subject::Volume(volume.clone()),
             Self::Save(layer) | Self::Bring(layer) => Subject::Memory(layer.clone()),
-            Self::Keep { point, .. } | Self::Fetch(point) => Subject::Point(point.clone()),
+            Self::Keep { point, .. } | Self::Fetch { point, .. } => Subject::Point(point.clone()),
             Self::Forget(_) | Self::Local => Subject::Local,
         }
     }
@@ -65,12 +78,16 @@ impl Job {
                 Self::Bring(layer) => crate::ordered::Order::Bring(crate::OrderBring {
                     layers: vec![layer.as_str().to_owned()],
                 }),
-                Self::Keep { point, state } => crate::ordered::Order::Keep(crate::OrderKeep {
+                Self::Keep { point, state, seen } => {
+                    crate::ordered::Order::Keep(crate::OrderKeep {
+                        point: point.as_str().to_owned(),
+                        state: state.clone(),
+                        seen: seen.as_ref().map(wire::seen_out),
+                    })
+                }
+                Self::Fetch { point, seen } => crate::ordered::Order::Fetch(crate::OrderFetch {
                     point: point.as_str().to_owned(),
-                    state: state.clone(),
-                }),
-                Self::Fetch(point) => crate::ordered::Order::Fetch(crate::OrderFetch {
-                    point: point.as_str().to_owned(),
+                    seen: *seen,
                 }),
                 Self::Drop(volume) => crate::ordered::Order::Drop(crate::OrderDrop {
                     volume: volume.as_str().to_owned(),
@@ -95,7 +112,7 @@ impl Job {
             Self::Save(_) => Some("save"),
             Self::Bring(_) => Some("bring"),
             Self::Keep { .. } => Some("keep"),
-            Self::Fetch(_) => Some("fetch"),
+            Self::Fetch { .. } => Some("fetch"),
             Self::Drop(_) => Some("drop"),
             Self::Grow { .. } => Some("grow"),
             Self::Forget(_) => Some("forget"),
@@ -160,8 +177,8 @@ impl Orders {
             Order::Freeze { volume, live } => vec![Job::Freeze { volume, live }],
             Order::Save(layer) => vec![Job::Save(layer)],
             Order::Bring(layers) => layers.into_iter().map(Job::Bring).collect(),
-            Order::Keep { point, state } => vec![Job::Keep { point, state }],
-            Order::Fetch(point) => vec![Job::Fetch(point)],
+            Order::Keep { point, state, seen } => vec![Job::Keep { point, state, seen }],
+            Order::Fetch { point, seen } => vec![Job::Fetch { point, seen }],
             Order::Drop(volume) => vec![Job::Drop(volume)],
             Order::Grow { volume, size } => vec![Job::Grow { volume, size }],
             Order::Forget(layers) => vec![Job::Forget(layers)],
@@ -245,11 +262,11 @@ impl Orders {
                 self.engine.warm(volume)?;
                 self.link.tell(Told::Warm(volume.clone()));
             }
-            Job::Keep { point, state } => {
-                self.engine.keep_state(point, state)?;
+            Job::Keep { point, state, seen } => {
+                self.engine.keep_state_seeing(point, state, seen.as_ref())?;
             }
-            Job::Fetch(point) => {
-                self.engine.fetch_state(point)?;
+            Job::Fetch { point, seen } => {
+                self.engine.fetch_state_seeing(point, *seen)?;
             }
             Job::Drop(volume) => {
                 self.blocks.let_go(volume);

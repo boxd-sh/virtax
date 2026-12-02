@@ -45,7 +45,7 @@ tonic-prost-build.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "test-util"] }
 virtax-init-proto.workspace = true
 virtax-program = { workspace = true, features = ["testing"] }
 virtio-queue = { workspace = true, features = ["test-utils"] }

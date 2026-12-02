@@ -24,10 +24,17 @@ const QUEUE_SIZE: u16 = 256;
 const QUEUES: usize = 3;
 const TRANSPORT_RESET: u32 = 0;
 const CONNECTING: Duration = Duration::from_secs(5);
+/// How long a connection waits for the machine to listen while it has never
+/// listened yet, as when it is still booting.
+const COMING_UP: Duration = Duration::from_secs(10);
+/// How often a connection is tried again while the machine comes up and
+/// gives no sign, as a machine whose init does not say that it listens.
+const GUARD: Duration = Duration::from_millis(50);
 
 struct Shared {
     connections: Mutex<Connections>,
     wake: EventFd,
+    listened: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -54,6 +61,7 @@ impl Vsock {
             shared: Arc::new(Shared {
                 connections: Mutex::new(Connections::default()),
                 wake: EventFd::new(EFD_NONBLOCK)?,
+                listened: std::sync::atomic::AtomicBool::new(false),
             }),
             worker: None,
         })
@@ -449,6 +457,44 @@ pub struct Connector {
 }
 
 impl Connector {
+    /// Connects to `port` in the machine. While the machine has never
+    /// listened, as when it is still coming up, a refused connection is tried
+    /// again the moment the machine gives a sign, at the latest after
+    /// [`GUARD`], for [`COMING_UP`]; once it has listened, a refusal is
+    /// final at once.
+    pub async fn connect_when_listening(&self, port: u32) -> io::Result<Stream> {
+        self.connect_within(port, GUARD).await
+    }
+
+    async fn connect_within(&self, port: u32, guard: Duration) -> io::Result<Stream> {
+        use std::sync::atomic::Ordering;
+        let started = tokio::time::Instant::now();
+        let mut signs = lock(&self.shared.connections).signs();
+        loop {
+            signs.mark_unchanged();
+            match self.connect(port).await {
+                Ok(stream) => {
+                    self.shared.listened.store(true, Ordering::Relaxed);
+                    return Ok(stream);
+                }
+                Err(error)
+                    if !self.shared.listened.load(Ordering::Relaxed)
+                        && started.elapsed() < COMING_UP
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::NotConnected | io::ErrorKind::ConnectionRefused
+                        ) =>
+                {
+                    tokio::select! {
+                        _ = signs.changed() => {}
+                        () = tokio::time::sleep(guard) => {}
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     pub async fn connect(&self, port: u32) -> io::Result<Stream> {
         let key = lock(&self.shared.connections).connect(port)?;
         self.shared.signal();
@@ -528,7 +574,7 @@ impl Drop for Stream {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use prost::Message;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, WriteHalf};
@@ -606,6 +652,14 @@ mod tests {
     }
 
     async fn machine(shared: Arc<Shared>, serving: mpsc::Sender<Result<DuplexStream, io::Error>>) {
+        machine_listening(shared, serving, Arc::new(AtomicBool::new(true))).await;
+    }
+
+    async fn machine_listening(
+        shared: Arc<Shared>,
+        serving: mpsc::Sender<Result<DuplexStream, io::Error>>,
+        listening: Arc<AtomicBool>,
+    ) {
         let mut accepted: HashMap<Key, Accepted> = HashMap::new();
         loop {
             let packets: Vec<_> = {
@@ -621,7 +675,7 @@ mod tests {
                     lock(&shared.connections).receive(&from_guest(key, op, 0, 0, forwarded), &[]);
                 };
                 match Op::try_from(header.op).expect("a known op") {
-                    Op::Request if key.guest == PORT => {
+                    Op::Request if key.guest == PORT && listening.load(Ordering::Relaxed) => {
                         let (theirs, ours) = tokio::io::duplex(1 << 20);
                         let (mut reading, writing) = tokio::io::split(ours);
                         let forwarded = Arc::new(AtomicU32::new(0));
@@ -701,6 +755,96 @@ mod tests {
         vsock
     }
 
+    fn coming_up() -> (Vsock, Arc<AtomicBool>) {
+        let vsock = Vsock::new().expect("an eventfd");
+        let listening = Arc::new(AtomicBool::new(false));
+        let (serving, incoming) = mpsc::channel(4);
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(RootServer::new(Answering))
+                .serve_with_incoming(ReceiverStream::new(incoming)),
+        );
+        tokio::spawn(machine_listening(
+            vsock.shared.clone(),
+            serving,
+            listening.clone(),
+        ));
+        (vsock, listening)
+    }
+
+    fn knock(vsock: &Vsock) {
+        let key = Key {
+            host: PORT,
+            guest: 50_000,
+        };
+        lock(&vsock.shared.connections).receive(&from_guest(key, Op::Request, 0, 0, 0), &[]);
+    }
+
+    const LONG: Duration = Duration::from_secs(30);
+
+    #[tokio::test]
+    async fn a_connection_asked_while_the_machine_comes_up_is_made_the_moment_init_knocks() {
+        let (vsock, listening) = coming_up();
+        let connector = vsock.connector();
+        let connecting = tokio::spawn(async move { connector.connect_within(PORT, LONG).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        lock(&vsock.shared.connections).ready();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!connecting.is_finished(), "nothing listens yet");
+        listening.store(true, Ordering::Relaxed);
+        let knocked = std::time::Instant::now();
+        knock(&vsock);
+        tokio::time::timeout(Duration::from_secs(2), connecting)
+            .await
+            .expect("the knock, not the guard, makes the connection")
+            .expect("the task ends")
+            .expect("the connection is made");
+        assert!(knocked.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_never_knocks_is_connected_to_within_the_guard() {
+        let (vsock, listening) = coming_up();
+        lock(&vsock.shared.connections).ready();
+        let connector = vsock.connector();
+        let connecting = tokio::spawn(async move {
+            connector
+                .connect_within(PORT, Duration::from_millis(50))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!connecting.is_finished(), "nothing listens yet");
+        listening.store(true, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(2), connecting)
+            .await
+            .expect("the guard tries again")
+            .expect("the task ends")
+            .expect("the connection is made");
+    }
+
+    #[tokio::test]
+    async fn once_the_machine_has_listened_a_refusal_is_final_at_once() {
+        let (vsock, listening) = coming_up();
+        lock(&vsock.shared.connections).ready();
+        listening.store(true, Ordering::Relaxed);
+        let connector = vsock.connector();
+        drop(
+            connector
+                .connect_within(PORT, LONG)
+                .await
+                .expect("the machine listens"),
+        );
+        listening.store(false, Ordering::Relaxed);
+        let refused =
+            tokio::time::timeout(Duration::from_secs(2), connector.connect_within(PORT, LONG))
+                .await
+                .expect("a machine that listened is not waited for");
+        assert_eq!(
+            refused.err().map(|error| error.kind()),
+            Some(io::ErrorKind::ConnectionRefused)
+        );
+    }
+
     fn calling(
         method: &str,
         said: &dyn MessageBytes,
@@ -775,7 +919,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_call_to_a_machine_without_a_driver_is_unavailable() {
         let vsock = Vsock::new().expect("an eventfd");
         let channel = call::channel(vsock.connector());

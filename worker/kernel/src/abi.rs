@@ -14,6 +14,7 @@ pub const NO_SUCH_MEMORY: u32 = 5;
 pub const LAYER_IN_USE: u32 = 6;
 pub const REGION_IN_USE: u32 = 7;
 pub const LAYER_INCOMPLETE: u32 = 8;
+pub const NOT_TOGETHER: u32 = 9;
 
 pub const PROVIDED: u32 = 0;
 pub const SHARED: u32 = 1;
@@ -85,6 +86,16 @@ pub struct Freeze {
     pub failure: u32,
     pub reserved: u32,
     pub own: Name,
+    pub region: Region,
+}
+
+#[repr(C)]
+pub struct Merge {
+    pub failure: u32,
+    pub count: u32,
+    pub layers: [Name; MOST_LAYERS],
+    pub as_: Name,
+    pub missing: Name,
     pub region: Region,
 }
 
@@ -191,6 +202,7 @@ nix::ioctl_readwrite!(remove, b'x', 9, Remove);
 nix::ioctl_readwrite!(forget, b'x', 10, Forget);
 nix::ioctl_readwrite!(put_away, b'x', 11, PutAway);
 nix::ioctl_readwrite!(held, b'x', 12, Held);
+nix::ioctl_readwrite!(merge, b'x', 13, Merge);
 nix::ioctl_readwrite!(take, b'x', 1, Take);
 nix::ioctl_readwrite!(release, b'x', 2, Release);
 nix::ioctl_readwrite!(outgoing, b'x', 1, Open);
@@ -215,6 +227,6 @@ macro_rules! plain {
 }
 
 plain!(
-    Import, Create, Export, Map, Freeze, Written, Receive, Holds, Remove, Forget, PutAway, Held,
-    Open, Runs, Take
+    Import, Create, Export, Map, Freeze, Merge, Written, Receive, Holds, Remove, Forget, PutAway,
+    Held, Open, Runs, Take
 );

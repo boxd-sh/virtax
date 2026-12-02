@@ -123,6 +123,12 @@ message TellKept {
 message TellFetched {
   string point = 1;
   bytes state = 2;
+  optional Seen seen = 3;
+}
+
+message Seen {
+  string assets = 1;
+  string file = 2;
 }
 
 message TellDropped {
@@ -248,10 +254,12 @@ message OrderBring {
 message OrderKeep {
   string point = 1;
   bytes state = 2;
+  optional Seen seen = 3;
 }
 
 message OrderFetch {
   string point = 1;
+  bool seen = 2;
 }
 
 message OrderDrop {

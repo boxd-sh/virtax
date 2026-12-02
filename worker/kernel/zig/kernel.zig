@@ -94,12 +94,14 @@ pub const page = struct {
     extern fn virtax_page_new() ?*Page;
     extern fn virtax_page_copy(to: *Page, from: *Page) void;
     extern fn virtax_page_put(put: *Page) void;
+    extern fn virtax_page_get(held: *Page) void;
     extern fn virtax_page_mapped(which: *Page) bool;
     extern fn virtax_zero_page() *Page;
     extern fn virtax_insert(fault: *VmFault, inserted: *Page, write: bool) u32;
     pub const new = virtax_page_new;
     pub const copy = virtax_page_copy;
     pub const put = virtax_page_put;
+    pub const get = virtax_page_get;
     pub const isMapped = virtax_page_mapped;
     pub const zero = virtax_zero_page;
     pub const insert = virtax_insert;

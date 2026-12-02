@@ -12,6 +12,7 @@ use tonic::codegen::BoxStream;
 
 use tonic::{Code, Request, Response, Status, Streaming, async_trait};
 use virtax_cluster::proto::{Placed, Wanted};
+use virtax_control_api::cluster as c;
 use virtax_control_api::fs as f;
 use virtax_control_api::inside as i;
 use virtax_control_api::machine as m;
@@ -122,12 +123,160 @@ struct Fake;
 type Stopped = (String, Option<bool>, Option<u64>);
 
 static STOPPED: Mutex<Vec<Stopped>> = Mutex::new(Vec::new());
+static ORDER: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static ARRIVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn note(list: &Mutex<Vec<String>>, what: String) {
+    list.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(what);
+}
+
+fn has(list: &Mutex<Vec<String>>, what: &str) -> bool {
+    list.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|one| one == what)
+}
+
+fn waited_for(machine: &str) -> Option<Placed> {
+    let arrived = has(&ARRIVED, machine);
+    let (phase, wanted, on, moving) = match (machine, arrived) {
+        ("m-sleep", false) => (
+            model::Phase::Running,
+            model::Phase::Hibernated,
+            Some("worker-1"),
+            None,
+        ),
+        ("m-sleep", true) => (
+            model::Phase::Hibernated,
+            model::Phase::Hibernated,
+            None,
+            None,
+        ),
+        ("m-off", _) => (
+            model::Phase::Running,
+            model::Phase::Running,
+            Some("worker-1"),
+            None,
+        ),
+        ("m-go", false) => (
+            model::Phase::Running,
+            model::Phase::Running,
+            Some("worker-1"),
+            Some("worker-2"),
+        ),
+        ("m-go", true) => (
+            model::Phase::Running,
+            model::Phase::Running,
+            Some("worker-2"),
+            None,
+        ),
+        ("m-new", false) => (model::Phase::Stopped, model::Phase::Running, None, None),
+        ("m-new", true) => (
+            model::Phase::Running,
+            model::Phase::Running,
+            Some("worker-1"),
+            None,
+        ),
+        _ => return None,
+    };
+    Some(Placed {
+        id: machine.to_owned(),
+        phase: phase.into(),
+        wanted: wanted.into(),
+        on: on.map(str::to_owned),
+        moving: moving.map(str::to_owned),
+        waiting: (machine == "m-sleep" && !arrived).then(|| "its memory to be put away".to_owned()),
+        ..placed()
+    })
+}
+
+#[async_trait]
+impl c::cluster_server::Cluster for Fake {
+    async fn events(
+        &self,
+        request: Request<c::EventsRequest>,
+    ) -> Result<Response<BoxStream<c::Event>>, Status> {
+        let machine = request
+            .into_inner()
+            .machine
+            .unwrap_or_else(|| "m-new".to_owned());
+        note(&ORDER, format!("events {machine}"));
+        let (send, receive) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let event = |at: u64, what: c::event::What| c::Event {
+                at,
+                time: None,
+                what: Some(what),
+            };
+            let events = match machine.as_str() {
+                "m-sleep" => vec![event(
+                    7,
+                    c::event::What::MachinePhase(c::MachinePhase {
+                        machine: machine.clone(),
+                        from: model::Phase::Running.into(),
+                        to: model::Phase::Hibernated.into(),
+                    }),
+                )],
+                "m-off" => vec![event(
+                    7,
+                    c::event::What::MachineCalledOff(c::MachineCalledOff {
+                        machine: machine.clone(),
+                        doing: c::machine_called_off::Doing::Hibernation.into(),
+                        why: "the pool has no room for its memory".to_owned(),
+                    }),
+                )],
+                "m-new" => vec![
+                    event(
+                        6,
+                        c::event::What::MachinePhase(c::MachinePhase {
+                            machine: "m-other".to_owned(),
+                            from: model::Phase::Stopped.into(),
+                            to: model::Phase::Running.into(),
+                        }),
+                    ),
+                    event(
+                        7,
+                        c::event::What::MachinePhase(c::MachinePhase {
+                            machine: "m-new".to_owned(),
+                            from: model::Phase::Stopped.into(),
+                            to: model::Phase::Running.into(),
+                        }),
+                    ),
+                ],
+                "m-go" => vec![event(
+                    7,
+                    c::event::What::MachineMoved(c::MachineMoved {
+                        machine: machine.clone(),
+                        from: "worker-1".to_owned(),
+                        to: "worker-2".to_owned(),
+                    }),
+                )],
+                _ => Vec::new(),
+            };
+            note(&ARRIVED, machine.clone());
+            for one in events {
+                if send.send(Ok(one)).await.is_err() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(receive),
+        )))
+    }
+}
 
 #[async_trait]
 impl m::machine_server::Machine for Fake {
     async fn get(&self, request: Request<m::GetRequest>) -> Result<Response<Placed>, Status> {
         let machine = request.into_inner().machine;
-        if machine == "m-1" {
+        if let Some(placed) = waited_for(&machine) {
+            Ok(Response::new(placed))
+        } else if machine == "m-1" {
             Ok(Response::new(placed()))
         } else if machine == "m-waiting" {
             Ok(Response::new(Placed {
@@ -172,6 +321,15 @@ impl m::machine_server::Machine for Fake {
 
     async fn create(&self, request: Request<m::CreateRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
+        if request
+            .described
+            .as_ref()
+            .and_then(|described| described.name.as_deref())
+            == Some("new")
+        {
+            note(&ORDER, "create m-new".to_owned());
+            return Ok(Response::new(waited_for("m-new").unwrap_or_else(placed)));
+        }
         let mut machine = placed();
         if let Some(shape) = machine.shape.as_mut() {
             shape.devices = request.devices;
@@ -207,6 +365,25 @@ impl m::machine_server::Machine for Fake {
             }
         }
         Ok(Response::new(machine))
+    }
+
+    async fn hibernate(
+        &self,
+        request: Request<m::HibernateRequest>,
+    ) -> Result<Response<Wanted>, Status> {
+        let machine = request.into_inner().machine;
+        note(&ORDER, format!("hibernate {machine}"));
+        Ok(Response::new(Wanted {
+            machine,
+            wanted: model::Phase::Hibernated.into(),
+            gently: None,
+        }))
+    }
+
+    async fn r#move(&self, request: Request<m::MoveRequest>) -> Result<Response<Placed>, Status> {
+        let machine = request.into_inner().machine;
+        note(&ORDER, format!("move {machine}"));
+        Ok(Response::new(waited_for(&machine).unwrap_or_else(placed)))
     }
 
     async fn stop(&self, request: Request<m::StopRequest>) -> Result<Response<Wanted>, Status> {
@@ -404,6 +581,7 @@ async fn serve(last: u8) -> Ipv4Addr {
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(m::machine_server::MachineServer::new(Fake))
+            .add_service(c::cluster_server::ClusterServer::new(Fake))
             .add_service(i::inside_server::InsideServer::new(Fake))
             .add_service(f::fs_server::FsServer::new(Fake))
             .serve_with_incoming(TcpListenerStream::new(listener)),
@@ -1004,4 +1182,92 @@ async fn get_says_what_was_last_called_off() {
     assert_eq!(answer["calledOff"]["doing"], "hibernation");
     let output = vx(api, &["machine", "get", "m-1"], b"").await;
     assert!(!text(&output.stdout).contains("Called off"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hibernate_waits_for_the_machines_own_event_followed_from_before_it_asks() {
+    let api = serve(52).await;
+    let output = vx(api, &["machine", "hibernate", "m-sleep", "--wait"], b"").await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "The machine m-sleep is hibernated.\n");
+    let said = text(&output.stderr);
+    assert!(said.contains("Hibernating machine m-sleep\n"), "{said}");
+    assert!(
+        said.contains("Waiting for: its memory to be put away\n"),
+        "{said}"
+    );
+    let order = ORDER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let events = order.iter().position(|one| one == "events m-sleep");
+    let asked = order.iter().position(|one| one == "hibernate m-sleep");
+    assert!(events.is_some() && events < asked, "{order:?}");
+    let output = vx(
+        api,
+        &["--json", "machine", "hibernate", "m-sleep", "--wait"],
+        b"",
+    )
+    .await;
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(
+        answer,
+        serde_json::json!({"machine": "m-sleep", "phase": "hibernated"})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hibernation_called_off_ends_the_wait_in_its_own_words() {
+    let api = serve(53).await;
+    let output = vx(api, &["machine", "hibernate", "m-off", "--wait"], b"").await;
+    assert_eq!(output.status.code(), Some(4));
+    assert!(output.stdout.is_empty());
+    assert!(
+        text(&output.stderr).ends_with(
+            "error: the operation was called off\n  machine: m-off\n  doing: hibernation\n  why: the pool has no room for its memory\n"
+        ),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_waited_for_says_where_the_machine_is() {
+    let api = serve(54).await;
+    let output = vx(api, &["machine", "move", "m-go", "--wait"], b"").await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "The machine m-go is on worker-2.\n");
+    assert!(text(&output.stderr).contains("Moving machine m-go\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_wait_nothing_changes() {
+    let api = serve(55).await;
+    let output = vx(api, &["machine", "hibernate", "m-1"], b"").await;
+    assert_eq!(text(&output.stdout), "Hibernating machine m-1\n");
+    assert!(output.stderr.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn create_waits_until_the_machine_it_made_runs() {
+    let api = serve(56).await;
+    let output = vx(
+        api,
+        &["machine", "create", "d-1", "--name", "new", "--wait"],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let shown = text(&output.stdout);
+    assert!(shown.contains("ID: m-new\n"), "{shown}");
+    assert!(shown.contains("Phase: running\n"), "{shown}");
+    assert!(shown.contains("Worker: worker-1\n"), "{shown}");
+    assert!(text(&output.stderr).contains("Creating machine m-new\n"));
+    let order = ORDER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let events = order.iter().position(|one| one == "events m-new");
+    let asked = order.iter().position(|one| one == "create m-new");
+    assert!(events.is_some() && events < asked, "{order:?}");
 }

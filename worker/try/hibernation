@@ -49,6 +49,7 @@ fi
 export VIRTAX_API VIRTAX_API_KEY
 
 vx() { timeout 300 "$VX" "$@"; }
+waited() { timeout "$patience" "$VX" "$@" --wait; }
 json() { timeout 300 "$VX" --json "$@"; }
 phase() { json machine get "$1" 2>/dev/null | jq -r '.phase // "gone"'; }
 on() { json machine get "$1" | jq -r .on; }
@@ -58,7 +59,7 @@ until_phase() {
     while [ $SECONDS -lt $deadline ]; do
         now=$(phase "$machine")
         [ "$now" = "$wanted" ] && return 0
-        sleep 0.2
+        sleep 0.05
     done
     fail "$machine is $now, not $wanted, after $patience s"
     return 1
@@ -149,8 +150,8 @@ hibernate_wake() {
     for machine in "$@"; do until_phase "$machine" hibernated; done
     for machine in "$@"; do
         started=$(date +%s.%N)
-        vx machine wake "$machine" >/dev/null || { fail "$what: $machine does not wake"; continue; }
-        until_phase "$machine" running && say "$what: $machine woke in $(since "$started") s"
+        waited machine wake "$machine" >/dev/null || { fail "$what: $machine does not wake"; continue; }
+        say "$what: $machine woke in $(since "$started") s"
         expect_marker "$machine" "${token[$machine]}" "$what"
     done
 }
@@ -161,7 +162,7 @@ say "network $network; image $image"
 make_machines 1 one && one=${made[0]} && {
     say "one machine: $one on $(on "$one")"
     started=$(date +%s.%N)
-    vx machine hibernate "$one" >/dev/null && until_phase "$one" hibernated && say "one: hibernated in $(since "$started") s"
+    waited machine hibernate "$one" >/dev/null && say "one: hibernated in $(since "$started") s"
     hibernate_wake one "$one"
 }
 
@@ -169,10 +170,10 @@ make_machines 3 three && three=("${made[@]}") && {
     say "three at once: ${three[*]}"
     asked=()
     for machine in "${three[@]}"; do
-        vx machine hibernate "$machine" >/dev/null &
+        waited machine hibernate "$machine" >/dev/null &
         asked+=($!)
     done
-    for pid in "${asked[@]}"; do wait "$pid" || fail "three at once: a hibernation was refused"; done
+    for pid in "${asked[@]}"; do wait "$pid" || fail "three at once: a hibernation was refused or called off"; done
     hibernate_wake "three at once" "${three[@]}"
 }
 
@@ -181,7 +182,7 @@ make_machines 6 six && six=("${made[@]}") && {
     for machine in "${six[@]}"; do
         was_on=$(on "$machine")
         started=$(date +%s.%N)
-        vx machine hibernate "$machine" >/dev/null && until_phase "$machine" hibernated && say "six: $machine from $was_on hibernated in $(since "$started") s"
+        waited machine hibernate "$machine" >/dev/null && say "six: $machine from $was_on hibernated in $(since "$started") s"
     done
     hibernate_wake "six in a row" "${six[@]}"
 }
@@ -195,9 +196,13 @@ make_machines 1 capture && source=${made[0]} && {
     copy=$(json disk copy "$boot" --name "$tag-from-point" | jq -r .id) && disks+=("$copy")
     vx disk wait "$copy" >/dev/null || fail "the copy of the point's boot disk is not ready"
     started=$(date +%s.%N)
-    carried=$(json machine create "$copy" --point "$point" --name "$tag-from-point" --net "eth0=$network" | jq -r .id) || fail "no machine from $point"
-    machines+=("$carried")
-    until_phase "$carried" running && say "from the point: $carried running in $(since "$started") s"
+    carried=$(timeout "$patience" "$VX" --json machine create "$copy" --point "$point" --name "$tag-from-point" --net "eth0=$network" --wait | jq -r .id)
+    if [ -n "$carried" ] && [ "$carried" != null ]; then
+        machines+=("$carried")
+        say "from the point: $carried running in $(since "$started") s"
+    else
+        fail "no running machine from $point"
+    fi
     token[$carried]=${token[$source]}
     expect_marker "$carried" "${token[$source]}" "from the point"
     expect_marker "$source" "${token[$source]}" "captured"
@@ -207,17 +212,15 @@ workers=$(json node list | jq '[.members[] | select(.kind == "worker" and .healt
 if [ "${workers:-0}" -ge 2 ] && [ -n "${source:-}" ]; then
     from=$(on "$source")
     started=$(date +%s.%N)
-    if vx machine move "$source" >/dev/null; then
-        deadline=$((SECONDS + patience))
-        while [ $SECONDS -lt $deadline ] && { [ "$(on "$source")" = "$from" ] || [ "$(phase "$source")" != running ]; }; do sleep 0.2; done
+    if waited machine move "$source" >/dev/null; then
         if [ "$(on "$source")" = "$from" ]; then
-            fail "move: $source is still on $from after $patience s"
+            fail "move: $source is still on $from"
         else
             say "move: $source went from $from to $(on "$source") in $(since "$started") s"
             expect_marker "$source" "${token[$source]}" "moved"
         fi
     else
-        fail "move: $source is refused"
+        fail "move: $source is refused, called off or not done in $patience s"
     fi
 else
     say "move: skipped, the cluster has fewer than two workers"

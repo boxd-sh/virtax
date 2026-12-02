@@ -23,8 +23,8 @@ use std::sync::Arc;
 
 pub use cluster::{
     AnyLayer, Asking, Chain, Cluster, DiskUsage, LayerName, LocalLayer, MemoryLayerName,
-    NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName, Segment, Told,
-    Use, Volume, VolumeName,
+    NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName, SeenFile,
+    Segment, Told, Use, Volume, VolumeName,
 };
 pub use disk::{Chunks, Disk};
 pub use engine::{Engine, InUse, Refused};
@@ -73,6 +73,10 @@ pub enum EngineError {
     NoLiveLayer(VolumeName),
     #[error("{0} is not whole in the pool")]
     NotWhole(AnyLayer),
+    #[error(
+        "layer {layer} is whole in the pool, its map written by {by}, but the volume's record has it live: it waits for {by} to tell it frozen"
+    )]
+    FrozenInPool { layer: LayerName, by: String },
     #[error("no pool volume {0} is given to this worker")]
     NoSuchPool(PoolName),
     #[error("{0}")]

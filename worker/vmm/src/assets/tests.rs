@@ -87,7 +87,9 @@ fn image_of(from: &[PathBuf]) -> (tempfile::TempDir, PathBuf) {
     }
     .image(cache.path())
     .expect("the image is made");
-    (cache, path)
+    let plain = cache.path().join("plain.erofs");
+    fs::write(&plain, seen::plain(&path)).expect("written");
+    (cache, plain)
 }
 
 #[test]

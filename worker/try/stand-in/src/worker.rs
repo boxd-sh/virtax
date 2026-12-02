@@ -433,6 +433,7 @@ impl Worker {
                     }],
                 }),
                 fittings: Some(vmm::Fittings {
+                    seen: None,
                     boot: Some(vmm::fittings::Boot::Kernel(vmm::KernelBoot {
                         kernel: self.config.kernel.display().to_string(),
                         command_line: format!(

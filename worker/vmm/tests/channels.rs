@@ -31,6 +31,7 @@ fn a_machine() -> machine::Machine {
 
 fn its_fittings() -> Fittings {
     Fittings {
+        seen: None,
         boot: Some(fittings::Boot::Kernel(KernelBoot {
             kernel: "/nowhere/kernel".into(),
             command_line: "console=ttyS0".into(),
@@ -327,7 +328,7 @@ async fn gains_files_into_the_assets_of_a_machine_not_yet_started() {
         let detail: AlreadyThere = failure_detail(&status, "virtax.vmm.AlreadyThere").unwrap();
         assert_eq!(detail.at, taken);
     }
-    let images: Vec<_> = std::fs::read_dir(&cache)
+    let images: Vec<_> = std::fs::read_dir(cache.join("seen"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();

@@ -505,9 +505,10 @@ impl List {
             }
         }
         entries.sort_by(|one, other| one.name.cmp(&other.name));
-        let json = serde_json::json!({
-            "entries": entries.iter().map(|entry| json::of(entry, ENTRY)).collect::<Vec<_>>(),
-        });
+        let shaped: Vec<json::Json> = entries.iter().map(|entry| json::of(entry, ENTRY)).collect();
+        let json = json::Json::later(
+            move || serde_json::json!({ "entries": shaped.into_iter().map(json::Json::value).collect::<Vec<_>>() }),
+        );
         cx.out.answer(json, entry_table(&entries));
         Ok(0)
     }

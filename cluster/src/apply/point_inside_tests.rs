@@ -186,6 +186,29 @@ fn template() -> proto::State {
         Some(ran()),
         "the point keeps what its machine ran"
     );
+    done::<proto::Noted>(report(
+        &mut state,
+        Reported::Taken(proto::TakenHere {
+            point: String::from("p1"),
+            of: Some(proto::Taken::default()),
+            machine: String::new(),
+        }),
+    ));
+    done::<proto::Noted>(report(
+        &mut state,
+        Reported::Granted(proto::reported::Granted {
+            granted: Some(proto::Segment {
+                on: String::from("pool-a"),
+                at: 0,
+                r#use: None,
+            }),
+            to: Some(proto::StoredLayerName {
+                name: Some(proto::stored_layer_name::Name::State(String::from("p1"))),
+            }),
+            by: String::from("w1"),
+        }),
+    ));
+    done::<proto::Noted>(report(&mut state, Reported::Kept(String::from("p1"))));
     disk(&mut state, "d2");
     disk(&mut state, "d3");
     state

@@ -1,6 +1,7 @@
 mod about;
 mod account;
 mod api;
+mod arrive;
 mod certificates;
 mod cluster;
 mod completion;

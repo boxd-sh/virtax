@@ -199,6 +199,7 @@ async fn a_machine_boots_by_firmware_and_carries_on_from_its_state() {
         files.insert(BlockName::from("seed"), HostFile::from(seed.clone()));
     }
     let fittings = Fittings {
+        seen: None,
         boot: fitting::Boot::Firmware {
             firmware: HostFile::from(wanted("VIRTAX_TRY_FIRMWARE")),
         },

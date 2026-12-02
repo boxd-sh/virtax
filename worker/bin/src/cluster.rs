@@ -12,13 +12,15 @@ use crate::state::{AnyLayer, Change, Placed, Refused, State, Stretch};
 pub trait Cluster: Send + Sync + 'static {
     fn node(&self) -> &NodeName;
 
-    fn state(&self) -> State;
+    /// The cluster as this worker sees it: shared, made once for each change
+    /// and given to everything that looks.
+    fn state(&self) -> Arc<State>;
 
     /// The state as the cluster has agreed it, without this node's own
     /// reports that are still on their way. What another program is told
     /// to rely on, such as a point the storage server is to keep, is taken
     /// from it.
-    fn agreed(&self) -> State {
+    fn agreed(&self) -> Arc<State> {
         self.state()
     }
 
@@ -197,11 +199,13 @@ impl Cluster for Local {
         &self.node
     }
 
-    fn state(&self) -> State {
-        self.state
-            .lock()
-            .expect("the state is not poisoned")
-            .clone()
+    fn state(&self) -> Arc<State> {
+        Arc::new(
+            self.state
+                .lock()
+                .expect("the state is not poisoned")
+                .clone(),
+        )
     }
 
     fn changes(&self) -> watch::Receiver<u64> {

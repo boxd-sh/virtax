@@ -111,9 +111,10 @@ node_down() {
             say "$node is still a member of the cluster (it has machines placed on it): its copy of the cluster's state stays in $keeps/$node for the next 'node up'"
         fi
     fi
-    units_down "$node"
+    units_down "$node" "virtax-worker-$node"
     ended "$directory/worker.pid"
     vmms_down "$node"
+    units_down "$node" "virtax-storage-$node"
     for pid in $(ls /proc | grep -E '^[0-9]+$'); do
         exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || continue
         case "$exe" in

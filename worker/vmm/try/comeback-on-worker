@@ -2,8 +2,9 @@
 set -euo pipefail
 export PATH="$PATH:/usr/sbin:/sbin"
 
-tree=${1:?usage: comeback-on-worker GUEST-KERNEL-TREE [HOST]}
+tree=${1:?usage: comeback-on-worker GUEST-KERNEL-TREE [HOST, or here for this machine]}
 host=${2:-worker-1}
+shift $(($# < 2 ? $# : 2))
 asleep=${VIRTAX_TRY_ASLEEP:-20}
 tree=$(cd "$tree" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
@@ -49,6 +50,25 @@ done
 INIT
 chmod 755 "$root/init"
 mkfs.ext4 -q -F -L virtax-root -d "$root" "$root.ext4" 256M
+
+if [ "$host" = here ]; then
+    here_work=$(mktemp -d)
+    trap 'rm -rf "$root" "$here_work"' EXIT
+    cp "$comeback" "$here_work/"
+    cp "$tree/arch/x86/boot/bzImage" "$here_work/bzImage"
+    mv "$root.ext4" "$here_work/root.ext4"
+    cd "$here_work"
+    tests=$(basename "$comeback")
+    for test in $(./"$tests" --ignored --list --format terse "$@" | sed -n 's/: test$//p'); do
+        sudo TMPDIR="$here_work" \
+            VIRTAX_LOG="${VIRTAX_LOG:-info}" \
+            VIRTAX_TRY_KERNEL="$here_work/bzImage" \
+            VIRTAX_TRY_ROOT="$here_work/root.ext4" \
+            VIRTAX_TRY_ASLEEP="$asleep" \
+            ./"$tests" --ignored --nocapture --exact "$test"
+    done
+    exit
+fi
 
 ssh "$host" "test ! -e $work && mkdir -p $work"
 scp -q "$comeback" "$tree/arch/x86/boot/bzImage" "$host:$work/"

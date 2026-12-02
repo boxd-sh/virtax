@@ -268,6 +268,7 @@ async fn a_system_manager_runs_as_the_command() {
             nets: Vec::new(),
         }),
         fittings: Some(Fittings {
+            seen: None,
             boot: Some(fittings::Boot::Kernel(KernelBoot {
                 kernel: wanted("VIRTAX_TRY_KERNEL"),
                 command_line: format!(

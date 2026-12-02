@@ -346,3 +346,61 @@ fn freezing_again_and_again_while_threads_fault_with_a_keep_ordered_reads_no_cha
     );
     stop_putting_away(&control);
 }
+
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_merge_over_pages_put_away_keeps_every_byte() {
+    const REGION: u64 = 32 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("merge", 256 * MIB);
+    let (region, mapping) = mapped(&control, REGION, &[], &format!("away-merge-{run}"));
+    for index in 0..REGION {
+        fill(&mapping, 1, index);
+    }
+    let region = freeze(&control, &region);
+    let first = frozen_layer(&region);
+    for index in (0..REGION).step_by(2) {
+        fill(&mapping, 2, index);
+    }
+    let region = freeze(&control, &region);
+    let second = frozen_layer(&region);
+    let _away = put_away(&control, &file, 8 * MIB);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while held(&control).put_away.0 < 16 * MIB && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let away_before = held(&control).put_away;
+    assert!(
+        away_before.0 >= 16 * MIB,
+        "pages are put away: {away_before:?}"
+    );
+    let merged =
+        virtax_host_module::MemoryLayerName::try_from(format!("away-merged-{run}").as_str())
+            .unwrap();
+    control
+        .merge(&region.name, &[first.clone(), second.clone()], &merged)
+        .expect("the test machine can do this")
+        .expect("the layers lie one on the other");
+    forgotten(&control, [&first, &second]);
+    let wrong = (0..REGION)
+        .filter(|&index| {
+            let tag = if index % 2 == 0 { 2 } else { 1 };
+            mapping.page(index) != pattern(tag, index).as_slice()
+        })
+        .count();
+    assert_eq!(wrong, 0, "every byte of the merged layers comes back");
+    println!(
+        "virtax-try: 2 layers of {} MiB merged with {} MiB of them put away: every byte read back",
+        REGION * PAGE / MIB,
+        away_before.0 / MIB
+    );
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, [&merged]);
+    assert_eq!(
+        held(&control).put_away,
+        Bytes(0),
+        "nothing is left put away"
+    );
+    stop_putting_away(&control);
+}

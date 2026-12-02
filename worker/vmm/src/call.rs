@@ -66,7 +66,12 @@ pub fn channel(connector: Connector) -> Channel {
         .keep_alive_while_idle(true)
         .connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
             let connector = connector.clone();
-            async move { connector.connect(PORT).await.map(TokioIo::new) }
+            async move {
+                connector
+                    .connect_when_listening(PORT)
+                    .await
+                    .map(TokioIo::new)
+            }
         }))
 }
 

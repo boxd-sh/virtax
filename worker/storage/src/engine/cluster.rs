@@ -42,6 +42,14 @@ macro_rules! name {
 
 name!(LayerName, NodeName, PoolName, PointId);
 
+/// An oci machine's assets exactly as it saw them, as one file on this
+/// worker, with their name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeenFile {
+    pub assets: String,
+    pub file: std::path::PathBuf,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AnyLayer {
     Disk(LayerName),
@@ -138,6 +146,7 @@ pub enum Told {
     Fetched {
         point: PointId,
         state: Vec<u8>,
+        seen: Option<SeenFile>,
     },
     Dropped(VolumeName),
     Local(Vec<LocalLayer>),

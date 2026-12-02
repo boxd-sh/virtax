@@ -8,8 +8,8 @@ use virtax_machine::{Bytes, HostFile};
 use crate::abi::{self, Plain};
 use crate::failures::{
     CreateFailure, Error, ExportFailure, ForgetFailure, FreezeFailure, LayerExists, LayerInUse,
-    LayerIncomplete, NoSuchLayer, NoSuchRegion, NotShared, RegionInUse, RemoveFailure, Unencodable,
-    unknown,
+    LayerIncomplete, MergeFailure, NoSuchLayer, NoSuchRegion, NotShared, NotTogether, RegionInUse,
+    RemoveFailure, Unencodable, unknown,
 };
 use crate::names::{MemoryLayerName, MemoryName, RegionName, decoded};
 use crate::pages::{Pages, counted, listed};
@@ -148,6 +148,47 @@ impl Control {
             })),
             abi::LAYER_EXISTS => Err(FreezeFailure::LayerExists(LayerExists {
                 layer: own.clone(),
+            })),
+            other => return Err(unknown(other)),
+        })
+    }
+
+    /// The shared layers `layers`, bottom to top, which lie one on the other
+    /// in the chain of `region`, made into one shared layer named `as_` that
+    /// takes their place in this region's chain. The machine runs on
+    /// meanwhile and sees no change; the layers stay for whatever else has
+    /// them under it.
+    pub fn merge(
+        &self,
+        region: &RegionName,
+        layers: &[MemoryLayerName],
+        as_: &MemoryLayerName,
+    ) -> io::Result<Result<Region, MergeFailure>> {
+        if layers.is_empty() || layers.len() > abi::MOST_LAYERS {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut argument = abi::Merge::zeroed();
+        argument.region.name = region.encode();
+        argument.as_ = as_.encode();
+        argument.count = u32::try_from(layers.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        for (into, layer) in argument.layers.iter_mut().zip(layers) {
+            *into = layer.encode();
+        }
+        // SAFETY: the argument is the struct this ioctl takes, and lives through the call.
+        unsafe { abi::merge(self.0.as_raw_fd(), &mut *argument) }?;
+        Ok(match argument.failure {
+            abi::NONE => Ok(Region::decode(&argument.region)?),
+            abi::NO_SUCH_REGION => Err(MergeFailure::NoSuchRegion(NoSuchRegion {
+                region: region.clone(),
+            })),
+            abi::NO_SUCH_LAYER => Err(MergeFailure::NoSuchLayer(NoSuchLayer {
+                layer: MemoryLayerName(decoded(&argument.missing)),
+            })),
+            abi::LAYER_EXISTS => Err(MergeFailure::LayerExists(LayerExists {
+                layer: as_.clone(),
+            })),
+            abi::NOT_TOGETHER => Err(MergeFailure::NotTogether(NotTogether {
+                region: region.clone(),
             })),
             other => return Err(unknown(other)),
         })

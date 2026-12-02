@@ -41,8 +41,12 @@ impl From<Order> for wire::Ordered {
                 Order::Keep { point, state } => O::Keep(wire::OrderKeep {
                     point: point.0,
                     state: state.0,
+                    seen: None,
                 }),
-                Order::Fetch(point) => O::Fetch(wire::OrderFetch { point: point.0 }),
+                Order::Fetch(point) => O::Fetch(wire::OrderFetch {
+                    point: point.0,
+                    seen: false,
+                }),
                 Order::Drop(volume) => O::Drop(wire::OrderDrop { volume: volume.0 }),
             }),
             trace: None,
@@ -554,6 +558,7 @@ mod tests {
             wire::told::Told::Fetched(wire::TellFetched {
                 point: "p1".into(),
                 state: vec![1, 2, 3],
+                seen: None,
             }),
             wire::told::Told::Dropped(wire::TellDropped {
                 volume: "other".into(),

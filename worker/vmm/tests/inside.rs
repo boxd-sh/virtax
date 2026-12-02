@@ -284,6 +284,7 @@ async fn reaches_inside_a_machine_through_its_vmm() {
             nets: Vec::new(),
         }),
         fittings: Some(Fittings {
+            seen: None,
             boot: Some(fittings::Boot::Kernel(KernelBoot {
                 kernel,
                 command_line: format!(

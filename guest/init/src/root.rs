@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use abi::{Bytes, Ended, Loading, Run};
 use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
 use nix::sys::socket::{
-    AddressFamily, Backlog, SockFlag, SockType, UnixAddr, VsockAddr, bind, listen, socket,
+    AddressFamily, Backlog, SockFlag, SockType, UnixAddr, VsockAddr, bind, connect, listen, socket,
 };
 use signal_hook::consts::{SIGINT, SIGTERM};
 
@@ -90,6 +90,7 @@ fn options() -> Result<Options, String> {
 
 fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let listener = channel(&options.listen)?;
+    knock(&options.listen);
     let (stop, stopping) = nix::unistd::pipe()?;
     let stopped = Arc::new(AtomicBool::new(false));
     for signal in [SIGTERM, SIGINT] {
@@ -230,6 +231,34 @@ fn channel(at: &Listen) -> nix::Result<OwnedFd> {
     }
     listen(&channel, Backlog::MAXCONN)?;
     Ok(channel)
+}
+
+/// Says to the host that init listens, so that the vmm connects at once and
+/// does not wait to try again: a connection to the host's end of the vsock,
+/// which nothing there accepts. It is made apart, and whatever comes of it
+/// is let be.
+fn knock(at: &Listen) {
+    let Listen::Vsock(port) = *at else {
+        return;
+    };
+    let knocking = std::thread::Builder::new()
+        .name("knock".into())
+        .spawn(move || {
+            if let Ok(knock) = socket(
+                AddressFamily::Vsock,
+                SockType::Stream,
+                SockFlag::SOCK_CLOEXEC,
+                None,
+            ) {
+                let _ = connect(
+                    knock.as_raw_fd(),
+                    &VsockAddr::new(nix::libc::VMADDR_CID_HOST, port),
+                );
+            }
+        });
+    if let Err(error) = knocking {
+        tracing::warn!("cannot say to the host that init listens: {error}");
+    }
 }
 
 fn console() {

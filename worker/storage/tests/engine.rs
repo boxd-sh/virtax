@@ -1356,6 +1356,88 @@ fn a_warm_right_behind_a_drop_on_one_storage_server_opens_the_volume_whole_again
 }
 
 #[test]
+fn a_storage_server_told_to_stop_pushes_what_was_written_first() {
+    let place = Place::small();
+    let mut model = Model::new(8 * MIB);
+    open_on(&place, "worker-0");
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        place.pool.set_delay(Duration::from_millis(50));
+        scribble(&mut model, &disk, 51, 300);
+        disk.flush().expect("a flush");
+        assert!(
+            stats(&engine, "v-0").pushed < stats(&engine, "v-0").end,
+            "something is still to be pushed when the stop comes"
+        );
+        assert!(
+            engine.push_then_stop(Duration::from_secs(60)),
+            "everything is pushed before it stops"
+        );
+        place.pool.set_delay(Duration::ZERO);
+    }
+    std::fs::remove_dir_all(place.dir.path().join("worker-0")).expect("worker-0's disk is gone");
+    open_on(&place, "worker-1");
+    let other = place.worker("worker-1");
+    model.check(
+        &other
+            .warm(&VolumeName::from("v"))
+            .expect("warm on worker-1"),
+    );
+}
+
+#[test]
+fn a_sealed_segment_that_holds_another_layer_is_said_given_twice_naming_both() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    for (volume, live, next) in [("v", "v-0", "v-1"), ("w", "w-0", "w-1")] {
+        place
+            .record
+            .put(volume, size, &[], Some(live), Some("worker-0"));
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from(volume)).expect("warm");
+        let mut model = Model::new(size);
+        scribble(&mut model, &disk, 61, 100);
+        engine
+            .freeze(&VolumeName::from(volume), LayerName::from(next))
+            .expect("freeze");
+        settle(&engine);
+        engine.stop();
+    }
+    let at = |layer: &str| {
+        let state = place.record.state.lock().expect("record");
+        state
+            .segments
+            .iter()
+            .find(|segment| {
+                matches!(&segment.usage, Use::Sealed { layer: held } if *held == AnyLayer::Disk(LayerName::from(layer)))
+            })
+            .map(|segment| segment.at)
+            .expect("a sealed segment")
+    };
+    let (ours, theirs) = (at("v-0"), at("w-0"));
+    let mut header = vec![0; 4096];
+    place.pool.read(theirs, &mut header).expect("w-0's header");
+    place
+        .pool
+        .write(ours, &header)
+        .expect("w-0's header over v-0's segment");
+    place
+        .record
+        .put("copy", size, &["v-0"], Some("copy-0"), None);
+    let other = place.worker("worker-1");
+    let refused = other
+        .warm(&VolumeName::from("copy"))
+        .err()
+        .expect("a layer overwritten in the pool is not opened")
+        .to_string();
+    assert!(
+        refused.contains("v-0") && refused.contains("w-0") && refused.contains("given twice"),
+        "{refused}"
+    );
+}
+
+#[test]
 fn a_frozen_layer_left_unfinished_is_finished_after_a_restart() {
     let place = Place::small();
     let size = 32 * MIB;
@@ -1587,6 +1669,7 @@ fn a_kept_state_is_fetched_whole_on_another_worker_and_kept_only_once() {
     assert!(place.record.told().contains(&Told::Fetched {
         point: point.clone(),
         state: state.clone(),
+        seen: None,
     }));
     assert!(matches!(
         other.fetch_state(&PointId::from("p2")),
@@ -3245,3 +3328,240 @@ fn a_segment_given_back_whose_tell_was_lost_is_given_back_again_after_a_restart(
 
 #[path = "engine/bound.rs"]
 mod bound;
+struct CrashingAtFrozen {
+    inner: Arc<View>,
+    armed: Arc<AtomicBool>,
+    crashed: Arc<AtomicBool>,
+    record: Record,
+    node: NodeName,
+}
+
+impl Cluster for CrashingAtFrozen {
+    fn volume(&self, volume: &VolumeName) -> Result<(Volume, Vec<Segment>), Asking<NoSuchVolume>> {
+        self.inner.volume(volume)
+    }
+
+    fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
+        self.inner.segment(layer)
+    }
+
+    fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {
+        self.inner.layer(layer)
+    }
+
+    fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
+        self.inner.state(point)
+    }
+
+    fn tell(&self, told: Told) {
+        if matches!(told, Told::Frozen { .. }) && self.armed.swap(false, Ordering::AcqRel) {
+            self.crashed.store(true, Ordering::Release);
+        }
+        if self.crashed.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut state = self.record.state.lock().expect("record");
+            match &told {
+                Told::Frozen { volume, live } => {
+                    if let Some(found) = state.volumes.get_mut(volume)
+                        && let Some(top) = found.chain.live.clone()
+                        && top != *live
+                    {
+                        found.chain.frozen.push(top);
+                        found.chain.live = Some(live.clone());
+                    }
+                }
+                Told::Dropped(volume) => {
+                    if let Some(found) = state.volumes.get_mut(volume)
+                        && found.open.as_ref() == Some(&self.node)
+                    {
+                        found.open = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.inner.tell(told);
+    }
+}
+
+#[test]
+fn a_live_layer_frozen_by_a_drop_whose_frozen_tell_was_lost_is_never_written_live_again_and_the_dropping_worker_tells_it_again()
+ {
+    let place = Place::small();
+    let size = 32 * MIB;
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let armed = Arc::new(AtomicBool::new(false));
+    let crashed = Arc::new(AtomicBool::new(false));
+    let engine_on = |node: &str| {
+        Engine::new(EngineConfig {
+            node: NodeName::from(node),
+            local: place.dir.path().join(node),
+            pools: HashMap::from([(
+                PoolName::from("pool-a"),
+                Arc::clone(&place.pool) as Arc<dyn PoolIo>,
+            )]),
+            chunk: place.chunk,
+            segment: place.segment,
+            cluster: Arc::new(CrashingAtFrozen {
+                inner: place.record.view(node),
+                armed: Arc::clone(&armed),
+                crashed: Arc::clone(&crashed),
+                record: place.record.clone(),
+                node: NodeName::from(node),
+            }),
+            pieces: virtax_storage::engine::PIECES,
+        })
+        .expect("an engine")
+    };
+    let mut model = Model::new(size);
+    {
+        let engine = engine_on("worker-0");
+        let disk = engine.warm(&volume).expect("warm");
+        scribble(&mut model, &disk, 140, 300);
+        disk.flush().expect("a flush");
+        armed.store(true, Ordering::Release);
+        drop(disk);
+        engine
+            .drop_volume(&volume)
+            .expect("the drop goes on though nothing it tells arrives");
+        engine.stop();
+    }
+    assert!(crashed.load(Ordering::Acquire), "the drop told Frozen");
+    crashed.store(false, Ordering::Release);
+    let record = |place: &Place| {
+        place
+            .record
+            .state
+            .lock()
+            .expect("record")
+            .volumes
+            .get(&volume)
+            .cloned()
+            .expect("the volume")
+    };
+    assert_eq!(
+        record(&place).chain.live,
+        Some(LayerName::from("v-0")),
+        "the cluster did not hear that the live layer was frozen"
+    );
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-1"));
+    let other = engine_on("worker-1");
+    match other.warm(&volume) {
+        Err(error @ EngineError::FrozenInPool { .. }) => {
+            let said = error.to_string();
+            assert!(
+                said.contains("v-0") && said.contains("worker-0"),
+                "the refusal names the layer and the worker that froze it: {said}"
+            );
+        }
+        Err(error) => panic!("the warm is refused for another reason: {error}"),
+        Ok(_) => panic!("a layer whole in the pool is opened live on another worker"),
+    }
+    let again = engine_on("worker-0");
+    again
+        .drop_volume(&volume)
+        .expect("the dropping worker, back, tells what the cluster missed");
+    again.stop();
+    let after = record(&place);
+    assert_eq!(after.chain.frozen, vec![LayerName::from("v-0")]);
+    assert_ne!(after.chain.live, Some(LayerName::from("v-0")));
+    let disk = other.warm(&volume).expect("the warm tried again goes on");
+    model.check(&disk);
+    scribble(&mut model, &disk, 141, 100);
+    disk.flush().expect("a flush");
+    settle(&other);
+    model.check(&disk);
+    other.stop();
+    drop(disk);
+    drop(other);
+    place.record.put(
+        "v",
+        size,
+        &after
+            .chain
+            .frozen
+            .iter()
+            .map(LayerName::as_str)
+            .collect::<Vec<_>>(),
+        after.chain.live.as_ref().map(LayerName::as_str),
+        Some("worker-2"),
+    );
+    let third = engine_on("worker-2");
+    model.check(&third.warm(&volume).expect("warm on a third worker"));
+}
+
+#[test]
+fn a_volume_whose_frozen_tell_was_lost_warms_again_on_the_worker_that_froze_it_and_says_it_again() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let armed = Arc::new(AtomicBool::new(false));
+    let crashed = Arc::new(AtomicBool::new(false));
+    let engine = || {
+        Engine::new(EngineConfig {
+            node: NodeName::from("worker-0"),
+            local: place.dir.path().join("worker-0"),
+            pools: HashMap::from([(
+                PoolName::from("pool-a"),
+                Arc::clone(&place.pool) as Arc<dyn PoolIo>,
+            )]),
+            chunk: place.chunk,
+            segment: place.segment,
+            cluster: Arc::new(CrashingAtFrozen {
+                inner: place.record.view("worker-0"),
+                armed: Arc::clone(&armed),
+                crashed: Arc::clone(&crashed),
+                record: place.record.clone(),
+                node: NodeName::from("worker-0"),
+            }),
+            pieces: virtax_storage::engine::PIECES,
+        })
+        .expect("an engine")
+    };
+    let mut model = Model::new(size);
+    {
+        let first = engine();
+        let disk = first.warm(&volume).expect("warm");
+        scribble(&mut model, &disk, 142, 300);
+        disk.flush().expect("a flush");
+        armed.store(true, Ordering::Release);
+        drop(disk);
+        first.drop_volume(&volume).expect("the drop");
+        first.stop();
+    }
+    crashed.store(false, Ordering::Release);
+    let again = engine();
+    let disk = again
+        .warm(&volume)
+        .expect("the worker that froze the layer warms the volume again");
+    model.check(&disk);
+    let chain = place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .volumes
+        .get(&volume)
+        .expect("the volume")
+        .chain
+        .clone();
+    assert_eq!(
+        chain.frozen,
+        vec![LayerName::from("v-0")],
+        "Frozen is told again"
+    );
+    scribble(&mut model, &disk, 143, 100);
+    disk.flush().expect("a flush");
+    settle(&again);
+    model.check(&disk);
+}

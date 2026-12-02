@@ -140,3 +140,71 @@ fn a_write_through_one_mapping_is_seen_through_every_other() {
     );
     base.forgotten(&control);
 }
+
+/// What a fault costs as a region's chain grows: a region over `over`
+/// shared layers whose pages are all in the lowest of them, as a machine
+/// woken from a point that was captured many times in a row finds it, read
+/// and then written page by page.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn faults_by_depth() {
+    let pages: u64 = std::env::var("VIRTAX_TRY_PAGES")
+        .ok()
+        .and_then(|pages| pages.parse().ok())
+        .unwrap_or(65536);
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let (mut region, written) = mapped(&control, pages, &[], &format!("deep-{run}"));
+    for index in 0..pages {
+        written.write(index, 0x5a);
+    }
+    for _ in 0..63 {
+        region = crate::common::freeze(&control, &region);
+    }
+    let shared: Vec<MemoryLayerName> = region
+        .chain
+        .under
+        .iter()
+        .map(|under| match under {
+            virtax_host_module::Under::Shared(layer)
+            | virtax_host_module::Under::Provided(layer) => layer.clone(),
+        })
+        .collect();
+    for over in [1usize, 8, 32, 63] {
+        for threads in [1, threads()] {
+            let (woken, mapping) = mapped(
+                &control,
+                pages,
+                &shared[..over],
+                &format!("woken-{over}-{threads}-{run}"),
+            );
+            timed(
+                &format!("{} layers, {threads} threads, read faults", over + 1),
+                pages,
+                || {
+                    striped(threads, &[&mapping], pages, |memory, index| {
+                        let _ = memory.read(index);
+                    })
+                },
+            );
+            timed(
+                &format!(
+                    "{} layers, {threads} threads, copy-on-write faults",
+                    over + 1
+                ),
+                pages,
+                || {
+                    striped(threads, &[&mapping], pages, |memory, index| {
+                        memory.write(index, 0xa5)
+                    })
+                },
+            );
+            for index in [0, pages / 2, pages - 1] {
+                assert_eq!(mapping.page(index)[100], 0xa5);
+            }
+            removed(&control, vec![(woken, mapping)]);
+        }
+    }
+    removed(&control, vec![(region, written)]);
+    crate::common::forgotten(&control, &shared);
+}

@@ -38,6 +38,15 @@ pub trait Memory: Send + Sync + 'static {
 
     fn freeze(&self, region: &RegionName, own: &MemoryLayerName) -> anyhow::Result<Made>;
 
+    /// The shared layers `layers`, bottom to top, which lie one on the other
+    /// under `region`, made into one named `as_` that takes their place.
+    fn merge(
+        &self,
+        region: &RegionName,
+        layers: &[MemoryLayerName],
+        as_: &MemoryLayerName,
+    ) -> anyhow::Result<Made>;
+
     fn receive(&self, layer: &MemoryLayerName, size: u64) -> anyhow::Result<Received>;
 
     fn remove(&self, region: &RegionName) -> anyhow::Result<Outcome>;
@@ -100,6 +109,21 @@ impl Memory for Module {
     fn freeze(&self, region: &RegionName, own: &MemoryLayerName) -> anyhow::Result<Made> {
         Ok(control()?
             .freeze(&region_name(region)?, &layer(own)?)??
+            .into())
+    }
+
+    fn merge(
+        &self,
+        region: &RegionName,
+        layers: &[MemoryLayerName],
+        as_: &MemoryLayerName,
+    ) -> anyhow::Result<Made> {
+        let layers = layers
+            .iter()
+            .map(layer)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(control()?
+            .merge(&region_name(region)?, &layers, &layer(as_)?)??
             .into())
     }
 

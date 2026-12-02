@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::FileExt;
 use std::path::{Component, Path, PathBuf};
 
 use super::tree::{Content, Meta, Node, Special};
+use crate::proto::saved as plan;
 
 pub const BLOCK: u64 = 4096;
 pub const ALIGNMENT: u64 = 2 << 20;
@@ -680,4 +681,147 @@ fn copy(source: &Path, size: u64, out: &File, at: u64) -> Result<(), Unwritable>
         });
     }
     Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the assets' plan is damaged: {0}")]
+pub struct BadPlan(pub &'static str);
+
+impl Image {
+    pub fn planned_as(&self) -> plan::Plan {
+        plan::Plan {
+            inode_capacity: self.inode_capacity,
+            next: self.next,
+            blocks: self.blocks,
+            room: Some(plan::PlanRoom {
+                inodes: self.room.inodes,
+                blocks: self.room.blocks,
+                directory_blocks: self.room.directory_blocks,
+            }),
+            epoch: self.epoch,
+            inodes: self.inodes.iter().map(Inode::plan).collect(),
+        }
+    }
+
+    pub fn from_plan(plan: plan::Plan) -> Result<Self, BadPlan> {
+        let room = plan.room.ok_or(BadPlan("it has no room"))?;
+        let count = plan.inodes.len();
+        let inodes = plan
+            .inodes
+            .into_iter()
+            .map(|inode| Inode::from_plan(inode, count))
+            .collect::<Result<Vec<_>, _>>()?;
+        if inodes.is_empty() || plan.next > plan.blocks || (count as u64) > plan.inode_capacity {
+            return Err(BadPlan("its sizes do not fit"));
+        }
+        Ok(Self {
+            inodes,
+            inode_capacity: plan.inode_capacity,
+            next: plan.next,
+            blocks: plan.blocks,
+            room: Room {
+                inodes: room.inodes,
+                blocks: room.blocks,
+                directory_blocks: room.directory_blocks,
+            },
+            epoch: plan.epoch,
+        })
+    }
+}
+
+impl Inode {
+    fn plan(&self) -> plan::PlanInode {
+        use plan::plan_inode::Shape as Planned;
+        let shape = match &self.shape {
+            Shape::Directory(directory) => Planned::Directory(plan::PlanDirectory {
+                parent: directory.parent as u64,
+                children: directory
+                    .children
+                    .iter()
+                    .map(|(name, index)| plan::PlanChild {
+                        name: name.as_bytes().to_vec(),
+                        index: *index as u64,
+                    })
+                    .collect(),
+                start: directory.start,
+                reserved: directory.reserved,
+            }),
+            Shape::Regular { start, size } => Planned::Regular(plan::PlanRegular {
+                start: *start,
+                size: *size,
+            }),
+            Shape::Symlink { start, target } => Planned::Symlink(plan::PlanSymlink {
+                start: *start,
+                target: target.as_bytes().to_vec(),
+            }),
+            Shape::Special(special, rdev) => Planned::Special(plan::PlanSpecial {
+                kind: match special {
+                    Special::Character => 0,
+                    Special::Block => 1,
+                    Special::Fifo => 2,
+                    Special::Socket => 3,
+                },
+                rdev: *rdev,
+            }),
+        };
+        plan::PlanInode {
+            permissions: u32::from(self.meta.permissions),
+            uid: self.meta.uid,
+            gid: self.meta.gid,
+            mtime: self.meta.mtime,
+            nsec: self.meta.nsec,
+            shape: Some(shape),
+        }
+    }
+
+    fn from_plan(inode: plan::PlanInode, count: usize) -> Result<Self, BadPlan> {
+        use plan::plan_inode::Shape as Planned;
+        let index = |value: u64| {
+            usize::try_from(value)
+                .ok()
+                .filter(|index| *index < count)
+                .ok_or(BadPlan("an inode names one that is not there"))
+        };
+        let shape = match inode.shape.ok_or(BadPlan("an inode has no shape"))? {
+            Planned::Directory(directory) => Shape::Directory(Directory {
+                parent: index(directory.parent)?,
+                children: directory
+                    .children
+                    .into_iter()
+                    .map(|child| Ok((OsString::from_vec(child.name), index(child.index)?)))
+                    .collect::<Result<_, BadPlan>>()?,
+                start: directory.start,
+                reserved: directory.reserved,
+            }),
+            Planned::Regular(regular) => Shape::Regular {
+                start: regular.start,
+                size: regular.size,
+            },
+            Planned::Symlink(symlink) => Shape::Symlink {
+                start: symlink.start,
+                target: OsString::from_vec(symlink.target),
+            },
+            Planned::Special(special) => Shape::Special(
+                match special.kind {
+                    0 => Special::Character,
+                    1 => Special::Block,
+                    2 => Special::Fifo,
+                    3 => Special::Socket,
+                    _ => return Err(BadPlan("an inode is of no kind known")),
+                },
+                special.rdev,
+            ),
+        };
+        Ok(Self {
+            meta: Meta {
+                permissions: u16::try_from(inode.permissions)
+                    .map_err(|_| BadPlan("an inode's permissions are out of range"))?,
+                uid: inode.uid,
+                gid: inode.gid,
+                mtime: inode.mtime,
+                nsec: inode.nsec,
+            },
+            shape,
+        })
+    }
 }

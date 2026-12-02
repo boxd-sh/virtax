@@ -13,26 +13,47 @@ use crate::{Agreed, Position, apply};
 
 pub struct Repository {
     shared: Option<Arc<Shared>>,
-    overrides: Mutex<Vec<Change>>,
+    overrides: Mutex<Overrides>,
+    merged: Mutex<Option<Merged>>,
+}
+
+#[derive(Default)]
+struct Overrides {
+    changes: Vec<Change>,
+    generation: u64,
+}
+
+/// The agreed state with this node's own changes on top, as last made, and
+/// what it was made from.
+struct Merged {
+    agreed: Arc<State>,
+    generation: u64,
+    state: Arc<State>,
 }
 
 impl Repository {
     pub(crate) fn new(shared: Option<Arc<Shared>>) -> Self {
         Self {
             shared,
-            overrides: Mutex::new(Vec::new()),
+            overrides: Mutex::new(Overrides::default()),
+            merged: Mutex::new(None),
         }
     }
 
     pub fn register(&self, change: Change) {
         if let Ok(mut overrides) = self.overrides.lock() {
-            overrides.push(change);
+            overrides.changes.push(change);
+            overrides.generation += 1;
         }
     }
 
     pub fn forget(&self, change: &Change) {
         if let Ok(mut overrides) = self.overrides.lock() {
-            overrides.retain(|registered| registered != change);
+            let before = overrides.changes.len();
+            overrides.changes.retain(|registered| registered != change);
+            if overrides.changes.len() != before {
+                overrides.generation += 1;
+            }
         }
     }
 
@@ -46,19 +67,45 @@ impl Repository {
         )
     }
 
-    /// The agreed state with this node's own changes on top. The changes are
-    /// copied and the agreed state read under the changes' lock, changes first:
-    /// a change is forgotten only once it is agreed, so what is read holds it
-    /// in one or the other, never in neither.
+    /// The agreed state with this node's own changes on top; see
+    /// [`Repository::merged`].
     pub fn state(&self) -> State {
-        let (overrides, agreed) = {
-            let held = self
+        State::clone(&self.merged())
+    }
+
+    /// The agreed state with this node's own changes on top, made once for
+    /// each agreed state and each change of this node's own and shared by every
+    /// caller until either moves on. The changes and the agreed state are read
+    /// together under the changes' lock, changes first.
+    pub fn merged(&self) -> Arc<State> {
+        let mut merged = self
+            .merged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (generation, changes, agreed) = {
+            let overrides = self
                 .overrides
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (held.clone(), self.agreed().1)
+            let (_, agreed) = self.agreed();
+            if let Some(made) = merged.as_ref()
+                && Arc::ptr_eq(&made.agreed, &agreed)
+                && made.generation == overrides.generation
+            {
+                return Arc::clone(&made.state);
+            }
+            (overrides.generation, overrides.changes.clone(), agreed)
         };
-        merged(|| overrides, || agreed)
+        let state = match changes.is_empty() {
+            true => Arc::clone(&agreed),
+            false => Arc::new(merge(|| changes, || Arc::clone(&agreed))),
+        };
+        *merged = Some(Merged {
+            agreed,
+            generation,
+            state: Arc::clone(&state),
+        });
+        state
     }
 
     pub async fn reached(&self, at: Position) {
@@ -137,7 +184,7 @@ impl Repository {
 /// The agreed state with `overrides` on top, reading the overrides first: a
 /// change leaves them only once it is agreed, so what is read holds every
 /// change in one or the other.
-fn merged(overrides: impl FnOnce() -> Vec<Change>, agreed: impl FnOnce() -> Arc<State>) -> State {
+fn merge(overrides: impl FnOnce() -> Vec<Change>, agreed: impl FnOnce() -> Arc<State>) -> State {
     let overrides = overrides();
     let agreed = agreed();
     let mut state = State::clone(&agreed);
@@ -204,7 +251,7 @@ mod merged_tests {
         // reads is done, whichever it is.
         let moved = Cell::new(false);
         let read = || moved.replace(true);
-        let state = merged(
+        let state = merge(
             || match read() {
                 false => vec![granted(7)],
                 true => Vec::new(),

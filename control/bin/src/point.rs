@@ -62,7 +62,7 @@ impl Service for Api {
             .until(
                 |state| match state.points.iter().find(|point| point.id == id) {
                     None => Some(Err(no_such_point(&id))),
-                    Some(point) if point.ready => Some(Ok(point.clone())),
+                    Some(point) if point.ready || point.failed.is_some() => Some(Ok(point.clone())),
                     Some(_) => None,
                 },
             )

@@ -20,6 +20,7 @@ service Vmm {
   rpc Console(stream ConsoleRequest) returns (stream Characters);
   rpc Call(stream CallRequest) returns (stream Characters);
   rpc Gain(GainRequest) returns (Busy);
+  rpc Seen(SeenRequest) returns (Seen);
   rpc Telemetry(TelemetryRequest) returns (stream TelemetryBatch);
 }
 
@@ -90,6 +91,7 @@ message Fittings {
   repeated File files = 5;
   optional Saved state = 6;
   optional Assets assets = 7;
+  optional Seen seen = 8;
 }
 
 message TakeRequest {
@@ -180,6 +182,18 @@ message Occupied {}
 message Unoccupied {}
 
 message NoAssets {}
+
+message SeenRequest {}
+
+message Seen {
+  string assets = 1;
+  string file = 2;
+}
+
+message OtherAssets {
+  string taken = 1;
+  optional string handed = 2;
+}
 
 message AlreadyThere {
   string at = 1;

@@ -99,8 +99,12 @@ pub fn descriptor(full_name: &str) -> Option<MessageDescriptor> {
 }
 
 pub fn answer<M: prost::Message>(message: &M, full_name: &str) -> Value {
+    answer_bytes(&message.encode_to_vec(), full_name)
+}
+
+pub fn answer_bytes(bytes: &[u8], full_name: &str) -> Value {
     descriptor(full_name)
-        .and_then(|found| DynamicMessage::decode(found, message.encode_to_vec().as_slice()).ok())
+        .and_then(|found| DynamicMessage::decode(found, bytes).ok())
         .map_or(Value::Null, |dynamic| answer_to_json(&dynamic))
 }
 

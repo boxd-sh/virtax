@@ -85,11 +85,16 @@ impl Login {
                 until,
             },
         })?;
-        let answer = serde_json::json!({
-            "api": to.to_string(),
-            "person": json::of(&person, "virtax.cluster.Person"),
-            "until": until.to_string(),
-        });
+        let answer = {
+            let (api, person, until) = (
+                to.to_string(),
+                json::of(&person, "virtax.cluster.Person"),
+                until.to_string(),
+            );
+            json::Json::later(
+                move || serde_json::json!({ "api": api, "person": person.value(), "until": until }),
+            )
+        };
         let view = View::Text(format!(
             "Signed in to {to} as {} until {}.",
             person.email,
@@ -135,10 +140,19 @@ impl Whoami {
             .me(api::MeRequest {})
             .await?
             .into_inner();
-        let mut answer = json::of(&me, "virtax.control.access.MeAnswer");
-        if let Value::Object(fields) = &mut answer {
-            fields.insert("api".to_owned(), name.to_string().into());
-        }
+        let answer = {
+            let (shaped, api) = (
+                json::of(&me, "virtax.control.access.MeAnswer"),
+                name.to_string(),
+            );
+            json::Json::later(move || {
+                let mut answer = shaped.value();
+                if let Value::Object(fields) = &mut answer {
+                    fields.insert("api".to_owned(), api.into());
+                }
+                answer
+            })
+        };
         let person = me.person.unwrap_or_default();
         let with = match me.with {
             Some(me_answer::With::Key(key)) => format!("the API key {key}"),

@@ -298,9 +298,10 @@ pub async fn serve(
     }
     link.stop();
     let stopping = blocks.clone();
+    let push_before_stop = config.push_before_stop;
     let _ = tokio::task::spawn_blocking(move || {
         stopping.stop();
-        engine.stop();
+        engine.push_then_stop(push_before_stop);
     })
     .await;
     served?;

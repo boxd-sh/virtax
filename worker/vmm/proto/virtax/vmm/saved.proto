@@ -14,6 +14,7 @@ message State {
   uint32 queues = 9;
   uint32 possible = 10;
   uint64 growth = 11;
+  string assets = 12;
 }
 
 enum Architecture {
@@ -128,4 +129,60 @@ message Vector {
   uint32 data = 3;
   uint32 control = 4;
   bool pending = 5;
+}
+
+message Plan {
+  uint64 inode_capacity = 1;
+  uint64 next = 2;
+  uint64 blocks = 3;
+  PlanRoom room = 4;
+  uint64 epoch = 5;
+  repeated PlanInode inodes = 6;
+}
+
+message PlanRoom {
+  uint64 inodes = 1;
+  uint64 blocks = 2;
+  uint64 directory_blocks = 3;
+}
+
+message PlanInode {
+  uint32 permissions = 1;
+  uint32 uid = 2;
+  uint32 gid = 3;
+  int64 mtime = 4;
+  uint32 nsec = 5;
+  oneof shape {
+    PlanDirectory directory = 6;
+    PlanRegular regular = 7;
+    PlanSymlink symlink = 8;
+    PlanSpecial special = 9;
+  }
+}
+
+message PlanDirectory {
+  uint64 parent = 1;
+  repeated PlanChild children = 2;
+  uint64 start = 3;
+  uint64 reserved = 4;
+}
+
+message PlanChild {
+  bytes name = 1;
+  uint64 index = 2;
+}
+
+message PlanRegular {
+  uint64 start = 1;
+  uint64 size = 2;
+}
+
+message PlanSymlink {
+  uint64 start = 1;
+  bytes target = 2;
+}
+
+message PlanSpecial {
+  uint32 kind = 1;
+  uint64 rdev = 2;
 }
