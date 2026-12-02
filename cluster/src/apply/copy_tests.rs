@@ -135,6 +135,7 @@ fn granted(state: &mut proto::State, at: u64, layer: &str) {
                 name: Some(proto::stored_layer_name::Name::Disk(String::from(layer))),
             }),
             by: String::from("w1"),
+            also: Vec::new(),
         }),
     ));
 }

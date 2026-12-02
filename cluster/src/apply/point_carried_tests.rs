@@ -141,6 +141,7 @@ fn hibernated_again(state: &mut proto::State, hidden: &str, at: u64) {
                 name: Some(proto::stored_layer_name::Name::State(String::from(hidden))),
             }),
             by: String::from("w1"),
+            also: Vec::new(),
         }),
     ));
     done::<proto::Noted>(report(state, Reported::Kept(String::from(hidden))));

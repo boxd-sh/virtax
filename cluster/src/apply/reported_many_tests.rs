@@ -156,6 +156,7 @@ fn granted(point: &str, at: u64) -> Reported {
             name: Some(proto::stored_layer_name::Name::State(String::from(point))),
         }),
         by: String::from("w1"),
+        also: Vec::new(),
     })
 }
 

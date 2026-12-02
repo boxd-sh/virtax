@@ -50,6 +50,7 @@ pub fn granted(segment: &Placed, to: &AnyLayer) -> Reporting {
                 }),
                 to: Some(to),
                 by: segment.by.0.clone(),
+                also: Vec::new(),
             },
         )),
         ..Default::default()

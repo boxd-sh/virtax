@@ -381,6 +381,9 @@ message Reported {
     Segment granted = 1;
     StoredLayerName to = 2;
     string by = 3;
+    // More places granted to the same layer by the same worker, after
+    // `granted`: all of them are agreed, or none.
+    repeated Segment also = 4;
   }
   message Frozen {
     string frozen = 1;

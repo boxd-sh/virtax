@@ -2805,13 +2805,27 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
                 return Err(malformed("the segment and the layer it is granted to"));
             };
             given(&granted.by, "the worker the segment is granted to")?;
-            if let Some(known) = state
-                .segments
-                .iter()
-                .find(|known| known.on == segment.on && known.at == segment.at)
-                && !matches!(known.r#use, None | Some(proto::segment::Use::Free(_)))
-            {
-                return Err(segment_taken(known));
+            let places: Vec<proto::Segment> =
+                std::iter::once(segment).chain(granted.also).collect();
+            for (at, segment) in places.iter().enumerate() {
+                if let Some(known) = state
+                    .segments
+                    .iter()
+                    .find(|known| known.on == segment.on && known.at == segment.at)
+                    && !matches!(known.r#use, None | Some(proto::segment::Use::Free(_)))
+                {
+                    return Err(segment_taken(known));
+                }
+                if places[..at]
+                    .iter()
+                    .any(|before| before.on == segment.on && before.at == segment.at)
+                {
+                    return Err(proto::SegmentTaken {
+                        on: segment.on.clone(),
+                        at: segment.at,
+                    }
+                    .into());
+                }
             }
             if let Some(point) = point_state(&layer)
                 && !pool::point_known(state, point)
@@ -2828,16 +2842,18 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
             if point_state(&layer).is_none() {
                 stored(state, layer);
             }
-            match state
-                .segments
-                .iter_mut()
-                .find(|known| known.on == segment.on && known.at == segment.at)
-            {
-                Some(known) => known.r#use = Some(held),
-                None => state.segments.push(proto::Segment {
-                    r#use: Some(held),
-                    ..segment
-                }),
+            for segment in places {
+                match state
+                    .segments
+                    .iter_mut()
+                    .find(|known| known.on == segment.on && known.at == segment.at)
+                {
+                    Some(known) => known.r#use = Some(held.clone()),
+                    None => state.segments.push(proto::Segment {
+                        r#use: Some(held.clone()),
+                        ..segment
+                    }),
+                }
             }
             noted()
         }
@@ -3393,6 +3409,8 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
 
 #[cfg(test)]
 mod collect_tests;
+#[cfg(test)]
+mod granted_set_tests;
 mod images;
 mod order;
 #[cfg(test)]
@@ -3889,6 +3907,7 @@ mod tests {
                     }),
                     to: Some(p1.clone()),
                     by: String::from("worker-0"),
+                    also: Vec::new(),
                 })),
                 ..Default::default()
             })),
@@ -3935,6 +3954,7 @@ mod tests {
                     }),
                     to: Some(p1.clone()),
                     by: String::from("worker-0"),
+                    also: Vec::new(),
                 })),
                 ..Default::default()
             })),
@@ -3957,6 +3977,7 @@ mod tests {
                 granted: Some(segment(at)),
                 to: Some(to.clone()),
                 by: String::from("w1"),
+                also: Vec::new(),
             }),
         ));
     }
@@ -5169,6 +5190,7 @@ mod tests {
                 }),
                 to: Some(disk_layer("l1")),
                 by: String::from(by),
+                also: Vec::new(),
             })
         };
         done::<proto::Noted>(report(&mut state, grant("w1")));

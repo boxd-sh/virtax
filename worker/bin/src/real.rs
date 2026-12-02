@@ -380,7 +380,7 @@ impl Real {
         self.changed.send_modify(|generation| *generation += 1);
         let queued = Queued {
             reported,
-            registered: Some(change),
+            registered: vec![change],
             done: None,
             trace: virtax_program::telemetry::propagate::current_trace_context(),
         };
@@ -392,7 +392,7 @@ impl Real {
 
 struct Queued {
     reported: cluster::Reported,
-    registered: Option<cluster::Change>,
+    registered: Vec<cluster::Change>,
     done: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
     trace: Option<virtax_program::TraceContext>,
 }
@@ -415,6 +415,74 @@ fn stamped(
 
 /// How many queued reports go to the cluster in one proposal.
 const BATCH: usize = 64;
+
+/// How many places one set of grants carries at most.
+const SET: usize = 64;
+
+/// The grant `queued` reports, when nothing waits for its answer.
+fn grant(queued: &Queued) -> Option<&cluster::reported::Granted> {
+    match &queued.reported.reported {
+        Some(cluster::reported::Reported::Granted(granted)) if queued.done.is_none() => {
+            Some(granted)
+        }
+        _ => None,
+    }
+}
+
+/// Where in `pending` a single grant joins a set: a waiting grant to the
+/// same layer by the same worker, with nothing but grants after it, and room
+/// left in it.
+fn set_for(
+    pending: &std::collections::VecDeque<Queued>,
+    granted: &cluster::reported::Granted,
+) -> Option<usize> {
+    for (at, waiting) in pending.iter().enumerate().rev() {
+        let set = grant(waiting)?;
+        if set.to == granted.to
+            && set.by == granted.by
+            && set.also.len() + 1 < SET
+            && waiting.registered.len() == set.also.len() + 1
+        {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// Puts `next` last in `pending`, or, when it is a single grant, into the set
+/// of grants to the same layer that waits for it there: the cluster agrees
+/// the set as it would agree its grants one by one.
+fn enqueue(pending: &mut std::collections::VecDeque<Queued>, next: Queued) {
+    let joins = grant(&next)
+        .filter(|granted| granted.also.is_empty() && next.registered.len() == 1)
+        .and_then(|granted| Some((set_for(pending, granted)?, granted.granted.clone()?)));
+    let Some((at, place)) = joins else {
+        pending.push_back(next);
+        return;
+    };
+    let waiting = &mut pending[at];
+    if let Some(cluster::reported::Reported::Granted(set)) = &mut waiting.reported.reported {
+        set.also.push(place);
+        waiting.registered.extend(next.registered);
+    }
+}
+
+/// A set of grants the cluster refused, as the grants it was made of, so
+/// that every free place is still agreed and only a taken one is refused.
+fn split(set: Queued) -> Vec<Queued> {
+    set.registered
+        .into_iter()
+        .filter_map(|change| match &change.change {
+            Some(cluster::change::Change::Reported(reported)) => Some(Queued {
+                reported: reported.clone(),
+                registered: vec![change],
+                done: None,
+                trace: set.trace.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
 
 /// Proposes `reports`, stamped in order: one alone as it is, several as one
 /// change the cluster applies one after another. Answers what each came to,
@@ -505,13 +573,13 @@ async fn report_in_order(
     loop {
         if pending.is_empty() {
             match queued.recv().await {
-                Some(first) => pending.push_back(first),
+                Some(first) => enqueue(&mut pending, first),
                 None => return,
             }
         }
         while pending.len() < BATCH {
             match queued.try_recv() {
-                Ok(next) => pending.push_back(next),
+                Ok(next) => enqueue(&mut pending, next),
                 Err(_) => break,
             }
         }
@@ -533,6 +601,17 @@ async fn report_in_order(
         let outcomes = propose_in_order(&proposer, &repository, stamped, trace).await;
         let mut follows = Vec::new();
         for (report, outcome) in batch.into_iter().zip(outcomes) {
+            if matches!(outcome, Some(virtax_cluster::apply::Outcome::Refused(_)))
+                && report.registered.len() > 1
+                && grant(&report).is_some()
+            {
+                tracing::info!(
+                    places = report.registered.len(),
+                    "a set of grants was refused: its grants go again one by one"
+                );
+                follows.extend(split(report));
+                continue;
+            }
             if let Some(virtax_cluster::apply::Outcome::Refused(refusal)) = outcome.as_ref()
                 && let Some(cluster::reported::Reported::Granted(granted)) =
                     &report.reported.reported
@@ -540,7 +619,7 @@ async fn report_in_order(
                 refused_grant(&repository.agreed().1, granted, &refusal.reason);
             }
             tracing::debug!(?outcome, "the cluster took a report");
-            if let Some(registered) = &report.registered {
+            for registered in &report.registered {
                 repository.forget(registered);
             }
             changed.send_modify(|generation| *generation += 1);
@@ -554,7 +633,7 @@ async fn report_in_order(
                 if let Some(cluster::change::Change::Reported(reported)) = follow.change.clone() {
                     follows.push(Queued {
                         reported,
-                        registered: Some(follow),
+                        registered: vec![follow],
                         done: None,
                         trace: report.trace.clone(),
                     });
@@ -770,7 +849,7 @@ impl Real {
         self.reports
             .send(Queued {
                 reported,
-                registered: None,
+                registered: Vec::new(),
                 done: Some(done),
                 trace: virtax_program::telemetry::propagate::current_trace_context(),
             })
@@ -1899,6 +1978,7 @@ mod tests {
                         }),
                         to: disk_name("lyr_0000_b"),
                         by: "worker-0".into(),
+                        also: Vec::new(),
                     },
                 )),
                 ..Default::default()

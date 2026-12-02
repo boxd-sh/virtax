@@ -118,6 +118,7 @@ fn grant(state: &mut proto::State, at: u64, layer: &str, by: &str) {
             }),
             to: Some(disk_layer(layer)),
             by: String::from(by),
+            also: Vec::new(),
         }),
     ));
 }

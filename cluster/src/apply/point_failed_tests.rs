@@ -147,6 +147,7 @@ fn taken(state: &mut proto::State, point: &str, kept: bool) {
                 name: Some(proto::stored_layer_name::Name::State(String::from(point))),
             }),
             by: String::from("w1"),
+            also: Vec::new(),
         }),
     ));
     if kept {
