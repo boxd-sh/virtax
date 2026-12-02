@@ -124,6 +124,7 @@ export type Point = {
   shape: Shape;
   disks: { name: BlockName; disk: DiskId }[];
   ready: boolean;
+  failed?: string;
 } & Described & Made;
 
 export type NoSuchNetwork = Missing<"no such network", { network: NetworkId }>;

@@ -33,8 +33,8 @@ pub async fn check(api: Api, stop: CancellationToken) {
             .lock()
             .map(|seen| seen.clone())
             .unwrap_or_default();
-        for member in api.state().members {
-            let Some(node) = name(&member) else { continue };
+        for member in api.state().members.iter() {
+            let Some(node) = name(member) else { continue };
             let last = seen.get(node).copied().unwrap_or(since).max(since);
             let found = if last.elapsed() > allowed {
                 Found::Dead

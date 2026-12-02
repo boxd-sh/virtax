@@ -25,7 +25,7 @@ pub fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied 
     super::reported(state, reported)
 }
 
-fn its_worker(state: &proto::State, reported: &proto::Reported) -> Result<(), Refusal> {
+pub(super) fn its_worker(state: &proto::State, reported: &proto::Reported) -> Result<(), Refusal> {
     let machine = match &reported.reported {
         Some(Reported::Transition(transition)) => &transition.machine,
         Some(Reported::Regions(regions)) => &regions.machine,

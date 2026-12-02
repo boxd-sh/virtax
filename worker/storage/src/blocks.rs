@@ -254,7 +254,7 @@ impl Blocks {
     pub fn let_go(&self, volume: &VolumeName) {
         let attachment = locked(&self.inner.attached).remove(volume);
         if let Some(attachment) = attachment {
-            tracing::info!(%volume, pid = %attachment.pid, "the volume is dropped while a vmm has it; it is no longer served");
+            tracing::warn!(%volume, pid = %attachment.pid, "the volume is dropped while a vmm has it; it is no longer served, and its vmm must attach again to have it back");
             attachment.end();
         }
     }

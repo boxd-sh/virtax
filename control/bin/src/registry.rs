@@ -18,7 +18,8 @@ impl Api {
     fn credentials(&self) -> Vec<RegistryCredential> {
         self.state()
             .credentials
-            .into_iter()
+            .iter()
+            .cloned()
             .filter_map(|kept| kept.credential)
             .collect()
     }

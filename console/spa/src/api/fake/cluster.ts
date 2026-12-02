@@ -155,6 +155,22 @@ export function clusterArea(ctx: Ctx): Api["cluster"] {
             ],
           },
         ];
+        if (typeof localStorage !== "undefined" && localStorage.getItem("virtax.pool") === "pieces") {
+          const pieces = (volume: string, by: [string, number, number][]): PoolVolumeSeen => ({
+            volume,
+            size: 2 * TiB,
+            used: by.reduce((sum, [, used]) => sum + used * GiB, 0),
+            handed: by.reduce((sum, [, , handed]) => sum + handed * GiB, 0),
+            by: by.map(([node, used, handed]) => ({ node, used: used * GiB, handed: handed * GiB })),
+          });
+          return {
+            volumes: [
+              pieces("10.248.213.180:4420/storage-test-32715-block", [["wrk-0", 197.7, 320], ["wrk-1", 142.3, 256], ["wrk-2", 61, 128], ["wrk-3", 9.4, 64]]),
+              pieces("10.248.213.181:4420/storage-test-32715-block", [["wrk-0", 201.2, 320], ["wrk-1", 188.9, 320], ["wrk-2", 40.1, 64]]),
+            ],
+            reserve: 256 * GiB,
+          };
+        }
         return { volumes, reserve: 256 * GiB };
       }),
     node: (request) =>

@@ -117,3 +117,38 @@ fn a_small_pool_keeps_at_least_64_gib_but_never_more_than_half() {
     assert_eq!(seen(&State::default()).reserve, 0);
     assert!(seen(&State::default()).volumes.is_empty());
 }
+
+#[test]
+fn a_worker_whose_record_does_not_say_its_segment_size_is_counted_in_the_engine_s() {
+    let mut state = State::default();
+    state
+        .pool_sizes
+        .insert(String::from("storage-1"), 1024 * GIB);
+    state.pools.insert(
+        String::from("worker-0"),
+        WorkerPool {
+            stretches: vec![stretch("storage-1", 0, 64 * GIB)],
+            segment: 0,
+        },
+    );
+    state.segments = vec![
+        segment(
+            "storage-1",
+            0,
+            segment::Use::Sealed(segment::Sealed { layer: None }),
+        ),
+        segment(
+            "storage-1",
+            SEGMENT,
+            segment::Use::Sealed(segment::Sealed { layer: None }),
+        ),
+    ];
+    let answer = seen(&state);
+    assert_eq!(answer.volumes[0].used, 2 * SEGMENT, "not 0 B");
+    assert_eq!(answer.volumes[0].by[0].used, 2 * SEGMENT);
+    assert_eq!(
+        virtax_cluster::apply::pool_of(&state, "worker-0"),
+        Some((64 * GIB, 64 * GIB - 2 * SEGMENT)),
+        "the node's pool free counts the same"
+    );
+}

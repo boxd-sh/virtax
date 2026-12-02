@@ -125,8 +125,9 @@ impl Service for Api {
         let request = request.into_inner();
         self.state()
             .disks
-            .into_iter()
+            .iter()
             .find(|disk| disk.id == request.disk)
+            .cloned()
             .map(Response::new)
             .ok_or_else(|| no_such_disk(&request.disk))
     }

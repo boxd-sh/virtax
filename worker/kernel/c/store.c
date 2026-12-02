@@ -20,6 +20,12 @@ static void virtax_gone(u64 pages)
 	virtax_away_freed();
 }
 
+/* The zero page stands for a run written as zeros; it holds no memory of its own. */
+static bool virtax_counted(void *entry)
+{
+	return entry && !xa_is_value(entry) && entry != virtax_zero_page();
+}
+
 static u64 virtax_slot_of(void *entry)
 {
 	return xa_is_value(entry) ? xa_to_value(entry) : 0;
@@ -44,8 +50,9 @@ void virtax_store_free(struct xarray *store)
 		u64 slot = virtax_slot_of(entry);
 
 		if (!xa_is_value(entry)) {
+			if (virtax_counted(entry))
+				pages++;
 			put_page(entry);
-			pages++;
 		} else if (slot) {
 			virtax_away_free_slot(slot - 1);
 		}
@@ -108,7 +115,8 @@ struct page *virtax_store_offer(struct xarray *store, u64 index, struct page *pa
 		return NULL;
 	}
 	if (!old) {
-		atomic64_inc(&virtax_held);
+		if (virtax_counted(page))
+			atomic64_inc(&virtax_held);
 		return page;
 	}
 	return xa_is_value(old) ? NULL : old;
@@ -121,7 +129,7 @@ bool virtax_store_put_away(struct xarray *store, u64 index, struct page *page, u
 	if (old != page)
 		return false;
 	put_page(page);
-	virtax_gone(1);
+	virtax_gone(virtax_counted(page));
 	return true;
 }
 
@@ -149,7 +157,7 @@ struct page *virtax_store_take(struct xarray *store, u64 index)
 		virtax_away_free_slot(slot - 1);
 	if (!entry || xa_is_value(entry))
 		return NULL;
-	virtax_gone(1);
+	virtax_gone(virtax_counted(entry));
 	return entry;
 }
 
@@ -160,8 +168,44 @@ bool virtax_store_drop(struct xarray *store, u64 index, struct page *page)
 	if (old != page)
 		return false;
 	put_page(page);
-	virtax_gone(1);
+	virtax_gone(virtax_counted(page));
 	return true;
+}
+
+int virtax_store_set(struct xarray *store, u64 index, struct page *page)
+{
+	void *old;
+
+	if (page == virtax_zero_page())
+		get_page(page);
+	old = xa_store(store, index, page, GFP_KERNEL);
+	if (xa_is_err(old)) {
+		if (page == virtax_zero_page())
+			put_page(page);
+		return xa_err(old);
+	}
+	if (virtax_counted(page))
+		atomic64_inc(&virtax_held);
+	if (old && !xa_is_value(old)) {
+		bool counted = virtax_counted(old);
+
+		put_page(old);
+		virtax_gone(counted);
+	} else if (virtax_slot_of(old)) {
+		virtax_away_free_slot(virtax_slot_of(old) - 1);
+	}
+	return 0;
+}
+
+struct page *virtax_store_unzero(struct xarray *store, u64 index, struct page *page)
+{
+	void *old = xa_cmpxchg(store, index, virtax_zero_page(), page, GFP_KERNEL);
+
+	if (old != virtax_zero_page())
+		return xa_is_err(old) || xa_is_value(old) ? NULL : old;
+	put_page(old);
+	atomic64_inc(&virtax_held);
+	return page;
 }
 
 void virtax_store_mark_absent(struct xarray *store, u64 index)

@@ -215,12 +215,16 @@ where
             Err(error) if tries == 1 => {
                 tracing::info!(%machine, "init did not answer the first begin; trying again: {error:#}");
             }
-            Err(error) if warned || started.elapsed() < PATIENCE => {
+            Err(error) if !warned && started.elapsed() < PATIENCE => {
                 tracing::info!(%machine, tries, "init does not answer yet: {error:#}");
             }
             Err(error) => {
-                warned = true;
-                tracing::warn!(%machine, tries, "init has not begun what the machine runs; trying again for as long as it runs: {error:#}");
+                if warned {
+                    tracing::info!(%machine, tries, "init does not answer yet: {error:#}");
+                } else {
+                    warned = true;
+                    tracing::warn!(%machine, tries, "init has not begun what the machine runs; trying again for as long as it runs: {error:#}");
+                }
                 waiting::says(
                     &MachineId::from(machine.as_str()),
                     waiting::Source::Begin,
@@ -411,6 +415,10 @@ mod tests {
         let said =
             waiting::reason(&id, waiting::Source::Begin).expect("the machine says why it waits");
         assert!(said.contains("has not begun"), "{said}");
+        tokio::time::sleep((LONGEST + TRY) * 2).await;
+        let later =
+            waiting::reason(&id, waiting::Source::Begin).expect("the machine still says why");
+        assert_ne!(later, said, "what it says keeps its tries and time current");
         answering.store(true, std::sync::atomic::Ordering::SeqCst);
         tokio::time::timeout(LONGEST + TRY, asking)
             .await

@@ -20,7 +20,9 @@ use crate::fitting::{Fittings, Largest, Mismatch, Saved, Tap, TapName};
 use crate::proto::{self, vmm_server};
 use crate::storage::Storage;
 use crate::vm::bus::lock;
-use crate::vm::{Backing, Beginning, Ending, Setup, Unresizable, Vm};
+use crate::vm::{
+    Backing, Beginning, Ending, NotRestored, Prepared, Room, Setup, Shape, Unresizable, Vm,
+};
 
 const CONSOLE_BACKLOG: usize = 4096;
 const TYPING_PAUSE: Duration = Duration::from_millis(2);
@@ -34,6 +36,7 @@ struct Held {
     vm: Option<Vm>,
     assets: Option<Shown>,
     channel: Option<(u64, tonic::transport::Channel)>,
+    prepared: Option<(Prepared, mpsc::UnboundedReceiver<Ending>)>,
 }
 
 enum Holding {
@@ -68,11 +71,95 @@ fn answer(holding: &Holding) -> proto::HoldingAnswer {
 }
 
 fn busy(held: &Held) -> proto::Busy {
+    let built = match (&held.vm, &held.prepared) {
+        (Some(vm), _) => Some(Box::new(as_built(&vm.shape()))),
+        (None, Some((prepared, _))) => Some(Box::new(as_built(prepared.shape()))),
+        (None, None) => None,
+    };
     proto::Busy {
         holding: Some(held.machine.clone().into()),
         phase: virtax_machine::proto::Phase::from(held.phase).into(),
         boots: held.boots,
+        built,
+        prepared: held.prepared.is_some(),
+        lost: held.vm.as_ref().map_or_else(Vec::new, Vm::lost),
     }
+}
+
+fn as_built(shape: &Shape) -> proto::AsBuilt {
+    proto::AsBuilt {
+        memory: shape.size,
+        room_cpus: u32::from(shape.room.cpus),
+        room_memory: shape.room.memory,
+        queues: u32::from(shape.queues),
+        present: shape
+            .present
+            .iter()
+            .enumerate()
+            .filter(|(_, present)| **present)
+            .filter_map(|(id, _)| u32::try_from(id).ok())
+            .collect(),
+        reporting: shape.reporting,
+        blocks: shape
+            .blocks
+            .iter()
+            .map(|(name, queues)| proto::BlockQueues {
+                name: name.clone(),
+                queues: u32::from(*queues),
+            })
+            .collect(),
+    }
+}
+
+fn shape_of(built: &proto::AsBuilt) -> Result<Shape, Status> {
+    let cpus = u8::try_from(built.room_cpus)
+        .ok()
+        .filter(|cpus| *cpus > 0)
+        .ok_or_else(|| Status::invalid_argument("a machine is built with 1 to 255 processors"))?;
+    let queues = u8::try_from(built.queues)
+        .ok()
+        .filter(|queues| *queues > 0)
+        .ok_or_else(|| Status::invalid_argument("a machine's devices have 1 to 255 queues"))?;
+    Ok(Shape {
+        size: built.memory,
+        queues,
+        room: Room {
+            cpus,
+            memory: built.room_memory,
+        },
+        present: (0..u32::from(cpus))
+            .map(|id| built.present.contains(&id))
+            .collect(),
+        reporting: built.reporting,
+        blocks: {
+            let mut blocks = built
+                .blocks
+                .iter()
+                .map(|block| {
+                    u16::try_from(block.queues)
+                        .ok()
+                        .filter(|queues| *queues > 0)
+                        .map(|queues| (block.name.clone(), queues))
+                        .ok_or_else(|| {
+                            Status::invalid_argument("a disk's device has 1 to 65535 queues")
+                        })
+                })
+                .collect::<Result<Vec<_>, Status>>()?;
+            blocks.sort();
+            blocks
+        },
+    })
+}
+
+fn not_as_built(prepared: &Shape) -> Status {
+    failure(
+        Code::FailedPrecondition,
+        "the state is of a machine built otherwise than the one prepared",
+        "virtax.vmm.NotAsBuilt",
+        &proto::NotAsBuilt {
+            prepared: Some(as_built(prepared)),
+        },
+    )
 }
 
 fn unoccupied() -> Status {
@@ -113,6 +200,16 @@ fn sized(held: &mut Held) {
         held.machine.cpus = size.cpus;
         held.machine.memory = Bytes(size.memory);
     }
+}
+
+/// A machine that cannot run on because these blocks cannot be had back
+/// from the storage server.
+fn blocks_lost(lost: &[String]) -> Status {
+    cannot_start(format!(
+        "the block{} {} cannot be had back from the storage server",
+        if lost.len() == 1 { "" } else { "s" },
+        lost.join(", ")
+    ))
 }
 
 fn cannot_start(why: String) -> Status {
@@ -174,14 +271,38 @@ pub fn carried(
     taken: &SeenName,
     cache: &std::path::Path,
 ) -> Result<Shown, Status> {
+    let found = found_for(fittings, taken, cache);
+    match &found {
+        Ok((_, from)) => {
+            tracing::info!(assets = %taken, from = %from, "the machine is carried on over the very assets its state was taken on");
+        }
+        Err(status) => {
+            tracing::warn!(assets = %taken, why = %status.message(), "the machine is not carried on: its state was taken on assets this vmm does not have");
+        }
+    }
+    found.map(|(shown, _)| shown)
+}
+
+fn found_for(
+    fittings: &Fittings,
+    taken: &SeenName,
+    cache: &std::path::Path,
+) -> Result<(Shown, String), Status> {
     if let Some(seen) = &fittings.seen {
         if seen.assets != *taken {
             return Err(other_assets(taken, Some(&seen.assets)));
         }
-        return Shown::open_as(&seen.file, taken).map_err(|error| match error {
-            Unmade::Unseen(Unseen::Other { found, .. }) => other_assets(taken, Some(&found)),
-            error => unshown(error),
-        });
+        return Shown::open_as(&seen.file, taken)
+            .map(|shown| {
+                (
+                    shown,
+                    format!("the ones handed with it, {}", seen.file.display()),
+                )
+            })
+            .map_err(|error| match error {
+                Unmade::Unseen(Unseen::Other { found, .. }) => other_assets(taken, Some(&found)),
+                error => unshown(error),
+            });
     }
     let own = match &fittings.assets {
         Some(assets) => Some(assets.shown(cache).map_err(unshown)?),
@@ -189,10 +310,19 @@ pub fn carried(
     };
     if let Some(own) = own {
         if own.name() == taken {
-            return Ok(own);
+            return Ok((
+                own,
+                "its own directories, which make the very same".to_owned(),
+            ));
         }
+        let kept_here = || {
+            format!(
+                "the ones this worker kept, its own directories making {}",
+                own.name()
+            )
+        };
         return match Shown::kept(cache, taken) {
-            Some(Ok(kept)) => Ok(kept),
+            Some(Ok(kept)) => Ok((kept, kept_here())),
             Some(Err(error)) => {
                 tracing::warn!(assets = %taken, error = %anyhow::Error::from(error), "the assets kept under this name cannot be shown");
                 Err(other_assets(taken, Some(own.name())))
@@ -201,7 +331,7 @@ pub fn carried(
         };
     }
     match Shown::kept(cache, taken) {
-        Some(Ok(kept)) => Ok(kept),
+        Some(Ok(kept)) => Ok((kept, "the ones this worker kept".to_owned())),
         Some(Err(error)) => Err(unshown(error)),
         None => Err(other_assets(taken, None)),
     }
@@ -394,19 +524,20 @@ impl Shared {
         state: Option<&Saved>,
         paused: bool,
     ) -> anyhow::Result<()> {
-        let run = self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let named: Vec<&str> = held
             .fittings
             .taps
             .values()
             .map(|tap| tap.tap.as_str())
             .collect();
+        let began = std::time::Instant::now();
         crate::vm::virtio::tap::keep_only(&named);
-        let (endings, mut ended) = mpsc::unbounded_channel();
+        let (endings, ended) = mpsc::unbounded_channel();
         let assets = held
             .shown(&self.assets)
             .context("cannot make the machine's assets")?
             .map(|shown| shown.mapping());
+        let shown_us = began.elapsed().as_micros();
         let memory = held
             .fittings
             .memory
@@ -425,11 +556,93 @@ impl Shared {
         let vm = match state {
             None => start(setup, Beginning::Boot)?,
             Some(saved) => {
+                let decoding = std::time::Instant::now();
                 let state = crate::saved::decode(&saved.0)
                     .map_err(|error| anyhow::anyhow!("the state cannot be read: {error}"))?;
+                tracing::info!(
+                    assets_us = shown_us,
+                    decoded_us = decoding.elapsed().as_micros(),
+                    bytes = saved.0.len(),
+                    "the machine's state is read"
+                );
                 start(setup, Beginning::Carry(&state))?
             }
         };
+        self.install(held, vm, ended);
+        Ok(())
+    }
+
+    /// Builds the machine `held` names as `shape`, with all but its state,
+    /// and keeps it there until it is restored or stopped.
+    fn prepare(self: &Arc<Self>, held: &mut Held, shape: Shape) -> anyhow::Result<()> {
+        let named: Vec<&str> = held
+            .fittings
+            .taps
+            .values()
+            .map(|tap| tap.tap.as_str())
+            .collect();
+        crate::vm::virtio::tap::keep_only(&named);
+        let (endings, ended) = mpsc::unbounded_channel();
+        let assets = held
+            .shown(&self.assets)
+            .context("cannot make the machine's assets")?
+            .map(|shown| shown.mapping());
+        let memory = held
+            .fittings
+            .memory
+            .clone()
+            .map_or(Backing::Plain, Backing::Module);
+        let setup = Setup {
+            machine: &held.machine,
+            fittings: &held.fittings,
+            memory: &memory,
+            storage: &self.storage,
+            assets,
+            out: self.out.clone(),
+            endings,
+        };
+        let prepared = Vm::prepare(setup, shape)?;
+        held.prepared = Some((prepared, ended));
+        Ok(())
+    }
+
+    /// Restores the prepared machine `held` has from `saved`, and lets it run
+    /// or holds it paused.
+    fn restore(
+        self: &Arc<Self>,
+        held: &mut Held,
+        saved: &[u8],
+        paused: bool,
+    ) -> Result<(), Status> {
+        let Some((prepared, ended)) = held.prepared.take() else {
+            return Err(wrong_phase(held.phase));
+        };
+        let decoding = std::time::Instant::now();
+        let state = crate::saved::decode(saved)
+            .map_err(|error| cannot_start(format!("the state cannot be read: {error}")))?;
+        tracing::info!(
+            decoded_us = decoding.elapsed().as_micros(),
+            bytes = saved.len(),
+            "the machine's state is read"
+        );
+        match prepared.restore(&state, paused) {
+            Ok(vm) => {
+                self.install(held, vm, ended);
+                Ok(())
+            }
+            Err(NotRestored::NotAsBuilt(shape)) => Err(not_as_built(&shape)),
+            Err(NotRestored::Failed(error)) => Err(cannot_start(format!("{error:#}"))),
+        }
+    }
+
+    /// Makes `vm` the machine `held` runs, and follows its size and its end.
+    fn install(
+        self: &Arc<Self>,
+        held: &mut Held,
+        vm: Vm,
+        mut ended: mpsc::UnboundedReceiver<Ending>,
+    ) {
+        let run = self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let mut told = vm.told();
         let reach = vm.reach();
         held.machine.most = virtax_machine::Most {
@@ -454,7 +667,6 @@ impl Shared {
                 let _ = tokio::task::spawn_blocking(move || shared.end(run, ending)).await;
             }
         });
-        Ok(())
     }
 
     fn resized(&self, run: u64) {
@@ -572,6 +784,7 @@ impl vmm_server::Vmm for Orders {
         &self,
         request: Request<proto::TakeRequest>,
     ) -> Result<Response<proto::Busy>, Status> {
+        let began = std::time::Instant::now();
         let request = request.into_inner();
         let machine = Machine::try_from(request.machine.unwrap_or_default())
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
@@ -642,6 +855,7 @@ impl vmm_server::Vmm for Orders {
             vm: None,
             assets,
             channel: None,
+            prepared: None,
         };
         if let Some(sink) = &self.shared.telemetry {
             sink.set_machine(Some(held.machine.id.as_str().to_owned()));
@@ -649,6 +863,10 @@ impl vmm_server::Vmm for Orders {
         let reply = busy(&held);
         *holding = Holding::Busy(Box::new(held));
         self.shared.publish(&holding);
+        tracing::info!(
+            took_us = began.elapsed().as_micros(),
+            "the machine is taken"
+        );
         Ok(Response::new(reply))
     }
 
@@ -656,6 +874,7 @@ impl vmm_server::Vmm for Orders {
         &self,
         request: Request<proto::StartRequest>,
     ) -> Result<Response<proto::Busy>, Status> {
+        let began = std::time::Instant::now();
         let paused = request.into_inner().paused.unwrap_or(false);
         let runtime = tokio::runtime::Handle::current();
         self.blocking(move |shared| {
@@ -679,7 +898,111 @@ impl vmm_server::Vmm for Orders {
             };
             let reply = busy(held);
             shared.publish(&holding);
+            tracing::info!(
+                took_us = began.elapsed().as_micros(),
+                paused,
+                "the machine is started"
+            );
             Ok(Response::new(reply))
+        })
+        .await
+    }
+
+    async fn prepare(
+        &self,
+        request: Request<proto::PrepareRequest>,
+    ) -> Result<Response<proto::Busy>, Status> {
+        let began = std::time::Instant::now();
+        let request = request.into_inner();
+        let shape = shape_of(&request.built.unwrap_or_default())?;
+        self.take(Request::new(proto::TakeRequest {
+            machine: request.machine,
+            fittings: request.fittings,
+        }))
+        .await?;
+        let runtime = tokio::runtime::Handle::current();
+        self.blocking(move |shared| {
+            let _entered = runtime.enter();
+            let mut holding = lock(&shared.holding);
+            let Holding::Busy(held) = &mut *holding else {
+                return Err(unoccupied());
+            };
+            if let Err(error) = shared.prepare(held, shape) {
+                *holding = Holding::Spare;
+                shared.publish(&holding);
+                return Err(cannot_start(format!("{error:#}")));
+            }
+            let reply = busy(held);
+            shared.publish(&holding);
+            tracing::info!(
+                took_us = began.elapsed().as_micros(),
+                "the machine is prepared"
+            );
+            Ok(Response::new(reply))
+        })
+        .await
+    }
+
+    async fn restore(
+        &self,
+        request: Request<proto::RestoreRequest>,
+    ) -> Result<Response<proto::Busy>, Status> {
+        let began = std::time::Instant::now();
+        let request = request.into_inner();
+        let paused = request.paused.unwrap_or(false);
+        let runtime = tokio::runtime::Handle::current();
+        self.blocking(move |shared| {
+            let _entered = runtime.enter();
+            let mut holding = lock(&shared.holding);
+            let Holding::Busy(held) = &mut *holding else {
+                return Err(unoccupied());
+            };
+            if held.phase != Phase::Stopped || held.prepared.is_none() {
+                return Err(wrong_phase(held.phase));
+            }
+            let restored = shared.restore(held, &request.state, paused);
+            if let Err(status) = restored {
+                shared.publish(&holding);
+                return Err(status);
+            }
+            held.phase = if paused {
+                Phase::Paused
+            } else {
+                Phase::Running
+            };
+            let reply = busy(held);
+            shared.publish(&holding);
+            tracing::info!(
+                took_us = began.elapsed().as_micros(),
+                paused,
+                "the machine is restored"
+            );
+            Ok(Response::new(reply))
+        })
+        .await
+    }
+
+    async fn throttle(
+        &self,
+        request: Request<proto::ThrottleRequest>,
+    ) -> Result<Response<proto::Busy>, Status> {
+        let share = request.into_inner().share;
+        if !(share > 0.0 && share <= 1.0) {
+            return Err(Status::invalid_argument(
+                "a machine's processors run a share of the time from just above 0 to 1",
+            ));
+        }
+        self.blocking(move |shared| {
+            let holding = lock(&shared.holding);
+            let Holding::Busy(held) = &*holding else {
+                return Err(unoccupied());
+            };
+            let (Phase::Running | Phase::Paused, Some(vm)) = (held.phase, &held.vm) else {
+                return Err(wrong_phase(held.phase));
+            };
+            vm.throttle(share);
+            tracing::info!(share, "the machine's processors run a share of the time");
+            Ok(Response::new(busy(held)))
         })
         .await
     }
@@ -703,6 +1026,12 @@ impl vmm_server::Vmm for Orders {
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
+            if held.prepared.take().is_some() {
+                held.phase = Phase::Stopped;
+                let reply = busy(held);
+                shared.publish(&holding);
+                return Ok(Response::new(reply));
+            }
             if !matches!(held.phase, Phase::Running | Phase::Paused) {
                 return Err(wrong_phase(held.phase));
             }
@@ -748,7 +1077,10 @@ impl vmm_server::Vmm for Orders {
             let (Phase::Paused, Some(vm)) = (held.phase, &held.vm) else {
                 return Err(wrong_phase(held.phase));
             };
-            vm.resume();
+            if let Err(lost) = vm.resume() {
+                shared.publish(&holding);
+                return Err(blocks_lost(&lost));
+            }
             held.phase = Phase::Running;
             let reply = busy(held);
             shared.publish(&holding);
@@ -1217,3 +1549,6 @@ fn no_such_device(name: &str) -> Status {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod lost;

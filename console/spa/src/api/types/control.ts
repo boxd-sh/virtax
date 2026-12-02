@@ -11,9 +11,10 @@ export type Event = { at: Position; time: Rfc3339 } & (
   | { what: "machine-created" | "machine-removed"; machine: MachineId }
   | { what: "machine-phase"; machine: MachineId; from: Phase; to: Phase }
   | { what: "machine-moved"; machine: MachineId; from: NodeName; to: NodeName }
-  | { what: "machine-called-off"; machine: MachineId; doing: "move" | "hibernation"; why: string }
+  | { what: "machine-called-off"; machine: MachineId; doing: "move" | "hibernation" | "start"; why: string }
   | { what: "disk-created" | "disk-ready" | "disk-removed"; disk: DiskId }
   | { what: "point-captured" | "point-ready" | "point-removed"; point: PointId; of: MachineId }
+  | { what: "point-failed"; point: PointId; of: MachineId; why: string }
   | { what: "network-created" | "network-removed"; network: NetworkId }
   | { what: "node-joined" | "node-left"; node: NodeName }
   | { what: "node-membership"; node: NodeName; to: "serving" | "draining" | "drained" }

@@ -20,6 +20,7 @@ const said: [keyof typeof about, Event][] = [
   ["disk", { ...base, what: "changed", of: "disk", id: "dsk_1" }],
   ["point", { ...base, what: "point-captured", point: "pnt_1", of: "mch_1" }],
   ["point", { ...base, what: "point-ready", point: "pnt_1", of: "mch_1" }],
+  ["point", { ...base, what: "point-failed", point: "pnt_1", of: "mch_1", why: "its machine stopped before all of the point was kept" }],
   ["point", { ...base, what: "point-removed", point: "pnt_1", of: "mch_1" }],
   ["point", { ...base, what: "changed", of: "point", id: "pnt_1" }],
   ["network", { ...base, what: "network-created", network: "net_1" }],

@@ -38,8 +38,9 @@ impl Service for Api {
         let request = request.into_inner();
         self.state()
             .networks
-            .into_iter()
+            .iter()
             .find(|network| network.id == request.network)
+            .cloned()
             .map(Response::new)
             .ok_or_else(|| no_such_network(&request.network))
     }

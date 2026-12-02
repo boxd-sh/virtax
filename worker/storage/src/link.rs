@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -35,6 +35,7 @@ struct Said {
     pushed: BTreeMap<LayerName, u64>,
     whole: HashSet<AnyLayer>,
     here: HashSet<MemoryLayerName>,
+    saving: HashMap<MemoryLayerName, (u64, u64)>,
     given_back: BTreeMap<LayerName, BTreeSet<(PoolName, u64)>>,
     failed: Vec<crate::TellFailed>,
     sizes: Option<crate::TellSizes>,
@@ -63,7 +64,13 @@ impl Said {
                 let kept = self.pushed.entry(layer.clone()).or_insert(*through);
                 *kept = (*kept).max(*through);
             }
+            Told::Saving { layer, saved, of } => {
+                self.saving.insert(layer.clone(), (*saved, *of));
+            }
             Told::Whole(layer) => {
+                if let AnyLayer::Memory(memory) = layer {
+                    self.saving.remove(memory);
+                }
                 self.whole.insert(layer.clone());
             }
             Told::Here(layer) => {
@@ -90,6 +97,11 @@ impl Said {
         });
         let whole = self.whole.iter().cloned().map(Told::Whole);
         let here = self.here.iter().cloned().map(Told::Here);
+        let saving = self.saving.iter().map(|(layer, (saved, of))| Told::Saving {
+            layer: layer.clone(),
+            saved: *saved,
+            of: *of,
+        });
         let served = self.served.iter().map(|(volume, served)| match served {
             Served::Warm => Told::Warm(volume.clone()),
             Served::Dropped => Told::Dropped(volume.clone()),
@@ -121,6 +133,7 @@ impl Said {
             .chain(pushed)
             .chain(whole)
             .chain(here)
+            .chain(saving)
             .chain(kept)
             .chain(fetched)
             .chain(given_back)

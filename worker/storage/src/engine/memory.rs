@@ -27,6 +27,7 @@ struct Gathering {
     failed: bool,
 }
 const FLUSH_EVERY: u64 = 64 << 20;
+const SAVING_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// One save of a layer of memory, whose answer every order to save the same
 /// layer meanwhile gets.
@@ -418,6 +419,13 @@ impl Engine {
         let mut in_flight = 0usize;
         let mut since_flush = 0u64;
         let mut mark = self.shared.pools.mark();
+        let saving = |saved: u64| Told::Saving {
+            layer: layer.clone(),
+            saved: saved.min(runs.total),
+            of: runs.total,
+        };
+        self.shared.tell(saving(resumed * PIECE));
+        let mut told_at = Instant::now();
         for piece in resumed..pieces {
             let len = runs.piece_len(piece);
             let mut data = pieces_held
@@ -468,6 +476,11 @@ impl Engine {
             while in_flight >= IN_FLIGHT {
                 receiver.recv().map_err(|_| EngineError::Stopped)??;
                 in_flight -= 1;
+            }
+            if told_at.elapsed() >= SAVING_EVERY {
+                told_at = Instant::now();
+                self.shared
+                    .tell(saving((piece + 1).saturating_sub(in_flight as u64) * PIECE));
             }
             since_flush += len;
             if since_flush >= FLUSH_EVERY {

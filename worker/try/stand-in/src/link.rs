@@ -237,7 +237,8 @@ fn change(told: wire::told::Told) -> Option<Change> {
         | T::GivenBack(_)
         | T::Sizes(_)
         | T::Disk(_)
-        | T::Waiting(_) => return None,
+        | T::Waiting(_)
+        | T::Saving(_) => return None,
     })
 }
 

@@ -31,6 +31,20 @@ pub trait Function: Send {
     fn save(&mut self) -> anyhow::Result<saved::Device>;
     fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()>;
     fn config_changed(&mut self) {}
+    /// Joins what was made without its backend to that backend.
+    fn join(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// How many queues the function has.
+    fn queues(&self) -> usize {
+        0
+    }
+    /// Whether what serves the function was lost and could not be had back.
+    fn lost(&self) -> bool {
+        false
+    }
+    /// Sets the function going again after the link to what serves it broke.
+    fn repair(&mut self) {}
 }
 
 pub struct Config {
@@ -226,6 +240,61 @@ impl Root {
 
     pub fn set_address(&mut self, address: u32) {
         self.address = address;
+    }
+
+    /// Joins every function made without its backend to that backend, all
+    /// of them at once.
+    pub fn join(&mut self) -> anyhow::Result<()> {
+        let functions: Vec<&mut Box<dyn Function>> = self.functions().collect();
+        std::thread::scope(|scope| {
+            let joining: Vec<_> = functions
+                .into_iter()
+                .map(|function| scope.spawn(move || function.join()))
+                .collect();
+            joining.into_iter().try_for_each(|joined| {
+                joined
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("joining a device panicked"))?
+            })
+        })
+    }
+
+    /// The names of the functions whose backends were lost and could not be
+    /// had back.
+    pub fn lost(&self) -> Vec<String> {
+        self.functions
+            .iter()
+            .flatten()
+            .filter(|function| function.lost())
+            .map(|function| function.label().name.clone())
+            .collect()
+    }
+
+    /// Tries again each function whose backend was lost.
+    pub fn repair_lost(&mut self) {
+        for function in self.functions().filter(|function| function.lost()) {
+            function.repair();
+        }
+    }
+
+    /// Sets the function in `slot` going again after its link broke.
+    pub fn repair(&mut self, slot: usize) {
+        if let Some(Some(function)) = self.functions.get_mut(slot) {
+            function.repair();
+        }
+    }
+
+    /// The name and queue count of each function of `kind`.
+    pub fn queues_of(&self, kind: saved::Kind) -> Vec<(String, usize)> {
+        let mut found: Vec<(String, usize)> = self
+            .functions
+            .iter()
+            .flatten()
+            .filter(|function| function.label().kind == kind)
+            .map(|function| (function.label().name.clone(), function.queues()))
+            .collect();
+        found.sort();
+        found
     }
 
     pub fn quiesce(&mut self) -> anyhow::Result<()> {

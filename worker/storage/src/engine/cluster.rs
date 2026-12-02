@@ -161,6 +161,13 @@ pub enum Told {
     /// their logs to come within their bound in the pool; all of them, each
     /// time the set changes.
     Waiting(Vec<VolumeName>),
+    /// How far a save of a layer of memory has come: `saved` of its `of`
+    /// bytes are in the pool.
+    Saving {
+        layer: MemoryLayerName,
+        saved: u64,
+        of: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -41,7 +41,7 @@ fn member_name(member: &Member) -> &str {
     }
 }
 
-fn given(state: State) -> Vec<Member> {
+fn given(state: &State) -> Vec<Member> {
     let members = state.members.clone();
     members
         .into_iter()
@@ -51,8 +51,8 @@ fn given(state: State) -> Vec<Member> {
                 Some(learner::Kind::Worker(_))
             ) {
                 let name = member_name(&member).to_owned();
-                member.memory_given = Some(virtax_cluster::apply::memory_given(&state, &name));
-                if let Some((pool, free)) = virtax_cluster::apply::pool_of(&state, &name) {
+                member.memory_given = Some(virtax_cluster::apply::memory_given(state, &name));
+                if let Some((pool, free)) = virtax_cluster::apply::pool_of(state, &name) {
                     member.pool = Some(pool);
                     member.pool_free = Some(free);
                 }
@@ -63,7 +63,7 @@ fn given(state: State) -> Vec<Member> {
 }
 
 fn controls(api: &Api) -> Vec<Control> {
-    let builds = api.state().control_builds;
+    let builds = api.state().control_builds.clone();
     api.cluster
         .controls()
         .iter()
@@ -186,7 +186,7 @@ impl Service for Api {
     ) -> Result<Response<NodesAnswer>, Status> {
         Ok(Response::new(NodesAnswer {
             controls: controls(self),
-            members: given(self.state()),
+            members: given(&self.state()),
             leader: self.cluster.leader().map(|leader| leader.name.to_string()),
         }))
     }
@@ -201,7 +201,7 @@ impl Service for Api {
                 node: Some(node_answer::Node::Control(control)),
             }));
         }
-        given(self.state())
+        given(&self.state())
             .into_iter()
             .find(|member| member_name(member) == name)
             .map(|member| {

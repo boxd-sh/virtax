@@ -91,11 +91,35 @@ pub const Merge = extern struct {
     region: Region,
 };
 
+pub const Read = extern struct {
+    region: Name,
+    from: u64,
+    size: u64,
+    buffer: u64,
+    zeros: u64,
+    capacity: u64,
+    count: u64,
+    failure: Failure,
+    reserved: u32,
+};
+
+pub const Write = extern struct {
+    region: Name,
+    from: u64,
+    size: u64,
+    buffer: u64,
+    written: u64,
+    failure: Failure,
+    reserved: u32,
+};
+
 pub const Written = extern struct {
     region: Name,
     runs: u64,
     capacity: u64,
     count: u64,
+    from: u64,
+    next: u64,
     failure: Failure,
     reserved: u32,
 };
@@ -189,6 +213,8 @@ pub const control = struct {
     pub const put_away = readWrite(11, PutAway);
     pub const held = readWrite(12, Held);
     pub const merge = readWrite(13, Merge);
+    pub const read = readWrite(14, Read);
+    pub const write = readWrite(15, Write);
 };
 
 pub const memory = struct {
@@ -203,7 +229,7 @@ pub const storage = struct {
 };
 
 comptime {
-    for (.{ Import, Create, Export, Map, Freeze, Merge, Written, Receive, Holds, Remove, Forget, PutAway, Held, Open, Runs, Take }) |T| {
+    for (.{ Import, Create, Export, Map, Freeze, Merge, Read, Write, Written, Receive, Holds, Remove, Forget, PutAway, Held, Open, Runs, Take }) |T| {
         if (@sizeOf(T) >= 1 << 14) @compileError("an ioctl argument must stay under 16 KiB");
     }
 }

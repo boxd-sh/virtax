@@ -112,6 +112,14 @@ pub enum RemoveFailure {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WriteFailure {
+    #[error(transparent)]
+    NoSuchRegion(NoSuchRegion),
+    #[error(transparent)]
+    RegionInUse(RegionInUse),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ForgetFailure {
     #[error(transparent)]
     NoSuchLayer(NoSuchLayer),

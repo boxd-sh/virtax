@@ -10,7 +10,7 @@ export function matches(event: Event, about: readonly About[]): boolean {
 export const about = {
   machine: [{ changed: "machine" }, "machine-created", "machine-removed", "machine-phase", "machine-moved", "machine-called-off"],
   disk: [{ changed: "disk" }, "disk-created", "disk-ready", "disk-removed"],
-  point: [{ changed: "point" }, "point-captured", "point-ready", "point-removed"],
+  point: [{ changed: "point" }, "point-captured", "point-ready", "point-failed", "point-removed"],
   network: [{ changed: "network" }, "network-created", "network-removed"],
   node: [{ changed: "node" }, "node-joined", "node-left", "node-membership", "node-health", "node-placement", "leader-elected"],
   port: [{ changed: "port" }],

@@ -2980,9 +2980,10 @@ fn a_worker_s_disk_counts_what_is_not_in_the_pool_yet_and_what_is_kept_only_to_b
     settle(&engine);
     let pushed = engine.disk_usage();
     assert_eq!(pushed.unpushed, 0, "{pushed:?}");
+    let reached: u64 = stats(&engine, "v-0").live.values().sum();
     assert!(
-        pushed.cached * 4 >= written.unpushed * 3,
-        "once in the pool what was unpushed is kept only to be read fast: {written:?} then {pushed:?}"
+        reached > 0 && pushed.cached * 4 >= reached * 3,
+        "once in the pool what the volume reads is kept only to be read fast, though what was written over may be given back: {written:?} then {pushed:?}, {reached} bytes reached"
     );
 
     engine.drop_volume(&volume).expect("drop");

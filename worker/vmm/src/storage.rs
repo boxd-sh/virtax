@@ -39,6 +39,10 @@ pub struct Lease {
 }
 
 impl Lease {
+    pub fn storage(&self) -> &Storage {
+        &self.storage
+    }
+
     pub fn socket(&self) -> &Path {
         &self.socket
     }

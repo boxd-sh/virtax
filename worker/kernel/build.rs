@@ -13,6 +13,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("cargo::rerun-if-changed={source}");
         copy(Path::new(source), &out.join(source))?;
     }
+    for stale in [
+        "host.o",
+        ".host.o.cmd",
+        "host.o.zig.bc",
+        "host.o.ll",
+        "host.o.attributed.ll",
+    ] {
+        match std::fs::remove_file(out.join(stale)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+    }
+    let started = std::time::SystemTime::now();
     let headers = headers()?;
     let clang = clang_version()?;
     let status = Command::new("make")
@@ -36,6 +49,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!(
             "building {MODULE} against {} failed: {status}",
             headers.display()
+        )
+        .into());
+    }
+    let zig = out.join("host.o");
+    let compiled = std::fs::metadata(&zig)
+        .and_then(|zig| zig.modified())
+        .map_err(|error| {
+            format!(
+                "the Zig part of {MODULE} was not compiled ({}): {error}",
+                zig.display()
+            )
+        })?;
+    if compiled < started {
+        return Err(format!(
+            "the Zig part of {MODULE} ({}) is older than this build",
+            zig.display()
         )
         .into());
     }

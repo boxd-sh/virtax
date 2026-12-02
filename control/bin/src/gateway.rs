@@ -113,7 +113,8 @@ impl Service for Api {
         let request = request.into_inner();
         self.state()
             .gateways
-            .into_iter()
+            .iter()
+            .cloned()
             .filter_map(|kept| kept.gateway)
             .find(|gateway| gateway.id == request.gateway)
             .map(Response::new)
@@ -130,7 +131,8 @@ impl Service for Api {
             gateways: self
                 .state()
                 .gateways
-                .into_iter()
+                .iter()
+                .cloned()
                 .filter_map(|kept| kept.gateway)
                 .filter(|gateway| {
                     request

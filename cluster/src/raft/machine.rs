@@ -26,6 +26,18 @@ pub struct Shared {
 }
 
 impl Shared {
+    /// A shared state that holds `state` as agreed, for tests that read it.
+    #[cfg(test)]
+    pub(crate) fn holding(state: State) -> Self {
+        Self {
+            current: watch::Sender::new(Current {
+                at: Position(1),
+                state: Arc::new(state),
+            }),
+            agreed: broadcast::Sender::new(16),
+        }
+    }
+
     pub fn current(&self) -> Current {
         self.current.borrow().clone()
     }

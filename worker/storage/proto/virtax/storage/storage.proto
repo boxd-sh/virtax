@@ -176,6 +176,7 @@ message Told {
     TellSizes sizes = 12;
     TellDisk disk = 13;
     TellWaiting waiting = 14;
+    TellSaving saving = 15;
   }
 }
 
@@ -184,6 +185,14 @@ message Told {
 // time the set changes.
 message TellWaiting {
   repeated string volumes = 1;
+}
+
+// How far a save of a layer of memory has come: `saved` of its `of` bytes are
+// in the pool.
+message TellSaving {
+  string layer = 1;
+  uint64 saved = 2;
+  uint64 of = 3;
 }
 
 // Segments of a live layer's log that nothing reads any more: the worker

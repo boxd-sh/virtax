@@ -105,6 +105,32 @@ pub struct Written {
     pub runs: u64,
     pub capacity: u64,
     pub count: u64,
+    pub from: u64,
+    pub next: u64,
+    pub failure: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+pub struct Read {
+    pub region: Name,
+    pub from: u64,
+    pub size: u64,
+    pub buffer: u64,
+    pub zeros: u64,
+    pub capacity: u64,
+    pub count: u64,
+    pub failure: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+pub struct Write {
+    pub region: Name,
+    pub from: u64,
+    pub size: u64,
+    pub buffer: u64,
+    pub written: u64,
     pub failure: u32,
     pub reserved: u32,
 }
@@ -203,6 +229,8 @@ nix::ioctl_readwrite!(forget, b'x', 10, Forget);
 nix::ioctl_readwrite!(put_away, b'x', 11, PutAway);
 nix::ioctl_readwrite!(held, b'x', 12, Held);
 nix::ioctl_readwrite!(merge, b'x', 13, Merge);
+nix::ioctl_readwrite!(read, b'x', 14, Read);
+nix::ioctl_readwrite!(write, b'x', 15, Write);
 nix::ioctl_readwrite!(take, b'x', 1, Take);
 nix::ioctl_readwrite!(release, b'x', 2, Release);
 nix::ioctl_readwrite!(outgoing, b'x', 1, Open);
@@ -227,6 +255,6 @@ macro_rules! plain {
 }
 
 plain!(
-    Import, Create, Export, Map, Freeze, Merge, Written, Receive, Holds, Remove, Forget, PutAway,
-    Held, Open, Runs, Take
+    Import, Create, Export, Map, Freeze, Merge, Read, Write, Written, Receive, Holds, Remove,
+    Forget, PutAway, Held, Open, Runs, Take
 );

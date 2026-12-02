@@ -12,12 +12,13 @@ zig-attributes += $(if $(CONFIG_ZERO_CALL_USED_REGS), "zero-call-used-regs"="use
 zig-attributes += $(if $(CONFIG_STACKPROTECTOR_STRONG), sspstrong "stack-protector-buffer-size"="8",$(if $(CONFIG_STACKPROTECTOR), ssp "stack-protector-buffer-size"="8"))
 
 quiet_cmd_zig = ZIG [M]  $@
-      cmd_zig = zig build-obj -target x86_64-linux-none -mcmodel=kernel -mno-red-zone -mcpu=$(zig-features) \
+      cmd_zig = rm -f $@ $@.zig.bc $@.ll $@.attributed.ll && \
+		zig build-obj -target x86_64-linux-none -mcmodel=kernel -mno-red-zone -mcpu=$(zig-features) \
 		-fno-stack-check -fno-PIC -fno-omit-frame-pointer -O ReleaseSmall -fno-emit-bin -femit-llvm-bc=$@.zig.bc $< && \
-		llvm-dis$(LLVM) $@.zig.bc -o - | \
+		llvm-dis$(LLVM) $@.zig.bc -o $@.ll && \
 		sed -e 's/^define private /define internal /' \
-		    -e '/^attributes \#[0-9]* = {.*"target-cpu"/s/ }$$/$(zig-attributes) }/' | \
-		llvm-as$(LLVM) -o $@
+		    -e '/^attributes \#[0-9]* = {.*"target-cpu"/s/ }$$/$(zig-attributes) }/' $@.ll >$@.attributed.ll && \
+		llvm-as$(LLVM) $@.attributed.ll -o $@
 
 $(obj)/host.o: $(src)/zig/host.zig $(wildcard $(src)/zig/*.zig) FORCE
 	$(call if_changed,zig)

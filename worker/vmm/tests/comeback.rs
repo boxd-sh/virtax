@@ -7,7 +7,7 @@ use virtax_machine::{
 };
 use virtax_vmm::fitting::{self, Fittings};
 use virtax_vmm::storage::Storage;
-use virtax_vmm::vm::{Backing, Beginning, Ending, Setup, Vm, memory};
+use virtax_vmm::vm::{Backing, Beginning, Ending, NotRestored, Prepared, Setup, Shape, Vm, memory};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 const UP: &str = "virtax-guest: up";
@@ -220,6 +220,37 @@ impl Try {
     }
 }
 
+impl Try {
+    async fn prepare(&self, shape: Shape) -> (Prepared, Console) {
+        let (console, out) = Console::open();
+        let (machine, fittings, backing, storage) = (
+            self.machine.clone(),
+            self.fittings.clone(),
+            self.backing.clone(),
+            self.storage.clone(),
+        );
+        let prepared = tokio::task::spawn_blocking(move || {
+            let (endings, _ended) = mpsc::unbounded_channel::<Ending>();
+            Vm::prepare(
+                Setup {
+                    machine: &machine,
+                    fittings: &fittings,
+                    memory: &backing,
+                    storage: &storage,
+                    assets: None,
+                    out,
+                    endings,
+                },
+                shape,
+            )
+        })
+        .await
+        .expect("the machine's preparing is not cancelled")
+        .expect("the machine is prepared");
+        (prepared, console)
+    }
+}
+
 async fn loaded(vm: &Vm, console: &mut Console) {
     console.wait(UP).await;
     let loaded = console
@@ -333,7 +364,7 @@ async fn a_machine_resumed_after_a_pause_has_the_host_s_clock_and_nothing_more()
     println!("\nvirtax-try: paused at {before}; resuming in {asleep:?}");
     tokio::time::sleep(asleep).await;
     let host = host_seconds();
-    vm.resume();
+    vm.resume().expect("the machine resumes");
     let after = seconds(&console.run(&vm, "date +%s", "after").await);
     println!("virtax-try: the clock was {before} before, {after} after, the host's {host}");
     assert!(
@@ -379,7 +410,7 @@ async fn a_machine_carried_on_paused_and_resumed_is_told_once_with_the_host_s_cl
     println!("\nvirtax-try: carried on paused at {before}; resuming in {asleep:?}");
     tokio::time::sleep(asleep).await;
     let host = host_seconds();
-    vm.resume();
+    vm.resume().expect("the machine resumes");
     let told_line = console.wait(TOLD).await;
     println!("\nvirtax-try: init was told: {told_line}");
     let after = seconds(&console.run(&vm, "date +%s", "after").await);
@@ -396,5 +427,99 @@ async fn a_machine_carried_on_paused_and_resumed_is_told_once_with_the_host_s_cl
         "{logged}"
     );
     assert_eq!(told(&console), 1, "init was told other than once");
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine with the guest module: needs root, KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT and VIRTAX_TRY_ASLEEP"]
+async fn a_machine_prepared_and_restored_runs_on_with_the_host_s_clock_and_is_told_as_a_resume() {
+    virtax_program::logs();
+    let asleep = Duration::from_secs(wanted("VIRTAX_TRY_ASLEEP").parse().unwrap());
+    let machine = Try::new();
+    let (vm, mut console) = machine.start(None, false).await;
+    loaded(&vm, &mut console).await;
+    let before = seconds(&console.run(&vm, "date +%s", "before").await);
+    let shape = vm.shape();
+    vm.pause();
+    let state = saved(&vm);
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+
+    let mut other = shape.clone();
+    other.reporting = !other.reporting;
+    let (wrong, _) = machine.prepare(other.clone()).await;
+    let refused = {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || wrong.restore(&state, false).err())
+            .await
+            .unwrap()
+    };
+    assert!(
+        matches!(&refused, Some(NotRestored::NotAsBuilt(prepared)) if *prepared == other),
+        "a state of a machine built otherwise is not restored"
+    );
+
+    let (prepared, mut console) = machine.prepare(shape).await;
+    println!("\nvirtax-try: prepared at {before}; restoring in {asleep:?}");
+    tokio::time::sleep(asleep).await;
+    let host = host_seconds();
+    let started = std::time::Instant::now();
+    let vm = tokio::task::spawn_blocking(move || prepared.restore(&state, false).ok())
+        .await
+        .unwrap()
+        .expect("the machine is restored");
+    let took = started.elapsed();
+    println!("virtax-try: the machine was restored in {took:?}");
+    let after = seconds(&console.run(&vm, "date +%s", "after").await);
+    println!("virtax-try: the clock was {before} before, {after} after, the host's {host}");
+    assert!(
+        after >= host && after <= host + 2,
+        "the clock is not the host's"
+    );
+    let logged = dmesg(&vm, &mut console).await;
+    assert!(logged.contains("resumed 1: clock set"), "{logged}");
+    assert!(!logged.contains("carried"), "{logged}");
+    assert_eq!(told(&console), 0, "init was told of a restore");
+    assert!(took < Duration::from_millis(50), "restoring took {took:?}");
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine with the guest module: needs root, KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT and VIRTAX_TRY_ASLEEP"]
+async fn a_throttled_machine_runs_a_share_of_the_time_and_its_clock_keeps_time() {
+    virtax_program::logs();
+    let machine = Try::new();
+    let (vm, mut console) = machine.start(None, false).await;
+    loaded(&vm, &mut console).await;
+    let busy = "i=0; end=$(( $(date +%s) + 3 )); while [ $(date +%s) -lt $end ]; do i=$((i + 1)); done; echo $i";
+    let count = |line: String| -> u64 {
+        line.split_whitespace()
+            .nth(2)
+            .and_then(|count| count.parse().ok())
+            .unwrap_or_else(|| panic!("no count in {line:?}"))
+    };
+    let free = count(console.run(&vm, busy, "free").await);
+    vm.throttle(0.25);
+    let before = host_seconds();
+    let throttled = count(console.run(&vm, busy, "throttled").await);
+    let after = host_seconds();
+    vm.throttle(1.0);
+    let again = count(console.run(&vm, busy, "again").await);
+    println!(
+        "virtax-try: busy turns in 3 s: {free} free, {throttled} at a quarter, {again} free again; the throttled run took {} s of the host's",
+        after - before
+    );
+    assert!(
+        throttled * 2 < free,
+        "a quarter share ran {throttled} turns against {free} free"
+    );
+    assert!(
+        again * 3 > free * 2,
+        "free again ran {again} turns against {free}"
+    );
+    assert!(
+        after - before <= 5,
+        "the guest's 3 seconds took {} of the host's: its clock kept time",
+        after - before
+    );
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
 }

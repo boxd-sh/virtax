@@ -335,17 +335,37 @@ fn stamped(mut change: Change) -> Change {
     change
 }
 
-fn report_kind(change: &Change) -> Option<String> {
+fn report_kind(change: &Change) -> Option<&'static str> {
+    use crate::proto::reported::Reported;
     let Some(crate::proto::change::Change::Reported(reported)) = &change.change else {
         return None;
     };
-    let shown = format!("{:?}", reported.reported);
-    let kind = shown
-        .trim_start_matches("Some(")
-        .split('(')
-        .next()
-        .unwrap_or("unknown");
-    Some(kind.to_owned())
+    Some(match reported.reported.as_ref() {
+        None => "unknown",
+        Some(Reported::Transition(_)) => "Transition",
+        Some(Reported::Granted(_)) => "Granted",
+        Some(Reported::Whole(_)) => "Whole",
+        Some(Reported::Frozen(_)) => "Frozen",
+        Some(Reported::Here(_)) => "Here",
+        Some(Reported::Gone(_)) => "Gone",
+        Some(Reported::Kept(_)) => "Kept",
+        Some(Reported::Ready(_)) => "Ready",
+        Some(Reported::Failed(_)) => "Failed",
+        Some(Reported::Resolved(_)) => "Resolved",
+        Some(Reported::Unreadable(_)) => "Unreadable",
+        Some(Reported::Moved(_)) => "Moved",
+        Some(Reported::Stayed(_)) => "Stayed",
+        Some(Reported::Empty(_)) => "Empty",
+        Some(Reported::Waiting(_)) => "Waiting",
+        Some(Reported::Taken(_)) => "Taken",
+        Some(Reported::Regions(_)) => "Regions",
+        Some(Reported::Ended(_)) => "Ended",
+        Some(Reported::DiskWaiting(_)) => "DiskWaiting",
+        Some(Reported::RoomWanted(_)) => "RoomWanted",
+        Some(Reported::RoomGiven(_)) => "RoomGiven",
+        Some(Reported::GivenBack(_)) => "GivenBack",
+        Some(Reported::Dropped(_)) => "Dropped",
+    })
 }
 
 fn not_newer(state: &crate::proto::State, change: &Change) -> bool {
@@ -360,10 +380,10 @@ fn not_newer(state: &crate::proto::State, change: &Change) -> bool {
 }
 
 pub(crate) fn changes_nothing(state: &crate::proto::State, change: &Change) -> Option<Outcome> {
-    let mut after = state.clone();
-    let outcome = crate::apply::apply(&mut after, change.clone());
-    after.reported.clone_from(&state.reported);
-    (after == *state).then_some(outcome)
+    let Some(crate::proto::change::Change::Reported(reported)) = &change.change else {
+        return None;
+    };
+    crate::apply::unchanged::by(state, reported)
 }
 
 #[cfg(test)]

@@ -47,7 +47,7 @@ fn the_same_reason_said_a_hundred_times_is_one_entry_in_the_log() {
 
 #[test]
 fn a_report_says_its_kind_and_whether_it_is_newer_than_what_was_applied() {
-    assert_eq!(report_kind(&waiting(1, "x")).as_deref(), Some("Waiting"));
+    assert_eq!(report_kind(&waiting(1, "x")), Some("Waiting"));
     let state = proto::State {
         reported: vec![proto::ReportsUpTo {
             node: String::from("worker-0"),

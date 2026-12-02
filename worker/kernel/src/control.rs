@@ -9,7 +9,7 @@ use crate::abi::{self, Plain};
 use crate::failures::{
     CreateFailure, Error, ExportFailure, ForgetFailure, FreezeFailure, LayerExists, LayerInUse,
     LayerIncomplete, MergeFailure, NoSuchLayer, NoSuchRegion, NotShared, NotTogether, RegionInUse,
-    RemoveFailure, Unencodable, unknown,
+    RemoveFailure, Unencodable, WriteFailure, unknown,
 };
 use crate::names::{MemoryLayerName, MemoryName, RegionName, decoded};
 use crate::pages::{Pages, counted, listed};
@@ -29,6 +29,15 @@ fn path(file: &HostFile) -> Result<abi::Path, Unencodable> {
 }
 
 pub struct Control(File);
+
+/// A piece of the pages written since last asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Told {
+    pub runs: Vec<Pages>,
+    /// The page to go on from when more may follow; none once the whole
+    /// region has been gone through.
+    pub next: Option<u64>,
+}
 
 impl Control {
     pub fn open() -> io::Result<Self> {
@@ -194,18 +203,47 @@ impl Control {
         })
     }
 
+    /// Every page of the region written since this was last asked, as runs;
+    /// asking marks them unwritten again. The pages are told in pieces of
+    /// at most [`Control::written_at_most`]'s runs and gathered here.
     pub fn written(
         &self,
         region: &RegionName,
         size: Bytes,
     ) -> io::Result<Result<Vec<Pages>, NoSuchRegion>> {
-        let capacity = usize::try_from(size.0.div_ceil(PAGE).div_ceil(2) + 1)
-            .map_err(|_| io::ErrorKind::InvalidInput)?;
-        let mut runs = vec![abi::Pages::default(); capacity];
+        let most = usize::try_from(size.0.div_ceil(PAGE).div_ceil(2) + 1)
+            .map_err(|_| io::ErrorKind::InvalidInput)?
+            .clamp(1, 1 << 16);
+        let mut all = Vec::new();
+        let mut from = 0;
+        loop {
+            let told = match self.written_at_most(region, from, most)? {
+                Ok(told) => told,
+                Err(missing) => return Ok(Err(missing)),
+            };
+            all.extend(told.runs);
+            match told.next {
+                Some(next) => from = next,
+                None => return Ok(Ok(all)),
+            }
+        }
+    }
+
+    /// At most `most` runs of the pages written since this was last asked,
+    /// from page `from` on, and the page to go on from when more may follow:
+    /// the rest is left for the next call, so a round can be cut in pieces.
+    pub fn written_at_most(
+        &self,
+        region: &RegionName,
+        from: u64,
+        most: usize,
+    ) -> io::Result<Result<Told, NoSuchRegion>> {
+        let mut runs = vec![abi::Pages::default(); most.max(1)];
         let mut argument = abi::Written::zeroed();
         argument.region = region.encode();
         argument.runs = runs.as_mut_ptr().addr() as u64;
-        argument.capacity = capacity as u64;
+        argument.capacity = runs.len() as u64;
+        argument.from = from;
         // SAFETY: the argument is the struct this ioctl takes and points at runs, which has room for capacity runs; both live through the call.
         unsafe { abi::written(self.0.as_raw_fd(), &mut *argument) }?;
         match argument.failure {
@@ -217,8 +255,116 @@ impl Control {
             }
             other => return Err(unknown(other)),
         }
-        runs.truncate(usize::try_from(argument.count).map_err(|_| io::ErrorKind::InvalidData)?);
-        Ok(Ok(runs.iter().map(Pages::decode).collect()))
+        let count = usize::try_from(argument.count).map_err(|_| io::ErrorKind::InvalidData)?;
+        runs.truncate(count);
+        let next = (argument.next != u64::MAX).then_some(argument.next);
+        Ok(Ok(Told {
+            runs: runs.iter().map(Pages::decode).collect(),
+            next,
+        }))
+    }
+
+    /// The pages of `pages` as the region's machine sees them at this
+    /// instant, whichever layer holds each, read without its vmm: each page
+    /// is copied to its place in `into`, which is as large as `pages`, and
+    /// the runs that are all zeros are only named, in the answer, and left
+    /// as they were in `into`. The machine may go on writing meanwhile: ask
+    /// [`Control::written`] for the pages before reading them, and a page it
+    /// writes during the read is told again next time.
+    pub fn read(
+        &self,
+        region: &RegionName,
+        pages: Pages,
+        into: &mut [u8],
+    ) -> io::Result<Result<Vec<Pages>, NoSuchRegion>> {
+        if !pages.from.0.is_multiple_of(PAGE)
+            || !pages.size.0.is_multiple_of(PAGE)
+            || into.len() as u64 != pages.size.0
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut zeros = vec![
+            abi::Pages::default();
+            usize::try_from(pages.size.0 / PAGE / 2 + 1)
+                .map_err(|_| io::ErrorKind::InvalidInput)?
+        ];
+        let mut argument = abi::Read::zeroed();
+        argument.region = region.encode();
+        argument.from = pages.from.0;
+        argument.size = pages.size.0;
+        argument.buffer = into.as_mut_ptr().addr() as u64;
+        argument.zeros = zeros.as_mut_ptr().addr() as u64;
+        argument.capacity = zeros.len() as u64;
+        // SAFETY: the argument is the struct this ioctl takes; it points at into, which has room for the pages, and at zeros, which has room for capacity runs; all live through the call.
+        unsafe { abi::read(self.0.as_raw_fd(), &mut *argument) }?;
+        match argument.failure {
+            abi::NONE => {}
+            abi::NO_SUCH_REGION => {
+                return Ok(Err(NoSuchRegion {
+                    region: region.clone(),
+                }));
+            }
+            other => return Err(unknown(other)),
+        }
+        zeros.truncate(usize::try_from(argument.count).map_err(|_| io::ErrorKind::InvalidData)?);
+        Ok(Ok(zeros.iter().map(Pages::decode).collect()))
+    }
+
+    /// Puts `bytes` into the region's own layer from `from` on, in place of
+    /// whatever it had there, and marks those pages written. Only while no
+    /// vmm runs the region's machine: while its memory is taken this is
+    /// refused. Several callers may write disjoint runs at once.
+    pub fn write(
+        &self,
+        region: &RegionName,
+        from: Bytes,
+        bytes: &[u8],
+    ) -> io::Result<Result<Bytes, WriteFailure>> {
+        if bytes.is_empty() {
+            return Ok(Ok(Bytes(0)));
+        }
+        self.laid(
+            region,
+            from,
+            bytes.len() as u64,
+            bytes.as_ptr().addr() as u64,
+        )
+    }
+
+    /// Makes the run read as zeros from now on, whatever the layers below
+    /// the region's own layer hold, as [`Control::write`] does for bytes.
+    pub fn write_zeros(
+        &self,
+        region: &RegionName,
+        pages: Pages,
+    ) -> io::Result<Result<Bytes, WriteFailure>> {
+        self.laid(region, pages.from, pages.size.0, 0)
+    }
+
+    fn laid(
+        &self,
+        region: &RegionName,
+        from: Bytes,
+        size: u64,
+        buffer: u64,
+    ) -> io::Result<Result<Bytes, WriteFailure>> {
+        if !from.0.is_multiple_of(PAGE) || !size.is_multiple_of(PAGE) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut argument = abi::Write::zeroed();
+        argument.region = region.encode();
+        argument.from = from.0;
+        argument.size = size;
+        argument.buffer = buffer;
+        // SAFETY: the argument is the struct this ioctl takes; a buffer it points at holds size bytes and lives through the call.
+        unsafe { abi::write(self.0.as_raw_fd(), &mut *argument) }?;
+        let region = region.clone();
+        Ok(match argument.failure {
+            abi::NONE => Ok(Bytes(argument.written)),
+            abi::NO_SUCH_REGION => Err(WriteFailure::NoSuchRegion(NoSuchRegion { region })),
+            abi::REGION_IN_USE => Err(WriteFailure::RegionInUse(RegionInUse { region })),
+            other => return Err(unknown(other)),
+        })
     }
 
     pub fn receive(

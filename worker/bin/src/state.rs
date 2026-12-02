@@ -890,7 +890,7 @@ impl State {
 
     /// Whether a layer is what a disk that exists already writes to: its writes
     /// wait while the pool is down to what is kept for what is new.
-    fn writes_of_an_existing_disk(&self, layer: &AnyLayer) -> bool {
+    pub fn writes_of_an_existing_disk(&self, layer: &AnyLayer) -> bool {
         let AnyLayer::Disk(name) = layer else {
             return false;
         };
