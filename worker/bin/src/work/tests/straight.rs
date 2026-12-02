@@ -294,3 +294,123 @@ async fn a_moving_machines_first_round_names_it_the_round_and_the_layer_its_page
     let _ = peer_serving.await;
     answering.abort();
 }
+
+/// A worker that refuses the first call of a round at once and keeps every
+/// other one waiting for ever, as a worker whose round 0 cannot be held does
+/// while it waits on its own lock.
+struct RefusesOne(crate::peers::Peers, Arc<std::sync::atomic::AtomicUsize>);
+
+#[tonic::async_trait]
+impl crate::proto::workers_server::Workers for RefusesOne {
+    async fn expect(
+        &self,
+        request: Request<crate::proto::ExpectRequest>,
+    ) -> Result<Response<crate::proto::ExpectAnswer>, Status> {
+        self.0.expect(request).await
+    }
+
+    async fn bring(
+        &self,
+        request: Request<crate::proto::Coming>,
+    ) -> Result<Response<crate::proto::BringAnswer>, Status> {
+        self.0.bring(request).await
+    }
+
+    async fn forget(
+        &self,
+        request: Request<crate::proto::ForgetRequest>,
+    ) -> Result<Response<crate::proto::ForgetAnswer>, Status> {
+        self.0.forget(request).await
+    }
+
+    async fn pages(
+        &self,
+        _request: Request<Streaming<crate::proto::PageChunk>>,
+    ) -> Result<Response<crate::proto::PagesHeld>, Status> {
+        if self.1.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(Status::failed_precondition(
+                "the layers of the machine's memory the pool has are not brought here",
+            ));
+        }
+        std::future::pending().await
+    }
+
+    async fn last(
+        &self,
+        request: Request<Streaming<crate::proto::LastChunk>>,
+    ) -> Result<Response<crate::proto::LastReady>, Status> {
+        self.0.last(request).await
+    }
+
+    async fn run(
+        &self,
+        request: Request<crate::proto::RunRequest>,
+    ) -> Result<Response<crate::proto::RunAnswer>, Status> {
+        self.0.run(request).await
+    }
+
+    async fn pushed(
+        &self,
+        request: Request<crate::proto::PushedRequest>,
+    ) -> Result<Response<crate::proto::PushedAnswer>, Status> {
+        self.0.pushed(request).await
+    }
+}
+
+#[tokio::test]
+async fn a_round_one_call_of_which_is_refused_ends_at_once_and_lets_the_machines_memory_go() {
+    let directory = tempfile::tempdir().unwrap();
+    let at = directory.path().join("worker-1.sock");
+    let stop = CancellationToken::new();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let (at, stop, calls) = (at.clone(), stop.clone(), calls.clone());
+        let (peers, _asked) = crate::peers::peers();
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(
+                    crate::proto::workers_server::WorkersServer::new(RefusesOne(peers, calls)),
+                ),
+                &at,
+                stop,
+            )
+            .await
+        });
+    }
+    let peer = crate::proto::workers_client::WorkersClient::with_interceptor(
+        virtax_program::telemetry::grpc::traced_channel(
+            virtax_program::unix_channel(at),
+            crate::proto::METHODS,
+            virtax_program::telemetry::grpc::always_traced,
+        ),
+        virtax_cluster::proof::NodeProof::default().carry(),
+    );
+    let memory: Arc<dyn crate::memory::PagesOut> = Arc::new(crate::memory::Zeros);
+    let units = straight::units(&[Run {
+        at: 0,
+        len: 64 << 20,
+    }]);
+    let sent = tokio::time::timeout(
+        Duration::from_secs(10),
+        straight::send_round(&peer, Arc::clone(&memory), units, "m", 0, "m.l0"),
+    )
+    .await
+    .expect("a round with a refused call ends at once, not when the others give up");
+    let error = sent.expect_err("the round is not held");
+    assert!(
+        format!("{error:#}").contains("not brought here"),
+        "it says the other worker's own words: {error:#}"
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while Arc::strong_count(&memory) > 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("nothing of the round still holds the machine's memory");
+    assert!(
+        calls.load(Ordering::SeqCst) > 1,
+        "several calls carried the round"
+    );
+    stop.cancel();
+}

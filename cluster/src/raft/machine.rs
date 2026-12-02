@@ -1,7 +1,7 @@
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use openraft::storage::RaftLogStorage;
@@ -79,6 +79,34 @@ const KEEP_AFTER_ENTRIES: usize = 500;
 /// How long a node goes on applying before it keeps its state again, at most.
 const KEEP_AFTER: Duration = Duration::from_secs(1);
 
+/// How many replaced states may wait for the dropper, at most; past that a
+/// replaced state is dropped where it is replaced.
+const DROPPING_AT_MOST: usize = 2;
+
+struct Dropper(Option<mpsc::SyncSender<Arc<State>>>);
+
+impl Dropper {
+    fn start() -> Self {
+        let (hand, replaced) = mpsc::sync_channel::<Arc<State>>(DROPPING_AT_MOST);
+        let started = std::thread::Builder::new()
+            .name(String::from("state-dropper"))
+            .spawn(move || replaced.into_iter().for_each(drop));
+        match started {
+            Ok(_) => Self(Some(hand)),
+            Err(error) => {
+                tracing::warn!(%error, "replaced states are dropped where they are replaced");
+                Self(None)
+            }
+        }
+    }
+
+    fn hand(&self, replaced: Arc<State>) {
+        if let Some(hand) = &self.0 {
+            let _ = hand.try_send(replaced);
+        }
+    }
+}
+
 pub struct Machine {
     connection: Arc<Mutex<Connection>>,
     /// The state as applied, which is kept on disk only now and then.
@@ -93,6 +121,7 @@ pub struct Machine {
     kept_at: Arc<AtomicU64>,
     /// How far the log is on disk: an entry is applied only once it is.
     flushed: watch::Receiver<u64>,
+    dropper: Dropper,
 }
 
 /// Applies one entry to `kept`: what it came to and, for a change, how it
@@ -210,6 +239,7 @@ impl Machine {
             kept_when: Instant::now(),
             kept_at,
             flushed: log.flushed(),
+            dropper: Dropper::start(),
         };
         if replayed > 0 {
             machine.keep()?;
@@ -254,10 +284,11 @@ impl Machine {
     }
 
     fn publish(&self) {
-        self.shared.current.send_replace(Current {
+        let replaced = self.shared.current.send_replace(Current {
             at: Position(self.kept.applied.as_ref().map_or(0, |id| id.index)),
             state: Arc::new(self.kept.state.clone()),
         });
+        self.dropper.hand(replaced.state);
     }
 
     fn snapshot(&self) -> SnapshotOf<Types, Vec<u8>> {
@@ -373,3 +404,6 @@ impl Drop for Machine {
 
 #[cfg(test)]
 mod replay_tests;
+
+#[cfg(test)]
+mod replaced_tests;

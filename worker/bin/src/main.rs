@@ -14,6 +14,7 @@ mod metered;
 mod names;
 mod net;
 mod peers;
+mod progress;
 mod reach;
 mod real;
 mod reported;

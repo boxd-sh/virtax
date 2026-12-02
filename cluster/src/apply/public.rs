@@ -710,10 +710,17 @@ pub(super) fn create_zone(state: &mut proto::State, change: proto::CreateZone) -
         ..Default::default()
     };
     described(&mut zone, by);
+    let id = zone.id.clone();
+    let domain = zone.domain.clone();
     state.zones.push(zone);
+    for host in &mut state.hosts {
+        if matches!(host.dns, None | Some(Dns::Owner(_))) && under(&host.hostname, &domain) {
+            host.dns = Some(Dns::Cluster(proto::host::ByCluster { zone: id.clone() }));
+        }
+    }
     refresh_name_servers(state, &[]);
-    let zone = state.zones.last().expect("the zone was just added");
-    Ok(Answer::of(zone))
+    refresh_hosts(state);
+    Ok(Answer::of(&state.zones[zone_at(state, &id)?]))
 }
 
 fn listener_names(state: &proto::State) -> Vec<String> {
@@ -775,6 +782,7 @@ pub(super) fn refresh_name_servers(state: &mut proto::State, before: &[proto::Li
 pub(super) fn zone_delegated(state: &mut proto::State, change: proto::ZoneDelegated) -> Applied {
     let at = zone_at(state, &change.zone)?;
     state.zones[at].delegated = change.delegated;
+    refresh_hosts(state);
     Ok(Answer::of(&state.zones[at]))
 }
 
@@ -1240,6 +1248,9 @@ mod either_tests;
 mod host_removed_tests;
 #[cfg(test)]
 mod ordered_tests;
+
+#[cfg(test)]
+mod zone_later_tests;
 
 pub(super) fn host_resolved(state: &mut proto::State, change: proto::HostResolved) -> Applied {
     let at = host_at(state, &change.host)?;

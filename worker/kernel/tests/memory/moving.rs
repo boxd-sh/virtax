@@ -482,3 +482,215 @@ fn a_region_is_read_without_its_vmm_at_gigabytes_a_second_while_its_machine_writ
     }
     removed(&control, vec![(region, mapping)]);
 }
+
+/// Reads `runs` of `region` through the module on `threads` threads, each
+/// taking its own runs in turn, into `image` at their places; what the module
+/// names as zeros is made zeros there.
+fn read_runs(
+    control: &Control,
+    region: &virtax_host_module::RegionName,
+    runs: &[virtax_host_module::Pages],
+    image: &mut [u8],
+    threads: usize,
+) {
+    let mut pieces: Vec<(u64, &mut [u8])> = Vec::new();
+    let mut rest = image;
+    let mut at = 0u64;
+    let mut sorted = runs.to_vec();
+    sorted.sort_by_key(|run| run.from.0);
+    for run in &sorted {
+        let (_, after) = std::mem::take(&mut rest).split_at_mut((run.from.0 - at) as usize);
+        let (here, after) = after.split_at_mut(run.size.0 as usize);
+        pieces.push((run.from.0, here));
+        rest = after;
+        at = run.from.0 + run.size.0;
+    }
+    let shares: Vec<Vec<(u64, &mut [u8])>> = {
+        let mut shares: Vec<Vec<(u64, &mut [u8])>> = (0..threads).map(|_| Vec::new()).collect();
+        for (index, piece) in pieces.into_iter().enumerate() {
+            shares[index % threads].push(piece);
+        }
+        shares
+    };
+    std::thread::scope(|scope| {
+        for share in shares {
+            scope.spawn(move || {
+                for (from, into) in share {
+                    let size = into.len() as u64;
+                    let zeros = control
+                        .read(
+                            region,
+                            virtax_host_module::Pages {
+                                from: Bytes(from),
+                                size: Bytes(size),
+                            },
+                            into,
+                        )
+                        .expect("the test machine can do this")
+                        .expect("the region is there");
+                    for zero in zeros {
+                        let start = (zero.from.0 - from) as usize;
+                        into[start..start + zero.size.0 as usize].fill(0);
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn rounds_read_through_the_module_miss_no_page_a_running_machine_writes_during_a_read() {
+    const PAGES: u64 = 64 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let (region, mapping) = mapped(&control, PAGES, &[], &format!("read-rounds-{run}"));
+    let address = mapping.address();
+    for page in (0..PAGES).filter(|page| page % 7 != 0) {
+        address.write(page, 1);
+    }
+    let whole = [virtax_host_module::Pages {
+        from: Bytes(0),
+        size: region.size,
+    }];
+    let mut image = vec![0xa5u8; (PAGES * PAGE) as usize];
+    let threads = crate::common::threads().clamp(2, 8);
+    let stop = AtomicBool::new(false);
+    let (rounds, pages_told) = std::thread::scope(|scope| {
+        let guest = scope.spawn(|| {
+            let address: &Address = &address;
+            let mut tick: u64 = 0;
+            while !stop.load(Ordering::Acquire) {
+                tick += 1;
+                let page = tick.wrapping_mul(2_654_435_761) % PAGES;
+                address.write(page, (tick % 251) as u8);
+            }
+        });
+        control
+            .written(&region.name, region.size)
+            .expect("the test machine can do this")
+            .expect("the region is there");
+        read_runs(&control, &region.name, &whole, &mut image, threads);
+        let mut rounds = 1;
+        let mut told = 0u64;
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(3) {
+            let runs = control
+                .written(&region.name, region.size)
+                .expect("the test machine can do this")
+                .expect("the region is there");
+            told += runs.iter().map(|run| run.size.0 / PAGE).sum::<u64>();
+            read_runs(&control, &region.name, &runs, &mut image, threads);
+            rounds += 1;
+        }
+        stop.store(true, Ordering::Release);
+        guest.join().expect("the guest does not panic");
+        (rounds, told)
+    });
+    let last = control
+        .written(&region.name, region.size)
+        .expect("the test machine can do this")
+        .expect("the region is there");
+    read_runs(&control, &region.name, &last, &mut image, threads);
+    let differ = (0..PAGES)
+        .filter(|&page| {
+            image[(page * PAGE) as usize..((page + 1) * PAGE) as usize] != *mapping.page(page)
+        })
+        .count();
+    assert_eq!(
+        differ, 0,
+        "after a whole read, {rounds} rounds of written pages read through the module on {threads} threads while the machine wrote, and a last one, every page reads as the machine left it"
+    );
+    println!(
+        "virtax-try: a whole read, {rounds} rounds ({pages_told} pages told) read through the module on {threads} threads while the machine wrote, and a last one: every page matches"
+    );
+    removed(&control, vec![(region, mapping)]);
+}
+
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_zero_run_the_module_names_lands_as_zeros_over_a_layer_below_that_is_not() {
+    const PAGES: u64 = 8 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let below = {
+        let (region, mapping) = mapped(&control, PAGES, &[], &format!("zeros-below-{run}"));
+        for page in 0..PAGES {
+            mapping.write(page, 0x77);
+        }
+        let frozen = crate::common::freeze(&control, &region);
+        let layer = crate::common::frozen_layer(&frozen);
+        removed(&control, vec![(frozen, mapping)]);
+        layer
+    };
+    let (source, machine) = mapped(
+        &control,
+        PAGES,
+        std::slice::from_ref(&below),
+        &format!("zeros-source-{run}"),
+    );
+    let zeroed = |page: u64| page % 4 == 1;
+    let rewritten = |page: u64| page % 4 == 2;
+    for page in 0..PAGES {
+        if zeroed(page) {
+            // SAFETY: the page lies inside the live mapping.
+            unsafe {
+                std::ptr::write_bytes(
+                    machine.address().0.add((page * PAGE) as usize),
+                    0,
+                    PAGE as usize,
+                )
+            };
+        } else if rewritten(page) {
+            machine.write(page, 0x31);
+        }
+    }
+    let (bytes, zeros) = read_all(&control, &source.name, 0, PAGES * PAGE);
+    let expected: Vec<u64> = (0..PAGES).filter(|&page| zeroed(page)).collect();
+    assert_eq!(
+        zeros, expected,
+        "the module names as zeros the pages the machine zeroed over a layer that is not, and only them"
+    );
+
+    let name = format!("zeros-destination-{run}");
+    let (destination, worker) = mapped(&control, PAGES, std::slice::from_ref(&below), &name);
+    for page in 0..PAGES {
+        let at = (page * PAGE) as usize;
+        // SAFETY: the page lies inside the live mapping of the coming machine's memory.
+        let place = unsafe { worker.address().0.add(at) };
+        if zeros.contains(&page) {
+            // SAFETY: as above, a whole page.
+            unsafe { std::ptr::write_bytes(place, 0, PAGE as usize) };
+        } else {
+            // SAFETY: as above, a whole page, from the bytes read.
+            unsafe { std::ptr::copy_nonoverlapping(bytes[at..].as_ptr(), place, PAGE as usize) };
+        }
+    }
+    drop(worker);
+    let vmm = crate::mapping::Mapping::of(
+        Memory::take(&memory(&name))
+            .expect("the test machine can do this")
+            .expect("the memory is there"),
+    );
+    for page in 0..PAGES {
+        let seen = vmm.page(page);
+        if zeroed(page) {
+            assert!(
+                seen.iter().all(|byte| *byte == 0),
+                "page {page} lands as zeros over the layer below"
+            );
+        } else {
+            assert_eq!(
+                seen,
+                machine.page(page),
+                "page {page} lands as the machine had it"
+            );
+        }
+    }
+    println!(
+        "virtax-try: {} pages named as zeros over a layer of 0x77 land as zeros on the destination; the rest as the source had them",
+        zeros.len()
+    );
+    removed(&control, vec![(destination, vmm), (source, machine)]);
+    crate::common::forgotten(&control, [&below]);
+}

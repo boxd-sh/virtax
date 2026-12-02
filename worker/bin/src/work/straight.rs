@@ -192,14 +192,20 @@ pub async fn send_round(
     let next = Arc::new(AtomicUsize::new(0));
     let data = Arc::new(AtomicU64::new(0));
     let zeros = Arc::new(AtomicU64::new(0));
-    let mut calls = Vec::new();
+    let mut calls = tokio::task::JoinSet::new();
     for _ in 0..STREAMS.min(units.len().max(1)) {
         let (sending, chunks) = tokio::sync::mpsc::channel::<crate::proto::PageChunk>(4);
         let mut peer = peer.clone();
-        let call = tokio::spawn(async move {
+        calls.spawn(async move {
             peer.pages(tokio_stream::wrappers::ReceiverStream::new(chunks))
                 .await
-                .map(tonic::Response::into_inner)
+                .map(|_| ())
+                .map_err(|status| {
+                    anyhow!(
+                        "the other worker did not hold round {round}: {}",
+                        status.message()
+                    )
+                })
         });
         let (units, next, data, zeros, memory) = (
             Arc::clone(&units),
@@ -209,7 +215,7 @@ pub async fn send_round(
             Arc::clone(&memory),
         );
         let (machine, over) = (machine.to_owned(), over.to_owned());
-        let feeding = tokio::spawn(async move {
+        calls.spawn(async move {
             let mut first = true;
             let mut buffer = vec![0u8; UNIT as usize];
             loop {
@@ -258,16 +264,13 @@ pub async fn send_round(
             }
             anyhow::Ok(())
         });
-        calls.push((feeding, call));
     }
-    for (feeding, call) in calls {
-        feeding.await??;
-        call.await?.map_err(|status| {
-            anyhow!(
-                "the other worker did not hold round {round}: {}",
-                status.message()
-            )
-        })?;
+    while let Some(done) = calls.join_next().await {
+        let done = done.map_err(anyhow::Error::from).and_then(|done| done);
+        if let Err(error) = done {
+            calls.abort_all();
+            return Err(error);
+        }
     }
     Ok(Sent {
         data: data.load(Ordering::Relaxed),

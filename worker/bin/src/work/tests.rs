@@ -118,6 +118,7 @@ impl crate::proto::workers_server::Workers for TakesPages {
     }
 }
 mod bounded;
+mod brought;
 mod calledoff;
 mod disks;
 mod forgotten;
@@ -1129,6 +1130,7 @@ struct Here {
     dropped: Vec<String>,
     grown: Vec<(String, u64)>,
     warming_slowly: BTreeSet<String>,
+    bringing_slowly: bool,
     saving_slowly: bool,
     brings: Vec<String>,
     fetches: Vec<String>,
@@ -1169,6 +1171,7 @@ impl FakeStorage {
             O::Warm(warm) => here.warming_slowly.contains(&warm.volume),
             O::Save(_) => here.saving_slowly,
             O::Drop(_) => here.dropping_slowly,
+            O::Bring(_) => here.bringing_slowly,
             _ => false,
         }
     }
@@ -4906,6 +4909,59 @@ async fn a_block_its_vmm_cannot_get_back_is_the_machines_trouble_until_it_has_it
     })
     .await
     .expect("the trouble is over once the vmm has the block again");
+    bench.stop.cancel();
+    bench.working.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_machine_carried_on_from_its_point_is_running_once_its_vmm_runs_it_though_init_does_not_answer()
+ {
+    let bench = Bench::new().await;
+    bench.create("carried", "10.64.0.7").await;
+    bench
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("carried")) {
+                m.begin = Some(begin_of("carried", &[]));
+            }
+        })
+        .unwrap();
+    want(&bench.local, phase_of("carried", Phase::Running)).await;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "carried".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    want(&bench.local, phase_of("carried", Phase::Hibernated)).await;
+
+    bench
+        .processes
+        .silent
+        .store(true, std::sync::atomic::Ordering::Release);
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "carried".into(),
+            phase: Phase::Running,
+        },
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bench.phase("carried") != Phase::Running {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a machine woken from its point is running though its init does not answer the begin told again");
+    let state = bench.local.state();
+    let carried = &state.machines[&MachineId::from("carried")];
+    assert_eq!(carried.on, Some(NodeName::from("worker-0")));
+    assert_eq!(carried.moving, None, "it is not left as moving");
+    drop(state);
+
     bench.stop.cancel();
     bench.working.await.unwrap().unwrap();
 }

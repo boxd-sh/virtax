@@ -1,6 +1,7 @@
 use super::*;
 
 mod prepared;
+mod unfrozen;
 
 /// A worker a machine is moving to, with the machine expected and its regions
 /// known: what each test of a move's last starts from.
