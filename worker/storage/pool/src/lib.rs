@@ -1,3 +1,4 @@
+mod class;
 mod command;
 mod controller;
 mod error;
@@ -26,6 +27,7 @@ use crate::command::{Finish, Op, Work};
 use crate::controller::Controller;
 use crate::volume::{KATO, Limits, Namespace, QUEUES, Shared, Zeroes};
 
+pub use crate::class::{BACKGROUND_EVERY, Class, Queues, class, in_background};
 pub use crate::error::{ConfigError, Fault, PoolError, Step};
 pub use crate::pdu::{ControllerIdentity, NamespaceIdentity, PduKind, Protocol, Status};
 

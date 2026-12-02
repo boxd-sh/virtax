@@ -264,7 +264,7 @@ impl Engine {
         let pushed = Arc::clone(layer);
         self.shared
             .spawn(format!("virtax-push-{}", layer.name), move || {
-                push(&shared, &pushed)
+                virtax_pool::in_background(|| push(&shared, &pushed));
             });
         if layer.phase() == Phase::Live {
             let shared = Arc::clone(&self.shared);

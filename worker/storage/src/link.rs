@@ -145,11 +145,18 @@ struct State {
     said: Said,
     talk: Option<Talk>,
     stopped: bool,
+    background_asks: usize,
 }
+
+/// How many asks for background work may wait for the worker's answer at
+/// once: an ask a machine waits on is sent at once, and the worker, which
+/// answers in turn, has at most this many asks of background work before it.
+pub const BACKGROUND_ASKS: usize = 2;
 
 #[derive(Default)]
 pub struct Link {
     state: Mutex<State>,
+    freed: std::sync::Condvar,
 }
 
 fn asked(question: u64, ask: crate::asked::Ask) -> crate::TalkAnswer {
@@ -249,14 +256,25 @@ impl Link {
         state.stopped = true;
         state.waiting.clear();
         state.talk = None;
+        self.freed.notify_all();
     }
 
     fn ask(&self, ask: crate::asked::Ask) -> Result<crate::answered::To, Stopped> {
+        let background = virtax_pool::class() == virtax_pool::Class::Background;
         let (answer, answered) = sync_channel(1);
         {
             let mut state = self.state();
+            while background && !state.stopped && state.background_asks >= BACKGROUND_ASKS {
+                state = self
+                    .freed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
             if state.stopped {
                 return Err(Stopped);
+            }
+            if background {
+                state.background_asks += 1;
             }
             state.next_question += 1;
             let question = state.next_question;
@@ -266,7 +284,13 @@ impl Link {
             tracing::debug!(question, kind = ?wire::asked_kind(&ask), "asking the worker");
             state.waiting.insert(question, Waiting { ask, answer });
         }
-        answered.recv().map_err(|_| Stopped)
+        let got = answered.recv().map_err(|_| Stopped);
+        if background {
+            let mut state = self.state();
+            state.background_asks = state.background_asks.saturating_sub(1);
+            self.freed.notify_all();
+        }
+        got
     }
 
     fn ask_until_read<T, E>(
