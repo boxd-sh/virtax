@@ -254,16 +254,18 @@ impl LayerStore {
             .iter()
             .map_while(|record| decode_have(record))
             .collect();
+        let local_from = self.local_from();
+        let unsure =
+            (local_from != 0 && local_from != u64::MAX).then(|| self.ordinal(local_from - 1));
         let (kept, gone): (Vec<u64>, Vec<u64>) = chunks.into_iter().partition(|chunk| {
-            self.dir
-                .join(self.ordinal(chunk * self.chunk).to_string())
-                .exists()
+            let ordinal = self.ordinal(chunk * self.chunk);
+            Some(ordinal) != unsure && self.dir.join(ordinal.to_string()).exists()
         });
         for chunk in &kept {
             self.mark(*chunk);
         }
         if !gone.is_empty() {
-            tracing::warn!(layer = self.name, chunks = ?gone, "chunks recorded kept on this worker's disk are not there; they are read from the pool again");
+            tracing::warn!(layer = self.name, chunks = ?gone, "chunks recorded kept on this worker's disk are not there, or lie in the last segment of the log before this copy began, which its writer may have written on since; they are read from the pool again");
             let temporary = self.dir.join("have.new");
             let records: Vec<u8> = kept.iter().flat_map(|chunk| encode_have(*chunk)).collect();
             fs::write(&temporary, records)
@@ -395,6 +397,14 @@ impl LayerStore {
     /// How many segments of the log the pool holds for this layer.
     pub fn places_held(&self) -> u64 {
         self.places.read().map_or(0, |places| places.len() as u64)
+    }
+
+    /// How many of the log's segments `first` to `last` have a place in the
+    /// pool.
+    pub fn placed_between(&self, first: u32, last: u32) -> u64 {
+        self.places
+            .read()
+            .map_or(0, |places| places.range(first..=last).count() as u64)
     }
 
     pub fn set_place(&self, ordinal: u32, place: PoolPlace) {

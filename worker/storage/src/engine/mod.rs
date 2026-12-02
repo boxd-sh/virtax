@@ -29,7 +29,7 @@ pub use cluster::{
 pub use disk::{Chunks, Disk};
 pub use engine::{Engine, InUse, Refused};
 pub use import::Imported;
-pub use layer::LogStats;
+pub use layer::{LOG_BOUND_PERCENT, LogStats};
 pub use place::{Readability, readability};
 pub use pool::{FilePool, PoolFailure, PoolIo, ReadDone, WriteDone};
 pub use virtax_host_module::Pages;

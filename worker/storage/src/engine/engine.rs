@@ -11,7 +11,9 @@ use super::cluster::{
 use super::disk::{Chain, Disk};
 use super::extents::ExtentMap;
 use super::format::{BLOCK, BLOCK_U64, LayerState, MapHeader, Pushed, decode_extents, tag};
-use super::layer::{Layer, Log, LogStats, Phase, keep_clean, newest_checkpoint, push, replay};
+use super::layer::{
+    Layer, Log, LogStats, Phase, keep_clean, newest_checkpoint, push, referenced, replay,
+};
 use super::place::{Found, Stream};
 use super::shared::Shared;
 use super::store::{LayerStore, Opening, StoreError, escaped, unescaped};
@@ -382,7 +384,8 @@ impl Engine {
             return Ok(layer);
         }
         let any = AnyLayer::Disk(name.clone());
-        let found = self.shared.pools.find(&any, segments)?;
+        let found = self.shared.pools.find_all(&any, segments)?;
+        self.give_back_strays(name, &found);
         let end = found
             .log
             .keys()
@@ -394,6 +397,7 @@ impl Engine {
             self.remember(&layer);
             return Ok(layer);
         }
+        found.refuse_overwritten(&any)?;
         let mine = self.holds_all(&found);
         if self.set_aside_unless_fits(name, &found, true)? {
             let layer = self.recovered(name, &found, Phase::Sealed)?;
@@ -408,6 +412,22 @@ impl Engine {
             return Ok(layer);
         }
         Err(EngineError::NotWhole(any))
+    }
+
+    /// Gives back the places the cluster holds by this worker for layer
+    /// `name` that hold no header of it: grants whose header was never
+    /// written, before a crash or because the write failed. Were they kept,
+    /// sealing the layer would seal them for it, and a reader would find a
+    /// place sealed for the layer that holds another.
+    fn give_back_strays(&self, name: &LayerName, found: &Found) {
+        if found.strays.is_empty() {
+            return;
+        }
+        tracing::warn!(layer = %name, places = ?found.strays, "places granted to the layer hold no header of it; they are given back");
+        self.shared.tell(Told::GivenBack {
+            layer: name.clone(),
+            segments: found.strays.clone(),
+        });
     }
 
     fn whole_layer(
@@ -443,6 +463,17 @@ impl Engine {
             }
             Err(error) => return Err(error),
         };
+        if !found.overwritten.is_empty() {
+            let missing: Vec<u32> = referenced(&extents, self.shared.segment)
+                .into_iter()
+                .filter(|ordinal| !found.log.contains_key(ordinal))
+                .collect();
+            if !missing.is_empty() {
+                tracing::error!(layer = %name, overwritten = ?found.overwritten, ?missing, "a place sealed for the layer holds another layer, and the layer's map needs segments it does not find");
+                found.refuse_overwritten(&AnyLayer::Disk(name.clone()))?;
+            }
+            tracing::error!(layer = %name, overwritten = ?found.overwritten, "places sealed for the layer hold another layer; the layer's map reaches none of them, so they are passed over");
+        }
         self.set_aside_unless_fits(name, found, false)?;
         let store = LayerStore::open(
             &self.shared.layers_root,
@@ -507,11 +538,18 @@ impl Engine {
             ends.insert(store.ordinal(own), end);
             end = pooled;
         }
+        let segment = self.shared.segment;
+        if phase == Phase::Live && end % segment > BLOCK_U64 {
+            let last = store.ordinal(end - 1);
+            ends.insert(last, end);
+            end = (u64::from(last) + 1) * segment + BLOCK_U64;
+        }
         let pushed = fs::read(store.dir().join("pushed"))
             .ok()
             .and_then(|record| Pushed::decode(&record).ok())
             .filter(|marker| marker.tag == layer_tag)
             .map_or(pooled, |marker| marker.through.max(pooled))
+            .max(replayed.from)
             .min(end);
         tracing::info!(layer = %name, end, batches = replayed.seq, from = replayed.from, pushed, "a layer's log was read back from this worker's disk");
         let log = Log {
@@ -556,7 +594,7 @@ impl Engine {
             self.shared.segment,
             tag(name.as_str()),
         )
-        .filter(|checkpoint| checkpoint.at < end);
+        .filter(|checkpoint| checkpoint.at <= end + BLOCK_U64);
         let replayed = replay(&store, tag(name.as_str()), newest.as_ref())?;
         tracing::info!(layer = %name, end = replayed.end, batches = replayed.seq, from = replayed.from, "a layer's log was read back from the pool");
         let from = replayed.from;
@@ -564,7 +602,7 @@ impl Engine {
         let (log_end, pushed) = match phase {
             Phase::Live if end > 0 => {
                 let last = u32::try_from(end / self.shared.segment - 1).unwrap_or(u32::MAX);
-                ends.insert(last, replayed.end);
+                ends.insert(last, replayed.end.min(end));
                 (end + BLOCK_U64, end + BLOCK_U64)
             }
             Phase::Live | Phase::Sealing | Phase::Sealed | Phase::Whole => {
@@ -597,6 +635,7 @@ impl Engine {
         }
         let any = AnyLayer::Disk(name.clone());
         let found = self.shared.pools.find(&any, segments)?;
+        self.give_back_strays(name, &found);
         if let Some(by) = found.map_writers.values().next() {
             tracing::error!(layer = %name, by, "a layer the volume's record has live is whole in the pool; it is not opened");
             return Err(EngineError::FrozenInPool {

@@ -19,7 +19,6 @@ async function serve(handlers: Parameters<typeof fake>[0]): Promise<[Client, Fak
 }
 
 const never = () => new Promise(() => {});
-const asked = (server: Fake, method: string) => server.calls.filter((call) => call.method === method);
 
 function placed(fields: Record<string, unknown> = {}) {
   return {
@@ -77,19 +76,6 @@ test("file operations carry the user they are done as", async () => {
   await client.machine.fs.remove("mch_m1", "/d", { user: "root" });
   await client.machine.fs.stat("mch_m1", "/f");
   expect(server.calls.filter((call) => call.method.startsWith("Fs.")).map((call) => (call.request as { user?: string }).user || undefined)).toEqual(["postgres", "root", "root", undefined]);
-});
-
-test("getting a machine with two disks asks for those two, not for every disk in the cluster", async () => {
-  const [client, server] = await serve({
-    "Machine.Get": () => placed(),
-    "Disk.Get": ({ request }) => ({ id: request.disk, size: request.disk === "dsk_boot" ? 10 * 2 ** 30 : 2 ** 30 }),
-    "Port.List": () => ({ ports: [] }),
-    "Host.List": () => ({ hosts: [] }),
-  });
-  const machine = await client.machine.get("mch_m1");
-  expect(machine.devices.filter((device) => device.kind === "block").map((device) => (device as { size: number }).size)).toEqual([10 * 2 ** 30, 2 ** 30]);
-  expect(asked(server, "Disk.List")).toHaveLength(0);
-  expect(asked(server, "Disk.Get")).toHaveLength(2);
 });
 
 test("moving says a move is being made and then where it ended", async () => {

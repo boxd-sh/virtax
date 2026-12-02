@@ -13,6 +13,8 @@ pub const PATIENCE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Unreachable {
+    #[error("the host points at nothing: its machine was removed")]
+    Nothing,
     #[error("machine {0} is not in the state")]
     Unknown(MachineId),
     #[error("machine {machine} is {phase:?}")]
@@ -49,7 +51,8 @@ impl Preface {
     }
 }
 
-pub fn reach(view: &View, to: &HostTarget) -> Result<SocketAddr, Unreachable> {
+pub fn reach(view: &View, to: Option<&HostTarget>) -> Result<SocketAddr, Unreachable> {
+    let to = to.ok_or(Unreachable::Nothing)?;
     let machine = view
         .machine(&to.machine)
         .ok_or_else(|| Unreachable::Unknown(to.machine.clone()))?;

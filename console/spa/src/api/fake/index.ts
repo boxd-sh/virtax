@@ -11,6 +11,7 @@ import { enliven } from "./life";
 import { machineArea } from "./machine";
 import { hostArea, zoneArea } from "./names";
 import { networkArea } from "./network";
+import { many, night } from "./night";
 import { pointArea } from "./point";
 import { registryCredentialArea } from "./registry";
 import { secretArea } from "./secret";
@@ -22,6 +23,7 @@ export type { Face } from "./answer";
 export function fakeApi(face: () => Face): Api {
   const rows = seedRows();
   enliven(rows);
+  if (many() > 0) night(rows, many());
   const ctx: Ctx = { face, rows, empty: seedEmpty() };
   return {
     cluster: clusterArea(ctx),

@@ -235,6 +235,7 @@ fn evict(layer: *Layer, index: u64) bool {
     for (regions[0..count]) |region| kernel.lock.holdBucket(region.table, bucket);
     defer for (regions[0..count]) |region| kernel.lock.releaseBucket(region.table, bucket);
     const page = kernel.store.get(layer.store, index) orelse return false;
+    if (page == kernel.page.zero()) return false;
     if (layer.origin == .file) {
         for (regions[0..count]) |region| region.zap(index, 1);
         return kernel.store.drop(layer.store, index, page);

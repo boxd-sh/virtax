@@ -103,7 +103,7 @@ npm install @virtax/sdk
 ## 4. Automated releases (GitHub Actions)
 
 `.github/workflows/release.yml` runs on demand via `workflow_dispatch` (publishing to GCS when run on `main`):
-- Builds Linux `x86_64` server, guest, and CLI artifacts on `ubuntu-24.04` (targeting `linux-headers-generic` for `virtax_host.ko`).
+- Builds Linux `x86_64` server, guest, and CLI artifacts on `ubuntu-24.04` (building `virtax_host.ko` once for each kernel headers package in `release/kernels`).
 - Builds macOS `arm64` `vx` and `virtax-install` binaries on `macos-15`.
 - Authenticates to GCP via Workload Identity Federation (`virtax-release@boxd-prod-491613.iam.gserviceaccount.com`) and publishes to `gs://virtax-releases`.
 

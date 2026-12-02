@@ -1,0 +1,171 @@
+use std::fmt;
+use std::str::FromStr;
+
+use virtax_client::Services;
+
+use crate::Error;
+
+pub use virtax_client::{Api, InvalidApi};
+
+/// An API key's secret, which proves a program to the control API. Its [`Debug`] never shows it.
+#[derive(Clone)]
+pub struct ApiKey(virtax_client::Proof);
+
+/// A signed-in person's session token, which proves them to the control API. Its [`Debug`] never shows it.
+#[derive(Clone)]
+pub struct SessionToken(virtax_client::Proof);
+
+/// A secret that is not one or more visible ASCII characters, so it cannot be an API key's secret or a session
+/// token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotASecret;
+
+impl fmt::Display for NotASecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "an API key's secret or a session token is one or more visible ASCII characters",
+        )
+    }
+}
+
+impl std::error::Error for NotASecret {}
+
+impl FromStr for ApiKey {
+    type Err = NotASecret;
+
+    fn from_str(secret: &str) -> Result<Self, Self::Err> {
+        secret.parse().map(Self).map_err(|_| NotASecret)
+    }
+}
+
+impl FromStr for SessionToken {
+    type Err = NotASecret;
+
+    fn from_str(token: &str) -> Result<Self, Self::Err> {
+        token.parse().map(Self).map_err(|_| NotASecret)
+    }
+}
+
+impl fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ApiKey(…)")
+    }
+}
+
+impl fmt::Debug for SessionToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SessionToken(…)")
+    }
+}
+
+/// What proves the caller to the control API: an API key's secret, or a signed-in person's session token. Every
+/// call a [`Client`] makes carries it.
+#[derive(Clone, Debug)]
+pub enum Proof {
+    /// An API key's secret, as a program is given.
+    ApiKey(ApiKey),
+    /// A signed-in person's session token.
+    Session(SessionToken),
+}
+
+impl From<ApiKey> for Proof {
+    fn from(key: ApiKey) -> Self {
+        Self::ApiKey(key)
+    }
+}
+
+impl From<SessionToken> for Proof {
+    fn from(token: SessionToken) -> Self {
+        Self::Session(token)
+    }
+}
+
+impl Proof {
+    fn carried(self) -> virtax_client::Proof {
+        match self {
+            Self::ApiKey(ApiKey(proof)) | Self::Session(SessionToken(proof)) => proof,
+        }
+    }
+}
+
+/// A connection to a cluster's control API. Cloning it is cheap, and every clone shares the one connection.
+///
+/// ```no_run
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// use virtax::{Api, ApiKey, Client};
+///
+/// let api: Api = "https://api.virtax.example".parse()?;
+/// let key: ApiKey = std::env::var("VIRTAX_API_KEY")?.parse()?;
+/// let client = Client::connect(&api, key).await?;
+/// for machine in client.machines().list().await? {
+///     println!("{} {} {}", machine.id, machine.name, machine.phase);
+/// }
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone, Debug)]
+pub struct Client {
+    pub(crate) services: Services,
+}
+
+impl Client {
+    /// Connects to the control API.
+    ///
+    /// `api` is the cluster's own API name or one of its control nodes' addresses, such as `api.virtax.example`
+    /// or `10.20.63.10`, whose control nodes are followed to the leader; or `https://` and the name the outside
+    /// reaches it by, used as one endpoint over TLS.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Transport`] when the API's name is not in DNS or TLS to it cannot be set up. Nothing is sent yet:
+    /// a wrong key shows on the first call, as [`Forbidden`](crate::Forbidden).
+    pub async fn connect(api: &Api, proof: impl Into<Proof>) -> Result<Self, Error> {
+        let services = api.reach(Some(proof.into().carried())).await?;
+        Ok(Self { services })
+    }
+
+    /// Connects without proving anyone, for signing a person in: the control API answers nothing else from it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Transport`] when the API's name is not in DNS or TLS to it cannot be set up.
+    pub async fn signing_in(api: &Api) -> Result<Self, Error> {
+        let services = api.reach(None).await?;
+        Ok(Self { services })
+    }
+
+    /// Connects to an API reached over TLS whose certificate is signed by this authority, given in PEM, rather
+    /// than by one any program trusts.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Transport`] when the API's name is not in DNS or TLS to it cannot be set up.
+    #[cfg(feature = "tool")]
+    pub async fn trusting(
+        api: &virtax_client::OutsideApi,
+        port: u16,
+        authority: &[u8],
+        proof: Option<Proof>,
+    ) -> Result<Self, Error> {
+        let services =
+            virtax_client::reach_outside_trusting(api, port, authority, proof.map(Proof::carried))
+                .await?;
+        Ok(Self { services })
+    }
+
+    /// The connection's raw services, for vx's commands that do not stand on the SDK yet; it goes when they all do.
+    #[cfg(feature = "tool")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn services(&self) -> &Services {
+        &self.services
+    }
+
+    /// Whether calls are waiting just now, for a new leader or for the API to answer at all: for a tool that tells
+    /// a person why it is slow.
+    #[cfg(feature = "tool")]
+    #[must_use]
+    pub fn waiting(&self) -> tokio::sync::watch::Receiver<virtax_client::Waiting> {
+        self.services.waiting()
+    }
+}

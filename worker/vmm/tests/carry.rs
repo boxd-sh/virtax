@@ -380,7 +380,7 @@ async fn a_machine_saved_while_paused_carries_on_from_its_state() {
     let saving = saved.elapsed();
     let bytes = virtax_vmm::saved::encode(&state);
     let resumed = Instant::now();
-    vm.resume();
+    vm.resume().expect("the machine resumes");
     let resuming = resumed.elapsed();
     println!(
         "\nvirtax-try: pause {pausing:?}, save {saving:?} ({} bytes), resume {resuming:?}: {:?} in all",

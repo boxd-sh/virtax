@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 use virtax_machine::Bytes;
 use virtax_storage::engine::{
     AnyLayer, Asking, Chain, Cluster, Disk, DiskError, Engine, EngineConfig, EngineError, FilePool,
-    InUse, LayerName, LocalLayer, MemoryLayerName, NoSuchLayer, NoSuchPoint, NoSuchVolume,
-    NodeName, PageSink, PageSource, Pages, PointId, PoolFailure, PoolFull, PoolIo, PoolName,
-    ReadDone, Readability, Refused, Segment, Told, Use, Volume, VolumeName, WriteDone, readability,
+    InUse, LOG_BOUND_PERCENT, LayerName, LocalLayer, MemoryLayerName, NoSuchLayer, NoSuchPoint,
+    NoSuchVolume, NodeName, PageSink, PageSource, Pages, PointId, PoolFailure, PoolFull, PoolIo,
+    PoolName, ReadDone, Readability, Refused, Segment, Told, Use, Volume, VolumeName, WriteDone,
+    readability,
 };
 
 const MIB: u64 = 1 << 20;
@@ -998,7 +999,7 @@ fn a_region_written_over_and_over_keeps_the_log_near_what_its_map_reaches() {
     assert!(!found.given_back.is_empty(), "{found:?}");
     let in_the_pool = held(&place.record, "v-0") as u64 * 4 * MIB;
     assert!(
-        in_the_pool <= reached + reached / 4 + 12 * 4 * MIB,
+        in_the_pool <= reached / 100 * LOG_BOUND_PERCENT + 12 * 4 * MIB,
         "the pool holds {in_the_pool} bytes of the log for {reached} a read reaches; {found:?}"
     );
     assert!(
@@ -1051,7 +1052,7 @@ fn a_region_written_over_and_over_keeps_the_log_near_what_its_map_reaches() {
 }
 
 #[test]
-fn a_full_disk_written_over_at_random_keeps_its_log_within_a_quarter_over_what_it_holds() {
+fn a_full_disk_written_over_at_random_keeps_its_log_within_its_bound_over_what_it_holds() {
     let place = Place::new(1024 * MIB, 4 * MIB, 2 * MIB);
     let size = 64 * MIB;
     place
@@ -1079,7 +1080,7 @@ fn a_full_disk_written_over_at_random_keeps_its_log_within_a_quarter_over_what_i
             most = most.max(in_the_pool);
             let holding = found.live.len() as u64 * 4 * MIB;
             assert!(
-                holding <= reached + reached / 4 + 5 * 4 * MIB,
+                holding <= reached / 100 * LOG_BOUND_PERCENT + 5 * 4 * MIB,
                 "after {round} writes the log's segments that a read reaches come to {} MiB for {} MiB it reaches",
                 holding / MIB,
                 reached / MIB
@@ -1101,11 +1102,11 @@ fn a_full_disk_written_over_at_random_keeps_its_log_within_a_quarter_over_what_i
 
 /// The most the pool holds of a live layer's log whose map reaches `reached`
 /// bytes, as the engine bounds it: segments holding what a read reaches, at
-/// most a quarter over it and 4 more; dead ones waiting out two checkpoints of
+/// most its bound over it and 4 more; dead ones waiting out two checkpoints of
 /// at least 4 segments each before they are given back; two checkpoints of a
 /// segment each; the segment being written and the one being pushed.
 fn most_a_log_holds(reached: u64, segment: u64) -> u64 {
-    reached + reached / 4 + (4 + 2 * 4 + 2 + 2) * segment
+    reached / 100 * LOG_BOUND_PERCENT + (4 + 2 * 4 + 2 + 2) * segment
 }
 
 #[test]
@@ -2977,8 +2978,7 @@ fn a_worker_s_disk_counts_what_is_not_in_the_pool_yet_and_what_is_kept_only_to_b
     );
 
     record.free("pool-a", 0, 512 * MIB, 4 * MIB);
-    settle(&engine);
-    let pushed = engine.disk_usage();
+    let pushed = usage_once_pushed(&engine);
     assert_eq!(pushed.unpushed, 0, "{pushed:?}");
     let reached: u64 = stats(&engine, "v-0").live.values().sum();
     assert!(
@@ -2993,6 +2993,20 @@ fn a_worker_s_disk_counts_what_is_not_in_the_pool_yet_and_what_is_kept_only_to_b
         gone.cached + 4 * MIB <= pushed.cached,
         "a volume given up leaves nothing to keep: {pushed:?} then {gone:?}"
     );
+}
+
+/// The engine's use of its disk once nothing waits to be pushed. The cleaner
+/// may append what it moves right after the engine settled, so a reading
+/// that finds some of that unpushed is taken again after settling again.
+fn usage_once_pushed(engine: &Engine) -> virtax_storage::engine::DiskUsage {
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        settle(engine);
+        let usage = engine.disk_usage();
+        if usage.unpushed == 0 || Instant::now() >= until {
+            return usage;
+        }
+    }
 }
 
 fn on_disk(path: &std::path::Path) -> u64 {
@@ -3218,6 +3232,12 @@ mod stress;
 #[path = "engine/priority.rs"]
 mod priority;
 
+#[path = "engine/grouped.rs"]
+mod grouped;
+
+#[path = "engine/starved.rs"]
+mod starved;
+
 struct LosingGivenBack {
     inner: Arc<View>,
     losing: Arc<AtomicBool>,
@@ -3321,7 +3341,7 @@ fn a_segment_given_back_whose_tell_was_lost_is_given_back_again_after_a_restart(
     let reached: u64 = found.live.values().sum();
     let in_the_pool = held(&place.record, "v-0") as u64 * 4 * MIB;
     assert!(
-        in_the_pool <= reached + reached / 4 + 16 * 4 * MIB,
+        in_the_pool <= reached / 100 * LOG_BOUND_PERCENT + 16 * 4 * MIB,
         "the pool holds {} MiB of the log after the restart (it held {} MiB before) for {} MiB the map reaches",
         in_the_pool / MIB,
         held_before as u64 * 4,
@@ -3568,4 +3588,467 @@ fn a_volume_whose_frozen_tell_was_lost_warms_again_on_the_worker_that_froze_it_a
     disk.flush().expect("a flush");
     settle(&again);
     model.check(&disk);
+}
+
+struct HeaderCrash {
+    pool: Arc<FilePool>,
+    segment: u64,
+    armed: Arc<AtomicBool>,
+    crashed: Arc<AtomicBool>,
+}
+
+impl PoolIo for HeaderCrash {
+    fn size(&self) -> u64 {
+        self.pool.size()
+    }
+
+    fn block(&self) -> u32 {
+        self.pool.block()
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        self.pool.read(at, into)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        if at.is_multiple_of(self.segment) && self.armed.swap(false, Ordering::AcqRel) {
+            self.crashed.store(true, Ordering::Release);
+        }
+        match self.crashed.load(Ordering::Acquire) {
+            true => Err(PoolFailure("the worker crashed".to_owned())),
+            false => self.pool.write(at, data),
+        }
+    }
+
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        self.pool.write_zeroes(at, len)
+    }
+
+    fn flush(&self) -> Result<(), PoolFailure> {
+        match self.crashed.load(Ordering::Acquire) {
+            true => Err(PoolFailure("the worker crashed".to_owned())),
+            false => self.pool.flush(),
+        }
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        self.pool.read_then(at, len, done);
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        match self.crashed.load(Ordering::Acquire) {
+            true => done(Err(PoolFailure("the worker crashed".to_owned()))),
+            false => self.pool.write_then(at, data, done),
+        }
+    }
+}
+
+struct SilentAfterCrash {
+    inner: Arc<View>,
+    crashed: Arc<AtomicBool>,
+}
+
+impl Cluster for SilentAfterCrash {
+    fn volume(&self, volume: &VolumeName) -> Result<(Volume, Vec<Segment>), Asking<NoSuchVolume>> {
+        self.inner.volume(volume)
+    }
+
+    fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
+        self.inner.segment(layer)
+    }
+
+    fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {
+        self.inner.layer(layer)
+    }
+
+    fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
+        self.inner.state(point)
+    }
+
+    fn tell(&self, told: Told) {
+        if !self.crashed.load(Ordering::Acquire) {
+            self.inner.tell(told);
+        }
+    }
+}
+
+#[test]
+fn a_place_granted_to_a_layer_whose_header_was_never_written_is_given_back_and_never_sealed_for_it()
+{
+    let place = Place::small();
+    let size = 16 * MIB;
+    let image = place.dir.path().join("old.img");
+    std::fs::write(&image, pattern(5, (96 * MIB) as usize)).expect("an image");
+    place
+        .worker("worker-9")
+        .import(&LayerName::from("old"), &image)
+        .expect("an old layer fills places with its headers");
+    {
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            segment.usage = Use::Free;
+        }
+    }
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let armed = Arc::new(AtomicBool::new(false));
+    let crashed = Arc::new(AtomicBool::new(false));
+    let engine_on = |node: &str| {
+        Engine::new(EngineConfig {
+            node: NodeName::from(node),
+            local: place.dir.path().join(node),
+            pools: HashMap::from([(
+                PoolName::from("pool-a"),
+                Arc::new(HeaderCrash {
+                    pool: Arc::clone(&place.pool),
+                    segment: place.segment,
+                    armed: Arc::clone(&armed),
+                    crashed: Arc::clone(&crashed),
+                }) as Arc<dyn PoolIo>,
+            )]),
+            chunk: place.chunk,
+            segment: place.segment,
+            cluster: Arc::new(SilentAfterCrash {
+                inner: place.record.view(node),
+                crashed: Arc::clone(&crashed),
+            }),
+            pieces: virtax_storage::engine::PIECES,
+        })
+        .expect("an engine")
+    };
+    let mut model = Model::new(size);
+    {
+        let engine = engine_on("worker-0");
+        let disk = engine.warm(&volume).expect("warm");
+        scribble(&mut model, &disk, 15, 100);
+        disk.flush().expect("a flush");
+        settle(&engine);
+        armed.store(true, Ordering::Release);
+        scribble(&mut model, &disk, 16, 100);
+        disk.flush().expect("a flush");
+        let started = Instant::now();
+        while !crashed.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            crashed.load(Ordering::Acquire),
+            "a header write met the crash"
+        );
+        drop(disk);
+        engine.stop();
+    }
+    crashed.store(false, Ordering::Release);
+    let engine = engine_on("worker-0");
+    let disk = engine.warm(&volume).expect("warm after the crash");
+    model.check(&disk);
+    let at_freeze = Model {
+        bytes: model.bytes.clone(),
+    };
+    engine
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("freeze");
+    settle(&engine);
+    assert!(place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))));
+    place
+        .record
+        .put("copy", size, &["v-0"], Some("copy-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    at_freeze.check(
+        &other
+            .warm(&VolumeName::from("copy"))
+            .expect("the frozen layer reads on another worker"),
+    );
+}
+
+fn old_headers_everywhere(place: &Place) {
+    let image = place.dir.path().join("old.img");
+    std::fs::write(&image, pattern(5, (96 * MIB) as usize)).expect("an image");
+    place
+        .worker("worker-9")
+        .import(&LayerName::from("old"), &image)
+        .expect("an old layer fills places with its headers");
+    let mut state = place.record.state.lock().expect("record");
+    for segment in &mut state.segments {
+        segment.usage = Use::Free;
+    }
+}
+
+fn crashing_engine(
+    place: &Place,
+    node: &str,
+    armed: &Arc<AtomicBool>,
+    crashed: &Arc<AtomicBool>,
+) -> Arc<Engine> {
+    Engine::new(EngineConfig {
+        node: NodeName::from(node),
+        local: place.dir.path().join(node),
+        pools: HashMap::from([(
+            PoolName::from("pool-a"),
+            Arc::new(HeaderCrash {
+                pool: Arc::clone(&place.pool),
+                segment: place.segment,
+                armed: Arc::clone(armed),
+                crashed: Arc::clone(crashed),
+            }) as Arc<dyn PoolIo>,
+        )]),
+        chunk: place.chunk,
+        segment: place.segment,
+        cluster: Arc::new(SilentAfterCrash {
+            inner: place.record.view(node),
+            crashed: Arc::clone(crashed),
+        }),
+        pieces: virtax_storage::engine::PIECES,
+    })
+    .expect("an engine")
+}
+
+fn held_unsealed(place: &Place, layer: &AnyLayer) -> usize {
+    let state = place.record.state.lock().expect("record");
+    state
+        .segments
+        .iter()
+        .filter(|segment| matches!(&segment.usage, Use::Held { layer: held, .. } if held == layer))
+        .count()
+}
+
+#[test]
+fn a_layer_of_memory_whose_save_crashed_at_a_header_writes_the_place_as_its_own_and_wakes_elsewhere()
+ {
+    let place = Place::small();
+    old_headers_everywhere(&place);
+    let size = 40 * MIB;
+    let memory = pattern(57, size as usize);
+    let pages = vec![Pages {
+        from: Bytes(0),
+        size: Bytes(size),
+    }];
+    let layer = MemoryLayerName::try_from("point-crash").expect("a name");
+    let any = AnyLayer::Memory(layer.clone());
+    let armed = Arc::new(AtomicBool::new(true));
+    let crashed = Arc::new(AtomicBool::new(false));
+    {
+        let engine = crashing_engine(&place, "worker-0", &armed, &crashed);
+        let source = Source {
+            pages: pages.clone(),
+            memory: memory.clone(),
+            fail_after: None,
+            reads: AtomicU64::new(0),
+        };
+        assert!(engine.save_memory(&layer, &source).is_err());
+        assert!(
+            crashed.load(Ordering::Acquire),
+            "a header write met the crash"
+        );
+        engine.stop();
+    }
+    crashed.store(false, Ordering::Release);
+    assert!(
+        held_unsealed(&place, &any) > 0,
+        "the crash left a place held for the layer"
+    );
+    let engine = crashing_engine(&place, "worker-0", &armed, &crashed);
+    let source = Source {
+        pages,
+        memory: memory.clone(),
+        fail_after: None,
+        reads: AtomicU64::new(0),
+    };
+    engine
+        .save_memory(&layer, &source)
+        .expect("the save carries on");
+    assert!(place.record.whole(&any));
+    assert_eq!(
+        held_unsealed(&place, &any),
+        0,
+        "nothing stays held for the layer"
+    );
+    brought_whole(&place.worker("worker-1"), &layer, &memory);
+}
+
+#[test]
+fn a_state_whose_keeping_crashed_at_a_header_writes_the_place_as_its_own_and_is_fetched_elsewhere()
+{
+    let place = Place::small();
+    old_headers_everywhere(&place);
+    let point = PointId::from("p-crash");
+    let any = AnyLayer::State(point.clone());
+    let state = pattern(58, 9 * MIB as usize + 77);
+    let armed = Arc::new(AtomicBool::new(true));
+    let crashed = Arc::new(AtomicBool::new(false));
+    {
+        let engine = crashing_engine(&place, "worker-0", &armed, &crashed);
+        assert!(engine.keep_state(&point, &state).is_err());
+        assert!(
+            crashed.load(Ordering::Acquire),
+            "a header write met the crash"
+        );
+        engine.stop();
+    }
+    crashed.store(false, Ordering::Release);
+    assert!(
+        held_unsealed(&place, &any) > 0,
+        "the crash left a place held for the state"
+    );
+    let engine = crashing_engine(&place, "worker-0", &armed, &crashed);
+    engine
+        .keep_state(&point, &state)
+        .expect("the keeping carries on");
+    assert!(place.record.told().contains(&Told::Kept(point.clone())));
+    assert_eq!(
+        held_unsealed(&place, &any),
+        0,
+        "nothing stays held for the state"
+    );
+    assert_eq!(
+        place.worker("worker-1").fetch_state(&point).expect("fetch"),
+        state
+    );
+}
+
+fn warm_on(place: &Place, node: &str, size: u64) -> (Arc<Engine>, Arc<Disk>) {
+    place.record.put("v", size, &[], Some("v-0"), Some(node));
+    let engine = place.worker(node);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    (engine, disk)
+}
+
+fn read_frozen_on(place: &Place, node: &str, size: u64) -> Model {
+    place
+        .record
+        .put("copy", size, &["v-0"], Some("copy-0"), Some(node));
+    let engine = place.worker(node);
+    let disk = engine
+        .warm(&VolumeName::from("copy"))
+        .expect("warm the frozen layer");
+    let mut bytes = vec![0; size as usize];
+    disk.read(0, &mut bytes).expect("a read");
+    Model { bytes }
+}
+
+#[test]
+fn a_worker_that_took_a_live_layer_over_never_reads_a_cached_chunk_its_writer_wrote_on_since() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    let mut model = Model::new(size);
+    {
+        let (engine, disk) = warm_on(&place, "worker-0", size);
+        model.write(&disk, 0, &pattern(1, 9 * MIB as usize));
+        disk.flush().expect("a flush");
+        settle(&engine);
+        engine.stop();
+    }
+    {
+        let (engine, disk) = warm_on(&place, "worker-1", size);
+        let mut whole = vec![0; size as usize];
+        disk.read(0, &mut whole)
+            .expect("the taking over reads the layer");
+        assert!(whole == model.bytes);
+        engine.stop();
+    }
+    {
+        let (engine, disk) = warm_on(&place, "worker-0", size);
+        model.write(&disk, 4 * MIB + 512 * 1024, &pattern(2, 256 * 1024));
+        disk.flush().expect("a flush");
+        settle(&engine);
+        engine
+            .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+            .expect("freeze");
+        settle(&engine);
+        engine.stop();
+    }
+    let read = read_frozen_on(&place, "worker-1", size);
+    assert!(
+        read.bytes == model.bytes,
+        "the frozen layer read where it was once taken over reads what its writer wrote since"
+    );
+}
+
+#[test]
+fn a_worker_that_took_a_live_layer_over_never_reads_a_cached_chunk_its_writer_pushed_into_since() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    let mut model = Model::new(size);
+    {
+        let (engine, disk) = warm_on(&place, "worker-0", size);
+        model.write(&disk, 0, &pattern(3, 9 * MIB as usize));
+        disk.flush().expect("a flush");
+        settle(&engine);
+        place.pool.set_broken(true);
+        model.write(&disk, 4 * MIB + 512 * 1024, &pattern(4, 256 * 1024));
+        disk.flush().expect("a flush");
+        thread::sleep(Duration::from_millis(100));
+        engine.stop();
+        place.pool.set_broken(false);
+    }
+    {
+        let (engine, disk) = warm_on(&place, "worker-1", size);
+        let mut whole = vec![0; size as usize];
+        disk.read(0, &mut whole)
+            .expect("the taking over reads what the pool has");
+        engine.stop();
+    }
+    {
+        let (engine, disk) = warm_on(&place, "worker-0", size);
+        model.check(&disk);
+        settle(&engine);
+        engine
+            .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+            .expect("freeze");
+        settle(&engine);
+        engine.stop();
+    }
+    let read = read_frozen_on(&place, "worker-1", size);
+    assert!(
+        read.bytes == model.bytes,
+        "the frozen layer read where it was once taken over reads the tail its writer pushed later"
+    );
+}
+
+#[test]
+fn a_live_layer_whose_push_mark_was_lost_behind_a_checkpoint_pushes_on_from_that_checkpoint() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    let mut model = Model::new(size);
+    let mark = place.dir.path().join("worker-0/layers/v-0/pushed");
+    let lost = {
+        let (engine, disk) = warm_on(&place, "worker-0", size);
+        model.write(&disk, 0, &pattern(5, 9 * MIB as usize));
+        disk.flush().expect("a flush");
+        settle(&engine);
+        engine.stop();
+        std::fs::read(&mark).expect("the push mark")
+    };
+    {
+        let (engine, disk) = warm_on(&place, "worker-0", size);
+        for round in 0..4 {
+            model.write(
+                &disk,
+                round * 6 * MIB,
+                &pattern(6 + round, 6 * MIB as usize),
+            );
+            disk.flush().expect("a flush");
+            settle(&engine);
+        }
+        engine.stop();
+    }
+    std::fs::write(&mark, lost).expect("an old push mark");
+    {
+        let (engine, disk) = warm_on(&place, "worker-0", size);
+        model.check(&disk);
+        model.write(&disk, MIB, &pattern(11, 64 * 1024));
+        disk.flush().expect("a flush");
+        settle(&engine);
+        engine
+            .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+            .expect("freeze");
+        settle(&engine);
+        engine.stop();
+    }
+    let read = read_frozen_on(&place, "worker-1", size);
+    assert!(
+        read.bytes == model.bytes,
+        "the frozen layer reads what was written before and after the lost push mark"
+    );
 }

@@ -95,6 +95,15 @@ impl Repository {
             .map_or(0, |overrides| overrides.changes.len())
     }
 
+    /// Waits until this node's copy of the state has stopped and is kept, for
+    /// at most `patience`; at once on a node that keeps no copy.
+    pub async fn stopped(&self, patience: std::time::Duration) -> bool {
+        match &self.shared {
+            Some(shared) => shared.stopped(patience).await,
+            None => true,
+        }
+    }
+
     pub fn agreed(&self) -> (Position, Arc<State>) {
         self.shared.as_ref().map_or_else(
             || (Position(0), Arc::new(State::default())),

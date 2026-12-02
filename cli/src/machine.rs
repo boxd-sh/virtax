@@ -4,9 +4,8 @@ use clap::{Args, Subcommand, ValueEnum};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use virtax::{CalledOff, Device, Ended, Machine as Placed, Wanted};
 use virtax_client::api::machine as api;
-use virtax_cluster::proto::{Doing, LastCalledOff, Placed, Wanted, placed};
-use virtax_machine::proto::{self as model, Phase as ProtoPhase, device, egress};
 
 use crate::Ran;
 use crate::arrive;
@@ -16,8 +15,8 @@ use crate::cx::Cx;
 use crate::failure::Failure;
 use crate::files::Fs;
 use crate::inside::{self, Call, Env, Exec, GuestServices, INTERRUPTED, Logs, Raw, Tunnel};
-use crate::json;
-use crate::making::{self, Kind, Making};
+use crate::json::{self, Json};
+use crate::making::{self, Kind, Making, Start, described, filtered, redescribed};
 use crate::out::{Item, Shown, Status, Table, View};
 use crate::shown;
 use crate::words::{
@@ -131,65 +130,34 @@ impl Machine {
     }
 }
 
-const PLACED: &str = "virtax.cluster.Placed";
-const WANTED: &str = "virtax.cluster.Wanted";
-
-pub fn phase_word(phase: ProtoPhase) -> &'static str {
-    match phase {
-        ProtoPhase::Stopped => "stopped",
-        ProtoPhase::Running => "running",
-        ProtoPhase::Paused => "paused",
-        ProtoPhase::Hibernated => "hibernated",
-    }
-}
-
-pub fn kind_word(kind: model::Kind) -> &'static str {
-    match kind {
-        model::Kind::Oci => "oci",
-        model::Kind::Efi => "efi",
-    }
-}
-
-fn when_it_ends_word(when: model::WhenItEnds) -> &'static str {
-    match when {
-        model::WhenItEnds::Stop => "stop",
-        model::WhenItEnds::Restart => "restart",
-        model::WhenItEnds::RestartOnFailure => "restart-on-failure",
-    }
+pub fn answer(value: &impl serde::Serialize) -> Json {
+    serde_json::to_value(value).map_or_else(|_| Json::from(serde_json::Value::Null), Json::from)
 }
 
 fn phase(machine: &Placed) -> String {
-    let (now, wanted) = (machine.phase(), machine.wanted());
-    if now == wanted {
-        phase_word(now).to_owned()
+    if machine.phase == machine.wanted {
+        machine.phase.to_string()
     } else {
-        format!("{} → {}", phase_word(now), phase_word(wanted))
+        format!("{} → {}", machine.phase, machine.wanted)
     }
 }
 
-fn port(port: u32) -> u16 {
-    u16::try_from(port).unwrap_or(u16::MAX)
-}
-
-fn rule_word(rule: &model::Rule) -> Rule {
-    let action = match rule.action() {
-        model::rule::Action::Allow => Action::Allow,
-        model::rule::Action::Deny => Action::Deny,
+fn rule_word(rule: &virtax::Rule) -> Rule {
+    let action = match rule.action {
+        virtax::Action::Deny => Action::Deny,
+        _ => Action::Allow,
     };
-    let protocol = rule.protocol.map(|_| match rule.protocol() {
-        model::rule::Protocol::Tcp => Protocol::Tcp,
-        model::rule::Protocol::Udp => Protocol::Udp,
-        model::rule::Protocol::Icmp => Protocol::Icmp,
+    let protocol = rule.protocol.map(|protocol| match protocol {
+        virtax::Protocol::Udp => Protocol::Udp,
+        virtax::Protocol::Icmp => Protocol::Icmp,
+        _ => Protocol::Tcp,
     });
     let ports = rule
         .ports
         .iter()
-        .filter_map(|ports| ports.port_or_range.as_ref())
-        .map(|ports| match ports {
-            model::port_or_range::PortOrRange::Port(one) => Ports::One(port(*one)),
-            model::port_or_range::PortOrRange::Ports(span) => {
-                Ports::Span(port(span.from), port(span.to))
-            }
+        .map(|ports| match *ports {
+            virtax::Ports::One(port) => Ports::One(port),
+            virtax::Ports::Span(from, to) => Ports::Span(from, to),
         })
         .collect();
     Rule {
@@ -200,26 +168,22 @@ fn rule_word(rule: &model::Rule) -> Rule {
     }
 }
 
-pub fn egress_shown(egress: Option<&model::Egress>) -> String {
-    let shown = match egress.and_then(|egress| egress.egress.as_ref()) {
-        None | Some(egress::Egress::Everything(true)) => shown::Egress::Everything,
-        Some(egress::Egress::Everything(false)) => shown::Egress::Nothing,
-        Some(egress::Egress::Rules(rules)) => {
-            shown::Egress::Rules(rules.rules.iter().map(rule_word).collect())
-        }
+pub fn egress_shown(egress: &virtax::Egress) -> String {
+    let shown = match egress {
+        virtax::Egress::Everything => shown::Egress::Everything,
+        virtax::Egress::Nothing => shown::Egress::Nothing,
+        virtax::Egress::Rules(rules) => shown::Egress::Rules(rules.iter().map(rule_word).collect()),
     };
     shown::egress(&shown)
 }
 
 fn devices(machine: &Placed) -> Vec<String> {
-    let shape = machine.shape.as_ref();
-    shape
-        .map(|shape| shape.devices.as_slice())
-        .unwrap_or_default()
+    machine
+        .shape
+        .devices
         .iter()
-        .filter_map(|device| device.kind.as_ref())
         .map(|device| match device {
-            device::Kind::Block(block) => {
+            Device::Block(block) => {
                 let mut parts = vec![block.name.as_str(), "block", block.disk.as_str()];
                 parts.extend(block.mount_at.as_deref());
                 parts
@@ -228,8 +192,8 @@ fn devices(machine: &Placed) -> Vec<String> {
                     .collect::<Vec<_>>()
                     .join("  ")
             }
-            device::Kind::Net(net) => {
-                let out = format!("out: {}", egress_shown(net.egress.as_ref()));
+            Device::Net(net) => {
+                let out = format!("out: {}", egress_shown(&net.egress));
                 let names = if net.names.is_empty() {
                     String::new()
                 } else {
@@ -252,48 +216,29 @@ fn devices(machine: &Placed) -> Vec<String> {
 fn device_names(machine: &Placed) -> String {
     machine
         .shape
-        .as_ref()
-        .map(|shape| shape.devices.as_slice())
-        .unwrap_or_default()
+        .devices
         .iter()
-        .filter_map(|device| device.kind.as_ref())
-        .map(|device| match device {
-            device::Kind::Block(block) => block.name.clone(),
-            device::Kind::Net(net) => net.name.clone(),
-        })
+        .map(|device| device.name().to_owned())
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-fn secret_word(secret: Option<&model::SecretRef>) -> String {
-    secret.map_or_else(String::new, |secret| {
-        shown::secret_word(&words::SecretRef {
-            store: secret.store.clone(),
-            name: secret.name.clone(),
-        })
+fn secret_word(secret: &virtax::SecretRef) -> String {
+    shown::secret_word(&words::SecretRef {
+        store: secret.store.to_string(),
+        name: secret.name.clone(),
     })
 }
 
-fn variables(environment: &model::Environment) -> Vec<String> {
-    let mut env: Vec<_> = environment.env.iter().collect();
-    env.sort_by(|one, other| one.0.cmp(other.0));
-    env.into_iter()
-        .filter_map(|(name, value)| match value.env_value.as_ref()? {
-            model::env_value::EnvValue::Value(value) => Some(format!("{name}={value}")),
-            model::env_value::EnvValue::Secret(secret) => {
-                Some(format!("{name} from {}", secret_word(Some(secret))))
-            }
+fn variables(environment: &virtax::Environment) -> Vec<String> {
+    environment
+        .env
+        .iter()
+        .map(|(name, value)| match value {
+            virtax::EnvValue::Text(value) => format!("{name}={value}"),
+            virtax::EnvValue::Secret(secret) => format!("{name} from {}", secret_word(secret)),
         })
         .collect()
-}
-
-fn labelled(labels: &std::collections::HashMap<String, String>) -> Vec<String> {
-    shown::labelled(
-        &labels
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect(),
-    )
 }
 
 fn present(text: String) -> Shown {
@@ -304,33 +249,39 @@ fn present(text: String) -> Shown {
     }
 }
 
-fn called_off(off: &LastCalledOff) -> String {
-    let doing = match off.doing() {
-        Doing::Move => "move",
-        Doing::Hibernation => "hibernation",
-        Doing::Start => "start",
-    };
-    let at = crate::cluster::moment(off.at.as_ref()).map_or_else(String::new, shown::when);
-    format!("{doing}, {at}: {}", off.why)
+pub fn moment(at: Option<std::time::SystemTime>) -> Option<jiff::Timestamp> {
+    jiff::Timestamp::try_from(at?).ok()
+}
+
+fn called_off(off: &CalledOff) -> String {
+    let at = moment(off.at).map_or_else(String::new, shown::when);
+    format!("{}, {at}: {}", off.doing, off.why)
+}
+
+fn strings<T: ToString>(things: &[T]) -> Vec<String> {
+    things.iter().map(ToString::to_string).collect()
 }
 
 pub fn machine_item(machine: &Placed) -> View {
-    let default = model::Shape::default();
-    let shape = machine.shape.as_ref().unwrap_or(&default);
+    let shape = &machine.shape;
     let inside = machine.inside.as_ref();
-    let run = inside.and_then(|inside| inside.run.as_ref());
-    let environment = inside.and_then(|inside| inside.environment.as_ref());
+    let run = inside.map(|inside| &inside.run);
+    let environment = inside.map(|inside| &inside.environment);
     let processors = match &shape.most {
-        Some(most) => format!("{} of at most {}", shape.cpus, most.cpus),
+        Some(most) => format!(
+            "{} of at most {}",
+            shape.cpus,
+            most.cpus.unwrap_or_default()
+        ),
         None => shape.cpus.to_string(),
     };
     let memory = match &shape.most {
         Some(most) => format!(
             "{} of at most {}",
-            shown::bytes(shape.memory),
-            shown::bytes(most.memory)
+            shown::bytes(shape.memory.get()),
+            shown::bytes(most.memory.map(virtax::Bytes::get).unwrap_or_default())
         ),
-        None => shown::bytes(shape.memory),
+        None => shown::bytes(shape.memory.get()),
     };
     let command = run.map_or(Shown::None, |run| {
         present(
@@ -343,22 +294,28 @@ pub fn machine_item(machine: &Placed) -> View {
         )
     });
     let ended = machine.ended.as_ref().map(|ended| match ended {
-        placed::Ended::Code(code) => format!("with code {code}"),
-        placed::Ended::Signal(signal) => format!("by signal {signal}"),
+        Ended::Code(code) => format!("with code {code}"),
+        Ended::Signal(signal) => format!("by signal {signal}"),
     });
     View::Item(Item {
         fields: vec![
-            ("ID", machine.id.clone().into()),
+            ("ID", machine.id.to_string().into()),
             ("Name", present(machine.name.clone())),
-            ("Kind", kind_word(shape.kind()).into()),
+            ("Kind", shape.kind.as_str().into()),
             ("Phase", phase(machine).into()),
             ("Waiting for", machine.waiting.clone().into()),
             (
                 "Called off",
                 machine.called_off.as_ref().map(called_off).into(),
             ),
-            ("Worker", machine.on.clone().into()),
-            ("Moving to", machine.moving.clone().into()),
+            (
+                "Worker",
+                machine.on.as_ref().map(ToString::to_string).into(),
+            ),
+            (
+                "Moving to",
+                machine.moving.as_ref().map(ToString::to_string).into(),
+            ),
             ("Processors", processors.into()),
             ("Memory", memory.into()),
             ("Devices", devices(machine).into()),
@@ -367,11 +324,8 @@ pub fn machine_item(machine: &Placed) -> View {
             ("User", run.and_then(|run| run.user.clone()).into()),
             (
                 "When it ends",
-                run.and_then(|run| {
-                    run.when_it_ends
-                        .map(|_| when_it_ends_word(run.when_it_ends()).to_owned())
-                })
-                .into(),
+                run.and_then(|run| run.when_it_ends.map(|when| when.as_str().to_owned()))
+                    .into(),
             ),
             (
                 "Stop signal",
@@ -385,7 +339,7 @@ pub fn machine_item(machine: &Placed) -> View {
             (
                 "Variables from",
                 environment
-                    .map(|environment| environment.env_from.clone())
+                    .map(|environment| strings(&environment.env_from))
                     .unwrap_or_default()
                     .into(),
             ),
@@ -396,9 +350,7 @@ pub fn machine_item(machine: &Placed) -> View {
                         environment
                             .files
                             .iter()
-                            .map(|file| {
-                                format!("{} from {}", file.path, secret_word(file.secret.as_ref()))
-                            })
+                            .map(|file| format!("{} from {}", file.path, secret_word(&file.secret)))
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default()
@@ -417,24 +369,25 @@ pub fn machine_item(machine: &Placed) -> View {
                     .unwrap_or_default()
                     .into(),
             ),
-            ("Labels", labelled(&machine.labels).into()),
+            ("Labels", shown::labelled(&machine.labels).into()),
             ("Tags", machine.tags.clone().into()),
         ],
     })
 }
 
-pub fn point_item(point: &model::Point) -> View {
-    let default = model::Shape::default();
-    let shape = point.shape.as_ref().unwrap_or(&default);
+pub fn point_item(point: &virtax::Point) -> View {
     View::Item(Item {
         fields: vec![
-            ("ID", point.id.clone().into()),
+            ("ID", point.id.to_string().into()),
             ("Name", present(point.name.clone())),
-            ("Machine", point.of.clone().into()),
-            ("Ready", shown::yes(point.ready).into()),
-            ("Kind", kind_word(shape.kind()).into()),
-            ("Processors", shape.cpus.to_string().into()),
-            ("Memory", shown::bytes(shape.memory).into()),
+            ("Machine", point.of.to_string().into()),
+            (
+                "Ready",
+                shown::yes(matches!(point.state, virtax::PointState::Ready)).into(),
+            ),
+            ("Kind", point.shape.kind.as_str().into()),
+            ("Processors", point.shape.cpus.to_string().into()),
+            ("Memory", shown::bytes(point.shape.memory.get()).into()),
             (
                 "Disks",
                 point
@@ -444,7 +397,7 @@ pub fn point_item(point: &model::Point) -> View {
                     .collect::<Vec<_>>()
                     .into(),
             ),
-            ("Labels", labelled(&point.labels).into()),
+            ("Labels", shown::labelled(&point.labels).into()),
             ("Tags", point.tags.clone().into()),
         ],
     })
@@ -455,7 +408,7 @@ fn becomes(doing: &str, wanted: &Wanted) -> View {
 }
 
 fn placed_answer(cx: &Cx, machine: &Placed, view: View) -> Ran {
-    cx.out.answer(json::of(machine, PLACED), view);
+    cx.out.answer(answer(machine), view);
     Ok(0)
 }
 
@@ -488,30 +441,94 @@ pub struct Create {
     pub waits: Waits,
 }
 
+macro_rules! with_devices {
+    ($builder:expr, $devices:expr, $on:expr) => {{
+        let mut builder = $builder;
+        for device in $devices {
+            builder = match device {
+                Device::Block(block) => builder.block(block),
+                Device::Net(net) => builder.net(net),
+            };
+        }
+        if let Some(on) = $on {
+            builder = builder.on(on);
+        }
+        builder
+    }};
+}
+
 impl Create {
+    async fn made(
+        &self,
+        client: &virtax::Client,
+        start: Start,
+        devices: Vec<Device>,
+    ) -> Result<Placed, Failure> {
+        let on = self.making.on.clone();
+        let machines = client.machines();
+        let made = match start {
+            Start::Oci { disk, size, inside } => {
+                let mut builder = machines
+                    .create_oci(disk, size)
+                    .command(inside.run.command)
+                    .args(inside.run.args);
+                if let Some(workdir) = inside.run.workdir {
+                    builder = builder.workdir(workdir);
+                }
+                if let Some(user) = inside.run.user {
+                    builder = builder.user(user);
+                }
+                if let Some(when) = inside.run.when_it_ends {
+                    builder = builder.when_it_ends(when);
+                }
+                if let Some(signal) = inside.run.stop_signal {
+                    builder = builder.stop_signal(signal);
+                }
+                for (name, value) in inside.environment.env {
+                    builder = builder.env(name, value);
+                }
+                for store in inside.environment.env_from {
+                    builder = builder.env_from(store);
+                }
+                for file in inside.environment.files {
+                    builder = builder.file(file);
+                }
+                for service in inside.services {
+                    builder = builder.service(service);
+                }
+                let builder = with_devices!(described!(builder, &self.describe), devices, on);
+                builder.await?
+            }
+            Start::Efi { disk, size } => {
+                let builder = machines.create_efi(disk, size);
+                with_devices!(described!(builder, &self.describe), devices, on).await?
+            }
+            Start::Point { point, disk } => {
+                let builder = machines.create_from_point(point, disk);
+                with_devices!(described!(builder, &self.describe), devices, on).await?
+            }
+        };
+        Ok(made)
+    }
+
     async fn run(self, cx: &mut Cx) -> Ran {
         let start = self
             .making
             .start(&self.disk, &self.args, &self.inner, &self.services)?;
-        let request = api::CreateRequest {
-            start: Some(start),
-            described: Some(making::described(&self.describe)),
-            devices: self.making.devices()?,
-            on: self.making.on.clone(),
-        };
+        let devices = self.making.devices()?;
         let out = cx.out;
-        let control = cx.control().await?;
+        let client = cx.client().await?.clone();
         let following = match self.waits.wait {
-            true => Some(arrive::follow_all(control).await?),
+            true => Some(arrive::follow_all(&client).await?),
             false => None,
         };
-        let made = control.machine.create(request).await?.into_inner();
+        let made = self.made(&client, start, devices).await?;
         let Some(following) = following else {
             return placed_answer(cx, &made, machine_item(&made));
         };
         let saying = format!("Creating machine {}", made.id);
-        let until = arrive::Until::Phase(ProtoPhase::Running);
-        match interruptible(following.of(&made.id).until(control, out, &saying, until)).await {
+        let until = arrive::Until::Phase(virtax::Phase::Running);
+        match interruptible(following.of(made.id.as_str()).until(out, &saying, until)).await {
             Some(arrived) => {
                 let running = arrived?.0;
                 placed_answer(cx, &running, machine_item(&running))
@@ -522,10 +539,7 @@ impl Create {
 }
 
 async fn get(id: Id, cx: &mut Cx) -> Ran {
-    let request = api::GetRequest {
-        machine: id.machine,
-    };
-    let machine = cx.control().await?.machine.get(request).await?.into_inner();
+    let machine = cx.client().await?.machines().get(id.machine).await?;
     placed_answer(cx, &machine, machine_item(&machine))
 }
 
@@ -538,12 +552,12 @@ pub enum Phase {
 }
 
 impl Phase {
-    fn proto(self) -> ProtoPhase {
+    fn sdk(self) -> virtax::Phase {
         match self {
-            Self::Stopped => ProtoPhase::Stopped,
-            Self::Running => ProtoPhase::Running,
-            Self::Paused => ProtoPhase::Paused,
-            Self::Hibernated => ProtoPhase::Hibernated,
+            Self::Stopped => virtax::Phase::Stopped,
+            Self::Running => virtax::Phase::Running,
+            Self::Paused => virtax::Phase::Paused,
+            Self::Hibernated => virtax::Phase::Hibernated,
         }
     }
 }
@@ -572,15 +586,14 @@ pub fn machine_table(machines: &[Placed]) -> View {
     let rows = machines
         .iter()
         .map(|machine| {
-            let shape = machine.shape.clone().unwrap_or_default();
             vec![
-                machine.id.clone().into(),
+                machine.id.to_string().into(),
                 present(machine.name.clone()),
-                kind_word(shape.kind()).into(),
+                machine.shape.kind.as_str().into(),
                 phase(machine).into(),
-                shape.cpus.to_string().into(),
-                shown::bytes(shape.memory).into(),
-                machine.on.clone().into(),
+                machine.shape.cpus.to_string().into(),
+                shown::bytes(machine.shape.memory.get()).into(),
+                machine.on.as_ref().map(ToString::to_string).into(),
             ]
         })
         .collect();
@@ -593,24 +606,26 @@ pub fn machine_table(machines: &[Placed]) -> View {
 
 impl List {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::ListRequest {
-            on: self.on,
-            phase: self.phase.map(|phase| phase.proto().into()),
-            kind: self.kind.map(|kind| making::kind(kind).into()),
-            network: self.network,
-            disk: self.disk,
-            matching: Some(making::matching(&self.filter)),
-        };
-        let answer = cx
-            .control()
-            .await?
-            .machine
-            .list(request)
-            .await?
-            .into_inner();
+        let mut list = filtered!(cx.client().await?.machines().list(), &self.filter);
+        if let Some(on) = self.on {
+            list = list.on(on);
+        }
+        if let Some(phase) = self.phase {
+            list = list.phase(phase.sdk());
+        }
+        if let Some(kind) = self.kind {
+            list = list.kind(making::kind(kind));
+        }
+        if let Some(network) = self.network {
+            list = list.network(network);
+        }
+        if let Some(disk) = self.disk {
+            list = list.disk(disk);
+        }
+        let machines = list.await?;
         cx.out.answer(
-            json::of(&answer, "virtax.control.machine.ListAnswer"),
-            machine_table(&answer.machines),
+            Json::from(serde_json::json!({ "machines": answer(&machines).value() })),
+            machine_table(&machines),
         );
         Ok(0)
     }
@@ -626,43 +641,24 @@ pub struct Update {
 
 impl Update {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::UpdateRequest {
-            machine: self.machine,
-            described: Some(making::redescribed(&self.redescribe)),
-        };
-        let machine = cx
-            .control()
-            .await?
-            .machine
-            .update(request)
-            .await?
-            .into_inner();
+        let update = cx.client().await?.machine(self.machine).update();
+        let machine = redescribed!(update, &self.redescribe).await?;
         placed_answer(cx, &machine, machine_item(&machine))
     }
 }
 
 async fn remove(id: Id, cx: &mut Cx) -> Ran {
-    let request = api::RemoveRequest {
-        machine: id.machine,
-    };
-    let answer = cx
-        .control()
-        .await?
-        .machine
-        .remove(request)
-        .await?
-        .into_inner();
-    let view = View::Text(format!("Removed the machine {}.", answer.removed));
+    let removed = cx.client().await?.machine(id.machine).remove().await?;
+    let view = View::Text(format!("Removed the machine {removed}."));
     cx.out.answer(
-        json::of(&answer, "virtax.control.machine.RemoveAnswer"),
+        Json::from(serde_json::json!({ "removed": removed.as_str() })),
         view,
     );
     Ok(0)
 }
 
 fn wanted_answer(cx: &Cx, doing: &str, wanted: &Wanted) -> Ran {
-    cx.out
-        .answer(json::of(wanted, WANTED), becomes(doing, wanted));
+    cx.out.answer(answer(wanted), becomes(doing, wanted));
     Ok(0)
 }
 
@@ -681,30 +677,20 @@ pub struct Lifecycled {
 }
 
 async fn lifecycle(lifecycle: Lifecycle, id: Lifecycled, cx: &mut Cx) -> Ran {
-    let machine = id.machine;
-    let control = cx.control().await?;
+    let client = cx.client().await?.clone();
     let following = match id.waits.wait {
-        true => Some(arrive::follow(control, &machine).await?),
+        true => Some(arrive::follow(&client, &id.machine).await?),
         false => None,
     };
-    let client = &mut control.machine;
-    let (doing, wanted) = match lifecycle {
-        Lifecycle::Start => (
-            "Starting",
-            client.start(api::StartRequest { machine }).await,
-        ),
-        Lifecycle::Pause => ("Pausing", client.pause(api::PauseRequest { machine }).await),
-        Lifecycle::Resume => (
-            "Resuming",
-            client.resume(api::ResumeRequest { machine }).await,
-        ),
-        Lifecycle::Hibernate => (
-            "Hibernating",
-            client.hibernate(api::HibernateRequest { machine }).await,
-        ),
-        Lifecycle::Wake => ("Waking", client.wake(api::WakeRequest { machine }).await),
+    let machine = client.machine(id.machine);
+    let (doing, asked) = match lifecycle {
+        Lifecycle::Start => ("Starting", machine.start()),
+        Lifecycle::Pause => ("Pausing", machine.pause()),
+        Lifecycle::Resume => ("Resuming", machine.resume()),
+        Lifecycle::Hibernate => ("Hibernating", machine.hibernate()),
+        Lifecycle::Wake => ("Waking", machine.wake()),
     };
-    let wanted = wanted?.into_inner();
+    let wanted = asked.await?;
     match following {
         Some(following) => waited(cx, following, doing, &wanted).await,
         None => wanted_answer(cx, doing, &wanted),
@@ -713,10 +699,9 @@ async fn lifecycle(lifecycle: Lifecycle, id: Lifecycled, cx: &mut Cx) -> Ran {
 
 async fn waited(cx: &mut Cx, following: arrive::Following, doing: &str, wanted: &Wanted) -> Ran {
     let out = cx.out;
-    let control = cx.control().await?;
     let saying = format!("{doing} machine {}", wanted.machine);
-    let until = arrive::Until::Phase(wanted.wanted());
-    match interruptible(following.until(control, out, &saying, until)).await {
+    let until = arrive::Until::Phase(wanted.wanted);
+    match interruptible(following.until(out, &saying, until)).await {
         Some(arrived) => {
             let arrived = arrived?;
             out.answer(arrived.json(), arrived.phase_view());
@@ -744,17 +729,19 @@ pub struct Stop {
 
 impl Stop {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let control = cx.control().await?;
+        let client = cx.client().await?.clone();
         let following = match self.waits.wait {
-            true => Some(arrive::follow(control, &self.machine).await?),
+            true => Some(arrive::follow(&client, &self.machine).await?),
             false => None,
         };
-        let request = api::StopRequest {
-            machine: self.machine,
-            force: self.force.then_some(true),
-            grace: self.grace,
-        };
-        let wanted = control.machine.stop(request).await?.into_inner();
+        let mut stop = client.machine(self.machine).stop();
+        if self.force {
+            stop = stop.force();
+        }
+        if let Some(grace) = self.grace {
+            stop = stop.grace(std::time::Duration::from_secs(grace));
+        }
+        let wanted = stop.await?;
         match following {
             Some(following) => waited(cx, following, "Stopping", &wanted).await,
             None => wanted_answer(cx, "Stopping", &wanted),
@@ -772,19 +759,9 @@ pub struct Capture {
 
 impl Capture {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::CaptureRequest {
-            machine: self.machine,
-            described: Some(making::described(&self.describe)),
-        };
-        let point = cx
-            .control()
-            .await?
-            .machine
-            .capture(request)
-            .await?
-            .into_inner();
-        cx.out
-            .answer(json::of(&point, "virtax.machine.Point"), point_item(&point));
+        let capture = cx.client().await?.machine(self.machine).capture();
+        let point = described!(capture, &self.describe).await?;
+        cx.out.answer(answer(&point), point_item(&point));
         Ok(0)
     }
 }
@@ -806,22 +783,22 @@ pub struct Move {
 impl Move {
     async fn run(self, cx: &mut Cx) -> Ran {
         let out = cx.out;
-        let control = cx.control().await?;
+        let client = cx.client().await?.clone();
         let following = match self.waits.wait {
-            true => Some(arrive::follow(control, &self.machine).await?),
+            true => Some(arrive::follow(&client, &self.machine).await?),
             false => None,
         };
-        let request = api::MoveRequest {
-            machine: self.machine,
-            to: self.to,
-        };
-        let machine = control.machine.r#move(request).await?.into_inner();
+        let mut moving = client.machine(self.machine).move_();
+        if let Some(to) = self.to {
+            moving = moving.to(to);
+        }
+        let machine = moving.await?;
         let Some(following) = following else {
             let view = View::Text(format!("The machine {} is moving.", machine.id));
             return placed_answer(cx, &machine, view);
         };
         let saying = format!("Moving machine {}", machine.id);
-        match interruptible(following.until(control, out, &saying, arrive::Until::Moved)).await {
+        match interruptible(following.until(out, &saying, arrive::Until::Moved)).await {
             Some(arrived) => {
                 let arrived = arrived?;
                 out.answer(arrived.json(), arrived.on_view());
@@ -844,24 +821,19 @@ pub struct Resize {
 
 impl Resize {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::ResizeRequest {
-            machine: self.machine,
-            cpus: self.cpus,
-            memory: self.memory,
-        };
-        let machine = cx
-            .control()
-            .await?
-            .machine
-            .resize(request)
-            .await?
-            .into_inner();
-        let shape = machine.shape.clone().unwrap_or_default();
+        let mut resize = cx.client().await?.machine(self.machine).resize();
+        if let Some(cpus) = self.cpus {
+            resize = resize.cpus(cpus);
+        }
+        if let Some(memory) = self.memory {
+            resize = resize.memory(virtax::Bytes::new(memory));
+        }
+        let machine = resize.await?;
         let view = View::Text(format!(
             "The machine {} has {} and {} of memory.",
             machine.id,
-            shown::processors(u64::from(shape.cpus)),
-            shown::bytes(shape.memory)
+            shown::processors(u64::from(machine.shape.cpus)),
+            shown::bytes(machine.shape.memory.get())
         ));
         placed_answer(cx, &machine, view)
     }
@@ -917,32 +889,29 @@ impl Plug {
             DeviceKind::Block if !self.known_as.is_empty() => {
                 return Err(Failure::invalid("--known-as is for a net"));
             }
-            DeviceKind::Block => making::block(&words::BlockDevice {
+            DeviceKind::Block => Device::Block(making::block(&words::BlockDevice {
                 name: self.name,
                 disk: self.thing,
                 mount_at: self.mount,
-            }),
-            DeviceKind::Net => model::Device {
-                kind: Some(device::Kind::Net(model::NetDevice {
+            })),
+            DeviceKind::Net => {
+                let mut net = making::net(&words::NetDevice {
                     name: self.name,
                     network: self.thing,
                     address: self.address,
-                    egress: None,
-                    names: self.known_as,
-                })),
-            },
-        };
-        let request = api::PlugRequest {
-            machine: self.machine,
-            device: Some(device),
+                });
+                for name in self.known_as {
+                    net = net.found_as(name);
+                }
+                Device::Net(net)
+            }
         };
         let machine = cx
-            .control()
+            .client()
             .await?
-            .machine
-            .plug(request)
-            .await?
-            .into_inner();
+            .machine(self.machine)
+            .plug(device)
+            .await?;
         placed_answer(cx, &machine, has_devices(&machine))
     }
 }
@@ -957,17 +926,12 @@ pub struct Unplug {
 
 impl Unplug {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::UnplugRequest {
-            machine: self.machine,
-            name: self.name,
-        };
         let machine = cx
-            .control()
+            .client()
             .await?
-            .machine
-            .unplug(request)
-            .await?
-            .into_inner();
+            .machine(self.machine)
+            .unplug(&self.name)
+            .await?;
         placed_answer(cx, &machine, has_devices(&machine))
     }
 }
@@ -991,51 +955,33 @@ pub struct Egress {
 }
 
 impl Egress {
-    fn egress(&self) -> Result<model::Egress, Failure> {
-        let egress = match (self.all, self.none, self.rule.is_empty()) {
-            (true, false, true) => egress::Egress::Everything(true),
-            (false, true, true) => egress::Egress::Everything(false),
-            (false, false, false) => egress::Egress::Rules(model::Rules {
-                rules: self.rule.iter().map(making::rule).collect(),
-            }),
+    fn egress(&self) -> Result<virtax::Egress, Failure> {
+        Ok(match (self.all, self.none, self.rule.is_empty()) {
+            (true, false, true) => virtax::Egress::Everything,
+            (false, true, true) => virtax::Egress::Nothing,
+            (false, false, false) => {
+                virtax::Egress::Rules(self.rule.iter().map(making::rule).collect())
+            }
             _ => {
                 return Err(Failure::invalid(
                     "give exactly one of --all, --none and --rule",
                 ));
             }
-        };
-        Ok(model::Egress {
-            egress: Some(egress),
         })
     }
 
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::EgressRequest {
-            egress: Some(self.egress()?),
-            machine: self.machine,
-            net: self.net,
-        };
+        let egress = self.egress()?;
         let machine = cx
-            .control()
+            .client()
             .await?
-            .machine
-            .egress(request)
-            .await?
-            .into_inner();
+            .machine(self.machine)
+            .egress(&self.net, egress)
+            .await?;
         let nets = machine
             .shape
-            .as_ref()
-            .map(|shape| shape.devices.as_slice())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|device| match device.kind.as_ref()? {
-                device::Kind::Net(net) => Some(format!(
-                    "{}: {}",
-                    net.name,
-                    egress_shown(net.egress.as_ref())
-                )),
-                device::Kind::Block(_) => None,
-            })
+            .nets()
+            .map(|net| format!("{}: {}", net.name, egress_shown(&net.egress)))
             .collect::<Vec<_>>()
             .join("; ");
         let view = View::Text(format!(
@@ -1059,16 +1005,9 @@ pub struct Names {
 pub fn names_view(machine: &Placed) -> View {
     let nets = machine
         .shape
-        .as_ref()
-        .map(|shape| shape.devices.as_slice())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|device| match device.kind.as_ref()? {
-            device::Kind::Net(net) if !net.names.is_empty() => {
-                Some(format!("{}: {}", net.name, net.names.join(", ")))
-            }
-            device::Kind::Net(_) | device::Kind::Block(_) => None,
-        })
+        .nets()
+        .filter(|net| !net.names.is_empty())
+        .map(|net| format!("{}: {}", net.name, net.names.join(", ")))
         .collect::<Vec<_>>();
     View::Text(if nets.is_empty() {
         format!("The machine {} has no names.", machine.id)
@@ -1083,18 +1022,12 @@ pub fn names_view(machine: &Placed) -> View {
 
 impl Names {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::NamesRequest {
-            machine: self.machine,
-            net: self.net,
-            names: self.names,
-        };
         let machine = cx
-            .control()
+            .client()
             .await?
-            .machine
-            .names(request)
-            .await?
-            .into_inner();
+            .machine(self.machine)
+            .names(&self.net, self.names)
+            .await?;
         let view = names_view(&machine);
         placed_answer(cx, &machine, view)
     }

@@ -12,9 +12,9 @@ use virtax_cluster::proto::{
 use virtax_control_api::machine::machine_server::Machine as Service;
 use virtax_control_api::machine::{
     CaptureRequest, Chunk, ConsoleRequest, CreateRequest, EgressRequest, GetRequest,
-    HibernateRequest, ListAnswer, ListRequest, MoveRequest, NamesRequest, PauseRequest,
-    PlugRequest, RemoveAnswer, RemoveRequest, ResizeRequest, ResumeRequest, StartRequest,
-    StopRequest, UnplugRequest, UpdateRequest, WakeRequest, console_request,
+    HibernateRequest, ListAnswer, ListRequest, MoveRequest, MovingRequest, NamesRequest,
+    PauseRequest, PlugRequest, RemoveAnswer, RemoveRequest, ResizeRequest, ResumeRequest,
+    StartRequest, StopRequest, UnplugRequest, UpdateRequest, WakeRequest, console_request,
 };
 use virtax_machine::proto::{Device, NoSuchMachine, Point, device, start};
 
@@ -325,6 +325,15 @@ impl Service for Api {
         }))
         .await
         .map(Response::new)
+    }
+
+    async fn moving(
+        &self,
+        request: Request<MovingRequest>,
+    ) -> Result<Response<crate::reach::Progress>, Status> {
+        let machine = request.into_inner().machine;
+        let progress = self.progress(&machine).await?;
+        Ok(Response::new(Box::pin(self.ending(progress))))
     }
 
     async fn console(

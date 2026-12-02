@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use prost_reflect::{DynamicMessage, ReflectMessage};
 use serde_json::{Value, json};
 use virtax_client::shape::{self, Class, Said};
-use virtax_cluster::proto::{Control, Learner, Member, Placed, Worker, learner, placed::Ended};
+use virtax_cluster_proto::{Control, Learner, Member, Placed, Worker, learner, placed::Ended};
 use virtax_control_api::cluster::{
     Event, MachinePhase, NoSuchNode, NodeAnswer, event, node_answer,
 };

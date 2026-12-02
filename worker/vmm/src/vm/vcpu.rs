@@ -23,6 +23,9 @@ struct GateState {
     wanted: Wanted,
     parked: usize,
     present: Vec<bool>,
+    /// Whether the processors are held back for a while by a throttle, as a
+    /// pause holds them, without the machine being wanted paused.
+    throttled: bool,
 }
 
 pub struct Gate {
@@ -37,6 +40,7 @@ impl Gate {
                 wanted,
                 parked: 0,
                 present,
+                throttled: false,
             }),
             changed: Condvar::new(),
         }
@@ -58,6 +62,11 @@ impl Gate {
         self.changed.notify_all();
     }
 
+    fn set_throttled(&self, throttled: bool) {
+        lock(&self.state).throttled = throttled;
+        self.changed.notify_all();
+    }
+
     fn wanted(&self) -> Wanted {
         lock(&self.state).wanted
     }
@@ -65,7 +74,9 @@ impl Gate {
     fn wanted_by(&self, id: usize) -> Wanted {
         let state = lock(&self.state);
         match state.wanted {
-            Wanted::Run if !state.present.get(id).copied().unwrap_or(false) => Wanted::Pause,
+            Wanted::Run if state.throttled || !state.present.get(id).copied().unwrap_or(false) => {
+                Wanted::Pause
+            }
             wanted => wanted,
         }
     }
@@ -75,7 +86,8 @@ impl Gate {
         state.parked += 1;
         self.changed.notify_all();
         while state.wanted == Wanted::Pause
-            || (state.wanted == Wanted::Run && !state.present.get(id).copied().unwrap_or(false))
+            || (state.wanted == Wanted::Run
+                && (state.throttled || !state.present.get(id).copied().unwrap_or(false)))
         {
             state = self
                 .changed
@@ -145,7 +157,13 @@ pub struct Processors {
     gate: Arc<Gate>,
     running: Vec<Processor>,
     vcpus: Vec<Vcpu>,
+    share: Arc<std::sync::atomic::AtomicU64>,
+    throttler: Mutex<Option<JoinHandle<()>>>,
 }
+
+/// How long one turn of a throttle is: the processors run its share of it
+/// and are held back the rest.
+const TURN: Duration = Duration::from_millis(10);
 
 impl Processors {
     pub fn start(
@@ -173,7 +191,60 @@ impl Processors {
             gate,
             running,
             vcpus,
+            share: Arc::new(std::sync::atomic::AtomicU64::new(1.0f64.to_bits())),
+            throttler: Mutex::new(None),
         })
+    }
+
+    /// Lets the processors run only `share` of the time, from just above 0
+    /// to 1; 1 lets them run freely again. A paused machine stays paused.
+    pub fn throttle(&self, share: f64) {
+        let share = share.clamp(0.01, 1.0);
+        self.share
+            .store(share.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        let mut throttler = lock(&self.throttler);
+        if share >= 1.0 {
+            if let Some(running) = throttler.take() {
+                let _ = running.join();
+            }
+            self.gate.set_throttled(false);
+            return;
+        }
+        if throttler
+            .as_ref()
+            .is_some_and(|running| !running.is_finished())
+        {
+            return;
+        }
+        let (gate, shared) = (self.gate.clone(), self.share.clone());
+        let threads: Vec<libc::pthread_t> = self
+            .running
+            .iter()
+            .map(|processor| processor.thread.as_pthread_t())
+            .collect();
+        let spawned = std::thread::Builder::new()
+            .name("virtax-throttle".into())
+            .spawn(move || {
+                loop {
+                    let share = f64::from_bits(shared.load(std::sync::atomic::Ordering::Relaxed));
+                    if share >= 1.0 || gate.wanted() == Wanted::Stop {
+                        gate.set_throttled(false);
+                        return;
+                    }
+                    gate.set_throttled(false);
+                    std::thread::sleep(TURN.mul_f64(share));
+                    gate.set_throttled(true);
+                    for thread in &threads {
+                        // SAFETY: the processors' threads are joined only after this thread is stopped and joined (Processors::drop), so each pthread_t is valid; the signal's handler is installed.
+                        unsafe { libc::pthread_kill(*thread, kick_signal()) };
+                    }
+                    std::thread::sleep(TURN.mul_f64(1.0 - share));
+                }
+            });
+        match spawned {
+            Ok(running) => *throttler = Some(running),
+            Err(error) => tracing::warn!(%error, "cannot throttle the machine's processors"),
+        }
     }
 
     pub fn vcpus(&self) -> &[Vcpu] {
@@ -212,6 +283,7 @@ impl Processors {
 
 impl Drop for Processors {
     fn drop(&mut self) {
+        self.throttle(1.0);
         self.gate.set(Wanted::Stop);
         for processor in std::mem::take(&mut self.running) {
             while !processor.thread.is_finished() {

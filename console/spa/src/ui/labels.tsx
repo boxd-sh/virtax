@@ -32,21 +32,40 @@ function chipsOf(labels: Record<string, string> | undefined, tags: string[] | un
   return [...keyed, ...worded];
 }
 
+const sizesOf = new Map<string, number>();
+
+function chipsWords(labels: Record<string, string> | undefined, tags: string[] | undefined): string[] {
+  const keyed = Object.entries(labels ?? {})
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, value]) => `label:${key}=${value}`);
+  const worded = [...(tags ?? [])].sort((a, b) => a.localeCompare(b)).map((tag) => `tag:${tag}`);
+  return [...keyed, ...worded];
+}
+
+if (typeof document !== "undefined") document.fonts?.addEventListener("loadingdone", () => sizesOf.clear());
+
 export function Labels({ labels, tags, fit = "line" }: { labels?: Record<string, string>; tags?: string[]; fit?: "line" | "all" }) {
   const chips = chipsOf(labels, tags);
   const box = useRef<HTMLDivElement>(null);
   const [fits, setFits] = useState(chips.length);
   const [natural, setNatural] = useState<number | undefined>(undefined);
 
+  const words = chipsWords(labels, tags);
+  const said = words.join("\n");
   useLayoutEffect(() => {
     if (fit !== "line") return;
     const element = box.current;
     if (!element) return;
-    const measure = () => {
-      const sizes = [...element.querySelectorAll<HTMLElement>("[data-measure] > [data-slot=badge]")].map((each) => each.getBoundingClientRect().width);
+    const measure = (room?: number) => {
+      if (words.some((word) => !sizesOf.has(word))) {
+        const measured = [...element.querySelectorAll<HTMLElement>("[data-measure] > [data-slot=badge]")].map((each) => each.getBoundingClientRect().width);
+        if (sizesOf.size > 4000) sizesOf.clear();
+        words.forEach((word, at) => sizesOf.set(word, measured[at] ?? 0));
+      }
+      const sizes = words.map((word) => sizesOf.get(word) ?? 0);
       const whole = Math.ceil(sizes.reduce((sum, size, index) => sum + size + (index > 0 ? gap : 0), 0));
       setNatural(whole);
-      const width = Math.min(element.clientWidth || whole, whole, widest) + 0.5;
+      const width = Math.min(room || whole, whole, widest) + 0.5;
       let used = 0;
       let count = 0;
       for (const [index, size] of sizes.entries()) {
@@ -59,10 +78,10 @@ export function Labels({ labels, tags, fit = "line" }: { labels?: Record<string,
       setFits(count);
     };
     measure();
-    const watching = new ResizeObserver(measure);
+    const watching = new ResizeObserver((entries) => measure(entries[entries.length - 1]?.contentRect.width));
     watching.observe(element);
     return () => watching.disconnect();
-  }, [fit, chips.map((each) => each.key).join("\n")]);
+  }, [fit, said]);
 
   if (chips.length === 0) return fit === "all" ? null : <span className="text-faint">—</span>;
 

@@ -97,6 +97,24 @@ export interface Pool {
   readonly reserve: Bytes;
 }
 
+/** What the cluster as a whole has and uses, added up from its nodes and its pool. */
+export interface Totals {
+  /** The workers that are members. */
+  readonly workers: number;
+  /** The machines there are, in any phase. */
+  readonly machines: number;
+  /** The processors of all workers, as far as they have said. */
+  readonly cpus: number;
+  /** The memory of all workers. */
+  readonly memory: Bytes;
+  /** The memory in use on all workers, as they last said. */
+  readonly memoryUsed: Bytes;
+  /** The size of every volume of the pool. */
+  readonly pool: Bytes;
+  /** How much of the pool layers hold. */
+  readonly poolUsed: Bytes;
+}
+
 export interface Cluster {
   leadership(options?: Cancel): AsyncIterable<Node>;
   leader(): Promise<Node>;
@@ -104,4 +122,6 @@ export interface Cluster {
   version(): Promise<Version>;
   /** Every volume of the storage pool, how much of it is used and handed to which worker, and how much is kept for what is new. A worker's own disk is told with the worker (`node.get`). */
   pool(): Promise<Pool>;
+  /** What the cluster as a whole has and uses. */
+  totals(): Promise<Totals>;
 }

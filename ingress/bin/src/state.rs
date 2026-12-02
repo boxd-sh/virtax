@@ -308,7 +308,9 @@ pub struct Host {
     pub id: HostId,
     pub hostname: HostName,
     pub mode: Mode,
-    pub to: HostTarget,
+    /// Where the host sends its connections; nothing once the machine it
+    /// pointed at has been removed.
+    pub to: Option<HostTarget>,
     pub from: Option<Vec<AddressBlock>>,
     pub proxy_protocol: bool,
 }
@@ -327,7 +329,8 @@ struct WrittenHost {
     id: HostId,
     hostname: HostName,
     mode: ModeName,
-    to: HostTarget,
+    #[serde(default)]
+    to: Option<HostTarget>,
     certificate: Option<CertificateId>,
     from: Option<Vec<AddressBlock>>,
     #[serde(default)]

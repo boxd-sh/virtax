@@ -1,7 +1,7 @@
 use prost_reflect::DynamicMessage;
 use serde_json::{Value, json};
 use virtax_client::shape::{self, Said};
-use virtax_cluster::proto::{Certificate, Host, Person, Placed, certificate, host};
+use virtax_cluster_proto::{Certificate, Host, Person, Placed, certificate, host};
 use virtax_control_api::access::{MeAnswer, me_answer};
 use virtax_control_api::disk::{FromImageRequest, credentials};
 use virtax_control_api::host::{CreateRequest as HostRequest, certificate_choice};

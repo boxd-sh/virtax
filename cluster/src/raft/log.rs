@@ -2,7 +2,7 @@ use std::fmt::Debug;
 use std::io;
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use openraft::type_config::alias::{EntryOf, LogIdOf, VoteOf};
 use openraft::{LogState, OptionalSend, RaftLogReader};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::sync::watch;
 
 use super::{Types, io};
 
@@ -71,15 +72,38 @@ pub struct Log {
     at: PathBuf,
     opened: Arc<RwLock<Option<Opened>>>,
     waiting: Arc<AtomicBool>,
+    /// One past the index of the last entry written to disk, 0 when none is.
+    flushed: Arc<watch::Sender<u64>>,
+    /// One past the index of the last entry the kept state has applied, 0
+    /// when nothing is kept: the log is never purged past it.
+    kept: Arc<AtomicU64>,
+}
+
+fn after(index: u64) -> u64 {
+    index.saturating_add(1)
 }
 
 impl Log {
     pub fn open(at: &Path) -> io::Result<Self> {
+        let opened = Opened::open(at)?;
+        let last = last_in(&opened)?;
         Ok(Self {
             at: at.to_owned(),
-            opened: Arc::new(RwLock::new(Some(Opened::open(at)?))),
+            opened: Arc::new(RwLock::new(Some(opened))),
             waiting: Arc::new(AtomicBool::new(false)),
+            flushed: Arc::new(watch::Sender::new(last.map_or(0, |id| after(id.index)))),
+            kept: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    /// Follows how far the log is written to disk.
+    pub(crate) fn flushed(&self) -> watch::Receiver<u64> {
+        self.flushed.subscribe()
+    }
+
+    /// Where the state machine tells the last position it kept.
+    pub(crate) fn kept(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.kept)
     }
 
     pub fn waiting_for_room(&self) -> bool {
@@ -172,18 +196,54 @@ impl Log {
     }
 
     async fn last(&self) -> io::Result<Option<LogIdOf<Types>>> {
+        last_in(&self.current().await)
+    }
+
+    async fn at(&self, index: u64) -> io::Result<Option<LogIdOf<Types>>> {
         self.current()
             .await
             .entries
-            .last_key_value()
-            .map(|guard| {
-                let value = guard.value().map_err(io)?;
+            .get(index.to_be_bytes())
+            .map_err(io)?
+            .map(|value| {
                 serde_json::from_slice::<EntryOf<Types>>(&value)
                     .map(|entry| entry.log_id)
                     .map_err(io)
             })
             .transpose()
     }
+
+    /// What a purge up to `asked` may go to: never past the last entry the
+    /// kept state has applied, since only the log brings a node from its kept
+    /// state to what it had applied.
+    async fn held_back(&self, asked: LogIdOf<Types>) -> io::Result<Option<LogIdOf<Types>>> {
+        let kept = self.kept.load(Ordering::Acquire);
+        if after(asked.index) <= kept {
+            return Ok(Some(asked));
+        }
+        tracing::warn!(
+            asked = asked.index,
+            kept = kept.checked_sub(1),
+            "a purge of the log past the kept state is held back to it"
+        );
+        match kept.checked_sub(1) {
+            Some(index) => self.at(index).await,
+            None => Ok(None),
+        }
+    }
+}
+
+fn last_in(opened: &Opened) -> io::Result<Option<LogIdOf<Types>>> {
+    opened
+        .entries
+        .last_key_value()
+        .map(|guard| {
+            let value = guard.value().map_err(io)?;
+            serde_json::from_slice::<EntryOf<Types>>(&value)
+                .map(|entry| entry.log_id)
+                .map_err(io)
+        })
+        .transpose()
 }
 
 impl RaftLogReader<Types> for Log {
@@ -242,10 +302,16 @@ impl RaftLogStorage<Types> for Log {
     }
 
     async fn read_committed(&mut self) -> Result<Option<LogIdOf<Types>>, io::Error> {
-        Ok(self
+        let saved = self
             .read::<Option<LogIdOf<Types>>>(COMMITTED)
             .await?
-            .flatten())
+            .flatten();
+        let held = self.last().await?.or(self.read(PURGED).await?);
+        Ok(match (saved, held) {
+            (Some(saved), Some(held)) if saved.index > held.index => Some(held),
+            (Some(_), None) => None,
+            (saved, _) => saved,
+        })
     }
 
     async fn append<I>(&mut self, entries: I, callback: IOFlushed<Types>) -> Result<(), io::Error>
@@ -253,9 +319,11 @@ impl RaftLogStorage<Types> for Log {
         I: IntoIterator<Item = EntryOf<Types>> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
+        let mut last = None;
         let changes = entries
             .into_iter()
             .map(|entry| {
+                last = Some(entry.log_id.index);
                 Ok(Change::Insert(
                     Space::Entries,
                     entry.log_id.index.to_be_bytes().to_vec(),
@@ -264,6 +332,15 @@ impl RaftLogStorage<Types> for Log {
             })
             .collect::<io::Result<Vec<_>>>()?;
         self.written("entries", &changes).await?;
+        if let Some(last) = last {
+            self.flushed.send_if_modified(|flushed| {
+                let moved = after(last) > *flushed;
+                if moved {
+                    *flushed = after(last);
+                }
+                moved
+            });
+        }
         callback.io_completed(Ok(()));
         Ok(())
     }
@@ -284,10 +361,21 @@ impl RaftLogStorage<Types> for Log {
             })
             .collect::<io::Result<Vec<_>>>()?;
         drop(entries);
-        self.written("a truncation", &changes).await
+        self.written("a truncation", &changes).await?;
+        self.flushed.send_if_modified(|flushed| {
+            let lowered = *flushed > from;
+            if lowered {
+                *flushed = from;
+            }
+            lowered
+        });
+        Ok(())
     }
 
     async fn purge(&mut self, log_id: LogIdOf<Types>) -> Result<(), io::Error> {
+        let Some(log_id) = self.held_back(log_id).await? else {
+            return Ok(());
+        };
         let opened = self.current().await;
         let mut changes = vec![Change::Insert(
             Space::Meta,
@@ -304,6 +392,9 @@ impl RaftLogStorage<Types> for Log {
         self.written("a purge", &changes).await
     }
 }
+
+#[cfg(test)]
+mod kept_tests;
 
 #[cfg(test)]
 mod tests {

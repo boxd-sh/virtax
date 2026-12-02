@@ -1,4 +1,8 @@
+#[cfg(test)]
+mod boxd_kernel_tests;
 mod control_api;
+#[cfg(test)]
+mod kernels_tests;
 mod render;
 mod spec;
 mod ssh;
@@ -28,7 +32,7 @@ Quickstart:
 Requirements:
   - Target hosts: Ubuntu/Debian x86_64 with systemd
   - Access: non-interactive SSH (~/.ssh/config, ssh-agent, ProxyJump) and passwordless sudo
-  - Workers: /dev/kvm, NVMe-oF storage, and Ubuntu generic kernel matching the release's virtax_host.ko
+  - Workers: /dev/kvm, NVMe-oF storage, and an Ubuntu kernel the release carries virtax_host.ko for
 
 State & Releases:
   - Generated cluster secrets (kek, node-key, default CA, operator api-key) are saved in

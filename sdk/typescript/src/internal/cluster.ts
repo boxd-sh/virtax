@@ -1,6 +1,6 @@
 import type { Cancel, Described, KeyId, MachineId, Matching, NodeName, Ref, ServiceName } from "../common.js";
 import type { Machine } from "../machine.js";
-import type { Cluster, Health, Membership, Node, NodeKind, Nodes, Pool, Version } from "../node.js";
+import type { Cluster, Health, Membership, Node, NodeKind, Nodes, Pool, Totals, Version } from "../node.js";
 import type { ClusterEvent, Events } from "../events.js";
 import type { Access, ApiKey, Person } from "../access.js";
 import type { GuestService, GuestServices, Hook, HostService, HostServices } from "../services.js";
@@ -142,6 +142,19 @@ export class Cluster$ implements Cluster {
   async version(): Promise<Version> {
     const answer = await this.wire.unary("Cluster", "Version", {});
     return { build: answer["build"] ?? "", differing: answer["differing"] ?? [] };
+  }
+
+  async totals(): Promise<Totals> {
+    const answer = await this.wire.unary("Cluster", "Totals", {});
+    return {
+      workers: answer["workers"] ?? 0,
+      machines: answer["machines"] ?? 0,
+      cpus: Number(answer["cpus"] ?? 0),
+      memory: Number(answer["memory"] ?? 0),
+      memoryUsed: Number(answer["memory_used"] ?? 0),
+      pool: Number(answer["pool"] ?? 0),
+      poolUsed: Number(answer["pool_used"] ?? 0),
+    };
   }
 
   async pool(): Promise<Pool> {

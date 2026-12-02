@@ -184,6 +184,7 @@ failures! {
     proto::NotWorker => "virtax.cluster.NotWorker", Invalid, "the node is not a worker";
     proto::PoolFull => "virtax.cluster.PoolFull", Exhausted, "the pool has no room left to hand out";
     proto::NotItsWorker => "virtax.cluster.NotItsWorker", Forbidden, "only the worker the machine is on, or is moving to, reports of it";
+    proto::NotSwitched => "virtax.cluster.NotSwitched", Conflict, "the cluster is not as the switch expects it: the machine stays where it is";
     proto::NoSuchKey => "virtax.cluster.NoSuchKey", Missing, "no such API key";
     proto::Malformed => "virtax.cluster.Malformed", Invalid, "the change does not carry what applying it needs";
     proto::NotWaiting => "virtax.cluster.NotWaiting", Missing, "nothing of that is waiting; it may have taken too long";
@@ -430,6 +431,7 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
         Change::NodeHeld(_) => Err(malformed("a change this build does not apply yet")),
         Change::CertificateIssued(issued) => public::certificate_issued(state, issued),
         Change::CertificateFailed(failed) => public::certificate_failed(state, failed),
+        Change::CertificateOrdered(ordered) => public::certificate_ordered(state, ordered),
         Change::AcmeAccount(account) => public::acme_account(state, account),
         Change::Prove(prove) => public::prove(state, prove),
         Change::Proved(proved) => public::proved(state, &proved.certificate),
@@ -522,6 +524,7 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
         Change::WakeMachine(change) => wake(state, change),
         Change::CaptureMachine(change) => capture(state, change),
         Change::MoveMachine(change) => move_machine(state, change),
+        Change::Switch(change) => switch::switch(state, change),
         Change::ResizeMachine(change) => resize(state, change),
         Change::PlugDevice(change) => plug(state, change),
         Change::UnplugDevice(change) => unplug(state, change),
@@ -989,6 +992,7 @@ fn new_disk(
         chain,
         open: None,
         held: None,
+        left: None,
     });
     let answer = Answer::of(&disk);
     state.disks.push(disk);
@@ -2098,6 +2102,9 @@ fn dropped(state: &mut proto::State, report: &proto::reported::Dropped) -> Appli
 mod start_tests;
 
 #[cfg(test)]
+mod move_called_off_tests;
+
+#[cfg(test)]
 mod point_carried_tests;
 
 #[cfg(test)]
@@ -2117,6 +2124,9 @@ mod move_held_tests;
 
 #[cfg(test)]
 mod stop_tests;
+
+#[cfg(test)]
+mod stuck_move_tests;
 
 fn wake(state: &mut proto::State, change: proto::WakeMachine) -> Applied {
     let at = machine_at(state, &change.machine)?;
@@ -2245,6 +2255,26 @@ fn stayed(state: &mut proto::State, stayed: proto::reported::Stayed) -> Applied 
     if !told {
         return Ok(Answer::of(&*machine));
     }
+    if doing == proto::Doing::Move && !stayed.point.is_empty() {
+        let point = stayed.point.clone();
+        let named = state.points.iter().any(|known| known.id == point)
+            || state.carried.values().any(|hidden| *hidden == point)
+            || state
+                .machines
+                .iter()
+                .any(|machine| machine.from.as_deref() == Some(point.as_str()));
+        if !named {
+            state.taken.retain(|taken| taken.point != point);
+            pool::free(
+                state,
+                &proto::StoredLayerName {
+                    name: Some(proto::stored_layer_name::Name::State(point)),
+                },
+                pool::Release::HeldToo,
+            );
+        }
+    }
+    let machine = &mut state.machines[at];
     let hibernating = doing == proto::Doing::Hibernation && machine.wanted() == Phase::Hibernated;
     if hibernating {
         let phase = machine.phase();
@@ -3119,6 +3149,7 @@ fn stop_unstartable(state: &mut proto::State) {
         let machine = &mut state.machines[at];
         machine.set_wanted(Phase::Stopped);
         machine.on = None;
+        machine.moving = None;
         machine.from = None;
         machine.waiting = None;
         machine.called_off = Some(proto::LastCalledOff {
@@ -3267,7 +3298,7 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
             at: None,
         });
     }
-    if to == Phase::Hibernated {
+    if matches!(to, Phase::Hibernated | Phase::Stopped) {
         machine.moving = None;
     }
     if matches!(to, Phase::Hibernated | Phase::Stopped)
@@ -3376,6 +3407,9 @@ mod registries;
 mod room;
 #[cfg(test)]
 mod room_tests;
+mod switch;
+#[cfg(test)]
+mod switch_tests;
 pub use registries::{registry, registry_of};
 #[cfg(test)]
 mod registries_tests;

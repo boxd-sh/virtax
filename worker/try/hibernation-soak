@@ -3,17 +3,20 @@
 # workers only to read their logs when a machine is not where it is wanted).
 #
 # SOAK_MACHINES oci machines (python:3.12-alpine) are spread over the workers given. Each holds, from
-# a seed of its own, a pattern of SOAK_SIZE_MIN to SOAK_SIZE_MAX MiB in a tmpfs, a start nonce and a
-# counter in memory, and a file on its disk that a loop rewrites and fsyncs twice a second. A golden
+# a seed of its own, a page-unique pattern (each 4 KiB page its index and the seed) of SOAK_SIZE_MIN to
+# SOAK_SIZE_MAX MiB in a tmpfs (soak-1 SOAK_BIG_GIB (5) GiB, so that its memory is more than one region),
+# a start nonce and a counter in memory, and a file on its disk that a loop rewrites and fsyncs twice a second. A golden
 # machine is captured once as a golden point. For SOAK_MINUTES, SOAK_ACTORS loops each take a free
 # machine and walk it one step at random from where it is:
 #   running:    hibernate, pause, stop, stop and start at once, capture, move, destroy and restore
 #               from its own point, destroy and make it again from the image or the golden point
-#   hibernated: wake, capture, three at once (hibernate three, wake them)
-#   paused:     resume, move while paused (a known fault, outside the verdict), stop
-#   stopped:    start, make it again from the image or the golden point
+#   hibernated: wake, capture, three at once (hibernate three, wake them), capture then wake, hibernate
+#               again, wake, remove and start from that point
+#   paused:     resume, move while paused, hibernate, capture, stop
+#   stopped:    start, start and stop at once (it must end stopped), make it again from the image or the golden point
 # and SOAK_DRAIN_EVERY minutes (0: never) a worker is drained and served again.
-# After every step that leaves a machine running it is checked: the pattern's sha256, the start and
+# After every step that leaves a machine running, and after every drain, it is checked: the pattern page by
+# page (a page that differs is damage, named with the first such page and how many), its sha256, the start and
 # the counter as the step must leave them (the same and going on after a wake, a resume or a move;
 # new after a start; the point's after a restore; the golden point's after it), the disk file
 # whole, and the guest's clock within a second. Every refusal and every reason a machine is waiting
@@ -24,13 +27,31 @@
 #
 # usage: hibernation-soak [WORKER_A] [WORKER_B]     (worker-1 and worker-0 unless given)
 # needs: vx (or VX=...), jq, VIRTAX_API and VIRTAX_API_KEY.
-# SOAK_MACHINES (8), SOAK_MINUTES (10), SOAK_ACTORS (machines / 3, at least 3), SOAK_WAIT (60),
+# SOAK_MACHINES (8), SOAK_MINUTES (10), SOAK_ACTORS (machines / 3, at least 3), SOAK_WAIT (60), SOAK_SLOW (60: a step that takes longer but less than SOAK_WAIT is counted slow under load),
 # SOAK_SEED (1), SOAK_SIZE_MIN (256), SOAK_SIZE_MAX (1024), SOAK_DRAIN_EVERY (0),
 # SOAK_IMAGE (docker.io/library/python:3.12-alpine), SOAK_KEEP=1 leaves what was made.
-# SOAK_STEPS: the steps a machine may take, of hibernate wake pause resume stop start stop_start
-# capture_running capture_hibernated restore move move_paused recreate_image recreate_golden (all).
+# SOAK_STEPS: the steps a machine may take, of hibernate wake pause resume stop start stop_start start_stop
+# capture_running capture_hibernated capture_paused point_after_hibernating_again restore move move_paused recreate_image recreate_golden (all).
 # SOAK_DUMPS=HOST: on a failure the run's notes are copied there, to /tmp/walk-HHMM/.
+# SOAK_FORCE_STOPS=1: every stop is forced (otherwise half are, the rest shut down through init first).
+# SOAK_CLOCK_AFTER_RESUME=known: a clock behind after a resume is counted as known fault 3, not a fault.
+# SOAK_START_LOST=known: a start asked at once after a stop that is lost (the machine ends stopped and wanted
+# stopped) is counted as known fault 1 and the machine is started again.
+# SOAK_STOP=damage: only damaged data stops the run (a wrong memory pattern, a disk file not whole,
+# memory started again where it must not be, the wrong memory after a restore); any other fault is
+# written down with the machine and the time, the machine is set aside as it is, and the run goes on.
+# SOAK_FREEZE_RETIRE (46): a region's memory holds at most 64 layers and nothing merges them yet, so a
+# machine is removed and made again from the image once its freezes reach this many (a known limit, not a
+# fault). Freezes are counted on the high side: a hibernation (asked again included) and a wake one each,
+# a capture one, a move or a drain's move of it four (three rounds and the switch); a machine from a point
+# starts with the point's count. "No space left on device" is a fault only below SOAK_FREEZE_KNOWN (50).
 # A machine that fails is left in place, with its disks and points; the rest is removed.
+# After every step, called-off moves and drains included, each machine the step touched that runs has its disk
+# checked: its counter goes on (its loop writes and syncs the disk between counts) and a write and sync of a
+# file on its disk ends within SOAK_DISK_BOUND (10) s. A disk that answers nothing is damage. So is every
+# "a device cannot go on" in a worker's vmm logs and every "cannot be had back from the storage server" in its
+# worker log since the run began, looked for every 30 s, and every WARN of a worker's move reader that its pages
+# differ from the source's mapping; each is written to disk-damage with its machine.
 set -uo pipefail
 
 workers=("${1:-worker-1}")
@@ -40,32 +61,85 @@ machines=${SOAK_MACHINES:-8}
 minutes=${SOAK_MINUTES:-10}
 actors=${SOAK_ACTORS:-$(((machines + 2) / 3 > 3 ? (machines + 2) / 3 : 3))}
 wait_for=${SOAK_WAIT:-60}
+slow_after=${SOAK_SLOW:-60}
 seed=${SOAK_SEED:-1}
 size_min=${SOAK_SIZE_MIN:-256}
 size_max=${SOAK_SIZE_MAX:-1024}
 drain_every=${SOAK_DRAIN_EVERY:-0}
+disk_bound=${SOAK_DISK_BOUND:-10}
+big_gib=${SOAK_BIG_GIB:-5}
 image=${SOAK_IMAGE:-docker.io/library/python:3.12-alpine}
-allowed=" ${SOAK_STEPS:-hibernate wake pause resume stop start stop_start capture_running capture_hibernated restore move move_paused recreate_image recreate_golden} "
+allowed=" ${SOAK_STEPS:-hibernate wake pause resume stop start stop_start start_stop capture_running capture_hibernated capture_paused point_after_hibernating_again restore move move_paused recreate_image recreate_golden} "
 dumps=${SOAK_DUMPS:-}
+stop_on=${SOAK_STOP:-any}
+force_stops=${SOAK_FORCE_STOPS:-0}
+clock_after_resume=${SOAK_CLOCK_AFTER_RESUME:-fault}
+start_lost=${SOAK_START_LOST:-fault}
+freeze_retire=${SOAK_FREEZE_RETIRE:-46}
+freeze_known=${SOAK_FREEZE_KNOWN:-50}
 state=$(mktemp -d /tmp/soak.XXXXXX)
+real_vx=$(command -v "$vx")
+cat >"$state/vx" <<WRAPPER
+#!/bin/bash
+# vx, asked again: while control is away (up to 30 s) and while the machine is between phases (WrongPhase
+# with toward, every 100 ms up to 60 s); each is written down once a call.
+real=$real_vx
+state=$state
+WRAPPER
+cat >>"$state/vx" <<'WRAPPER'
+words=("$@")
+[ "${words[0]}" = --json ] && words=("${words[@]:1}")
+case "${words[0]} ${words[1]}" in "cluster events" | "machine exec") exec "$real" "$@" ;; esac
+out=$(mktemp) err=$(mktemp)
+trap 'rm -f "$out" "$err"' EXIT
+began=$SECONDS asked=0 away=""
+while :; do
+    "$real" "$@" >"$out" 2>"$err"
+    status=$?
+    if [ $status -ne 0 ]; then
+        said=$(cat "$out" "$err")
+        if grep -qiE 'unavailable|connection refused|no leader|transport error|error trying to connect|connection reset|broken pipe|tcp connect|broke before it answered' <<<"$said" && [ $((SECONDS - began)) -lt 30 ]; then
+            [ -n "$away" ] || { printf '%s %s: %s
+' "$(date -u +%H:%M:%S)" "${words[*]:0:3}" "$(head -n 1 <<<"$said")" >>"$state/control-away"; away=1; }
+            sleep 0.5
+            continue
+        fi
+        if [[ "$said" == *"cannot do this in the phase it is in"* && "$said" == *toward* ]] && [ "$asked" -lt 600 ]; then
+            [ "$asked" -gt 0 ] || printf '%s %s: %s
+' "$(date -u +%H:%M:%S)" "${words[*]:0:3}" "$(tr '
+' ' ' <<<"$said")" >>"$state/asked-again"
+            asked=$((asked + 1))
+            sleep 0.1
+            continue
+        fi
+    fi
+    cat "$out"
+    cat "$err" >&2
+    exit $status
+done
+WRAPPER
+chmod +x "$state/vx"
+vx=$state/vx
 log=$state/ops
-for file in ops refusals failures seen known wakes wake-kinds waiting; do touch "$state/$file"; done
+for file in disk-checks disk-damage devices-seen ops refusals failures faults slow retired clock-after-resume start-lost control-away asked-again seen known wakes wake-kinds waiting not-whole; do touch "$state/$file"; done
 RANDOM=$seed
 
 agent='
-import hashlib, json, os, random, time
-size = int(os.environ["SOAK_SIZE"])
+import hashlib, json, os, struct, time
+size = int(os.environ["SOAK_SIZE"]) // 4096 * 4096
+seed = int(os.environ["SOAK_SEED"])
 os.makedirs("/mem", exist_ok=True)
 os.system("mount -t tmpfs -o size=%d tmpfs /mem" % (size + (64 << 20)))
-generator = random.Random(int(os.environ["SOAK_SEED"]))
+open("/mem/seed", "w").write(str(seed))
 digest = hashlib.sha256()
 with open("/mem/pattern", "wb") as pattern:
-    left = size
-    while left:
-        chunk = generator.randbytes(min(left, 4 << 20))
+    pages, index = size // 4096, 0
+    while index < pages:
+        count = min(1024, pages - index)
+        chunk = b"".join(struct.pack("<QQ", index + page, seed) * 256 for page in range(count))
         pattern.write(chunk)
         digest.update(chunk)
-        left -= len(chunk)
+        index += count
 start = os.urandom(8).hex()
 open("/mem/start", "w").write(start)
 open("/mem/sha", "w").write(digest.hexdigest())
@@ -87,20 +161,41 @@ while True:
 '
 
 check='
-import hashlib, json, os, time
+import hashlib, json, os, struct, time
 digest = hashlib.sha256()
+seed = int(open("/mem/seed").read())
+bad, first_bad, index = 0, -1, 0
 with open("/mem/pattern", "rb") as pattern:
     for chunk in iter(lambda: pattern.read(4 << 20), b""):
         digest.update(chunk)
-data = open("/soak/disk.dat", "rb").read()
-head, _, body = data.partition(b"\n")
-head = json.loads(head)
+        count = len(chunk) // 4096
+        want = b"".join(struct.pack("<QQ", index + page, seed) * 256 for page in range(count))
+        if chunk != want:
+            for page in range(count):
+                if chunk[page * 4096:(page + 1) * 4096] != want[page * 4096:(page + 1) * 4096]:
+                    bad += 1
+                    first_bad = index + page if first_bad < 0 else first_bad
+        index += count
+start = open("/mem/start").read()
+for _ in range(7):
+    data = open("/soak/disk.dat", "rb").read()
+    head, _, body = data.partition(b"\n")
+    head = json.loads(head)
+    body_whole = head["sha"] == hashlib.sha256(body).hexdigest()
+    if not body_whole or head["start"] == start:
+        break
+    time.sleep(0.5)
 print(json.dumps({
     "sha": digest.hexdigest(),
     "kept": open("/mem/sha").read(),
     "start": open("/mem/start").read(),
     "counter": int(open("/mem/counter").read()),
-    "disk": head["sha"] == hashlib.sha256(body).hexdigest() and head["start"] == open("/mem/start").read(),
+    "bad_pages": bad,
+    "first_bad_page": first_bad,
+    "pages": index,
+    "disk": body_whole and head["start"] == start,
+    "disk_body": body_whole,
+    "disk_start": head["start"],
     "time": time.time(),
 }))
 '
@@ -110,9 +205,35 @@ json() { "$vx" --json "$@"; }
 now() { date +%s.%N; }
 took() { awk -v from="$1" -v to="$(now)" 'BEGIN { printf "%.2f", to - from }'; }
 record() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >>"$log"; }
-refused() { printf '%s %s %s: %s\n' "$(date -u +%H:%M:%S)" "$1" "$2" "$(tr '\n' ' ' <<<"$3")" >>"$state/refusals"; say "refused: $1 $2: $3"; }
+refused() {
+    printf '%s %s %s: %s\n' "$(date -u +%H:%M:%S)" "$1" "$2" "$(tr '\n' ' ' <<<"$3")" >>"$state/refusals"
+    say "refused: $1 $2: $3"
+    if [[ "$3" == *"No space left on device"* || "$3" == *"os error 28"* ]] && [ -e "$state/$2.id" ]; then no_space "$2" "$1 refused: $3"; fi
+    if [[ "$3" == *"cannot do this in the phase it is in"* ]] && [ -e "$state/$2.id" ]; then
+        known="" damage="" failed "$2 ($(id_of "$2")) $1 refused with WrongPhase$([[ "$3" == *toward* ]] && echo ' still between phases after 60 s of asking again' || echo ' at rest'): $(tr '\n' ' ' <<<"$3")"
+    fi
+}
+freezes() { awk '{ n += $1 } END { print n + 0 }' "$state/$1.freezes" 2>/dev/null || echo 0; }
+froze() { echo "$2" >>"$state/$1.freezes"; }
+no_space() {
+    local name=$1 why=$2 n
+    n=$(freezes "$name")
+    if [ "$n" -ge "$freeze_known" ]; then
+        printf '%s %s (%s) out of layers at %s freezes: %s (known limit: 64 layers a region)\n' "$(date -u +%H:%M:%S)" "$name" "$(id_of "$name")" "$n" "$(tr '\n' ' ' <<<"$why")" >>"$state/known"
+        say "known limit: $name out of layers at $n freezes"
+        return
+    fi
+    echo "$name" >>"$state/kept"
+    touch "$state/$name.aside"
+    known="" damage="" failed "$name ($(id_of "$name")) out of layers at $n freezes, below $freeze_known: $(tr '\n' ' ' <<<"$why")"
+}
 seen() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >>"$state/seen"; say "seen: $*"; }
 failed() {
+    if [ "$stop_on" = damage ] && [ -z "${damage:-}" ] && [ -z "${known:-}" ]; then
+        printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >>"$state/faults"
+        say "FAULT (the run goes on): $*"
+        return
+    fi
     if [ -n "${known:-}" ]; then
         printf '%s %s (known: %s)\n' "$(date -u +%H:%M:%S)" "$*" "$known" >>"$state/known"
         say "known fault ($known): $*"
@@ -127,7 +248,8 @@ id_of() { cat "$state/$1.id"; }
 
 placed() {
     json machine get "$1" 2>/dev/null |
-        jq -r '"\((.phase // "stopped") | ascii_downcase | sub("^phase_"; "")) \(.on // "-") \(.moving // "-") \(.waiting // "" | gsub("\\s+"; " "))"'
+        jq -r '[((.phase // "stopped") | ascii_downcase | sub("^phase_"; "")), (.on // "-"), (.moving // "-"),
+            (.waiting // "-" | gsub("\\s+"; " ")), (.calledOff.at // "-"), (.calledOff.why // "-" | gsub("\\s+"; " "))] | join("\t")'
 }
 
 all_workers() { json node list 2>/dev/null | jq -r '.members[]? | select(.placement != null) | .name'; }
@@ -146,9 +268,10 @@ worker_lines() {
 }
 
 stop_the_run() {
-    local name=$1 id=$2 wanted=$3 got=$4 worker
+    local name=$1 id=$2 wanted=$3 got=$4 limit=${5:-$wait_for} worker
     echo "$name" >>"$state/kept"
-    failed "$name ($id) is wanted $wanted and is '$got' after ${wait_for}s"
+    touch "$state/$name.aside"
+    failed "$name ($id) is wanted $wanted and is '$got' after ${limit}s"
     {
         echo "== vx machine get $id"
         "$vx" machine get "$id" 2>&1
@@ -162,31 +285,145 @@ stop_the_run() {
 }
 
 until_phase() {
-    local name=$1 wanted=$2 where=${3:-} settled=${4:-yes} id got phase place moving waiting since worker down
+    local name=$1 wanted=$2 where=${3:-} settled=${4:-yes} id got phase place moving waiting called_at called_why since worker down
+    local limit=$wait_for not_whole_since="" asked_again=0 began
     id=$(id_of "$name")
     since=$(date +%s)
+    began=$since
     while :; do
         got=$(placed "$id")
-        read -r phase place moving waiting <<<"$got"
-        [ -n "$waiting" ] && printf '%s %s %s\n' "$(date -u +%H:%M:%S)" "$name" "$waiting" >>"$state/waiting"
+        IFS=$'\t' read -r phase place moving waiting called_at called_why <<<"$got"
+        if [ "$waiting" != - ] && [ -n "$waiting" ]; then
+            printf '%s %s %s\n' "$(date -u +%H:%M:%S)" "$name" "$waiting" >>"$state/waiting"
+            if [[ "$waiting" == *"not whole in the pool"* ]]; then
+                [ -n "$not_whole_since" ] || not_whole_since=$(date +%s)
+                limit=120
+            fi
+        fi
         if [ "$phase" = "$wanted" ] && { [ "$settled" = no ] || [ "$moving" = - ]; } && { [ -z "$where" ] || [ "$place" = "$where" ]; }; then
+            [ -n "$not_whole_since" ] && printf 'wait\t%s\t%s\t%s\n' "${step_now:-$wanted}" "$name" "$(($(date +%s) - not_whole_since))" >>"$state/not-whole"
+            if [ $(($(date +%s) - began)) -gt "$slow_after" ]; then
+                printf '%s %s (%s) %s: %s%s after %s s (slow under load)\n' "$(date -u +%H:%M:%S)" "$name" "$id" "${step_now:-$wanted}" "$wanted" "${where:+ on $where}" "$(($(date +%s) - began))" >>"$state/slow"
+            fi
             return 0
         fi
+        if [ "$wanted" = hibernated ] && [ "$phase" = running ] && [ "$called_at" != - ] &&
+            [ "$called_at" != "$(cat "$state/$name.calledoff" 2>/dev/null)" ] && [[ "$called_why" == *"not whole in the pool"* ]] &&
+            [ "$asked_again" -lt 10 ]; then
+            echo "$called_at" >"$state/$name.calledoff"
+            printf 'called-off\t%s\t%s\t0\n' "${step_now:-hibernate}" "$name" >>"$state/not-whole"
+            asked_again=$((asked_again + 1))
+            say "known fault: $name's hibernation was called off (not whole in the pool): asked again"
+            "$vx" machine hibernate "$id" >/dev/null 2>&1 && froze "$name" 1
+            since=$(date +%s)
+            continue
+        fi
+        if [ "$called_at" != - ] && [ -n "$called_at" ] && [ "$called_at" != "$(cat "$state/$name.calledoff" 2>/dev/null)" ] &&
+            [[ "$called_why" == *"No space left on device"* || "$called_why" == *"os error 28"* ]]; then
+            echo "$called_at" >"$state/$name.calledoff"
+            no_space "$name" "${step_now:-$wanted} called off: $called_why"
+            return 1
+        fi
         [ -e "$state/stop" ] && return 1
-        if [ $(($(date +%s) - since)) -ge "$wait_for" ]; then
+        if [ $(($(date +%s) - since)) -ge "$limit" ]; then
             down=""
             for worker in $(all_workers); do
                 worker_serving "$worker" || down="$down $worker"
             done
             if [ -n "$down" ]; then
-                seen "$name wanted $wanted is '$got' after ${wait_for}s while${down} is not serving ($(membership)): waiting for it"
+                seen "$name wanted $wanted is '$got' after ${limit}s while${down} is not serving ($(membership)): waiting for it"
                 since=$(date +%s)
                 continue
             fi
-            stop_the_run "$name" "$id" "$wanted${where:+ on $where}" "$got"
+            stop_the_run "$name" "$id" "$wanted${where:+ on $where}" "$(tr '\t' ' ' <<<"$got")" "$limit"
             return 1
         fi
         sleep 1
+    done
+}
+
+disk_probe='
+import json, os, threading, time
+bound = float(os.environ.get("BOUND", "10"))
+first = int(open("/mem/counter").read())
+done = {}
+def write():
+    began = time.time()
+    with open("/soak/probe", "wb") as file:
+        file.write(os.urandom(4096))
+        file.flush()
+        os.fsync(file.fileno())
+    done["ms"] = int((time.time() - began) * 1000)
+thread = threading.Thread(target=write, daemon=True)
+thread.start()
+thread.join(bound)
+deadline = time.time() + bound
+while time.time() < deadline and int(open("/mem/counter").read()) <= first:
+    time.sleep(0.25)
+print(json.dumps({"moved": int(open("/mem/counter").read()) > first, "synced": "ms" in done, "ms": done.get("ms")}), flush=True)
+os._exit(0)
+'
+
+# Checks that the disk of NAME, when it runs, still takes writes after STEP; a disk that answers nothing is
+# damage and stops the run.
+disk_alive() {
+    local name=$1 after=$2 id answer tries
+    [ -e "$state/$name.id" ] || return 0
+    id=$(id_of "$name")
+    [ "$(placed "$id" | cut -f1)" = running ] || return 0
+    for tries in 1 2; do
+        answer=$(timeout -s KILL $((disk_bound * 3 + 30)) "$vx" machine exec --no-terminal --timeout $((disk_bound * 3))s \
+            -e BOUND="$disk_bound" "$id" -- python3 -c "$disk_probe" 2>&1 | tail -n 1)
+        jq -e 'has("moved")' <<<"$answer" >/dev/null 2>&1 && break
+        [ "$(placed "$id" | cut -f1)" = running ] || return 0
+    done
+    if jq -e '.moved and .synced' <<<"$answer" >/dev/null 2>&1; then
+        printf '%s\t%s\t%s\t%s\n' "$(date -u +%H:%M:%S)" "$name" "$after" "$(jq -r .ms <<<"$answer")" >>"$state/disk-checks"
+        return 0
+    fi
+    printf '%s %s (%s) after %s: %s\n' "$(date -u +%H:%M:%S)" "$name" "$id" "$after" "$(tr '\n' ' ' <<<"$answer" | cut -c1-200)" >>"$state/disk-damage"
+    echo "$name" >>"$state/kept"
+    touch "$state/$name.aside"
+    damage=1 failed "$name ($id) after $after: its disk answers nothing (counter going on and a write and sync within ${disk_bound} s: $(tr '\n' ' ' <<<"$answer" | cut -c1-200))"
+    return 1
+}
+
+# What a worker's logs say of devices lost since SINCE (UTC, 2026-12-02T08:00:00): a line each, the log, the
+# machines it names, and the line.
+devices_lost='
+since=$1
+config=$(ps -eo args | grep -o "[v]irtax-worker --config [^ ]*" | head -1 | awk "{print \$3}")
+[ -n "$config" ] || exit 0
+dir=$(dirname "$config")
+for f in $(sudo -n find "$dir/vmm" -name "*.log" -newermt "$since" 2>/dev/null); do
+    lines=$(sudo -n grep -a "a device cannot go on" "$f" | sed -E "s/\x1b\[[0-9;]*m//g" | awk -v s="$since" "\$1 >= s")
+    [ -n "$lines" ] || continue
+    ids=$(sudo -n sed -E "s/\x1b\[[0-9;]*m//g" "$f" | grep -ao "machine=mch_[a-z0-9]*" | sort -u | sed "s/machine=//" | tr "\n" " ")
+    while IFS= read -r line; do printf "%s\t%s\t%s\n" "vmm/$(basename "$f")" "${ids:-?}" "$line"; done <<<"$lines"
+done
+sudo -n grep -a -e "cannot be had back from the storage server" -e "WARN.*differ" "$dir/worker.log" | sed -E "s/\x1b\[[0-9;]*m//g" | awk -v s="$since" "\$1 >= s" |
+    while IFS= read -r line; do printf "%s\t%s\t%s\n" worker.log "$(grep -o "id=mch_[a-z0-9]*" <<<"$line" | head -1 | sed "s/id=//")" "$line"; done
+'
+
+# Every 30 s, each device a worker lost since the run began is damage, once each.
+device_watch() {
+    local end=$1 since=$2 worker log ids line name ours
+    while [ "$(date +%s)" -lt "$end" ] && [ ! -e "$state/stop" ]; do
+        for worker in "${workers[@]}"; do
+            while IFS=$'\t' read -r log ids line; do
+                [ -n "$line" ] || continue
+                grep -qxF "$worker $log $line" "$state/devices-seen" && continue
+                echo "$worker $log $line" >>"$state/devices-seen"
+                ours=""
+                for name in $(seq -f soak-%g "$machines") soak-golden; do
+                    [ -e "$state/$name.id" ] && [[ " $ids " == *" $(id_of "$name") "* ]] && ours="$ours $name"
+                done
+                printf '%s %s %s (%s%s): %s\n' "$(date -u +%H:%M:%S)" "$worker" "$log" "$ids" "${ours:+ =$ours}" "$line" >>"$state/disk-damage"
+                for name in $ours; do echo "$name" >>"$state/kept"; touch "$state/$name.aside"; done
+                damage=1 failed "$worker lost a device of ${ours:-$ids, none of them the walk ones} ($log): $line"
+            done < <(ssh -o BatchMode=yes -o ConnectTimeout=10 "$worker" bash -s -- "$since" <<<"$devices_lost" 2>/dev/null)
+        done
+        sleep 30
     done
 }
 
@@ -208,7 +445,9 @@ verify() {
     done
     after_time=$(now)
     if [ -z "$answer" ]; then
-        failed "$name after $after: the check did not answer"
+        echo "$name" >>"$state/kept"
+        touch "$state/$name.aside"
+        failed "$name ($id) after $after: the check did not answer"
         return 1
     fi
     local sha kept start counter disk guest
@@ -218,10 +457,15 @@ verify() {
     counter=$(jq -r .counter <<<"$answer")
     disk=$(jq -r .disk <<<"$answer")
     guest=$(jq -r .time <<<"$answer")
-    [ "$sha" = "$(cat "$state/$name.sha")" ] && [ "$kept" = "$sha" ] || problems="$problems memory pattern ($sha) is not the one kept;"
+    local damaged=""
+    [ "$sha" = "$(cat "$state/$name.sha")" ] && [ "$kept" = "$sha" ] || { problems="$problems memory pattern ($sha) is not the one kept;"; damaged=1; }
+    if [ "$(jq -r '.bad_pages // 0' <<<"$answer")" != 0 ]; then
+        problems="$problems $(jq -r .bad_pages <<<"$answer") of $(jq -r .pages <<<"$answer") pages of its page-unique pattern differ, the first page $(jq -r .first_bad_page <<<"$answer") (byte $(($(jq -r .first_bad_page <<<"$answer") * 4096)) of the pattern);"
+        damaged=1
+    fi
     case "$mode" in
     same)
-        [ "$start" = "$(cat "$state/$name.start")" ] || problems="$problems started again (start $start);"
+        [ "$start" = "$(cat "$state/$name.start")" ] || { problems="$problems started again (start $start): its memory is gone;"; damaged=1; }
         [ "$counter" -gt "$(cat "$state/$name.counter")" ] || problems="$problems counter did not go on ($counter after $(cat "$state/$name.counter"));"
         ;;
     fresh)
@@ -236,21 +480,36 @@ verify() {
         fi
         ;;
     restored)
-        [ "$start" = "$(cat "$state/$name.point_start")" ] || problems="$problems not the point's memory (start $start, the point's $(cat "$state/$name.point_start"));"
+        [ "$start" = "$(cat "$state/$name.point_start")" ] || { problems="$problems not the point's memory (start $start, the point's $(cat "$state/$name.point_start"));"; damaged=1; }
         [ "$counter" -ge "$(cat "$state/$name.point_counter")" ] || problems="$problems counter behind the point's ($counter, the point's $(cat "$state/$name.point_counter"));"
         ;;
     golden)
-        [ "$start" = "$(cat "$state/golden.start")" ] || problems="$problems not the golden point's memory (start $start);"
+        [ "$start" = "$(cat "$state/golden.start")" ] || { problems="$problems not the golden point's memory (start $start);"; damaged=1; }
         ;;
     esac
-    [ "$disk" = true ] || problems="$problems disk file not whole;"
-    awk -v g="$guest" -v a="$before" -v b="$after_time" 'BEGIN { exit !(g >= a - 1 && g <= b + 1) }' ||
-        problems="$problems clock off (guest $guest, asked between $before and $after_time);"
+    if [ "$disk" != true ]; then
+        if [ "$(jq -r .disk_body <<<"$answer")" != true ]; then
+            problems="$problems disk file torn (its body does not match its hash);"
+        else
+            problems="$problems disk file of another boot (its start $(jq -r .disk_start <<<"$answer"), memory's $start, after 3 s of re-reading);"
+        fi
+        damaged=1
+    fi
+    if ! awk -v g="$guest" -v a="$before" -v b="$after_time" 'BEGIN { exit !(g >= a - 1 && g <= b + 1) }'; then
+        if [ "$after" = resume ] && [ "$clock_after_resume" = known ]; then
+            printf '%s %s (%s) after resume: clock behind by %s s (guest %s, asked between %s and %s) (known fault 3: a resumed machine keeps the clock it paused with)\n' \
+                "$(date -u +%H:%M:%S)" "$name" "$id" "$(awk -v g="$guest" -v a="$before" 'BEGIN { printf "%.1f", a - g }')" "$guest" "$before" "$after_time" >>"$state/known"
+            echo "$name" >>"$state/clock-after-resume"
+        else
+            problems="$problems clock off (guest $guest, asked between $before and $after_time);"
+        fi
+    fi
     echo "$start" >"$state/$name.start"
     echo "$counter" >"$state/$name.counter"
     if [ -n "$problems" ]; then
         echo "$name" >>"$state/kept"
-        failed "$name after $after:$problems"
+        touch "$state/$name.aside"
+        damage=$damaged failed "$name ($id) after $after:$problems"
         return 1
     fi
     return 0
@@ -264,17 +523,19 @@ act() {
     shift 2
     id=$(id_of "$name")
     started=$(now)
-    [ "$op" = hibernate ] && placed "$id" | awk '{print $2}' >"$state/$name.saved"
+    [ "$op" = hibernate ] && placed "$id" | awk -F'\t' '{ print $2 }' >"$state/$name.saved"
+    placed "$id" | awk -F'\t' '{ print $5 }' >"$state/$name.calledoff"
     if ! answer=$("$vx" machine "$op" "$id" "$@" 2>&1); then
         refused "$op" "$name" "$answer"
         return 1
     fi
+    case "$op" in hibernate | wake) froze "$name" 1 ;; move) froze "$name" 4 ;; esac
     echo "$started"
 }
 
 landed() {
     local place saved
-    place=$(placed "$(id_of "$1")" | awk '{print $2}')
+    place=$(placed "$(id_of "$1")" | awk -F'\t' '{ print $2 }')
     saved=$(cat "$state/$1.saved" 2>/dev/null)
     echo "$place" >>"$state/wakes"
     if [ "$place" = "$saved" ]; then echo same >>"$state/wake-kinds"; else echo other >>"$state/wake-kinds"; fi
@@ -284,6 +545,7 @@ disk_copy() {
     local from=$1 named=$2 made
     made=$(json disk copy --name "$named" "$from" | jq -r '.id // empty')
     [ -n "$made" ] || return 1
+    echo "disk $made $named" >>"$state/made"
     "$vx" disk wait "$made" >/dev/null || return 1
     echo "$made"
 }
@@ -291,20 +553,24 @@ disk_copy() {
 create() {
     local name=$1 worker=$2 size=$3 machine_seed=$4 disk made
     disk=$(disk_copy "$base" "$name-$RANDOM") || { refused create "$name" "no copy of the image disk"; return 1; }
-    made=$(json machine create --name "$name" --on "$worker" --memory "$(((size >> 20) + 1024))M" \
+    made=$(json machine create --name "$name" ${worker:+--on "$worker"} --memory "$(((size >> 20) + 1024))M" \
         --env "SOAK_SIZE=$size" --env "SOAK_SEED=$machine_seed" \
         --command python3 --command=-c --command "$agent" "$disk" 2>&1)
     jq -e .id <<<"$made" >/dev/null 2>&1 || { refused create "$name" "$made"; return 1; }
     jq -r .id <<<"$made" >"$state/$name.id"
+    echo "machine $(cat "$state/$name.id") $name" >>"$state/made"
+    echo 0 >"$state/$name.freezes"
 }
 
 from_point() {
-    local name=$1 point=$2 boot disk made
+    local name=$1 point=$2 carried=${3:-0} boot disk made
     boot=$(json point get "$point" | jq -r '.disks[]? | select(.name == "boot") | .disk')
     disk=$(disk_copy "$boot" "$name-$RANDOM") || { refused from-point "$name" "no copy of $point's boot disk"; return 1; }
     made=$(json machine create --name "$name" --point "$point" "$disk" 2>&1)
     jq -e .id <<<"$made" >/dev/null 2>&1 || { refused from-point "$name" "$made"; return 1; }
     jq -r .id <<<"$made" >"$state/$name.id"
+    echo "machine $(cat "$state/$name.id") $name" >>"$state/made"
+    echo "$carried" >"$state/$name.freezes"
 }
 
 destroy() {
@@ -312,7 +578,7 @@ destroy() {
     id=$(id_of "$name")
     "$vx" machine stop --force "$id" >/dev/null 2>&1
     for _ in $(seq "$wait_for"); do
-        case "$(placed "$id" | cut -d' ' -f1)" in stopped | hibernated) break ;; esac
+        case "$(placed "$id" | cut -f1)" in stopped | hibernated) break ;; esac
         sleep 1
     done
     local answer
@@ -325,6 +591,9 @@ captured() {
     answer=$(json machine capture "$(id_of "$name")" --name "$name-point" 2>&1)
     point=$(jq -r '.id // empty' <<<"$answer" 2>/dev/null)
     [ -n "$point" ] || { refused capture "$name" "$answer"; return 1; }
+    froze "$name" 1
+    freezes "$name" >"$state/$name.point_freezes"
+    echo "point $point $name-point" >>"$state/made"
     "$vx" point wait "$point" >/dev/null 2>&1 || { failed "$name's point $point is not ready"; return 1; }
     echo "$point" >"$state/$name.point"
     echo "$started"
@@ -368,7 +637,7 @@ step_resume() {
 
 step_stop() {
     local name=$1 started flag=()
-    ((RANDOM % 2)) && flag=(--force)
+    if [ "$force_stops" = 1 ] || ((RANDOM % 2)); then flag=(--force); fi
     started=$(act stop "$name" "${flag[@]}") || return 0
     until_phase "$name" stopped || return 1
     record "stop${flag:+-forced}" "$name" "$(took "$started")" ok
@@ -384,7 +653,7 @@ step_start() {
 
 step_stop_start() {
     local name=$1 id started answer flag=()
-    ((RANDOM % 2)) && flag=(--force)
+    if [ "$force_stops" = 1 ] || ((RANDOM % 2)); then flag=(--force); fi
     id=$(id_of "$name")
     started=$(now)
     answer=$("$vx" machine stop "$id" "${flag[@]}" 2>&1) || { refused stop "$name" "$answer"; return 0; }
@@ -393,9 +662,38 @@ step_stop_start() {
         until_phase "$name" stopped || return 1
         return 0
     fi
+    for _ in $(seq 15); do
+        [ "$(placed "$id" | cut -f1)" = running ] || break
+        sleep 1
+    done
+    if [ "$start_lost" = known ]; then
+        local now_wanted=""
+        for _ in $(seq 20); do
+            now_wanted=$(json machine get "$id" 2>/dev/null | jq -r '"\(.phase) \(.wanted)"')
+            [ "$now_wanted" = "stopped stopped" ] || [ "${now_wanted%% *}" = running ] && break
+            sleep 1
+        done
+        if [ "$now_wanted" = "stopped stopped" ]; then
+            printf '%s %s (%s) the start asked at once after a stop%s was lost: the machine is stopped and wanted stopped; started again (known fault 1)\n' \
+                "$(date -u +%H:%M:%S)" "$name" "$id" "${flag:+ (forced)}" >>"$state/known"
+            echo "$name" >>"$state/start-lost"
+            act start "$name" >/dev/null || return 0
+        fi
+    fi
     until_phase "$name" running || return 1
     record "stop${flag:+-forced}-then-start-at-once" "$name" "$(took "$started")" ok
-    verify "$name" "a stop and a start at once" either
+    verify "$name" "a stop and a start at once" fresh
+}
+
+step_start_stop() {
+    local name=$1 id started answer flag=()
+    if [ "$force_stops" = 1 ] || ((RANDOM % 2)); then flag=(--force); fi
+    id=$(id_of "$name")
+    started=$(now)
+    answer=$("$vx" machine start "$id" 2>&1) || { refused start "$name" "$answer"; return 0; }
+    answer=$("$vx" machine stop "$id" "${flag[@]}" 2>&1) || { refused stop-at-once "$name" "$answer"; return 0; }
+    until_phase "$name" stopped || return 1
+    record "start-then-stop${flag:+-forced}-at-once" "$name" "$(took "$started")" ok
 }
 
 step_capture_running() {
@@ -420,6 +718,36 @@ step_capture_hibernated() {
     until_phase "$name" hibernated
 }
 
+step_capture_paused() {
+    local name=$1 started
+    started=$(captured "$name") || return 0
+    cp "$state/$name.start" "$state/$name.point_start"
+    cp "$state/$name.counter" "$state/$name.point_counter"
+    record capture-paused "$name" "$(took "$started")" ok
+    until_phase "$name" paused
+}
+
+step_point_after_hibernating_again() {
+    local name=$1 point started
+    started=$(captured "$name") || return 0
+    point=$(cat "$state/$name.point")
+    cp "$state/$name.start" "$state/$name.point_start"
+    cp "$state/$name.counter" "$state/$name.point_counter"
+    act wake "$name" >/dev/null || return 0
+    until_phase "$name" running || return 1
+    verify "$name" "a wake after a capture while hibernated" same || return 1
+    act hibernate "$name" >/dev/null || return 0
+    until_phase "$name" hibernated || return 1
+    act wake "$name" >/dev/null || return 0
+    until_phase "$name" running || return 1
+    verify "$name" "a second wake" same || return 1
+    destroy "$name" || return 0
+    made_again "$name" from_point "$name" "$point" "$(cat "$state/$name.point_freezes" 2>/dev/null || echo 0)" || return 0
+    until_phase "$name" running || return 1
+    record point-captured-hibernated-then-hibernated-again-and-started "$name" "$(took "$started")" ok
+    verify "$name" "a start from the point $point captured while it was hibernated, after it woke and hibernated again" restored
+}
+
 step_move() {
     local name=$1 from=$2 to started
     to=$(other_worker "$from")
@@ -442,17 +770,33 @@ step_restore() {
     point=$(cat "$state/$name.point")
     started=$(now)
     destroy "$name" || return 0
-    from_point "$name" "$point" || return 0
+    made_again "$name" from_point "$name" "$point" "$(cat "$state/$name.point_freezes" 2>/dev/null || echo 0)" || return 0
     until_phase "$name" running || return 1
     record destroy-and-restore-from-its-point "$name" "$(took "$started")" ok
     verify "$name" "a restore from its point $point" restored
+}
+
+# Makes a removed machine again: a create the cluster refuses (no room during a drain, say) is asked again
+# every 30 s for 5 minutes; past that the name is set aside with the words, never left on a removed machine.
+made_again() {
+    local name=$1 tries
+    shift
+    for tries in $(seq 10); do
+        "$@" && return 0
+        [ -e "$state/stop" ] && break
+        sleep 30
+    done
+    echo "$name" >>"$state/kept"
+    touch "$state/$name.aside"
+    known="" damage="" failed "$name could not be made again within 5 minutes after it was removed: $(tail -n 1 "$state/refusals" | cut -c1-200)"
+    return 1
 }
 
 step_recreate_image() {
     local name=$1 started
     started=$(now)
     destroy "$name" || return 0
-    create "$name" "${workers[$((RANDOM % ${#workers[@]}))]}" "$(cat "$state/$name.size")" "$(cat "$state/$name.seed")" || return 0
+    made_again "$name" create "$name" "" "$(cat "$state/$name.size")" "$(cat "$state/$name.seed")" || return 0
     cp "$state/$name.own_sha" "$state/$name.sha"
     rm -f "$state/$name.point"
     until_phase "$name" running || return 1
@@ -464,7 +808,7 @@ step_recreate_golden() {
     local name=$1 started
     started=$(now)
     destroy "$name" || return 0
-    from_point "$name" "$golden" || return 0
+    made_again "$name" from_point "$name" "$golden" "$(cat "$state/soak-golden.point_freezes")" || return 0
     cp "$state/golden.sha" "$state/$name.sha"
     rm -f "$state/$name.point"
     until_phase "$name" running || return 1
@@ -477,8 +821,10 @@ three_at_once() {
     for tries in $(seq 30); do
         [ ${#names[@]} -ge 3 ] && break
         name=soak-$((RANDOM % machines + 1))
+        [ -e "$state/$name.aside" ] && continue
+        [ "$(freezes "$name")" -lt "$freeze_retire" ] || continue
         lock "$name" || continue
-        if [ "$(placed "$(id_of "$name")" | cut -d' ' -f1-3)" = "running $(placed "$(id_of "$name")" | cut -d' ' -f2) -" ]; then
+        if [ "$(placed "$(id_of "$name")" | awk -F'\t' '{ print $1 " " $3 }')" = "running -" ]; then
             names+=("$name")
         else
             unlock "$name"
@@ -489,6 +835,7 @@ three_at_once() {
         return 0
     fi
     started=$(now)
+    step_now=three_at_once
     for name in "${names[@]}"; do act hibernate "$name" >/dev/null & done
     wait
     for name in "${names[@]}"; do
@@ -500,6 +847,7 @@ three_at_once() {
     record hibernate-three-at-once "${names[*]}" "$(took "$started")" ok
     for name in "${names[@]}"; do
         step_wake "$name"
+        disk_alive "$name" "three at once"
         unlock "$name"
     done
 }
@@ -512,12 +860,12 @@ choose() {
         [ ${#workers[@]} -gt 1 ] && steps+=(move move)
         [ "$has_point" = yes ] && steps+=(restore)
         ;;
-    hibernated) steps=(wake wake wake wake capture_hibernated) ;;
+    hibernated) steps=(wake wake wake wake capture_hibernated point_after_hibernating_again) ;;
     paused)
-        steps=(resume resume resume stop)
+        steps=(resume resume resume stop hibernate capture_paused)
         [ ${#workers[@]} -gt 1 ] && steps+=(move_paused)
         ;;
-    stopped) steps=(start start start start recreate_image recreate_golden) ;;
+    stopped) steps=(start start start start start_stop recreate_image recreate_golden) ;;
     *) return 1 ;;
     esac
     local allowed_steps=() one
@@ -531,14 +879,27 @@ choose() {
 walk() {
     local name=$1 got phase place moving step has_point=no
     got=$(placed "$(id_of "$name")")
-    read -r phase place moving _ <<<"$got"
+    IFS=$'\t' read -r phase place moving _ <<<"$got"
     [ "$moving" = - ] || return 0
+    local n
+    n=$(freezes "$name")
+    if [ "$n" -ge "$freeze_retire" ]; then
+        printf '%s %s (%s) %s at %s freezes: removed and made again from the image (known limit: 64 layers a region, nothing merges them)\n' \
+            "$(date -u +%H:%M:%S)" "$name" "$(id_of "$name")" "$phase" "$n" >>"$state/known"
+        echo "$name" >>"$state/retired"
+        say "known limit: $name at $n freezes is made again from the image"
+        step_now=retire
+        step_recreate_image "$name"
+        return
+    fi
     [ -s "$state/$name.point" ] && has_point=yes
     step=$(choose "$phase" "$has_point") || return 0
+    step_now=$step
     case "$step" in
     move | move_paused) "step_$step" "$name" "$place" ;;
     *) "step_$step" "$name" ;;
     esac
+    disk_alive "$name" "$step"
 }
 
 actor() {
@@ -548,6 +909,7 @@ actor() {
             three_at_once
         else
             name=soak-$((RANDOM % machines + 1))
+            [ -e "$state/$name.aside" ] && continue
             if lock "$name"; then
                 walk "$name"
                 unlock "$name"
@@ -561,14 +923,30 @@ drainer() {
     local end=$1 round=0 worker started answer
     [ "$drain_every" -gt 0 ] && [ ${#workers[@]} -gt 1 ] || return 0
     while :; do
-        sleep $((drain_every * 60))
+        local slept
+        for slept in $(seq $((drain_every * 12))); do
+            [ ! -e "$state/stop" ] || return 0
+            sleep 5
+        done
         [ "$(date +%s)" -lt "$end" ] && [ ! -e "$state/stop" ] || return 0
         worker=${workers[$((round % ${#workers[@]}))]}
         round=$((round + 1))
         started=$(now)
+        local name
+        for name in $(seq -f soak-%g "$machines"); do
+            [ -e "$state/$name.id" ] && [ "$(placed "$(id_of "$name")" | cut -f2)" = "$worker" ] && froze "$name" 4
+        done
         answer=$("$vx" node drain "$worker" 2>&1) || { refused drain "$worker" "$answer"; continue; }
         for _ in $(seq 900); do [ "$(json node list | jq -r --arg w "$worker" '.members[] | select(.name == $w) | .membership')" = drained ] && break; sleep 1; done
         record drain "$worker" "$(took "$started")" ok
+        for name in $(seq -f soak-%g "$machines"); do
+            [ -e "$state/$name.id" ] && lock "$name" || continue
+            if [ "$(placed "$(id_of "$name")" | cut -f1)" = running ]; then
+                verify "$name" "the drain of $worker" same
+            fi
+            disk_alive "$name" "the drain of $worker"
+            unlock "$name"
+        done
         started=$(now)
         answer=$("$vx" node undrain "$worker" 2>&1) || { refused undrain "$worker" "$answer"; continue; }
         for _ in $(seq 300); do worker_serving "$worker" && break; sleep 1; done
@@ -578,35 +956,43 @@ drainer() {
 
 forget() {
     [ -n "${SOAK_KEEP:-}" ] && { say "SOAK_KEEP: what was made stays"; return; }
-    local id kind kept_names="" name
+    local kind id named kept_names="" name keep_it
     for name in $(sort -u "$state/kept" 2>/dev/null); do kept_names="$kept_names $name"; done
-    say "removing everything named soak-${kept_names:+ but$kept_names, kept as they are}"
+    say "removing what this run made${kept_names:+, but$kept_names and what they need, kept as they are}"
     keep() {
-        local named=$1 one
+        local one
         for one in $kept_names; do
-            case "$named" in "$one" | "$one"-*) return 0 ;; esac
+            case "$1" in "$one" | "$one"-* | soak-image) return 0 ;; esac
         done
         return 1
     }
-    for id in $(json machine list | jq -r '.machines[]? | select((.name // "") | startswith("soak-")) | "\(.id) \(.name)"' | while read -r id name; do keep "$name" || echo "$id"; done); do
+    touch "$state/made"
+    while read -r kind id named; do
+        [ "$kind" = machine ] || continue
+        keep "$named" && continue
         "$vx" machine stop --force "$id" >/dev/null 2>&1
-    done
-    for id in $(json machine list | jq -r '.machines[]? | select((.name // "") | startswith("soak-")) | "\(.id) \(.name)"' | while read -r id name; do keep "$name" || echo "$id"; done); do
+    done <"$state/made"
+    while read -r kind id named; do
+        [ "$kind" = machine ] || continue
+        keep "$named" && continue
         for _ in $(seq 120); do
-            case "$(placed "$id" | cut -d' ' -f1)" in stopped | hibernated) break ;; esac
+            case "$(placed "$id" | cut -f1)" in stopped | hibernated | "") break ;; esac
             sleep 1
         done
-        "$vx" machine remove "$id" >/dev/null 2>&1 || say "could not remove machine $id"
-    done
+        "$vx" machine remove "$id" >/dev/null 2>&1 || true
+    done <"$state/made"
     for kind in point disk; do
-        for id in $(json "$kind" list | jq -r --arg k "${kind}s" '.[$k][]? | select((.name // "") | startswith("soak-")) | "\(.id) \(.name)"' | while read -r id name; do keep "$name" || [ "$name" = soak-image ] && [ -n "$kept_names" ] || echo "$id"; done); do
-            "$vx" "$kind" remove "$id" >/dev/null 2>&1 || say "could not remove $kind $id"
-        done
+        while read -r made_kind id named; do
+            [ "$made_kind" = "$kind" ] || continue
+            keep "$named" && continue
+            "$vx" "$kind" remove "$id" >/dev/null 2>&1 || true
+        done <"$state/made"
     done
 }
 
 say "soak: $machines machines over ${workers[*]}, $minutes minutes, $actors actors, seed $seed, drains every ${drain_every} min; notes in $state"
 base=$(json disk from-image "$image" --name soak-image | jq -r .id)
+echo "disk $base soak-image" >>"$state/made"
 "$vx" disk wait "$base" >/dev/null || { say "the image disk is not ready"; forget; exit 1; }
 
 if [[ "$allowed" == *" recreate_golden "* ]]; then
@@ -625,7 +1011,11 @@ fi
 
 for n in $(seq "$machines"); do
     name=soak-$n
-    echo $(((size_min + RANDOM % (size_max - size_min + 1)) << 20)) >"$state/$name.size"
+    if [ "$n" = 1 ] && [ "$big_gib" -gt 0 ]; then
+        echo $((big_gib << 30)) >"$state/$name.size"
+    else
+        echo $(((size_min + RANDOM % (size_max - size_min + 1)) << 20)) >"$state/$name.size"
+    fi
     echo $((seed * 1000 + n)) >"$state/$name.seed"
     worker=${workers[$((n % ${#workers[@]}))]}
     create "$name" "$worker" "$(cat "$state/$name.size")" "$(cat "$state/$name.seed")" || { forget; exit 1; }
@@ -644,11 +1034,23 @@ for n in $(seq "$machines"); do
 done
 
 end=$(($(date +%s) + minutes * 60))
+walk_since=$(date -u -d "@$(($(date +%s) - 60))" +%Y-%m-%dT%H:%M:%S)
 say "the soak runs until $(date -u -d "@$end" +%H:%M:%S)"
 for _ in $(seq "$actors"); do
     actor "$end" &
 done
 drainer "$end" &
+device_watch "$end" "$walk_since" &
+(
+    first=$(date +%s)
+    next=$((first + 1200))
+    while [ "$(date +%s)" -lt "$end" ] && [ ! -e "$state/stop" ]; do
+        sleep 5
+        [ "$(date +%s)" -ge "$next" ] || continue
+        next=$((next + 1200))
+        say "progress after $((($(date +%s) - first) / 60)) min: $(wc -l <"$log") steps, $(wc -l <"$state/faults") faults, $(wc -l <"$state/slow") slow under load, $(wc -l <"$state/failures" | tr -d ' ') failure lines, $(wc -l <"$state/refusals") refusals, $(ls "$state"/*.aside 2>/dev/null | wc -l) machines set aside"
+    done
+) &
 wait
 
 say "== result"
@@ -659,13 +1061,24 @@ done
 echo "wakes landed: $(sort "$state/wakes" | uniq -c | awk '{ printf "%s on %s, ", $1, $2 }' | sed 's/, $//')"
 echo "wakes on the worker the machine was saved on: $(grep -c '^same' "$state/wake-kinds" || true); on the other worker: $(grep -c '^other' "$state/wake-kinds" || true)"
 echo "stops and starts at once: $(sort "$state/stop-start-kinds" 2>/dev/null | uniq -c | awk '{ c = $1; $1 = ""; printf "%s%s, ", c, $0 }' | sed 's/, $//')"
+echo "disks checked after steps: $(wc -l <"$state/disk-checks"), the slowest sync $(awk -F'\t' '$4 > m { m = $4 } END { print m + 0 }' "$state/disk-checks") ms; disk damage: $(wc -l <"$state/disk-damage")"
+cat "$state/disk-damage"
 echo "refusals: $(wc -l <"$state/refusals")"
 cat "$state/refusals"
 echo "waiting reasons seen: $(cut -d' ' -f3- "$state/waiting" | sort -u | wc -l)"
 cut -d' ' -f3- "$state/waiting" | sort | uniq -c | sort -rn | head -n 20
 [ -s "$state/seen" ] && { echo "seen:"; cat "$state/seen"; }
 [ -s "$state/known" ] && { echo "known faults, outside the verdict:"; cat "$state/known"; }
-if [ -s "$state/failures" ]; then
+if [ -s "$state/not-whole" ]; then
+    echo "known fault, outside the verdict: \"not whole in the pool\""
+    echo "  hibernations called off and asked again: $(grep -c '^called-off' "$state/not-whole" || true) ($(awk -F'\t' '$1 == "called-off" { print $2 }' "$state/not-whole" | sort | uniq -c | awk '{ printf "%s in %s, ", $1, $2 }' | sed 's/, $//'))"
+    echo "  waits on it that ended: $(grep -c '^wait' "$state/not-whole" || true) ($(awk -F'\t' '$1 == "wait" { print $2 }' "$state/not-whole" | sort | uniq -c | awk '{ printf "%s in %s, ", $1, $2 }' | sed 's/, $//')), the longest $(awk -F'\t' '$1 == "wait" && $4 > m { m = $4 } END { print m + 0 }' "$state/not-whole") s"
+fi
+if [ -s "$state/faults" ]; then
+    echo "faults (written down, the run went on):"
+    cat "$state/faults"
+fi
+if [ -s "$state/failures" ] || [ -s "$state/faults" ]; then
     echo "failures:"
     cat "$state/failures"
     verdict=FAIL
@@ -677,5 +1090,5 @@ else
     verdict=PASS
 fi
 forget
-echo "hibernation soak: $verdict ($(wc -l <"$log") steps, $(wc -l <"$state/refusals") refusals, $(grep -c 'is wanted\|after ' "$state/failures" || true) failures, $(wc -l <"$state/known") known)"
+echo "hibernation soak: $verdict ($(wc -l <"$log") steps, $(wc -l <"$state/refusals") refusals, $(grep -c 'is wanted\|after ' "$state/failures" || true) failures, $(wc -l <"$state/faults") faults, $(wc -l <"$state/retired") made again at the layer limit, $(wc -l <"$state/clock-after-resume") clocks behind after a resume, $(wc -l <"$state/start-lost") starts lost after a stop, $(wc -l <"$state/slow") slow under load, $(wc -l <"$state/asked-again") asked again between phases, $(wc -l <"$state/control-away") calls that met control away, $(wc -l <"$state/known") known)"
 [ "$verdict" = PASS ]

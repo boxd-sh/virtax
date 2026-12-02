@@ -39,7 +39,12 @@ x509-parser.workspace = true
 
 [dev-dependencies]
 axum = { workspace = true, features = ["json", "form"] }
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 hickory-proto.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true
 toml.workspace = true
 tokio-stream.workspace = true

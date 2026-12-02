@@ -69,7 +69,7 @@ macro_rules! hidden {
     )*};
 }
 
-hidden!(SecretKey, NodeKey, ClientSecret);
+hidden!(SecretKey, NodeKey, ClientSecret, AccountKeyId, AccountKey);
 
 impl SecretKey {
     pub(crate) fn made(text: String) -> Self {
@@ -249,11 +249,60 @@ pub struct Ca {
     pub days: Option<u32>,
 }
 
+/// An issuer's external account binding: the key id and the key the
+/// authority gave, written in the configuration or kept in a file on the
+/// control node that only the control program reads.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum Account {
+    Given(Binding),
+    File(BindingFile),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Account {
-    pub key_id: String,
-    pub key: Pem,
+pub struct Binding {
+    pub key_id: AccountKeyId,
+    pub key: AccountKey,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindingFile {
+    pub file: PathBuf,
+}
+
+impl Account {
+    /// The key id, when the configuration gives it.
+    pub fn key_id(&self) -> Option<&AccountKeyId> {
+        match self {
+            Self::Given(given) => Some(&given.key_id),
+            Self::File(_) => None,
+        }
+    }
+
+    /// The binding, read from its file when it is kept in one. Only the
+    /// control program asks, when it makes the issuer's account; what goes
+    /// wrong names the file and never what it holds.
+    pub fn binding(&self) -> Result<Binding, String> {
+        let file = match self {
+            Self::Given(given) => return Ok(given.clone()),
+            Self::File(BindingFile { file }) => file,
+        };
+        let text = std::fs::read_to_string(file).map_err(|error| {
+            format!(
+                "the account binding file {} cannot be read: {}",
+                file.display(),
+                error.kind()
+            )
+        })?;
+        toml::from_str::<Binding>(&text).map_err(|_| {
+            format!(
+                "the account binding file {} does not hold a key_id and a key, and nothing else",
+                file.display()
+            )
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
@@ -760,6 +809,9 @@ mod challenges_tests;
 
 #[cfg(test)]
 mod overcommit_tests;
+
+#[cfg(test)]
+mod binding_tests;
 
 #[cfg(test)]
 mod tests {

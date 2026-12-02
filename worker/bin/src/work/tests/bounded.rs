@@ -50,8 +50,12 @@ async fn a_hand_over_the_other_worker_does_not_take_in_time_is_called_off_and_th
         let (at, stop) = (peer_at.clone(), stop.clone());
         tokio::spawn(async move {
             virtax_program::serve_unix(
-                tonic::transport::Server::builder()
-                    .add_service(crate::proto::workers_server::WorkersServer::new(peers)),
+                tonic::transport::Server::builder().add_service(
+                    crate::proto::workers_server::WorkersServer::new(super::TakesPages(
+                        peers,
+                        Arc::default(),
+                    )),
+                ),
                 &at,
                 stop,
             )
@@ -270,6 +274,7 @@ async fn a_hand_over_taken_up_after_the_move_was_forgotten_takes_nothing() {
         tonic::Request::new(crate::proto::ExpectRequest {
             machine: "m".into(),
             from: "worker-0".into(),
+            built: None,
         })
     };
 
@@ -415,6 +420,7 @@ async fn a_hand_over_taken_up_before_the_move_is_forgotten_leaves_nothing_once_i
         tonic::Request::new(crate::proto::ExpectRequest {
             machine: "m".into(),
             from: "worker-0".into(),
+            built: None,
         })
     };
 

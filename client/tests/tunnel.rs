@@ -9,7 +9,7 @@ use tonic::{Request, Response, Status};
 use virtax_client::api::cluster::cluster_server::{Cluster, ClusterServer};
 use virtax_client::api::cluster::{LeadershipAnswer, LeadershipRequest, NodesAnswer, NodesRequest};
 use virtax_client::reach_addresses;
-use virtax_cluster::proto::Control;
+use virtax_cluster_proto::Control;
 
 /// A control node reached through a tunnel: it says it leads, at an address of its own that cannot be reached from here.
 struct Behind;

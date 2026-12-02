@@ -5127,6 +5127,7 @@ dependencies = [
  "virtax-control-api",
  "virtax-machine",
  "virtax-program",
+ "virtax-sdk",
 ]
 
 [[package]]
@@ -5150,7 +5151,7 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tracing",
- "virtax-cluster",
+ "virtax-cluster-proto",
  "virtax-control-api",
  "virtax-machine",
  "virtax-program",
@@ -5170,7 +5171,6 @@ dependencies = [
  "opentelemetry_sdk",
  "prost",
  "prost-types",
- "protox",
  "rusqlite",
  "serde",
  "serde_json",
@@ -5183,10 +5183,23 @@ dependencies = [
  "toml",
  "tonic",
  "tonic-prost",
- "tonic-prost-build",
  "tracing",
+ "virtax-cluster-proto",
  "virtax-machine",
  "virtax-program",
+]
+
+[[package]]
+name = "virtax-cluster-proto"
+version = "0.0.0"
+dependencies = [
+ "prost",
+ "prost-types",
+ "protox",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "virtax-machine",
 ]
 
 [[package]]
@@ -5223,8 +5236,11 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "clap",
  "hickory-proto",
+ "http",
+ "http-body-util",
  "instant-acme",
  "libc",
  "prost",
@@ -5232,6 +5248,7 @@ dependencies = [
  "protox",
  "rcgen",
  "reqwest",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",
@@ -5268,7 +5285,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
- "virtax-cluster",
+ "virtax-cluster-proto",
  "virtax-machine",
 ]
 
@@ -5398,6 +5415,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml",
@@ -5502,6 +5520,23 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "url",
+]
+
+[[package]]
+name = "virtax-sdk"
+version = "0.0.0"
+dependencies = [
+ "prost",
+ "prost-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "virtax-client",
+ "virtax-cluster-proto",
+ "virtax-control-api",
+ "virtax-machine",
 ]
 
 [[package]]

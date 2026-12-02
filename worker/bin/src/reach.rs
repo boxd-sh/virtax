@@ -7,7 +7,8 @@ use virtax_vmm as vmm;
 use crate::names::MachineId;
 use crate::proto::reach_server::{Reach, ReachServer};
 use crate::proto::{
-    CallRequest, CallStart, Chunk, ConsoleRequest, ConsoleStart, call_request, console_request,
+    CallRequest, CallStart, Chunk, ConsoleRequest, ConsoleStart, MoveProgress, NotMoving,
+    ProgressRequest, call_request, console_request,
 };
 use crate::work::Sockets;
 
@@ -26,6 +27,17 @@ pub fn reach(
 }
 
 type Chunks = std::pin::Pin<Box<dyn Stream<Item = Result<Chunk, Status>> + Send>>;
+
+fn not_moving(machine: &str) -> Status {
+    virtax_program::failure(
+        tonic::Code::FailedPrecondition,
+        "the machine is not moving",
+        "virtax.worker.NotMoving",
+        &NotMoving {
+            machine: machine.to_owned(),
+        },
+    )
+}
 
 fn no_such_machine(machine: &str) -> Status {
     virtax_program::failure(
@@ -67,6 +79,16 @@ fn started<T>(first: Option<T>) -> Result<T, Status> {
 
 #[tonic::async_trait]
 impl Reach for Reached {
+    async fn progress(
+        &self,
+        request: Request<ProgressRequest>,
+    ) -> Result<
+        Response<std::pin::Pin<Box<dyn Stream<Item = Result<MoveProgress, Status>> + Send>>>,
+        Status,
+    > {
+        Err(not_moving(&request.into_inner().machine))
+    }
+
     async fn console(
         &self,
         request: Request<Streaming<ConsoleRequest>>,

@@ -187,7 +187,8 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
     tokio::spawn(world::watch(api.clone(), stop.clone()));
     tokio::spawn(own::keep(api.clone(), stop.clone()));
     tokio::spawn(build::tell(api.clone(), stop.clone()));
-    tokio::try_join!(
+    let cluster = Arc::clone(&api.cluster);
+    let served = tokio::try_join!(
         virtax_program::serve_tcp_within(
             virtax_program::server()
                 .add_service(gate.layer(api_layer.layer(ClusterServer::new(api.clone()))))
@@ -227,6 +228,8 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
             stop,
             STOPPING,
         ),
-    )?;
+    );
+    cluster.stop().await;
+    served?;
     Ok(())
 }

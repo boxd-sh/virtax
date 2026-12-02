@@ -62,7 +62,7 @@ export class Runtime$ implements HostServiceRuntime {
     const found = methods()["WhoIs"]!;
     return new Promise((resolve, reject) => {
       this.#client.makeUnaryRequest(found.path, found.requestSerialize, found.responseDeserialize, { address }, new grpc.Metadata(), {}, (error, answer) => {
-        if (!error) return resolve(machineOut(answer as W, { disks: new Map(), public: new Map() }));
+        if (!error) return resolve(machineOut(answer as W));
         const failure = failureOf(error);
         if (failure.failure.class === "missing") return resolve(undefined);
         reject(failure);

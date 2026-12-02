@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package virtax.worker;
 
+import "virtax/vmm/vmm.proto";
+
 service Workers {
   rpc Expect(ExpectRequest) returns (ExpectAnswer);
   rpc Bring(Coming) returns (BringAnswer);
@@ -24,6 +26,10 @@ service Workers {
 message ExpectRequest {
   string machine = 1;
   string from = 2;
+  // How the machine is built where it runs now, as its vmm there says: what
+  // the vmm kept for it here is prepared as. Without it the machine is taken
+  // and started at the carry-on, as before.
+  virtax.vmm.AsBuilt built = 3;
 }
 
 message ExpectAnswer {
@@ -101,9 +107,9 @@ message PageChunk {
   bytes data = 4;
   // Instead of data: this many bytes from `at` are all zeros, and only named.
   uint64 zeros = 5;
-  // In the first chunk of round 0 only: the source's frozen layer whose pages
-  // round 0 sends, which the pages kept on the worker the machine moves to
-  // stand for.
+  // In the first chunk of round 0 only: the source's frozen layers whose pages
+  // round 0 sends, one per region of the machine's memory, joined by commas,
+  // which the pages kept on the worker the machine moves to stand for.
   string over = 6;
 }
 

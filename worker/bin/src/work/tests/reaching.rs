@@ -108,8 +108,12 @@ async fn a_move_asks_again_a_worker_it_moves_to_that_is_still_coming_up() {
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(1500)).await;
             virtax_program::serve_unix(
-                tonic::transport::Server::builder()
-                    .add_service(crate::proto::workers_server::WorkersServer::new(peers)),
+                tonic::transport::Server::builder().add_service(
+                    crate::proto::workers_server::WorkersServer::new(super::TakesPages(
+                        peers,
+                        Arc::default(),
+                    )),
+                ),
                 &at,
                 stop,
             )

@@ -1,0 +1,405 @@
+use super::*;
+
+/// A worker-1 that a machine `m` of worker-0 moves to: its memory is a region
+/// over a layer the pool has whole, which worker-1 does not hold, and its own
+/// layer on worker-0.
+struct Destination {
+    local: Arc<Local>,
+    here: Arc<Mutex<Here>>,
+    memory: FakeMemory,
+    client: crate::proto::workers_client::WorkersClient<tonic::transport::Channel>,
+    stop: CancellationToken,
+    working: tokio::task::JoinHandle<anyhow::Result<()>>,
+    layer: MemoryLayerName,
+    _directory: tempfile::TempDir,
+}
+
+impl Destination {
+    async fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let local = Arc::new(
+            Local::open(
+                "worker-1".into(),
+                directory.path().join("record.json"),
+                || State::new(64 * MIB, Vec::new()),
+            )
+            .unwrap(),
+        );
+        want(
+            &local,
+            Want::Volume {
+                volume: "m.root".into(),
+                size: 64 * MIB,
+                over: Vec::new(),
+            },
+        )
+        .await;
+        want(
+            &local,
+            Want::Create {
+                machine: "m".into(),
+                shape: Shape {
+                    cpus: 1,
+                    memory: 64 * MIB,
+                    boot: "root".into(),
+                    nets: Vec::new(),
+                },
+                boot: Boot::Kernel {
+                    kernel: "/kernel".into(),
+                    command_line: String::new(),
+                    assets: None,
+                },
+                disks: vec![Disk {
+                    name: "root".into(),
+                    volume: "m.root".into(),
+                }],
+            },
+        )
+        .await;
+        let layer = MemoryLayerName::from("m.18ed0001");
+        local
+            .change(|state| {
+                state.memory.insert(
+                    layer.clone(),
+                    crate::state::MemoryLayer {
+                        size: 64 * MIB,
+                        segments: Vec::new(),
+                        whole: true,
+                        here: BTreeSet::from([NodeName::from("worker-0")]),
+                    },
+                );
+                if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                    m.on = Some("worker-0".into());
+                    m.moving = Some("worker-1".into());
+                    m.regions = vec![crate::state::Region {
+                        at: 0,
+                        size: 64 * MIB,
+                        layers: vec![layer.clone(), MemoryLayerName::from("m.18ed0002")],
+                    }];
+                }
+            })
+            .unwrap();
+        let stop = CancellationToken::new();
+        let here: Arc<Mutex<Here>> = Arc::default();
+        let link_at = directory.path().join("link.sock");
+        let storage = FakeStorage {
+            cluster: local.clone(),
+            kept: Arc::default(),
+            here: here.clone(),
+            lives: Arc::default(),
+        };
+        let (at, serving_stop) = (link_at.clone(), stop.clone());
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                serving_stop,
+            )
+            .await
+        });
+        let memory = FakeMemory::default();
+        let (peers, asked) = crate::peers::peers();
+        let workers_at = directory.path().join("workers.sock");
+        {
+            let (at, stop) = (workers_at.clone(), stop.clone());
+            tokio::spawn(async move {
+                virtax_program::serve_unix(
+                    tonic::transport::Server::builder()
+                        .add_service(crate::proto::workers_server::WorkersServer::new(peers)),
+                    &at,
+                    stop,
+                )
+                .await
+            });
+        }
+        let client = crate::proto::workers_client::WorkersClient::new(
+            virtax_program::unix_channel(workers_at),
+        );
+        let worker = Worker::new(Parts {
+            cluster: local.clone(),
+            link: Link::open(link_at, local.clone()),
+            memory: Arc::new(memory.clone()),
+            processes: Arc::new(FakeProcesses::default()),
+            paths: Paths {
+                vmm: "virtax-vmm".into(),
+                vmms: directory.path().join("vmm"),
+                blocks: directory.path().join("blocks.sock"),
+                held: directory.path().join("held.json"),
+                taps: "vx".into(),
+            },
+            spare: 0,
+            sockets: Sockets::default(),
+            maker: None,
+            network: None,
+            nets: nets(),
+        })
+        .unwrap()
+        .with_silences(crate::work::Silences {
+            any: Duration::from_secs(60),
+            saving: Duration::from_secs(60),
+        })
+        .answering(asked);
+        let working = tokio::spawn(worker.work(stop.clone()));
+        Self {
+            local,
+            here,
+            memory,
+            client,
+            stop,
+            working,
+            layer,
+            _directory: directory,
+        }
+    }
+
+    async fn expect(&self) -> Result<tonic::Response<crate::proto::ExpectAnswer>, tonic::Status> {
+        self.client
+            .clone()
+            .expect(tonic::Request::new(crate::proto::ExpectRequest {
+                machine: "m".into(),
+                from: "worker-0".into(),
+                built: None,
+            }))
+            .await
+    }
+
+    fn holds(&self) -> bool {
+        self.memory.0.lock().unwrap().layers.contains(&self.layer)
+    }
+
+    fn ordered(&self) -> bool {
+        self.here.lock().unwrap().brings.contains(&self.layer.0)
+    }
+
+    async fn end(self) {
+        self.stop.cancel();
+        self.working.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_worker_a_machine_moves_to_brings_the_layers_of_its_memory_the_pool_has_before_its_rounds()
+ {
+    let destination = Destination::new().await;
+    assert!(!destination.holds(), "worker-1 holds none of its layers");
+
+    tokio::time::timeout(Duration::from_secs(20), destination.expect())
+        .await
+        .expect("the machine is expected within the bound")
+        .expect("the machine is expected");
+    assert!(
+        destination.ordered(),
+        "the layer under its region is ordered brought from the pool"
+    );
+    assert!(
+        destination.holds(),
+        "and it is here before the source is told to send round 0"
+    );
+    assert!(
+        destination.local.state().memory[&destination.layer]
+            .here
+            .contains(&NodeName::from("worker-1")),
+        "the cluster lists it here"
+    );
+    destination.end().await;
+}
+
+#[tokio::test]
+async fn a_layer_the_pool_is_slow_to_give_is_waited_for_and_the_machine_is_expected_once_it_is_here()
+ {
+    let destination = Destination::new().await;
+    destination.here.lock().unwrap().bringing_slowly = true;
+
+    let expecting = {
+        let mut client = destination.client.clone();
+        tokio::spawn(async move {
+            client
+                .expect(tonic::Request::new(crate::proto::ExpectRequest {
+                    machine: "m".into(),
+                    from: "worker-0".into(),
+                    built: None,
+                }))
+                .await
+                .map(|_| ())
+        })
+    };
+    tokio::pin!(expecting);
+    let early = tokio::time::timeout(Duration::from_secs(2), &mut expecting).await;
+    assert!(
+        early.is_err(),
+        "the machine is not said expected while its layer is still on its way: {early:?}"
+    );
+    assert!(
+        destination.holds(),
+        "the layer was ordered: the host module is receiving it"
+    );
+    assert!(
+        !destination.local.state().memory[&destination.layer]
+            .here
+            .contains(&NodeName::from("worker-1")),
+        "and is not here yet"
+    );
+
+    destination.here.lock().unwrap().bringing_slowly = false;
+    tokio::time::timeout(Duration::from_secs(20), &mut expecting)
+        .await
+        .expect("the machine is expected once the layer came")
+        .unwrap()
+        .expect("the machine is expected");
+    assert!(destination.holds(), "the late layer is here");
+    destination.end().await;
+}
+
+#[tokio::test]
+async fn round_0s_own_frozen_layer_is_not_waited_for_even_when_the_view_already_lists_it() {
+    let destination = Destination::new().await;
+    let frozen = MemoryLayerName::from("m.18ed0002");
+    destination
+        .local
+        .change(|state| {
+            state.memory.insert(
+                frozen.clone(),
+                crate::state::MemoryLayer {
+                    size: 64 * MIB,
+                    segments: Vec::new(),
+                    whole: false,
+                    here: BTreeSet::from([NodeName::from("worker-0")]),
+                },
+            );
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), destination.expect())
+        .await
+        .expect("the machine is expected within the bound")
+        .expect("the machine is expected");
+    destination
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.regions = vec![crate::state::Region {
+                    at: 0,
+                    size: 64 * MIB,
+                    layers: vec![
+                        destination.layer.clone(),
+                        frozen.clone(),
+                        MemoryLayerName::from("m.18ed0003"),
+                    ],
+                }];
+            }
+        })
+        .unwrap();
+    let held = tokio::time::timeout(
+        Duration::from_secs(10),
+        destination
+            .client
+            .clone()
+            .pages(tokio_stream::iter(vec![crate::proto::PageChunk {
+                machine: "m".into(),
+                round: 0,
+                over: frozen.0.clone(),
+                at: 0,
+                data: vec![0xab; 4096],
+                ..Default::default()
+            }])),
+    )
+    .await
+    .expect("round 0 is held at once: its own frozen layer is not waited for")
+    .expect("round 0 is held");
+    assert_eq!(held.into_inner().bytes, 4096);
+    let under = {
+        let module = destination.memory.0.lock().unwrap();
+        module
+            .regions
+            .values()
+            .next()
+            .expect("a region is made for the pages")
+            .0
+            .clone()
+    };
+    assert_eq!(
+        under,
+        vec![destination.layer.clone()],
+        "the region is made over the layer the pool had, not over round 0's own frozen layer"
+    );
+    destination.end().await;
+}
+
+#[tokio::test]
+async fn a_machine_of_two_regions_as_after_a_resize_is_held_with_each_regions_own_frozen_layer_left_out()
+ {
+    let destination = Destination::new().await;
+    tokio::time::timeout(Duration::from_secs(20), destination.expect())
+        .await
+        .expect("the machine is expected within the bound")
+        .expect("the machine is expected");
+    let (first, second) = (
+        MemoryLayerName::from("m.18ed0004"),
+        MemoryLayerName::from("m.18ed0005"),
+    );
+    destination
+        .local
+        .change(|state| {
+            for layer in [&first, &second] {
+                state.memory.insert(
+                    layer.clone(),
+                    crate::state::MemoryLayer {
+                        size: 64 * MIB,
+                        segments: Vec::new(),
+                        whole: false,
+                        here: BTreeSet::from([NodeName::from("worker-0")]),
+                    },
+                );
+            }
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.regions = vec![
+                    crate::state::Region {
+                        at: 0,
+                        size: 64 * MIB,
+                        layers: vec![
+                            destination.layer.clone(),
+                            first.clone(),
+                            MemoryLayerName::from("m.18ed0006"),
+                        ],
+                    },
+                    crate::state::Region {
+                        at: 64 * MIB,
+                        size: 64 * MIB,
+                        layers: vec![second.clone(), MemoryLayerName::from("m.18ed0007")],
+                    },
+                ];
+            }
+        })
+        .unwrap();
+    let held = tokio::time::timeout(
+        Duration::from_secs(10),
+        destination
+            .client
+            .clone()
+            .pages(tokio_stream::iter(vec![crate::proto::PageChunk {
+                machine: "m".into(),
+                round: 0,
+                over: format!("{},{}", first.0, second.0),
+                at: 64 * MIB,
+                data: vec![0xcd; 4096],
+                ..Default::default()
+            }])),
+    )
+    .await
+    .expect("round 0 is held at once")
+    .expect("round 0 is held");
+    assert_eq!(held.into_inner().bytes, 4096);
+    let unders: Vec<Vec<MemoryLayerName>> = {
+        let module = destination.memory.0.lock().unwrap();
+        module
+            .regions
+            .values()
+            .map(|(under, _)| under.clone())
+            .collect()
+    };
+    assert_eq!(unders.len(), 2, "one region here for each of its regions");
+    assert!(
+        unders.contains(&vec![destination.layer.clone()]) && unders.contains(&Vec::new()),
+        "each region is made over what the pool had under it, never over a round-0 frozen layer: {unders:?}"
+    );
+    destination.end().await;
+}

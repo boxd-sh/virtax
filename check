@@ -24,3 +24,6 @@ for tests in $(printf '%s\n' "$built" | sed -n 's/.*"executable":"\([^"]*\)".*/\
     sudo -n "$tests" --ignored as_root
 done
 cargo test --release --package virtax-console
+for mib in 128 512 2048; do
+    VIRTAX_BOUND_MIB=$mib cargo test --release --package virtax-storage --test engine -- --exact bound::a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at_every_instant
+done

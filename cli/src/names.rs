@@ -2,15 +2,16 @@ use std::collections::BTreeMap;
 
 use clap::{Args, Subcommand, ValueEnum};
 
-use virtax_cluster::proto as cluster;
-use virtax_control_api::{host as api, zone as zones};
+use serde_json::json;
 
 use crate::Ran;
 use crate::about;
 use crate::completion::{self, Thing};
 use crate::cx::Cx;
 use crate::failure::Failure;
-use crate::json;
+use crate::json::Json;
+use crate::machine::answer;
+use crate::making::{described, filtered, redescribed};
 use crate::out::{Item, Status, Table, View};
 use crate::shown;
 use crate::words::{self, Describe, Filter, HostTarget, Redescribe};
@@ -161,19 +162,23 @@ impl Create {
             .certifying
             .read()
             .map_err(|_| Failure::invalid("give --certificate or --issuer, not both"))?;
-        let request = api::CreateRequest {
-            hostname: self.hostname,
-            mode: self.mode.map(|mode| mode_of(mode).into()),
-            to: Some(host_target(&self.to)),
-            certificate: certified.map(choice),
-            from: about::blocks(self.from),
-            proxy_protocol: self.proxy_protocol.then_some(true),
-            described: Some(about::described(&self.describe)),
-        };
-        let control = cx.control().await?;
-        let host = control.host.create(request).await?.into_inner();
-        cx.out
-            .answer(json::of(&host, HOST), host_item(&host_seen(&host)));
+        let mut create = cx
+            .client()
+            .await?
+            .hosts()
+            .create(self.hostname, host_target(&self.to))
+            .from(self.from);
+        if let Some(mode) = self.mode {
+            create = create.mode(mode_of(mode));
+        }
+        if let Some(certified) = certified {
+            create = create.certificate(choice(certified));
+        }
+        if self.proxy_protocol {
+            create = create.proxy_protocol();
+        }
+        let host = described!(create, &self.describe).await?;
+        cx.out.answer(answer(&host), host_item(&host_seen(&host)));
         Ok(0)
     }
 }
@@ -186,14 +191,8 @@ pub struct Get {
 
 impl Get {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let control = cx.control().await?;
-        let host = control
-            .host
-            .get(api::GetRequest { host: self.id })
-            .await?
-            .into_inner();
-        cx.out
-            .answer(json::of(&host, HOST), host_item(&host_seen(&host)));
+        let host = cx.client().await?.hosts().get(self.id).await?;
+        cx.out.answer(answer(&host), host_item(&host_seen(&host)));
         Ok(0)
     }
 }
@@ -218,16 +217,17 @@ pub struct List {
 
 impl List {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::ListRequest {
-            machine: self.machine,
-            certificate: self.certificate,
-            matching: Some(about::matching(&self.filter)),
-        };
-        let control = cx.control().await?;
-        let answer = control.host.list(request).await?.into_inner();
-        let seen: Vec<HostSeen> = answer.hosts.iter().map(host_seen).collect();
+        let mut list = filtered!(cx.client().await?.hosts().list(), &self.filter);
+        if let Some(machine) = self.machine {
+            list = list.machine(machine);
+        }
+        if let Some(certificate) = self.certificate {
+            list = list.certificate(certificate);
+        }
+        let hosts = list.await?;
+        let seen: Vec<HostSeen> = hosts.iter().map(host_seen).collect();
         cx.out.answer(
-            json::of(&answer, "virtax.control.host.ListAnswer"),
+            Json::from(json!({ "hosts": answer(&hosts).value() })),
             host_table(&seen),
         );
         Ok(0)
@@ -244,14 +244,9 @@ pub struct Update {
 
 impl Update {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::UpdateRequest {
-            host: self.id,
-            described: Some(about::redescribed(&self.redescribe)),
-        };
-        let control = cx.control().await?;
-        let host = control.host.update(request).await?.into_inner();
-        cx.out
-            .answer(json::of(&host, HOST), host_item(&host_seen(&host)));
+        let update = cx.client().await?.host(self.id).update();
+        let host = redescribed!(update, &self.redescribe).await?;
+        cx.out.answer(answer(&host), host_item(&host_seen(&host)));
         Ok(0)
     }
 }
@@ -270,14 +265,13 @@ pub struct Route {
 
 impl Route {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::PointRequest {
-            host: self.id,
-            to: Some(host_target(&self.to)),
-        };
-        let control = cx.control().await?;
-        let host = control.host.point(request).await?.into_inner();
-        cx.out
-            .answer(json::of(&host, HOST), routed(&host_seen(&host)));
+        let host = cx
+            .client()
+            .await?
+            .host(self.id)
+            .point(host_target(&self.to))
+            .await?;
+        cx.out.answer(answer(&host), routed(&host_seen(&host)));
         Ok(0)
     }
 }
@@ -297,14 +291,13 @@ impl Certify {
                 "give exactly one of --certificate and --issuer",
             ));
         };
-        let request = api::CertifyRequest {
-            host: self.id,
-            certificate: Some(choice(chosen)),
-        };
-        let control = cx.control().await?;
-        let host = control.host.certify(request).await?.into_inner();
-        cx.out
-            .answer(json::of(&host, HOST), certified(&host_seen(&host)));
+        let host = cx
+            .client()
+            .await?
+            .host(self.id)
+            .certify(choice(chosen))
+            .await?;
+        cx.out.answer(answer(&host), certified(&host_seen(&host)));
         Ok(0)
     }
 }
@@ -322,14 +315,8 @@ pub struct Allow {
 
 impl Allow {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::AllowRequest {
-            host: self.id,
-            from: about::blocks(self.from),
-        };
-        let control = cx.control().await?;
-        let host = control.host.allow(request).await?.into_inner();
-        cx.out
-            .answer(json::of(&host, HOST), allowed(&host_seen(&host)));
+        let host = cx.client().await?.host(self.id).allow(self.from).await?;
+        cx.out.answer(answer(&host), allowed(&host_seen(&host)));
         Ok(0)
     }
 }
@@ -344,14 +331,13 @@ pub struct ProxyProtocol {
 
 impl ProxyProtocol {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::ProxyProtocolRequest {
-            host: self.id,
-            on: self.on == OnOff::On,
-        };
-        let control = cx.control().await?;
-        let host = control.host.proxy_protocol(request).await?.into_inner();
-        cx.out
-            .answer(json::of(&host, HOST), proxied(&host_seen(&host)));
+        let host = cx
+            .client()
+            .await?
+            .host(self.id)
+            .proxy_protocol(self.on == OnOff::On)
+            .await?;
+        cx.out.answer(answer(&host), proxied(&host_seen(&host)));
         Ok(0)
     }
 }
@@ -366,15 +352,12 @@ impl Wait {
     async fn run(self, cx: &mut Cx) -> Ran {
         cx.out
             .status(Status::Doing, &format!("Waiting for the host {}…", self.id));
-        let control = cx.control().await?;
-        let request = api::ReadyRequest { host: self.id };
-        let hosts = control.host.clone();
+        let waited = cx.client().await?.host(self.id);
         let host = tokio::select! {
-            host = crate::again::asked_again(|| { let mut asked = hosts.clone(); let request = request.clone(); async move { asked.ready(request).await } }) => host?,
+            host = crate::again::asked_again_sdk(|| { let waited = waited.clone(); async move { waited.ready().await } }) => host?,
             _ = tokio::signal::ctrl_c() => return Ok(INTERRUPTED),
         };
-        cx.out
-            .answer(json::of(&host, HOST), ready(&host_seen(&host)));
+        cx.out.answer(answer(&host), ready(&host_seen(&host)));
         Ok(0)
     }
 }
@@ -387,15 +370,10 @@ pub struct Remove {
 
 impl Remove {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let control = cx.control().await?;
-        let answer = control
-            .host
-            .remove(api::RemoveRequest { host: self.id })
-            .await?
-            .into_inner();
+        let gone = cx.client().await?.host(self.id).remove().await?;
         cx.out.answer(
-            json::of(&answer, "virtax.control.host.RemoveAnswer"),
-            host_removed(&answer.removed),
+            Json::from(json!({ "removed": gone.as_str() })),
+            host_removed(gone.as_str()),
         );
         Ok(0)
     }
@@ -443,14 +421,9 @@ pub struct ZoneCreate {
 
 impl ZoneCreate {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = zones::CreateRequest {
-            domain: self.domain,
-            described: Some(about::described(&self.describe)),
-        };
-        let control = cx.control().await?;
-        let zone = control.zone.create(request).await?.into_inner();
-        cx.out
-            .answer(json::of(&zone, ZONE), zone_item(&zone_seen(&zone)));
+        let create = cx.client().await?.zones().create(self.domain);
+        let zone = described!(create, &self.describe).await?;
+        cx.out.answer(answer(&zone), zone_item(&zone_seen(&zone)));
         Ok(0)
     }
 }
@@ -463,14 +436,8 @@ pub struct ZoneGet {
 
 impl ZoneGet {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let control = cx.control().await?;
-        let zone = control
-            .zone
-            .get(zones::GetRequest { zone: self.id })
-            .await?
-            .into_inner();
-        cx.out
-            .answer(json::of(&zone, ZONE), zone_item(&zone_seen(&zone)));
+        let zone = cx.client().await?.zones().get(self.id).await?;
+        cx.out.answer(answer(&zone), zone_item(&zone_seen(&zone)));
         Ok(0)
     }
 }
@@ -483,14 +450,10 @@ pub struct ZoneList {
 
 impl ZoneList {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = zones::ListRequest {
-            matching: Some(about::matching(&self.filter)),
-        };
-        let control = cx.control().await?;
-        let answer = control.zone.list(request).await?.into_inner();
-        let seen: Vec<ZoneSeen> = answer.zones.iter().map(zone_seen).collect();
+        let zones = filtered!(cx.client().await?.zones().list(), &self.filter).await?;
+        let seen: Vec<ZoneSeen> = zones.iter().map(zone_seen).collect();
         cx.out.answer(
-            json::of(&answer, "virtax.control.zone.ListAnswer"),
+            Json::from(json!({ "zones": answer(&zones).value() })),
             zone_table(&seen),
         );
         Ok(0)
@@ -507,14 +470,9 @@ pub struct ZoneUpdate {
 
 impl ZoneUpdate {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = zones::UpdateRequest {
-            zone: self.id,
-            described: Some(about::redescribed(&self.redescribe)),
-        };
-        let control = cx.control().await?;
-        let zone = control.zone.update(request).await?.into_inner();
-        cx.out
-            .answer(json::of(&zone, ZONE), zone_item(&zone_seen(&zone)));
+        let update = cx.client().await?.zone(self.id).update();
+        let zone = redescribed!(update, &self.redescribe).await?;
+        cx.out.answer(answer(&zone), zone_item(&zone_seen(&zone)));
         Ok(0)
     }
 }
@@ -544,17 +502,16 @@ impl ZoneSet {
         if self.values.is_empty() {
             return Err(Failure::invalid("give at least one value"));
         }
-        let request = zones::SetRequest {
-            zone: self.id,
-            name: self.name,
-            kind: kind_of(self.kind).into(),
-            values: self.values,
-            ttl: self.ttl.unwrap_or(TTL),
-        };
-        let control = cx.control().await?;
-        let zone = control.zone.set(request).await?.into_inner();
+        let ttl = std::time::Duration::from_secs(self.ttl.unwrap_or(TTL));
+        let zone = cx
+            .client()
+            .await?
+            .zone(self.id)
+            .set(self.name, kind_of(self.kind), self.values)
+            .ttl(ttl)
+            .await?;
         cx.out
-            .answer(json::of(&zone, ZONE), records_count(&zone_seen(&zone)));
+            .answer(answer(&zone), records_count(&zone_seen(&zone)));
         Ok(0)
     }
 }
@@ -571,15 +528,14 @@ pub struct ZoneUnset {
 
 impl ZoneUnset {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = zones::UnsetRequest {
-            zone: self.id,
-            name: self.name,
-            kind: kind_of(self.kind).into(),
-        };
-        let control = cx.control().await?;
-        let zone = control.zone.unset(request).await?.into_inner();
+        let zone = cx
+            .client()
+            .await?
+            .zone(self.id)
+            .unset(self.name, kind_of(self.kind))
+            .await?;
         cx.out
-            .answer(json::of(&zone, ZONE), records_count(&zone_seen(&zone)));
+            .answer(answer(&zone), records_count(&zone_seen(&zone)));
         Ok(0)
     }
 }
@@ -592,116 +548,82 @@ pub struct ZoneRemove {
 
 impl ZoneRemove {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let control = cx.control().await?;
-        let answer = control
-            .zone
-            .remove(zones::RemoveRequest { zone: self.id })
-            .await?
-            .into_inner();
+        let gone = cx.client().await?.zone(self.id).remove().await?;
         cx.out.answer(
-            json::of(&answer, "virtax.control.zone.RemoveAnswer"),
-            zone_removed(&answer.removed),
+            Json::from(json!({ "removed": gone.as_str() })),
+            zone_removed(gone.as_str()),
         );
         Ok(0)
     }
 }
 
-const HOST: &str = "virtax.cluster.Host";
-const ZONE: &str = "virtax.cluster.Zone";
 const INTERRUPTED: u8 = 130;
 
-fn mode_of(mode: Mode) -> cluster::Mode {
+fn mode_of(mode: Mode) -> virtax::HostMode {
     match mode {
-        Mode::Http => cluster::Mode::Http,
-        Mode::Tls => cluster::Mode::Tls,
-        Mode::Pass => cluster::Mode::Pass,
+        Mode::Http => virtax::HostMode::Http,
+        Mode::Tls => virtax::HostMode::Tls,
+        Mode::Pass => virtax::HostMode::Pass,
     }
 }
 
-fn kind_of(kind: RecordKind) -> cluster::RecordKind {
+fn kind_of(kind: RecordKind) -> virtax::RecordKind {
     match kind {
-        RecordKind::A => cluster::RecordKind::A,
-        RecordKind::Aaaa => cluster::RecordKind::Aaaa,
-        RecordKind::Cname => cluster::RecordKind::Cname,
-        RecordKind::Txt => cluster::RecordKind::Txt,
-        RecordKind::Mx => cluster::RecordKind::Mx,
-        RecordKind::Caa => cluster::RecordKind::Caa,
+        RecordKind::A => virtax::RecordKind::A,
+        RecordKind::Aaaa => virtax::RecordKind::Aaaa,
+        RecordKind::Cname => virtax::RecordKind::Cname,
+        RecordKind::Txt => virtax::RecordKind::Txt,
+        RecordKind::Mx => virtax::RecordKind::Mx,
+        RecordKind::Caa => virtax::RecordKind::Caa,
     }
 }
 
-fn kind_word(kind: cluster::RecordKind) -> &'static str {
-    match kind {
-        cluster::RecordKind::A => "a",
-        cluster::RecordKind::Aaaa => "aaaa",
-        cluster::RecordKind::Cname => "cname",
-        cluster::RecordKind::Txt => "txt",
-        cluster::RecordKind::Mx => "mx",
-        cluster::RecordKind::Caa => "caa",
+fn choice(certified: Certified) -> virtax::CertificateChoice {
+    match certified {
+        Certified::Certificate(certificate) => {
+            virtax::CertificateChoice::Certificate(certificate.into())
+        }
+        Certified::Issuer(issuer) => virtax::CertificateChoice::Issuer(issuer.into()),
     }
 }
 
-fn choice(certified: Certified) -> api::CertificateChoice {
-    use api::certificate_choice::Choice;
-    api::CertificateChoice {
-        choice: Some(match certified {
-            Certified::Certificate(certificate) => Choice::Certificate(certificate),
-            Certified::Issuer(issuer) => Choice::Issuer(issuer),
-        }),
-    }
+fn host_target(to: &HostTarget) -> virtax::HostTarget {
+    virtax::HostTarget::new(to.machine.clone(), to.port)
 }
 
-fn host_target(to: &HostTarget) -> cluster::HostTarget {
-    cluster::HostTarget {
-        machine: to.machine.clone(),
-        port: u32::from(to.port),
-    }
-}
-
-fn host_seen(host: &cluster::Host) -> HostSeen {
-    use cluster::host::Dns as By;
+fn host_seen(host: &virtax::Host) -> HostSeen {
     HostSeen {
-        id: host.id.clone(),
+        id: host.id.to_string(),
         hostname: host.hostname.clone(),
         name: about::named(&host.name),
-        mode: match host.mode() {
-            cluster::Mode::Http => "http",
-            cluster::Mode::Tls => "tls",
-            cluster::Mode::Pass => "pass",
-        }
-        .to_owned(),
-        to: host.to.as_ref().map_or_else(
-            || HostTarget {
-                machine: String::new(),
-                port: 0,
-            },
-            |to| HostTarget {
-                machine: to.machine.clone(),
-                port: about::port(to.port),
-            },
-        ),
-        certificate: host.certificate.clone(),
+        mode: host.mode.to_string(),
+        to: host.to.as_ref().map(|to| HostTarget {
+            machine: to.machine.to_string(),
+            port: to.port,
+        }),
+        certificate: host.certificate.as_ref().map(ToString::to_string),
         from: host.from.clone(),
         proxy_protocol: host.proxy_protocol.unwrap_or(false),
         dns: match &host.dns {
-            Some(By::Cluster(by)) => Dns::Cluster {
-                zone: by.zone.clone(),
+            Some(virtax::HostDns::Cluster { zone }) => Dns::Cluster {
+                zone: zone.to_string(),
             },
-            Some(By::Owner(by)) => Dns::Owner {
-                addresses: by.addresses.clone(),
+            Some(virtax::HostDns::Owner { addresses }) => Dns::Owner {
+                addresses: addresses.clone(),
             },
             None => Dns::Owner {
                 addresses: Vec::new(),
             },
         },
         ready: host.ready,
-        labels: about::sorted(&host.labels),
+        labels: host.labels.clone(),
         tags: host.tags.clone(),
     }
 }
 
-fn zone_seen(zone: &cluster::Zone) -> ZoneSeen {
+fn zone_seen(zone: &virtax::Zone) -> ZoneSeen {
     ZoneSeen {
-        id: zone.id.clone(),
+        id: zone.id.to_string(),
         domain: zone.domain.clone(),
         name: about::named(&zone.name),
         name_servers: zone.name_servers.clone(),
@@ -711,17 +633,17 @@ fn zone_seen(zone: &cluster::Zone) -> ZoneSeen {
             .iter()
             .map(|record| RecordSeen {
                 name: record.name.clone(),
-                kind: kind_word(record.kind()).to_owned(),
+                kind: record.kind.as_str().to_owned(),
                 values: record.values.clone(),
-                ttl: record.ttl,
-                by: match record.by() {
-                    cluster::dns_record::By::Cluster => "cluster",
-                    cluster::dns_record::By::Caller => "caller",
+                ttl: record.ttl.as_secs(),
+                by: match record.by {
+                    virtax::RecordBy::Cluster => "cluster",
+                    _ => "caller",
                 }
                 .to_owned(),
             })
             .collect(),
-        labels: about::sorted(&zone.labels),
+        labels: zone.labels.clone(),
         tags: zone.tags.clone(),
     }
 }
@@ -736,7 +658,7 @@ pub struct HostSeen {
     pub hostname: String,
     pub name: Option<String>,
     pub mode: String,
-    pub to: HostTarget,
+    pub to: Option<HostTarget>,
     pub certificate: Option<String>,
     pub from: Vec<String>,
     pub proxy_protocol: bool,
@@ -760,7 +682,7 @@ pub fn host_item(host: &HostSeen) -> View {
             ("Hostname", host.hostname.clone().into()),
             ("Name", host.name.clone().into()),
             ("Mode", host.mode.clone().into()),
-            ("To", shown::host_target(&host.to).into()),
+            ("To", shown::host_target(host.to.as_ref()).into()),
             ("Certificate", host.certificate.clone().into()),
             ("From", shown::allowed(&host.from).into()),
             ("PROXY protocol", shown::yes(host.proxy_protocol).into()),
@@ -782,7 +704,7 @@ pub fn host_table(hosts: &[HostSeen]) -> View {
                     host.id.clone().into(),
                     host.hostname.clone().into(),
                     host.mode.clone().into(),
-                    shown::host_target(&host.to).into(),
+                    shown::host_target(host.to.as_ref()).into(),
                     shown::yes(host.ready).into(),
                     host.name.clone().into(),
                 ]
@@ -796,7 +718,7 @@ pub fn routed(host: &HostSeen) -> View {
     View::Text(format!(
         "The host {} sends to {}.",
         host.hostname,
-        shown::host_target(&host.to)
+        shown::host_target(host.to.as_ref())
     ))
 }
 

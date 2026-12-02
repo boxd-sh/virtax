@@ -4,7 +4,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use virtax_client::{Api, Proof};
+use virtax::{ApiKey, Proof, SessionToken};
+use virtax_client::Api;
 
 use crate::failure::{Class, Failure};
 
@@ -138,7 +139,7 @@ fn proof_of(
     now: jiff::Timestamp,
 ) -> Result<Proof, Failure> {
     if let Some(key) = key {
-        return key.parse().map_err(|_| {
+        return key.parse::<ApiKey>().map(Proof::from).map_err(|_| {
             Failure::invalid(format!(
                 "the secret in {KEY} is not an API key's secret: it has a character that is not visible ASCII"
             ))
@@ -166,7 +167,8 @@ fn proof_of(
     remembered
         .session
         .token
-        .parse()
+        .parse::<SessionToken>()
+        .map(Proof::from)
         .map_err(|_| not_signed_in())
 }
 

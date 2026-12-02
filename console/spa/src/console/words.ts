@@ -8,7 +8,19 @@ export function called(thing: Described, id: string): string {
   return thing.name ? thing.name : shortened(id);
 }
 
-export function seen(things: Described[]): { labels: Record<string, string[]>; tags: string[] } {
+type Seen = { labels: Record<string, string[]>; tags: string[] };
+
+const seenOf = new WeakMap<readonly Described[], Seen>();
+
+export function seen(things: Described[]): Seen {
+  const known = seenOf.get(things);
+  if (known !== undefined) return known;
+  const found = seenIn(things);
+  seenOf.set(things, found);
+  return found;
+}
+
+function seenIn(things: Described[]): Seen {
   const labels: Record<string, Set<string>> = {};
   const tags = new Set<string>();
   for (const thing of things) {

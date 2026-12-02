@@ -270,6 +270,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let Some(running) = self.running.as_mut() else {
             return Ok(());
         };
+        if let Some(why) = resizing_waits(wanted) {
+            anyhow::bail!(why);
+        }
         let size = (wanted.shape.cpus, wanted.shape.memory);
         if running.altered.asked == Some(size)
             || (running.altered.asked.is_none() && (running.has.cpus, running.has.memory) == size)
@@ -548,4 +551,52 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
 enum Plug<'a> {
     Block(&'a Disk),
     Net { net: &'a Net, tap: String },
+}
+
+/// Why a machine is not resized now, if it is not: a machine that moves is
+/// neither resized nor given or relieved of processors until its move is
+/// over, since what is prepared for it on the other worker is built as it is.
+fn resizing_waits(wanted: &Machine) -> Option<String> {
+    wanted
+        .moving
+        .as_ref()
+        .map(|to| format!("it is resized once its move to {to} is over"))
+}
+
+#[cfg(test)]
+mod moving_tests {
+    use super::*;
+
+    #[test]
+    fn a_machine_that_moves_is_not_resized_until_its_move_is_over() {
+        let mut machine = Machine {
+            most: None,
+            shape: crate::state::Shape {
+                cpus: 2,
+                memory: 1 << 30,
+                boot: "root".into(),
+                nets: Vec::new(),
+            },
+            boot: crate::state::Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: Vec::new(),
+            on: Some(NodeName::from("worker-0")),
+            phase: crate::state::Phase::Running,
+            wanted: crate::state::Phase::Running,
+            from: None,
+            regions: Vec::new(),
+            moving: None,
+            gently: None,
+            begin: None,
+        };
+        assert_eq!(resizing_waits(&machine), None);
+        machine.moving = Some(NodeName::from("worker-1"));
+        assert_eq!(
+            resizing_waits(&machine).as_deref(),
+            Some("it is resized once its move to worker-1 is over")
+        );
+    }
 }

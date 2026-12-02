@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -s inherit_errexit
 
 if [ $# -ne 1 ]; then
     echo "usage: release/build <version>" >&2
@@ -42,25 +43,105 @@ cargo build --release \
 target_dir=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 bin_dir="$target_dir/release"
 
-say "locating virtax_host.ko"
-host_module=$(
-    cargo build --release --package virtax-host-module --message-format=json |
-        sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' |
-        tail -n 1
-)/module/virtax_host.ko
-
-if [ ! -f "$host_module" ]; then
-    echo "virtax_host.ko was not found at $host_module" >&2
-    exit 1
-fi
-
 modinfo_bin=$(command -v modinfo || echo /sbin/modinfo)
-kernel_release=$("$modinfo_bin" -F vermagic "$host_module" | awk '{print $1}')
-if [ -z "$kernel_release" ]; then
-    echo "could not read vermagic kernel release from $host_module" >&2
+
+# A kernel tree at one commit, configured as release/config-<release> and built as far as a module build needs: with
+# CONFIG_MODVERSIONS the module carries the CRC of every kernel symbol it uses, which only a build of the kernel itself
+# gives (vmlinux.symvers). It is built as worker/kernel/try/headers builds it, with the compiler the workers' kernel
+# was built with, and kept under the target directory so that a later release of the same tree reuses it. The tree is
+# fetched over plain https with whatever credentials git is given for it.
+prepare_tree() {
+    local kernel_release=$1 repository=$2 branch=$3 commit=$4
+    local config="$here/config-$kernel_release"
+    local tree="$target_dir/release-cache/kernels/$kernel_release"
+    if [ ! -f "$config" ]; then
+        echo "release/kernels builds $kernel_release from a tree, and release/config-$kernel_release is missing" >&2
+        exit 1
+    fi
+    local stamp="$commit $(sha256sum <"$config" | cut -d' ' -f1)"
+    if [ -f "$tree/prepared" ] && [ "$(cat "$tree/prepared")" = "$stamp" ]; then
+        printf '%s\n' "$tree/linux"
+        return 0
+    fi
+    rm -rf "$tree"
+    mkdir -p "$tree/linux"
+    say "fetching $repository at $commit ($branch) for kernel $kernel_release" >&2
+    if ! {
+        git -C "$tree/linux" init --quiet &&
+            GIT_TERMINAL_PROMPT=0 git -C "$tree/linux" fetch --quiet --depth 1 "$repository" "$commit" &&
+            git -C "$tree/linux" checkout --quiet FETCH_HEAD
+    } </dev/null >&2; then
+        local named=${repository#https://github.com/}
+        echo "the release needs read access to ${named%.git} to build the host module for $kernel_release, and $commit could not be fetched from $repository" >&2
+        exit 1
+    fi
+    cp "$config" "$tree/config"
+    say "building kernel $kernel_release for its symbol versions" >&2
+    docker run --rm -v "$tree:/work" -w /work/linux debian:12 bash -c "
+        set -euo pipefail
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends build-essential bc bison flex libelf-dev libssl-dev cpio git kmod openssl python3 rsync zstd dwarves gawk >/dev/null
+        git config --global --add safe.directory /work/linux
+        cp /work/config .config
+        make olddefconfig >/dev/null
+        make -j\$(nproc) bzImage >/dev/null
+        make modules_prepare >/dev/null
+        cp vmlinux.symvers Module.symvers
+        test \"\$(cat include/config/kernel.release)\" = '$kernel_release'
+        chown -R $(id -u):$(id -g) /work
+    " </dev/null >&2
+    printf '%s\n' "$stamp" >"$tree/prepared"
+    printf '%s\n' "$tree/linux"
+}
+modules_stage="$scratch/modules"
+kernel_releases=()
+while read -r package tree_release repository branch commit; do
+    case "$package" in '' | '#'*) continue ;; esac
+    if [ "$package" = tree ]; then
+        kernel_release=$tree_release
+        package="the tree $repository at $commit"
+    else
+        kernel_release=${package#linux-headers-}
+    fi
+    if [ "$(printf '%s\n' 6.17 "${kernel_release%%-*}" | sort -V | head -n 1)" != 6.17 ]; then
+        echo "$package is for kernel $kernel_release: this kernel cannot install a page in a fault with vmf_insert_page_mkwrite; the host module needs 6.17 or later" >&2
+        exit 1
+    fi
+    if [ -n "$commit" ]; then
+        headers=$(prepare_tree "$kernel_release" "$repository" "$branch" "$commit")
+    else
+        headers="/usr/src/$package"
+        if [ ! -d "$headers" ]; then
+            say "installing $package"
+            sudo apt-get update -qq </dev/null
+            sudo apt-get install -y -qq --no-install-recommends "$package" </dev/null
+        fi
+    fi
+
+    say "building virtax_host.ko for kernel $kernel_release"
+    host_module=$(
+        VIRTAX_KERNEL_HEADERS=$headers cargo build --release --package virtax-host-module --message-format=json </dev/null |
+            sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' |
+            tail -n 1
+    )/module/virtax_host.ko
+    if [ ! -f "$host_module" ]; then
+        echo "virtax_host.ko was not found at $host_module" >&2
+        exit 1
+    fi
+    built_for=$("$modinfo_bin" -F vermagic "$host_module" | awk '{print $1}')
+    if [ "$built_for" != "$kernel_release" ]; then
+        echo "virtax_host.ko for $package was built for kernel ${built_for:-unknown}, not $kernel_release" >&2
+        exit 1
+    fi
+    mkdir -p "$modules_stage/$kernel_release"
+    install -m 0644 "$host_module" "$modules_stage/$kernel_release/virtax_host.ko"
+    kernel_releases+=("$kernel_release")
+done <"$here/kernels"
+if [ ${#kernel_releases[@]} -eq 0 ]; then
+    echo "release/kernels lists no kernel headers package" >&2
     exit 1
 fi
-say "virtax_host.ko built for kernel $kernel_release"
+say "virtax_host.ko built for kernels ${kernel_releases[*]}"
 
 say "packaging virtax-server-linux-x86_64.tar.gz"
 server_stage="$scratch/server"
@@ -68,7 +149,7 @@ mkdir -p "$server_stage/bin" "$server_stage/systemd"
 for bin in virtax-control virtax-console virtax-worker virtax-vmm virtax-ingress; do
     install -m 0755 "$bin_dir/$bin" "$server_stage/bin/$bin"
 done
-install -m 0644 "$host_module" "$server_stage/virtax_host.ko"
+cp -R "$modules_stage" "$server_stage/modules"
 install -m 0755 "$repo/installer/node/install-node.sh" "$server_stage/install-node.sh"
 for unit in "$repo"/installer/node/systemd/*.service; do
     install -m 0644 "$unit" "$server_stage/systemd/$(basename "$unit")"
@@ -112,10 +193,12 @@ say "packaging @virtax/sdk"
 "$here/build-sdk" "$version"
 
 say "writing manifest.json and SHA256SUMS"
+kernel_list=$(printf '"%s", ' "${kernel_releases[@]}")
 cat >"$out/manifest.json" <<MANIFEST
 {
   "version": "$version",
-  "kernel_release": "$kernel_release",
+  "kernel_release": "${kernel_releases[0]}",
+  "kernel_releases": [${kernel_list%, }],
   "guest_library": "$guest_library"
 }
 MANIFEST

@@ -48,16 +48,42 @@ impl Engine {
         let state_bytes = len.next_multiple_of(BLOCK_U64);
         let assets_bytes = assets.as_ref().map_or(0, |(_, bytes)| bytes.len() as u64);
         let layout = self.state_layout();
+        let mut strays = found.stray_places(&self.shared.pools)?;
         let mut places = found.state;
         for ordinal in 0..layout.segments_for(BLOCK_U64 + state_bytes + assets_bytes) {
             if let Entry::Vacant(vacant) = places.entry(ordinal) {
-                let segment = self.shared.cluster.segment(any.clone())?;
-                vacant.insert(self.shared.pools.take(
-                    segment,
-                    SegmentKind::State,
-                    ordinal,
-                    &any,
-                )?);
+                let place = match strays.pop() {
+                    Some(stray) => {
+                        match self.shared.pools.retake(
+                            stray.clone(),
+                            SegmentKind::State,
+                            ordinal,
+                            &any,
+                        ) {
+                            Ok(place) => place,
+                            Err(error) => {
+                                strays.push(stray);
+                                return Err(error);
+                            }
+                        }
+                    }
+                    None => {
+                        let segment = self.shared.cluster.segment(any.clone())?;
+                        let granted = self.shared.pools.place(&segment)?;
+                        match self
+                            .shared
+                            .pools
+                            .take(segment, SegmentKind::State, ordinal, &any)
+                        {
+                            Ok(place) => place,
+                            Err(error) => {
+                                strays.push(granted);
+                                return Err(error);
+                            }
+                        }
+                    }
+                };
+                vacant.insert(place);
             }
         }
         let mut stream = StateHeader {

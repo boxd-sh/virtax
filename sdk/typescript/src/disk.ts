@@ -1,4 +1,5 @@
 import type { Bytes, Described, DiskId, Matching, PointId, Ref, Update } from "./common.js";
+import type { Waiting } from "./machine.js";
 
 export interface Disk extends Described {
   readonly id: DiskId;
@@ -13,11 +14,11 @@ export interface Disk extends Described {
 }
 
 export interface Disks {
-  /** Makes an empty disk. Answers at once with a disk that is not ready yet, while its worker makes its file system: wait with `client.waitForReady(disk)` before a machine uses it. */
-  create(options: { size: Bytes } & Described): Promise<Disk>;
+  /** Makes an empty disk, in the background: it answers at once with a disk that is not ready yet. With `{ wait: true }` it answers once the disk is ready, through the API's own `ready`: two calls. A machine refuses a disk that is not ready (`not-ready`). */
+  create(options: { size: Bytes } & Described, waiting?: Waiting): Promise<Disk>;
 
-  /** Copies a disk. Answers at once with a copy that is not ready yet: wait with `client.waitForReady(copy)` before a machine uses it. */
-  copy(disk: Ref<Disk>, options?: Described): Promise<Disk>;
+  /** Copies a disk, in the background: it answers at once with a copy that is not ready yet. With `{ wait: true }` it answers once the copy is ready: two calls. */
+  copy(disk: Ref<Disk>, options?: Described, waiting?: Waiting): Promise<Disk>;
 
   grow(disk: Ref<Disk>, options: { size: Bytes }): Promise<Disk>;
 

@@ -3,7 +3,9 @@ resolver = "3"
 members = [
     "cli",
     "client",
+    "sdk/rust",
     "cluster",
+    "cluster/protocol",
     "console/bin",
     "control/api",
     "control/bin",
@@ -39,6 +41,7 @@ publish = false
 [workspace.dependencies]
 virtax-client = { path = "client" }
 virtax-cluster = { path = "cluster" }
+virtax-cluster-proto = { path = "cluster/protocol" }
 virtax-control-api = { path = "control/api" }
 virtax-host-module = { path = "worker/kernel" }
 virtax-images = { path = "worker/images" }
@@ -48,6 +51,7 @@ virtax-network-maps = { path = "worker/network/maps" }
 virtax-machine = { path = "machine" }
 virtax-pool = { path = "worker/storage/pool" }
 virtax-program = { path = "program" }
+virtax-sdk = { path = "sdk/rust" }
 virtax-storage = { path = "worker/storage" }
 virtax-vmm = { path = "worker/vmm" }
 

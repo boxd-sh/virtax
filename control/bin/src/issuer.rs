@@ -22,8 +22,9 @@ fn seen(issuer: &Issuer) -> IssuerSeen {
             account: acme
                 .account
                 .as_ref()
-                .map(|account| issuer_seen::acme::Account {
-                    key_id: account.key_id.clone(),
+                .and_then(|account| account.key_id())
+                .map(|key_id| issuer_seen::acme::Account {
+                    key_id: key_id.expose().to_owned(),
                 }),
             challenge: acme
                 .challenges

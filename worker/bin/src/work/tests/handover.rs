@@ -105,8 +105,12 @@ async fn only_the_hand_over_gives_the_machines_address_to_the_worker_it_moves_to
         let (at, stop) = (peer_at.clone(), stop.clone());
         tokio::spawn(async move {
             virtax_program::serve_unix(
-                tonic::transport::Server::builder()
-                    .add_service(crate::proto::workers_server::WorkersServer::new(peers)),
+                tonic::transport::Server::builder().add_service(
+                    crate::proto::workers_server::WorkersServer::new(super::TakesPages(
+                        peers,
+                        Arc::default(),
+                    )),
+                ),
                 &at,
                 stop,
             )
@@ -201,24 +205,15 @@ async fn only_the_hand_over_gives_the_machines_address_to_the_worker_it_moves_to
     .expect("the machine is handed over to worker-1");
 
     let comings = comings.lock().unwrap().clone();
-    let (last, rounds) = comings
-        .split_last()
-        .expect("worker-1 is told to bring what of the machine is in the pool");
-    assert!(
-        !rounds.is_empty(),
-        "a machine that writes much is brought in rounds before the hand-over"
-    );
-    assert!(
-        rounds.iter().all(|round| !round.handed_over),
-        "no round gives worker-1 the machine's address while it still runs here"
-    );
+    let [last] = comings.as_slice() else {
+        panic!(
+            "worker-1 is told to bring what of the machine is in the pool once, at the hand-over: the rounds send its memory straight; it was told {} times",
+            comings.len()
+        );
+    };
     assert!(
         last.handed_over,
         "the hand-over, once the machine is held still and its disks let go, gives worker-1 its address"
-    );
-    assert!(
-        rounds.iter().all(|round| round.connections.is_none()),
-        "a round carries no connections: they travel with the hand-over"
     );
 
     stop.cancel();

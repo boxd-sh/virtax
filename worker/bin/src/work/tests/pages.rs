@@ -152,6 +152,7 @@ async fn a_coming_machines_pages_are_written_into_its_regions_here_and_let_go_if
         .expect(crate::proto::ExpectRequest {
             machine: "m".into(),
             from: "worker-0".into(),
+            built: None,
         })
         .await
         .expect("a machine moving here is expected");
@@ -341,6 +342,7 @@ async fn the_pages_sent_straight_stand_in_place_of_the_layer_they_were_sent_from
         .expect(crate::proto::ExpectRequest {
             machine: "m".into(),
             from: "worker-0".into(),
+            built: None,
         })
         .await
         .expect("a machine moving here is expected");

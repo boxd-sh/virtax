@@ -108,25 +108,40 @@ fn random_writes_while_the_layer_is_cleaned() {
     for step in 0..size / (4 * MIB) {
         disk.write(step * 4 * MIB, &fill).expect("a write");
     }
-    let block = pattern(4, 4096);
-    let mut seed = 99u64;
-    let mut took = Vec::new();
+    let writers = number("VIRTAX_MEASURE_THREADS", 1);
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(seconds) {
-        if rate > 0 {
-            let due = Duration::from_secs_f64(took.len() as f64 / rate as f64);
-            if let Some(early) = due.checked_sub(started.elapsed()) {
-                thread::sleep(early);
-            }
-        }
-        seed = next(seed);
-        let at = (seed >> 12) % (size / 4096) * 4096;
-        let one = Instant::now();
-        disk.write(at, &block).expect("a write");
-        took.push(one.elapsed());
-    }
+    let each: Vec<_> = (0..writers)
+        .map(|writer| {
+            let disk = Arc::clone(&disk);
+            thread::spawn(move || {
+                let block = pattern(4 + writer, 4096);
+                let mut seed = 99u64 + writer;
+                let mut took = Vec::new();
+                while started.elapsed() < Duration::from_secs(seconds) {
+                    if rate > 0 {
+                        let due = Duration::from_secs_f64(
+                            took.len() as f64 * writers as f64 / rate as f64,
+                        );
+                        if let Some(early) = due.checked_sub(started.elapsed()) {
+                            thread::sleep(early);
+                        }
+                    }
+                    seed = next(seed);
+                    let at = (seed >> 12) % (size / 4096) * 4096;
+                    let one = Instant::now();
+                    disk.write(at, &block).expect("a write");
+                    took.push(one.elapsed());
+                }
+                took
+            })
+        })
+        .collect();
+    let mut took: Vec<Duration> = each
+        .into_iter()
+        .flat_map(|writer| writer.join().expect("a writer"))
+        .collect();
     let count = took.len();
-    took.sort();
+    took.sort_unstable();
     let at = |p: f64| took[((count as f64 * p) as usize).min(count - 1)];
     println!(
         "{count} random 4 KiB writes in {seconds} s ({:.0} a second): p50 {:?} p99 {:?} p99.9 {:?} max {:?}; {} segments of the log reached",

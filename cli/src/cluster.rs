@@ -537,6 +537,37 @@ pub struct ClusterVersion {}
 #[derive(Args)]
 pub struct ClusterPool {}
 
+#[derive(Args)]
+pub struct ClusterTotals {}
+
+fn totals(all: &api::Totals) -> View {
+    View::Item(Item {
+        fields: vec![
+            ("Workers", all.workers.to_string().into()),
+            ("Machines", all.machines.to_string().into()),
+            ("Processors", all.cpus.to_string().into()),
+            (
+                "Memory",
+                format!(
+                    "{} of {} in use",
+                    shown::bytes(all.memory_used),
+                    shown::bytes(all.memory)
+                )
+                .into(),
+            ),
+            (
+                "Pool",
+                format!(
+                    "{} of {} in use",
+                    shown::bytes(all.pool_used),
+                    shown::bytes(all.pool)
+                )
+                .into(),
+            ),
+        ],
+    })
+}
+
 fn pool(answer: &api::PoolAnswer) -> View {
     let table = View::Table(Table {
         headings: vec!["VOLUME", "SIZE", "USED", "HANDED", "FREE", "WORKERS"],
@@ -596,6 +627,8 @@ fn version(answer: &api::VersionAnswer) -> View {
 pub enum Cluster {
     #[command(about = "Show which build of virtax the cluster runs")]
     Version(ClusterVersion),
+    #[command(about = "Show what the cluster as a whole has and uses")]
+    Totals(ClusterTotals),
     #[command(
         about = "Show the storage pool: each volume, how much of it is used and handed to which worker"
     )]
@@ -617,6 +650,13 @@ impl Cluster {
                     out.item(
                         json::of(&answer, "virtax.control.cluster.VersionAnswer"),
                         version(&answer),
+                    );
+                }
+                Self::Totals(_) => {
+                    let answer = control.totals(api::TotalsRequest {}).await?.into_inner();
+                    out.item(
+                        json::of(&answer, "virtax.control.cluster.Totals"),
+                        totals(&answer),
                     );
                 }
                 Self::Pool(_) => {

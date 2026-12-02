@@ -56,13 +56,6 @@ pub fn port_or_range(ports: Ports) -> model::PortOrRange {
     }
 }
 
-pub fn secret_ref(secret: &SecretRef) -> model::SecretRef {
-    model::SecretRef {
-        store: secret.store.clone(),
-        name: secret.name.clone(),
-    }
-}
-
 pub fn secret_word(secret: Option<&model::SecretRef>) -> SecretRef {
     secret.map_or_else(
         || SecretRef {

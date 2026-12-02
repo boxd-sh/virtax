@@ -286,10 +286,6 @@ fn host(host: &proto::Host) -> Option<Host> {
                 .map(CertificateId::from)
                 .ok_or_else(|| "an http or tls host has no certificate".to_owned())
         };
-        let to = host
-            .to
-            .as_ref()
-            .ok_or_else(|| "the host points at nothing".to_owned())?;
         Ok::<_, String>(Host {
             id: HostId::from(host.id.as_str()),
             hostname: HostName::try_from(host.hostname.clone())
@@ -303,10 +299,17 @@ fn host(host: &proto::Host) -> Option<Host> {
                 },
                 proto::Mode::Pass => Mode::Pass,
             },
-            to: HostTarget {
-                machine: MachineId::from(to.machine.as_str()),
-                port: u16::try_from(to.port).map_err(|_| format!("not a port: {}", to.port))?,
-            },
+            to: host
+                .to
+                .as_ref()
+                .map(|to| {
+                    Ok::<_, String>(HostTarget {
+                        machine: MachineId::from(to.machine.as_str()),
+                        port: u16::try_from(to.port)
+                            .map_err(|_| format!("not a port: {}", to.port))?,
+                    })
+                })
+                .transpose()?,
             from: from(&host.from).map_err(|error| error.to_string())?,
             proxy_protocol: host.proxy_protocol.unwrap_or(false),
         })
@@ -433,6 +436,9 @@ fn gateway(kept: &proto::KeptGateway, kek: Option<&SecretKey>) -> Option<Gateway
     })();
     skipped("gateway", &described.id, read)
 }
+
+#[cfg(test)]
+mod nothing_tests;
 
 #[cfg(test)]
 mod tests {

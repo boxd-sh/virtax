@@ -710,10 +710,17 @@ pub(super) fn create_zone(state: &mut proto::State, change: proto::CreateZone) -
         ..Default::default()
     };
     described(&mut zone, by);
+    let id = zone.id.clone();
+    let domain = zone.domain.clone();
     state.zones.push(zone);
+    for host in &mut state.hosts {
+        if matches!(host.dns, None | Some(Dns::Owner(_))) && under(&host.hostname, &domain) {
+            host.dns = Some(Dns::Cluster(proto::host::ByCluster { zone: id.clone() }));
+        }
+    }
     refresh_name_servers(state, &[]);
-    let zone = state.zones.last().expect("the zone was just added");
-    Ok(Answer::of(zone))
+    refresh_hosts(state);
+    Ok(Answer::of(&state.zones[zone_at(state, &id)?]))
 }
 
 fn listener_names(state: &proto::State) -> Vec<String> {
@@ -775,6 +782,7 @@ pub(super) fn refresh_name_servers(state: &mut proto::State, before: &[proto::Li
 pub(super) fn zone_delegated(state: &mut proto::State, change: proto::ZoneDelegated) -> Applied {
     let at = zone_at(state, &change.zone)?;
     state.zones[at].delegated = change.delegated;
+    refresh_hosts(state);
     Ok(Answer::of(&state.zones[at]))
 }
 
@@ -1004,6 +1012,7 @@ pub(super) fn certificate_issued(
     kept.chain = issued.chain;
     kept.key = issued.key;
     kept.renewing = false;
+    kept.ordered = None;
     let certificate = kept.certificate.get_or_insert_with(Default::default);
     certificate.set_state(proto::certificate::State::Issued);
     certificate.why = None;
@@ -1024,6 +1033,25 @@ pub(super) fn certificate_failed(
     }
     certificate.why = Some(failed.why);
     Ok(Answer::of(&*certificate))
+}
+
+pub(super) fn certificate_ordered(
+    state: &mut proto::State,
+    ordered: proto::CertificateOrdered,
+) -> Applied {
+    let at = certificate_at(state, &ordered.certificate)?;
+    let kept = &mut state.certificates[at];
+    kept.ordered = match ordered.url.is_empty() {
+        true => None,
+        false => Some(proto::Ordered {
+            url: ordered.url,
+            key: ordered.key,
+            at: ordered.at,
+        }),
+    };
+    Ok(Answer::of(
+        &*kept.certificate.get_or_insert_with(Default::default),
+    ))
 }
 
 fn certificate_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
@@ -1215,6 +1243,14 @@ mod resolves_tests;
 
 #[cfg(test)]
 mod either_tests;
+
+#[cfg(test)]
+mod host_removed_tests;
+#[cfg(test)]
+mod ordered_tests;
+
+#[cfg(test)]
+mod zone_later_tests;
 
 pub(super) fn host_resolved(state: &mut proto::State, change: proto::HostResolved) -> Applied {
     let at = host_at(state, &change.host)?;
@@ -1658,6 +1694,11 @@ pub(super) fn forget_machine(state: &mut proto::State, machine: &str) {
     for port in &mut state.ports {
         if port.to.as_ref().is_some_and(|to| to.machine == machine) {
             port.to = None;
+        }
+    }
+    for host in &mut state.hosts {
+        if host.to.as_ref().is_some_and(|to| to.machine == machine) {
+            host.to = None;
         }
     }
     for kept in &mut state.gateways {

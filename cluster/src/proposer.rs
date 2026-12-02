@@ -105,7 +105,36 @@ pub struct Proposer {
     from: NodeName,
     raft: Option<Raft>,
     up: Vec<(u64, Up)>,
+    lane: Lane,
 }
+
+/// How many changes other than a switch the leader has agreed at once: a
+/// switch waits behind no more than these.
+const AT_ONCE: usize = 4;
+
+/// The leader's way in for changes: a moving machine's switch goes straight
+/// in, every other change waits until fewer than [`AT_ONCE`] are on their
+/// way, in the order they came.
+pub(crate) struct Lane(tokio::sync::Semaphore);
+
+impl Default for Lane {
+    fn default() -> Self {
+        Self(tokio::sync::Semaphore::new(AT_ONCE))
+    }
+}
+
+impl Lane {
+    /// Waits for `change`'s turn; it lasts until what is returned is dropped.
+    pub(crate) async fn enter(&self, change: &Change) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        if matches!(change.change, Some(crate::proto::change::Change::Switch(_))) {
+            return None;
+        }
+        self.0.acquire().await.ok()
+    }
+}
+
+#[cfg(test)]
+mod lane_tests;
 
 impl Proposer {
     pub(crate) fn new(
@@ -127,7 +156,12 @@ impl Proposer {
                 })
             })
             .collect::<Result<_, _>>()?;
-        Ok(Self { from, raft, up })
+        Ok(Self {
+            from,
+            raft,
+            up,
+            lane: Lane::default(),
+        })
     }
 
     pub fn from(&self) -> &NodeName {
@@ -174,6 +208,7 @@ impl Proposer {
         if let Some(raft) = &self.raft
             && raft.is_leader()
         {
+            let _turn = self.lane.enter(&change).await;
             let res = raft
                 .client_write(proposal)
                 .await

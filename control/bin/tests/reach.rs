@@ -36,6 +36,17 @@ type Pieces = Pin<Box<dyn Stream<Item = Result<Chunk, Status>> + Send>>;
 struct Fake;
 
 fn not_found(path: &[u8]) -> Status {
+    detailed(
+        Code::NotFound,
+        "nothing is at the path",
+        "virtax.files.NotFound",
+        &files::NotFound {
+            path: path.to_vec(),
+        },
+    )
+}
+
+fn detailed(code: Code, message: &str, name: &str, detail: &impl Message) -> Status {
     #[derive(Clone, PartialEq, prost::Message)]
     struct Any {
         #[prost(string, tag = "1")]
@@ -52,28 +63,38 @@ fn not_found(path: &[u8]) -> Status {
         #[prost(message, repeated, tag = "3")]
         details: Vec<Any>,
     }
-    let detail = files::NotFound {
-        path: path.to_vec(),
-    };
     let details = RpcStatus {
-        code: Code::NotFound as i32,
-        message: "nothing is at the path".to_owned(),
+        code: code as i32,
+        message: message.to_owned(),
         details: vec![Any {
-            type_url: "type.googleapis.com/virtax.files.NotFound".to_owned(),
+            type_url: format!("type.googleapis.com/{name}"),
             value: detail.encode_to_vec(),
         }],
     };
-    Status::with_details(
-        Code::NotFound,
-        "nothing is at the path",
-        details.encode_to_vec().into(),
-    )
+    Status::with_details(code, message, details.encode_to_vec().into())
 }
 
 #[tonic::async_trait]
 impl Reach for Fake {
     type ConsoleStream = Pieces;
     type CallStream = Pieces;
+    type ProgressStream = std::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<worker::MoveProgress, Status>> + Send>,
+    >;
+
+    async fn progress(
+        &self,
+        request: Request<worker::ProgressRequest>,
+    ) -> Result<Response<Self::ProgressStream>, Status> {
+        Err(detailed(
+            Code::FailedPrecondition,
+            "the machine is not moving",
+            "virtax.worker.NotMoving",
+            &worker::NotMoving {
+                machine: request.into_inner().machine,
+            },
+        ))
+    }
 
     async fn console(
         &self,
@@ -308,6 +329,18 @@ async fn files_and_the_console_reach_a_machine_through_its_worker() {
         let mut written = machines.console(typed).await.unwrap().into_inner();
         let echoed = written.next().await.unwrap().unwrap();
         assert_eq!(echoed.bytes, b"echo");
+
+        let still = machines
+            .moving(machine::MovingRequest {
+                machine: placed.id.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(still.code(), Code::FailedPrecondition, "{still:?}");
+        assert!(
+            String::from_utf8_lossy(still.details()).contains("virtax.worker.NotMoving"),
+            "a machine that is not moving is said to be not moving: {still:?}"
+        );
 
         drop((fs, machines, cluster, written, api));
         assert!(running.stop().await.success());

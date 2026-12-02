@@ -1,4 +1,4 @@
-import type { Bytes, Cancel, Described, DiskId, Duplex, HostId, Json, MachineId, Matching, NetworkId, NodeName, PortId, Ref, Seconds, ServiceName, Update } from "./common.js";
+import type { Bytes, Cancel, Described, DiskId, Duplex, Json, MachineId, Matching, NetworkId, NodeName, Ref, Seconds, ServiceName, Update } from "./common.js";
 import type { Disk } from "./disk.js";
 import type { EfiImage, EfiResume, OciImage, OciResume } from "./image.js";
 import type { Egress, Network } from "./network.js";
@@ -29,7 +29,6 @@ export interface BlockState {
   readonly kind: "block";
   readonly name: string;
   readonly disk: DiskId;
-  readonly size: Bytes;
   readonly boot: boolean;
   readonly mountAt?: string;
   readonly io?: { readonly read: Bytes; readonly written: Bytes };
@@ -43,7 +42,6 @@ export interface NetState {
   readonly mac: string;
   readonly egress: Egress;
   readonly names: readonly string[];
-  readonly public: readonly ({ port: PortId } | { host: HostId })[];
   readonly traffic?: { readonly received: Bytes; readonly sent: Bytes };
 }
 
@@ -181,6 +179,23 @@ export interface ExecOptions extends Cancel {
   timeout?: Seconds;
 }
 
+/**
+ * How a wait on a machine ended: it got where it was asked to be; what was asked was called off, with the cluster's
+ * own words for why; or someone asked for something else of the machine meanwhile. Each carries the machine as it is
+ * then. Tell them apart with `"arrived" in arrival` and so on.
+ */
+export type Arrival =
+  | { readonly arrived: Machine }
+  | { readonly calledOff: Machine; readonly doing: "move" | "hibernation" | "start"; readonly why: string }
+  | { readonly overtaken: Machine };
+
+/**
+ * Asks, then waits until the machine is there, and answers with an {@link Arrival}. The cluster's events are followed
+ * from before the call is made, and the machine is read once it is made and whenever an event speaks of it. The wait
+ * has no time limit of its own; aborting `signal` gives up the wait only, never what was asked.
+ */
+export type Waiting = { wait: true } & Cancel;
+
 export interface MoveProgress {
   readonly machine: MachineId;
   readonly from: NodeName;
@@ -198,30 +213,40 @@ export interface DeviceBuilders {
 export interface Machines {
   readonly device: DeviceBuilders;
 
-  /** Makes a machine and wants it running. Answers when the cluster has taken it, before the machine runs: its `phase` becomes `running` once its worker has started it; watch it with `get` or `watch`. */
+  /** Makes a machine and wants it running. Answers when the cluster has taken it, before the machine runs: its `phase` becomes `running` once its worker has started it. With `{ wait: true }` it answers once the machine runs ({@link Waiting}). */
   create(options: CreateResumed<OciResume>): Promise<OciMachine>;
   create(options: CreateResumed<EfiResume>): Promise<EfiMachine>;
   create(options: CreateEfi): Promise<EfiMachine>;
   create(options: CreateOci): Promise<OciMachine>;
+  create(options: CreateMachine, waiting: Waiting): Promise<Arrival>;
 
   get(machine: MachineId): Promise<Machine>;
   list(options?: { on?: NodeName; phase?: Phase; kind?: Kind; network?: NetworkId; disk?: DiskId } & Matching): Promise<Machine[]>;
   update: Update<Machine>;
+  /** The machine as it is now, then again each time something of it changes, until it is removed. An event that changes nothing of the machine gives nothing. */
   watch(machine: Ref<Machine>, options?: Cancel): AsyncIterable<Machine>;
   net(machine: Ref<Machine>, name: string): Promise<NetState>;
   block(machine: Ref<Machine>, name: string): Promise<BlockState>;
   remove(machine: Ref<Machine>): Promise<void>;
 
-  /** These change what is wanted of the machine and answer with it at once, before the machine is in that phase: watch `phase` with `get` or `watch`. */
+  /** These change what is wanted of the machine and answer with it at once, before the machine is in that phase. With `{ wait: true }` they answer once it is there ({@link Waiting}). */
   start(machine: Ref<Machine>): Promise<Wanted>;
+  start(machine: Ref<Machine>, waiting: Waiting): Promise<Arrival>;
   stop(machine: Ref<Machine>, options?: { force?: boolean; grace?: Seconds }): Promise<Wanted>;
+  stop(machine: Ref<Machine>, options: { force?: boolean; grace?: Seconds } & Waiting): Promise<Arrival>;
+  /** Stops the machine, waits until it has stopped, then starts it: a stop, a start and the reads in between. */
   restart(machine: Ref<Machine>, options?: { force?: boolean; grace?: Seconds }): Promise<Wanted>;
+  restart(machine: Ref<Machine>, options: { force?: boolean; grace?: Seconds } & Waiting): Promise<Arrival>;
 
   pause(machine: Ref<Machine>): Promise<Wanted>;
+  pause(machine: Ref<Machine>, waiting: Waiting): Promise<Arrival>;
   resume(machine: Ref<Machine>): Promise<Wanted>;
+  resume(machine: Ref<Machine>, waiting: Waiting): Promise<Arrival>;
 
   hibernate(machine: Ref<Machine>): Promise<Wanted>;
+  hibernate(machine: Ref<Machine>, waiting: Waiting): Promise<Arrival>;
   wake(machine: Ref<Machine>): Promise<Wanted>;
+  wake(machine: Ref<Machine>, waiting: Waiting): Promise<Arrival>;
 
 
   capture(machine: OciMachine, options?: Described): Promise<OciPoint>;
@@ -229,9 +254,24 @@ export interface Machines {
   capture(machine: Machine | MachineId, options?: Described): Promise<Point>;
 
   move(machine: Ref<Machine>, options?: { to?: NodeName } & Cancel): Promise<Machine>;
+  /** Moves the machine and waits until it runs, or is paused, where it went ({@link Waiting}). */
+  move(machine: Ref<Machine>, options: { to?: NodeName } & Waiting): Promise<Arrival>;
   moving(machine: Ref<Machine>, options?: Cancel): AsyncIterable<MoveProgress>;
 
+  /** Gives the machine one more block or net, under the name it has: one call. */
   addDevice(machine: Ref<Machine>, device: Device): Promise<Machine>;
+  /**
+   * Gives the machine the disk as one more block under the next free name, `block0`, `block1` and so on: reads the
+   * machine, then adds the block. Two callers at once can pick the same name, and the second is refused with
+   * `name-in-use`; where that matters, use `addDevice` with a name of your own.
+   */
+  addBlock(machine: Ref<Machine>, options: { disk: Ref<Disk>; mountAt?: string }): Promise<Machine>;
+  /**
+   * Gives the machine one more net on the network under the next free name, `net0`, `net1` and so on: reads the
+   * machine, then adds the net. Two callers at once can pick the same name, and the second is refused with
+   * `name-in-use`; where that matters, use `addDevice` with a name of your own.
+   */
+  addNet(machine: Ref<Machine>, options: { network: Ref<Network>; ip?: string; egress?: Egress; names?: readonly string[] }): Promise<Machine>;
   removeDevice(machine: Ref<Machine>, name: string): Promise<Machine>;
   addCpu(machine: Ref<Machine>, count?: number): Promise<Machine>;
   addMemory(machine: Ref<Machine>, amount: Bytes): Promise<Machine>;

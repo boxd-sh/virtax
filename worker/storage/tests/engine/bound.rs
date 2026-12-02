@@ -2,8 +2,20 @@ use std::collections::BTreeSet;
 
 use super::*;
 
-const SEGMENT: u64 = MIB;
+/// The segments' size: a MiB, or VIRTAX_BOUND_SEGMENT_MIB.
+static SEGMENT: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+    std::env::var("VIRTAX_BOUND_SEGMENT_MIB")
+        .ok()
+        .and_then(|mib| mib.parse().ok())
+        .unwrap_or(1)
+        * MIB
+});
 const LAYER: &str = "v-0";
+/// The segments the pool may hold over the bound for a moment, whatever the
+/// volume's size: those the cleaner emptied while writes waited, which the
+/// next checkpoint gives back (up to ten in a release build at 128 MiB to
+/// 2 GiB), and the one a write opens as it crosses the bound.
+const SLACK: u64 = 12;
 
 #[derive(Default)]
 struct Peak {
@@ -70,12 +82,12 @@ struct Made {
 }
 
 fn made_of(stats: &virtax_storage::engine::LogStats, held: u64) -> Made {
-    let last = stats.end.saturating_sub(1) / SEGMENT;
+    let last = stats.end.saturating_sub(1) / *SEGMENT;
     let written: BTreeSet<u32> = (0..=last as u32)
         .filter(|ordinal| !stats.given_back.contains(ordinal))
         .collect();
     let live = stats.live.len() as u64;
-    let older = stats.older_checkpoint.map_or(0, |at| at / SEGMENT);
+    let older = stats.older_checkpoint.map_or(0, |at| at / *SEGMENT);
     let dead: Vec<u32> = written
         .iter()
         .copied()
@@ -98,7 +110,17 @@ fn made_of(stats: &virtax_storage::engine::LogStats, held: u64) -> Made {
         givable,
         waiting,
         checkpoints: stats.checkpoint_segments,
-        unpushed: (stats.end - stats.pushed.min(stats.end)).div_ceil(SEGMENT),
+        unpushed: (stats.end - stats.pushed.min(stats.end)).div_ceil(*SEGMENT),
+    }
+}
+
+/// Stops the sampler when the writes end, also when one fails, so that a
+/// failed write fails the test instead of leaving it waiting for the sampler.
+struct Stops<'a>(&'a AtomicBool);
+
+impl Drop for Stops<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -109,7 +131,7 @@ fn a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at
         .and_then(|mib| mib.parse().ok())
         .unwrap_or(128)
         * MIB;
-    let place = Place::new(6 * size, SEGMENT, MIB / 2);
+    let place = Place::new(6 * size, *SEGMENT, MIB / 2);
     let rounds: u64 = std::env::var("VIRTAX_BOUND_ROUNDS")
         .ok()
         .and_then(|rounds| rounds.parse().ok())
@@ -169,6 +191,7 @@ fn a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at
             }
             worst
         });
+        let _stops = Stops(&stop);
         let chunk = MIB as usize;
         for at in (0..size).step_by(chunk) {
             disk.write(at, &pattern(at + 1, chunk)).expect("a write");
@@ -204,8 +227,7 @@ fn a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at
     });
     let took = started.elapsed();
     let peak = peak.lock().expect("peak");
-    let bound = (size + size / 4) / SEGMENT + 2 + 2;
-    let in_flight = 16;
+    let bound = (size / 100 * LOG_BOUND_PERCENT).div_ceil(*SEGMENT) + 2 + 2;
     let worst = worst.expect("samples");
     let last = engine
         .log_stats(&LayerName::from(LAYER))
@@ -225,8 +247,8 @@ fn a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at
         rounds + 1,
         written as f64 / MIB as f64 / took.as_secs_f64(),
         peak.most,
-        peak.most * SEGMENT / MIB,
-        (peak.most * SEGMENT) as f64 / size as f64,
+        peak.most * *SEGMENT / MIB,
+        (peak.most * *SEGMENT) as f64 / size as f64,
         peak.samples,
         worst.held,
         worst.live,
@@ -239,8 +261,8 @@ fn a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at
     );
     assert_eq!(last.escapes, 0, "no write gave up waiting");
     assert!(
-        peak.most <= bound + in_flight,
-        "the pool held {} segments of the log at its most, over the bound of {bound} and {in_flight} for what the newest checkpoint still reaches and what is in flight",
+        peak.most <= bound + SLACK,
+        "the pool held {} segments of the log at its most, over the bound of {bound} and {SLACK} for what the cleaner emptied that the next checkpoint gives back and the segment a write opens",
         peak.most
     );
 }

@@ -32,6 +32,7 @@ impl ServicesVmm {
             }),
             phase,
             boots: 0,
+            ..Default::default()
         }))
     }
 
