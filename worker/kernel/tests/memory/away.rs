@@ -423,7 +423,7 @@ impl Resident {
         }
     }
 
-    fn bytes(&self) -> u64 {
+    fn present(&self) -> Vec<u8> {
         let mut vector = vec![0u8; self.pages];
         // SAFETY: the vector has one byte for each page of the mapping.
         let answer = unsafe {
@@ -434,7 +434,18 @@ impl Resident {
             )
         };
         assert_eq!(answer, 0, "{}", std::io::Error::last_os_error());
-        vector.iter().filter(|byte| **byte & 1 != 0).count() as u64 * PAGE
+        vector
+    }
+
+    fn bytes(&self) -> u64 {
+        let first = self.present();
+        let second = self.present();
+        first
+            .iter()
+            .zip(&second)
+            .filter(|(before, after)| **before & **after & 1 != 0)
+            .count() as u64
+            * PAGE
     }
 }
 
