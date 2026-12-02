@@ -30,7 +30,7 @@ type Opened = Result<tonic::Streaming<cluster_api::Event>, tonic::Status>;
 /// The stream of events: open, or still opening when the operation had to be asked for.
 enum Events {
     Opening(tokio::task::JoinHandle<Opened>),
-    Open(tonic::Streaming<cluster_api::Event>),
+    Open(Box<tonic::Streaming<cluster_api::Event>>),
 }
 
 /// How long the operation waits for its stream of events to have started. A stream that starts later is followed
@@ -69,7 +69,7 @@ async fn start(control: &mut Control, machine: Option<&str>) -> Result<Events, F
             .map(tonic::Response::into_inner)
     });
     match tokio::time::timeout(STARTED_WITHIN, &mut opening).await {
-        Ok(Ok(opened)) => Ok(Events::Open(opened?)),
+        Ok(Ok(opened)) => Ok(Events::Open(Box::new(opened?))),
         Ok(Err(_)) => Err(Failure::unavailable(
             "the cluster's events could not be followed",
         )),
@@ -198,7 +198,7 @@ impl Following {
             let opened = opening
                 .await
                 .map_err(|_| Failure::unavailable("the cluster's events could not be followed"))?;
-            self.events = Events::Open(opened?);
+            self.events = Events::Open(Box::new(opened?));
             return Ok(());
         }
         let Events::Open(events) = &mut self.events else {
@@ -208,8 +208,9 @@ impl Following {
             let event = match events.message().await {
                 Ok(Some(event)) => event,
                 Ok(None) | Err(_) => {
-                    self.events =
-                        Events::Open(open(control, Some(&self.machine), self.last).await?);
+                    self.events = Events::Open(Box::new(
+                        open(control, Some(&self.machine), self.last).await?,
+                    ));
                     return Ok(());
                 }
             };
