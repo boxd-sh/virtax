@@ -131,6 +131,7 @@ fn moving() -> proto::State {
                     granted: Some(place(at)),
                     to: Some(disk_layer(LIVE)),
                     by: String::from("w1"),
+                    also: Vec::new(),
                 }),
             ),
         ));

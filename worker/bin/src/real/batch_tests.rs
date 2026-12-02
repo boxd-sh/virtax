@@ -174,3 +174,57 @@ fn a_refused_set_goes_again_as_the_grants_it_was_made_of() {
     );
     assert!(again.iter().all(|queued| queued.registered.len() == 1));
 }
+
+fn waiting_of(machine: &str, why: &str) -> super::Queued {
+    let reported = cluster::Reported {
+        reported: Some(cluster::reported::Reported::Waiting(
+            cluster::reported::Waiting {
+                machine: String::from(machine),
+                why: Some(String::from(why)),
+            },
+        )),
+        ..Default::default()
+    };
+    super::Queued {
+        registered: vec![cluster::Change {
+            change: Some(cluster::change::Change::Reported(reported.clone())),
+        }],
+        reported,
+        done: None,
+        trace: None,
+    }
+}
+
+#[test]
+fn a_newer_reason_takes_an_older_one_s_place_and_grants_still_join_their_layer_s_set() {
+    let forgotten = std::cell::Cell::new(0);
+    let mut pending = std::collections::VecDeque::new();
+    for queued in [
+        grant_of("a", 1),
+        waiting_of("m1", "first"),
+        grant_of("a", 2),
+        waiting_of("m1", "latest"),
+        grant_of("a", 3),
+    ] {
+        super::coalesce(&mut pending, queued, &|_| {
+            forgotten.set(forgotten.get() + 1)
+        });
+    }
+    let shown: Vec<String> = pending
+        .iter()
+        .map(|queued| match &queued.reported.reported {
+            Some(cluster::reported::Reported::Waiting(waiting)) => {
+                format!("waiting:{}", waiting.why.clone().unwrap_or_default())
+            }
+            _ => shown(&std::collections::VecDeque::from([super::Queued {
+                reported: queued.reported.clone(),
+                registered: Vec::new(),
+                done: None,
+                trace: None,
+            }]))
+            .remove(0),
+        })
+        .collect();
+    assert_eq!(shown, ["a:1", "waiting:latest", "a:2,3"]);
+    assert_eq!(forgotten.get(), 1, "the older reason is forgotten");
+}

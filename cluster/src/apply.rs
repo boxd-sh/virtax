@@ -2127,9 +2127,9 @@ fn dropped(state: &mut proto::State, report: &proto::reported::Dropped) -> Appli
 mod start_tests;
 
 #[cfg(test)]
-mod reported_many_tests;
-#[cfg(test)]
 mod move_called_off_tests;
+#[cfg(test)]
+mod reported_many_tests;
 
 #[cfg(test)]
 mod point_carried_tests;
