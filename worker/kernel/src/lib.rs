@@ -11,7 +11,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
-pub use control::{Control, Held, Keeping};
+pub use control::{Control, Held, Keeping, Told};
 pub use failures::{
     CreateFailure, Error, ExportFailure, ForgetFailure, FreezeFailure, LayerExists, LayerInUse,
     LayerIncomplete, MergeFailure, NoSuchLayer, NoSuchMemory, NoSuchRegion, NotShared, NotTogether,
@@ -62,7 +62,8 @@ mod tests {
         );
         assert_eq!(size_of::<abi::Freeze>(), 8 + 64 + size_of::<abi::Region>());
         assert_eq!(size_of::<abi::Map>(), 64 + 64 + 8 + 8);
-        assert_eq!(size_of::<abi::Written>(), 64 + 24 + 8);
+        assert_eq!(size_of::<abi::Written>(), 64 + 40 + 8);
+        assert_eq!(size_of::<abi::Read>(), 64 + 48 + 8);
         assert_eq!(size_of::<abi::Take>(), 64 + 16);
         assert_eq!(size_of::<abi::Release>(), 24);
         assert_eq!(size_of::<abi::Receive>(), 64 + 16);

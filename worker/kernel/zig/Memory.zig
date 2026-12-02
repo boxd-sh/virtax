@@ -87,6 +87,16 @@ pub fn locate(memory: *const Memory, offset: u64, index: *u64) ?*Region {
     return null;
 }
 
+/// Held while a region of this memory is read without the module's lock:
+/// a region whose memory is taken is not removed.
+pub fn pin(memory: *Memory) void {
+    _ = @atomicRmw(u32, &memory.takers, .Add, 1, .acq_rel);
+}
+
+pub fn unpin(memory: *Memory) void {
+    _ = @atomicRmw(u32, &memory.takers, .Sub, 1, .acq_rel);
+}
+
 pub fn isTaken(memory: *Memory) bool {
     return @atomicLoad(u32, &memory.takers, .acquire) != 0;
 }

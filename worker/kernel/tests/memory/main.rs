@@ -7,6 +7,7 @@ mod holds;
 mod layers;
 mod mapping;
 mod merge;
+mod moving;
 mod release;
 mod removal;
 mod storage_device;

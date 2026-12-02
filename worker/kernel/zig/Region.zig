@@ -110,6 +110,10 @@ pub fn zap(region: *const Region, first: u64, count: u64) void {
     if (region.memory) |memory| kernel.inode.zap(memory.inode, region.firstPage() + first, count);
 }
 
+pub fn protect(region: *const Region, first: u64, count: u64) void {
+    if (region.memory) |memory| kernel.inode.protect(memory.inode, region.firstPage() + first, count);
+}
+
 pub fn markReleased(region: *Region, index: u64) void {
     const bit = @as(u64, 1) << @intCast(index % 64);
     _ = @atomicRmw(u64, &region.written[index / 64], .And, ~bit, .monotonic);
