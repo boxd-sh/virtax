@@ -2,11 +2,12 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use bytes::Bytes;
+use virtax_pool::Queues;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the pool failed: {0}")]
@@ -117,7 +118,39 @@ impl FileShared {
 
 pub struct FilePool {
     shared: Arc<FileShared>,
-    queue: Mutex<mpsc::Sender<Command>>,
+    queue: Arc<Waiting>,
+}
+
+/// The commands given to a file pool and not yet carried out, taken by its
+/// threads waited ones first, as a pool volume's backlog is.
+#[derive(Default)]
+struct Waiting {
+    commands: Mutex<(Queues<Command>, bool)>,
+    more: Condvar,
+}
+
+impl Waiting {
+    fn take(&self) -> Option<Command> {
+        let mut held = self.commands.lock().ok()?;
+        loop {
+            if let Some((_, command)) = held.0.pop() {
+                return Some(command);
+            }
+            if held.1 {
+                return None;
+            }
+            held = self.more.wait(held).ok()?;
+        }
+    }
+}
+
+impl Drop for FilePool {
+    fn drop(&mut self) {
+        if let Ok(mut held) = self.queue.commands.lock() {
+            held.1 = true;
+        }
+        self.queue.more.notify_all();
+    }
 }
 
 impl FilePool {
@@ -150,20 +183,13 @@ impl FilePool {
             read_bytes: AtomicU64::new(0),
             written_bytes: AtomicU64::new(0),
         });
-        let (sender, receiver) = mpsc::channel::<Command>();
-        let receiver = Arc::new(Mutex::new(receiver));
+        let queue = Arc::new(Waiting::default());
         for _ in 0..threads {
-            let receiver = Arc::clone(&receiver);
+            let queue = Arc::clone(&queue);
             let weak = Arc::downgrade(&shared);
             thread::spawn(move || {
                 loop {
-                    let command = {
-                        let Ok(receiver) = receiver.lock() else {
-                            return;
-                        };
-                        receiver.recv()
-                    };
-                    let Ok(command) = command else { return };
+                    let Some(command) = queue.take() else { return };
                     let Some(shared) = weak.upgrade() else { return };
                     match command {
                         Command::Read { at, mut into, done } => {
@@ -178,10 +204,7 @@ impl FilePool {
                 }
             });
         }
-        Self {
-            shared,
-            queue: Mutex::new(sender),
-        }
+        Self { shared, queue }
     }
 
     pub fn set_broken(&self, broken: bool) {
@@ -201,9 +224,13 @@ impl FilePool {
     }
 
     fn send(&self, command: Command) {
-        let sent = match self.queue.lock() {
-            Ok(queue) => queue.send(command).map_err(|failed| failed.0),
-            Err(_) => Err(command),
+        let sent = match self.queue.commands.lock() {
+            Ok(mut held) if !held.1 => {
+                held.0.push_back(virtax_pool::class(), command);
+                self.queue.more.notify_one();
+                Ok(())
+            }
+            Ok(_) | Err(_) => Err(command),
         };
         if let Err(command) = sent {
             let failure = PoolFailure("the file pool has stopped".to_owned());

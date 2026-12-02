@@ -12,9 +12,9 @@ use crate::shown;
 
 pub const INTERRUPTED: u8 = 130;
 
-/// How long `vx cluster events` waits before it follows the events again from the last one it showed, when the
-/// stream breaks or a control node ends it.
-const FOLLOW_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(200);
+/// How long `vx cluster events`, `vx cluster leader` and `vx machine logs --follow` wait before they follow again,
+/// when the stream breaks or a control node ends it.
+pub const FOLLOW_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(200);
 
 pub async fn interruptible<T>(work: impl Future<Output = T>) -> Option<T> {
     tokio::select! {
@@ -626,19 +626,20 @@ impl Cluster {
                         pool(&answer),
                     );
                 }
-                Self::Leader(_) => {
+                Self::Leader(_) => loop {
                     let mut leaders = control
                         .leadership(api::LeadershipRequest {})
                         .await?
                         .into_inner();
-                    while let Some(now) = leaders.message().await? {
+                    while let Ok(Some(now)) = leaders.message().await {
                         let leader = now.leader.clone().unwrap_or_default();
                         out.item(
                             json::of(&now, "virtax.control.cluster.LeadershipAnswer"),
                             View::Text(format!("{} ({}) leads.", leader.name, leader.at)),
                         );
                     }
-                }
+                    tokio::time::sleep(FOLLOW_AGAIN_AFTER).await;
+                },
                 Self::Events(command) => {
                     let mut after = command.after;
                     loop {

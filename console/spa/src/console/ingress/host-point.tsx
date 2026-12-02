@@ -13,11 +13,11 @@ export function targetOf(aim: Aim): HostTarget | undefined {
 }
 
 export function HostPoint({ host, done }: { host: Host; done: () => void }) {
-  const [aim, setAim] = useState<Aim>({ machine: host.to.machine, port: host.to.port });
+  const [aim, setAim] = useState<Aim>({ machine: host.to?.machine, port: host.to?.port });
   const [failure, setFailure] = useState<Failure | undefined>(undefined);
   const target = targetOf(aim);
   return (
-    <Sheet title={`Point ${host.hostname} elsewhere`} unsaved={aim.machine !== host.to.machine || aim.port !== host.to.port} close={done}>
+    <Sheet title={`Point ${host.hostname} elsewhere`} unsaved={aim.machine !== host.to?.machine || aim.port !== host.to?.port} close={done}>
       <Form
         submit="Point here"
         ready={target ? true : "Choose a machine and a port"}

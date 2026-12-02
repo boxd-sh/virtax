@@ -383,6 +383,9 @@ impl FakeWorker {
             match self.hear().await {
                 talk_answer::Said::Told(told) => {
                     let told = told.told.expect("a tell says something");
+                    if matches!(told, told::Told::Saving(_)) {
+                        continue;
+                    }
                     self.cluster.heard(&told);
                     return told;
                 }

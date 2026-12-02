@@ -109,6 +109,28 @@ async fn sizes(
 }
 
 const DISK_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+const WAITING_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+const WAITING_LONG: std::time::Duration = std::time::Duration::from_secs(1);
+
+async fn tell_waiting(engine: Arc<engine::Engine>, link: Arc<link::Link>, stop: CancellationToken) {
+    let mut told: Vec<engine::VolumeName> = Vec::new();
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(WAITING_EVERY) => {}
+        }
+        let looked = engine.clone();
+        let Ok(waiting) =
+            tokio::task::spawn_blocking(move || looked.waiting_volumes(WAITING_LONG)).await
+        else {
+            return;
+        };
+        if waiting != told {
+            link.tell(engine::Told::Waiting(waiting.clone()));
+            told = waiting;
+        }
+    }
+}
 
 async fn tell_disk(engine: Arc<engine::Engine>, link: Arc<link::Link>, stop: CancellationToken) {
     loop {
@@ -229,6 +251,7 @@ pub async fn serve(
     };
     let orders = orders::Orders::new(engine.clone(), link.clone(), module, blocks.clone());
     tokio::spawn(tell_disk(engine.clone(), link.clone(), stop.clone()));
+    tokio::spawn(tell_waiting(engine.clone(), link.clone(), stop.clone()));
     let ending = tokio::spawn({
         let link = link.clone();
         let stop = stop.clone();

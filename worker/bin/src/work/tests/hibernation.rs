@@ -20,6 +20,8 @@ use virtax_storage::engine::{PageSink, PageSource};
 use virtax_storage::storage_link_client::StorageLinkClient;
 
 use super::*;
+
+mod order;
 use crate::real::{Fitted, Real};
 
 const PATIENCE: Duration = Duration::from_secs(60);

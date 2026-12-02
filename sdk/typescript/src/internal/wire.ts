@@ -372,10 +372,24 @@ export class Wire {
     try {
       const nodes = (await this.unary("Cluster", "Nodes", {}, undefined, true)) as { controls?: { name: string; at: string }[]; leader?: string };
       const leader = nodes.controls?.find((control) => control.name === nodes.leader);
-      this.#leader = leader === undefined ? undefined : (await dialer.resolve(leader.at))[0];
+      const at = leader === undefined ? undefined : (await dialer.resolve(leader.at))[0];
+      // A leader at an address of its own is followed only once it answers there: from behind a tunnel or a proxy
+      // its own address may not be reachable, and calls then keep going through the node that answered.
+      this.#leader = at !== undefined && (this.#known.includes(at) || (await this.#reachable(at, 1_000))) ? at : undefined;
     } catch {
       this.#leader = undefined;
     }
+  }
+
+  async #reachable(address: string, within: number): Promise<boolean> {
+    const target = hostPort(address, dialer.port);
+    let client = this.#clients.get(target);
+    if (client === undefined) {
+      client = new grpc.Client(target, grpc.credentials.createInsecure(), channelOptions);
+      this.#clients.set(target, client);
+    }
+    const probed = client;
+    return new Promise<boolean>((resolve) => probed.waitForReady(Date.now() + within, (error) => resolve(!error)));
   }
 
   #client(): grpc.Client {
@@ -570,15 +584,26 @@ export class Wire {
     call.on("error", () => {});
     if (signal?.aborted) call.cancel();
     else signal?.addEventListener("abort", () => call.cancel(), { once: true });
+    // The operation waits at most 250 ms for the stream to have started; a stream that starts later is followed all
+    // the same, and the caller reads the machine again once it has.
     await new Promise<void>((resolve, reject) => {
-      const started = () => {
+      const done = () => {
+        clearTimeout(timer);
+        call.off("metadata", started);
         call.off("error", failed);
+      };
+      const started = () => {
+        done();
         resolve();
       };
       const failed = (error: grpc.ServiceError) => {
-        call.off("metadata", started);
+        done();
         reject(this.#failed(error));
       };
+      const timer = setTimeout(() => {
+        done();
+        resolve();
+      }, 250);
       call.once("metadata", started);
       call.once("error", failed);
     });

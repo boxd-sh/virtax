@@ -7,7 +7,7 @@ import { called, counted } from "../words";
 export function pointActions(point: Point, describe: () => void): (Action | "line")[] {
   const name = called(point, point.id);
   return [
-    { label: "New machine from this point", does: async () => go({ at: "machines", open: { new: { point: point.id } } }) },
+    ...(point.failed === undefined ? [{ label: "New machine from this point", does: async () => go({ at: "machines", open: { new: { point: point.id } } }) }] : []),
     { label: "Edit name, labels and tags", does: async () => describe() },
     "line",
     {

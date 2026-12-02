@@ -198,6 +198,10 @@ export function machineArea(ctx: Ctx): Api["machine"] {
         const machine = phased(world, request.machine, ["stopped", "hibernated"]);
         if ("failure" in machine) return machine;
         world.machines = world.machines.filter((each) => each !== machine);
+        for (const host of world.hosts.filter((each) => each.to?.machine === machine.id)) {
+          delete host.to;
+          changed(world, "host", host.id);
+        }
         world.trees.delete(machine.id);
         world.logs.delete(machine.id);
         emit(world, { what: "machine-removed", machine: machine.id });

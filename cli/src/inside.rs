@@ -290,25 +290,38 @@ pub struct Logs {
 
 impl Logs {
     pub async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::LogsRequest {
+        let mut request = api::LogsRequest {
             machine: self.machine,
             follow: self.follow.then_some(true),
             tail: self.tail,
         };
         let mut interrupt = listen_for(SignalKind::interrupt())?;
-        let mut lines = cx.control().await?.inside.logs(request).await?.into_inner();
+        let mut lines = cx
+            .control()
+            .await?
+            .inside
+            .logs(request.clone())
+            .await?
+            .into_inner();
         loop {
             tokio::select! {
-                line = lines.message() => match line? {
-                    Some(line) if cx.out.json => cx.out.item(json::of(&line, "virtax.control.inside.Line"), View::Nothing),
-                    Some(line) => {
+                line = lines.message() => match line {
+                    Ok(None) | Err(_) if self.follow => {
+                        // A followed log goes on from now: what was written while it was away is not repeated.
+                        tokio::time::sleep(crate::cluster::FOLLOW_AGAIN_AFTER).await;
+                        request.tail = Some(0);
+                        lines = cx.control().await?.inside.logs(request.clone()).await?.into_inner();
+                    }
+                    Err(status) => return Err(status.into()),
+                    Ok(Some(line)) if cx.out.json => cx.out.item(json::of(&line, "virtax.control.inside.Line"), View::Nothing),
+                    Ok(Some(line)) => {
                         let text = format!("{}\n", line.line);
                         match line.stream() {
                             api::line::Stream::Output => cx.out.bytes(text.as_bytes()),
                             api::line::Stream::Errors => stderr(text.as_bytes()),
                         }
                     }
-                    None => return Ok(0),
+                    Ok(None) => return Ok(0),
                 },
                 _ = interrupt.recv() => return Ok(INTERRUPTED),
             }

@@ -23,7 +23,7 @@ export function pointArea(ctx: Ctx): Api["point"] {
         return until(() => {
           const point = world.points.find((each) => each.id === request.point);
           if (!point) return noSuchPoint(request.point);
-          return point.ready ? point : undefined;
+          return point.ready || point.failed !== undefined ? point : undefined;
         });
       }),
     remove: (request) =>

@@ -20,6 +20,7 @@ export function DiskMark({ disk }: { disk: Disk }) {
 }
 
 export function PointMark({ point }: { point: Point }) {
+  if (point.failed !== undefined) return <StatusMark tone="bad" label="failed" />;
   return point.ready ? <StatusMark tone="good" label="ready" /> : <StatusMark tone="busy" label="on its worker only" />;
 }
 

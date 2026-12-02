@@ -142,13 +142,13 @@ fn has(list: &Mutex<Vec<String>>, what: &str) -> bool {
 fn waited_for(machine: &str) -> Option<Placed> {
     let arrived = has(&ARRIVED, machine);
     let (phase, wanted, on, moving) = match (machine, arrived) {
-        ("m-sleep", false) => (
+        ("m-sleep" | "m-late", false) => (
             model::Phase::Running,
             model::Phase::Hibernated,
             Some("worker-1"),
             None,
         ),
-        ("m-sleep", true) => (
+        ("m-sleep" | "m-late", true) => (
             model::Phase::Hibernated,
             model::Phase::Hibernated,
             None,
@@ -165,6 +165,18 @@ fn waited_for(machine: &str) -> Option<Placed> {
             model::Phase::Running,
             Some("worker-1"),
             Some("worker-2"),
+        ),
+        ("m-go-paused", false) => (
+            model::Phase::Paused,
+            model::Phase::Paused,
+            Some("worker-1"),
+            Some("worker-2"),
+        ),
+        ("m-go-paused", true) => (
+            model::Phase::Paused,
+            model::Phase::Paused,
+            Some("worker-2"),
+            None,
         ),
         ("m-go", true) => (
             model::Phase::Running,
@@ -203,6 +215,10 @@ impl c::cluster_server::Cluster for Fake {
             .machine
             .unwrap_or_else(|| "m-new".to_owned());
         note(&ORDER, format!("events {machine}"));
+        if machine == "m-late" {
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+            note(&ORDER, "events started m-late".to_owned());
+        }
         let (send, receive) = tokio::sync::mpsc::channel(4);
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -212,7 +228,7 @@ impl c::cluster_server::Cluster for Fake {
                 what: Some(what),
             };
             let events = match machine.as_str() {
-                "m-sleep" => vec![event(
+                "m-sleep" | "m-late" => vec![event(
                     7,
                     c::event::What::MachinePhase(c::MachinePhase {
                         machine: machine.clone(),
@@ -246,7 +262,7 @@ impl c::cluster_server::Cluster for Fake {
                         }),
                     ),
                 ],
-                "m-go" => vec![event(
+                "m-go" | "m-go-paused" => vec![event(
                     7,
                     c::event::What::MachineMoved(c::MachineMoved {
                         machine: machine.clone(),
@@ -1270,4 +1286,30 @@ async fn create_waits_until_the_machine_it_made_runs() {
     let events = order.iter().position(|one| one == "events m-new");
     let asked = order.iter().position(|one| one == "create m-new");
     assert!(events.is_some() && events < asked, "{order:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_whose_stream_starts_late_asks_at_once_and_still_arrives() {
+    let api = serve(57).await;
+    let output = vx(api, &["machine", "hibernate", "m-late", "--wait"], b"").await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "The machine m-late is hibernated.\n");
+    let order = ORDER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let asked = order.iter().position(|one| one == "hibernate m-late");
+    let started = order.iter().position(|one| one == "events started m-late");
+    assert!(asked.is_some() && asked < started, "{order:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_machine_moved_with_wait_ends_once_it_is_there_as_it_was() {
+    let api = serve(58).await;
+    let output = vx(api, &["machine", "move", "m-go-paused", "--wait"], b"").await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "The machine m-go-paused is on worker-2.\n"
+    );
 }

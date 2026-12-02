@@ -23,7 +23,8 @@ pub async fn tend<C: Cluster>(cluster: Arc<C>, stop: CancellationToken) {
         let state = cluster.state();
         let may_ask =
             again.is_none_or(|(at, unhanded)| Instant::now() >= at || state.unhanded() != unhanded);
-        if state.room_wanted(&node) && may_ask {
+        let granted = cluster.granted();
+        if state.room_wanted_beside(&node, &granted) && may_ask {
             tracing::info!("this worker asks the cluster for room in the pool");
             match cluster.room().await {
                 Ok(()) => {
@@ -35,7 +36,7 @@ pub async fn tend<C: Cluster>(cluster: Arc<C>, stop: CancellationToken) {
                     again = Some((Instant::now() + FULL, state.unhanded()));
                 }
             }
-        } else if let Some(piece) = state.spare(&node) {
+        } else if let Some(piece) = state.spare_beside(&node, &granted) {
             match cluster.give_back(piece.clone()).await {
                 Ok(()) => {
                     tracing::info!(on = %piece.on, from = piece.from, to = piece.to, "a piece of the pool this worker does not use is given back");

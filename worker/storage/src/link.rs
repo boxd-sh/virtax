@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -35,6 +35,7 @@ struct Said {
     pushed: BTreeMap<LayerName, u64>,
     whole: HashSet<AnyLayer>,
     here: HashSet<MemoryLayerName>,
+    saving: HashMap<MemoryLayerName, (u64, u64)>,
     given_back: BTreeMap<LayerName, BTreeSet<(PoolName, u64)>>,
     failed: Vec<crate::TellFailed>,
     sizes: Option<crate::TellSizes>,
@@ -63,7 +64,13 @@ impl Said {
                 let kept = self.pushed.entry(layer.clone()).or_insert(*through);
                 *kept = (*kept).max(*through);
             }
+            Told::Saving { layer, saved, of } => {
+                self.saving.insert(layer.clone(), (*saved, *of));
+            }
             Told::Whole(layer) => {
+                if let AnyLayer::Memory(memory) = layer {
+                    self.saving.remove(memory);
+                }
                 self.whole.insert(layer.clone());
             }
             Told::Here(layer) => {
@@ -75,7 +82,7 @@ impl Said {
                     .or_default()
                     .extend(segments.iter().cloned());
             }
-            Told::Local(_) | Told::Disk(_) => {}
+            Told::Local(_) | Told::Disk(_) | Told::Waiting(_) => {}
         }
     }
 
@@ -90,6 +97,11 @@ impl Said {
         });
         let whole = self.whole.iter().cloned().map(Told::Whole);
         let here = self.here.iter().cloned().map(Told::Here);
+        let saving = self.saving.iter().map(|(layer, (saved, of))| Told::Saving {
+            layer: layer.clone(),
+            saved: *saved,
+            of: *of,
+        });
         let served = self.served.iter().map(|(volume, served)| match served {
             Served::Warm => Told::Warm(volume.clone()),
             Served::Dropped => Told::Dropped(volume.clone()),
@@ -121,6 +133,7 @@ impl Said {
             .chain(pushed)
             .chain(whole)
             .chain(here)
+            .chain(saving)
             .chain(kept)
             .chain(fetched)
             .chain(given_back)
@@ -145,11 +158,18 @@ struct State {
     said: Said,
     talk: Option<Talk>,
     stopped: bool,
+    background_asks: usize,
 }
+
+/// How many asks for background work may wait for the worker's answer at
+/// once: an ask a machine waits on is sent at once, and the worker, which
+/// answers in turn, has at most this many asks of background work before it.
+pub const BACKGROUND_ASKS: usize = 2;
 
 #[derive(Default)]
 pub struct Link {
     state: Mutex<State>,
+    freed: std::sync::Condvar,
 }
 
 fn asked(question: u64, ask: crate::asked::Ask) -> crate::TalkAnswer {
@@ -249,14 +269,25 @@ impl Link {
         state.stopped = true;
         state.waiting.clear();
         state.talk = None;
+        self.freed.notify_all();
     }
 
     fn ask(&self, ask: crate::asked::Ask) -> Result<crate::answered::To, Stopped> {
+        let background = virtax_pool::class() == virtax_pool::Class::Background;
         let (answer, answered) = sync_channel(1);
         {
             let mut state = self.state();
+            while background && !state.stopped && state.background_asks >= BACKGROUND_ASKS {
+                state = self
+                    .freed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
             if state.stopped {
                 return Err(Stopped);
+            }
+            if background {
+                state.background_asks += 1;
             }
             state.next_question += 1;
             let question = state.next_question;
@@ -266,7 +297,13 @@ impl Link {
             tracing::debug!(question, kind = ?wire::asked_kind(&ask), "asking the worker");
             state.waiting.insert(question, Waiting { ask, answer });
         }
-        answered.recv().map_err(|_| Stopped)
+        let got = answered.recv().map_err(|_| Stopped);
+        if background {
+            let mut state = self.state();
+            state.background_asks = state.background_asks.saturating_sub(1);
+            self.freed.notify_all();
+        }
+        got
     }
 
     fn ask_until_read<T, E>(

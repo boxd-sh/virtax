@@ -3412,6 +3412,27 @@ pub fn memory_given(state: &proto::State, worker: &str) -> u64 {
     place::given_to(state, worker)
 }
 
+/// The size of the storage engine's segments, for a worker whose record of
+/// the pool does not say it.
+pub const SEGMENT: u64 = 64 << 20;
+
+/// The segment size a worker's pieces are counted in: what its record says,
+/// else what another worker's says, else [`SEGMENT`]. A record made when a
+/// worker was first handed a piece, rather than from the stretches it named,
+/// says nothing.
+pub fn segment_of(state: &proto::State, pool: &proto::WorkerPool) -> u64 {
+    if pool.segment != 0 {
+        return pool.segment;
+    }
+    state
+        .pools
+        .values()
+        .map(|pool| pool.segment)
+        .max()
+        .filter(|segment| *segment != 0)
+        .unwrap_or(SEGMENT)
+}
+
 pub fn pool_of(state: &proto::State, worker: &str) -> Option<(u64, u64)> {
     let pool = state.pools.get(worker)?;
     let total: u64 = pool
@@ -3431,7 +3452,7 @@ pub fn pool_of(state: &proto::State, worker: &str) -> Option<(u64, u64)> {
             })
         })
         .count();
-    let used = (held as u64).saturating_mul(pool.segment);
+    let used = (held as u64).saturating_mul(segment_of(state, pool));
     Some((total, total.saturating_sub(used)))
 }
 
@@ -3439,6 +3460,9 @@ mod pool;
 #[cfg(test)]
 mod pool_tests;
 pub(crate) mod public;
+pub(crate) mod unchanged;
+#[cfg(test)]
+mod unchanged_tests;
 mod waiting;
 
 pub use public::proof_name;

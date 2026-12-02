@@ -32,6 +32,9 @@ const BRINGING: Duration = Duration::from_secs(600);
 const LETTING_GO: Duration = Duration::from_secs(10);
 const WARMING: Duration = Duration::from_secs(120);
 const DROPPING: Duration = Duration::from_secs(60);
+/// How long a worker a machine is handed over to waits for its view to have
+/// the machine's point kept, to bring its state ahead of the agreed move.
+const FETCHING_AHEAD: Duration = Duration::from_secs(10);
 const FETCHING: Duration = Duration::from_secs(120);
 const KNOWING: Duration = Duration::from_secs(30);
 /// How long work waits for this worker's view of the cluster to show what
@@ -45,7 +48,11 @@ const STATE_AGAIN: Duration = Duration::from_secs(30);
 const STATE_AGAIN: Duration = Duration::from_secs(3);
 const LOCAL_EVERY: Duration = Duration::from_secs(60);
 const STILL_AFTER: Duration = Duration::from_secs(10);
+/// How long a move asks again a worker it moves to that cannot be reached,
+/// as one that is starting up, before the move is called off.
+const REACHING: Duration = Duration::from_secs(5);
 const MOVING_ON: Duration = Duration::from_secs(120);
+const ASK_WAITED: Duration = Duration::from_millis(250);
 const LEFT_BEHIND: Duration = Duration::from_secs(3600);
 /// How long a machine whose work failed waits before it is tried again,
 /// after its first, second and later failures in a row. A machine with no
@@ -148,20 +155,22 @@ fn gib(bytes: u64) -> String {
     format!("{:.1}", bytes as f64 / f64::from(1u32 << 30))
 }
 
-/// How far a save of `layers` into the pool has got, and of how much: of
-/// what the host module holds of each layer, as much as the segments granted
-/// to it hold, and all of it once it is whole.
-fn saved(state: &State, memory: &dyn Memory, layers: &[MemoryLayerName]) -> (u64, u64) {
+/// How far a save of `layers` into the pool has got, and of how much: as
+/// far as the storage server says each save has come, all of a layer once it
+/// is whole, and nothing yet of one it has said nothing of.
+fn saved(
+    state: &State,
+    memory: &dyn Memory,
+    saving: &BTreeMap<MemoryLayerName, crate::link::Saving>,
+    layers: &[MemoryLayerName],
+) -> (u64, u64) {
     layers.iter().fold((0, 0), |(done, all), layer| {
         let held = memory.held(layer).unwrap_or(0);
-        let so_far = match state.memory.get(layer) {
-            Some(found) if found.whole => held,
-            Some(found) => (found.segments.len() as u64)
-                .saturating_mul(virtax_storage::engine::SEGMENT)
-                .min(held),
-            None => 0,
-        };
-        (done + so_far, all + held)
+        match (state.memory.get(layer), saving.get(layer)) {
+            (Some(found), _) if found.whole => (done + held, all + held),
+            (_, Some(said)) => (done + said.saved.min(said.of), all + said.of),
+            _ => (done, all + held),
+        }
     })
 }
 
@@ -317,6 +326,8 @@ struct Expected {
     from: NodeName,
     nets: Vec<(String, std::net::Ipv4Addr)>,
     vmm: Option<PathBuf>,
+    /// The layers of its memory brought here ahead of it, kept for it.
+    layers: BTreeSet<MemoryLayerName>,
 }
 
 struct Handed {
@@ -357,11 +368,13 @@ struct Shared<C, P> {
     parts: Parts<C, P>,
     held: Mutex<Held>,
     spares: Mutex<Vec<PathBuf>>,
+    stocking: AtomicBool,
     saving: Mutex<BTreeSet<MemoryLayerName>>,
     lives: Mutex<BTreeMap<VolumeName, LayerName>>,
     expecting: Mutex<BTreeMap<MachineId, Expected>>,
     using: Mutex<BTreeMap<MemoryLayerName, usize>>,
     routed: Mutex<Option<virtax_network::Routes>>,
+    untapped: Mutex<Option<virtax_network::TapName>>,
     called_off: Mutex<BTreeMap<MachineId, PointId>>,
     bringing: Mutex<BTreeMap<MemoryLayerName, Instant>>,
     merge_failed: Mutex<BTreeMap<MachineId, Instant>>,
@@ -660,11 +673,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 parts,
                 held: Mutex::new(held),
                 spares: Mutex::default(),
+                stocking: AtomicBool::new(false),
                 saving: Mutex::default(),
                 lives: Mutex::default(),
                 expecting: Mutex::default(),
                 using: Mutex::default(),
                 routed: Mutex::default(),
+                untapped: Mutex::default(),
                 called_off: Mutex::default(),
                 bringing: Mutex::default(),
                 merge_failed: Mutex::default(),
@@ -939,6 +954,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let kept: BTreeSet<MachineId> = self
             .slots
             .iter()
+            .filter(|(_, slot)| slot.busy.is_none())
             .filter_map(|(id, slot)| Some((id, slot.seen.as_ref()?.phase)))
             .filter(|(id, phase)| {
                 !here.contains(*id) && runs_elsewhere_by_mistake(&state, id, *phase)
@@ -1046,7 +1062,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             tracing::error!("{error:#}");
         }
         self.forget_layers(&state);
-        if let Err(error) = self.stock().await {
+        if let Err(error) = self.stock() {
             tracing::error!("{error:#}");
         }
         record_machine_counts(&state, &node);
@@ -1076,12 +1092,19 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// puts what it hears in the state before it marks it heard, so a freeze
     /// of this worker's own is never taken for one it is behind on.
     fn freeze_what_the_state_froze(&self, state: &State) {
+        let node = self.shared.node();
         let open: BTreeSet<VolumeName> = self
             .slots
             .iter()
             .filter(|(_, slot)| slot.busy.is_some() || slot.seen.is_some())
             .filter_map(|(id, _)| state.machines.get(id))
             .flat_map(|machine| machine.disks.iter().map(|disk| disk.volume.clone()))
+            .filter(|volume| {
+                state
+                    .volumes
+                    .get(volume)
+                    .is_some_and(|found| found.open.as_ref() == Some(&node))
+            })
             .collect();
         let mut lives = lock(&self.shared.lives);
         lives.retain(|volume, _| open.contains(volume));
@@ -1151,6 +1174,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .apply(&routes)
         {
             Ok(()) => *lock(&self.shared.routed) = Some(routes),
+            Err(virtax_network::Error::NoTap(tap)) => {
+                let mut untapped = lock(&self.shared.untapped);
+                if untapped.as_ref() != Some(&tap) {
+                    tracing::info!(%tap, "every net is routed but one whose tap is not made yet; it is routed once its machine's vmm has made it");
+                    *untapped = Some(tap);
+                }
+            }
             Err(error) => tracing::error!("the routes are not applied: {error:#}"),
         }
     }
@@ -1355,6 +1385,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .flat_map(|region| region.under.iter().cloned())
             .collect();
         used.extend(lock(&self.shared.using).keys().cloned());
+        used.extend(
+            lock(&self.shared.expecting)
+                .values()
+                .flat_map(|expected| expected.layers.iter().cloned()),
+        );
         let forgettable: Vec<MemoryLayerName> = state
             .memory
             .iter()
@@ -1433,26 +1468,39 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         });
     }
 
-    async fn stock(&self) -> anyhow::Result<()> {
+    /// Spare vmms are started away from the loop that takes the workers'
+    /// requests, so that a hand-over never waits for a vmm to start.
+    fn stock(&self) -> anyhow::Result<()> {
         lock(&self.shared.spares).retain(|socket| socket.exists());
-        while lock(&self.shared.spares).len() < self.shared.parts.spare {
-            let socket = self
-                .shared
-                .parts
-                .paths
-                .vmms
-                .join(format!("{}.sock", fresh("vmm")));
-            self.shared.parts.processes.spawn(&socket)?;
-            let orders = crate::vmm::connect(&socket).await?;
-            self.shared.attach_vmm_telemetry(&socket, orders);
-            tracing::info!(socket = %socket.display(), "a spare vmm is started");
-            lock(&self.shared.spares).push(socket);
+        if lock(&self.shared.spares).len() >= self.shared.parts.spare
+            || self.shared.stocking.swap(true, Ordering::SeqCst)
+        {
+            return Ok(());
         }
+        let shared = Arc::clone(&self.shared);
+        tokio::spawn(async move {
+            if let Err(error) = shared.stock().await {
+                tracing::error!("{error:#}");
+            }
+            shared.stocking.store(false, Ordering::SeqCst);
+        });
         Ok(())
     }
 }
 
 impl<C: Cluster, P: Processes> Shared<C, P> {
+    async fn stock(&self) -> anyhow::Result<()> {
+        while lock(&self.spares).len() < self.parts.spare {
+            let socket = self.parts.paths.vmms.join(format!("{}.sock", fresh("vmm")));
+            self.parts.processes.spawn(&socket)?;
+            let orders = crate::vmm::connect(&socket).await?;
+            self.attach_vmm_telemetry(&socket, orders);
+            tracing::info!(socket = %socket.display(), "a spare vmm is started");
+            lock(&self.spares).push(socket);
+        }
+        Ok(())
+    }
+
     fn node(&self) -> NodeName {
         self.parts.cluster.node().clone()
     }
@@ -1573,7 +1621,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     async fn warm(&self, disks: &[Disk]) -> anyhow::Result<()> {
         let volumes: Vec<VolumeName> = disks.iter().map(|disk| disk.volume.clone()).collect();
-        for volume in &volumes {
+        let warm = self.parts.link.heard.read(|heard| heard.warm.clone());
+        for volume in volumes.iter().filter(|volume| !warm.contains(*volume)) {
             self.parts.link.order(Order::Warm(volume.clone()));
         }
         let warmed = self
@@ -1624,6 +1673,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     }
 
     async fn fetch(&self, point: &PointId) -> anyhow::Result<Saved> {
+        if let Some(fetched) = self
+            .parts
+            .link
+            .heard
+            .read(|heard| heard.fetched.get(point).cloned())
+        {
+            return Ok(fetched);
+        }
         self.parts.link.order(Order::Fetch {
             point: point.clone(),
             seen: false,
@@ -1740,6 +1797,56 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .collect()
     }
 
+    /// Orders the storage server to save the layers of `taken` that are not
+    /// whole yet. It is called only once the report that names them is
+    /// registered, so the cluster never agrees one whole while nothing names
+    /// it.
+    /// Has the storage server bring the state of `point`, which a machine
+    /// handed over to this worker is carried on from, as soon as this
+    /// worker's view has it kept, while the cluster has yet to agree that the
+    /// machine is here. It only reads: the machine is taken and started once
+    /// the move is agreed, and the start finds the state here already.
+    async fn fetch_ahead(&self, id: &MachineId, point: &PointId) {
+        let node = self.node();
+        let mut changes = self.parts.cluster.changes();
+        let ahead = tokio::time::timeout(FETCHING_AHEAD, async {
+            loop {
+                let state = self.parts.cluster.state();
+                if state
+                    .machines
+                    .get(id)
+                    .is_some_and(|machine| machine.on.as_ref() == Some(&node))
+                {
+                    return false;
+                }
+                if state
+                    .points
+                    .get(point)
+                    .is_some_and(|found| found.kept_in_pool)
+                {
+                    return true;
+                }
+                if changes.changed().await.is_err() {
+                    return false;
+                }
+            }
+        })
+        .await;
+        if ahead == Ok(true)
+            && self
+                .parts
+                .link
+                .heard
+                .read(|heard| !heard.fetched.contains_key(point))
+        {
+            tracing::info!(%id, %point, "the state of a machine handed over here is brought ahead of the agreed move");
+            self.parts.link.order(Order::Fetch {
+                point: point.clone(),
+                seen: false,
+            });
+        }
+    }
+
     fn save(&self, taken: &Taken) {
         let state = self.parts.cluster.state();
         for layer in taken.memory.iter().flat_map(|region| &region.layers) {
@@ -1757,6 +1864,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let mut failed = false;
         match job {
             Job::Ask(asking) => {
+                let waited = asking.since.elapsed();
+                if waited > ASK_WAITED {
+                    tracing::warn!(%id, waited_ms = waited.as_millis(), "a worker's request about the machine waited before it was taken up");
+                }
                 let answer = self.answer(asking.asked).await;
                 let _ = asking
                     .answer
@@ -1926,6 +2037,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 from,
                 nets,
                 vmm: Some(socket),
+                layers: BTreeSet::new(),
             },
         );
         Ok(())
@@ -1947,6 +2059,19 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .filter(|layer| state.memory.get(layer).is_some_and(|found| found.whole))
             .collect();
         self.bring(Some(&id), &layers).await?;
+        if let Some(expected) = lock(&self.expecting).get_mut(&id) {
+            expected.layers.extend(layers.iter().cloned());
+        }
+        if !coming.handed_over {
+            tracing::info!(%id, layers = layers.len(), from = %coming.from, "a round of a coming machine is here; its packets still go where it runs");
+            return Ok(());
+        }
+        if !coming.point.is_empty() {
+            let shared = Arc::clone(&self.shared);
+            let point = PointId::from(coming.point.as_str());
+            let coming_id = id.clone();
+            tokio::spawn(async move { shared.fetch_ahead(&coming_id, &point).await });
+        }
         let Some(network) = self.parts.network.clone() else {
             return Ok(());
         };
@@ -2645,9 +2770,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     }
 
     async fn bring_once(&mut self, layers: &[MemoryLayerName]) -> anyhow::Result<()> {
+        let node = self.node();
+        self.uses(layers.iter().cloned());
+        let listed = self.parts.cluster.state();
+        for layer in layers.iter().filter(|layer| {
+            listed
+                .memory
+                .get(*layer)
+                .is_some_and(|found| found.here.contains(&node))
+                && self.parts.memory.held(layer).is_err()
+        }) {
+            tracing::info!(%layer, "a layer of memory the cluster lists here is not in the host module: it is brought again");
+            self.parts.cluster.register(Change::Gone {
+                layer: layer.clone(),
+                on: node.clone(),
+            });
+        }
         let state = self.parts.cluster.state();
         let state = &state;
-        let node = self.node();
         let lacking: Vec<(MemoryLayerName, u64)> = layers
             .iter()
             .filter_map(|layer| match state.memory.get(layer) {
@@ -2953,6 +3093,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                                     )
                                 )
                             })?;
+                            tracing::info!(%id, %point, assets = seen.assets, file = %seen.file.display(), "the assets the machine's state was taken on came from the pool; the vmm is handed them");
                             let mut request = request;
                             if let Some(fittings) = request.fittings.as_mut() {
                                 fittings.seen = Some(vmm::Seen {
@@ -3196,6 +3337,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 on: node.clone(),
             });
         }
+        self.save(&taken);
         self.keep(point, &taken, seen).await;
         let regions = lock(&self.held)
             .0
@@ -3207,7 +3349,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 regions,
             });
         }
-        self.save(&taken);
         Ok(taken)
     }
 
@@ -3309,6 +3450,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .iter()
             .flat_map(|region| region.layers.iter().cloned())
             .collect();
+        let ordered = |order: &Order| {
+            matches!(order, Order::Save(layer) if layers.contains(layer))
+                || matches!(order, Order::Keep { point: kept, .. } if *kept == point)
+        };
+        let kept = |state: &State, heard: &Heard| {
+            heard.kept.contains(&point)
+                || state
+                    .points
+                    .get(&point)
+                    .is_some_and(|found| found.kept_in_pool)
+        };
         let shared = Arc::clone(&self.shared);
         let said_layers = layers.clone();
         saying(
@@ -3318,19 +3470,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 self.until(
                     SAVING,
                     "its memory and state to be in the pool",
-                    |order| {
-                        matches!(order, Order::Save(layer) if layers.contains(layer))
-                            || matches!(order, Order::Keep { point: kept, .. } if *kept == point)
-                    },
+                    ordered,
                     |state, heard| {
-                        layers
-                            .iter()
-                            .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
-                            && (heard.kept.contains(&point)
-                                || state
-                                    .points
-                                    .get(&point)
-                                    .is_some_and(|found| found.kept_in_pool))
+                        layers.iter().all(|layer| {
+                            heard.saved.contains(layer)
+                                || state.memory.get(layer).is_some_and(|held| held.whole)
+                        }) && kept(state, heard)
                     },
                 ),
             ),
@@ -3338,6 +3483,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 let (done, all) = saved(
                     &shared.parts.cluster.state(),
                     shared.parts.memory.as_ref(),
+                    &shared.parts.link.heard.read(|heard| heard.saving.clone()),
                     &said_layers,
                 );
                 format!(
@@ -3351,9 +3497,33 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         .context(
             "the machine stays held here, paused, until its hibernation is safe in the pool",
         )?;
-        if let Err(error) =
-            unless_stopped(&self.stopping, self.read_back(id, &point, &taken.state)).await
-        {
+        let (agreed, read) = tokio::join!(
+            saying(
+                id,
+                unless_stopped(
+                    &self.stopping,
+                    self.until(
+                        SAVING,
+                        "the cluster to agree that its memory and state are in the pool",
+                        ordered,
+                        |state, heard| {
+                            layers
+                                .iter()
+                                .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
+                                && kept(state, heard)
+                        },
+                    ),
+                ),
+                || String::from(
+                    "it waits for the cluster to agree that its memory and state are in the pool"
+                ),
+            ),
+            unless_stopped(&self.stopping, self.read_back(id, &point, &taken.state)),
+        );
+        agreed.context(
+            "the machine stays held here, paused, until its hibernation is safe in the pool",
+        )?;
+        if let Err(error) = read {
             if self.stopping.is_cancelled() {
                 return Err(error);
             }
@@ -3519,12 +3689,25 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     ) -> anyhow::Result<()> {
         let point = PointId::from(fresh(&id.0));
         if let Some(mut peer) = self.parts.cluster.peer(to) {
-            let expected = peer
-                .expect(crate::proto::ExpectRequest {
-                    machine: id.0.clone(),
-                    from: self.shared.node().0,
-                })
-                .await;
+            let since = Instant::now();
+            let expected = loop {
+                let expected = peer
+                    .expect(crate::proto::ExpectRequest {
+                        machine: id.0.clone(),
+                        from: self.shared.node().0,
+                    })
+                    .await;
+                match expected {
+                    Err(status)
+                        if status.code() == tonic::Code::Unavailable
+                            && since.elapsed() < REACHING =>
+                    {
+                        tracing::info!(%id, %to, "the worker it moves to does not answer yet; it is asked again: {}", status.message());
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    expected => break expected,
+                }
+            };
             if let Err(status) = expected {
                 let why = format!("{to} does not expect the machine: {}", status.message());
                 tracing::warn!(%id, %to, "the move is called off: {why}");
@@ -3602,6 +3785,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             let (done, all) = saved(
                 &shared.parts.cluster.state(),
                 shared.parts.memory.as_ref(),
+                &shared.parts.link.heard.read(|heard| heard.saving.clone()),
                 &layers,
             );
             format!("{} of {} GiB", gib(done), gib(all))
@@ -3642,7 +3826,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .await
             .context("the machine's disks are not let go in time; the move is called off")?;
         let dropped = still.elapsed();
-        self.send_ahead(id, wanted, to, &layers, &volumes).await?;
         if dropped > STILL_AFTER {
             bail!(
                 "it would be held still {:.1} s, more than the {} s a moving machine may be: saving its memory and state took {:.1} s and letting its disks go {:.1} s; the pool is too slow for a move now, and the move can be tried again",
@@ -3652,6 +3835,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 dropped.saturating_sub(saved).as_secs_f64()
             );
         }
+        tokio::time::timeout(
+            STILL_AFTER.saturating_sub(dropped),
+            self.send_ahead(id, wanted, to, &layers, &volumes, point),
+        )
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "{to} did not take the machine within {} s; it runs on here (its disks were let go after {:.1} s), and the move can be tried again",
+                STILL_AFTER.as_secs(),
+                dropped.as_secs_f64()
+            )
+        })??;
         self.parts
             .cluster
             .decide(Change::Moved {
@@ -3715,8 +3910,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     },
                 ),
                 || {
-                    let (done, all) =
-                        saved(&shared.parts.cluster.state(), shared.parts.memory.as_ref(), &frozen);
+                    let (done, all) = saved(
+                        &shared.parts.cluster.state(),
+                        shared.parts.memory.as_ref(),
+                        &shared.parts.link.heard.read(|heard| heard.saving.clone()),
+                        &frozen,
+                    );
                     format!(
                         "its move waits for round {round} of its memory to be saved in the pool: {} of {} GiB",
                         gib(done),
@@ -3747,6 +3946,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     connections: None,
                     left_behind_ms: 0,
                     from: self.shared.node().0,
+                    point: String::new(),
+                    handed_over: false,
                 })
                 .await
                 .map_err(|status| {
@@ -3873,6 +4074,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         to: &NodeName,
         layers: &[MemoryLayerName],
         volumes: &[VolumeName],
+        point: &PointId,
     ) -> anyhow::Result<()> {
         let nets = self.nets_of(id, wanted);
         let connections = match &self.parts.network {
@@ -3898,6 +4100,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 connections,
                 left_behind_ms: u64::try_from(LEFT_BEHIND.as_millis()).unwrap_or(u64::MAX),
                 from: self.shared.node().0,
+                handed_over: true,
+                point: point.0.clone(),
             })
             .await
             .map_err(|status| {
@@ -3929,17 +4133,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         why: &str,
         point: Option<&PointId>,
     ) {
-        if let Some(mut peer) = self.parts.cluster.peer(to) {
-            let forgotten = peer
-                .forget(crate::proto::ForgetRequest {
-                    machine: id.0.clone(),
-                    from: self.shared.node().0,
-                })
-                .await;
-            if let Err(status) = forgotten {
-                tracing::warn!(%id, %to, "the worker it was going to did not forget it: {}", status.message());
-            }
-        }
         if let Some(network) = &self.parts.network {
             let at = virtax_network::Position(self.parts.cluster.position());
             let mut network = network.lock().expect("the network is not poisoned");
@@ -3960,6 +4153,20 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             && let Err(error) = self.order(Steer::Resume).await
         {
             tracing::error!(%id, "a machine whose move was called off does not resume: {error:#}");
+        }
+        if let Some(mut peer) = self.parts.cluster.peer(to) {
+            let (id, to, from) = (id.clone(), to.clone(), self.shared.node().0);
+            tokio::spawn(async move {
+                let forgotten = peer
+                    .forget(crate::proto::ForgetRequest {
+                        machine: id.0.clone(),
+                        from,
+                    })
+                    .await;
+                if let Err(status) = forgotten {
+                    tracing::warn!(%id, %to, "the worker it was going to did not forget it: {}", status.message());
+                }
+            });
         }
         self.parts.cluster.register(Change::Stayed {
             machine: id.clone(),

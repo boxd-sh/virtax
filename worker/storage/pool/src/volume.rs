@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
@@ -8,6 +7,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use crate::Target;
+use crate::class::{Class, Queues};
 use crate::command::{Command, Job, Op, Session, Work, completions, lock};
 use crate::controller::Controller;
 use crate::error::{Fault, PoolError};
@@ -135,7 +135,7 @@ pub(crate) struct Shared {
     pub completions: mpsc::Sender<Job>,
     lanes: Vec<Lane>,
     next: AtomicUsize,
-    backlog: Mutex<VecDeque<Command>>,
+    backlog: Mutex<Queues<Command>>,
     freed: AtomicU64,
     dirty: Mutex<Vec<Arc<Session>>>,
     closing: AtomicBool,
@@ -193,7 +193,7 @@ impl Shared {
                 })
                 .collect(),
             next: AtomicUsize::new(0),
-            backlog: Mutex::new(VecDeque::new()),
+            backlog: Mutex::new(Queues::default()),
             freed: AtomicU64::new(0),
             dirty: Mutex::new(Vec::new()),
             closing: AtomicBool::new(false),
@@ -221,11 +221,22 @@ impl Shared {
         if self.is_closing() {
             return self.fail(command, PoolError::Closed);
         }
+        let behind = {
+            let backlog = lock(&self.backlog);
+            match command.class {
+                Class::Waited => backlog.waits(Class::Waited),
+                Class::Background => !backlog.is_empty(),
+            }
+        };
+        if behind {
+            lock(&self.backlog).push_back(command.class, command);
+            return self.drain();
+        }
         match self.place(command) {
             Placed::Sent => {}
             Placed::Failed(command, error) => self.fail(command, error),
             Placed::Full(command) => {
-                lock(&self.backlog).push_back(command);
+                lock(&self.backlog).push_back(command.class, command);
                 self.drain();
             }
         }
@@ -258,7 +269,7 @@ impl Shared {
     pub fn drain(&self) {
         loop {
             let seen = self.freed.load(Ordering::SeqCst);
-            let Some(command) = lock(&self.backlog).pop_front() else {
+            let Some((_, command)) = lock(&self.backlog).pop() else {
                 return;
             };
             if self.is_closing() {
@@ -269,7 +280,7 @@ impl Shared {
                 Placed::Sent => {}
                 Placed::Failed(command, error) => self.fail(command, error),
                 Placed::Full(command) => {
-                    lock(&self.backlog).push_front(command);
+                    lock(&self.backlog).push_front(command.class, command);
                     if self.freed.load(Ordering::SeqCst) == seen {
                         return;
                     }
@@ -328,11 +339,16 @@ impl Shared {
 
     pub fn submit(&self, op: &Arc<Op>, works: Vec<Work>) {
         for (index, work) in works.into_iter().enumerate() {
+            let class = match work {
+                Work::Flush { .. } => Class::Waited,
+                _ => crate::class::class(),
+            };
             self.dispatch(Command {
                 op: op.clone(),
                 index,
                 work,
                 attempts: 0,
+                class,
             });
         }
     }
@@ -611,7 +627,7 @@ impl Shared {
                 (false, Some(since)) => Some(since),
             };
             if down_since.is_some_and(|since| now - since >= self.timeout) {
-                let waiting: Vec<Command> = lock(&self.backlog).drain(..).collect();
+                let waiting: Vec<Command> = lock(&self.backlog).take_all();
                 for command in waiting {
                     self.fail(command, PoolError::Unavailable(self.timeout));
                 }

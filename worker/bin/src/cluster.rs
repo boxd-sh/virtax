@@ -55,6 +55,12 @@ pub trait Cluster: Send + Sync + 'static {
         async { Err(String::from("no room of the pool is handed out here")) }
     }
 
+    /// The places of the pool this worker granted that the agreed state does
+    /// not hold yet: in use all the same, for asking room and giving it back.
+    fn granted(&self) -> crate::state::Places {
+        crate::state::Places::default()
+    }
+
     /// Gives a piece of the pool this worker has no segment in back to the
     /// cluster.
     fn give_back(&self, piece: Stretch) -> impl Future<Output = Result<(), String>> + Send {

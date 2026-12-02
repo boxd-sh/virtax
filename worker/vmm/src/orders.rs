@@ -174,14 +174,38 @@ pub fn carried(
     taken: &SeenName,
     cache: &std::path::Path,
 ) -> Result<Shown, Status> {
+    let found = found_for(fittings, taken, cache);
+    match &found {
+        Ok((_, from)) => {
+            tracing::info!(assets = %taken, from = %from, "the machine is carried on over the very assets its state was taken on");
+        }
+        Err(status) => {
+            tracing::warn!(assets = %taken, why = %status.message(), "the machine is not carried on: its state was taken on assets this vmm does not have");
+        }
+    }
+    found.map(|(shown, _)| shown)
+}
+
+fn found_for(
+    fittings: &Fittings,
+    taken: &SeenName,
+    cache: &std::path::Path,
+) -> Result<(Shown, String), Status> {
     if let Some(seen) = &fittings.seen {
         if seen.assets != *taken {
             return Err(other_assets(taken, Some(&seen.assets)));
         }
-        return Shown::open_as(&seen.file, taken).map_err(|error| match error {
-            Unmade::Unseen(Unseen::Other { found, .. }) => other_assets(taken, Some(&found)),
-            error => unshown(error),
-        });
+        return Shown::open_as(&seen.file, taken)
+            .map(|shown| {
+                (
+                    shown,
+                    format!("the ones handed with it, {}", seen.file.display()),
+                )
+            })
+            .map_err(|error| match error {
+                Unmade::Unseen(Unseen::Other { found, .. }) => other_assets(taken, Some(&found)),
+                error => unshown(error),
+            });
     }
     let own = match &fittings.assets {
         Some(assets) => Some(assets.shown(cache).map_err(unshown)?),
@@ -189,10 +213,19 @@ pub fn carried(
     };
     if let Some(own) = own {
         if own.name() == taken {
-            return Ok(own);
+            return Ok((
+                own,
+                "its own directories, which make the very same".to_owned(),
+            ));
         }
+        let kept_here = || {
+            format!(
+                "the ones this worker kept, its own directories making {}",
+                own.name()
+            )
+        };
         return match Shown::kept(cache, taken) {
-            Some(Ok(kept)) => Ok(kept),
+            Some(Ok(kept)) => Ok((kept, kept_here())),
             Some(Err(error)) => {
                 tracing::warn!(assets = %taken, error = %anyhow::Error::from(error), "the assets kept under this name cannot be shown");
                 Err(other_assets(taken, Some(own.name())))
@@ -201,7 +234,7 @@ pub fn carried(
         };
     }
     match Shown::kept(cache, taken) {
-        Some(Ok(kept)) => Ok(kept),
+        Some(Ok(kept)) => Ok((kept, "the ones this worker kept".to_owned())),
         Some(Err(error)) => Err(unshown(error)),
         None => Err(other_assets(taken, None)),
     }

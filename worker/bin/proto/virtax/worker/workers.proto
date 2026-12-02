@@ -6,6 +6,13 @@ service Workers {
   rpc Expect(ExpectRequest) returns (ExpectAnswer);
   rpc Bring(Coming) returns (BringAnswer);
   rpc Forget(ForgetRequest) returns (ForgetAnswer);
+  // One round of a moving machine's memory, sent straight from the worker it
+  // still runs on. A round is sent over several of these calls at once, and it
+  // is held when every one of them has answered.
+  rpc Pages(stream PageChunk) returns (PagesHeld);
+  // The last of a moving machine, sent while it is held still: its state and
+  // the pages it wrote since the last round.
+  rpc Last(stream LastChunk) returns (LastReady);
 }
 
 message ExpectRequest {
@@ -54,6 +61,10 @@ message Coming {
   optional Connections connections = 4;
   uint64 left_behind_ms = 5;
   string from = 6;
+  bool handed_over = 7;
+  // The point the machine is carried on from, once it is handed over: its
+  // state is in the pool, so the worker it comes to may bring it ahead.
+  string point = 8;
 }
 
 message BringAnswer {
@@ -67,4 +78,45 @@ message ForgetRequest {
 
 message ForgetAnswer {
   string forgotten = 1;
+}
+
+// A run of a moving machine's pages. The machine and the round are named in
+// the first chunk of a call only. Pages travel by where they lie in the
+// machine's memory, across its regions, not by region: each worker names its
+// own regions. A page sent again takes the place of the one sent before.
+message PageChunk {
+  string machine = 1;
+  // 0 is every page the machine has of its own; each later round is the pages
+  // it wrote since the round before.
+  uint32 round = 2;
+  // Where the run starts in the machine's memory, page aligned.
+  uint64 at = 3;
+  // The pages themselves, at most 2 MiB.
+  bytes data = 4;
+  // Instead of data: this many bytes from `at` are all zeros, and only named.
+  uint64 zeros = 5;
+}
+
+message PagesHeld {
+  string machine = 1;
+  uint32 round = 2;
+  // The bytes this call carried, zeros named included.
+  uint64 bytes = 3;
+}
+
+// The last of a moving machine: its state in the first chunk, then the pages
+// it wrote since the last round, as in PageChunk.
+message LastChunk {
+  string machine = 1;
+  bytes state = 2;
+  uint64 at = 3;
+  bytes data = 4;
+  uint64 zeros = 5;
+}
+
+message LastReady {
+  string machine = 1;
+  // How long the worker took from the first chunk to having the machine ready
+  // to run, in microseconds.
+  uint64 ready_us = 2;
 }

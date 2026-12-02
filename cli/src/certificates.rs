@@ -275,8 +275,9 @@ impl Wait {
         let request = api::ReadyRequest {
             certificate: self.id,
         };
+        let certificates = control.certificate.clone();
         let certificate = tokio::select! {
-            certificate = control.certificate.ready(request) => certificate?.into_inner(),
+            certificate = crate::again::asked_again(|| { let mut asked = certificates.clone(); let request = request.clone(); async move { asked.ready(request).await } }) => certificate?,
             _ = tokio::signal::ctrl_c() => return Ok(INTERRUPTED),
         };
         let seen = certificate_seen(&certificate);

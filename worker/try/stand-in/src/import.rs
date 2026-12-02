@@ -221,6 +221,8 @@ impl engine::Cluster for RecordCluster {
             | engine::Told::Dropped(_)
             | engine::Told::Local(_)
             | engine::Told::Disk(_)
+            | engine::Told::Waiting(_)
+            | engine::Told::Saving { .. }
             | engine::Told::GivenBack { .. } => {
                 return;
             }

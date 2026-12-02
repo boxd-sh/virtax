@@ -18,7 +18,7 @@ export type Host = {
   id: HostId;
   hostname: HostName;
   mode: Mode;
-  to: HostTarget;
+  to?: HostTarget;
   certificate?: CertificateId;
   from?: AddressBlock[];
   proxyProtocol?: boolean;

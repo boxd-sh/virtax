@@ -18,13 +18,17 @@ pub fn seen(state: &State) -> PoolAnswer {
         .values()
         .map(|pool| pool.segment)
         .max()
-        .unwrap_or(0);
+        .filter(|segment| *segment != 0)
+        .unwrap_or(virtax_cluster::apply::SEGMENT);
     let holder = |on: &str, at: u64| {
         state.pools.iter().find_map(|(node, pool)| {
             pool.stretches
                 .iter()
                 .any(|stretch| stretch.pool == on && (stretch.from..stretch.to).contains(&at))
-                .then_some((node.as_str(), pool.segment))
+                .then_some((
+                    node.as_str(),
+                    virtax_cluster::apply::segment_of(state, pool),
+                ))
         })
     };
     let names: BTreeSet<&str> = state

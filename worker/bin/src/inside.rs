@@ -213,7 +213,7 @@ where
                 return;
             }
             Err(error) if tries == 1 => {
-                tracing::warn!(%machine, "init did not answer the first begin; trying again: {error:#}");
+                tracing::info!(%machine, "init did not answer the first begin; trying again: {error:#}");
             }
             Err(error) if warned || started.elapsed() < PATIENCE => {
                 tracing::info!(%machine, tries, "init does not answer yet: {error:#}");

@@ -67,10 +67,17 @@ impl Login {
         let request = api::PairedRequest {
             pairing: pairing.pairing,
         };
-        let Some(paired) = interruptible(unproven.access.paired(request)).await else {
+        let access = unproven.access.clone();
+        let Some(paired) = interruptible(crate::again::asked_again(|| {
+            let mut asked = access.clone();
+            let request = request.clone();
+            async move { asked.paired(request).await }
+        }))
+        .await
+        else {
             return Ok(INTERRUPTED);
         };
-        let session = paired?.into_inner();
+        let session = paired?;
         let person = session.person.clone().ok_or_else(|| unanswered("person"))?;
         let until = moment(session.until.as_ref()).ok_or_else(|| unanswered("end"))?;
         here::remember(&here::Remembered {

@@ -6,6 +6,7 @@ use virtax_control_api::{disk, network, point};
 use virtax_machine::proto::{self as model, Described, Labels, Matching, Tags};
 
 use crate::Ran;
+use crate::again::asked_again;
 use crate::cluster::{INTERRUPTED, interruptible};
 use crate::completion::{self, Thing};
 use crate::cx::Cx;
@@ -558,10 +559,17 @@ impl Disk {
                     &format!("Waiting for the disk {}…", command.id),
                 );
                 let request = disk::ReadyRequest { disk: command.id };
-                let Some(waited) = interruptible(control.ready(request)).await else {
+                let disks = control.clone();
+                let Some(waited) = interruptible(asked_again(|| {
+                    let mut asked = disks.clone();
+                    let request = request.clone();
+                    async move { asked.ready(request).await }
+                }))
+                .await
+                else {
                     return Ok(INTERRUPTED);
                 };
-                let disk = waited?.into_inner();
+                let disk = waited?;
                 if let Some(why) = &disk.failed {
                     return Err(never_ready(&disk.id, why));
                 }
@@ -674,10 +682,17 @@ impl Point {
                     &format!("Waiting for the point {}…", command.id),
                 );
                 let request = point::ReadyRequest { point: command.id };
-                let Some(waited) = interruptible(control.ready(request)).await else {
+                let points = control.clone();
+                let Some(waited) = interruptible(asked_again(|| {
+                    let mut asked = points.clone();
+                    let request = request.clone();
+                    async move { asked.ready(request).await }
+                }))
+                .await
+                else {
                     return Ok(INTERRUPTED);
                 };
-                let point = waited?.into_inner();
+                let point = waited?;
                 if let Some(why) = &point.failed {
                     return Err(Failure::new(
                         Class::Conflict,

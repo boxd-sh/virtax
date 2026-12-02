@@ -112,7 +112,7 @@ export function hostArea(ctx: Ctx): Api["host"] {
     get: (request) => read(ctx, (world) => world.hosts.find((each) => each.id === request.host) ?? noSuchHost(request.host)),
     list: (request) =>
       read(ctx, (world) => ({
-        hosts: world.hosts.filter((each) => matches(each, request) && (!request.machine || each.to.machine === request.machine) && (!request.certificate || each.certificate === request.certificate)),
+        hosts: world.hosts.filter((each) => matches(each, request) && (!request.machine || each.to?.machine === request.machine) && (!request.certificate || each.certificate === request.certificate)),
       })),
     update: (request) =>
       write(ctx, (world) => {

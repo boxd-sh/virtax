@@ -40,7 +40,7 @@ const hostColumns: Column<Host>[] = [
   { heading: "Name in DNS", shows: (host) => <CopyText value={host.hostname} />, waits: "id", mono: true },
   { heading: "State", shows: (host) => <HostMark host={host} />, waits: "mark" },
   { heading: "Mode", shows: (host) => host.mode, waits: "word" },
-  { heading: "To port", shows: (host) => host.to.port, waits: "number", align: "end" },
+  { heading: "To port", shows: (host) => host.to?.port, waits: "number", align: "end" },
 ];
 
 function byAddress<Row extends { address: string; port: number }>(rows: Row[]): Row[] {

@@ -368,8 +368,9 @@ impl Wait {
             .status(Status::Doing, &format!("Waiting for the host {}…", self.id));
         let control = cx.control().await?;
         let request = api::ReadyRequest { host: self.id };
+        let hosts = control.host.clone();
         let host = tokio::select! {
-            host = control.host.ready(request) => host?.into_inner(),
+            host = crate::again::asked_again(|| { let mut asked = hosts.clone(); let request = request.clone(); async move { asked.ready(request).await } }) => host?,
             _ = tokio::signal::ctrl_c() => return Ok(INTERRUPTED),
         };
         cx.out

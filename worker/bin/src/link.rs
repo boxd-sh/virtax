@@ -179,16 +179,27 @@ impl From<wire::Seen> for SeenFile {
     }
 }
 
+/// `saved` of the `of` bytes of a layer of memory are in the pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Saving {
+    pub saved: u64,
+    pub of: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct Heard {
     pub failed: Vec<(Order, String)>,
     pub warm: BTreeSet<VolumeName>,
     pub dropped: BTreeSet<VolumeName>,
     pub fetched: BTreeMap<PointId, Saved>,
+    /// How far each save of a layer of memory this worker's storage server
+    /// is making has come, until the layer is whole.
+    pub saving: BTreeMap<MemoryLayerName, Saving>,
     pub seen: BTreeMap<PointId, SeenFile>,
     pub frozen: BTreeMap<VolumeName, LayerName>,
     pub local: Option<Vec<LocalLayer>>,
     pub kept: BTreeSet<PointId>,
+    pub saved: BTreeSet<MemoryLayerName>,
 }
 
 pub struct Hearing {
@@ -574,7 +585,9 @@ async fn hear<C: Cluster>(
                         |order| matches!(order, Order::Drop(volume) if volume.0 == dropped.volume),
                     );
                     heard.change(|heard| {
-                        heard.dropped.insert(dropped.volume.clone().into());
+                        let volume = VolumeName::from(dropped.volume.clone());
+                        heard.frozen.remove(&volume);
+                        heard.dropped.insert(volume);
                     });
                     cluster.register(Change::Dropped {
                         volumes: vec![dropped.volume.into()],
@@ -608,6 +621,37 @@ async fn hear<C: Cluster>(
                             .collect(),
                     );
                 }
+                T::Waiting(waiting) => {
+                    let volumes: std::collections::BTreeSet<String> =
+                        waiting.volumes.into_iter().collect();
+                    let state = cluster.state();
+                    for (id, machine) in &state.machines {
+                        if machine.on.as_ref() != Some(cluster.node()) {
+                            continue;
+                        }
+                        match machine
+                            .disks
+                            .iter()
+                            .any(|disk| volumes.contains(&disk.volume.0))
+                        {
+                            true => crate::waiting::says(
+                                id,
+                                crate::waiting::Source::PoolRoom,
+                                "its disk waits for room in the pool to be freed",
+                            ),
+                            false => crate::waiting::over(id, crate::waiting::Source::PoolRoom),
+                        }
+                    }
+                }
+                T::Saving(saving) => heard.change(|heard| {
+                    heard.saving.insert(
+                        MemoryLayerName::from(saving.layer),
+                        Saving {
+                            saved: saving.saved,
+                            of: saving.of,
+                        },
+                    );
+                }),
                 T::Disk(disk) => heard.told_disk(Disk {
                     size: disk.size,
                     used: disk.used,
@@ -650,9 +694,15 @@ async fn hear<C: Cluster>(
                 told => match change(told, cluster.node()) {
                     Some(change) => {
                         match &change {
-                            Change::Whole(AnyLayer::Memory(whole)) => heard.answered(
-                                |order| matches!(order, Order::Save(layer) if layer == whole),
-                            ),
+                            Change::Whole(AnyLayer::Memory(whole)) => {
+                                heard.answered(
+                                    |order| matches!(order, Order::Save(layer) if layer == whole),
+                                );
+                                heard.change(|heard| {
+                                    heard.saved.insert(whole.clone());
+                                    heard.saving.remove(whole);
+                                });
+                            }
                             Change::Here { layer: here, .. } => {
                                 heard.answered(|order| match order {
                                     Order::Bring(layers) => {
@@ -718,7 +768,9 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Fetched(_)
         | T::Local(_)
         | T::Sizes(_)
-        | T::Disk(_) => {
+        | T::Disk(_)
+        | T::Waiting(_)
+        | T::Saving(_) => {
             return None;
         }
     })
@@ -800,7 +852,7 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
                     })
                 }
                 Err(refused) => {
-                    tracing::warn!(question, %refused, "asked for a layer of memory");
+                    tracing::info!(question, %refused, "asked for a layer of memory no segment is granted to yet");
                     To::MissingLayer(wire::NoSuchLayer { layer: name.0 })
                 }
             }
@@ -849,6 +901,9 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
         to: Some(to),
     }
 }
+
+#[cfg(test)]
+mod dropped_tests;
 
 #[cfg(test)]
 mod tests {

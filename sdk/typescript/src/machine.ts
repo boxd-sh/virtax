@@ -101,8 +101,8 @@ interface MachineCommon extends Described {
   readonly wanted: Phase;
   /** Why the machine is not yet as it is wanted, in plain words, when that is known; gone once it is as wanted. */
   readonly waiting?: string;
-  /** The last move or hibernation of the machine that was called off, why and when; it goes when a later one goes through, or when the machine is stopped. */
-  readonly calledOff?: { readonly doing: "move" | "hibernation"; readonly why: string; readonly at: Date };
+  /** The last move, hibernation or start of the machine that was called off, why and when. A start is called off when nothing can ever make it happen, as when the point the machine was to carry on from has failed: the machine then rests stopped. It goes as soon as a later move, hibernation or start is asked for. */
+  readonly calledOff?: { readonly doing: "move" | "hibernation" | "start"; readonly why: string; readonly at: Date };
   readonly moving?: NodeName;
 }
 

@@ -11,7 +11,7 @@ use super::cluster::{
 use super::disk::{Chain, Disk};
 use super::extents::ExtentMap;
 use super::format::{BLOCK, BLOCK_U64, LayerState, MapHeader, Pushed, decode_extents, tag};
-use super::layer::{Layer, Log, LogStats, Phase, newest_checkpoint, push, replay};
+use super::layer::{Layer, Log, LogStats, Phase, keep_clean, newest_checkpoint, push, replay};
 use super::place::{Found, Stream};
 use super::shared::Shared;
 use super::store::{LayerStore, Opening, StoreError, escaped, unescaped};
@@ -153,6 +153,26 @@ impl Engine {
         Ok(Arc::clone(volumes.entry(volume.clone()).or_default()))
     }
 
+    /// The warm volumes whose machine's writes have waited at least `long`
+    /// for the live layer's log to come within its bound in the pool.
+    pub fn waiting_volumes(&self, long: Duration) -> Vec<VolumeName> {
+        let names: Vec<VolumeName> = self
+            .volumes
+            .lock()
+            .map(|volumes| volumes.keys().cloned().collect())
+            .unwrap_or_default();
+        let mut waiting: Vec<VolumeName> = names
+            .into_iter()
+            .filter(|volume| {
+                self.disk(volume)
+                    .and_then(|disk| disk.chain().live.clone())
+                    .is_some_and(|live| live.waiting_for(long))
+            })
+            .collect();
+        waiting.sort();
+        waiting
+    }
+
     pub fn disk(&self, volume: &VolumeName) -> Option<Arc<Disk>> {
         let slot = self.volumes.lock().ok()?.get(volume).cloned()?;
         slot.lock().ok()?.clone()
@@ -244,8 +264,16 @@ impl Engine {
         let pushed = Arc::clone(layer);
         self.shared
             .spawn(format!("virtax-push-{}", layer.name), move || {
-                push(&shared, &pushed)
+                virtax_pool::in_background(|| push(&shared, &pushed));
             });
+        if layer.phase() == Phase::Live {
+            let shared = Arc::clone(&self.shared);
+            let cleaned = Arc::clone(layer);
+            self.shared
+                .spawn(format!("virtax-clean-{}", layer.name), move || {
+                    keep_clean(&shared, &cleaned)
+                });
+        }
     }
 
     fn holds_all(&self, found: &Found) -> bool {

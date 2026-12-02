@@ -217,6 +217,7 @@ pub(crate) struct Command {
     pub index: usize,
     pub work: Work,
     pub attempts: u32,
+    pub class: crate::class::Class,
 }
 
 impl Command {

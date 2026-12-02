@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import type { Member, PoolVolumeSeen } from "@/api/types/cluster";
 import { ByteCount } from "@/ui/byte-count";
 import { Callout } from "@/ui/callout";
@@ -102,14 +102,18 @@ export function Storage() {
             {
               heading: "Workers",
               shows: (volume) => (
-                <div className="flex flex-col">
+                <div className="grid grid-cols-[auto_auto_auto_auto] items-baseline justify-start gap-x-xs">
                   {volume.by.map((one) => (
-                    <span key={one.node} className="inline-flex items-baseline gap-xs">
+                    <Fragment key={one.node}>
                       <span className="font-mono text-small">{one.node}</span>
-                      <ByteCount of={one.used} />
+                      <span className="text-right">
+                        <ByteCount of={one.used} />
+                      </span>
                       <span className="text-muted">of</span>
-                      <ByteCount of={one.handed} />
-                    </span>
+                      <span className="text-right">
+                        <ByteCount of={one.handed} />
+                      </span>
+                    </Fragment>
                   ))}
                 </div>
               ),

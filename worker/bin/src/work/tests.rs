@@ -20,12 +20,18 @@ use crate::maker::{Hooks, Made as MadeDisk, Maker};
 use crate::memory::Made;
 use crate::state::{Boot, Net, Shape, Source, Step, Stretch, Wanted};
 
+mod ahead;
 mod alter;
+mod bounded;
 mod disks;
+mod handover;
 mod hibernation;
+mod lacking;
 mod machines;
 mod pool;
+mod reaching;
 mod services;
+mod stocking;
 
 const MIB: u64 = 1 << 20;
 
@@ -139,8 +145,11 @@ impl Memory for FakeMemory {
         })
     }
 
-    fn held(&self, _: &MemoryLayerName) -> anyhow::Result<u64> {
+    fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64> {
         let mut module = self.0.lock().unwrap();
+        if !module.layers.contains(layer) && !module.regions.values().any(|(_, own)| own == layer) {
+            bail!("no such layer of memory {layer}");
+        }
         Ok(match module.written.is_empty() {
             true => 0,
             false => module.written.remove(0),
@@ -882,6 +891,8 @@ struct Here {
     grown: Vec<(String, u64)>,
     warming_slowly: BTreeSet<String>,
     saving_slowly: bool,
+    fetches: Vec<String>,
+    freezes: usize,
     dropping_slowly: bool,
     keeping_fails: bool,
     keeping_nothing: bool,
@@ -996,6 +1007,7 @@ impl FakeStorage {
                 }))]
             }
             O::Fetch(fetch) => {
+                self.here.lock().unwrap().fetches.push(fetch.point.clone());
                 let state = self.kept.lock().unwrap().get(&fetch.point).cloned();
                 let seen = match fetch.seen {
                     true => {
@@ -1017,6 +1029,7 @@ impl FakeStorage {
                     .collect()
             }
             O::Freeze(freeze) => {
+                self.here.lock().unwrap().freezes += 1;
                 let old = self
                     .lives
                     .lock()

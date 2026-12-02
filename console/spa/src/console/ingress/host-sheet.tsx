@@ -162,20 +162,27 @@ export function HostSheet({ id }: { id: HostId }) {
           }
         >
           <div className="flex flex-col gap-s">
-            <Details
-              of={one.to}
-              fields={{
-                Machine: (to) => (
-                  <div className="-ml-m">
-                    <Button emphasis="quiet" size="small" does={() => go({ at: "machines", open: to.machine, tab: "overview" })}>
-                      {machineCalled(to.machine)}
-                    </Button>
-                  </div>
-                ),
-                Port: (to) => to.port,
-                "PROXY header": () => (one.proxyProtocol ? "Sent at the start of each connection" : "Not sent"),
-              }}
-            />
+            {one.to === undefined && (
+              <Callout tone="note" title="It points at nothing">
+                <p>Its machine was removed. Point it at another machine.</p>
+              </Callout>
+            )}
+            {one.to !== undefined && (
+              <Details
+                of={one.to}
+                fields={{
+                  Machine: (to) => (
+                    <div className="-ml-m">
+                      <Button emphasis="quiet" size="small" does={() => go({ at: "machines", open: to.machine, tab: "overview" })}>
+                        {machineCalled(to.machine)}
+                      </Button>
+                    </div>
+                  ),
+                  Port: (to) => to.port,
+                  "PROXY header": () => (one.proxyProtocol ? "Sent at the start of each connection" : "Not sent"),
+                }}
+              />
+            )}
             <p className="text-small text-muted">
               {one.mode === "http"
                 ? "The machine sees the cluster's address; the caller's is in X-Forwarded-For. If it does not answer, callers get a 502."

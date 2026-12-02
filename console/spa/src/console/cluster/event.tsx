@@ -115,7 +115,7 @@ export function EventWords({ event }: { event: Event }) {
     case "machine-moved":
       return <Line><Machine id={event.machine} /><span>moved from</span><Node name={event.from} /><span>to</span><Node name={event.to} /></Line>;
     case "machine-called-off":
-      return <Line><span>{event.doing === "move" ? "The move of" : "The hibernation of"}</span><Machine id={event.machine} /><span>{`was called off: ${event.why}`}</span></Line>;
+      return <Line><span>{event.doing === "move" ? "The move of" : event.doing === "start" ? "The start of" : "The hibernation of"}</span><Machine id={event.machine} /><span>{`was called off: ${event.why}`}</span></Line>;
     case "disk-created":
       return <Line><span>Created</span><Disk id={event.disk} /></Line>;
     case "disk-ready":
@@ -126,6 +126,8 @@ export function EventWords({ event }: { event: Event }) {
       return <Line><span>Captured</span><Point id={event.point} /><span>of</span><Machine id={event.of} /></Line>;
     case "point-ready":
       return <Line><Point id={event.point} /><span>of</span><Machine id={event.of} /><span>is ready: it is in the pool, and any worker can start a machine from it</span></Line>;
+    case "point-failed":
+      return <Line><Point id={event.point} /><span>of</span><Machine id={event.of} /><span>{`could not be kept: ${event.why}`}</span></Line>;
     case "point-removed":
       return <Line><span>Removed</span><Point id={event.point} gone /><span>of</span><Machine id={event.of} /></Line>;
     case "network-created":

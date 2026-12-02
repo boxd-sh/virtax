@@ -620,6 +620,28 @@ async fn serve<C: cluster::Cluster>(
     use tower::Layer;
     let proof = virtax_cluster::proof::NodeProof::new(nodes.common().node_key.as_ref());
     let sockets = work::Sockets::default();
+    let (peers, asked) = peers::peers();
+    let workers = {
+        let peers_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(
+            virtax_program::telemetry::grpc::GrpcTrust::Internal,
+            proto::METHODS,
+            virtax_program::telemetry::grpc::always_traced,
+        );
+        let reach_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(
+            virtax_program::telemetry::grpc::GrpcTrust::Internal,
+            proto::METHODS,
+            virtax_program::telemetry::grpc::metrics_only,
+        );
+        tokio::spawn(virtax_program::serve_tcp(
+            virtax_program::server()
+                .add_service(
+                    peers_layer.layer(WorkersServer::with_interceptor(peers, proof.check())),
+                )
+                .add_service(reach_layer.layer(reach::reach(sockets.clone(), proof.check()))),
+            SocketAddr::new(own.listen, ports::WORKERS),
+            stop.clone(),
+        ))
+    };
     tokio::spawn(room::tend(cluster.clone(), stop.clone()));
     {
         let cluster = cluster.clone();
@@ -728,33 +750,10 @@ async fn serve<C: cluster::Cluster>(
             .map(|(assets, name)| services::library::Library::in_assets(assets, name)),
     )
     .with_vmm_telemetry(vmm_telemetry);
-    let (peers, asked) = peers::peers();
     let worker = worker.answering(asked);
     tokio::try_join!(
         async { replica.await?.map_err(anyhow::Error::from) },
-        async {
-            let peers_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(
-                virtax_program::telemetry::grpc::GrpcTrust::Internal,
-                proto::METHODS,
-                virtax_program::telemetry::grpc::always_traced,
-            );
-            let reach_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(
-                virtax_program::telemetry::grpc::GrpcTrust::Internal,
-                proto::METHODS,
-                virtax_program::telemetry::grpc::metrics_only,
-            );
-            virtax_program::serve_tcp(
-                virtax_program::server()
-                    .add_service(
-                        peers_layer.layer(WorkersServer::with_interceptor(peers, proof.check())),
-                    )
-                    .add_service(reach_layer.layer(reach::reach(sockets, proof.check()))),
-                SocketAddr::new(own.listen, ports::WORKERS),
-                stop.clone(),
-            )
-            .await
-            .map_err(anyhow::Error::from)
-        },
+        async { workers.await?.map_err(anyhow::Error::from) },
         worker.work(stop.clone()),
         async { measure::on_own_thread(cluster.clone(), stop.clone(), putting_away, heard).await },
         async {

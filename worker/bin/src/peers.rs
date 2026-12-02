@@ -22,6 +22,7 @@ pub enum Asked {
 pub struct Asking {
     pub asked: Asked,
     pub answer: oneshot::Sender<Result<(), String>>,
+    pub since: std::time::Instant,
 }
 
 pub struct Peers {
@@ -37,7 +38,11 @@ impl Peers {
     async fn ask(&self, asked: Asked) -> Result<(), Status> {
         let (answer, answered) = oneshot::channel();
         self.asking
-            .send(Asking { asked, answer })
+            .send(Asking {
+                asked,
+                answer,
+                since: std::time::Instant::now(),
+            })
             .await
             .map_err(|_| Status::unavailable("this worker does not take machines now"))?;
         answered
@@ -83,6 +88,24 @@ impl Workers for Peers {
         })
         .await?;
         Ok(Response::new(wire::ForgetAnswer { forgotten: machine }))
+    }
+
+    async fn pages(
+        &self,
+        _request: Request<tonic::Streaming<wire::PageChunk>>,
+    ) -> Result<Response<wire::PagesHeld>, Status> {
+        Err(Status::unimplemented(
+            "this worker does not take a moving machine's pages straight yet",
+        ))
+    }
+
+    async fn last(
+        &self,
+        _request: Request<tonic::Streaming<wire::LastChunk>>,
+    ) -> Result<Response<wire::LastReady>, Status> {
+        Err(Status::unimplemented(
+            "this worker does not take the last of a moving machine straight yet",
+        ))
     }
 }
 
