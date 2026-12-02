@@ -136,6 +136,7 @@ named! {
     proto::SignInAttempt => "virtax.cluster.SignInAttempt",
     proto::WaitingPairing => "virtax.cluster.WaitingPairing",
     proto::Noted => "virtax.cluster.Noted",
+    proto::ReportOutcomes => "virtax.cluster.ReportOutcomes",
     proto::RoomHanded => "virtax.cluster.RoomHanded",
     proto::PublicPort => "virtax.cluster.PublicPort",
     proto::Gateway => "virtax.cluster.Gateway",
@@ -434,6 +435,30 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
         Change::Prove(prove) => public::prove(state, prove),
         Change::Proved(proved) => public::proved(state, &proved.certificate),
         Change::Reported(reported) => order::reported(state, reported),
+        Change::ReportedMany(many) => {
+            use proto::report_outcomes::{
+                Answered, Outcome as Told, Refused, outcome::Outcome as One,
+            };
+            let outcomes = many
+                .reports
+                .into_iter()
+                .map(|reported| Told {
+                    outcome: Some(match order::reported(state, reported) {
+                        Ok(answer) => One::Answered(Answered {
+                            type_name: answer.type_name,
+                            bytes: answer.bytes,
+                        }),
+                        Err(refusal) => One::Refused(Refused {
+                            code: refusal.code,
+                            reason: refusal.reason,
+                            detail_type: refusal.detail_type,
+                            detail: refusal.detail,
+                        }),
+                    }),
+                })
+                .collect();
+            Ok(Answer::of(&proto::ReportOutcomes { outcomes }))
+        }
         Change::Join(change) => join(state, change),
         Change::Drain(change) => membership(state, &change.node, proto::Membership::Draining),
         Change::Undrain(change) => membership(state, &change.node, proto::Membership::Serving),
@@ -2096,6 +2121,9 @@ fn dropped(state: &mut proto::State, report: &proto::reported::Dropped) -> Appli
 
 #[cfg(test)]
 mod start_tests;
+
+#[cfg(test)]
+mod reported_many_tests;
 
 #[cfg(test)]
 mod point_carried_tests;

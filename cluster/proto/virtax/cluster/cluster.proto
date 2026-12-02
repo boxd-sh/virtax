@@ -177,6 +177,7 @@ message Change {
     UpdateCredential update_credential = 109;
     RemoveCredential remove_credential = 110;
     NodeHeld node_held = 111;
+    ReportedMany reported_many = 112;
     SetOwnNames set_own_names = 97;
     GivenCertificate given_certificate = 84;
     IssueCertificate issue_certificate = 85;
@@ -480,4 +481,31 @@ message ReportsUpTo {
   string node = 1;
   uint64 incarnation = 2;
   uint64 sequence = 3;
+}
+
+// A worker's reports in the order it made them, applied one after another in
+// one change, each as it would be alone.
+message ReportedMany {
+  repeated Reported reports = 1;
+}
+
+// What each report of a ReportedMany came to, in the same order.
+message ReportOutcomes {
+  message Answered {
+    string type_name = 1;
+    bytes bytes = 2;
+  }
+  message Refused {
+    int32 code = 1;
+    string reason = 2;
+    string detail_type = 3;
+    bytes detail = 4;
+  }
+  message Outcome {
+    oneof outcome {
+      Answered answered = 1;
+      Refused refused = 2;
+    }
+  }
+  repeated Outcome outcomes = 1;
 }

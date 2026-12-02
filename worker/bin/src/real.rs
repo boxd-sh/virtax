@@ -326,6 +326,79 @@ fn stamped(
     }
 }
 
+/// How many queued reports go to the cluster in one proposal.
+const BATCH: usize = 64;
+
+/// Proposes `reports`, stamped in order: one alone as it is, several as one
+/// change the cluster applies one after another. Answers what each came to,
+/// in the same order.
+async fn propose_in_order(
+    proposer: &virtax_cluster::proposer::Proposer,
+    repository: &virtax_cluster::repository::Repository,
+    stamped: Vec<cluster::Reported>,
+    trace: Option<virtax_program::TraceContext>,
+) -> Vec<Option<virtax_cluster::apply::Outcome>> {
+    let count = stamped.len();
+    let change = match <[cluster::Reported; 1]>::try_from(stamped) {
+        Ok([one]) => cluster::change::Change::Reported(one),
+        Err(many) => cluster::change::Change::ReportedMany(cluster::ReportedMany { reports: many }),
+    };
+    let change = cluster::Change {
+        change: Some(change),
+    };
+    let outcome = loop {
+        match proposer.propose_traced(change.clone(), trace.clone()).await {
+            Ok((at, outcome)) => {
+                repository.reached(at).await;
+                break outcome;
+            }
+            Err(error) => {
+                tracing::debug!(%error, count, "proposing again");
+                tokio::time::sleep(AGAIN).await;
+            }
+        }
+    };
+    if count == 1 {
+        return vec![outcome];
+    }
+    each_outcome(outcome.as_ref(), count)
+}
+
+/// What each report of a batch came to, from the batch's own answer.
+fn each_outcome(
+    outcome: Option<&virtax_cluster::apply::Outcome>,
+    count: usize,
+) -> Vec<Option<virtax_cluster::apply::Outcome>> {
+    use cluster::report_outcomes::outcome::Outcome as One;
+    use prost::Message as _;
+    use virtax_cluster::apply::{Answer, Outcome, Refusal};
+    let told = match outcome {
+        Some(Outcome::Done(answer)) => {
+            cluster::ReportOutcomes::decode(answer.bytes.as_slice()).ok()
+        }
+        _ => None,
+    };
+    let Some(told) = told.filter(|told| told.outcomes.len() == count) else {
+        return vec![outcome.cloned(); count];
+    };
+    told.outcomes
+        .into_iter()
+        .map(|each| match each.outcome {
+            Some(One::Answered(answered)) => Some(Outcome::Done(Answer {
+                type_name: answered.type_name,
+                bytes: answered.bytes,
+            })),
+            Some(One::Refused(refused)) => Some(Outcome::Refused(Refusal {
+                code: refused.code,
+                reason: refused.reason,
+                detail_type: refused.detail_type,
+                detail: refused.detail,
+            })),
+            None => None,
+        })
+        .collect()
+}
+
 async fn report_in_order(
     cluster: Arc<virtax_cluster::Cluster>,
     by: NodeName,
@@ -340,33 +413,42 @@ async fn report_in_order(
     let mut sequence: u64 = 0;
     let repository = Arc::clone(cluster.repository());
     let proposer = Arc::clone(cluster.proposer());
-    while let Some(first) = queued.recv().await {
-        let mut next = Some(first);
-        while let Some(report) = next.take() {
-            sequence += 1;
-            let stamped = stamped(&report.reported, &by, incarnation, sequence);
-            let outcome = loop {
-                match proposer
-                    .propose_traced(stamped.clone(), report.trace.clone())
-                    .await
-                {
-                    Ok((at, outcome)) => {
-                        repository.reached(at).await;
-                        break outcome;
-                    }
-                    Err(error) => {
-                        tracing::debug!(%error, sequence, "proposing again");
-                        tokio::time::sleep(AGAIN).await;
-                    }
+    let mut pending: std::collections::VecDeque<Queued> = std::collections::VecDeque::new();
+    loop {
+        if pending.is_empty() {
+            match queued.recv().await {
+                Some(first) => pending.push_back(first),
+                None => return,
+            }
+        }
+        while pending.len() < BATCH {
+            match queued.try_recv() {
+                Ok(next) => pending.push_back(next),
+                Err(_) => break,
+            }
+        }
+        let batch: Vec<Queued> = pending.drain(..pending.len().min(BATCH)).collect();
+        let stamped: Vec<cluster::Reported> = batch
+            .iter()
+            .map(|report| {
+                sequence += 1;
+                match stamped(&report.reported, &by, incarnation, sequence).change {
+                    Some(cluster::change::Change::Reported(reported)) => reported,
+                    _ => unreachable!("a stamped report is a report"),
                 }
-            };
+            })
+            .collect();
+        let trace = batch.first().and_then(|report| report.trace.clone());
+        let outcomes = propose_in_order(&proposer, &repository, stamped, trace).await;
+        let mut follows = Vec::new();
+        for (report, outcome) in batch.into_iter().zip(outcomes) {
             if let Some(virtax_cluster::apply::Outcome::Refused(refusal)) = outcome.as_ref()
                 && let Some(cluster::reported::Reported::Granted(granted)) =
                     &report.reported.reported
             {
                 refused_grant(&repository.agreed().1, granted, &refusal.reason);
             }
-            tracing::debug!(sequence, ?outcome, "the cluster took a report");
+            tracing::debug!(?outcome, "the cluster took a report");
             if let Some(registered) = &report.registered {
                 repository.forget(registered);
             }
@@ -379,7 +461,7 @@ async fn report_in_order(
                 repository.register(follow.clone());
                 changed.send_modify(|generation| *generation += 1);
                 if let Some(cluster::change::Change::Reported(reported)) = follow.change.clone() {
-                    next = Some(Queued {
+                    follows.push(Queued {
                         reported,
                         registered: Some(follow),
                         done: None,
@@ -393,6 +475,9 @@ async fn report_in_order(
                     Some(virtax_cluster::apply::Outcome::Done(_)) | None => Ok(()),
                 });
             }
+        }
+        for follow in follows.into_iter().rev() {
+            pending.push_front(follow);
         }
     }
 }
@@ -1444,6 +1529,9 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
     }
     state
 }
+
+#[cfg(test)]
+mod batch_tests;
 
 #[cfg(test)]
 mod tests {
