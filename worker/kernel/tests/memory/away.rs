@@ -115,6 +115,16 @@ fn held(control: &Control) -> Held {
     control.held().expect("the test machine can do this")
 }
 
+fn settled(control: &Control, done: impl Fn(&Held) -> bool) -> Held {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut now = held(control);
+    while !done(&now) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        now = held(control);
+    }
+    now
+}
+
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn regions_beyond_keep_keep_every_byte_while_what_is_held_stays_under_keep() {
@@ -132,10 +142,10 @@ fn regions_beyond_keep_keep_every_byte_while_what_is_held_stays_under_keep() {
             fill(mapping, tag as u64, index);
         }
     }
-    let after_writing = held(&control);
+    let after_writing = settled(&control, |now| now.in_memory.0 <= keep);
     assert!(
         after_writing.in_memory.0 <= keep,
-        "what machines hold stays under keep: {after_writing:?}"
+        "what machines hold is under keep once the last batch is written back: {after_writing:?}"
     );
     assert!(
         after_writing.put_away.0 >= 2 * REGION * PAGE - keep,
@@ -148,7 +158,7 @@ fn regions_beyond_keep_keep_every_byte_while_what_is_held_stays_under_keep() {
             "every byte comes back as written"
         );
     }
-    let after_reading = held(&control);
+    let after_reading = settled(&control, |now| now.in_memory.0 <= keep);
     assert!(after_reading.in_memory.0 <= keep, "{after_reading:?}");
     println!(
         "virtax-try: {} MiB written with {} MiB kept: {} MiB put away, every page read back whole",
@@ -289,7 +299,7 @@ fn a_layer_saved_while_its_pages_are_put_away_is_whole_and_stays_put_away() {
     }
     let frozen = freeze(&control, &region);
     let shared = frozen_layer(&frozen);
-    let before = held(&control);
+    let before = settled(&control, |now| now.put_away.0 >= REGION * PAGE - keep);
     assert!(before.put_away.0 >= REGION * PAGE - keep, "{before:?}");
     let saved = read_out(&storage, &shared);
     assert_eq!(
@@ -667,6 +677,62 @@ fn a_layer_removed_frozen_or_forgotten_while_its_pages_are_written_back_gives_ev
     println!(
         "virtax-try: five regions removed while their pages were written back, one frozen and forgotten: every slot came back, {readings} readings of the counts on the way"
     );
+    stop_putting_away(&control);
+}
+
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn sixteen_threads_faulting_beyond_keep_never_wait_behind_a_whole_batch() {
+    const THREADS: u64 = 16;
+    const EACH: u64 = 16 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("threads", 1024 * MIB);
+    let keep = 64 * MIB;
+    let _away = put_away(&control, &file, keep);
+    let (region, mapping) = mapped(&control, THREADS * EACH, &[], &format!("threads-{run}"));
+    let address = mapping.address();
+    let started = Instant::now();
+    let mut times: Vec<Duration> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..THREADS)
+            .map(|thread| {
+                let address = &address;
+                scope.spawn(move || {
+                    (thread * EACH..(thread + 1) * EACH)
+                        .map(|index| {
+                            let at = Instant::now();
+                            fill_at(address, 5, index);
+                            at.elapsed()
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("a writer does not panic"))
+            .collect()
+    });
+    let took = started.elapsed();
+    times.sort_unstable();
+    let at = |share: f64| times[((times.len() - 1) as f64 * share) as usize];
+    let slowest = *times.last().expect("pages were written");
+    let now = held(&control);
+    println!(
+        "virtax-try: {THREADS} threads wrote {} MiB beyond a keep of {} MiB in {took:?} ({} MiB put away): a page took {:?} at the median, {:?} at the 99th percentile, {:?} at the 99.9th and {slowest:?} at most",
+        THREADS * EACH * PAGE / MIB,
+        keep / MIB,
+        now.put_away.0 / MIB,
+        at(0.5),
+        at(0.99),
+        at(0.999)
+    );
+    assert_eq!(
+        whole(&mapping, 5, THREADS * EACH),
+        0,
+        "every page reads as written"
+    );
+    removed(&control, vec![(region, mapping)]);
     stop_putting_away(&control);
 }
 

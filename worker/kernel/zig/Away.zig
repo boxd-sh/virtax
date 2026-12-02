@@ -26,6 +26,7 @@ var ranges: u64 = 0;
 var drain_active = false;
 var hint: u64 = 0;
 var begun: u64 = 0;
+var last_evicted: u64 = 0;
 var ended: u64 = 0;
 var keep: u64 = no_limit;
 
@@ -314,14 +315,20 @@ fn nudge() void {
     if (inMemory() + margin(limit) / 2 > limit) kernel.away.kick();
 }
 
+fn heldOver(need: u64) bool {
+    const limit = keeping();
+    return limit != no_limit and kernel.away.held() + need > limit;
+}
+
 fn makeRoom(need: u64) bool {
     nudge();
     if (!over(need)) return true;
     kernel.lock.hold();
     defer kernel.lock.release();
-    while (over(need)) {
-        switch (evictOne(false, inMemory() + need -| keeping())) {
-            .one => {},
+    var evicted: u64 = 0;
+    while (over(need) and (evicted < need or heldOver(need))) {
+        switch (evictOne(false, need - @min(evicted, need - 1))) {
+            .one => evicted += last_evicted,
             .full => {
                 kernel.away.flush();
                 return false;
@@ -352,13 +359,13 @@ export fn virtax_away_work() callconv(.c) u64 {
             drain();
             return 0;
         }
-        kernel.lock.hold();
         var last: Evicted = .one;
         while (inMemory() > low) {
-            last = evictOne(true, inMemory() - low);
+            kernel.lock.hold();
+            last = evictOne(true, inMemory() -| low);
+            kernel.lock.release();
             if (last != .one) break;
         }
-        kernel.lock.release();
         finish();
         launch();
         switch (last) {
@@ -434,6 +441,7 @@ fn evictOne(patient: bool, want: u64) Evicted {
             return .none;
         };
         hand = index + @max(evicted, 1);
+        last_evicted = evicted;
         if (evicted != 0) return .one;
     }
     return .none;
