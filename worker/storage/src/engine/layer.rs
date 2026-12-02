@@ -1100,7 +1100,7 @@ fn victim(shared: &Shared, layer: &Layer) -> Option<Victim> {
     let live = map.live();
     let reached: u64 = live.values().sum();
     let holding = live.len() as u64 * shared.segment;
-    let over = holding > reached / LOG_BOUND.1 * LOG_BOUND.0 + 4 * shared.segment;
+    let over = holding > reached / LOG_BOUND.1 * LOG_BOUND.0 + 2 * shared.segment;
     let most = match over {
         true => shared.segment / 10 * 9,
         false => shared.segment / 2,
