@@ -49,6 +49,7 @@ impl Random {
 enum Known {
     MadeTwice,
     EarlyOpen,
+    DropAfterTakeover,
 }
 
 impl Known {
@@ -56,7 +57,10 @@ impl Known {
         match name.trim() {
             "made-twice" => Self::MadeTwice,
             "early-open" => Self::EarlyOpen,
-            other => panic!("VIRTAX_STRESS_KNOWN names made-twice and early-open, not {other}"),
+            "drop-after-takeover" => Self::DropAfterTakeover,
+            other => panic!(
+                "VIRTAX_STRESS_KNOWN names made-twice, early-open and drop-after-takeover, not {other}"
+            ),
         }
     }
 }
@@ -252,6 +256,7 @@ struct Run {
     known: Vec<Known>,
     names: u64,
     moved: u64,
+    workers: u64,
     step: usize,
     history: Vec<(usize, u64, u64, Option<u64>)>,
     done: HashMap<&'static str, (u64, Duration)>,
@@ -282,6 +287,7 @@ impl Run {
             known,
             names: 0,
             moved: 0,
+            workers: 1,
             step: 0,
             history: Vec::new(),
             done: HashMap::new(),
@@ -516,6 +522,40 @@ impl Run {
         self.compare("read after local copies were dropped");
     }
 
+    fn target(&mut self) -> u64 {
+        let earlier: Vec<u64> = (0..self.workers)
+            .filter(|node| {
+                *node != self.node
+                    && self
+                        .place
+                        .dir
+                        .path()
+                        .join(format!("worker-{node}"))
+                        .exists()
+            })
+            .collect();
+        if !earlier.is_empty() && self.random.chance(50) {
+            return earlier[self.random.below(earlier.len() as u64) as usize];
+        }
+        self.workers += 1;
+        self.workers - 1
+    }
+
+    fn taken_over(&self) -> bool {
+        let layer = AnyLayer::Disk(LayerName::from(self.live().as_str()));
+        let node = NodeName::from(self.node().as_str());
+        self.place
+            .record
+            .state
+            .lock()
+            .expect("record")
+            .segments
+            .iter()
+            .any(|segment| {
+                matches!(&segment.usage, Use::Held { by, layer: held } if *by != node && *held == layer)
+            })
+    }
+
     fn chain_is_long(&self) -> bool {
         self.volume().chain.frozen.len() >= CHAIN
     }
@@ -579,7 +619,8 @@ impl Run {
             ));
         }
         let left = self.node();
-        self.reopen(self.node + 1);
+        let to = self.target();
+        self.reopen(to);
         let leftover: Vec<String> = volume
             .chain
             .frozen
@@ -601,7 +642,6 @@ impl Run {
                 "{what}: {left} still has {leftover:?} on its disk after the volume's drop"
             ));
         }
-        let _ = std::fs::remove_dir_all(self.place.dir.path().join(&left));
         self.compare(what);
     }
 
@@ -609,6 +649,10 @@ impl Run {
         self.disk.flush().expect("a flush");
         let at = self.random.below(14) as usize;
         let lose = self.random.chance(30);
+        let at = match self.taken_over() && !self.known.contains(&Known::DropAfterTakeover) {
+            true => usize::MAX,
+            false => at,
+        };
         self.place
             .pool
             .set_delay(Duration::from_micros(self.random.below(1500)));
@@ -677,7 +721,8 @@ impl Run {
         self.burst();
         let at_drop = self.model.bytes.clone();
         let from = self.node();
-        let to = format!("worker-{}", self.node + 1);
+        let to_node = self.target();
+        let to = format!("worker-{to_node}");
         self.place
             .pool
             .set_delay(Duration::from_micros(self.random.below(1500)));
@@ -735,8 +780,7 @@ impl Run {
         self.engine.stop();
         self.engine = other;
         self.disk = disk;
-        self.node += 1;
-        let _ = std::fs::remove_dir_all(self.place.dir.path().join(&from));
+        self.node = to_node;
         self.compare("read on the worker that took the volume over");
         for (at, len, seed) in writes {
             self.model
@@ -751,21 +795,45 @@ impl Run {
         self.settle();
         self.engine.stop();
         self.open(None);
-        let left = self.node();
-        self.reopen(self.node + 1);
-        let _ = std::fs::remove_dir_all(self.place.dir.path().join(left));
-        self.compare("read from the pool after a handover");
+        self.moved += 1;
+        let to = self.target();
+        self.reopen(to);
+        self.compare("read after a handover and a stop");
     }
 
-    fn failover(&mut self) {
+    fn fail_over_to(&mut self, to: u64, what: &str) {
         self.disk.flush().expect("a flush");
         self.settle();
         self.engine.stop();
-        let left = self.node();
         self.moved += 1;
-        self.reopen(self.node + 1);
-        let _ = std::fs::remove_dir_all(self.place.dir.path().join(left));
-        self.compare("opened on another worker from the pool only");
+        self.reopen(to);
+        self.compare(what);
+    }
+
+    fn failover(&mut self) {
+        let to = self.target();
+        self.fail_over_to(to, "opened on another worker after a failover");
+    }
+
+    fn bounce(&mut self) {
+        let back = self.node;
+        self.workers += 1;
+        let to = self.workers - 1;
+        self.fail_over_to(to, "opened on another worker before going back");
+        for _ in 0..self.random.below(4) + 1 {
+            match self.random.chance(85) {
+                true => self.write(),
+                false => self.zero(),
+            }
+        }
+        if self.random.chance(50) {
+            self.disk.flush().expect("a flush");
+            self.settle();
+        }
+        self.fail_over_to(
+            back,
+            "opened again on a worker that still has its old copy of the layer",
+        );
     }
 
     fn squeeze(&mut self) {
@@ -925,9 +993,13 @@ impl Run {
                 self.handover(false);
                 "handover"
             }
-            912..922 if moves() => {
+            912..918 if moves() => {
                 self.failover();
                 "failover"
+            }
+            918..922 if moves() => {
+                self.bounce();
+                "bounce"
             }
             922..942 => {
                 self.squeeze();
