@@ -1,5 +1,12 @@
-# The Ubuntu kernel headers packages the host module is built for, one per line; each release carries
-# modules/<kernel release>/virtax_host.ko for every entry. Only kernels of 6.17 or newer: below that the module
-# refuses to load (worker/kernel/c/main.c), so release/build refuses the entry.
+# The kernels the host module is built for, one per line; each release carries modules/<kernel release>/virtax_host.ko
+# for every entry. Only kernels of 6.17 or newer: below that the module refuses to load (worker/kernel/c/main.c), so
+# release/build refuses the entry.
+#
+# An Ubuntu kernel is its headers package:
+#   linux-headers-<kernel release>
+# A kernel built from a tree, such as the one boxd's own workers run, is the tree at one commit and the release it
+# builds, with its configuration in release/config-<kernel release> (as the workers' /boot/config-<kernel release>):
+#   tree <kernel release> <repository> <branch> <commit>
 linux-headers-6.17.0-42-generic
 linux-headers-7.0.0-44-generic
+tree 6.17.0-boxd+ https://github.com/azin-tech/host-linux.git feat/sys-import-cow-v1 90bffd1a6b142524d92fa2f00eabd8658e2394b7

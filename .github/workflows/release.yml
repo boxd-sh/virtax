@@ -7,11 +7,6 @@ on:
         description: Optional release version (defaults to YYYYMMDD-<short-sha>)
         required: false
         type: string
-      kernel_package:
-        description: Optional Ubuntu kernel headers package for virtax_host.ko (defaults to linux-headers-generic)
-        required: false
-        default: linux-headers-generic
-        type: string
 
 concurrency:
   group: release-main
@@ -58,6 +53,16 @@ jobs:
           fi
           git config --global "url.https://oauth2:${BOXD_SH_READ_TOKEN}@github.com/boxd-sh/.insteadOf" "https://github.com/boxd-sh/"
 
+      - name: Configure git auth for private host-linux repo
+        env:
+          HOST_LINUX_READ_TOKEN: ${{ secrets.HOST_LINUX_READ_TOKEN }}
+        run: |
+          if [ -z "$HOST_LINUX_READ_TOKEN" ]; then
+            echo "HOST_LINUX_READ_TOKEN secret is required to fetch private github.com/azin-tech/host-linux" >&2
+            exit 1
+          fi
+          git config --global "url.https://oauth2:${HOST_LINUX_READ_TOKEN}@github.com/azin-tech/.insteadOf" "https://github.com/azin-tech/"
+
       - name: Install build toolchain
         run: ./setup
 
@@ -84,22 +89,6 @@ jobs:
           sudo chown -R "$USER" /home/runner/cargo-target /home/runner/.cargo/registry
           echo "CARGO_TARGET_DIR=/home/runner/cargo-target" >> "$GITHUB_ENV"
           du -sh /home/runner/cargo-target 2>/dev/null || echo "(empty on first run)"
-
-      - name: Install pinned Ubuntu kernel headers
-        env:
-          KERNEL_PACKAGE: ${{ inputs.kernel_package || 'linux-headers-generic' }}
-        run: |
-          if [ "$KERNEL_PACKAGE" != "linux-headers-generic" ]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends "$KERNEL_PACKAGE"
-          fi
-          headers=$(ls -d /lib/modules/*-generic/build 2>/dev/null | sort -V | tail -n 1 || true)
-          if [ -z "$headers" ]; then
-            echo "no generic kernel headers found under /lib/modules" >&2
-            exit 1
-          fi
-          echo "Using kernel headers: $headers"
-          echo "VIRTAX_KERNEL_HEADERS=$headers" >> "$GITHUB_ENV"
 
       - name: Build Linux server, guest, and CLI release artifacts
         env:

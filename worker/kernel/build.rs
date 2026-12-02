@@ -27,6 +27,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let started = std::time::SystemTime::now();
     let headers = headers()?;
+    for built in ["include/config/kernel.release", "Module.symvers"] {
+        println!("cargo::rerun-if-changed={}", headers.join(built).display());
+    }
     let clang = clang_version()?;
     let status = Command::new("make")
         .arg("-C")
