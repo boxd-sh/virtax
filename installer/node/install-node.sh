@@ -223,6 +223,10 @@ ensure_bpffs() {
     fi
 }
 
+is_module_param_enabled() {
+    [ "${1:-}" = "Y" ] || [ "${1:-}" = "1" ]
+}
+
 ensure_amd_avic() {
     local param="/sys/module/kvm_amd/parameters/avic"
     if ! grep -q '^kvm_amd ' /proc/modules || [ ! -r "$param" ]; then
@@ -236,7 +240,7 @@ ensure_amd_avic() {
 
     local current
     current=$(tr -d '[:space:]' <"$param")
-    if [ "$current" = "Y" ] || [ "$current" = "1" ]; then
+    if is_module_param_enabled "$current"; then
         return 0
     fi
 
@@ -258,10 +262,110 @@ ensure_amd_avic() {
     /sbin/modprobe kvm_amd
 
     current=$(tr -d '[:space:]' <"$param" 2>/dev/null || echo "unknown")
-    if [ "$current" = "Y" ] || [ "$current" = "1" ]; then
+    if is_module_param_enabled "$current"; then
         say "enabled AMD AVIC on kvm_amd (persisted in $conf)"
     else
         say "warning: reloaded kvm_amd with $conf, but kernel kept avic=$current"
+    fi
+}
+
+ensure_intel_apicv() {
+    local apicv_param="/sys/module/kvm_intel/parameters/enable_apicv"
+    local ipiv_param="/sys/module/kvm_intel/parameters/enable_ipiv"
+    if ! grep -q '^kvm_intel ' /proc/modules || [ ! -r "$apicv_param" ]; then
+        return 0
+    fi
+
+    local has_ipiv_param=0
+    if [ -r "$ipiv_param" ]; then
+        has_ipiv_param=1
+    fi
+
+    local conf="/etc/modprobe.d/99-virtax-kvm-intel.conf"
+    mkdir -p /etc/modprobe.d
+    if [ "$has_ipiv_param" -eq 1 ]; then
+        printf 'options kvm_intel enable_apicv=1 enable_ipiv=1\n' >"$conf"
+    else
+        printf 'options kvm_intel enable_apicv=1\n' >"$conf"
+    fi
+    chmod 0644 "$conf"
+
+    local apicv_current ipiv_current=""
+    apicv_current=$(tr -d '[:space:]' <"$apicv_param")
+    if [ "$has_ipiv_param" -eq 1 ]; then
+        ipiv_current=$(tr -d '[:space:]' <"$ipiv_param")
+    fi
+
+    local cpu_has_apicv=0 cpu_has_ipiv=0
+    if grep -qwE 'posted_intr|vid|vapic_reg|apicv' /proc/cpuinfo; then
+        cpu_has_apicv=1
+    fi
+    if grep -qw 'ipi_virt' /proc/cpuinfo; then
+        cpu_has_ipiv=1
+    fi
+
+    local need_reload=0
+    if ! is_module_param_enabled "$apicv_current"; then
+        if [ "$cpu_has_apicv" -eq 1 ]; then
+            need_reload=1
+        else
+            say "warning: kvm_intel has enable_apicv=$apicv_current and CPU does not advertise posted_intr/vid/vapic_reg/apicv; skipping reload"
+        fi
+    fi
+
+    if [ "$has_ipiv_param" -eq 1 ]; then
+        if ! is_module_param_enabled "$ipiv_current"; then
+            if [ "$cpu_has_ipiv" -eq 1 ] && { is_module_param_enabled "$apicv_current" || [ "$cpu_has_apicv" -eq 1 ]; }; then
+                need_reload=1
+            elif [ "$cpu_has_ipiv" -eq 0 ]; then
+                say "warning: kvm_intel has enable_ipiv=$ipiv_current and CPU does not advertise ipi_virt; skipping IPIv reload"
+            fi
+        fi
+    elif [ "$cpu_has_ipiv" -eq 1 ]; then
+        say "warning: CPU advertises ipi_virt, but this kernel's kvm_intel has no enable_ipiv parameter"
+    fi
+
+    if [ "$need_reload" -eq 0 ]; then
+        if is_module_param_enabled "$apicv_current"; then
+            if [ "$has_ipiv_param" -eq 1 ] && is_module_param_enabled "$ipiv_current"; then
+                say "Intel APICv/IPIv active on kvm_intel (enable_apicv=$apicv_current, enable_ipiv=$ipiv_current; persisted in $conf)"
+            else
+                say "Intel APICv active on kvm_intel (enable_apicv=$apicv_current; persisted in $conf)"
+            fi
+        fi
+        return 0
+    fi
+
+    if systemctl is-active --quiet virtax-worker.service 2>/dev/null; then
+        say "stopping virtax-worker to reload kvm_intel with APICv/IPIv enabled"
+        systemctl stop virtax-worker.service
+    fi
+
+    if ! /sbin/rmmod kvm_intel; then
+        say "warning: could not unload kvm_intel (likely in use); $conf is configured for next boot"
+        return 0
+    fi
+
+    /sbin/modprobe kvm_intel
+
+    apicv_current=$(tr -d '[:space:]' <"$apicv_param" 2>/dev/null || echo "unknown")
+    if [ "$has_ipiv_param" -eq 1 ]; then
+        ipiv_current=$(tr -d '[:space:]' <"$ipiv_param" 2>/dev/null || echo "unknown")
+        if is_module_param_enabled "$apicv_current" && { [ "$cpu_has_ipiv" -eq 0 ] || is_module_param_enabled "$ipiv_current"; }; then
+            if is_module_param_enabled "$ipiv_current"; then
+                say "enabled Intel APICv/IPIv on kvm_intel (enable_apicv=$apicv_current, enable_ipiv=$ipiv_current; persisted in $conf)"
+            else
+                say "enabled Intel APICv on kvm_intel (enable_apicv=$apicv_current, enable_ipiv=$ipiv_current; persisted in $conf)"
+            fi
+        else
+            say "warning: reloaded kvm_intel with $conf, but kernel kept enable_apicv=$apicv_current enable_ipiv=$ipiv_current"
+        fi
+    else
+        if is_module_param_enabled "$apicv_current"; then
+            say "enabled Intel APICv on kvm_intel (enable_apicv=$apicv_current; persisted in $conf)"
+        else
+            say "warning: reloaded kvm_intel with $conf, but kernel kept enable_apicv=$apicv_current"
+        fi
     fi
 }
 
@@ -274,6 +378,7 @@ install_server_bundle
 
 if [ "$role" = "worker" ]; then
     ensure_amd_avic
+    ensure_intel_apicv
     ensure_bpffs
     install_guest_bundle
 fi
