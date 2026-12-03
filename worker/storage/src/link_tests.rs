@@ -104,6 +104,7 @@ fn kinds_on_open(link: &Link) -> Vec<&'static str> {
                 crate::told::Told::Pushed(_) => "pushed",
                 crate::told::Told::GivenBack(_) => "given back",
                 crate::told::Told::Here(_) => "here",
+                crate::told::Told::Fetched(_) => "fetched",
                 _ => "other",
             });
         }
@@ -142,4 +143,43 @@ fn what_only_the_cluster_needed_and_nobody_heard_is_told_to_the_next_worker_once
         through: 8192,
     });
     assert_eq!(kinds_on_open(&link), vec!["pushed"]);
+}
+
+#[test]
+fn a_fetched_state_a_worker_heard_is_not_told_again_and_one_nobody_heard_is() {
+    let link = Link::new();
+    let (out, listening) = unbounded_channel();
+    link.open(out);
+    link.tell(Told::Fetched {
+        point: crate::engine::PointId::from("heard"),
+        state: vec![1; 4096],
+        seen: None,
+    });
+    drop(listening);
+    link.tell(Told::Fetched {
+        point: crate::engine::PointId::from("unheard"),
+        state: vec![2; 4096],
+        seen: None,
+    });
+    assert_eq!(
+        kinds_on_open(&link),
+        vec!["fetched"],
+        "only the state nobody heard is told on the next link"
+    );
+}
+
+#[test]
+fn a_layer_of_memory_brought_that_a_worker_heard_is_not_told_again() {
+    let link = Link::new();
+    let (out, listening) = unbounded_channel();
+    link.open(out);
+    let layer = |name: &str| virtax_host_module::MemoryLayerName::try_from(name).expect("a name");
+    link.tell(Told::Here(layer("heard-1")));
+    drop(listening);
+    link.tell(Told::Here(layer("unheard-1")));
+    assert_eq!(
+        kinds_on_open(&link),
+        vec!["here"],
+        "only the layer nobody heard is told on the next link: the host module knows what it holds"
+    );
 }

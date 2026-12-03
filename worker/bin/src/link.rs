@@ -684,10 +684,13 @@ async fn hear<C: Cluster>(
                     heard.answered(|order| {
                         matches!(order, Order::Freeze { volume: ordered, live: made } if *ordered == volume && *made == live)
                     });
-                    cluster.register(Change::Frozen {
-                        volume: volume.clone(),
-                        live: live.clone(),
-                    });
+                    register_unless_known(
+                        cluster,
+                        Change::Frozen {
+                            volume: volume.clone(),
+                            live: live.clone(),
+                        },
+                    );
                     heard.change(|heard| {
                         heard.frozen.insert(volume, live);
                     });
@@ -695,7 +698,7 @@ async fn hear<C: Cluster>(
                 T::Kept(kept) => {
                     let point = PointId::from(kept.point);
                     heard.answered(|order| matches!(order, Order::Keep { point: ordered, .. } if *ordered == point));
-                    cluster.register(Change::Kept(point.clone()));
+                    register_unless_known(cluster, Change::Kept(point.clone()));
                     heard.change(|heard| {
                         heard.kept.insert(point);
                     });
@@ -723,7 +726,7 @@ async fn hear<C: Cluster>(
                             }
                             _ => {}
                         }
-                        cluster.register(change);
+                        register_unless_known(cluster, change);
                     }
                     None => tracing::warn!("the storage server told something unreadable"),
                 },
@@ -734,6 +737,50 @@ async fn hear<C: Cluster>(
             tracing::warn!("the storage server told nothing");
             None
         }
+    }
+}
+
+/// Reports `change` to the cluster unless the cluster's state shows it
+/// already: what a storage server tells again on a new link is mostly what
+/// the cluster has, and reporting it again would pile reports up behind
+/// which a disk's writes wait. A change the state does not show is reported
+/// as it is, for the cluster to apply or refuse.
+fn register_unless_known<C: Cluster>(cluster: &C, change: Change) {
+    if known(&cluster.state(), &change) {
+        tracing::debug!(
+            ?change,
+            "told what the cluster has already: not reported again"
+        );
+        return;
+    }
+    cluster.register(change);
+}
+
+/// Whether the cluster's state shows `change` already. A change about a
+/// point or a layer the state does not have yet is reported: this worker's
+/// own report of it may not be applied here yet.
+fn known(state: &crate::state::State, change: &Change) -> bool {
+    match change {
+        Change::Kept(point) | Change::Whole(AnyLayer::State(point)) => state
+            .points
+            .get(point)
+            .is_some_and(|known| known.kept_in_pool),
+        Change::Whole(AnyLayer::Memory(layer)) => {
+            state.memory.get(layer).is_some_and(|known| known.whole)
+        }
+        Change::Whole(AnyLayer::Disk(layer)) => state
+            .layers
+            .get(layer)
+            .is_some_and(|known| matches!(known.is, crate::state::LayerIs::Frozen { whole: true })),
+        Change::Here { layer, on } => state
+            .memory
+            .get(layer)
+            .is_some_and(|known| known.here.contains(on)),
+        Change::Frozen { volume, live } => state
+            .volumes
+            .get(volume)
+            .is_some_and(|known| known.live.as_ref() == Some(live)),
+        _ => false,
     }
 }
 
@@ -945,6 +992,8 @@ mod answer_tests;
 mod dropped_tests;
 #[cfg(test)]
 mod given_back_tests;
+#[cfg(test)]
+mod known_tests;
 
 #[cfg(test)]
 mod tests {

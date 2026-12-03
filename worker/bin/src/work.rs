@@ -1554,16 +1554,21 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             })
             .map(|(layer, _)| layer.clone())
             .collect();
+        let mut gone = Vec::new();
         for layer in forgettable {
             let outcome = self.shared.parts.memory.forget(&layer)?;
             tracing::info!(%layer, ?outcome, "a layer of memory is given up");
             if outcome != Outcome::InUse {
                 lock(&self.shared.saving).remove(&layer);
+                gone.push(crate::link::LocalLayer::Memory(layer.clone()));
                 self.shared.parts.cluster.register(Change::Gone {
                     layer,
                     on: node.clone(),
                 });
             }
+        }
+        if !gone.is_empty() {
+            self.shared.parts.link.order(Order::Forget(gone));
         }
         Ok(())
     }

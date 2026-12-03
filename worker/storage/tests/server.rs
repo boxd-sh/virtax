@@ -670,7 +670,8 @@ async fn a_saved_layer_of_memory_is_told_whole_and_a_brought_one_is_handed_in_an
 }
 
 #[tokio::test]
-async fn a_kept_state_is_told_kept_and_another_worker_fetches_it_from_the_pool() {
+async fn a_kept_state_is_told_kept_and_another_worker_fetches_it_from_the_pool_and_again_after_a_restart()
+ {
     let server = Server::start().await;
     let saved: Vec<u8> = (0..50_000).map(|byte| (byte % 253) as u8).collect();
     let mut worker = server.talk().await;
@@ -746,7 +747,29 @@ async fn a_kept_state_is_told_kept_and_another_worker_fetches_it_from_the_pool()
     ));
     drop(elsewhere);
     let mut again = other.talk().await;
-    assert_eq!(again.told().await, fetched);
+    again.cluster = worker.cluster.clone();
+    while let Ok(replayed) = tokio::time::timeout(Duration::from_millis(300), again.told()).await {
+        assert!(
+            !matches!(replayed, told::Told::Fetched(_)),
+            "a state a worker heard is not told again to the next one"
+        );
+    }
+    again.order(ordered::Order::Fetch(virtax_storage::OrderFetch {
+        point: "p1".to_owned(),
+        seen: true,
+    }));
+    let answer = again.told().await;
+    let told::Told::Fetched(refetched) = answer else {
+        panic!("a worker restarted since fetches the state again: {answer:?}");
+    };
+    let told::Told::Fetched(fetched) = fetched else {
+        unreachable!("fetched above");
+    };
+    assert_eq!(refetched.state, fetched.state);
+    assert_eq!(
+        refetched.seen.map(|seen| seen.assets),
+        fetched.seen.map(|seen| seen.assets)
+    );
     drop(again);
     other.stop().await;
     drop(worker);

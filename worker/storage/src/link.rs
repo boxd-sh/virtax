@@ -46,7 +46,13 @@ impl Said {
     /// Keeps what a worker opening the link again must hear of `told`. Of
     /// what only the cluster is told (how far a layer is pushed, a disk
     /// layer whole, segments given back), only what no worker `heard` is
-    /// kept: what was heard is in the cluster already.
+    /// kept: what was heard is in the cluster already. A point's state
+    /// fetched, and a layer of memory brought into the host module, are kept
+    /// only while no worker heard them too: a worker restarted since fetches
+    /// a state again, and brings again what the module lacks, which the
+    /// module and not this record knows. What a worker cannot ask for again
+    /// (a point kept, a layer of memory whole) is told again on every link;
+    /// the worker reports only what the cluster does not show already.
     fn remember(&mut self, told: &Told, heard: bool) {
         match told {
             Told::Warm(volume) => {
@@ -59,6 +65,9 @@ impl Said {
             }
             Told::Kept(point) => {
                 self.kept.insert(point.clone());
+            }
+            Told::Fetched { point, .. } if heard => {
+                self.fetched.remove(point);
             }
             Told::Fetched { point, state, seen } => {
                 self.fetched
@@ -86,6 +95,9 @@ impl Said {
             }
             Told::Whole(layer) => {
                 self.whole.insert(layer.clone());
+            }
+            Told::Here(layer) if heard => {
+                self.here.remove(layer);
             }
             Told::Here(layer) => {
                 self.here.insert(layer.clone());
