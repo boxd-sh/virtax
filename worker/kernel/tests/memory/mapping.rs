@@ -44,6 +44,13 @@ impl Mapping {
         unsafe { std::slice::from_raw_parts(self.address.add(offset), PAGE as usize) }
     }
 
+    /// Changes the protection of the whole mapping, as a vmm's mprotect does.
+    pub(crate) fn protect(&self, protection: libc::c_int) {
+        // SAFETY: the whole live mapping, made by mmap with this address and size.
+        let answer = unsafe { libc::mprotect(self.address.cast(), self.size, protection) };
+        assert_eq!(answer, 0, "{}", std::io::Error::last_os_error());
+    }
+
     pub(crate) fn address(&self) -> Address {
         Address(self.address)
     }
