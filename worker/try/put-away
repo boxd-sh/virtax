@@ -40,6 +40,8 @@
 # usage: put-away [WORKER] [OTHER]        (worker-1 and worker-0 unless given)
 # needs: vx (or VX=...), jq, ssh with sudo -n to both workers. It refuses to start beside machines it did not make
 # (alone.sh), and when WORKER's module answers no ABI 2.
+# PUT_AWAY_CELLS ("a b c d e f g h"): the cells to run; f and g also need PUT_AWAY_RESTART=1; with e but not h, e's
+# drained half is still judged after everything is removed.
 # PUT_AWAY_KEEP (34359738368), PUT_AWAY_MARGIN (536870912), PUT_AWAY_FILE (549755813888), PUT_AWAY_LOOK (the
 # worker's bin/virtax-module-look), PUT_AWAY_MACHINES, PUT_AWAY_MEMORY, PUT_AWAY_MEM_MB, PUT_AWAY_WRITTEN,
 # PUT_AWAY_LEFT, PUT_AWAY_FILL_WAIT (1800 s), PUT_AWAY_RESTART, PUT_AWAY_RESTART_WITH, PUT_AWAY_SMALL_FILE,
@@ -65,6 +67,8 @@ left_most=${PUT_AWAY_LEFT:-67108864}
 . "$here/move-common.sh"
 inside=$(cat "$here/put-away-inside.py")
 points=()
+cells=" ${PUT_AWAY_CELLS:-a b c d e f g h} "
+wanted() { [[ "$cells" == *" $1 "* ]]; }
 
 finish() {
     local point
@@ -159,6 +163,7 @@ done
 stop_if_failed
 
 # a
+if wanted a; then
 for name in "${names[@]}"; do paused "$name" || failed "cell a: $name's writer does not pause"; done
 held=$(look "$a" held)
 regions=$(look "$a" regions)
@@ -184,8 +189,10 @@ cell a "$([ ${#bad_a[@]} = 0 ] && echo PASS || echo FAIL)" "written $total; held
 as_written a "${names[@]}"
 resume_all "${names[@]}"
 stop_if_failed
+fi
 
 # b
+if wanted b; then
 moving=${names[0]}
 id=$(id_of "$moving")
 move_once "$moving" "$b" b1 >/dev/null
@@ -217,8 +224,10 @@ as_written b "$moving"
 tell "$moving" mark
 resume_all "$moving"
 stop_if_failed
+fi
 
 # c
+if wanted c; then
 regions=$(look "$a" regions)
 sleeping=""
 for name in "${names[@]:1}"; do
@@ -254,8 +263,10 @@ else
     resume_all "${names[@]}"
 fi
 stop_if_failed
+fi
 
 # d
+if wanted d; then
 captured=${names[$((count - 1))]}
 id=$(id_of "$captured")
 rate=$(kv rate_bytes "$(writer "$captured")")
@@ -271,8 +282,10 @@ cell d "$([ ${#bad_d[@]} = 0 ] && echo PASS || echo FAIL)" "point ${point:--}; h
 tell "$captured" mark
 resume_all "$captured"
 stop_if_failed
+fi
 
 # e, at a quiet moment
+if wanted e; then
 for name in "${names[@]}"; do paused "$name"; done
 sleep 2
 held=$(look "$a" held)
@@ -280,6 +293,7 @@ sum=$(( $(num .put_away "$held") + $(num .room "$held") ))
 cell e "$([ "$sum" = "$file" ] && echo PASS || echo FAIL)" "put_away + room = $sum, the file $file; $held"
 resume_all "${names[@]}"
 stop_if_failed
+fi
 
 restarted() {
     local what=$1
@@ -288,7 +302,7 @@ restarted() {
     $PUT_AWAY_RESTART_WITH "$@" || { failed "cell $what: $* was not started again"; return 1; }
 }
 
-if [ "${PUT_AWAY_RESTART:-0}" = 1 ]; then
+if [ "${PUT_AWAY_RESTART:-0}" = 1 ] && { wanted f || wanted g; }; then
     # g, first, while the machines have pages away
     held=$(look "$a" held)
     before=$(num .put_away "$held")
@@ -359,6 +373,7 @@ if [ "${PUT_AWAY_RESTART:-0}" = 1 ]; then
 fi
 
 # h, and e's drained half: every machine the run made goes
+if wanted h || wanted e; then
 while read -r id <&3; do
     "$vx" machine stop "$id" --force --wait >/dev/null 2>&1
     "$vx" machine remove "$id" >/dev/null 2>&1
@@ -374,6 +389,7 @@ bad_h=()
 [ "$(jq -r '.machines | length' <<<"$regions")" = 0 ] || bad_h+=("machines in regions: $(jq -c '.machines | keys' <<<"$regions")")
 cell h "$([ ${#bad_h[@]} = 0 ] && echo PASS || echo FAIL)" "$held${bad_h[*]:+; }${bad_h[*]}"
 stop_if_failed
+fi
 echo
 cat "$state/cells"
 echo "notes in $state"
