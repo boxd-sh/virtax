@@ -138,7 +138,7 @@ echo $! >"$state/asked.pid"
 sleep 10
 t=$(now)
 for log in kept asked; do
-    result=$(python3 -I "$judge_log" judge "$state/$log.log" "$(awk -v t="$t" 'BEGIN { print t - 8 }')" "$t")
+    result=$(python3 -I "$judge_log" judge "$state/$log.log" "$(awk -v t="$t" 'BEGIN { printf "%.3f", t - 8 }')" "$t")
     jq -e '.answers > 0' <<<"$result" >/dev/null 2>&1 || failed "the $log client gets no answer before any move: $result $(tail -n 1 "$state/$log.log")"
 done
 [ -s "$state/failures" ] && { say "the database does not answer from outside; no move is judged"; cat "$state/failures"; exit 1; }

@@ -234,7 +234,7 @@ echo $! >"$state/asked.pid"
 sleep 10
 t=$(now)
 while read -r name where log <&3; do
-    result=$(judged "$where" "$log" "$(awk -v t="$t" 'BEGIN { print t - 8 }')" "$t")
+    result=$(judged "$where" "$log" "$(awk -v t="$t" 'BEGIN { printf "%.3f", t - 8 }')" "$t")
     jq -e '.answers > 0' <<<"$result" >/dev/null 2>&1 || failed "the $name flow answers nothing before any move: $result"
 done 3< <(flow_list)
 [ -s "$state/failures" ] && { say "the flows are not up; no move is judged"; cat "$state/failures"; exit 1; }
