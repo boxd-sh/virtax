@@ -65,7 +65,10 @@ touch "$state/made" "$state/failures" "$state/pieces" "$state/windows.tsv" "$sta
 say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 failed() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >>"$state/failures"; say "FAILURE: $*"; }
 stamp() { date -u +%Y-%m-%dT%H:%M:%S.%6NZ; }
-on() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$@"; }
+# ssh with no input of its own: inside a `while read` loop a plain ssh would swallow the loop's lines.
+on() { ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$@"; }
+# ssh that is fed what the script gives it on standard input.
+on_fed() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$@"; }
 vx() {
     if [ -n "$vx_on" ]; then
         on "$vx_on" "${vx_env:+. $vx_env >/dev/null 2>&1; }$(printf '%q ' "$vx_bin" "$@")"
@@ -103,7 +106,8 @@ window_of() {
 
 # Counts each kind in one window of one log: refused Freeze orders, "is not warm here", reports piling up, grant
 # trouble, segments granted (shown, not a failure), writes that waited on the bound or for room, changes too large
-# to travel, and ERROR lines of any other kind.
+# to travel, ERROR lines of any other kind, and a vmm taken for gone or ended ("the machine's vmm is gone", "a vmm is
+# ended", "no longer holds the machine").
 count_kinds() {
     awk '
         /order failed/ && /Freeze/ { freeze++ }
@@ -114,7 +118,8 @@ count_kinds() {
         /within its bound in the pool|writes wait for room/ { bound++ }
         /message length too large|too large for the cluster|for its size/ { large++ }
         / ERROR / && !(/order failed/ && /Freeze/) && !/message length too large|too large for the cluster|for its size/ { other++; if (!first) first = substr($0, 1, 300) }
-        END { printf "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\n", freeze, notwarm, piles, grants, granted, bound, large, other, first }'
+        /the machine.s vmm is gone|a vmm is ended|no longer holds the machine/ { ended++ }
+        END { printf "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\n", freeze, notwarm, piles, grants, granted, bound, large, other, ended, first }'
 }
 
 sources() {
@@ -137,9 +142,9 @@ count_window() {
 read_records() {
     local one two
     for _ in $(seq 10); do
-        one=$(on "$control" "python3 - $(printf '%q ' "$state_db" "${volumes[@]}")" <<<"$records" 2>&1 | tail -n +2)
+        one=$(on_fed "$control" "python3 - $(printf '%q ' "$state_db" "${volumes[@]}")" <<<"$records" 2>&1 | tail -n +2)
         sleep 3
-        two=$(on "$control" "python3 - $(printf '%q ' "$state_db" "${volumes[@]}")" <<<"$records" 2>&1 | tail -n +2)
+        two=$(on_fed "$control" "python3 - $(printf '%q ' "$state_db" "${volumes[@]}")" <<<"$records" 2>&1 | tail -n +2)
         [ -n "$one" ] && [ "$one" = "$two" ] && { echo "$one"; return 0; }
     done
     echo "$two"
@@ -378,13 +383,13 @@ join <(sort "$state/pieces") <(sort <<<"$reread") | awk '$2 != $3 { print "piece
 # The table.
 not_following=$(grep -c . "$state/nodes.tsv")
 [ "$not_following" -eq 0 ] || failed "a node was not following (or vx did not answer) $not_following times: $(head -n 3 "$state/nodes.tsv" | tr '\n' ';')"
-awk -F'\t' '$1 != "baseline" && ($3 + $4 + $5 + $6 + $8 + $9 + $10) > 0' "$state/windows.tsv" | while IFS=$'\t' read -r w s fr nw pl gr gd bd lg ot first; do
-    failed "$w, $s: freezes refused $fr, not warm $nw, reports piling up $pl, grant trouble $gr, waited on the bound $bd, too large $lg, other ERROR $ot${first:+ (first: $first)}"
+awk -F'\t' '$1 != "baseline" && ($3 + $4 + $5 + $6 + $8 + $9 + $10 + $11) > 0' "$state/windows.tsv" | while IFS=$'\t' read -r w s fr nw pl gr gd bd lg ot en first; do
+    failed "$w, $s: freezes refused $fr, not warm $nw, reports piling up $pl, grant trouble $gr, waited on the bound $bd, too large $lg, other ERROR $ot, a vmm taken for gone or ended $en${first:+ (first: $first)}"
 done
 echo
 {
-    printf 'window\tlog\tfreeze refused\tnot warm here\treports pile up\tgrant trouble\tgranted\twaited on bound\ttoo large\tother ERROR\n'
-    cut -f1-10 "$state/windows.tsv"
+    printf 'window\tlog\tfreeze refused\tnot warm here\treports pile up\tgrant trouble\tgranted\twaited on bound\ttoo large\tother ERROR\tvmm ended\n'
+    cut -f1-11 "$state/windows.tsv"
 } | column -t -s $'\t'
 echo
 {
