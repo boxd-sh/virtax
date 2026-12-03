@@ -4051,6 +4051,26 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
         "a vmm holds the machine's taps from the moment it is expected"
     );
 
+    let redirect = || {
+        tonic::Request::new(crate::proto::RedirectRequest {
+            machine: "m".into(),
+            from: "worker-0".into(),
+            connections: None,
+            left_behind_ms: 1000,
+        })
+    };
+    let told_since = |before: usize| -> Vec<String> {
+        crate::work::redirect::flips::of("m")
+            .into_iter()
+            .skip(before)
+            .filter(|said| said.starts_with("worker-1:"))
+            .collect()
+    };
+    let before = crate::work::redirect::flips::of("m").len();
+    peers
+        .redirect(redirect())
+        .await
+        .expect("its packets are taken here when it is held still");
     peers
         .forget(tonic::Request::new(crate::proto::ForgetRequest {
             machine: "m".into(),
@@ -4059,6 +4079,52 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
         .await
         .expect("a move called off is forgotten");
     assert!(processes.taps.lock().unwrap().is_empty());
+    let told = told_since(before);
+    let here = told
+        .iter()
+        .position(|said| said == "worker-1: m 10.64.0.3 here")
+        .unwrap_or_else(|| panic!("its packets come here: {told:?}"));
+    assert!(
+        told.iter()
+            .skip(here)
+            .any(|said| said == "worker-1: m 10.64.0.3 to worker-0"),
+        "the forget sends its packets back to worker-0: {told:?}"
+    );
+
+    peers
+        .expect(expect())
+        .await
+        .expect("a machine moving here again is expected again");
+    let before = crate::work::redirect::flips::of("m").len();
+    peers
+        .redirect(redirect())
+        .await
+        .expect("its packets are taken here again");
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.moving = None;
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !processes.taps.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a move called off whose forget never came is forgotten once the view shows it");
+    let told = told_since(before);
+    let here = told
+        .iter()
+        .position(|said| said == "worker-1: m 10.64.0.3 here")
+        .unwrap_or_else(|| panic!("its packets came here: {told:?}"));
+    assert!(
+        told.iter()
+            .skip(here)
+            .any(|said| said == "worker-1: m 10.64.0.3 to worker-0"),
+        "forgotten by itself, the worker sends its packets back to worker-0: {told:?}"
+    );
 
     stop.cancel();
     working.await.unwrap().unwrap();

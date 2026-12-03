@@ -38,8 +38,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         id: &MachineId,
         wanted: &Machine,
         to: &NodeName,
+        by: Instant,
     ) -> anyhow::Result<()> {
         let started = Instant::now();
+        let within = REDIRECTING.min(by.saturating_duration_since(started));
+        if within.is_zero() {
+            bail!("the machine may not be held still long enough for {to} to take its packets");
+        }
         let nets = self.nets_of(id, wanted);
         let Some(mut peer) = self.parts.cluster.peer(to) else {
             return Ok(());
@@ -49,7 +54,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             connections.public.len() + connections.outside.len()
         });
         let asked = tokio::time::timeout(
-            REDIRECTING,
+            within,
             peer.redirect(crate::proto::RedirectRequest {
                 machine: id.0.clone(),
                 from: self.node().0,
@@ -60,8 +65,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         .await
         .map_err(|_| {
             anyhow!(
-                "{to} did not take the machine's packets within {} s",
-                REDIRECTING.as_secs()
+                "{to} did not take the machine's packets within the {} ms the machine may still be held still",
+                within.as_millis()
             )
         })?;
         let taken_us = match asked {
@@ -109,14 +114,18 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .map(|expected| expected.nets.clone())
             .ok_or_else(|| anyhow!("no machine {id} is on its way here"))?;
         if let (Some(network), Some(connections)) = (&self.parts.network, &request.connections) {
-            network
+            let addresses: Vec<std::net::Ipv4Addr> =
+                nets.iter().map(|(_, address)| *address).collect();
+            let carried = network
                 .lock()
                 .expect("the network is not poisoned")
-                .carry(
+                .carry_for(
+                    &addresses,
                     &crate::peers::connections_of(connections),
                     Duration::from_millis(request.left_behind_ms),
                 )
                 .context("its connections are not carried here")?;
+            self.carried(&id, carried);
         }
         for (tap, address) in &nets {
             self.point(&id, *address, &Toward::Tap(tap.clone()))
@@ -125,6 +134,17 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let took = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         tracing::info!(%id, from = %request.from, nets = nets.len(), took_us = took, "a coming machine is held still where it runs: its packets come here and wait on its taps");
         Ok(took)
+    }
+
+    /// Keeps, with machine `id` on its way here, what carrying its
+    /// connections added, to undo it if the machine does not come.
+    pub(super) fn carried(&self, id: &MachineId, carried: virtax_network::Carried) {
+        if let Some(expected) = lock(&self.expecting).get_mut(id) {
+            expected.carried = Some(match expected.carried.take() {
+                Some(earlier) => earlier.with(carried),
+                None => carried,
+            });
+        }
     }
 
     /// Sends this worker's packets for `address`, a net of `id`, `toward`.

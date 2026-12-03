@@ -403,6 +403,8 @@ struct Expected {
     vmm: Option<PathBuf>,
     /// The layers of its memory brought here ahead of it, kept for it.
     layers: BTreeSet<MemoryLayerName>,
+    /// What carrying its connections here added, undone if it does not come.
+    carried: Option<virtax_network::Carried>,
 }
 
 /// What a move's rounds leave for the switch.
@@ -919,6 +921,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let mut ticked = true;
         loop {
             changes.mark_unchanged();
+            self.forget_called_off();
             self.pass(ticked).await;
             ticked = false;
             let asking = {
@@ -1001,6 +1004,41 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     ),
                 }
             }
+        }
+    }
+
+    /// Forgets, as if the worker each comes from had asked, every machine
+    /// expected here that this worker's view no longer has moving here and
+    /// that is not here either: a move called off whose forget never came.
+    /// What was made ready for it, its packets' place and the connections
+    /// carried for it included, is undone.
+    fn forget_called_off(&mut self) {
+        let node = self.shared.node();
+        let state = self.shared.parts.cluster.state();
+        let called_off: Vec<(MachineId, NodeName)> = lock(&self.shared.expecting)
+            .iter()
+            .filter(|(id, _)| {
+                state.machines.get(*id).is_none_or(|machine| {
+                    machine.moving.as_ref() != Some(&node) && machine.on.as_ref() != Some(&node)
+                })
+            })
+            .map(|(id, expected)| (id.clone(), expected.from.clone()))
+            .collect();
+        for (id, from) in called_off {
+            let queued = self.asks.entry(id.clone()).or_default();
+            if queued
+                .iter()
+                .any(|asking| matches!(asking.asked, crate::peers::Asked::Forget { .. }))
+            {
+                continue;
+            }
+            tracing::info!(%id, %from, "a machine expected here is no longer moving here in this worker's view: it is forgotten");
+            let (answer, _) = tokio::sync::oneshot::channel();
+            queued.push_back(crate::peers::Asking {
+                asked: crate::peers::Asked::Forget { machine: id, from },
+                answer,
+                since: Instant::now(),
+            });
         }
     }
 
@@ -2942,6 +2980,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 nets,
                 vmm: Some(socket),
                 layers: BTreeSet::new(),
+                carried: None,
             },
         );
         if !under.is_empty() {
@@ -3004,10 +3043,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let at = virtax_network::Position(self.parts.cluster.position());
         let mut network = network.lock().expect("the network is not poisoned");
         if let Some(connections) = &coming.connections {
-            network.carry(
+            let addresses: Vec<std::net::Ipv4Addr> =
+                nets.iter().map(|(_, address)| *address).collect();
+            let carried = network.carry_for(
+                &addresses,
                 &crate::peers::connections_of(connections),
                 Duration::from_millis(coming.left_behind_ms),
             )?;
+            self.shared.carried(&id, carried);
         }
         for (tap, address) in &nets {
             network.moved(
@@ -3054,6 +3097,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 bringing.remove(layer);
             }
         }
+        if let (Some(network), Some(carried)) = (&self.parts.network, &expected.carried)
+            && let Err(error) = network
+                .lock()
+                .expect("the network is not poisoned")
+                .uncarry(carried)
+        {
+            tracing::warn!(%id, "what was carried here for it is not undone: {error:#}");
+        }
         let back = self.parts.cluster.worker_at(from);
         for (tap, address) in &expected.nets {
             #[cfg(test)]
@@ -3072,9 +3123,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             match &self.parts.network {
                 Some(network) => {
                     let mut network = network.lock().expect("the network is not poisoned");
-                    if let Err(error) = network.forget_connections(*address) {
-                        tracing::warn!(%id, %address, "the connections carried for it are not forgotten: {error:#}");
-                    }
                     if let Some(worker) = back {
                         let at = virtax_network::Position(self.parts.cluster.position());
                         if let Err(error) =
@@ -4337,8 +4385,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .await
                 .map_err(refused("pause"))?;
         }
-        if let HeldFor::Move(to) = &held_for {
-            self.shared.redirect(id, &found, to).await?;
+        if let HeldFor::Move(to, by) = &held_for {
+            self.shared.redirect(id, &found, to, *by).await?;
         }
         let memory = self.shared.parts.memory.clone();
         let still = async {
@@ -4950,7 +4998,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 id,
                 point,
                 &Kept::ForTheMachineAlone,
-                HeldFor::Move(to.clone()),
+                HeldFor::Move(to.clone(), still + at_most),
             )
             .await?;
         if self.as_built().await != *built {
@@ -5825,8 +5873,8 @@ enum Wakes {
 enum HeldFor {
     Point,
     /// The machine moves to this worker: its packets go there from the
-    /// moment it is held still.
-    Move(NodeName),
+    /// moment it is held still, and the move may hold it still until then.
+    Move(NodeName, Instant),
 }
 
 /// Takes a machine off the ones landing here when its start is over, run or

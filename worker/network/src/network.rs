@@ -74,6 +74,28 @@ impl Program {
     }
 }
 
+/// What a carry for a machine on its way added here: what undoing it
+/// removes, and nothing else.
+#[derive(Debug, Default, Clone)]
+pub struct Carried {
+    machines: Vec<Address>,
+    flows_before: std::collections::HashSet<maps::FlowKey>,
+    added: Vec<(&'static str, maps::FlowKey)>,
+}
+
+impl Carried {
+    /// Adds what a later carry for the same machine added.
+    pub fn with(mut self, later: Carried) -> Self {
+        for machine in later.machines {
+            if !self.machines.contains(&machine) {
+                self.machines.push(machine);
+            }
+        }
+        self.added.extend(later.added);
+        self
+    }
+}
+
 pub struct Network {
     settings: Settings,
     pub(crate) ebpf: Ebpf,
@@ -391,18 +413,6 @@ impl Network {
         Ok(())
     }
 
-    /// Forgets every connection of the machine at `address` this worker
-    /// keeps: what was carried for a machine that does not come after all.
-    /// Says how many were forgotten.
-    pub fn forget_connections(&mut self, address: Ipv4Addr) -> Result<usize, Error> {
-        let machine = address.octets();
-        let forgotten = forget_in::<maps::Through>(&mut self.ebpf, names::FLOWS, machine)?
-            + forget_in::<u64>(&mut self.ebpf, names::OPENED, machine)?
-            + forget_in::<maps::Left>(&mut self.ebpf, names::LEFT, machine)?;
-        info!(%address, forgotten, "the connections carried for a machine are forgotten");
-        Ok(forgotten)
-    }
-
     pub fn connections(&mut self, address: Ipv4Addr) -> Result<Connections, Error> {
         let machine = address.octets();
         let now = system::monotonic();
@@ -445,6 +455,30 @@ impl Network {
     }
 
     pub fn carry(&mut self, connections: &Connections, left_behind: Duration) -> Result<(), Error> {
+        self.carry_for(&[], connections, left_behind).map(drop)
+    }
+
+    /// Carries `connections` here for a machine at `addresses` that is on
+    /// its way, and says what that added: the public flows the machine had
+    /// here before, and each outside flow this carry made here and that was
+    /// not here already. [`Network::uncarry`] undoes exactly that.
+    pub fn carry_for(
+        &mut self,
+        addresses: &[Ipv4Addr],
+        connections: &Connections,
+        left_behind: Duration,
+    ) -> Result<Carried, Error> {
+        let mut carried = Carried {
+            machines: addresses.iter().map(|address| address.octets()).collect(),
+            ..Carried::default()
+        };
+        for machine in &carried.machines {
+            carried.flows_before.extend(
+                entries_of::<maps::Through>(&mut self.ebpf, names::FLOWS, *machine)?
+                    .into_iter()
+                    .map(|(key, _)| key),
+            );
+        }
         let now = system::monotonic();
         {
             let mut flows = table::<maps::FlowKey, maps::Through>(&mut self.ebpf, names::FLOWS)?;
@@ -469,7 +503,11 @@ impl Network {
             }
             if outside.card_of == this {
                 let last = now.saturating_sub(outside.idle);
-                table::<maps::FlowKey, u64>(&mut self.ebpf, names::OPENED)?
+                let mut opened = table::<maps::FlowKey, u64>(&mut self.ebpf, names::OPENED)?;
+                if matches!(opened.get(&key, 0), Err(MapError::KeyNotFound)) {
+                    carried.added.push((names::OPENED, key));
+                }
+                opened
                     .insert(&key, &nanos(last), 0)
                     .map_err(|source| Error::Map {
                         name: names::OPENED,
@@ -482,20 +520,59 @@ impl Network {
                 _pad: [0; 4],
                 until: nanos(now + left),
             };
-            table::<maps::FlowKey, maps::Left>(&mut self.ebpf, names::LEFT)?
-                .insert(&key, &entry, 0)
-                .map_err(|source| Error::Map {
-                    name: names::LEFT,
-                    source,
-                })?;
+            let mut lefts = table::<maps::FlowKey, maps::Left>(&mut self.ebpf, names::LEFT)?;
+            if matches!(lefts.get(&key, 0), Err(MapError::KeyNotFound)) {
+                carried.added.push((names::LEFT, key));
+            }
+            lefts.insert(&key, &entry, 0).map_err(|source| Error::Map {
+                name: names::LEFT,
+                source,
+            })?;
         }
         info!(
             public = connections.public.len(),
             outside = connections.outside.len(),
+            added = carried.added.len(),
             left_behind = left_behind.as_secs(),
             "connections carried"
         );
-        Ok(())
+        Ok(carried)
+    }
+
+    /// Undoes what `carried` says a carry added, for a machine that does not
+    /// come after all: every public flow of its addresses that was not here
+    /// before the carry, whether carried or entered since by packets that
+    /// waited here, and each outside flow the carry made. What the machine
+    /// left here from an earlier stay stays. Says how many were removed.
+    pub fn uncarry(&mut self, carried: &Carried) -> Result<usize, Error> {
+        let mut removed = 0;
+        let mut public = Vec::new();
+        for machine in &carried.machines {
+            public.extend(
+                entries_of::<maps::Through>(&mut self.ebpf, names::FLOWS, *machine)?
+                    .into_iter()
+                    .map(|(key, _)| key)
+                    .filter(|key| !carried.flows_before.contains(key)),
+            );
+        }
+        {
+            let mut flows = table::<maps::FlowKey, maps::Through>(&mut self.ebpf, names::FLOWS)?;
+            for key in &public {
+                removed += usize::from(flows.remove(key).is_ok());
+            }
+        }
+        for (name, key) in &carried.added {
+            let gone = match *name {
+                names::OPENED => table::<maps::FlowKey, u64>(&mut self.ebpf, name)?.remove(key),
+                _ => table::<maps::FlowKey, maps::Left>(&mut self.ebpf, name)?.remove(key),
+            };
+            removed += usize::from(gone.is_ok());
+        }
+        info!(
+            removed,
+            "what was carried for a machine that does not come is undone"
+        );
+        Ok(removed)
     }
 
     pub fn seen(&mut self) -> Result<Vec<(Ipv4Addr, Duration)>, Error> {
@@ -927,26 +1004,6 @@ fn entries_of<V: Pod>(
         }
     }
     Ok(found)
-}
-
-/// Removes every entry of map `name` that belongs to `machine`; says how many.
-fn forget_in<V: Pod>(
-    ebpf: &mut Ebpf,
-    name: &'static str,
-    machine: Address,
-) -> Result<usize, Error> {
-    let keys: Vec<maps::FlowKey> = entries_of::<V>(ebpf, name, machine)?
-        .into_iter()
-        .map(|(key, _)| key)
-        .collect();
-    let mut table = table::<maps::FlowKey, V>(ebpf, name)?;
-    for key in &keys {
-        match table.remove(key) {
-            Ok(()) | Err(MapError::KeyNotFound) => {}
-            Err(source) => return Err(Error::Map { name, source }),
-        }
-    }
-    Ok(keys.len())
 }
 
 fn unpin(path: &Path) -> Result<(), Error> {

@@ -17,6 +17,6 @@ pub use model::{
     NetworkId, Outside, OutsideFlow, Place, Ports, Position, Protocol, PublicFlow, PublicRoute,
     ReplyRoute, Routes, Rule, Settings, TapName, Target, Transport,
 };
-pub use network::{DEVICE, Network, TUNNEL};
+pub use network::{Carried, DEVICE, Network, TUNNEL};
 pub use programs::programs;
 pub use virtax_network_maps::PIN_DIRECTORY;

@@ -260,7 +260,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .await
                 .map_err(refused("pause"))?;
         }
-        self.shared.redirect(id, wanted, to).await?;
+        self.shared
+            .redirect(id, wanted, to, still + at_most)
+            .await?;
         let state = running
             .orders
             .save(vmm::SaveRequest {})

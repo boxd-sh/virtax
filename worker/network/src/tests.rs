@@ -1226,39 +1226,129 @@ fn the_connections_of_a_machine_are_carried_to_the_worker_it_moves_to() {
             .connections(Ipv4Addr::new(10, 1, 2, 4))
             .expect("the connections of another machine");
         assert_eq!(elsewhere, Connections::default());
+    });
+}
 
+/// A machine that left this worker keeps its outside connections leaving
+/// through it; when it moves back and that move is called off, undoing the
+/// move's carry removes only what the carry added and what its waiting
+/// packets entered, never what the machine left here before.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn undoing_a_carry_keeps_what_the_machine_left_here_from_an_earlier_stay() {
+    use crate::{Connections, Flow, OutsideFlow, PublicFlow};
+    isolated("uncarried", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let machine = Ipv4Addr::new(10, 1, 2, 3);
         let other = Ipv4Addr::new(10, 1, 2, 4);
+        let flow = |at: Ipv4Addr, port: u16| Flow {
+            machine: at,
+            machine_port: port,
+            other: Ipv4Addr::new(203, 0, 113, 7),
+            other_port: 443,
+            transport: Transport::Tcp,
+        };
+        let hour = Duration::from_secs(3600);
+        let left = |at, port| OutsideFlow {
+            flow: flow(at, port),
+            card_of: OTHER,
+            idle: Duration::from_secs(1),
+            left: None,
+        };
         network
             .carry(
                 &Connections {
                     public: vec![PublicFlow {
-                        flow: Flow {
-                            machine: other,
-                            ..flow(81, Transport::Tcp)
-                        },
+                        flow: flow(machine, 80),
+                        ingress: INGRESS,
+                    }],
+                    outside: vec![left(machine, 41000)],
+                },
+                hour,
+            )
+            .expect("what the machine left here from its earlier stay");
+        network
+            .carry(
+                &Connections {
+                    public: vec![PublicFlow {
+                        flow: flow(other, 81),
                         ingress: INGRESS,
                     }],
                     outside: Vec::new(),
                 },
                 hour,
             )
-            .expect("carried for another machine");
-        let forgotten = network
-            .forget_connections(machine)
-            .expect("the connections are forgotten");
+            .expect("another machine's");
+        let carried = network
+            .carry_for(
+                &[machine],
+                &Connections {
+                    public: vec![PublicFlow {
+                        flow: flow(machine, 8080),
+                        ingress: INGRESS,
+                    }],
+                    outside: vec![
+                        left(machine, 41000),
+                        left(machine, 42000),
+                        OutsideFlow {
+                            flow: flow(machine, 43000),
+                            card_of: THIS,
+                            idle: Duration::from_secs(1),
+                            left: None,
+                        },
+                    ],
+                },
+                hour,
+            )
+            .expect("this move's carry");
+        network
+            .carry(
+                &Connections {
+                    public: vec![PublicFlow {
+                        flow: flow(machine, 9090),
+                        ingress: INGRESS,
+                    }],
+                    outside: Vec::new(),
+                },
+                hour,
+            )
+            .expect("a public flow entered by a packet that waited here");
+
+        let removed = network.uncarry(&carried).expect("the carry is undone");
         assert_eq!(
-            forgotten, 4,
-            "the public flow, two left behind and one opened here"
+            removed, 4,
+            "two public flows, the new left-behind flow and the one opened here"
+        );
+        let kept = network.connections(machine).expect("the connections");
+        let ports = |flows: Vec<u16>| {
+            let mut flows = flows;
+            flows.sort_unstable();
+            flows
+        };
+        assert_eq!(
+            ports(
+                kept.public
+                    .iter()
+                    .map(|public| public.flow.machine_port)
+                    .collect()
+            ),
+            [80],
+            "the public flow from the earlier stay stays"
         );
         assert_eq!(
-            network.connections(machine).expect("the connections"),
-            Connections::default(),
-            "a machine that does not come keeps nothing carried for it"
+            ports(
+                kept.outside
+                    .iter()
+                    .map(|outside| outside.flow.machine_port)
+                    .collect()
+            ),
+            [41000],
+            "the flow it left here from its earlier stay still leaves through here"
         );
         assert_eq!(
             network
                 .connections(other)
-                .expect("the other's connections")
+                .expect("the other's")
                 .public
                 .len(),
             1,

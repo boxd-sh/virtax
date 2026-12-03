@@ -182,3 +182,31 @@ async fn a_switch_the_cluster_refuses_takes_the_net_back_before_the_other_worker
     );
     called_off_in_order(&handed, "prepared-refused-net");
 }
+
+/// A worker that is slow to take the packets holds the machine still no
+/// longer than its move allows: the call is bounded by what the stillness
+/// has left, and the move is called off when that runs out.
+#[tokio::test]
+async fn a_move_whose_other_worker_is_slow_to_take_its_packets_is_called_off_within_its_stillness()
+{
+    let handed = hand_over_ending("net-redirect-slow", None, "worker-0").await;
+    let told = flips::of("net-redirect-slow");
+    assert!(
+        !told.iter().any(|said| said.ends_with("to worker-1")),
+        "{told:?}"
+    );
+    assert!(
+        handed
+            .stayed
+            .iter()
+            .any(|why| why.contains("did not take the machine's packets within")),
+        "the move is called off for the packets not taken in time: {:?}",
+        handed.stayed
+    );
+    assert!(
+        handed.took < Duration::from_secs(2),
+        "the machine was held still past what its move allows: the move took {:?}",
+        handed.took
+    );
+    called_off_in_order(&handed, "net-redirect-slow");
+}
