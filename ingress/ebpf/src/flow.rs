@@ -89,7 +89,6 @@ pub struct Flow {
     pub transport: Transport,
     pub source: Point,
     pub destination: Point,
-    pub length: [u8; 2],
     pub service: u8,
     start: usize,
 }
@@ -124,7 +123,6 @@ impl Flow {
                 address: ip.destination,
                 port: ports.destination,
             },
-            length: ip.length,
             service: ip.service,
             start,
         })

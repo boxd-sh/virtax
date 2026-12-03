@@ -20,6 +20,10 @@ pub enum Route {
     },
 }
 
+/// The route out for `flow` sent from `from`. No length is given to the
+/// lookup: the kernel then checks the packet itself against the card's size,
+/// segment by segment for a packet it coalesced, where a given length would
+/// be the whole coalesced packet's, refused as too big.
 pub fn out(ctx: &TcContext, ifindex: u32, flow: &Flow, from: Point) -> Option<Route> {
     // SAFETY: bpf_fib_lookup is plain integers, for which zero is a valid value.
     let mut params: bpf_fib_lookup = unsafe { core::mem::zeroed() };
@@ -27,7 +31,6 @@ pub fn out(ctx: &TcContext, ifindex: u32, flow: &Flow, from: Point) -> Option<Ro
     params.l4_protocol = flow.transport.protocol();
     params.sport = u16::from_ne_bytes(from.port);
     params.dport = u16::from_ne_bytes(flow.destination.port);
-    params.__bindgen_anon_1.tot_len = u16::from_be_bytes(flow.length);
     params.ifindex = ifindex;
     params.__bindgen_anon_2.tos = flow.service;
     params.__bindgen_anon_3.ipv4_src = u32::from_ne_bytes(from.address);

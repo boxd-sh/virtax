@@ -135,6 +135,10 @@ impl Drop for Pins {
     }
 }
 
+/// Where `__sk_buff`'s gso_segs and gso_size fall in [`SkBuff::after_cb`].
+const GSO_SEGS: usize = 24;
+const GSO_SIZE: usize = 27;
+
 #[repr(C)]
 #[derive(Default)]
 struct SkBuff {
@@ -265,6 +269,24 @@ impl Kernel {
         self.run(Program::BackOut, packet, &context)
     }
 
+    /// As [`Kernel::back_out`], for a packet the kernel coalesced from
+    /// `segments` segments of `size` bytes each, as GRO does on the node.
+    fn back_out_coalesced(
+        &mut self,
+        packet: &[u8],
+        wrapper: Address,
+        wrapping: u32,
+        segments: u32,
+        size: u32,
+    ) -> Run {
+        let mut context = SkBuff::default();
+        context.cb[0] = u32::from_be_bytes(wrapper);
+        context.cb[1] = wrapping;
+        context.after_cb[GSO_SEGS] = segments;
+        context.after_cb[GSO_SIZE] = size;
+        self.run(Program::BackOut, packet, &context)
+    }
+
     fn run(&mut self, program: Program, packet: &[u8], context: &SkBuff) -> Run {
         self.array(names::TRACE)
             .set(0, &UNTOUCHED, 0)
@@ -372,7 +394,10 @@ struct Ends {
 }
 
 fn packet(transport: Transport, ends: &Ends) -> Vec<u8> {
-    let payload = b"hello, machine";
+    packet_carrying(transport, ends, b"hello, machine")
+}
+
+fn packet_carrying(transport: Transport, ends: &Ends, payload: &[u8]) -> Vec<u8> {
     let (source, source_port) = ends.source;
     let (destination, destination_port) = ends.destination;
     let mut segment = Vec::new();
@@ -629,6 +654,44 @@ fn a_machines_answer_leaves_under_the_public_port() {
     )));
     let run = kernel.back_out(&answer(MACHINE), WORKER, wrapped::PUBLIC);
     assert_left(&run, GUARDED_PORT, (CALLER, CALLER_PORT));
+}
+
+/// A machine's answer the node's kernel coalesced from two full segments,
+/// longer than the card carries as one, leaves all the same: the card is
+/// asked whether each segment fits, not the whole.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_machines_answer_coalesced_from_full_segments_leaves_under_the_public_port() {
+    outside_network();
+    let mut kernel = Kernel::new();
+    assert_wrapped_to_the_worker(&kernel.at_the_edge(&inward(
+        Transport::Tcp,
+        CALLER,
+        GUARDED_PORT,
+    )));
+    let segment: usize = 1398;
+    let coalesced = packet_carrying(
+        Transport::Tcp,
+        &Ends {
+            source: (MACHINE, MACHINE_PORT),
+            destination: (CALLER, CALLER_PORT),
+        },
+        &vec![0x5a; 2 * segment],
+    );
+    assert!(coalesced.len() > 1514, "longer than the card's frames");
+    let run = kernel.back_out_coalesced(
+        &coalesced,
+        WORKER,
+        wrapped::PUBLIC,
+        2,
+        u32::try_from(segment).expect("a segment size"),
+    );
+    assert_eq!(
+        run.action, REDIRECTED,
+        "the coalesced answer is sent on, not dropped: {:?}",
+        run.trace.reason
+    );
+    assert_eq!(run.trace.ifindex, CARD);
 }
 
 #[test]
