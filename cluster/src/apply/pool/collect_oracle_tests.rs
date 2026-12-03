@@ -438,9 +438,18 @@ fn state(dice: &mut Dice) -> proto::State {
         }
     }
     for _ in 0..dice.roll(3) {
+        let digest = dice.of(&DIGESTS);
+        if state.images.iter().any(|image| image.digest == digest) {
+            continue;
+        }
+        let layers: &[&str] = match digest.get(7..8) {
+            Some("0") => &[DISKS[4], DISKS[6]],
+            Some("1") => &[DISKS[5]],
+            _ => &DISKS[..4],
+        };
         state.images.push(proto::ImageLayer {
-            digest: String::from(dice.of(&DIGESTS)),
-            layer: String::from(dice.of(&DISKS)),
+            digest: String::from(digest),
+            layer: String::from(dice.of(layers)),
             made: dice.chance(50),
             maker: match dice.chance(30) {
                 true => String::from("w1"),
@@ -449,7 +458,7 @@ fn state(dice: &mut Dice) -> proto::State {
             ..Default::default()
         });
     }
-    state.image_names = dice.roll(5);
+    state.image_names = 100 + dice.roll(5);
     for _ in 0..dice.roll(3) {
         state.taken.push(proto::PointTaken {
             point: String::from(dice.of(&POINTS)),
@@ -522,7 +531,7 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
         let mut old = start.clone();
         settled_before(&mut old);
         let mut new = start.clone();
-        crate::apply::settle(&mut new);
+        crate::apply::settle(&mut new, &crate::apply::Collecting::Whole);
         assert!(old == new, "{start:?}\nold {old:?}\nnew {new:?}");
         changed += usize::from(old != start);
         copies += usize::from(old.disks != start.disks);
@@ -536,4 +545,186 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
         renamed > 100,
         "only {renamed} states had a stuck image's volumes renamed"
     );
+}
+
+fn report(reported: proto::reported::Reported) -> proto::Reported {
+    proto::Reported {
+        reported: Some(reported),
+        ..Default::default()
+    }
+}
+
+/// A report of a kind whose collection is scoped or skipped.
+fn scoped_report(
+    dice: &mut Dice,
+    held: &[(String, Option<proto::StoredLayerName>, u64)],
+) -> (&'static str, proto::Reported) {
+    use proto::reported::Reported as R;
+    let place = |dice: &mut Dice| proto::Segment {
+        on: String::from("pool"),
+        at: dice.roll(45),
+        r#use: None,
+    };
+    match dice.roll(7) {
+        0 => (
+            "granted",
+            report(R::Granted(proto::reported::Granted {
+                granted: Some(place(dice)),
+                to: layer(dice),
+                by: String::from(dice.of(&NODES)),
+                also: (0..dice.roll(2)).map(|_| place(dice)).collect(),
+            })),
+        ),
+        1 => {
+            let (node, layer, at) = match held.is_empty() || dice.chance(20) {
+                true => (String::from(dice.of(&NODES)), layer(dice), dice.roll(45)),
+                false => held[usize::try_from(dice.roll(held.len() as u64)).unwrap()].clone(),
+            };
+            (
+                "given back",
+                report(R::GivenBack(proto::reported::GivenBack {
+                    layer,
+                    segments: vec![proto::SegmentAt {
+                        on: String::from("pool"),
+                        at,
+                    }],
+                    node,
+                })),
+            )
+        }
+        2 => (
+            "here",
+            report(R::Here(proto::reported::Here {
+                here: String::from(dice.of(&MEMORY)),
+                on: String::from(dice.of(&NODES)),
+            })),
+        ),
+        3 => (
+            "gone",
+            report(R::Gone(proto::reported::Gone {
+                gone: String::from(dice.of(&MEMORY)),
+                on: String::from(dice.of(&NODES)),
+            })),
+        ),
+        4 => (
+            "waiting",
+            report(R::Waiting(proto::reported::Waiting {
+                machine: String::from("x0"),
+                why: Some(String::from("why")),
+            })),
+        ),
+        5 => (
+            "disk waiting",
+            report(R::DiskWaiting(proto::reported::DiskWaiting {
+                disk: String::from(dice.of(&VOLUMES)),
+                why: Some(String::from("why")),
+            })),
+        ),
+        _ => (
+            "dropped",
+            report(R::Dropped(proto::reported::Dropped {
+                node: String::from(dice.of(&NODES)),
+                volumes: vec![String::from(dice.of(&VOLUMES))],
+            })),
+        ),
+    }
+}
+
+fn scoped_change(dice: &mut Dice, state: &proto::State) -> (&'static str, proto::Change) {
+    let held: Vec<(String, Option<proto::StoredLayerName>, u64)> = state
+        .segments
+        .iter()
+        .filter_map(|segment| match &segment.r#use {
+            Some(Use::Held(held)) => Some((held.by.clone(), held.layer.clone(), segment.at)),
+            _ => None,
+        })
+        .collect();
+    use crate::proto::change::Change as C;
+    let (kind, change) = match dice.roll(10) {
+        0 => ("leader elected", C::LeaderElected(Default::default())),
+        1 => (
+            "reported many",
+            C::ReportedMany(proto::ReportedMany {
+                reports: (0..1 + dice.roll(4))
+                    .map(|_| scoped_report(dice, &held).1)
+                    .collect(),
+            }),
+        ),
+        _ => {
+            let (kind, reported) = scoped_report(dice, &held);
+            (kind, C::Reported(reported))
+        }
+    };
+    (
+        kind,
+        proto::Change {
+            change: Some(change),
+        },
+    )
+}
+
+#[test]
+fn a_scoped_or_skipped_collection_leaves_every_state_as_the_whole_one() {
+    let mut dice = Dice(13);
+    let mut changed: std::collections::BTreeMap<&str, usize> = Default::default();
+    let mut skipped = 0;
+    let mut due = 0;
+    for _ in 0..60_000 {
+        let mut start = state(&mut dice);
+        crate::apply::settle(&mut start, &crate::apply::Collecting::Whole);
+        let (kind, change) = scoped_change(&mut dice, &start);
+        let collecting = crate::apply::collecting(change.change.as_ref().unwrap());
+        let mut scoped = start.clone();
+        let told = crate::apply::apply(&mut scoped, change.clone());
+        let mut whole = start.clone();
+        let reference = crate::apply::apply_collecting_whole(&mut whole, change);
+        assert_eq!(format!("{told:?}"), format!("{reference:?}"), "{kind}");
+        assert!(
+            scoped == whole,
+            "{kind}: {collecting:?} differs in {:?}\nstart {start:?}\nscoped {scoped:?}\nwhole {whole:?}",
+            differing(&scoped, &whole)
+        );
+        if whole != start {
+            *changed.entry(kind).or_default() += 1;
+        }
+        if collecting.due(&scoped) {
+            due += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+    for kind in ["granted", "given back", "here", "gone", "reported many"] {
+        let count = changed.get(kind).copied().unwrap_or(0);
+        assert!(count > 200, "only {count} states were changed by {kind}");
+    }
+    assert!(
+        skipped > 10_000 && due > 1_000,
+        "skipped {skipped}, due {due}"
+    );
+}
+
+fn differing(a: &proto::State, b: &proto::State) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    macro_rules! field {
+        ($($name:ident),*) => { $( if a.$name != b.$name { out.push(stringify!($name)); } )* };
+    }
+    field!(
+        members,
+        machines,
+        disks,
+        points,
+        volumes,
+        segments,
+        layers,
+        taken,
+        regions,
+        images,
+        making,
+        carried,
+        point_on,
+        image_names,
+        asked_on,
+        called_off
+    );
+    out
 }

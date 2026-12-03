@@ -26,7 +26,7 @@ pub fn point_known(state: &proto::State, point: &str) -> bool {
         || state.carried.values().any(|hidden| hidden == point)
 }
 
-fn referenced(state: &proto::State, layer: &proto::StoredLayerName) -> bool {
+pub(super) fn referenced(state: &proto::State, layer: &proto::StoredLayerName) -> bool {
     match layer.name.as_ref() {
         Some(Name::Disk(name)) => {
             state

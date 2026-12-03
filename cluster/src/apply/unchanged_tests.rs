@@ -18,12 +18,7 @@ fn ok(outcome: Outcome) {
 }
 
 fn settled(mut state: proto::State) -> proto::State {
-    ok(apply(
-        &mut state,
-        change(Change::LeaderElected(proto::LeaderElected {
-            node: String::from("ctl-0"),
-        })),
-    ));
+    super::settle(&mut state, &super::Collecting::Whole);
     state
 }
 

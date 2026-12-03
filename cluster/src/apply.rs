@@ -372,16 +372,228 @@ fn inherited(
 type Applied = Result<Answer, Refusal>;
 
 pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
+    let collecting = change.change.as_ref().map_or(Collecting::Whole, collecting);
     let applied = match change.change {
         Some(change) => applied(state, change),
         None => Err(malformed("the change is empty")),
     };
     match applied {
         Ok(answer) => {
-            settle(state);
+            settle(state, &collecting);
             Outcome::Done(answer)
         }
         Err(refusal) => Outcome::Refused(refusal),
+    }
+}
+
+/// `apply` with the whole collection after it whatever the change: the
+/// reference the scoped collection is compared with.
+#[cfg(test)]
+fn apply_collecting_whole(state: &mut proto::State, change: proto::Change) -> Outcome {
+    let applied = match change.change {
+        Some(change) => applied(state, change),
+        None => Err(malformed("the change is empty")),
+    };
+    match applied {
+        Ok(answer) => {
+            settle(state, &Collecting::Whole);
+            Outcome::Done(answer)
+        }
+        Err(refusal) => Outcome::Refused(refusal),
+    }
+}
+
+/// What of the pool's collection a change can have made due, judged on the
+/// state the change leaves after a state that was collected whole.
+#[derive(Debug, Clone, PartialEq)]
+enum Collecting {
+    /// Anything: the whole collection runs.
+    Whole,
+    /// Only what one of these layers would give back once nothing refers to
+    /// it: the whole collection runs when one of them is referred to by
+    /// nothing or is an image's layer, else nothing is due.
+    Layers(Vec<proto::StoredLayerName>),
+    /// Nothing the collection reads was changed.
+    Nothing,
+}
+
+impl Collecting {
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Whole, _) | (_, Self::Whole) => Self::Whole,
+            (Self::Layers(mut these), Self::Layers(those)) => {
+                these.extend(those);
+                Self::Layers(these)
+            }
+            (Self::Layers(these), Self::Nothing) | (Self::Nothing, Self::Layers(these)) => {
+                Self::Layers(these)
+            }
+            (Self::Nothing, Self::Nothing) => Self::Nothing,
+        }
+    }
+
+    fn due(&self, state: &proto::State) -> bool {
+        match self {
+            Self::Whole => true,
+            Self::Nothing => false,
+            Self::Layers(layers) => layers.iter().any(|layer| {
+                !pool::referenced(state, layer)
+                    || state
+                        .images
+                        .iter()
+                        .any(|image| disk_layer(&image.layer) == *layer)
+            }),
+        }
+    }
+}
+
+fn collecting(change: &Change) -> Collecting {
+    match change {
+        Change::Reported(reported) => reported_collecting(reported),
+        Change::ReportedMany(many) => many
+            .reports
+            .iter()
+            .map(reported_collecting)
+            .fold(Collecting::Nothing, Collecting::and),
+        Change::LeaderElected(_)
+        | Change::Built(_)
+        | Change::NodeHeld(_)
+        | Change::CreateCredential(_)
+        | Change::UpdateCredential(_)
+        | Change::RemoveCredential(_)
+        | Change::AcmeAccount(_)
+        | Change::CertificateIssued(_)
+        | Change::CertificateFailed(_)
+        | Change::CertificateOrdered(_)
+        | Change::IssueCertificate(_)
+        | Change::RenewCertificate(_)
+        | Change::RemoveCertificate(_)
+        | Change::UpdateCertificate(_)
+        | Change::GivenCertificate(_)
+        | Change::Prove(_)
+        | Change::Proved(_)
+        | Change::CertifyHost(_)
+        | Change::CreateKey(_)
+        | Change::UpdateKey(_)
+        | Change::RevokeKey(_)
+        | Change::StartSession(_)
+        | Change::SignOut(_)
+        | Change::BeginSignIn(_)
+        | Change::TakeSignIn(_)
+        | Change::Pair(_)
+        | Change::ApprovePairing(_)
+        | Change::TakePairing(_)
+        | Change::CreateStore(_)
+        | Change::UpdateStore(_)
+        | Change::RemoveStore(_)
+        | Change::SetSecret(_)
+        | Change::SetAllSecrets(_)
+        | Change::RemoveSecret(_)
+        | Change::AllocatePort(_)
+        | Change::UpdatePort(_)
+        | Change::PointPort(_)
+        | Change::AllowPort(_)
+        | Change::ReleasePort(_)
+        | Change::CreateGateway(_)
+        | Change::UpdateGateway(_)
+        | Change::PointGateway(_)
+        | Change::AllowGateway(_)
+        | Change::RemoveGateway(_)
+        | Change::AuthorizeSshKey(_)
+        | Change::RevokeSshKey(_)
+        | Change::CreateHost(_)
+        | Change::UpdateHost(_)
+        | Change::PointHost(_)
+        | Change::AllowHost(_)
+        | Change::ProxyHost(_)
+        | Change::RemoveHost(_)
+        | Change::HostResolved(_)
+        | Change::CreateZone(_)
+        | Change::UpdateZone(_)
+        | Change::RemoveZone(_)
+        | Change::SetRecord(_)
+        | Change::UnsetRecord(_)
+        | Change::ZoneDelegated(_)
+        | Change::SetOwnNames(_)
+        | Change::PlugDevice(_)
+        | Change::UnplugDevice(_) => Collecting::Nothing,
+        Change::HoldAddresses(_)
+        | Change::Capacity(_)
+        | Change::Join(_)
+        | Change::Drain(_)
+        | Change::Undrain(_)
+        | Change::Exclude(_)
+        | Change::Include(_)
+        | Change::Leave(_)
+        | Change::Health(_)
+        | Change::CreateNetwork(_)
+        | Change::UpdateNetwork(_)
+        | Change::RemoveNetwork(_)
+        | Change::CreateDisk(_)
+        | Change::DiskFromImage(_)
+        | Change::DiskFromUrl(_)
+        | Change::CopyDisk(_)
+        | Change::GrowDisk(_)
+        | Change::UpdateDisk(_)
+        | Change::RemoveDisk(_)
+        | Change::CreateMachine(_)
+        | Change::UpdateMachine(_)
+        | Change::RemoveMachine(_)
+        | Change::StartMachine(_)
+        | Change::StopMachine(_)
+        | Change::PauseMachine(_)
+        | Change::ResumeMachine(_)
+        | Change::HibernateMachine(_)
+        | Change::WakeMachine(_)
+        | Change::WakeForHost(_)
+        | Change::CaptureMachine(_)
+        | Change::MoveMachine(_)
+        | Change::ResizeMachine(_)
+        | Change::Switch(_)
+        | Change::UpdatePoint(_)
+        | Change::RemovePoint(_)
+        | Change::SetEgress(_)
+        | Change::SetEnvironment(_)
+        | Change::SetNames(_)
+        | Change::SetServices(_) => Collecting::Whole,
+    }
+}
+
+fn reported_collecting(reported: &proto::Reported) -> Collecting {
+    match &reported.reported {
+        Some(Reported::Granted(granted)) => granted
+            .to
+            .clone()
+            .map_or(Collecting::Whole, |layer| Collecting::Layers(vec![layer])),
+        Some(Reported::GivenBack(given)) => given
+            .layer
+            .clone()
+            .map_or(Collecting::Whole, |layer| Collecting::Layers(vec![layer])),
+        Some(Reported::Here(here)) => Collecting::Layers(vec![memory_layer(&here.here)]),
+        Some(Reported::Gone(gone)) => Collecting::Layers(vec![memory_layer(&gone.gone)]),
+        Some(Reported::Waiting(_) | Reported::DiskWaiting(_) | Reported::Dropped(_)) => {
+            Collecting::Nothing
+        }
+        Some(
+            Reported::Transition(_)
+            | Reported::Whole(_)
+            | Reported::Frozen(_)
+            | Reported::Kept(_)
+            | Reported::Ready(_)
+            | Reported::Failed(_)
+            | Reported::Taken(_)
+            | Reported::Regions(_)
+            | Reported::Ended(_)
+            | Reported::Resolved(_)
+            | Reported::Unreadable(_)
+            | Reported::Moved(_)
+            | Reported::Stayed(_)
+            | Reported::Empty(_)
+            | Reported::RoomWanted(_)
+            | Reported::RoomGiven(_)
+            | Reported::Local(_),
+        )
+        | None => Collecting::Whole,
     }
 }
 
@@ -402,10 +614,34 @@ const SETTLE: [(&str, Pass); 10] = [
     ("pool", pool::collect),
 ];
 
-fn settle(state: &mut proto::State) {
-    for (_, pass) in SETTLE {
+fn settle(state: &mut proto::State, collecting: &Collecting) {
+    for (name, pass) in SETTLE {
+        if name == "pool" && !collecting.due(state) {
+            check_collected(state, collecting);
+            continue;
+        }
         pass(state);
     }
+}
+
+/// Whether every collection that is skipped is checked against the whole
+/// one: in a debug build with VIRTAX_CHECK_COLLECT set, for whole suites.
+fn checking_collect() -> bool {
+    static CHECKING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(debug_assertions)
+        && *CHECKING.get_or_init(|| std::env::var_os("VIRTAX_CHECK_COLLECT").is_some())
+}
+
+fn check_collected(state: &proto::State, collecting: &Collecting) {
+    if !checking_collect() {
+        return;
+    }
+    let mut whole = state.clone();
+    pool::collect(&mut whole);
+    assert!(
+        whole == *state,
+        "the collection skipped after a change ({collecting:?}) was due"
+    );
 }
 
 fn tell_stranded(state: &mut proto::State) {

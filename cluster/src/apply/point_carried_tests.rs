@@ -305,10 +305,7 @@ fn a_machine_waiting_to_start_from_a_point_that_is_gone_rests_stopped_and_says_w
     state.carried.clear();
     state.taken.retain(|taken| taken.point != "m1.h1");
     state.machines.retain(|machine| machine.id != "m1");
-    done::<proto::Noted>(apply(
-        &mut state,
-        change(Change::LeaderElected(proto::LeaderElected::default())),
-    ));
+    settle(&mut state, &Collecting::Whole);
     let resting = m2(&state);
     assert_eq!(resting.wanted(), Phase::Stopped);
     assert_eq!(resting.on, None);

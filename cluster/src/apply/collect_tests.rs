@@ -40,10 +40,7 @@ fn image(digest: &str, layer: &str, made: bool) -> proto::ImageLayer {
 }
 
 fn collected(mut state: proto::State) -> proto::State {
-    let noop = proto::Change {
-        change: Some(Change::LeaderElected(Default::default())),
-    };
-    assert!(matches!(apply(&mut state, noop), Outcome::Done(_)));
+    settle(&mut state, &Collecting::Whole);
     state
 }
 
