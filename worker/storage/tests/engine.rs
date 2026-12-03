@@ -3250,6 +3250,9 @@ mod grouped;
 #[path = "engine/starved.rs"]
 mod starved;
 
+#[path = "engine/shared_layer.rs"]
+mod shared_layer;
+
 struct LosingGivenBack {
     inner: Arc<View>,
     losing: Arc<AtomicBool>,
