@@ -26,6 +26,11 @@ mod alter;
 /// A worker's peers as the tests serve them: what `Peers` answers, and a
 /// round of pages taken and counted, since the worker a machine moves to is
 /// not the one under test.
+/// The machines whose run worker-1 holds until the test lets it go: said
+/// when worker-1 is told to run the machine, and the test's release.
+static RUN_HELD: Mutex<BTreeMap<String, (CancellationToken, CancellationToken)>> =
+    Mutex::new(BTreeMap::new());
+
 struct TakesPages(
     crate::peers::Peers,
     Arc<Mutex<Vec<crate::proto::PageChunk>>>,
@@ -108,8 +113,14 @@ impl crate::proto::workers_server::Workers for TakesPages {
         &self,
         request: Request<crate::proto::RunRequest>,
     ) -> Result<Response<crate::proto::RunAnswer>, Status> {
+        let machine = request.into_inner().machine;
+        let held = RUN_HELD.lock().unwrap().get(&machine).cloned();
+        if let Some((told, released)) = held {
+            told.cancel();
+            released.cancelled().await;
+        }
         Ok(Response::new(crate::proto::RunAnswer {
-            machine: request.into_inner().machine,
+            machine,
             ran_us: 1,
         }))
     }
@@ -141,6 +152,7 @@ mod services;
 mod signed;
 mod stocking;
 mod stood_in;
+mod stopping;
 mod straight;
 mod way;
 
@@ -549,6 +561,11 @@ struct StartsOf {
     /// built otherwise.
     unfit: std::sync::atomic::AtomicBool,
     gate: overtaken::Gate,
+    /// How many of the next calls asking a vmm that holds a machine what it
+    /// holds fail as a broken channel would, while the vmm lives on.
+    holding_fails: std::sync::atomic::AtomicUsize,
+    /// How many times any vmm was asked what it holds.
+    holdings: std::sync::atomic::AtomicUsize,
 }
 
 type Starts = Arc<StartsOf>;
@@ -613,6 +630,22 @@ impl Vmm for FakeVmm {
         _: Request<vmm::HoldingRequest>,
     ) -> Result<Response<vmm::HoldingAnswer>, Status> {
         self.6.gate.pass(overtaken::Step::Holding).await;
+        self.6
+            .holdings
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.0.lock().unwrap().holding.is_some()
+            && self
+                .6
+                .holding_fails
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok()
+        {
+            return Err(Status::unavailable("transport error"));
+        }
         let holding = match self.busy() {
             Ok(busy) => vmm::holding_answer::Holding::Busy(busy.into_inner()),
             Err(_) => vmm::holding_answer::Holding::Spare(vmm::Spare {}),
@@ -2685,11 +2718,18 @@ fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
         &id("moved"),
         Phase::Running
     ));
-    assert!(runs_elsewhere_by_mistake(
-        &state,
-        &id("moved"),
-        Phase::Paused
-    ));
+    assert!(
+        !runs_elsewhere_by_mistake(&state, &id("moved"), Phase::Paused),
+        "a machine found paused that the state has on another worker is the still copy of a move, not a mistake"
+    );
+    assert_eq!(
+        moved_away(&state, &id("moved"), &NodeName::from("worker-0")),
+        Some(NodeName::from("worker-1"))
+    );
+    assert_eq!(
+        moved_away(&state, &id("stopping"), &NodeName::from("worker-0")),
+        None
+    );
     assert!(!runs_elsewhere_by_mistake(
         &state,
         &id("moved"),
@@ -4799,6 +4839,7 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
         stopping: CancellationToken::new(),
         at: 0,
         triggered: None,
+        still: None,
     };
     hand.bring(None, std::slice::from_ref(&layer))
         .await

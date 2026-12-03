@@ -12,6 +12,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// knows, a spare one and one built ahead are not asked; one that holds
     /// another machine is left as it is.
     pub(super) async fn end_forgotten(&self, id: &MachineId) -> usize {
+        if self.gate.closed() {
+            return 0;
+        }
         let mut known: BTreeSet<PathBuf> = self
             .parts
             .sockets

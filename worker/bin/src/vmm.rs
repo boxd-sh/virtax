@@ -169,6 +169,19 @@ impl Processes for Program {
     }
 }
 
+/// Whether something listens on a vmm's socket: false only when the socket is
+/// not there or its connection is refused, as when the process it belonged
+/// to is gone. A vmm that is slow, busy or answers with an error listens.
+pub fn listened(socket: &Path) -> bool {
+    match std::os::unix::net::UnixStream::connect(socket) {
+        Ok(_) => true,
+        Err(error) => !matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+        ),
+    }
+}
+
 pub async fn connect(socket: &Path) -> anyhow::Result<Orders> {
     let started = Instant::now();
     while !socket.exists() {

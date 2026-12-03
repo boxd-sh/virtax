@@ -14,10 +14,10 @@ pub(super) enum Step {
 /// the worker gave up the call before it was let go.
 #[derive(Default)]
 pub(super) struct Gate {
-    at: Mutex<Option<Step>>,
-    reached: CancellationToken,
-    left: CancellationToken,
-    released: CancellationToken,
+    pub(super) at: Mutex<Option<Step>>,
+    pub(super) reached: CancellationToken,
+    pub(super) left: CancellationToken,
+    pub(super) released: CancellationToken,
 }
 
 impl Gate {
