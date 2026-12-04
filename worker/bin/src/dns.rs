@@ -1,8 +1,10 @@
+mod kept;
+
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use hickory_proto::op::{Edns, Header, Message, MessageType, Metadata, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::A;
@@ -10,7 +12,7 @@ use hickory_proto::rr::{DNSClass, LowerName, Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::BinDecodable;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Semaphore, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use virtax_cluster::proto as cluster;
 use virtax_machine::proto as model;
@@ -227,12 +229,17 @@ async fn forward(
     transport: Transport,
 ) -> Option<Vec<u8>> {
     let id = question.get(..2)?;
+    let mut refused = None;
     for server in upstream {
         let asked = match transport {
             Transport::Udp => tokio::time::timeout(UPSTREAM, over_udp(question, id, *server)).await,
             Transport::Tcp => tokio::time::timeout(UPSTREAM, over_tcp(question, id, *server)).await,
         };
         match asked {
+            Ok(Ok(answer)) if failed_there(&answer) => {
+                tracing::debug!(%server, "a name server failed or refused the name; the next is asked");
+                refused = Some(answer);
+            }
             Ok(Ok(answer)) => return Some(answer),
             Ok(Err(error)) => {
                 tracing::debug!(%server, error = %error, "a name server did not answer")
@@ -240,7 +247,119 @@ async fn forward(
             Err(_) => tracing::debug!(%server, "a name server did not answer in time"),
         }
     }
-    unanswered(question)
+    refused.or_else(|| unanswered(question))
+}
+
+/// Whether a name server's answer says it failed the name (SERVFAIL) or
+/// refused it (REFUSED), so that another may still answer it.
+fn failed_there(answer: &[u8]) -> bool {
+    Header::from_bytes(answer).is_ok_and(|header| {
+        matches!(
+            header.metadata.response_code,
+            ResponseCode::ServFail | ResponseCode::Refused
+        )
+    })
+}
+
+/// The name servers of the configuration, with the outside answers kept for
+/// as long as their TTL allows, and the questions waiting on one asked of a
+/// name server already: the same question asked again meanwhile waits for
+/// that answer and is not asked again.
+pub struct Outside {
+    servers: Arc<[SocketAddr]>,
+    kept: Mutex<kept::Kept>,
+    waiting: Mutex<HashMap<kept::Key, Vec<oneshot::Sender<Vec<u8>>>>>,
+}
+
+/// Lets go of a question's place among those waiting on a name server when
+/// its asking ends, however it ends: whoever waits on it then hears nothing
+/// and asks again.
+struct Asking<'a> {
+    waiting: &'a Mutex<HashMap<kept::Key, Vec<oneshot::Sender<Vec<u8>>>>>,
+    key: kept::Key,
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        lock(self.waiting).remove(&self.key);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Outside {
+    pub fn new(servers: Vec<SocketAddr>) -> Self {
+        Self {
+            servers: servers.into(),
+            kept: Mutex::default(),
+            waiting: Mutex::default(),
+        }
+    }
+
+    /// Answers `question`, a name no network of the asker has: from an
+    /// answer kept while it may be, else from the name servers. Over UDP the
+    /// answer is kept, and a question asked again before it comes waits for
+    /// it; over TCP, whose answers may be larger than UDP carries, only an
+    /// answer kept is used.
+    async fn answer(&self, question: &[u8], transport: Transport) -> Option<Vec<u8>> {
+        let asked = Message::from_vec(question).ok();
+        let key = asked.as_ref().and_then(kept::Key::of);
+        let (Some(asked), Some(key)) = (asked, key) else {
+            return forward(question, &self.servers, transport).await;
+        };
+        let limit = match transport {
+            Transport::Tcp => LARGEST,
+            Transport::Udp => usize::from(
+                asked
+                    .edns
+                    .as_ref()
+                    .map_or(PLAIN_UDP, |edns| edns.max_payload().max(PLAIN_UDP)),
+            ),
+        };
+        if let Some(reply) = lock(&self.kept).answer(&key, &asked, limit, Instant::now()) {
+            return Some(reply);
+        }
+        if transport == Transport::Tcp {
+            return forward(question, &self.servers, transport).await;
+        }
+        let waited = {
+            let mut waiting = lock(&self.waiting);
+            match waiting.get_mut(&key) {
+                Some(others) => {
+                    let (told, told_here) = oneshot::channel();
+                    others.push(told);
+                    Some(told_here)
+                }
+                None => {
+                    waiting.insert(key.clone(), Vec::new());
+                    None
+                }
+            }
+        };
+        if let Some(told) = waited {
+            let answer = told.await.ok()?;
+            return match kept::answered(&answer, &asked, Duration::ZERO) {
+                Some(reply) if reply.len() <= limit => Some(reply),
+                _ => forward(question, &self.servers, transport).await,
+            };
+        }
+        let asking = Asking {
+            waiting: &self.waiting,
+            key: key.clone(),
+        };
+        let answer = forward(question, &self.servers, transport).await?;
+        lock(&self.kept).keep(key, &answer, Instant::now());
+        let others = lock(&self.waiting).remove(&asking.key).unwrap_or_default();
+        drop(asking);
+        for other in others {
+            let _ = other.send(answer.clone());
+        }
+        Some(answer)
+    }
 }
 
 async fn over_udp(question: &[u8], id: &[u8], server: SocketAddr) -> io::Result<Vec<u8>> {
@@ -287,15 +406,15 @@ pub async fn serve<C: Cluster>(
     };
     let current = follow(cluster, stop.clone());
     tracing::info!(%at, ?upstream, "answering names for the machines");
-    let upstream: Arc<[SocketAddr]> = upstream.into();
+    let outside = Arc::new(Outside::new(upstream));
     tokio::join!(
         datagrams(
             Arc::new(udp),
             current.clone(),
-            upstream.clone(),
+            outside.clone(),
             stop.clone()
         ),
-        streams(tcp, current, upstream, stop),
+        streams(tcp, current, outside, stop),
     );
 }
 
@@ -345,7 +464,7 @@ fn follow<C: Cluster>(cluster: Arc<C>, stop: CancellationToken) -> Current {
 async fn datagrams(
     socket: Arc<UdpSocket>,
     current: Current,
-    upstream: Arc<[SocketAddr]>,
+    outside: Arc<Outside>,
     stop: CancellationToken,
 ) {
     let room = Arc::new(Semaphore::new(FORWARDED));
@@ -375,10 +494,10 @@ async fn datagrams(
                     tracing::debug!(%from, "too many questions for names waiting; dropping one");
                     continue;
                 };
-                let (socket, upstream, question) =
-                    (socket.clone(), upstream.clone(), question.to_vec());
+                let (socket, outside, question) =
+                    (socket.clone(), outside.clone(), question.to_vec());
                 tokio::spawn(async move {
-                    if let Some(reply) = forward(&question, &upstream, Transport::Udp).await {
+                    if let Some(reply) = outside.answer(&question, Transport::Udp).await {
                         send(&socket, &reply, from).await;
                     }
                     drop(place);
@@ -397,7 +516,7 @@ async fn send(socket: &UdpSocket, reply: &[u8], to: SocketAddr) {
 async fn streams(
     listener: TcpListener,
     current: Current,
-    upstream: Arc<[SocketAddr]>,
+    outside: Arc<Outside>,
     stop: CancellationToken,
 ) {
     let room = Arc::new(Semaphore::new(CONVERSATIONS));
@@ -420,11 +539,11 @@ async fn streams(
             tracing::debug!(%from, "too many connections for names; closing a new one");
             continue;
         };
-        let (current, upstream, stop) = (current.clone(), upstream.clone(), stop.clone());
+        let (current, outside, stop) = (current.clone(), outside.clone(), stop.clone());
         tokio::spawn(async move {
             tokio::select! {
                 () = stop.cancelled() => {}
-                () = conversation(stream, *asker.ip(), current, upstream) => {}
+                () = conversation(stream, *asker.ip(), current, outside) => {}
             }
             drop(place);
         });
@@ -435,7 +554,7 @@ async fn conversation(
     mut stream: TcpStream,
     asker: Ipv4Addr,
     current: Current,
-    upstream: Arc<[SocketAddr]>,
+    outside: Arc<Outside>,
 ) {
     loop {
         let Ok(Ok(length)) = tokio::time::timeout(TCP_IDLE, stream.read_u16()).await else {
@@ -450,7 +569,7 @@ async fn conversation(
         let reply = match reply {
             Reply::Answer(reply) => reply,
             Reply::Silence => continue,
-            Reply::Forward => match forward(&question, &upstream, Transport::Tcp).await {
+            Reply::Forward => match outside.answer(&question, Transport::Tcp).await {
                 Some(reply) => reply,
                 None => continue,
             },
@@ -813,7 +932,7 @@ mod tests {
         let answering = tokio::spawn(datagrams(
             socket,
             current,
-            Arc::from([upstream]),
+            Arc::new(Outside::new(vec![upstream])),
             stop.clone(),
         ));
         let machine = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -832,5 +951,188 @@ mod tests {
         stop.cancel();
         answering.await.unwrap();
         serving.abort();
+    }
+
+    /// A name server that answers every question for a name with one
+    /// address, kept for `ttl` seconds, and counts the questions it is asked;
+    /// the address it answers with can be changed.
+    async fn counting_upstream(
+        ttl: u32,
+        address: Arc<Mutex<Ipv4Addr>>,
+    ) -> (
+        SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = socket.local_addr().unwrap();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&asked);
+        let serving = tokio::spawn(async move {
+            let mut buffer = vec![0; LARGEST];
+            loop {
+                let (length, from) = socket.recv_from(&mut buffer).await.unwrap();
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let question = Message::from_vec(&buffer[..length]).unwrap();
+                let mut answer = Message::response(question.metadata.id, OpCode::Query);
+                answer.metadata.recursion_desired = question.metadata.recursion_desired;
+                answer.metadata.recursion_available = true;
+                answer.add_queries(question.queries.iter().cloned());
+                let name = question.queries[0].name().clone();
+                let address = *address.lock().unwrap();
+                answer.add_answer(Record::from_rdata(name, ttl, RData::A(A(address))));
+                socket
+                    .send_to(&answer.to_vec().unwrap(), from)
+                    .await
+                    .unwrap();
+            }
+        });
+        (at, asked, serving)
+    }
+
+    /// A name server that fails every name.
+    async fn failing_upstream() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = socket.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let mut buffer = vec![0; LARGEST];
+            loop {
+                let (length, from) = socket.recv_from(&mut buffer).await.unwrap();
+                let header = Header::from_bytes(&buffer[..length]).unwrap();
+                let Reply::Answer(failed) = error(&header.metadata, ResponseCode::ServFail) else {
+                    continue;
+                };
+                socket.send_to(&failed, from).await.unwrap();
+            }
+        });
+        (at, serving)
+    }
+
+    fn asked_with(id: u16, asked: &str) -> Vec<u8> {
+        let mut message = Message::from_vec(&question(asked, RecordType::A)).unwrap();
+        message.metadata.id = id;
+        message.to_vec().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn twelve_hundred_asks_of_one_name_are_one_question_to_a_name_server_per_ttl() {
+        let address = Arc::new(Mutex::new(Ipv4Addr::new(93, 184, 215, 14)));
+        let (upstream, asked, serving) = counting_upstream(60, Arc::clone(&address)).await;
+        let outside = Arc::new(Outside::new(vec![upstream]));
+        let began = tokio::time::Instant::now();
+        let mut answers = tokio::task::JoinSet::new();
+        for n in 0..1200_u16 {
+            let outside = Arc::clone(&outside);
+            answers.spawn(async move {
+                tokio::time::sleep_until(began + Duration::from_micros(u64::from(n) * 833)).await;
+                let reply = outside
+                    .answer(&asked_with(n, "Example.COM."), Transport::Udp)
+                    .await
+                    .expect("every ask is answered");
+                (n, Message::from_vec(&reply).unwrap())
+            });
+        }
+        while let Some(answered) = answers.join_next().await {
+            let (n, reply) = answered.unwrap();
+            assert_eq!(
+                reply.metadata.id, n,
+                "each answer carries its own question's id"
+            );
+            assert_eq!(
+                reply.queries[0].name().to_ascii(),
+                "Example.COM.",
+                "and its question as written"
+            );
+            assert_eq!(addresses(&reply), vec!["93.184.215.14"]);
+        }
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one question to the name server for 1,200 asks within the answer's TTL"
+        );
+        serving.abort();
+    }
+
+    #[tokio::test]
+    async fn a_changed_record_is_seen_once_the_answer_kept_has_outlived_its_ttl() {
+        let address = Arc::new(Mutex::new(Ipv4Addr::new(10, 0, 0, 1)));
+        let (upstream, asked, serving) = counting_upstream(1, Arc::clone(&address)).await;
+        let outside = Outside::new(vec![upstream]);
+        let ask = || async {
+            let reply = outside
+                .answer(&asked_with(7, "example.com."), Transport::Udp)
+                .await
+                .unwrap();
+            addresses(&Message::from_vec(&reply).unwrap())
+        };
+        assert_eq!(ask().await, vec!["10.0.0.1"]);
+        *address.lock().unwrap() = Ipv4Addr::new(10, 0, 0, 2);
+        assert_eq!(ask().await, vec!["10.0.0.1"], "kept while its TTL lasts");
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(
+            ask().await,
+            vec!["10.0.0.2"],
+            "asked again once its TTL is over"
+        );
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+        serving.abort();
+    }
+
+    #[tokio::test]
+    async fn the_ttl_handed_to_a_machine_counts_down_while_an_answer_is_kept() {
+        let address = Arc::new(Mutex::new(Ipv4Addr::new(10, 0, 0, 1)));
+        let (upstream, _, serving) = counting_upstream(30, address).await;
+        let outside = Outside::new(vec![upstream]);
+        let ttl = |reply: Vec<u8>| Message::from_vec(&reply).unwrap().answers[0].ttl;
+        let first = outside
+            .answer(&asked_with(1, "example.com."), Transport::Udp)
+            .await
+            .unwrap();
+        assert_eq!(ttl(first), 30);
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        let later = outside
+            .answer(&asked_with(2, "example.com."), Transport::Udp)
+            .await
+            .unwrap();
+        assert_eq!(ttl(later), 28, "two seconds kept, two seconds less");
+        serving.abort();
+    }
+
+    #[tokio::test]
+    async fn a_name_server_that_fails_a_name_hands_it_to_the_next_and_a_failure_is_never_kept() {
+        let (failing, failing_serving) = failing_upstream().await;
+        let address = Arc::new(Mutex::new(Ipv4Addr::new(10, 0, 0, 3)));
+        let (good, asked, good_serving) = counting_upstream(60, address).await;
+        let reply = forward(
+            &asked_with(3, "example.com."),
+            &[failing, good],
+            Transport::Udp,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            addresses(&Message::from_vec(&reply).unwrap()),
+            vec!["10.0.0.3"]
+        );
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let outside = Outside::new(vec![failing]);
+        for n in 0..2 {
+            let reply = outside
+                .answer(&asked_with(n, "example.com."), Transport::Udp)
+                .await
+                .unwrap();
+            assert_eq!(
+                Message::from_vec(&reply).unwrap().metadata.response_code,
+                ResponseCode::ServFail,
+                "every name server failed it: the failure is passed on, and asked again each time"
+            );
+        }
+        assert_eq!(
+            outside.kept.lock().unwrap().len(),
+            0,
+            "a failure is never kept"
+        );
+        failing_serving.abort();
+        good_serving.abort();
     }
 }
