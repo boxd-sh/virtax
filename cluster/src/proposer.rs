@@ -281,7 +281,10 @@ impl Proposer {
             let res = raft
                 .client_write(proposal)
                 .await
-                .map(|written| (Position(written.data.at), written.data.outcome))
+                .map(|written| {
+                    tracing::debug!(at = written.data.at, "a change is agreed and answered");
+                    (Position(written.data.at), written.data.outcome)
+                })
                 .map_err(|error| {
                     tracing::warn!(%error, "a change was not agreed");
                     written(&error)

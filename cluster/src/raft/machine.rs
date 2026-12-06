@@ -593,8 +593,10 @@ impl Machine {
     /// readers have. The machine takes no next batch before it returns from
     /// applying this one, and it makes its state ready before then, so a next
     /// batch that arrives meanwhile waits for it: the second apply never
-    /// interleaves with the next batch, and it is never on a change's path
-    /// before the change is answered.
+    /// interleaves with the next batch. It does start only after the tasks
+    /// the answers woke have had their turn: a caller's task woken from the
+    /// machine's own thread runs on that thread, and would otherwise wait
+    /// for the second apply before it saw its answer.
     fn hand_over(&mut self) {
         let batch = std::mem::take(&mut self.unpublished);
         let at = self.kept.applied.as_ref().map_or(0, |id| id.index);
@@ -667,6 +669,11 @@ impl Machine {
         });
         self.brought_up += 1;
         crate::raft::metrics::copy_brought_up();
+        tracing::debug!(
+            at = self.kept.applied.as_ref().map(|id| id.index),
+            from,
+            "a copy of the state is brought up to date"
+        );
         let since = self.compared.map(|compared| compared.elapsed());
         if compares(cfg!(debug_assertions), self.kept_bytes, since) {
             self.compared = Some(Instant::now());
@@ -697,6 +704,10 @@ impl Machine {
         self.kept.state = current.clone();
         self.copied += 1;
         crate::raft::metrics::copy_copied();
+        tracing::debug!(
+            at = self.kept.applied.as_ref().map(|id| id.index),
+            "a copy of the state is made from what readers have"
+        );
     }
 
     fn snapshot(&self) -> SnapshotOf<Types, Vec<u8>> {
@@ -785,6 +796,7 @@ impl RaftStateMachine<Types> for Machine {
         for (responder, applied) in answers {
             responder.send(applied);
         }
+        tokio::task::yield_now().await;
         self.ready();
         if self.since_kept >= self.keep_after_entries || self.kept_when.elapsed() >= KEEP_AFTER {
             self.keep()?;
