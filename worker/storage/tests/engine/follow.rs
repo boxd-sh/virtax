@@ -1586,3 +1586,33 @@ fn probe_held_over_its_bound_writes_nothing_until_resumed() {
         destination.stop();
     }
 }
+
+/// A held takeover whose storage server starts again before the worker lets
+/// the volume go: after a reconnect the worker no longer hears it held, and
+/// orders Drop.
+#[test]
+fn probe_a_held_takeover_dropped_after_a_storage_restart() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    let (source, destination, tail) = let_go_to_worker_1(&place, &mut model);
+    let taken = destination
+        .take_over(&volume, &tail, true)
+        .expect("a take over");
+    assert!(taken.held());
+    source.give_up_volume(&volume).ok();
+    destination.stop();
+    let since = place.record.state.lock().expect("record").told.len();
+    let restarted = place.worker("worker-1");
+    let dropped = restarted.drop_volume(&volume);
+    let told: Vec<String> = place.record.state.lock().expect("record").told[since..]
+        .iter()
+        .map(|(by, told)| format!("{by}: {told:?}").chars().take(70).collect())
+        .collect();
+    eprintln!(
+        "PROBE939c dropped={:?} told={told:?}",
+        dropped.map_err(|e| e.to_string())
+    );
+    restarted.stop();
+    source.stop();
+}
