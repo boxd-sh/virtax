@@ -748,3 +748,55 @@ async fn a_disk_of_a_machine_kept_as_arriving_is_given_up_whatever_the_storage_s
     );
     coming.end().await;
 }
+
+/// A machine stopped while arriving here, with nothing told held of its disk
+/// (as after the storage server started again): which order lets its disk
+/// go, as the worker's own pass decides it.
+#[tokio::test]
+async fn probe_a_disk_of_a_machine_stopped_while_arriving_with_nothing_told_held() {
+    let mut coming = coming_built(Some(built())).await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+            }
+        })
+        .unwrap();
+    coming.sent().await;
+    coming.switched(Phase::Running);
+    let volume = VolumeName::from("m.root");
+    lock(&coming.shared.held)
+        .0
+        .entry(MachineId::from("m"))
+        .or_default()
+        .volumes = vec![volume.clone()];
+    let before = coming.shared.letting_go(&volume);
+    eprintln!("PROBE939d before the stop, letting_go = {before:?}");
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Stopped;
+                m.phase = Phase::Stopped;
+            }
+        })
+        .unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            {
+                let here = coming.here.lock().unwrap();
+                if here.dropped.contains(&String::from("m.root")) {
+                    return "Drop";
+                }
+                if here.disks.contains(&("give up", String::from("m.root"))) {
+                    return "GiveUp";
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    eprintln!("PROBE939d the stopped machine's disk was let go by: {outcome:?}");
+    coming.end().await;
+}
