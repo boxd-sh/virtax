@@ -19,14 +19,26 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         built: Option<&virtax_vmm::AsBuilt>,
     ) -> Option<crate::peers::Shows> {
         built?.assets.as_ref()?;
-        match seen_now(self.running.as_ref()).await {
-            Ok(Some(seen)) => Some(self.shared.showing.show(&seen.assets, seen.file)),
-            Ok(None) => None,
+        let seen = match seen_now(self.running.as_ref()).await {
+            Ok(seen) => seen?,
             Err(error) => {
                 tracing::warn!(%id, "the assets the machine sees are not shown to the worker it moves to: {error:#}");
-                None
+                return None;
             }
+        };
+        let name: virtax_vmm::assets::SeenName = match seen.assets.parse() {
+            Ok(name) => name,
+            Err(error) => {
+                tracing::warn!(%id, "the assets the machine sees are not shown to the worker it moves to: {error}");
+                return None;
+            }
+        };
+        let kept = virtax_vmm::assets::seen::kept(&self.shared.parts.processes.assets(), &name);
+        if seen.file != kept {
+            tracing::info!(%id, assets = %name, file = %seen.file.display(), "the assets the machine sees are not shown to the worker it moves to: its vmm has them from a file other than the one this worker keeps them in");
+            return None;
         }
+        Some(self.shared.showing.show(name.as_str(), kept))
     }
 
     /// As [`Self::as_built`], with the blocks the vmm says it cannot have

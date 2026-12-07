@@ -56,6 +56,10 @@ const FETCHING_AHEAD: Duration = Duration::from_secs(10);
 /// wait for the vmm built ahead once they would end, for the tens of
 /// megabytes an image is.
 const FETCHING_ASSETS: Duration = Duration::from_secs(5);
+/// The most a machine's assets brought from another worker may be: an image
+/// is around a hundred megabytes, holes included.
+const FETCHED_MOST: u64 = 1 << 30;
+const FETCHING_PREFIX: &str = ".fetched.";
 const FETCHING: Duration = Duration::from_secs(120);
 const KNOWING: Duration = Duration::from_secs(30);
 /// How long work waits for this worker's view of the cluster to show what
@@ -450,12 +454,47 @@ struct Receiving {
     /// Whether the vmm kept for the machine is built ahead for it, once it
     /// is known.
     prepared: tokio::sync::watch::Receiver<Option<Prepared>>,
+    /// Whether what the carry-on does with that vmm is decided: set by
+    /// whatever reads `prepared` to decide it, and held while the vmm is
+    /// built ahead late, so that it is never built once the decision is
+    /// made.
+    decided: Arc<tokio::sync::Mutex<bool>>,
     /// The machine's state, once its last came: it is then carried on from
     /// these regions as they are, with this state.
     state: Option<Saved>,
     /// The frozen layers of the worker it moves from whose pages round 0
     /// sent: what the regions' own layers here stand for at the carry-on.
     over: BTreeSet<MemoryLayerName>,
+}
+
+/// The vmm kept for a coming machine and what it is to be built ahead as.
+struct Ahead {
+    socket: PathBuf,
+    request: vmm::PrepareRequest,
+    from: NodeName,
+    shows: bool,
+}
+
+/// What building the vmm kept for a coming machine ahead came to.
+fn prepared_by(id: &MachineId, started: Instant, built: anyhow::Result<()>) -> Prepared {
+    match built {
+        Ok(()) => {
+            tracing::info!(%id, took_us = started.elapsed().as_micros(), "the vmm kept for a coming machine is built ahead: only its state is lacking");
+            Prepared::Ready
+        }
+        Err(error) => {
+            let unimplemented = error
+                .downcast_ref::<tonic::Status>()
+                .is_some_and(|status| status.code() == tonic::Code::Unimplemented);
+            if unimplemented {
+                tracing::info!(%id, "its vmm cannot be built ahead; it is taken and started at its carry-on");
+                Prepared::Not("its vmm cannot be built ahead".to_owned())
+            } else {
+                tracing::warn!(%id, "its vmm is not built ahead; it is taken and started at its carry-on: {error:#}");
+                Prepared::Failed(format!("its vmm is not built ahead: {error:#}"))
+            }
+        }
+    }
 }
 
 /// A moved machine's carry-on here: when this worker's view showed it moved
@@ -1300,6 +1339,32 @@ const OTHER_ASSETS: &str = "virtax.vmm.OtherAssets";
 
 static FETCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Removes what fetches of assets by an earlier run of this worker left in
+/// `cache` when it ended in the middle of one.
+fn sweep_fetching(cache: &Path) {
+    let directory = cache.join(virtax_vmm::assets::seen::SEEN);
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return;
+    };
+    let own = format!("{FETCHING_PREFIX}{}.", std::process::id());
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(FETCHING_PREFIX) && !name.starts_with(&own) {
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => {
+                    tracing::info!(file = %entry.path().display(), "what an earlier fetch of assets left is removed")
+                }
+                Err(error) => {
+                    tracing::warn!(file = %entry.path().display(), "what an earlier fetch of assets left cannot be removed: {error}")
+                }
+            }
+        }
+    }
+}
+
 /// The assets named `seen`, as the worker `peer` sends them, written into
 /// `making` with their holes kept, and then read back whole: only the very
 /// assets `name` says are taken. Says how many bytes of data came.
@@ -1330,6 +1395,12 @@ async fn fetched_into(
         .await
         .map_err(|status| anyhow!("they stopped coming: {}", status.message()))?
     {
+        if chunk.size > FETCHED_MOST {
+            bail!(
+                "they were said to be {} bytes, more than the {FETCHED_MOST} assets may be",
+                chunk.size
+            );
+        }
         match size {
             None => size = Some(chunk.size),
             Some(said) if said != chunk.size => {
@@ -1625,6 +1696,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 
     pub async fn work(mut self, stop: CancellationToken) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.shared.parts.paths.vmms)?;
+        sweep_fetching(&self.shared.parts.processes.assets());
         self.inventory().await?;
         if self.unanswered.is_empty() {
             runs::ready(&self.shared.runs);
@@ -3516,7 +3588,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         std::fs::create_dir_all(&directory)
             .with_context(|| format!("cannot keep assets in {}", directory.display()))?;
         let making = directory.join(format!(
-            ".fetched.{}.{}",
+            "{FETCHING_PREFIX}{}.{}",
             std::process::id(),
             FETCHED.fetch_add(1, Ordering::Relaxed)
         ));
@@ -3926,11 +3998,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
         tracing::info!(%id, regions = made.len(), took_us = started.elapsed().as_micros(), "the regions for a coming machine's pages are made");
         let (prepared, told) = tokio::sync::watch::channel(None);
+        let decided = Arc::new(tokio::sync::Mutex::new(false));
         self.receiving.lock().await.insert(
             id.clone(),
             Receiving {
                 regions: made,
                 prepared: told,
+                decided: Arc::clone(&decided),
                 state: None,
                 over: BTreeSet::new(),
             },
@@ -3938,8 +4012,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let shared = Arc::clone(self);
         let id = id.clone();
         tokio::spawn(async move {
-            let done = shared.prepare(&id).await;
-            prepared.send_replace(Some(done));
+            shared.prepare(&id, &prepared, &decided).await;
         });
         Ok(())
     }
@@ -3948,8 +4021,64 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// runs now says it is built, once its memory is made here: all of it
     /// but its state. Without that told, or with a vmm that cannot, the
     /// machine is taken and started at its carry-on as before.
-    async fn prepare(&self, id: &MachineId) -> Prepared {
+    async fn prepare(
+        &self,
+        id: &MachineId,
+        told: &tokio::sync::watch::Sender<Option<Prepared>>,
+        decided: &tokio::sync::Mutex<bool>,
+    ) {
         let started = Instant::now();
+        let ahead = match self.ahead(id) {
+            Ok(ahead) => ahead,
+            Err(not) => {
+                told.send_replace(Some(not));
+                return;
+            }
+        };
+        let built = self.build_ahead(&ahead).await;
+        let lacking = built.as_ref().err().and_then(|error| {
+            error.downcast_ref::<tonic::Status>().and_then(|status| {
+                virtax_program::failure_detail::<vmm::OtherAssets>(status, OTHER_ASSETS)
+            })
+        });
+        let Some(other) = lacking else {
+            told.send_replace(Some(prepared_by(id, started, built)));
+            return;
+        };
+        told.send_replace(Some(Prepared::Not(format!(
+            "its vmm is not built ahead: the assets it sees, {}, are being brought from {}",
+            other.taken, ahead.from
+        ))));
+        let fetching = Instant::now();
+        match self
+            .fetch_assets(&ahead.from, ahead.shows, &other.taken)
+            .await
+        {
+            Ok(bytes) => {
+                tracing::info!(%id, from = %ahead.from, assets = other.taken, bytes, took_us = fetching.elapsed().as_micros(), "the assets the machine sees came from the worker it moves from");
+            }
+            Err(why) => {
+                tracing::warn!(%id, from = %ahead.from, assets = other.taken, took_us = fetching.elapsed().as_micros(), "the assets the machine sees did not come from the worker it moves from: {why:#}");
+                told.send_replace(Some(Prepared::Not(format!(
+                    "its vmm is not built ahead: the assets it sees, {}, could not be brought from {}: {why:#}",
+                    other.taken, ahead.from
+                ))));
+                return;
+            }
+        }
+        let decided = decided.lock().await;
+        if *decided || !self.receiving.lock().await.contains_key(id) {
+            tracing::info!(%id, "the assets the machine sees came after its carry-on here was decided: its vmm is not built ahead");
+            return;
+        }
+        let built = self.build_ahead(&ahead).await;
+        told.send_replace(Some(prepared_by(id, started, built)));
+        drop(decided);
+    }
+
+    /// What the vmm kept for a coming machine is to be built ahead as, or
+    /// why it is not.
+    fn ahead(&self, id: &MachineId) -> Result<Ahead, Prepared> {
         let kept = lock(&self.expecting).get(id).map(|expected| {
             (
                 expected.built.clone(),
@@ -3968,64 +4097,34 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 (built, socket, taps, from, shows)
             }
             Some((None, ..)) => {
-                return Prepared::Not(
+                return Err(Prepared::Not(
                     "the worker it moves from did not say how it is built".into(),
-                );
+                ));
             }
             Some((_, None, ..)) | None => {
-                return Prepared::Not("no vmm is kept for it".into());
+                return Err(Prepared::Not("no vmm is kept for it".into()));
             }
         };
         let Some(wanted) = self.parts.cluster.state().machines.get(id).cloned() else {
-            return Prepared::Not("the cluster does not know it".into());
+            return Err(Prepared::Not("the cluster does not know it".into()));
         };
         let (request, _) = self.handed(id, &wanted, taps, None);
-        let build = || async {
-            let mut orders = crate::vmm::connect(&socket).await?;
-            orders
-                .prepare(vmm::PrepareRequest {
-                    machine: request.machine.clone(),
-                    fittings: request.fittings.clone(),
-                    built: Some(built.clone()),
-                })
-                .await
-                .map_err(anyhow::Error::from)
-        };
-        let mut prepared = build().await;
-        if let Err(error) = &prepared
-            && let Some(other) = error.downcast_ref::<tonic::Status>().and_then(|status| {
-                virtax_program::failure_detail::<vmm::OtherAssets>(status, OTHER_ASSETS)
-            })
-        {
-            let fetching = Instant::now();
-            match self.fetch_assets(&from, shows, &other.taken).await {
-                Ok(bytes) => {
-                    tracing::info!(%id, %from, assets = other.taken, bytes, took_us = fetching.elapsed().as_micros(), "the assets the machine sees came from the worker it moves from");
-                    prepared = build().await;
-                }
-                Err(why) => {
-                    tracing::warn!(%id, %from, assets = other.taken, took_us = fetching.elapsed().as_micros(), "the assets the machine sees did not come from the worker it moves from: {why:#}");
-                }
-            }
-        }
-        match prepared {
-            Ok(_) => {
-                tracing::info!(%id, took_us = started.elapsed().as_micros(), "the vmm kept for a coming machine is built ahead: only its state is lacking");
-                Prepared::Ready
-            }
-            Err(error) => {
-                let unimplemented = error
-                    .downcast_ref::<tonic::Status>()
-                    .is_some_and(|status| status.code() == tonic::Code::Unimplemented);
-                if unimplemented {
-                    tracing::info!(%id, "its vmm cannot be built ahead; it is taken and started at its carry-on");
-                    Prepared::Not("its vmm cannot be built ahead".to_owned())
-                } else {
-                    tracing::warn!(%id, "its vmm is not built ahead; it is taken and started at its carry-on: {error:#}");
-                    Prepared::Failed(format!("its vmm is not built ahead: {error:#}"))
-                }
-            }
-        }
+        Ok(Ahead {
+            socket,
+            request: vmm::PrepareRequest {
+                machine: request.machine,
+                fittings: request.fittings,
+                built: Some(built),
+            },
+            from,
+            shows,
+        })
+    }
+
+    async fn build_ahead(&self, ahead: &Ahead) -> anyhow::Result<()> {
+        let mut orders = crate::vmm::connect(&ahead.socket).await?;
+        orders.prepare(ahead.request.clone()).await?;
+        Ok(())
     }
 
     /// Ends the vmm kept for a coming machine, which then is taken by
@@ -4049,6 +4148,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// Ends the vmm kept for a coming machine unless it was left as it was,
     /// so that the regions made for its pages can be let go.
     async fn unprepare(&self, id: &MachineId, received: &Receiving) {
+        let mut decided = received.decided.lock().await;
+        *decided = true;
+        drop(decided);
         let untouched = matches!(&*received.prepared.borrow(), Some(Prepared::Not(_)));
         if !untouched {
             self.end_kept(id).await;
@@ -4330,13 +4432,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         &self,
         id: &MachineId,
     ) -> Option<(Saved, Vec<HeldRegion>, Prepared, Mapped)> {
-        let mut told = {
+        let (mut told, decided) = {
             let receiving = self.receiving.lock().await;
             let found = receiving.get(id)?;
             found.state.as_ref()?;
-            found.prepared.clone()
+            (found.prepared.clone(), Arc::clone(&found.decided))
         };
-        let prepared = match tokio::time::timeout(PREPARING, told.wait_for(Option::is_some)).await {
+        let waited = match tokio::time::timeout(PREPARING, told.wait_for(Option::is_some)).await {
             Ok(Ok(prepared)) => prepared
                 .clone()
                 .unwrap_or_else(|| Prepared::Not("its vmm was not built ahead".into())),
@@ -4345,6 +4447,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 "its vmm is not built ahead within {} s",
                 PREPARING.as_secs()
             )),
+        };
+        let prepared = {
+            let mut decided = decided.lock().await;
+            *decided = true;
+            told.borrow().clone().unwrap_or(waited)
         };
         let machine = self.receive_lock(id);
         let receiving = machine.lock().await;

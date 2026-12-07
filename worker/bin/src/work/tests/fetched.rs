@@ -87,6 +87,62 @@ impl Cluster for Sourced {
 /// A worker of the build before: it serves none of what came after it.
 struct Before;
 
+/// A worker that says the assets are far larger than any image is.
+struct Boasting;
+
+#[tonic::async_trait]
+impl crate::proto::workers_server::Workers for Boasting {
+    async fn assets(
+        &self,
+        _: tonic::Request<crate::proto::AssetsRequest>,
+    ) -> Result<tonic::Response<tonic::codegen::BoxStream<crate::proto::AssetsChunk>>, Status> {
+        let chunk = crate::proto::AssetsChunk {
+            size: 1 << 40,
+            at: 0,
+            data: bytes::Bytes::from_static(b"virtax-a"),
+        };
+        Ok(tonic::Response::new(Box::pin(tokio_stream::iter([Ok(
+            chunk,
+        )]))))
+    }
+}
+
+/// A worker that sends the first mebibyte of the assets' file, then nothing
+/// for `stall`, then the rest.
+struct Stalling {
+    file: PathBuf,
+    stall: Duration,
+}
+
+#[tonic::async_trait]
+impl crate::proto::workers_server::Workers for Stalling {
+    async fn assets(
+        &self,
+        _: tonic::Request<crate::proto::AssetsRequest>,
+    ) -> Result<tonic::Response<tonic::codegen::BoxStream<crate::proto::AssetsChunk>>, Status> {
+        let bytes = std::fs::read(&self.file).unwrap();
+        let (send, chunks) = mpsc::channel(4);
+        let stall = self.stall;
+        tokio::spawn(async move {
+            let size = bytes.len() as u64;
+            for (index, piece) in bytes.chunks(1 << 20).enumerate() {
+                if index == 1 {
+                    tokio::time::sleep(stall).await;
+                }
+                let chunk = crate::proto::AssetsChunk {
+                    size,
+                    at: (index << 20) as u64,
+                    data: bytes::Bytes::copy_from_slice(piece),
+                };
+                if send.send(Ok(chunk)).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(tonic::Response::new(Box::pin(ReceiverStream::new(chunks))))
+    }
+}
+
 #[tonic::async_trait]
 impl crate::proto::workers_server::Workers for Before {}
 
@@ -159,6 +215,10 @@ enum Source {
     ShowsNothing,
     /// A worker of the build before.
     Before,
+    /// It sends part of the assets from this file, then stalls for a while.
+    Stalls(PathBuf, Duration),
+    /// It says the assets are a terabyte.
+    Boasts,
 }
 
 /// worker-1, to which a machine that sees `seen` moves, with a vmm cache of
@@ -271,6 +331,14 @@ async fn arriving(seen: &str, source: Source) -> Arriving {
         Source::Before => {
             serve_source(&source_at, Before, &stop);
             (None, false, None)
+        }
+        Source::Stalls(file, stall) => {
+            serve_source(&source_at, Stalling { file, stall }, &stop);
+            (None, true, None)
+        }
+        Source::Boasts => {
+            serve_source(&source_at, Boasting, &stop);
+            (None, true, None)
         }
     };
     let cache = directory.path().join("vmm-assets");
@@ -408,8 +476,10 @@ impl Arriving {
                     .await
                     .get(&MachineId::from("m"))
                     .and_then(|receiving| receiving.prepared.borrow().clone());
-                if let Some(prepared) = told {
-                    return prepared;
+                match told {
+                    Some(Prepared::Not(why)) if why.contains("being brought") => {}
+                    Some(prepared) => return prepared,
+                    None => {}
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -427,6 +497,67 @@ impl Arriving {
             .into_inner()
             .prepared;
         (prepared, told)
+    }
+
+    /// Round 0 of the machine's pages, and what this worker first says of
+    /// the vmm kept for it.
+    async fn first_said(&mut self) -> Prepared {
+        self.client
+            .pages(tokio_stream::iter(vec![crate::proto::PageChunk {
+                machine: "m".into(),
+                round: 0,
+                at: 0,
+                data: vec![0xab; 4096].into(),
+                ..Default::default()
+            }]))
+            .await
+            .expect("the pages are held");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let told = self
+                    .shared
+                    .receiving
+                    .lock()
+                    .await
+                    .get(&MachineId::from("m"))
+                    .and_then(|receiving| receiving.prepared.borrow().clone());
+                if let Some(prepared) = told {
+                    return prepared;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("this worker says at once what became of the vmm kept for the machine")
+    }
+
+    /// The machine's last, as the worker it moves from sends it while it
+    /// holds the machine still, and how long this worker then takes to
+    /// decide what its carry-on does with the vmm kept for it.
+    async fn last_decided(&mut self) -> (Prepared, Duration) {
+        self.client
+            .last(tokio_stream::iter(vec![
+                crate::proto::LastChunk {
+                    machine: "m".into(),
+                    state: vec![9, 9],
+                    ..Default::default()
+                },
+                crate::proto::LastChunk {
+                    machine: "m".into(),
+                    at: 4096,
+                    data: vec![0xcd; 4096].into(),
+                    ..Default::default()
+                },
+            ]))
+            .await
+            .expect("the last is taken");
+        let started = Instant::now();
+        let (_, _, prepared, _) = self
+            .shared
+            .last_here(&MachineId::from("m"))
+            .await
+            .expect("its last is here");
+        (prepared, started.elapsed())
     }
 
     fn kept(&self, seen: &str) -> PathBuf {
@@ -501,8 +632,8 @@ async fn goes_the_longer_way(gained: &Gained, source: Source) -> Arriving {
     let mut arriving = arriving(&gained.name, source).await;
     let (prepared, told) = arriving.prepared().await;
     assert!(
-        matches!(prepared, Prepared::Failed(_)),
-        "no vmm is built ahead: {prepared:?}"
+        matches!(prepared, Prepared::Not(_)),
+        "no vmm is built ahead, and the one kept is left untouched: {prepared:?}"
     );
     assert!(
         !told,
@@ -565,4 +696,101 @@ async fn a_machine_moving_from_a_worker_of_the_build_before_is_not_asked_for_ass
         .await
         .end()
         .await;
+}
+
+/// A worker the machine moves from that stalls in the middle of sending its
+/// assets never holds the machine still for longer: this worker says at once
+/// that the vmm is not built ahead, and the carry-on, which decides while the
+/// machine is held still, does not wait for the assets.
+#[tokio::test]
+async fn assets_that_stall_on_the_way_hold_neither_the_switch_nor_the_carry_on_back() {
+    let gained = gained(Gain::Library);
+    let stall = Duration::from_secs(30);
+    let mut arriving = arriving(&gained.name, Source::Stalls(gained.file.clone(), stall)).await;
+    arriving
+        .client
+        .pages(tokio_stream::iter(vec![crate::proto::PageChunk {
+            machine: "m".into(),
+            round: 0,
+            at: 0,
+            data: vec![0xab; 4096].into(),
+            ..Default::default()
+        }]))
+        .await
+        .expect("the pages are held");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (prepared, took) = arriving.last_decided().await;
+    assert!(
+        took < Duration::from_secs(1),
+        "the carry-on is decided in {took:?}, without waiting for assets that stall for {stall:?}"
+    );
+    assert!(
+        matches!(&prepared, Prepared::Not(why) if why.contains("being brought")),
+        "{prepared:?}"
+    );
+    assert!(!arriving.built_ahead());
+    arriving.end().await;
+}
+
+/// Assets that come after the carry-on was decided are kept, but the vmm the
+/// carry-on uses as it was is not built ahead behind its back.
+#[tokio::test]
+async fn assets_that_come_after_the_carry_on_is_decided_do_not_build_its_vmm_ahead() {
+    let gained = gained(Gain::Library);
+    let stall = Duration::from_millis(1500);
+    let mut arriving = arriving(&gained.name, Source::Stalls(gained.file.clone(), stall)).await;
+    assert!(matches!(arriving.first_said().await, Prepared::Not(_)));
+    let (prepared, _) = arriving.last_decided().await;
+    assert!(matches!(prepared, Prepared::Not(_)), "{prepared:?}");
+    let kept = arriving.kept(&gained.name);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !kept.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the assets come once the stall is over, and are kept");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !arriving.built_ahead(),
+        "the vmm kept for the machine is left as the carry-on found it"
+    );
+    arriving.end().await;
+}
+
+/// Assets said to be larger than any image is are not written: nothing is
+/// kept, and the move goes through a point.
+#[tokio::test]
+async fn assets_said_to_be_larger_than_any_image_are_refused() {
+    let gained = gained(Gain::Library);
+    let arriving = goes_the_longer_way(&gained, Source::Boasts).await;
+    let left: Vec<_> = std::fs::read_dir(arriving.cache.join("seen"))
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(left.is_empty(), "nothing is left: {left:?}");
+    arriving.end().await;
+}
+
+/// What a fetch of assets left when the worker ended in its middle is
+/// removed when the worker starts again; what this run fetches is not.
+#[test]
+fn what_a_fetch_left_when_the_worker_ended_is_removed_when_it_starts_again() {
+    let cache = tempfile::tempdir().unwrap();
+    let seen = cache.path().join("seen");
+    std::fs::create_dir_all(&seen).unwrap();
+    let earlier = seen.join(".fetched.1.0");
+    let own = seen.join(format!(".fetched.{}.0", std::process::id()));
+    let kept = seen.join(format!("{}.assets", "a".repeat(64)));
+    for file in [&earlier, &own, &kept] {
+        std::fs::write(file, b"assets").unwrap();
+    }
+    crate::work::sweep_fetching(cache.path());
+    assert!(!earlier.exists());
+    assert!(own.exists(), "a fetch of this run is its own");
+    assert!(kept.exists(), "kept assets stay");
 }
