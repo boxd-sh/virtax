@@ -77,6 +77,16 @@ enum Command {
         #[arg(long, default_value_t = 64 << 20)]
         segment: u64,
     },
+    /// Reads the first block of every segment of each pool volume this tool
+    /// reads (Read only) and writes one line per segment to `out`: POOL, AT,
+    /// then the header's kind, ordinal, segment size, own place, layer and
+    /// node, or `none` and why the block is no segment header.
+    Headers {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 64 << 20)]
+        segment: u64,
+    },
     /// Lists the saved files with their segment headers: kind, ordinal,
     /// layer and the node that wrote it.
     Segments {
@@ -298,6 +308,73 @@ fn dump(cli: &Cli, places: &Path, out: &Path, segment: u64) -> Result<()> {
     Ok(())
 }
 
+fn headers(cli: &Cli, out: &Path, segment: u64) -> Result<()> {
+    let mut file = fs::File::create(out).with_context(|| out.display().to_string())?;
+    writeln!(
+        file,
+        "pool\tat\theader\tkind\tordinal\tsize\tplace\tlayer\tnode"
+    )?;
+    for (pool, nguid) in POOLS {
+        let mut d = Device::open(&Options {
+            addr: cli.target(),
+            subnqn: cli.subnqn.clone(),
+            identity: cli.identity()?,
+            nguid: uuid(nguid)?,
+            depth: cli.depth,
+            kato_ms: cli.kato_ms,
+        })?;
+        let bytes = d.bytes();
+        eprintln!(
+            "open {pool}: nsid {} nguid {} {} GiB, {} segments of {} MiB",
+            d.ns.nsid,
+            hex(&d.ns.nguid),
+            bytes >> 30,
+            bytes / segment,
+            segment >> 20
+        );
+        let started = Instant::now();
+        let block = 4096usize.max(1usize << d.ns.lba_shift);
+        let mut at = 0u64;
+        let mut count = 0u64;
+        while at + block as u64 <= bytes {
+            let data = d
+                .read_at(at, block)
+                .with_context(|| format!("reading {pool} at {at}"))?;
+            match layer::header(Path::new(""), &data) {
+                Ok(found) => {
+                    let place =
+                        u64::from_le_bytes(data[24..32].try_into().context("a header's place")?);
+                    writeln!(
+                        file,
+                        "{pool}\t{at}\tsegment\t{}\t{}\t{}\t{place}\t{}\t{}",
+                        found.kind.name(),
+                        found.ordinal,
+                        found.size,
+                        found.layer,
+                        found.node
+                    )?;
+                }
+                Err(why) => writeln!(file, "{pool}\t{at}\tnone\t{why:?}\t\t\t\t\t")?,
+            }
+            count += 1;
+            if count.is_multiple_of(4096) {
+                eprintln!(
+                    "{pool}: {count} segments read in {:.0} s",
+                    started.elapsed().as_secs_f64()
+                );
+            }
+            at += segment;
+        }
+        eprintln!(
+            "{pool}: {count} segments read in {:.0} s",
+            started.elapsed().as_secs_f64()
+        );
+        d.close();
+    }
+    file.sync_all()?;
+    Ok(())
+}
+
 fn list_segments(dir: &Path) -> Result<()> {
     for (path, segment) in layer::segments(dir)? {
         let file = path
@@ -432,6 +509,7 @@ fn main() -> Result<()> {
             out,
             segment,
         } => dump(&cli, places, out, *segment),
+        Command::Headers { out, segment } => headers(&cli, out, *segment),
         Command::Segments { dir } => list_segments(dir),
         Command::Map { layer } => show_map(layer),
         Command::Where { layer, offset, len } => show_where(layer, *offset, *len),
