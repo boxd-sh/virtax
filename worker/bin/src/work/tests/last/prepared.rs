@@ -446,3 +446,76 @@ async fn a_disk_let_go_is_read_on_with_the_places_its_writer_named() {
     );
     coming.end().await;
 }
+
+/// A machine switched here whose disk was taken over, and whose start then
+/// fails, is brought back to the worker it came from: what this worker does
+/// with the disk it took over decides whether two workers write one live
+/// layer. A drop of a taken-over live layer that was ever written freezes it
+/// (the storage engine's drop_volume), while the worker it came from takes
+/// the same live layer back.
+#[tokio::test]
+async fn probe_a_disk_taken_over_for_a_start_that_failed_is_never_dropped_when_brought_back() {
+    let mut coming = coming_built(Some(built())).await;
+    coming
+        .processes
+        .starts
+        .unfit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    coming
+        .processes
+        .starts
+        .refusing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    coming
+        .client
+        .pushed(crate::proto::PushedRequest {
+            machine: "m".into(),
+            volume: "m.root".into(),
+            through: 0,
+            at: 0,
+            left: Some(crate::proto::DiskLeft {
+                live: "m.root.live".into(),
+                sequence: 0,
+                newest_slot: None,
+                newest_at: None,
+                ..Default::default()
+            }),
+            held: Vec::new(),
+        })
+        .await
+        .expect("the disk is read up to where it was let go");
+    coming.switched(Phase::Running);
+    let ran = coming
+        .client
+        .run(crate::proto::RunRequest {
+            machine: "m".into(),
+            at: 1,
+            ..Default::default()
+        })
+        .await;
+    eprintln!("PROBE5 run answered: {:?}", ran.as_ref().map(|r| r.get_ref().clone()).map_err(|s| s.message().to_owned()));
+    let taken = coming.here.lock().unwrap().disks.contains(&("take over", String::from("m.root")));
+    eprintln!("PROBE5 taken over: {taken}");
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.on = Some("worker-0".into());
+                m.moving = None;
+            }
+            if let Some(volume) = state.volumes.get_mut(&VolumeName::from("m.root")) {
+                volume.open = Some("worker-0".into());
+                volume.held = Some("worker-0".into());
+            }
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    {
+        let here = coming.here.lock().unwrap();
+        eprintln!("PROBE5 disks: {:?}", here.disks);
+        eprintln!("PROBE5 dropped: {:?}", here.dropped);
+    }
+    coming.end().await;
+}
