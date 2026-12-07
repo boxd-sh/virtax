@@ -1095,6 +1095,10 @@ impl Vmm for FakeVmm {
                     },
                 ));
             }
+        }
+        self.6.gate.pass(overtaken::Step::Prepare).await;
+        {
+            let mut held = self.0.lock().unwrap();
             held.prepared = Some((
                 request.built.unwrap_or_default(),
                 request

@@ -794,3 +794,72 @@ fn what_a_fetch_left_when_the_worker_ended_is_removed_when_it_starts_again() {
     assert!(own.exists(), "a fetch of this run is its own");
     assert!(kept.exists(), "kept assets stay");
 }
+
+/// A vmm that never answers the build ahead that follows a fetch holds the
+/// carry-on's decision for as long as it does not answer.
+#[tokio::test]
+async fn probe_a_late_build_ahead_that_never_answers_holds_the_carry_on() {
+    let gained = gained(Gain::Library);
+    let mut arriving = arriving(&gained.name, Source::Shows(gained.file.clone())).await;
+    *arriving.processes.starts.gate.at.lock().unwrap() = Some(super::overtaken::Step::Prepare);
+    let first = arriving.first_said().await;
+    eprintln!("PROBE938 first said: {first:?}");
+    let reached = tokio::time::timeout(
+        Duration::from_secs(10),
+        arriving.processes.starts.gate.reached.cancelled(),
+    )
+    .await
+    .is_ok();
+    eprintln!("PROBE938 the late build reached the vmm: {reached}");
+    let started = Instant::now();
+    let decided = tokio::time::timeout(Duration::from_secs(25), arriving.last_decided()).await;
+    eprintln!(
+        "PROBE938 decided within 25 s: {} (waited {:?})",
+        decided.is_ok(),
+        started.elapsed()
+    );
+    arriving.processes.starts.gate.released.cancel();
+    arriving.end().await;
+}
+
+/// A first build ahead (the assets already here) that the vmm answers only
+/// after the carry-on gave up waiting for it and decided "not built ahead".
+#[tokio::test]
+async fn probe_a_first_build_ahead_answered_after_the_decision() {
+    let gained = gained(Gain::Library);
+    let mut arriving = arriving(&gained.name, Source::Shows(gained.file.clone())).await;
+    let kept = arriving.kept(&gained.name);
+    std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    std::fs::copy(&gained.file, &kept).unwrap();
+    *arriving.processes.starts.gate.at.lock().unwrap() = Some(super::overtaken::Step::Prepare);
+    arriving
+        .client
+        .pages(tokio_stream::iter(vec![crate::proto::PageChunk {
+            machine: "m".into(),
+            round: 0,
+            at: 0,
+            data: vec![0xab; 4096].into(),
+            ..Default::default()
+        }]))
+        .await
+        .expect("the pages are held");
+    let reached = tokio::time::timeout(
+        Duration::from_secs(10),
+        arriving.processes.starts.gate.reached.cancelled(),
+    )
+    .await
+    .is_ok();
+    eprintln!("PROBE938b the first build reached the vmm: {reached}");
+    let (prepared, waited) = arriving.last_decided().await;
+    eprintln!(
+        "PROBE938b decided {prepared:?} after {waited:?}; built ahead then: {}",
+        arriving.built_ahead()
+    );
+    arriving.processes.starts.gate.released.cancel();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    eprintln!(
+        "PROBE938b built ahead after the vmm answered: {}",
+        arriving.built_ahead()
+    );
+    arriving.end().await;
+}

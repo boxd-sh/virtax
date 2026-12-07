@@ -7,6 +7,7 @@ pub(super) enum Step {
     Holding,
     Take,
     Start,
+    Prepare,
 }
 
 /// Holds the first call of a stand-in vmm at `at`, as a vmm busy with it
