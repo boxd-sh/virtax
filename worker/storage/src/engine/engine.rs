@@ -802,9 +802,13 @@ impl Engine {
             quiet: false,
         };
         let from = replayed.from;
+        let own = replayed.end > pooled;
         let layer = Layer::new(name.clone(), store, replayed.map, log);
         layer.set_map_places(found.map.clone());
         layer.set_checkpoints(&found.checkpoint, newest.as_ref(), from);
+        if own {
+            layer.opened_as_written_here();
+        }
         Ok(layer)
     }
 
@@ -949,10 +953,66 @@ impl Engine {
         if let Some(refused) = refused {
             return Err(refused);
         }
+        if self.pushed_newest(&found) {
+            layer.opened_as_written_here();
+        }
         self.give_back_strays(name, &found);
         self.remember(&layer);
         self.start_pushing(&layer);
         Ok(layer)
+    }
+
+    /// Whether the newest segment of a layer's log in the pool is one this
+    /// worker wrote.
+    fn pushed_newest(&self, found: &Found) -> bool {
+        found
+            .log_writers
+            .values()
+            .next_back()
+            .is_some_and(|by| by.as_str() == self.shared.pools.node.as_str())
+    }
+
+    /// Whether this worker wrote live layer `name`, found without opening it:
+    /// its own copy here, fit to be read as the layer, holds batches past
+    /// where it began to be this worker's own, or the newest of its log in
+    /// the pool is this worker's.
+    fn wrote_unopened(&self, name: &LayerName, segments: &[Segment]) -> Result<bool, EngineError> {
+        let found = self
+            .shared
+            .pools
+            .find(&AnyLayer::Disk(name.clone()), segments)?;
+        if self.pushed_newest(&found) {
+            return Ok(true);
+        }
+        if !LayerStore::exists(&self.shared.layers_root, name.as_str())
+            || self.local_store_fits(name, &found, true).is_err()
+        {
+            return Ok(false);
+        }
+        let dir = self.shared.layers_root.join(escaped(name.as_str()));
+        let Some(state) = fs::read(dir.join("layer"))
+            .ok()
+            .and_then(|record| LayerState::decode(&record).ok())
+        else {
+            return Ok(false);
+        };
+        if state.local_from == u64::MAX {
+            return Ok(false);
+        }
+        let first_own = state.local_from / self.shared.segment;
+        let own = fs::read_dir(&dir)
+            .map(|entries| {
+                entries.filter_map(Result::ok).any(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|file| file.parse::<u64>().ok())
+                        .is_some_and(|ordinal| ordinal >= first_own)
+                        && entry.metadata().is_ok_and(|metadata| metadata.len() > 0)
+                })
+            })
+            .unwrap_or(false);
+        Ok(own)
     }
 
     /// Whether layer `name`, which the volume's record has live, is whole in
@@ -1098,6 +1158,15 @@ impl Engine {
                 self.shared.tell(Told::Dropped(volume.clone()));
                 return Ok(());
             }
+            let wrote = match &record.chain.live {
+                Some(live) => self.wrote_unopened(live, &segments)?,
+                None => false,
+            };
+            if !wrote {
+                tracing::info!(%volume, live = ?record.chain.live, "a volume whose live layer this worker never wrote is let go as it is: it is not opened, and its live layer stays live in the pool as the worker that wrote it last left it");
+                self.shared.tell(Told::Dropped(volume.clone()));
+                return Ok(());
+            }
             self.warm(volume)?;
         }
         if self
@@ -1112,6 +1181,11 @@ impl Engine {
             && let Some(live) = disk.chain().live.clone()
             && live.written()
         {
+            if !live.written_here() {
+                tracing::info!(%volume, live = %live.name, "a volume whose live layer this worker never wrote is let go as it is: never frozen here, its live layer stays live in the pool as the worker that wrote it last left it");
+                self.release(volume, LETTING_GO_AS_IT_IS)?;
+                return self.give_up_volume(volume);
+            }
             self.freeze(volume, fresh_live(volume))?;
         }
         let slot = self
@@ -1402,6 +1476,9 @@ impl Engine {
 }
 
 const WRITING: &str = ".new";
+/// How long a live layer this worker never wrote may take to be quiet before
+/// it is let go as it is.
+const LETTING_GO_AS_IT_IS: Duration = Duration::from_secs(30);
 /// Where a copy of a live layer that may not be read as the layer waits while
 /// the layer is read from the pool, until the layer is opened in its place.
 const HELD: &str = "%held";

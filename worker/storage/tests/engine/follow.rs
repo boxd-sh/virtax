@@ -1223,3 +1223,202 @@ fn a_follow_carrying_the_writers_places_keeps_up_with_a_writer_the_view_lags() {
         .expect("a take over");
     model.check(&taken);
 }
+
+/// What `node` told since the `since`-th tell.
+fn tells_of(place: &Place, node: &str, since: usize) -> Vec<Told> {
+    let state = place.record.state.lock().expect("record");
+    state.told[since..]
+        .iter()
+        .filter(|(by, _)| by.as_str() == node)
+        .map(|(_, told)| told.clone())
+        .collect()
+}
+
+/// Every segment of the record, the pool's bytes and how many tells there
+/// were: what a worker that writes nothing leaves as it was.
+fn untouched(place: &Place) -> (Vec<Segment>, Vec<u8>, usize) {
+    let state = place.record.state.lock().expect("record");
+    (
+        state.segments.clone(),
+        std::fs::read(place.dir.path().join("pool")).expect("the pool"),
+        state.told.len(),
+    )
+}
+
+/// The source takes its live layer back, writes on and lets it go; a third
+/// worker opens the volume whole.
+fn written_on_and_opened_whole(
+    place: &Place,
+    model: &mut Model,
+    source: &Engine,
+    disk: &Disk,
+    frozen: &[&str],
+    live: &str,
+) {
+    let volume = VolumeName::from("v");
+    source.resume(&volume).expect("taken back");
+    scribble(model, disk, 31, 60);
+    disk.flush().expect("a flush");
+    settle(source);
+    source.stop();
+    place
+        .record
+        .put("v", SIZE, frozen, Some(live), Some("worker-2"));
+    model.check(&place.worker("worker-2").warm(&volume).expect("warm whole"));
+}
+
+/// VIR-101 as it was met: a volume only followed here, whose switch made the
+/// record say it is open here, is dropped by this worker started again. It
+/// is not opened and not frozen: nothing is told but that it is dropped,
+/// the pool is byte for byte as it was, and the source goes on with it.
+#[test]
+fn a_volume_only_followed_here_is_dropped_as_it_was_left_after_a_restart() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 21, 100);
+    source
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze");
+    settle(&source);
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    scribble(&mut model, &disk, 22, 60);
+    disk.flush().expect("a flush");
+    let destination = place.worker("worker-1");
+    destination
+        .follow(&volume, Some(pushed(&place, "v-1")))
+        .expect("a follow");
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-1", "worker-0", "worker-1");
+    left_at(&place, "v-1", released.tail.end, released.tail.seq);
+    destination.stop();
+    assert!(
+        place.dir.path().join("worker-1/layers/v-0/layer").exists(),
+        "the follow left a frozen layer of the volume here"
+    );
+    let (segments, pool, since) = untouched(&place);
+    let restarted = place.worker("worker-1");
+    restarted.drop_volume(&volume).expect("dropped");
+    assert_eq!(
+        tells_of(&place, "worker-1", since),
+        vec![Told::Dropped(volume.clone())],
+        "only dropped is told: no freeze"
+    );
+    let (segments_after, pool_after, _) = untouched(&place);
+    assert!(
+        segments_after == segments,
+        "no segment is taken or given back"
+    );
+    assert!(pool_after == pool, "nothing is written into the pool");
+    restarted.stop();
+    written_on_and_opened_whole(&place, &mut model, &source, &disk, &["v-0"], "v-1");
+}
+
+/// A volume taken over here and never written here is dropped as it was
+/// let go: never frozen, the pool as it was, and the source goes on with it.
+#[test]
+fn a_volume_taken_over_and_never_written_here_is_dropped_as_it_was_left() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    for at in 0..64u64 {
+        model.write(&disk, at * 256 * 1024, &pattern(at, 64 * 1024));
+    }
+    disk.flush().expect("a flush");
+    let destination = place.worker("worker-1");
+    destination.follow(&volume, None).expect("a follow");
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    left_at(&place, "v-0", released.tail.end, released.tail.seq);
+    let taken = destination
+        .take_over(&volume, &released.tail)
+        .expect("a take over");
+    model.check(&taken);
+    let (segments, pool, since) = untouched(&place);
+    destination.drop_volume(&volume).expect("dropped");
+    assert_eq!(
+        tells_of(&place, "worker-1", since),
+        vec![Told::Dropped(volume.clone())],
+        "only dropped is told: no freeze"
+    );
+    let (segments_after, pool_after, _) = untouched(&place);
+    assert!(
+        segments_after == segments,
+        "no segment is taken or given back"
+    );
+    assert!(pool_after == pool, "nothing is written into the pool");
+    destination.stop();
+    written_on_and_opened_whole(&place, &mut model, &source, &disk, &[], "v-0");
+}
+
+/// A volume this worker really wrote, with writes that never reached the
+/// pool, is still pushed and frozen on a drop by this worker started again.
+#[test]
+fn a_volume_this_worker_wrote_is_still_frozen_on_a_drop_after_a_restart() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    let mut model = Model::new(SIZE);
+    let writer = place.worker("worker-1");
+    let disk = writer.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 23, 60);
+    disk.flush().expect("a flush");
+    settle(&writer);
+    let free: Vec<Segment> = {
+        let mut state = place.record.state.lock().expect("record");
+        let (free, kept): (Vec<_>, Vec<_>) = state
+            .segments
+            .drain(..)
+            .partition(|segment| segment.usage == Use::Free);
+        state.segments = kept;
+        free
+    };
+    scribble(&mut model, &disk, 24, 60);
+    disk.flush().expect("a flush");
+    writer.stop();
+    place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .segments
+        .extend(free);
+    let since = place.record.state.lock().expect("record").told.len();
+    let restarted = place.worker("worker-1");
+    restarted.drop_volume(&volume).expect("dropped");
+    let told = tells_of(&place, "worker-1", since);
+    let fresh = told
+        .iter()
+        .find_map(|told| match told {
+            Told::Frozen {
+                volume: frozen,
+                live,
+            } if *frozen == volume => Some(live.clone()),
+            _ => None,
+        })
+        .expect("the live layer it wrote is frozen");
+    assert!(told.contains(&Told::Dropped(volume.clone())));
+    restarted.stop();
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some(fresh.as_str()), Some("worker-2"));
+    model.check(&place.worker("worker-2").warm(&volume).expect("warm whole"));
+}

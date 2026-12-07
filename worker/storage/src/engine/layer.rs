@@ -64,6 +64,10 @@ pub struct Layer {
     escapes: std::sync::atomic::AtomicU64,
     waiting_since: std::sync::atomic::AtomicU64,
     queued: Mutex<Vec<Arc<Queued>>>,
+    /// Whether this worker wrote the layer: a guest's write appended here,
+    /// or, opened again, batches past where its copy here began to be its
+    /// own, or the newest of the log in the pool pushed from here.
+    written_here: std::sync::atomic::AtomicBool,
 }
 
 /// A guest's writes that wait for the thread that holds the log to append
@@ -338,7 +342,19 @@ impl Layer {
             escapes: std::sync::atomic::AtomicU64::new(0),
             waiting_since: std::sync::atomic::AtomicU64::new(0),
             queued: Mutex::new(Vec::new()),
+            written_here: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Whether this worker wrote the layer (see `written_here`): only such a
+    /// layer is ever frozen here.
+    pub fn written_here(&self) -> bool {
+        self.written_here.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn opened_as_written_here(&self) {
+        self.written_here
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// When a read last went into the layer, in milliseconds of this process.
@@ -644,7 +660,16 @@ impl Layer {
     /// writes wait to be appended by it, in the same batch as its own and
     /// every other that waits: one hold of the log and one write of the local
     /// segment for all of them.
+    /// Appends a guest's `writes`; the layer is then one this worker wrote.
     pub fn append(&self, writes: &[Write<'_>]) -> Result<(), AppendError> {
+        let appended = self.append_writes(writes);
+        if appended.is_ok() {
+            self.opened_as_written_here();
+        }
+        appended
+    }
+
+    fn append_writes(&self, writes: &[Write<'_>]) -> Result<(), AppendError> {
         let bytes: usize = writes
             .iter()
             .map(|write| match write {
