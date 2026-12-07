@@ -1277,11 +1277,41 @@ fn a_copy_of_a_disk_let_go_unfrozen_opens_nowhere() {
     place
         .record
         .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-2"));
+    let started = Instant::now();
+    let refused = third
+        .warm(&VolumeName::from("v"))
+        .err()
+        .expect("nor does the disk");
     assert!(
-        third.warm(&VolumeName::from("v")).is_err(),
-        "nor does the disk"
+        refused.to_string().contains("v-0 is not whole in the pool")
+            && started.elapsed() < Duration::from_secs(5),
+        "a start elsewhere fails at once and says why: {refused}"
     );
     third.stop();
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-1"));
+    let holder = place.worker("worker-1");
+    model.check(
+        &holder
+            .warm(&VolumeName::from("v"))
+            .expect("on the node that holds its places it opens"),
+    );
+    settle(&holder);
+    assert!(
+        place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))),
+        "and is sealed whole there"
+    );
+    holder.stop();
+    place
+        .record
+        .put("c", SIZE, &["v-0"], Some("c-0"), Some("worker-3"));
+    model.check(
+        &place
+            .worker("worker-3")
+            .warm(&VolumeName::from("c"))
+            .expect("then the copy opens anywhere"),
+    );
 }
 
 /// The way out: the disk's machine started on another worker opens its live

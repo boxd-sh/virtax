@@ -1294,29 +1294,72 @@ fn let_go(state: &proto::State, disk: &str) -> Result<(), Refusal> {
     }
 }
 
-/// Whether `disk` was last let go without being made whole: some place of
-/// its live layer is held by a worker that neither has the volume open nor
-/// holds it. A worker that writes a layer holds its places until it seals
-/// them; one that let the volume go as it was (a move agreed whose machine
-/// never ran where it went) leaves them held, and no worker will seal them
-/// until the disk is opened again. Freezing that layer for a copy or a point
-/// would leave it frozen and never sealed, readable nowhere, for the copy and
-/// the disk alike; a start opens it live, and the stop that follows seals it.
+/// Whether `disk` holds a layer that was let go without being made whole:
+/// some place of a layer of its chain is held by a worker that neither has
+/// open nor holds any volume whose chain has that layer. A worker that writes
+/// a layer holds its places until it seals them; one that let its volume go
+/// as it was (a move agreed whose machine never ran where it went), or that
+/// froze a layer and stopped before its whole was agreed, leaves them held,
+/// and no other worker seals them. Marking such a disk for a copy or a point
+/// would share a layer readable nowhere. A live layer is made whole by a
+/// start and a stop; a frozen one only where its places are held.
 pub fn not_whole(state: &proto::State, disk: &str) -> Option<model::DiskNotWhole> {
     let volume = volume_at(state, disk).map(|at| &state.volumes[at])?;
-    let top = volume.chain.last().filter(|top| top.is() == Is::Live)?;
-    let live = disk_layer(&top.layer);
-    let writers = [volume.open.as_deref(), volume.held.as_deref()];
+    let broken = volume.chain.iter().any(|layer| {
+        let name = disk_layer(&layer.layer);
+        let writers: HashSet<&str> = state
+            .volumes
+            .iter()
+            .filter(|other| other.chain.iter().any(|known| known.layer == layer.layer))
+            .flat_map(|other| [other.open.as_deref(), other.held.as_deref()])
+            .flatten()
+            .collect();
+        state.segments.iter().any(|segment| {
+            matches!(&segment.r#use, Some(proto::segment::Use::Held(held))
+                if held.layer.as_ref() == Some(&name) && !writers.contains(held.by.as_str()))
+        })
+    });
+    broken.then(|| model::DiskNotWhole {
+        disk: String::from(disk),
+    })
+}
+
+/// Whether `disk` is still being let go, or is nobody's to mark yet: the
+/// machine that has it is on its way between two workers (until it runs on
+/// one of them the worker it came from may still take it back), or a worker
+/// holds it, has it open no more, and has not yet made its live layer whole
+/// (its let-go is under way, and goes through or ends unfrozen). Asked again
+/// a moment later, the same call goes through.
+pub fn not_let_go(state: &proto::State, disk: &str) -> Option<model::DiskNotLetGo> {
+    if let Some(machine) = state.machines.iter().find(|machine| {
+        machine.arriving.is_some() && blocks(machine.shape.as_ref()).any(|block| block.disk == disk)
+    }) {
+        return Some(model::DiskNotLetGo {
+            disk: String::from(disk),
+            worker: machine
+                .arriving
+                .as_ref()
+                .map(|arriving| arriving.from.clone())
+                .unwrap_or_default(),
+        });
+    }
+    let volume = volume_at(state, disk).map(|at| &state.volumes[at])?;
+    let holder = volume.held.as_deref().filter(|_| volume.open.is_none())?;
+    let live = volume
+        .chain
+        .last()
+        .filter(|top| top.is() == Is::Live)
+        .map(|top| disk_layer(&top.layer))?;
     state
         .segments
         .iter()
         .any(|segment| {
             matches!(&segment.r#use, Some(proto::segment::Use::Held(held))
-                if held.layer.as_ref() == Some(&live)
-                    && !writers.contains(&Some(held.by.as_str())))
+                if held.layer.as_ref() == Some(&live))
         })
-        .then(|| model::DiskNotWhole {
+        .then(|| model::DiskNotLetGo {
             disk: String::from(disk),
+            worker: String::from(holder),
         })
 }
 

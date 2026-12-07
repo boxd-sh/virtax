@@ -97,6 +97,19 @@ impl Api {
 
 type Typed = Pin<Box<dyn Stream<Item = Result<Chunk, Status>> + Send>>;
 
+/// The disks `machine` has as blocks, in order.
+fn blocks_of(machine: &Placed) -> Vec<String> {
+    machine
+        .shape
+        .iter()
+        .flat_map(|shape| &shape.devices)
+        .filter_map(|device| match &device.kind {
+            Some(device::Kind::Block(block)) => Some(block.disk.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 #[tonic::async_trait]
 impl Service for Api {
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Placed>, Status> {
@@ -246,18 +259,32 @@ impl Service for Api {
                 _ => None,
             })
             .collect();
+        if let Some(arriving) = &machine.arriving {
+            return Err(failure::refused(&virtax_machine::proto::DiskNotLetGo {
+                disk: blocks_of(&machine).first().cloned().unwrap_or_default(),
+                worker: arriving.from.clone(),
+            }));
+        }
         let state = self.state();
-        let not_whole = machine
+        let blocks: Vec<&str> = machine
             .shape
             .iter()
             .flat_map(|shape| &shape.devices)
-            .find_map(|device| match &device.kind {
-                Some(device::Kind::Block(block)) => {
-                    virtax_cluster::apply::not_whole(&state, &block.disk)
-                }
+            .filter_map(|device| match &device.kind {
+                Some(device::Kind::Block(block)) => Some(block.disk.as_str()),
                 _ => None,
-            });
-        if let Some(not_whole) = not_whole {
+            })
+            .collect();
+        if let Some(not_let_go) = blocks
+            .iter()
+            .find_map(|disk| virtax_cluster::apply::not_let_go(&state, disk))
+        {
+            return Err(failure::refused(&not_let_go));
+        }
+        if let Some(not_whole) = blocks
+            .iter()
+            .find_map(|disk| virtax_cluster::apply::not_whole(&state, disk))
+        {
             return Err(failure::refused(&not_whole));
         }
         self.propose(Change::CaptureMachine(CaptureMachine {
