@@ -23,6 +23,14 @@ use crate::{Agreed, Position, apply};
 pub struct Current {
     pub at: Position,
     pub state: Arc<State>,
+    /// The position of the last change sent as agreed with this state or
+    /// before it: a reader of the agreed changes has every one that led to
+    /// this state once it has the change at this position.
+    pub told: Position,
+    /// Where this node began to tell what each change did to machines (see
+    /// [`crate::Agreed::machines`]): its start, or the last state it was
+    /// handed whole. Before it, no change says what it did.
+    pub since: Position,
 }
 
 pub struct Shared {
@@ -46,6 +54,7 @@ impl Shared {
             current: watch::Sender::new(Current {
                 at: Position(1),
                 state: Arc::new(state),
+                ..Current::default()
             }),
             agreed: broadcast::Sender::new(16),
             stopped: watch::Sender::new(false),
@@ -64,6 +73,7 @@ impl Shared {
         self.current.send_replace(Current {
             at: Position(at),
             state: Arc::new(state),
+            ..Current::default()
         });
     }
 
@@ -151,6 +161,13 @@ impl Dropper {
 
 pub struct Machine {
     connection: Arc<Mutex<Connection>>,
+    /// On a node that tells what each change did to machines, what it saw of
+    /// them after the last change.
+    mirror: Option<mirror::Mirror>,
+    /// The position of the last change sent as agreed.
+    told: u64,
+    /// Where this node began to tell what each change did to machines.
+    since: u64,
     /// The state as applied, which is kept on disk only now and then.
     kept: Kept,
     shared: Arc<Shared>,
@@ -310,6 +327,7 @@ fn applied_one_noting(
                     change,
                     at: Position(at),
                     trace: proposal.trace.map(Into::into),
+                    machines: Vec::new(),
                 }),
                 collected,
             )
@@ -464,9 +482,12 @@ impl Machine {
                 "the state is brought from where it was kept to what was applied"
             );
         }
+        let opened_at = kept.applied.as_ref().map_or(0, |id| id.index);
         let (current, _) = watch::channel(Current {
-            at: Position(kept.applied.as_ref().map_or(0, |id| id.index)),
+            at: Position(opened_at),
             state: Arc::new(kept.state.clone()),
+            told: Position(opened_at),
+            since: Position(opened_at),
         });
         let (agreed, _) = broadcast::channel(4096);
         let kept_at = log.kept();
@@ -501,6 +522,9 @@ impl Machine {
             spares: Vec::new(),
             batches: std::collections::VecDeque::new(),
             unpublished: Vec::new(),
+            mirror: None,
+            told: opened_at,
+            since: opened_at,
             kept_bytes: 0,
             compared: None,
             bringing_up: true,
@@ -522,6 +546,16 @@ impl Machine {
 
     pub fn shared(&self) -> Arc<Shared> {
         Arc::clone(&self.shared)
+    }
+
+    /// From now on, says with each change sent as agreed what it did to
+    /// machines; a control node does, for the cluster's events.
+    pub fn tell_machines(&mut self) {
+        self.mirror = Some(mirror::Mirror::of(&self.kept.state));
+        self.since = self.kept.applied.as_ref().map_or(0, |id| id.index);
+        self.shared.current.send_modify(|current| {
+            current.since = Position(self.since);
+        });
     }
 
     /// Keeps the state on disk, as one statement: the row is the old state or
@@ -650,9 +684,16 @@ impl Machine {
         }
         self.rules
             .store(crate::rules_of(&self.kept.state), Ordering::Release);
+        let at = self.kept.applied.as_ref().map_or(0, |id| id.index);
+        if self.mirror.is_some() {
+            self.mirror = Some(mirror::Mirror::of(&self.kept.state));
+            self.since = at;
+        }
         let replaced = self.shared.current.send_replace(Current {
-            at: Position(self.kept.applied.as_ref().map_or(0, |id| id.index)),
+            at: Position(at),
             state: Arc::new(self.kept.state.clone()),
+            told: Position(self.told),
+            since: Position(self.since),
         });
         self.dropper.hand(replaced.state);
     }
@@ -679,6 +720,8 @@ impl Machine {
         let replaced = self.shared.current.send_replace(Current {
             at: Position(at),
             state,
+            told: Position(self.told),
+            since: Position(self.since),
         });
         self.spares.push((replaced.at.0, replaced.state));
         if self.spares.len() > SPARES {
@@ -857,10 +900,14 @@ impl RaftStateMachine<Types> for Machine {
                 }
                 continue;
             }
-            let (outcome, told, collected) =
+            let (outcome, mut told, collected) =
                 applied_one_noting(&mut self.kept, &self.shared.told, entry)?;
-            if let Some(told) = &told {
+            if let Some(told) = &mut told {
                 self.unpublished.push((told.change.clone(), collected));
+                if let Some(mirror) = &mut self.mirror {
+                    told.machines = mirror.told(&self.kept.state);
+                }
+                self.told = told.at.0;
             }
             agreed.extend(told);
             self.since_kept += 1;
@@ -943,6 +990,11 @@ impl Drop for Machine {
         self.shared.stopped.send_replace(true);
     }
 }
+
+mod mirror;
+
+#[cfg(test)]
+mod mirror_tests;
 
 #[cfg(test)]
 mod answered_tests;

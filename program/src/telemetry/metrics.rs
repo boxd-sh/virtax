@@ -68,6 +68,10 @@ pub mod raft {
     pub const COPY_COPIED: &str = "virtax.raft.copy.copied";
 }
 
+pub mod control {
+    pub const EVENTS_MERGED: &str = "virtax.events.merged";
+}
+
 pub mod cluster {
     pub const MEMBER_STATUS: &str = "virtax.cluster.member.status";
     pub const MEMBER_MEMORY_GIVEN: &str = "virtax.cluster.member.memory.given";

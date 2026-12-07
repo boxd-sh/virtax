@@ -12,6 +12,7 @@ clap.workspace = true
 hickory-proto.workspace = true
 instant-acme.workspace = true
 libc.workspace = true
+opentelemetry.workspace = true
 prost.workspace = true
 prost-types.workspace = true
 rcgen = { workspace = true, features = ["x509-parser"] }

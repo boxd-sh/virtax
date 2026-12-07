@@ -743,21 +743,23 @@ impl Cluster {
                     tokio::time::sleep(FOLLOW_AGAIN_AFTER).await;
                 },
                 Self::Events(command) => {
-                    let mut after = command.after;
+                    let mut followed = Followed::default();
                     loop {
                         let request = api::EventsRequest {
-                            after,
+                            after: followed.after(command.after),
                             follow: None,
                             machine: command.machine.clone(),
                             node: command.node.clone(),
                         };
+                        let mut again = followed.again();
                         let mut events = control.events(request).await?.into_inner();
                         while let Ok(Some(event)) = events.message().await {
-                            after = Some(event.at);
-                            out.item(
-                                json::of(&event, "virtax.control.cluster.Event"),
-                                event_row(&event),
-                            );
+                            if followed.take(&mut again, event.at) {
+                                out.item(
+                                    json::of(&event, "virtax.control.cluster.Event"),
+                                    event_row(&event),
+                                );
+                            }
                         }
                         tokio::time::sleep(FOLLOW_AGAIN_AFTER).await;
                     }
@@ -766,6 +768,92 @@ impl Cluster {
             Ok::<u8, crate::failure::Failure>(0)
         };
         interruptible(streamed).await.unwrap_or(Ok(INTERRUPTED))
+    }
+}
+
+/// Where a follower of the cluster's events stands: the place of the last
+/// event it showed and how many of that place's events it has. Cut off, it
+/// asks again from just before that place, as the cluster's rule says, and
+/// drops what it already has of it and anything older: one place can have
+/// several events, so asking from the place itself could miss some.
+#[derive(Debug, Default)]
+struct Followed {
+    place: Option<(u64, usize)>,
+}
+
+impl Followed {
+    /// Where to ask from: `first` until anything was shown.
+    fn after(&self, first: Option<u64>) -> Option<u64> {
+        self.place
+            .map_or(first, |(at, _)| Some(at.saturating_sub(1)))
+    }
+
+    /// What a stream asked again will tell first that is already shown.
+    fn again(&self) -> Option<(u64, usize)> {
+        self.place
+    }
+
+    /// Whether the event at `at` is new and to be shown, counting it.
+    fn take(&mut self, again: &mut Option<(u64, usize)>, at: u64) -> bool {
+        if let Some((place, had)) = again {
+            if at < *place {
+                return false;
+            }
+            if at == *place && *had > 0 {
+                *had -= 1;
+                return false;
+            }
+            *again = None;
+        }
+        self.place = match self.place {
+            Some((place, had)) if place == at => Some((place, had + 1)),
+            _ => Some((at, 1)),
+        };
+        true
+    }
+}
+
+#[cfg(test)]
+mod followed_tests {
+    use super::Followed;
+
+    #[test]
+    fn a_follower_cut_off_anywhere_shows_every_event_once() {
+        let all = [3, 5, 5, 5, 8, 8, 9];
+        for cut in 1..=all.len() {
+            let mut followed = Followed::default();
+            let mut shown = Vec::new();
+            let mut again = followed.again();
+            for at in &all[..cut] {
+                if followed.take(&mut again, *at) {
+                    shown.push(*at);
+                }
+            }
+            let after = followed.after(Some(0)).expect("asked from a place");
+            assert_eq!(after, all[cut - 1] - 1, "just before the last place");
+            let mut again = followed.again();
+            for at in all.iter().filter(|at| **at > after) {
+                if followed.take(&mut again, *at) {
+                    shown.push(*at);
+                }
+            }
+            assert_eq!(shown, all, "cut after {cut}");
+        }
+    }
+
+    #[test]
+    fn told_again_from_the_very_start_it_drops_every_older_place() {
+        let mut followed = Followed::default();
+        let mut again = followed.again();
+        assert!(followed.take(&mut again, 0));
+        assert!(followed.take(&mut again, 1));
+        assert_eq!(followed.after(None), Some(0));
+        let mut again = followed.again();
+        let shown: Vec<u64> = [0, 1, 2]
+            .into_iter()
+            .filter(|at| followed.take(&mut again, *at))
+            .collect();
+        assert_eq!(shown, [2]);
     }
 }
 

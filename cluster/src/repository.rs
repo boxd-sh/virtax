@@ -325,6 +325,44 @@ impl Repository {
     }
 }
 
+/// The agreed state as this node has it, and what the cluster's events need
+/// to know of the changes that led to it; see [`Repository::following`].
+#[derive(Debug, Clone)]
+pub struct Following {
+    pub at: Position,
+    pub state: Arc<State>,
+    /// The position of the last change sent as agreed with this state or
+    /// before it.
+    pub told: Position,
+    /// Where this node began to tell what each change did to machines.
+    pub since: Position,
+}
+
+impl Repository {
+    /// The agreed state once this node's copy is past `after`, read with the
+    /// watch on it let go at once; `None` on a node that keeps no copy, or
+    /// once the node is gone.
+    pub async fn following(&self, after: Position) -> Option<Following> {
+        let shared = self.shared.as_ref()?;
+        let mut watch = shared.watch();
+        loop {
+            let found = {
+                let current = watch.borrow_and_update();
+                (current.at > after).then(|| Following {
+                    at: current.at,
+                    state: Arc::clone(&current.state),
+                    told: current.told,
+                    since: current.since,
+                })
+            };
+            if let Some(found) = found {
+                return Some(found);
+            }
+            watch.changed().await.ok()?;
+        }
+    }
+}
+
 #[cfg(test)]
 mod until_tests;
 

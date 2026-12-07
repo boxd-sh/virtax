@@ -402,13 +402,13 @@ async fn a_raft_node_whose_snapshot_was_set_aside_and_its_log_purged_starts_agai
     }
     let name = crate::node::NodeName::from(String::from("w1"));
     let network = || super::super::Network::new(crate::proof::NodeProof::new(None));
-    let (raft, shared) = super::super::start_applying(&name, &keep, network(), FIRST)
+    let (raft, shared) = super::super::start_applying(&name, &keep, network(), FIRST, false)
         .await
         .expect("a raft node on the build that could not follow starts again");
     assert!(shared.held().is_some_and(|why| why.contains("rules 2")));
     raft.shutdown().await.expect("it stops");
     drop(raft);
-    let (raft, shared) = super::super::start_applying(&name, &keep, network(), NEWER)
+    let (raft, shared) = super::super::start_applying(&name, &keep, network(), NEWER, false)
         .await
         .expect("a raft node on a build that can follow starts");
     assert_eq!(shared.held(), None);

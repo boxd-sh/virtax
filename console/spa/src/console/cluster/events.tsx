@@ -8,6 +8,7 @@ import { PageHeading } from "@/ui/page-heading";
 import { SelectField } from "@/ui/select-field";
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../console";
+import { rejoin } from "../rejoin";
 import { useKept } from "../current";
 import { about as listens } from "../about";
 import { replace, type Place } from "../places";
@@ -61,10 +62,11 @@ export function useEvents(of: { machine?: MachineId; node?: NodeName }): Loading
       if (!stopped) setLoading((now) => (now.state === "waiting" ? { state: "ready", value: came } : now));
     }, waitingAtMost);
     const open = () => {
-      const last = came[came.length - 1];
-      connection = api.cluster.events({ ...of, follow: true, ...(last ? { after: last.at } : {}) }).open({
+      const again = rejoin(came);
+      connection = api.cluster.events({ ...of, follow: true, ...(again.after === undefined ? {} : { after: again.after }) }).open({
         item: (event) => {
           if (stopped) return;
+          if (again.drop(event)) return;
           came = came.length >= kept ? [...came.slice(came.length - kept + 1), event] : [...came, event];
           setLoading({ state: "ready", value: came });
         },

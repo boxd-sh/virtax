@@ -168,6 +168,7 @@ mod tests {
             },
             at: Position(at),
             trace,
+            machines: Vec::new(),
         }
     }
 
@@ -176,6 +177,7 @@ mod tests {
             change: cluster::Change::default(),
             at: Position(at),
             trace: traced(99),
+            machines: Vec::new(),
         }
     }
 

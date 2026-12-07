@@ -179,7 +179,8 @@ impl Following {
 
     /// Waits until the machine is there, saying what is being done and, whenever it changes, what the machine waits
     /// for. The machine is read once at the start and again whenever an event about it arrives; a lost stream is
-    /// followed again from the last event seen.
+    /// followed again from just before the place of the last event seen, as the cluster's rule says, so that no
+    /// event of that place is missed (one seen twice only reads the machine again).
     pub async fn until(mut self, out: Out, doing: &str, until: Until) -> Result<Arrived, Failure> {
         out.status(Status::Doing, doing);
         let mut said: Option<String> = None;
@@ -220,7 +221,12 @@ impl Following {
                 Ok(Some(event)) => event,
                 Ok(None) | Err(_) => {
                     self.events = Events::Open(Box::new(
-                        open(&mut self.cluster, Some(&self.machine), self.last).await?,
+                        open(
+                            &mut self.cluster,
+                            Some(&self.machine),
+                            self.last.map(|at| at.saturating_sub(1)),
+                        )
+                        .await?,
                     ));
                     return Ok(());
                 }

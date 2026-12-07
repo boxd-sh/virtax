@@ -111,12 +111,15 @@ pub enum Unstarted {
 
 pub const ELECTION_TIMEOUT_MAX: u64 = 2000;
 
+/// Starts this node's share of the cluster; `tells_machines` on a node that
+/// tells what each change did to machines, as a control node does.
 pub async fn start(
     name: &NodeName,
     keep: &Path,
     network: Network,
+    tells_machines: bool,
 ) -> Result<(Raft, Arc<Shared>), Unstarted> {
-    start_applying(name, keep, network, crate::APPLIES).await
+    start_applying(name, keep, network, crate::APPLIES, tells_machines).await
 }
 
 /// Brings a COPY of a node's keep from a snapshot it set aside (which this
@@ -212,12 +215,16 @@ pub(crate) async fn start_applying(
     keep: &Path,
     network: Network,
     applies: crate::proto::Applies,
+    tells_machines: bool,
 ) -> Result<(Raft, Arc<Shared>), Unstarted> {
     std::fs::create_dir_all(keep).map_err(Unstarted::Log)?;
     let mut log = Log::open(&keep.join("log")).map_err(Unstarted::Log)?;
-    let machine = Machine::open_applying(&keep.join("state.sqlite"), &mut log, applies)
+    let mut machine = Machine::open_applying(&keep.join("state.sqlite"), &mut log, applies)
         .await
         .map_err(Unstarted::State)?;
+    if tells_machines {
+        machine.tell_machines();
+    }
     let shared = machine.shared();
     let config = openraft::Config {
         cluster_name: "virtax".to_owned(),

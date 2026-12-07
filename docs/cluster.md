@@ -138,3 +138,5 @@ $ vx cluster events --machine mch_4e2d81f6a09c4b37d512
 ```
 
 It runs until you interrupt it. `--after` starts from an earlier place, to catch up on what you missed, and `--node` shows only what is about one node. Moves, hibernations and starts that are called off show as `machine-called-off`, with why.
+
+What happens to a machine shows one change at a time, however close together it happens: a machine that stops and is started again at once shows both changes of phase, each at its own place. Anything else that changes twice in a moment may show once, at the later place. Only when a control node could not follow each change (it fell behind, or was handed the cluster's state whole) does what happened to machines in that stretch show together, at its last place; the node then counts it in `virtax.events.merged` and says so in its log. One place can have several events, so to catch up after an interruption give `--after` the place before the last one you saw, and drop what you already have of that place. `vx cluster events` does this itself when its connection breaks.

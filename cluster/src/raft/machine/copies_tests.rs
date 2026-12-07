@@ -7,11 +7,11 @@ use super::*;
 use crate::proto::{self, change::Change as Kind};
 use crate::raft::Proposal;
 
-fn id(index: u64) -> LogIdOf<Types> {
+pub(super) fn id(index: u64) -> LogIdOf<Types> {
     LogIdOf::<Types>::new(CommittedLeaderIdOf::<Types>::new(1, 7), index)
 }
 
-fn entry(index: u64, change: Kind) -> EntryOf<Types> {
+pub(super) fn entry(index: u64, change: Kind) -> EntryOf<Types> {
     EntryOf::<Types>::new_normal(
         id(index),
         Proposal {
@@ -25,10 +25,10 @@ fn entry(index: u64, change: Kind) -> EntryOf<Types> {
     )
 }
 
-struct Dice(u64);
+pub(super) struct Dice(pub(super) u64);
 
 impl Dice {
-    fn roll(&mut self, sides: u64) -> u64 {
+    pub(super) fn roll(&mut self, sides: u64) -> u64 {
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -93,7 +93,7 @@ impl Reference {
     }
 }
 
-async fn open(directory: &std::path::Path) -> (Log, Machine) {
+pub(super) async fn open(directory: &std::path::Path) -> (Log, Machine) {
     let mut log = Log::open(&directory.join("log")).expect("the log opens");
     let machine = Machine::open(&directory.join("state.sqlite"), &mut log)
         .await
@@ -101,7 +101,7 @@ async fn open(directory: &std::path::Path) -> (Log, Machine) {
     (log, machine)
 }
 
-async fn applied(log: &mut Log, machine: &mut Machine, entries: Vec<EntryOf<Types>>) {
+pub(super) async fn applied(log: &mut Log, machine: &mut Machine, entries: Vec<EntryOf<Types>>) {
     let last = entries.last().map(|entry| entry.log_id).expect("entries");
     log.append(entries.clone(), IOFlushed::noop())
         .await
@@ -139,7 +139,7 @@ fn same(machine: &Machine, reference: &Reference, case: &str) {
 /// hidden point and its place), wake, are captured into points (a hibernated
 /// one carrying its hidden point on), stop and are removed; networks are made
 /// and removed. Some changes are refused, as some are in a cluster.
-struct Story {
+pub(super) struct Story {
     machines: Vec<(u64, Life)>,
     place: u64,
     hidden: u64,
@@ -169,7 +169,7 @@ fn transition(machine: u64, to: virtax_machine::proto::Phase) -> Kind {
 }
 
 impl Story {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             machines: Vec::new(),
             place: 0,
@@ -177,7 +177,7 @@ impl Story {
         }
     }
 
-    fn start() -> Vec<Kind> {
+    pub(super) fn start() -> Vec<Kind> {
         vec![
             Kind::Join(proto::JoinNode {
                 name: String::from("w1"),
@@ -217,7 +217,7 @@ impl Story {
     }
 
     /// The changes of the next step, at `index`.
-    fn step(&mut self, index: u64, dice: &mut Dice) -> Vec<Kind> {
+    pub(super) fn step(&mut self, index: u64, dice: &mut Dice) -> Vec<Kind> {
         use virtax_machine::proto::Phase;
         let some = self
             .machines

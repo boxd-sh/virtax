@@ -55,6 +55,39 @@ pub struct Agreed {
     pub change: proto::Change,
     pub at: Position,
     pub trace: Option<virtax_program::TraceContext>,
+    /// What the change did to machines, on a node that tells it (a control
+    /// node); empty on the others.
+    pub machines: Vec<MachineEvent>,
+}
+
+/// What one agreed change did to one machine, as a control node tells it:
+/// worked out from the state before and after that change alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MachineEvent {
+    Created {
+        machine: String,
+    },
+    Phase {
+        machine: String,
+        from: i32,
+        to: i32,
+    },
+    /// From one worker to another; a machine placed or taken off a worker
+    /// is not a move.
+    Moved {
+        machine: String,
+        from: String,
+        to: String,
+    },
+    /// A move, hibernation or start called off, newly or once more.
+    CalledOff {
+        machine: String,
+        doing: i32,
+        why: String,
+    },
+    Removed {
+        machine: String,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -174,8 +207,13 @@ impl Cluster {
 
     pub async fn start(node: Node, common: Common, keep: &Path) -> Result<Self, Unstarted> {
         let proof = NodeProof::new(common.node_key.as_ref());
-        let (raft, shared) =
-            raft::start(node.name(), keep, raft::Network::new(proof.clone())).await?;
+        let (raft, shared) = raft::start(
+            node.name(),
+            keep,
+            raft::Network::new(proof.clone()),
+            matches!(node, Node::Control(_)),
+        )
+        .await?;
         if let Node::Control(_) = node
             && let Some(why) = shared.held()
         {

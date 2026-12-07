@@ -5245,6 +5245,7 @@ dependencies = [
  "http-body-util",
  "instant-acme",
  "libc",
+ "opentelemetry",
  "prost",
  "prost-types",
  "protox",
