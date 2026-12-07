@@ -293,3 +293,27 @@ fn a_disk_whose_machine_is_arriving_or_whose_let_go_is_under_way_is_not_let_go()
         assert_eq!(not_let_go(&state, "d"), None, "{case}");
     }
 }
+
+/// A machine arriving on w1 and stopped there: the stop ends `arriving` at
+/// once, and its disk stays open on w1 until w1 says the machine stopped,
+/// after w1 let the disk go (unfrozen, as its machine never ran there).
+#[test]
+fn probe_a_disk_whose_arriving_machine_is_being_stopped() {
+    let mut state = with(
+        &[("l0", Is::Live)],
+        Some("w1"),
+        Some("w1"),
+        vec![held("w1", "l0")],
+    );
+    let mut machine = arriving_machine("d", "w0");
+    machine.on = Some(String::from("w1"));
+    machine.set_wanted(Phase::Stopped);
+    machine.set_phase(Phase::Running);
+    machine.arriving = None;
+    state.machines.push(machine);
+    eprintln!(
+        "PROBE945b not_let_go={:?} not_whole={:?}",
+        not_let_go(&state, "d"),
+        not_whole(&state, "d")
+    );
+}
