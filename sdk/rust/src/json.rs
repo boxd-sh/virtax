@@ -506,6 +506,7 @@ fn conflict<M: SerializeMap>(failure: &Conflict, out: &mut Object<M>) -> Result<
             out.field("disk", disk)?;
             out.field("worker", worker)
         }
+        Conflict::DiskNotWhole { disk } => out.field("disk", disk),
         Conflict::NotReady { what } => match what {
             Unready::Disk(disk) => out.field("disk", disk),
             Unready::Point(point) => out.field("point", point),

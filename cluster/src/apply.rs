@@ -159,6 +159,7 @@ failures! {
     model::DiskFrozen => "virtax.machine.DiskFrozen", Conflict, "a frozen disk can be copied, and no machine can have it as a block";
     model::DiskHeld => "virtax.machine.DiskHeld", Conflict, "a point still has the disk";
     model::DiskNotLetGo => "virtax.machine.DiskNotLetGo", Conflict, "another worker has not let the disk go yet";
+    model::DiskNotWhole => "virtax.machine.DiskNotWhole", Conflict, "the disk was let go by a move that did not finish, and its newest writes were never made whole in the pool";
     model::NotReady => "virtax.machine.NotReady", Conflict, "it is still being made";
     model::NeverReady => "virtax.machine.NeverReady", Conflict, "the disk could not be made, and never becomes ready";
     model::NameTwice => "virtax.machine.NameTwice", Invalid, "two devices of a machine have the same name";
@@ -1291,6 +1292,32 @@ fn let_go(state: &proto::State, disk: &str) -> Result<(), Refusal> {
         .into()),
         _ => Ok(()),
     }
+}
+
+/// Whether `disk` was last let go without being made whole: some place of
+/// its live layer is held by a worker that neither has the volume open nor
+/// holds it. A worker that writes a layer holds its places until it seals
+/// them; one that let the volume go as it was (a move agreed whose machine
+/// never ran where it went) leaves them held, and no worker will seal them
+/// until the disk is opened again. Freezing that layer for a copy or a point
+/// would leave it frozen and never sealed, readable nowhere, for the copy and
+/// the disk alike; a start opens it live, and the stop that follows seals it.
+pub fn not_whole(state: &proto::State, disk: &str) -> Option<model::DiskNotWhole> {
+    let volume = volume_at(state, disk).map(|at| &state.volumes[at])?;
+    let top = volume.chain.last().filter(|top| top.is() == Is::Live)?;
+    let live = disk_layer(&top.layer);
+    let writers = [volume.open.as_deref(), volume.held.as_deref()];
+    state
+        .segments
+        .iter()
+        .any(|segment| {
+            matches!(&segment.r#use, Some(proto::segment::Use::Held(held))
+                if held.layer.as_ref() == Some(&live)
+                    && !writers.contains(&Some(held.by.as_str())))
+        })
+        .then(|| model::DiskNotWhole {
+            disk: String::from(disk),
+        })
 }
 
 /// The volumes of a disk, those whose chain has a layer, or every volume
@@ -2638,6 +2665,8 @@ mod memory_given_back_tests;
 
 #[cfg(test)]
 mod held_tests;
+#[cfg(test)]
+mod not_whole_tests;
 
 #[cfg(test)]
 mod move_held_tests;

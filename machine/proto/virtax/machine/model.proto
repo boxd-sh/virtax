@@ -316,6 +316,13 @@ message DiskNotLetGo {
   string worker = 2;
 }
 
+// The disk was let go by a move that did not finish, and its newest writes
+// were never made whole in the pool: it is not copied, nor its machine
+// captured, until starting its machine and stopping it once makes it whole.
+message DiskNotWhole {
+  string disk = 1;
+}
+
 message NeverReady {
   string disk = 1;
   string why = 2;

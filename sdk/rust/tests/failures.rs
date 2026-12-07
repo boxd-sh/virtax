@@ -378,6 +378,18 @@ fn table() -> Vec<Sent> {
         },
         Sent {
             code: Code::FailedPrecondition,
+            sentence: "the disk was let go by a move that did not finish, and its newest writes were never made whole in the pool",
+            name: "virtax.machine.DiskNotWhole",
+            detail: model::DiskNotWhole {
+                disk: "dsk_1".into(),
+            }
+            .encode_to_vec(),
+            shown: &["disk dsk_1"],
+            class: Class::Conflict,
+            is: |e| matches!(e, Error::Conflict(Conflict::DiskNotWhole { .. })),
+        },
+        Sent {
+            code: Code::FailedPrecondition,
             sentence: "the machine is not between two workers",
             name: "virtax.cluster.NotArriving",
             detail: cluster::NotArriving {

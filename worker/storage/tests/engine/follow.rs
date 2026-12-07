@@ -1223,3 +1223,164 @@ fn a_follow_carrying_the_writers_places_keeps_up_with_a_writer_the_view_lags() {
         .expect("a take over");
     model.check(&taken);
 }
+
+/// A single-layer disk let go unfrozen by both workers of a move whose
+/// machine never ran where it went: written on worker-0, followed by worker-1,
+/// released, switched to worker-1, given up by worker-0 as it was; worker-1
+/// let it go without opening it. Its live layer's places stay held by
+/// worker-1, which no longer has it.
+fn let_go_unfrozen_by_both(place: &Place, model: &mut Model) {
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(model, &disk, 41, 100);
+    disk.flush().expect("a flush");
+    let destination = place.worker("worker-1");
+    destination
+        .follow(&volume, Some(pushed(place, "v-0")))
+        .expect("a follow");
+    source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(place, "v-0", "worker-0", "worker-1");
+    source.give_up_volume(&volume).expect("given up");
+    destination.unfollow(&volume);
+    place.record.put("v", SIZE, &[], Some("v-0"), None);
+    destination.stop();
+    source.stop();
+    assert!(
+        !held_by(place, "worker-1", "v-0").is_empty(),
+        "its live layer's places are held by worker-1, which no longer has it"
+    );
+}
+
+/// Frozen for a copy as it is, the layer is never sealed: neither the copy
+/// nor the disk opens anywhere. This is what the control API refuses
+/// (DiskNotWhole) before the disk is made whole.
+#[test]
+fn a_copy_of_a_disk_let_go_unfrozen_opens_nowhere() {
+    let place = Place::small();
+    let mut model = Model::new(SIZE);
+    let_go_unfrozen_by_both(&place, &mut model);
+    place.record.put("v", SIZE, &["v-0"], Some("v-1"), None);
+    place
+        .record
+        .put("c", SIZE, &["v-0"], Some("c-0"), Some("worker-2"));
+    let third = place.worker("worker-2");
+    assert!(
+        third.warm(&VolumeName::from("c")).is_err(),
+        "the copy does not open"
+    );
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-2"));
+    assert!(
+        third.warm(&VolumeName::from("v")).is_err(),
+        "nor does the disk"
+    );
+    third.stop();
+}
+
+/// The way out: the disk's machine started on another worker opens its live
+/// layer from the pool, and its stop freezes it and seals it whole, the old
+/// holder's places with it; then a copy opens whole elsewhere, and so does
+/// the disk.
+#[test]
+fn a_disk_let_go_unfrozen_is_made_whole_by_a_start_and_a_stop() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    let_go_unfrozen_by_both(&place, &mut model);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-2"));
+    let third = place.worker("worker-2");
+    let started = third
+        .warm(&volume)
+        .expect("its machine starts: the layer opens live");
+    model.check(&started);
+    let told = place.record.told().len();
+    third.drop_volume(&volume).expect("its machine stops");
+    let fresh = place.record.told()[told..]
+        .iter()
+        .find_map(|told| match told {
+            Told::Frozen {
+                volume: frozen,
+                live,
+            } if *frozen == volume => Some(live.clone()),
+            _ => None,
+        })
+        .expect("frozen at the stop");
+    assert!(
+        place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))),
+        "and told whole"
+    );
+    assert!(
+        held_by(&place, "worker-1", "v-0").is_empty(),
+        "the old holder's places are sealed with the rest"
+    );
+    third.stop();
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some(fresh.as_str()), None);
+    place
+        .record
+        .put("c", SIZE, &["v-0"], Some("c-0"), Some("worker-3"));
+    let fourth = place.worker("worker-3");
+    model.check(
+        &fourth
+            .warm(&VolumeName::from("c"))
+            .expect("a copy opens whole"),
+    );
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some(fresh.as_str()), Some("worker-3"));
+    model.check(&fourth.warm(&volume).expect("and so does the disk"));
+    fourth.stop();
+}
+
+/// A healthy disk, stopped normally on its worker, is copied as today: the
+/// copy and the disk open whole elsewhere.
+#[test]
+fn a_disk_stopped_normally_is_copied_as_before() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let worker = place.worker("worker-0");
+    let disk = worker.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 42, 100);
+    disk.flush().expect("a flush");
+    let told = place.record.told().len();
+    worker.drop_volume(&volume).expect("its machine stops");
+    let fresh = place.record.told()[told..]
+        .iter()
+        .find_map(|told| match told {
+            Told::Frozen { live, .. } => Some(live.clone()),
+            _ => None,
+        })
+        .expect("frozen at the stop");
+    worker.stop();
+    assert!(
+        held_by(&place, "worker-0", "v-0").is_empty(),
+        "sealed whole"
+    );
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some(fresh.as_str()), None);
+    place
+        .record
+        .put("c", SIZE, &["v-0"], Some("c-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    model.check(&other.warm(&VolumeName::from("c")).expect("the copy opens"));
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some(fresh.as_str()), Some("worker-1"));
+    model.check(&other.warm(&volume).expect("and the disk"));
+    other.stop();
+}

@@ -246,6 +246,20 @@ impl Service for Api {
                 _ => None,
             })
             .collect();
+        let state = self.state();
+        let not_whole = machine
+            .shape
+            .iter()
+            .flat_map(|shape| &shape.devices)
+            .find_map(|device| match &device.kind {
+                Some(device::Kind::Block(block)) => {
+                    virtax_cluster::apply::not_whole(&state, &block.disk)
+                }
+                _ => None,
+            });
+        if let Some(not_whole) = not_whole {
+            return Err(failure::refused(&not_whole));
+        }
         self.propose(Change::CaptureMachine(CaptureMachine {
             machine: request.machine,
             point: new_id(Kind::Point),

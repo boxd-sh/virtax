@@ -134,6 +134,10 @@ export type NoSuchPoint = Missing<"no such point", { point: PointId }>;
 export type NetworkInUse = Conflict<"machines still have nets on the network", { network: NetworkId }>;
 export type DiskInUse = Conflict<"a machine has the disk as a block", { disk: DiskId; machine: MachineId }>;
 export type DiskNotLetGo = Conflict<"another worker has not let the disk go yet", { disk: DiskId; worker: NodeName }>;
+export type DiskNotWhole = Conflict<
+  "the disk was let go by a move that did not finish, and its newest writes were never made whole in the pool",
+  { disk: DiskId }
+>;
 export type DiskFrozen = Conflict<"a frozen disk can be copied, and no machine can have it as a block", { disk: DiskId }>;
 export type DiskHeld = Conflict<"a point still has the disk", { disk: DiskId; point: PointId }>;
 export type NotReady = Conflict<"it is still being made", { disk: DiskId } | { point: PointId }>;
