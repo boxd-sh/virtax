@@ -130,6 +130,7 @@ async fn the_state_of_a_machine_handed_over_here_is_brought_before_the_move_is_a
         .unwrap();
     peers
         .expect(tonic::Request::new(crate::proto::ExpectRequest {
+            assets: false,
             attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),

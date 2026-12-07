@@ -368,3 +368,53 @@ fn the_image_of_the_same_files_keeps_its_name_from_build_to_build() {
          its release; then GUEST_LIKE becomes the new name."
     );
 }
+
+const GUEST_LIKE_GAINED: &str = "94b4305b62eda2fcbedab2ba37a68554e3b9034b6fcfd45fd3a0a44615ab717a";
+
+/// What a running machine's assets become when they gain init's next library
+/// and a guest service keeps its name from build to build: a worker getting
+/// ready for a move may have the very same assets from the worker the machine
+/// runs on, and the gains are made by vmms of older builds than the workers'.
+#[test]
+fn the_image_of_the_same_files_with_the_same_gains_keeps_its_name_from_build_to_build() {
+    let source = tempfile::tempdir().expect("a directory");
+    guest_like(source.path());
+    let added = tempfile::tempdir().expect("a directory");
+    let library = added.path().join("library");
+    fs::write(&library, pattern(90_000, 6)).expect("written");
+    fs::set_permissions(&library, fs::Permissions::from_mode(0o644)).expect("mode");
+    let service = added.path().join("db");
+    fs::create_dir_all(service.join("bin")).expect("a directory");
+    fs::set_permissions(&service, fs::Permissions::from_mode(0o755)).expect("mode");
+    fs::set_permissions(service.join("bin"), fs::Permissions::from_mode(0o755)).expect("mode");
+    fs::write(service.join("bin/db"), pattern(12_345, 7)).expect("written");
+    fs::set_permissions(service.join("bin/db"), fs::Permissions::from_mode(0o755)).expect("mode");
+    let cache = tempfile::tempdir().expect("a directory");
+    let mut shown = Assets {
+        from: vec![source.path().to_path_buf()],
+    }
+    .shown(cache.path())
+    .expect("the image is made");
+    shown
+        .gain(
+            &library,
+            &"init/2b0f8a7e1d4c63a95e7b10f2c8d4a6e9b3f5c7d1e2a4b6c8d0e1f3a5b7c9d1e3"
+                .parse()
+                .expect("a place"),
+        )
+        .expect("the library is gained");
+    shown
+        .gain(&service, &"services/db".parse().expect("a place"))
+        .expect("the service is gained");
+    let (name, _) = shown.seen(cache.path()).expect("the gained image is kept");
+    assert_eq!(
+        name.as_str(),
+        GUEST_LIKE_GAINED,
+        "this vmm names the image of the same files with the same gains {name}, where the vmm \
+         before named it {GUEST_LIKE_GAINED}: it adds files to an image otherwise, so the same \
+         gains made by this vmm and by an older one give images under different names. A move \
+         still takes a machine's image from the worker it runs on, but a change that means this \
+         must say so in its pull request and its release; then GUEST_LIKE_GAINED becomes the new \
+         name."
+    );
+}

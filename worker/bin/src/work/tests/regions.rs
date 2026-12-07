@@ -156,6 +156,7 @@ async fn each_regions_pages_stand_in_place_of_its_own_round_0_layer_on_a_machine
     );
     client
         .expect(crate::proto::ExpectRequest {
+            assets: false,
             attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),

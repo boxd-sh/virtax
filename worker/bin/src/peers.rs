@@ -1,4 +1,11 @@
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+
 use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
 use crate::names::{MachineId, NodeName};
@@ -22,6 +29,8 @@ pub enum Asked {
         /// Which attempt of the move this is; empty when the other worker
         /// does not say.
         attempt: String,
+        /// Whether the other worker answers for the assets its machines see.
+        shows: bool,
     },
     Bring(wire::Coming),
     Forget {
@@ -126,14 +135,143 @@ pub struct Asking {
 
 pub struct Peers {
     asking: mpsc::Sender<Asking>,
+    showing: Showing,
 }
 
 pub fn peers() -> (Peers, mpsc::Receiver<Asking>) {
     let (asking, asked) = mpsc::channel(16);
-    (Peers { asking }, asked)
+    (
+        Peers {
+            asking,
+            showing: Showing::default(),
+        },
+        asked,
+    )
+}
+
+/// The files of the assets the machines moving from this worker see, by
+/// their names, for the workers they move to.
+#[derive(Clone, Default)]
+pub struct Showing(Arc<Mutex<HashMap<String, Shown>>>);
+
+struct Shown {
+    file: PathBuf,
+    moves: usize,
+}
+
+/// One move's hold on the assets it shows: they are shown for as long as a
+/// move of a machine that sees them holds them.
+pub struct Shows {
+    showing: Showing,
+    seen: String,
+}
+
+impl Showing {
+    fn shown(&self) -> std::sync::MutexGuard<'_, HashMap<String, Shown>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn show(&self, seen: &str, file: PathBuf) -> Shows {
+        self.shown()
+            .entry(seen.to_owned())
+            .and_modify(|shown| shown.moves += 1)
+            .or_insert(Shown { file, moves: 1 });
+        Shows {
+            showing: self.clone(),
+            seen: seen.to_owned(),
+        }
+    }
+
+    fn file(&self, seen: &str) -> Option<PathBuf> {
+        self.shown().get(seen).map(|shown| shown.file.clone())
+    }
+}
+
+impl Drop for Shows {
+    fn drop(&mut self) {
+        if let Entry::Occupied(mut shown) = self.showing.shown().entry(self.seen.clone()) {
+            shown.get_mut().moves -= 1;
+            if shown.get().moves == 0 {
+                shown.remove();
+            }
+        }
+    }
+}
+
+const PAGE: usize = 4096;
+const PIECE: usize = 1 << 20;
+
+fn no_such_assets(seen: &str) -> Status {
+    virtax_program::failure(
+        tonic::Code::NotFound,
+        format!("this worker has no assets named {seen}"),
+        "virtax.worker.NoSuchAssets",
+        &wire::NoSuchAssets {
+            seen: seen.to_owned(),
+        },
+    )
+}
+
+/// The runs of `piece` that hold anything but zeros, a page at a time.
+fn data_runs(piece: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    for (index, page) in piece.chunks(PAGE).enumerate() {
+        if page.iter().all(|byte| *byte == 0) {
+            continue;
+        }
+        let start = index * PAGE;
+        let end = start + page.len();
+        match runs.last_mut() {
+            Some(run) if run.end == start => run.end = end,
+            _ => runs.push(start..end),
+        }
+    }
+    runs
+}
+
+fn send_assets(
+    file: &std::fs::File,
+    size: u64,
+    send: &mpsc::Sender<Result<wire::AssetsChunk, Status>>,
+) {
+    let mut piece = vec![0; PIECE];
+    let mut at = 0;
+    let mut sent = false;
+    while at < size {
+        let length = usize::try_from((size - at).min(PIECE as u64)).unwrap_or(PIECE);
+        if let Err(error) = file.read_exact_at(&mut piece[..length], at) {
+            let _ = send.blocking_send(Err(Status::unavailable(format!(
+                "the assets cannot be read: {error}"
+            ))));
+            return;
+        }
+        for run in data_runs(&piece[..length]) {
+            let chunk = wire::AssetsChunk {
+                size,
+                at: at + run.start as u64,
+                data: bytes::Bytes::copy_from_slice(&piece[run]),
+            };
+            if send.blocking_send(Ok(chunk)).is_err() {
+                return;
+            }
+            sent = true;
+        }
+        at += length as u64;
+    }
+    if !sent {
+        let _ = send.blocking_send(Ok(wire::AssetsChunk {
+            size,
+            at: 0,
+            data: bytes::Bytes::new(),
+        }));
+    }
 }
 
 impl Peers {
+    pub fn showing(&self) -> Showing {
+        self.showing.clone()
+    }
+
     async fn ask(&self, asked: Asked) -> Result<(), Status> {
         let (answer, answered) = oneshot::channel();
         self.asking
@@ -153,6 +291,25 @@ impl Peers {
 
 #[tonic::async_trait]
 impl Workers for Peers {
+    async fn assets(
+        &self,
+        request: Request<wire::AssetsRequest>,
+    ) -> Result<Response<tonic::codegen::BoxStream<wire::AssetsChunk>>, Status> {
+        let seen = request.into_inner().seen;
+        let file = self
+            .showing
+            .file(&seen)
+            .ok_or_else(|| no_such_assets(&seen))?;
+        let opened = std::fs::File::open(&file).map_err(|_| no_such_assets(&seen))?;
+        let size = opened
+            .metadata()
+            .map_err(|error| Status::unavailable(format!("the assets cannot be read: {error}")))?
+            .len();
+        let (send, chunks) = mpsc::channel(4);
+        tokio::task::spawn_blocking(move || send_assets(&opened, size, &send));
+        Ok(Response::new(Box::pin(ReceiverStream::new(chunks))))
+    }
+
     async fn expect(
         &self,
         request: Request<wire::ExpectRequest>,
@@ -162,12 +319,14 @@ impl Workers for Peers {
             from,
             built,
             attempt,
+            assets,
         } = request.into_inner();
         self.ask(Asked::Expect {
             machine: machine.as_str().into(),
             from: from.as_str().into(),
             built,
             attempt,
+            shows: assets,
         })
         .await?;
         Ok(Response::new(wire::ExpectAnswer {
@@ -438,6 +597,75 @@ pub fn connections_of(connections: &wire::Connections) -> virtax_network::Connec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn asked_for(peers: &Peers, seen: &str) -> Result<Vec<wire::AssetsChunk>, Status> {
+        use tokio_stream::StreamExt;
+        let mut chunks = peers
+            .assets(Request::new(wire::AssetsRequest {
+                seen: seen.to_owned(),
+            }))
+            .await?
+            .into_inner();
+        let mut all = Vec::new();
+        while let Some(chunk) = chunks.next().await {
+            all.push(chunk?);
+        }
+        Ok(all)
+    }
+
+    /// The assets a moving machine sees are sent as the one file they are,
+    /// its pages of zeros left out as holes, for as long as a move holds
+    /// them; then a worker asking for them is told this worker has none.
+    #[tokio::test]
+    async fn the_assets_a_move_shows_are_sent_whole_with_their_holes_and_only_while_it_shows_them()
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("seen.assets");
+        let mut bytes = vec![0u8; 5 * PIECE / 2];
+        bytes[..PAGE].fill(1);
+        bytes[3 * PAGE..5 * PAGE].fill(2);
+        bytes[PIECE + 7] = 3;
+        let size = bytes.len() as u64 + 3 * PAGE as u64;
+        std::fs::write(&file, &bytes).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        let (peers, _asked) = peers();
+        let shows = peers.showing().show("named", file);
+        let chunks = asked_for(&peers, "named").await.unwrap();
+        assert!(chunks.iter().all(|chunk| chunk.size == size));
+        let pieces: Vec<(u64, usize)> = chunks
+            .iter()
+            .map(|chunk| (chunk.at, chunk.data.len()))
+            .collect();
+        assert_eq!(
+            pieces,
+            vec![(0, PAGE), (3 * PAGE as u64, 2 * PAGE), (PIECE as u64, PAGE)]
+        );
+        let mut made = vec![0u8; usize::try_from(size).unwrap()];
+        for chunk in &chunks {
+            let at = usize::try_from(chunk.at).unwrap();
+            made[at..at + chunk.data.len()].copy_from_slice(&chunk.data);
+        }
+        bytes.resize(made.len(), 0);
+        assert_eq!(made, bytes);
+
+        drop(shows);
+        let refused = asked_for(&peers, "named").await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::NotFound);
+        assert_eq!(
+            virtax_program::failure_detail::<wire::NoSuchAssets>(
+                &refused,
+                "virtax.worker.NoSuchAssets"
+            ),
+            Some(wire::NoSuchAssets {
+                seen: "named".into()
+            })
+        );
+    }
 
     #[test]
     fn connections_cross_between_workers_unchanged() {

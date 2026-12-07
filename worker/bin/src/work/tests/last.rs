@@ -179,6 +179,7 @@ async fn coming_shaped(built: Option<vmm::AsBuilt>, shape: impl FnOnce(&mut Stat
     );
     client
         .expect(crate::proto::ExpectRequest {
+            assets: false,
             attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),
@@ -458,6 +459,7 @@ impl Coming {
     async fn expect_attempt(&mut self, attempt: &str) {
         self.client
             .expect(crate::proto::ExpectRequest {
+                assets: false,
                 machine: "m".into(),
                 from: "worker-0".into(),
                 built: None,
@@ -854,6 +856,7 @@ async fn a_worker_that_lost_a_machines_last_runs_it_once_it_is_sent_again() {
     assert_eq!(lost.code(), tonic::Code::NotFound, "{}", lost.message());
     client
         .expect(crate::proto::ExpectRequest {
+            assets: false,
             attempt: "again".into(),
             machine: "m".into(),
             from: "worker-0".into(),

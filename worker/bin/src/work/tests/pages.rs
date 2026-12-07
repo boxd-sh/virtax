@@ -153,6 +153,7 @@ async fn a_coming_machines_pages_are_written_into_its_regions_here_and_let_go_if
     );
     client
         .expect(crate::proto::ExpectRequest {
+            assets: false,
             attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),
@@ -345,6 +346,7 @@ async fn the_pages_sent_straight_stand_in_place_of_the_layer_they_were_sent_from
     );
     client
         .expect(crate::proto::ExpectRequest {
+            assets: false,
             attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),

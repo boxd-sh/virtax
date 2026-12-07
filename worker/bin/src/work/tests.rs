@@ -352,6 +352,7 @@ mod bounded;
 mod brought;
 mod calledoff;
 mod disks;
+mod fetched;
 mod forgotten;
 mod handover;
 mod held;
@@ -734,6 +735,9 @@ struct FakeAssets {
     shown: Mutex<BTreeMap<String, String>>,
     /// Machines whose vmm cannot say what assets they see.
     unsayable: Mutex<BTreeSet<String>>,
+    /// Where the vmms keep assets by name, when a test has them build a
+    /// machine ahead only over assets they have, as the real one does.
+    cache: Mutex<Option<PathBuf>>,
 }
 
 impl FakeAssets {
@@ -1071,6 +1075,24 @@ impl Vmm for FakeVmm {
             if held.holding.is_some() {
                 return Err(Status::failed_precondition(
                     "this vmm already has a machine",
+                ));
+            }
+            if let Some(cache) = self.8.cache.lock().unwrap().clone()
+                && let Some(taken) = request
+                    .built
+                    .as_ref()
+                    .and_then(|built| built.assets.clone())
+                && taken != self.8.own()
+                && !cache.join("seen").join(format!("{taken}.assets")).exists()
+            {
+                return Err(virtax_program::failure(
+                    tonic::Code::FailedPrecondition,
+                    "the state was taken on other assets",
+                    "virtax.vmm.OtherAssets",
+                    &vmm::OtherAssets {
+                        taken,
+                        handed: Some(self.8.own()),
+                    },
                 ));
             }
             held.prepared = Some((
@@ -1545,6 +1567,15 @@ impl FakeProcesses {
 }
 
 impl Processes for FakeProcesses {
+    fn assets(&self) -> PathBuf {
+        self.assets
+            .cache
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("virtax-fake-assets"))
+    }
+
     fn make_tap(&self, tap: &str) -> anyhow::Result<()> {
         self.taps.lock().unwrap().insert(tap.to_owned());
         Ok(())
@@ -4700,6 +4731,7 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
     use crate::proto::workers_server::Workers;
     let expect = || {
         tonic::Request::new(crate::proto::ExpectRequest {
+            assets: false,
             attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),

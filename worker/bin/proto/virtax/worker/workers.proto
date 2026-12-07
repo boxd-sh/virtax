@@ -29,6 +29,26 @@ service Workers {
   // where it is, ahead of its hold, and once more after it runs here: what
   // this worker's packet programs need to know of them, with nothing pointed.
   rpc Carry(CarryRequest) returns (CarryAnswer);
+  // The assets a machine on this worker sees, by their name, as the one file
+  // they are, for a worker getting ready to take the machine that does not
+  // have them. Refused with NoSuchAssets for a name no machine here sees.
+  rpc Assets(AssetsRequest) returns (stream AssetsChunk);
+}
+
+message AssetsRequest {
+  string seen = 1;
+}
+
+// A piece of the assets' file: `data` at `at`. What no chunk covers, up to
+// `size`, is zeros, left as a hole. Every chunk says the file's size.
+message AssetsChunk {
+  uint64 size = 1;
+  uint64 at = 2;
+  bytes data = 3;
+}
+
+message NoSuchAssets {
+  string seen = 1;
 }
 
 message RedirectRequest {
@@ -68,6 +88,9 @@ message ExpectRequest {
   // the same worker under another attempt gives up what it made for that one
   // and starts over. Empty from a worker that does not say.
   string attempt = 4;
+  // This worker answers Assets for the assets of the machines on it. A
+  // worker that does not say so is not asked for them.
+  bool assets = 5;
 }
 
 message ExpectAnswer {

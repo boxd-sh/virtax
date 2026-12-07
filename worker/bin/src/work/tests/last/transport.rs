@@ -249,6 +249,7 @@ async fn expect_attempt(coming: &mut Coming, attempt: &str) {
     coming
         .client
         .expect(crate::proto::ExpectRequest {
+            assets: false,
             attempt: attempt.into(),
             machine: "m".into(),
             from: "worker-0".into(),
@@ -461,6 +462,7 @@ async fn a_stuck_write_holds_nothing_behind_it_and_nothing_is_laid_after_its_att
     .expect("the call-off is answered within the bound, not when the write ends")
     .expect("the call-off is answered");
     let second = || crate::proto::ExpectRequest {
+        assets: false,
         attempt: "second".into(),
         machine: "m".into(),
         from: "worker-0".into(),

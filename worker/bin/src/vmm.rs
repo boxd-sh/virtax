@@ -110,6 +110,11 @@ pub trait Processes: Send + Sync + 'static {
     fn make_tap(&self, tap: &str) -> anyhow::Result<()>;
 
     fn remove_tap(&self, tap: &str);
+
+    /// Where the vmms keep the assets they made, gained or were given.
+    fn assets(&self) -> PathBuf {
+        PathBuf::from(virtax_vmm::assets::CACHE)
+    }
 }
 
 pub struct Program {
@@ -119,6 +124,12 @@ pub struct Program {
 }
 
 impl Processes for Program {
+    fn assets(&self) -> PathBuf {
+        self.assets
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(virtax_vmm::assets::CACHE))
+    }
+
     fn spawn(&self, socket: &Path) -> anyhow::Result<()> {
         let log = std::fs::File::create(socket.with_extension("log"))?;
         let mut command = tokio::process::Command::new(&self.program);

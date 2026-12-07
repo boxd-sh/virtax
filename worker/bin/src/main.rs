@@ -753,6 +753,7 @@ async fn serve<C: cluster::Cluster>(
     let landing = work::Landing::default();
     let runs = work::runs::Runs::default();
     let (peers, asked) = peers::peers();
+    let showing = peers.showing();
     let workers = {
         let peers_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(
             virtax_program::telemetry::grpc::GrpcTrust::Internal,
@@ -915,7 +916,8 @@ async fn serve<C: cluster::Cluster>(
             .zip(flags.library.as_deref())
             .map(|(assets, name)| services::library::Library::in_assets(assets, name)),
     )
-    .with_vmm_telemetry(vmm_telemetry);
+    .with_vmm_telemetry(vmm_telemetry)
+    .with_showing(showing);
     let worker = worker.answering(asked);
     tokio::try_join!(
         async { replica.await?.map_err(anyhow::Error::from) },

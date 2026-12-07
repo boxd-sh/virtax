@@ -717,6 +717,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let answer = tokio::time::timeout(
             EXPECTING,
             peer.expect(crate::proto::ExpectRequest {
+                assets: false,
                 machine: id.0.clone(),
                 from: self.shared.node().0,
                 built: None,

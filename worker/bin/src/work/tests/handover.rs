@@ -229,6 +229,8 @@ pub(super) struct Handed {
     pub(super) comings: Vec<crate::proto::Coming>,
     /// How each expect said the machine is built.
     pub(super) expected: Vec<Option<vmm::AsBuilt>>,
+    /// Whether each expect said worker-0 answers for its machines' assets.
+    pub(super) shows: Vec<bool>,
     /// What worker-0's storage server was ordered and did.
     pub(super) here: Arc<Mutex<Here>>,
     /// The cluster's state once the move ended.
@@ -355,12 +357,14 @@ pub(super) async fn hand_over_shaped(
     }
     let comings = Arc::new(Mutex::new(Vec::<crate::proto::Coming>::new()));
     let expected = Arc::new(Mutex::new(Vec::<Option<vmm::AsBuilt>>::new()));
+    let shows = Arc::new(Mutex::new(Vec::<bool>::new()));
     let redirects = Arc::new(Mutex::new(Vec::new()));
     let processes = Arc::new(FakeProcesses::default());
     let answering = {
-        let (comings, expected, redirects, processes) = (
+        let (comings, expected, shows, redirects, processes) = (
             comings.clone(),
             expected.clone(),
+            shows.clone(),
             redirects.clone(),
             processes.clone(),
         );
@@ -374,8 +378,11 @@ pub(super) async fn hand_over_shaped(
                         }
                         comings.lock().unwrap().push(coming);
                     }
-                    crate::peers::Asked::Expect { built, .. } => {
+                    crate::peers::Asked::Expect {
+                        built, shows: said, ..
+                    } => {
                         expected.lock().unwrap().push(built);
+                        shows.lock().unwrap().push(said);
                     }
                     crate::peers::Asked::Redirect {
                         request,
@@ -733,6 +740,7 @@ pub(super) async fn hand_over_shaped(
     answering.abort();
     let comings = comings.lock().unwrap().clone();
     let expected = expected.lock().unwrap().clone();
+    let shows = shows.lock().unwrap().clone();
     let redirects = redirects.lock().unwrap().clone();
     let stayed = local
         .stayed()
@@ -743,6 +751,7 @@ pub(super) async fn hand_over_shaped(
     Handed {
         comings,
         expected,
+        shows,
         here,
         state: local.state(),
         phases,
@@ -786,11 +795,18 @@ async fn the_worker_a_machine_moves_to_is_told_how_its_vmm_here_has_it_built() {
         }],
         assets: Some("the assets the machine sees".into()),
     };
-    let Handed { expected, .. } = hand_over(Some(built.clone())).await;
+    let Handed {
+        expected, shows, ..
+    } = hand_over(Some(built.clone())).await;
     assert_eq!(
         expected,
         vec![Some(built)],
         "worker-1 is asked once to expect the machine, told how it is built here"
+    );
+    assert_eq!(
+        shows,
+        vec![true],
+        "worker-1 is told it may ask this worker for the assets the machine sees"
     );
 }
 
