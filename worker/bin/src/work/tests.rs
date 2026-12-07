@@ -1707,6 +1707,7 @@ impl FakeStorage {
                     .cloned()
                     .unwrap_or_default();
                 vec![told(wire::told::Told::Warm(wire::TellWarm {
+                    held: warm.until_resumed,
                     volume: warm.volume,
                     live,
                 }))]
@@ -1834,6 +1835,7 @@ impl FakeStorage {
                 vec![told(wire::told::Told::Warm(wire::TellWarm {
                     volume: take.volume,
                     live,
+                    held: take.until_resumed,
                 }))]
             }
             O::Unfollow(unfollow) => {
@@ -2059,6 +2061,7 @@ impl StorageLink for FakeStorage {
                 .send(told(wire::told::Told::Warm(wire::TellWarm {
                     volume,
                     live,
+                    held: false,
                 })))
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;

@@ -243,12 +243,13 @@ pub fn seen_in(seen: crate::Seen) -> SeenFile {
 pub fn told(told: &Told) -> crate::Told {
     crate::Told {
         told: Some(match told {
-            Told::Warm { volume, live } => crate::told::Told::Warm(crate::TellWarm {
+            Told::Warm { volume, live, held } => crate::told::Told::Warm(crate::TellWarm {
                 volume: volume.as_str().to_owned(),
                 live: live
                     .as_ref()
                     .map(|live| live.as_str().to_owned())
                     .unwrap_or_default(),
+                held: *held,
             }),
             Told::Kept(point) => crate::told::Told::Kept(crate::TellKept {
                 point: point.as_str().to_owned(),
@@ -353,7 +354,11 @@ pub fn told(told: &Told) -> crate::Told {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Order {
-    Warm(VolumeName),
+    Warm {
+        volume: VolumeName,
+        /// Held released until the volume is resumed, if this opens it.
+        until_resumed: bool,
+    },
     Freeze {
         volume: VolumeName,
         live: LayerName,
@@ -389,13 +394,18 @@ pub enum Order {
     TakeOver {
         volume: VolumeName,
         tail: Tail,
+        /// Held released until the volume is resumed.
+        until_resumed: bool,
     },
     Unfollow(VolumeName),
 }
 
 pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
     match ordered.order {
-        Some(crate::ordered::Order::Warm(warm)) => volume_name(warm.volume).map(Order::Warm),
+        Some(crate::ordered::Order::Warm(warm)) => Ok(Order::Warm {
+            volume: volume_name(warm.volume)?,
+            until_resumed: warm.until_resumed,
+        }),
         Some(crate::ordered::Order::Freeze(freeze)) => Ok(Order::Freeze {
             volume: volume_name(freeze.volume)?,
             live: layer_name(freeze.live)?,
@@ -450,6 +460,7 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
                 .collect(),
         }),
         Some(crate::ordered::Order::TakeOver(take)) => Ok(Order::TakeOver {
+            until_resumed: take.until_resumed,
             volume: volume_name(take.volume)?,
             tail: Tail {
                 live: layer_name(take.live)?,

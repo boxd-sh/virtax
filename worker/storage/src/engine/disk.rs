@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::cluster::{LayerName, VolumeName};
 use super::extents::{Piece, Place};
@@ -126,7 +126,18 @@ pub struct Disk {
     volume: VolumeName,
     size: AtomicU64,
     chain: RwLock<Arc<Chain>>,
+    /// Whether the end of the latest wait for the live layer to take writes
+    /// was said yet.
+    wait_told: AtomicBool,
 }
+
+/// How long a write that waits for its live layer to take writes waits
+/// between two warnings that it still does.
+const WAITING_WARNED_EVERY: Duration = Duration::from_secs(5);
+
+/// How long a write that waits for its live layer yields before it sleeps:
+/// a freeze puts a new live layer in place within this.
+const WAITING_YIELDS: Duration = Duration::from_micros(200);
 
 impl From<StoreError> for DiskError {
     fn from(error: StoreError) -> Self {
@@ -158,6 +169,7 @@ impl Disk {
             volume,
             size: AtomicU64::new(size),
             chain: RwLock::new(Arc::new(chain.counted(None))),
+            wait_told: AtomicBool::new(true),
         }
     }
 
@@ -175,6 +187,15 @@ impl Disk {
             true => Err(from),
             false => Ok(from),
         }
+    }
+
+    /// Whether the live layer takes no write here: let go for a switch, or
+    /// held since it was taken over.
+    pub fn held(&self) -> bool {
+        self.chain()
+            .live
+            .as_ref()
+            .is_some_and(|live| live.is_released())
     }
 
     pub(super) fn chain(&self) -> Arc<Chain> {
@@ -279,15 +300,46 @@ impl Disk {
         Ok(())
     }
 
+    /// Appends `write` to the live layer. While the layer takes no write (a
+    /// freeze puts a new one in place, it is let go for a switch, or it was
+    /// taken over and is held until its machine runs here) the write waits,
+    /// saying so every few seconds; it fails only once the layer is given up
+    /// here.
     fn append(&self, write: Write<'_>) -> Result<(), DiskError> {
+        let mut waiting: Option<(Instant, Instant)> = None;
         loop {
             let chain = self.chain();
             let Some(live) = &chain.live else {
                 return Err(DiskError::ReadOnly(self.volume.clone()));
             };
             match live.append(&[write]) {
-                Ok(()) => return Ok(()),
-                Err(AppendError::Sealed) => std::thread::yield_now(),
+                Ok(()) => {
+                    if let Some((since, _)) = waiting
+                        && !self.wait_told.swap(true, Ordering::AcqRel)
+                    {
+                        tracing::info!(volume = %self.volume, layer = %live.name, waited_us = since.elapsed().as_micros(), "a write that waited for the live layer to take writes is written");
+                    }
+                    return Ok(());
+                }
+                Err(AppendError::Sealed) if live.is_dropped() => {
+                    return Err(DiskError::GivenUp(self.volume.clone()));
+                }
+                Err(AppendError::Sealed) => {
+                    let (since, warned) = waiting.get_or_insert_with(|| {
+                        self.wait_told.store(false, Ordering::Release);
+                        let now = Instant::now();
+                        (now, now)
+                    });
+                    match (since.elapsed() < WAITING_YIELDS, live.is_released()) {
+                        (true, _) => std::thread::yield_now(),
+                        (false, true) => live.wait_released(Duration::from_millis(100)),
+                        (false, false) => std::thread::sleep(Duration::from_millis(1)),
+                    }
+                    if warned.elapsed() >= WAITING_WARNED_EVERY {
+                        *warned = Instant::now();
+                        tracing::warn!(volume = %self.volume, layer = %live.name, waited_ms = since.elapsed().as_millis(), "a write waits: the volume's live layer takes no write here yet (let go for a switch, or held since it was taken over until its machine runs here)");
+                    }
+                }
                 Err(AppendError::Store(error)) => return Err(error.into()),
             }
         }

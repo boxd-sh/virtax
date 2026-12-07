@@ -215,6 +215,18 @@ impl Engine {
     }
 
     pub fn warm(&self, volume: &VolumeName) -> Result<Arc<Disk>, EngineError> {
+        self.warm_as(volume, false)
+    }
+
+    /// Warms `volume` for a machine on its way here that has not run here: a
+    /// live layer this opens is held released until [`Engine::resume`], as
+    /// one taken over is, and nothing of it is given back. A volume warm here
+    /// already is answered as it is.
+    pub fn warm_until_resumed(&self, volume: &VolumeName) -> Result<Arc<Disk>, EngineError> {
+        self.warm_as(volume, true)
+    }
+
+    fn warm_as(&self, volume: &VolumeName, until_resumed: bool) -> Result<Arc<Disk>, EngineError> {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
         }
@@ -252,7 +264,7 @@ impl Engine {
             frozen.push(self.frozen_layer(name, &segments)?);
         }
         let live = match &chain.live {
-            Some(name) => Some(self.live_layer(name, &segments)?),
+            Some(name) => Some(self.live_layer(name, &segments, until_resumed)?),
             None => None,
         };
         if let (Some(live), Some(left)) = (&live, &record.left)
@@ -765,21 +777,25 @@ impl Engine {
         &self,
         name: &LayerName,
         segments: &[Segment],
+        until_resumed: bool,
     ) -> Result<Arc<Layer>, EngineError> {
-        self.opening(name, || self.live_layer_once(name, segments))
+        self.opening(name, || self.live_layer_once(name, segments, until_resumed))
     }
 
     fn live_layer_once(
         &self,
         name: &LayerName,
         segments: &[Segment],
+        until_resumed: bool,
     ) -> Result<Arc<Layer>, EngineError> {
         if let Some(layer) = self.known(name) {
             return Ok(layer);
         }
         let any = AnyLayer::Disk(name.clone());
         let found = self.shared.pools.find(&any, segments)?;
-        self.give_back_strays(name, &found);
+        if !until_resumed {
+            self.give_back_strays(name, &found);
+        }
         if let Some(by) = found.map_writers.values().next() {
             tracing::error!(layer = %name, by, "a layer the volume's record has live is whole in the pool; it is not opened");
             return Err(EngineError::FrozenInPool {
@@ -799,6 +815,9 @@ impl Engine {
         } else {
             self.fresh(name)?
         };
+        if until_resumed {
+            layer.hold_released();
+        }
         self.remember(&layer);
         self.start_pushing(&layer);
         Ok(layer)

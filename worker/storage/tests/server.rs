@@ -468,6 +468,7 @@ async fn a_warm_order_asks_for_the_volume_and_a_vmm_then_attaches_without_asking
     let mut worker = server.talk().await;
     worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
         volume: "disk-a".to_owned(),
+        ..Default::default()
     }));
     worker.answer_volume("disk-a", 1 << 20).await;
 
@@ -586,12 +587,14 @@ async fn a_freeze_is_told_frozen_and_what_was_told_is_told_again_on_a_new_link()
     let mut worker = server.talk().await;
     worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
         volume: "disk-c".to_owned(),
+        ..Default::default()
     }));
     worker.answer_volume("disk-c", 1 << 20).await;
     let warm = |live: &str| {
         told::Told::Warm(virtax_storage::TellWarm {
             volume: "disk-c".to_owned(),
             live: live.to_owned(),
+            held: false,
         })
     };
     assert_eq!(
@@ -796,6 +799,7 @@ async fn a_dropped_volume_is_no_longer_served_and_is_told_dropped() {
     let mut worker = server.talk().await;
     worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
         volume: "disk-d".to_owned(),
+        ..Default::default()
     }));
     worker.answer_volume("disk-d", 1 << 20).await;
     assert!(matches!(worker.told().await, told::Told::Warm(_)));
@@ -863,6 +867,7 @@ async fn the_layers_kept_here_are_told_on_each_link_and_those_not_in_use_are_for
     assert_eq!(worker.local().await, vec![]);
     worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
         volume: "disk-l".to_owned(),
+        ..Default::default()
     }));
     worker.answer_volume("disk-l", 1 << 20).await;
     assert!(matches!(worker.told().await, told::Told::Warm(_)));
@@ -1420,6 +1425,7 @@ async fn a_layer_of_memory_and_a_frozen_layer_of_a_disk_go_into_the_pool_and_mem
 
             worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
                 volume: volume.clone(),
+                ..Default::default()
             }));
             worker.answer_volume(&volume, 1 << 30).await;
             worker.order(ordered::Order::Freeze(virtax_storage::OrderFreeze {
@@ -1488,6 +1494,7 @@ async fn an_order_that_cannot_be_carried_out_is_told_failed_and_not_again_on_a_n
     let unreadable = Ordered {
         order: Some(ordered::Order::Warm(virtax_storage::OrderWarm {
             volume: String::new(),
+            ..Default::default()
         })),
         trace: None,
     };
@@ -1586,6 +1593,7 @@ async fn a_grown_volume_is_served_at_its_new_size_and_never_shrinks() {
     let mut worker = server.talk().await;
     worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
         volume: "disk-g".to_owned(),
+        ..Default::default()
     }));
     worker.answer_volume("disk-g", 1 << 20).await;
     assert!(matches!(worker.told().await, told::Told::Warm(_)));
@@ -1629,6 +1637,92 @@ async fn a_worker_is_told_how_large_each_pool_volume_is_and_told_again_on_a_new_
         assert!(!told.pools.is_empty(), "{told:?}");
         assert!(told.pools.iter().all(|pool| pool.size > 0), "{told:?}");
         drop(worker);
+    }
+    server.stop().await;
+}
+
+/// Busy threads on every processor but one, while `busy` holds.
+fn load(busy: &Arc<std::sync::atomic::AtomicBool>) -> Vec<std::thread::JoinHandle<()>> {
+    let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
+    (1..cpus)
+        .map(|_| {
+            let busy = Arc::clone(busy);
+            std::thread::spawn(move || {
+                let mut spin = 0u64;
+                while busy.load(std::sync::atomic::Ordering::Relaxed) {
+                    spin = std::hint::black_box(spin.wrapping_add(1));
+                }
+            })
+        })
+        .collect()
+}
+
+fn figures(name: &str, mut took: Vec<Duration>) {
+    took.sort();
+    let at = |part: f64| took[((took.len() - 1) as f64 * part) as usize];
+    eprintln!(
+        "{name}: {} rounds, median {:?}, p90 {:?}, p99 {:?}, most {:?}",
+        took.len(),
+        at(0.5),
+        at(0.9),
+        at(0.99),
+        took[took.len() - 1]
+    );
+}
+
+/// What a volume held since it was opened costs to take its writes: the
+/// round trip of a Resume over the link, from the order to its tell, idle
+/// and with every other processor busy. Run with --ignored --nocapture.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn how_long_a_held_volume_takes_to_resume() {
+    let server = Server::start().await;
+    let mut worker = server.talk().await;
+    let busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for loaded in [false, true] {
+        busy.store(loaded, std::sync::atomic::Ordering::Relaxed);
+        let spinning = if loaded { load(&busy) } else { Vec::new() };
+        let mut took = Vec::new();
+        for round in 0..200 {
+            let volume = format!("disk-{loaded}-{round}");
+            worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
+                volume: volume.clone(),
+                until_resumed: true,
+            }));
+            worker.answer_volume(&volume, 1 << 20).await;
+            loop {
+                if let told::Told::Warm(warm) = worker.told().await
+                    && warm.volume == volume
+                {
+                    assert!(warm.held, "a warm until resumed is held");
+                    break;
+                }
+            }
+            let ordered = std::time::Instant::now();
+            worker.order(ordered::Order::Resume(virtax_storage::OrderResume {
+                volume: volume.clone(),
+            }));
+            loop {
+                if let told::Told::Resumed(resumed) = worker.told().await
+                    && resumed.volume == volume
+                {
+                    break;
+                }
+            }
+            took.push(ordered.elapsed());
+        }
+        busy.store(false, std::sync::atomic::Ordering::Relaxed);
+        for thread in spinning {
+            thread.join().expect("a busy thread");
+        }
+        figures(
+            if loaded {
+                "resume, loaded"
+            } else {
+                "resume, idle"
+            },
+            took,
+        );
     }
     server.stop().await;
 }

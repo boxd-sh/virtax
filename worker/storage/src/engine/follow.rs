@@ -282,8 +282,16 @@ impl Engine {
     /// Opens `volume` here from where it was followed, its live layer still
     /// live: the log read on to the end the worker it left left it at, and
     /// written on from the next segment of the pool. Answered only when that
-    /// end and its batches are exactly what the pool has.
-    pub fn take_over(&self, volume: &VolumeName, tail: &Tail) -> Result<Arc<Disk>, EngineError> {
+    /// end and its batches are exactly what the pool has. `until_resumed`, the
+    /// live layer is held released: nothing of it is appended, relocated,
+    /// cleaned, checkpointed or given back until [`Engine::resume`], and a
+    /// write meanwhile waits.
+    pub fn take_over(
+        &self,
+        volume: &VolumeName,
+        tail: &Tail,
+        until_resumed: bool,
+    ) -> Result<Arc<Disk>, EngineError> {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
         }
@@ -338,7 +346,7 @@ impl Engine {
             )));
         }
         let frozen: Vec<Arc<Layer>> = following.frozen.iter().flatten().cloned().collect();
-        let live = self.carried_on(&tail.live, following, tail.newest)?;
+        let live = self.carried_on(&tail.live, following, tail.newest, until_resumed)?;
         let extents: usize = frozen
             .iter()
             .chain(std::iter::once(&live))
@@ -602,6 +610,7 @@ impl Engine {
         live: &LayerName,
         following: &mut Following,
         newest: Option<NewestCheckpoint>,
+        until_resumed: bool,
     ) -> Result<Arc<Layer>, EngineError> {
         let segment = self.shared.segment;
         let layer_tag = tag(live.as_str());
@@ -649,6 +658,9 @@ impl Engine {
             layer.set_newest_checkpoint(&following.checkpoint, newest, replay.from);
             layer
         };
+        if until_resumed {
+            layer.hold_released();
+        }
         self.remember(&layer);
         self.start_pushing(&layer);
         Ok(layer)

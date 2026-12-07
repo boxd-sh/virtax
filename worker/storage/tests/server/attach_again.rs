@@ -50,6 +50,7 @@ async fn a_vmm_that_attaches_again_after_a_drop_that_was_called_off_is_served_at
     let mut worker = server.talk().await;
     worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
         volume: "disk-back".to_owned(),
+        ..Default::default()
     }));
     worker.answer_volume("disk-back", 1 << 20).await;
     assert!(matches!(worker.told().await, told::Told::Warm(_)));
@@ -76,6 +77,7 @@ async fn a_vmm_that_attaches_again_after_a_drop_that_was_called_off_is_served_at
 
     worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
         volume: "disk-back".to_owned(),
+        ..Default::default()
     }));
     worker.answer_volume("disk-back", 1 << 20).await;
     assert!(matches!(worker.told().await, told::Told::Warm(_)));
@@ -101,6 +103,7 @@ async fn a_late_detach_of_an_earlier_attachment_lets_go_of_no_later_one() {
     let mut worker = server.talk().await;
     worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
         volume: "disk-twice".to_owned(),
+        ..Default::default()
     }));
     worker.answer_volume("disk-twice", 1 << 20).await;
     assert!(matches!(worker.told().await, told::Told::Warm(_)));
@@ -183,6 +186,7 @@ async fn attachment_numbers_go_on_growing_across_a_storage_server_started_again(
         let mut worker = server.talk().await;
         worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
             volume: "disk-again".to_owned(),
+            ..Default::default()
         }));
         worker.answer_volume("disk-again", 1 << 20).await;
         assert!(matches!(worker.told().await, told::Told::Warm(_)));
@@ -230,6 +234,7 @@ async fn a_storage_server_says_what_it_serves_and_follows_now() {
     assert_eq!(serving(&mut storage).await, none);
     worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
         volume: "disk-served".to_owned(),
+        ..Default::default()
     }));
     worker.answer_volume("disk-served", 1 << 20).await;
     assert!(matches!(worker.told().await, told::Told::Warm(_)));

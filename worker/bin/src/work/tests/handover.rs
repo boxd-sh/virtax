@@ -612,7 +612,7 @@ pub(super) async fn hand_over_shaped(
     }
     if ends_on == "worker-1" && name.starts_with("prepared") {
         let volume = format!("{name}.root");
-        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        let _ = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let let_go = {
                     let here = here.lock().unwrap();

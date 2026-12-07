@@ -132,6 +132,8 @@ pub enum DiskError {
     Pool(#[from] PoolFailure),
     #[error("{0}")]
     Corrupt(String),
+    #[error("volume {0} was given up here while a write waited for its live layer")]
+    GivenUp(VolumeName),
 }
 
 pub trait PageSource {

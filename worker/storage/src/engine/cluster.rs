@@ -152,10 +152,12 @@ impl Segment {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Told {
-    /// The volume is warm here, and the layer its writes go to.
+    /// The volume is warm here, and the layer its writes go to; `held` while
+    /// it was taken over to be held released until it is resumed.
     Warm {
         volume: VolumeName,
         live: Option<LayerName>,
+        held: bool,
     },
     Frozen {
         volume: VolumeName,

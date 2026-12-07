@@ -144,6 +144,10 @@ message TellWarm {
   // The layer this storage server writes the volume's writes to; empty from
   // a storage server of a build before, which does not say.
   string live = 2;
+  // The volume was taken over to be held released until it is resumed: its
+  // live layer takes no write here yet. False from a storage server of a
+  // build before, which takes a volume over writable.
+  bool held = 3;
 }
 
 message TellKept {
@@ -299,6 +303,11 @@ message Answered {
 
 message OrderWarm {
   string volume = 1;
+  // For a machine on its way here that has not run here: a live layer this
+  // order opens is held released until the volume is resumed, as a volume
+  // taken over is, and nothing of it is given back. A storage server of a
+  // build before ignores it and opens the volume writable.
+  bool until_resumed = 2;
 }
 
 message OrderFreeze {
@@ -481,6 +490,11 @@ message OrderTakeOver {
   uint64 sequence = 4;
   optional uint32 newest_slot = 5;
   optional uint64 newest_at = 6;
+  // Hold the live layer released until the volume is resumed: nothing of it
+  // is written, tidied, pushed further or given back before, and a write
+  // that comes meanwhile waits. A storage server of a build before ignores
+  // it and takes the volume over writable.
+  bool until_resumed = 7;
 }
 
 // Stop following a volume. Not answered.

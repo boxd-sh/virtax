@@ -996,6 +996,13 @@ impl Layer {
         })
     }
 
+    /// Holds a layer taken over as released: it takes no write, is not
+    /// cleaned and gives nothing back until it is resumed.
+    pub fn hold_released(&self) {
+        self.log().released = true;
+        self.changed.notify_all();
+    }
+
     /// Lets a released layer take writes again, clean and checkpoint.
     pub fn resume(&self) {
         self.log().released = false;
@@ -1004,6 +1011,27 @@ impl Layer {
 
     pub fn is_released(&self) -> bool {
         self.log().released
+    }
+
+    pub fn is_dropped(&self) -> bool {
+        self.log().dropped
+    }
+
+    /// Waits at most `within` while the layer is released and not dropped:
+    /// answers as soon as it is resumed or given up.
+    pub fn wait_released(&self, within: Duration) {
+        let until = Instant::now() + within;
+        let mut log = self.log();
+        while log.released && !log.dropped {
+            let now = Instant::now();
+            if now >= until {
+                return;
+            }
+            log = match self.changed.wait_timeout(log, until - now) {
+                Ok((log, _)) => log,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
     }
 
     pub fn settled(&self, until: Instant) -> bool {

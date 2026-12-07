@@ -75,6 +75,7 @@ async fn a_warm_that_names_its_live_layer_wins_over_an_older_freeze() {
         told(wire::told::Told::Warm(wire::TellWarm {
             volume: "dsk_a".into(),
             live: "dsk_a.3".into(),
+            held: false,
         })),
     )
     .await;
@@ -92,6 +93,7 @@ async fn a_warm_that_names_its_live_layer_wins_over_an_older_freeze() {
         told(wire::told::Told::Warm(wire::TellWarm {
             volume: "dsk_a".into(),
             live: String::new(),
+            held: false,
         })),
     )
     .await;

@@ -319,6 +319,45 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         .await
     }
 
+    /// Lets the disks of machine `id` that were taken over here, and are held
+    /// until it runs here, take its writes: called once its guest runs here.
+    /// Until then what it writes waits in the storage server. One that cannot
+    /// be resumed now is resumed at a later pass, while the machine runs here.
+    pub(super) async fn resume_held(&self, id: &MachineId) {
+        let volumes: Vec<VolumeName> = self
+            .parts
+            .cluster
+            .state()
+            .machines
+            .get(id)
+            .map(|machine| {
+                machine
+                    .disks
+                    .iter()
+                    .map(|disk| disk.volume.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let held: Vec<VolumeName> = self.parts.link.heard.read(|heard| {
+            volumes
+                .into_iter()
+                .filter(|volume| heard.held.contains(volume))
+                .collect()
+        });
+        if held.is_empty() {
+            return;
+        }
+        let since = std::time::Instant::now();
+        match self.resume_disks(&held).await {
+            Ok(()) => {
+                tracing::info!(%id, disks = held.len(), resumed_us = since.elapsed().as_micros(), "the disks taken over for the machine take its writes: it runs here");
+            }
+            Err(error) => {
+                tracing::error!(%id, disks = held.len(), "the disks taken over for the machine do not take its writes yet; they wait, and are resumed at the next pass: {error:#}");
+            }
+        }
+    }
+
     /// Gives up the released disks once the cluster agreed they are another
     /// worker's.
     pub(super) async fn give_up_disks(&self, volumes: &[VolumeName]) -> anyhow::Result<()> {

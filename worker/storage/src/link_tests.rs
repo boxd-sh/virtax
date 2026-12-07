@@ -35,6 +35,7 @@ fn warm(name: &str) -> Told {
     Told::Warm {
         volume: volume(name),
         live: Some(LayerName::from(format!("{name}.1").as_str())),
+        held: false,
     }
 }
 

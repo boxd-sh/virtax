@@ -29,7 +29,10 @@ impl From<Order> for wire::Ordered {
         use wire::ordered::Order as O;
         Self {
             order: Some(match order {
-                Order::Warm(volume) => O::Warm(wire::OrderWarm { volume: volume.0 }),
+                Order::Warm(volume) => O::Warm(wire::OrderWarm {
+                    volume: volume.0,
+                    until_resumed: false,
+                }),
                 Order::Freeze { volume, live } => O::Freeze(wire::OrderFreeze {
                     volume: volume.0,
                     live: live.0,

@@ -47,6 +47,9 @@ impl TryFrom<wire::AnyLayer> for LocalLayer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Order {
     Warm(VolumeName),
+    /// Warm for a machine on its way here that has not run here: a live
+    /// layer this opens is held until the volume is resumed.
+    WarmHeld(VolumeName),
     Freeze {
         volume: VolumeName,
         live: LayerName,
@@ -114,7 +117,14 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
     };
     wire::Ordered {
         order: Some(match order {
-            Order::Warm(volume) => O::Warm(wire::OrderWarm { volume: volume.0 }),
+            Order::Warm(volume) => O::Warm(wire::OrderWarm {
+                volume: volume.0,
+                until_resumed: false,
+            }),
+            Order::WarmHeld(volume) => O::Warm(wire::OrderWarm {
+                volume: volume.0,
+                until_resumed: true,
+            }),
             Order::Freeze { volume, live } => O::Freeze(wire::OrderFreeze {
                 volume: volume.0,
                 live: live.0,
@@ -173,6 +183,7 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 sequence,
                 newest_slot: newest.map(|(slot, _)| slot),
                 newest_at: newest.map(|(_, at)| at),
+                until_resumed: true,
             }),
             Order::Unfollow(volume) => O::Unfollow(wire::OrderUnfollow { volume: volume.0 }),
             Order::Grow { volume, size } => O::Grow(wire::OrderGrow {
@@ -194,6 +205,7 @@ impl TryFrom<wire::Ordered> for Order {
     fn try_from(ordered: wire::Ordered) -> Result<Self, ()> {
         use wire::ordered::Order as O;
         Ok(match ordered.order.ok_or(())? {
+            O::Warm(warm) if warm.until_resumed => Order::WarmHeld(warm.volume.into()),
             O::Warm(warm) => Order::Warm(warm.volume.into()),
             O::Freeze(freeze) => Order::Freeze {
                 volume: freeze.volume.into(),
@@ -288,6 +300,11 @@ pub struct Heard {
     pub release_unknown: bool,
     /// The released volumes taken back since they were last ordered.
     pub resumed: BTreeSet<VolumeName>,
+    /// The volumes taken over here that the storage server holds released
+    /// until they are resumed: their live layers take no write yet.
+    pub held: BTreeSet<VolumeName>,
+    /// The volumes given up as they were taken over, not warm here since.
+    pub given_up: BTreeSet<VolumeName>,
     /// How far each volume open on another worker is followed here.
     pub followed: BTreeMap<VolumeName, crate::state::Followed>,
     /// How far each disk layer of this worker is in the pool, and the end of
@@ -345,6 +362,7 @@ impl Order {
     fn is_answered(&self) -> bool {
         match self {
             Order::Warm(_)
+            | Order::WarmHeld(_)
             | Order::Freeze { .. }
             | Order::Save(_)
             | Order::Bring(_)
@@ -367,6 +385,7 @@ impl Order {
     pub fn is_repeatable(&self) -> bool {
         match self {
             Order::Warm(_)
+            | Order::WarmHeld(_)
             | Order::Keep { .. }
             | Order::Fetch { .. }
             | Order::Drop(_)
@@ -440,6 +459,13 @@ impl Hearing {
             });
         }
         answered
+    }
+
+    /// `volume`, taken over and held, is given up as it was taken.
+    pub fn gave_up_held(&self, volume: &VolumeName) {
+        self.change(|heard| {
+            heard.given_up.insert(volume.clone());
+        });
     }
 
     pub fn disk(&self) -> Option<Disk> {
@@ -561,6 +587,7 @@ impl Link {
     pub fn order(&self, order: Order) {
         match &order {
             Order::Warm(volume)
+            | Order::WarmHeld(volume)
             | Order::Drop(volume)
             | Order::Release(volume)
             | Order::GiveUp(volume)
@@ -787,10 +814,15 @@ async fn hear<C: Cluster>(
                 T::Warm(warm) => {
                     tracing::info!(volume = warm.volume, live = warm.live, "told warm");
                     heard.answered(|order| {
-                        matches!(order, Order::Warm(volume) | Order::TakeOver { volume, .. } if volume.0 == warm.volume)
+                        matches!(order, Order::Warm(volume) | Order::WarmHeld(volume) | Order::TakeOver { volume, .. } if volume.0 == warm.volume)
                     });
                     heard.change(|heard| {
                         let volume = VolumeName::from(warm.volume);
+                        match warm.held {
+                            true => heard.held.insert(volume.clone()),
+                            false => heard.held.remove(&volume),
+                        };
+                        heard.given_up.remove(&volume);
                         match warm.live.is_empty() {
                             true => {
                                 heard.lives.remove(&volume);
@@ -814,6 +846,7 @@ async fn hear<C: Cluster>(
                         let volume = VolumeName::from(dropped.volume.clone());
                         heard.frozen.remove(&volume);
                         heard.lives.remove(&volume);
+                        heard.held.remove(&volume);
                         heard.dropped.insert(volume);
                     });
                     cluster.register(Change::Dropped {
@@ -960,6 +993,7 @@ async fn hear<C: Cluster>(
                     heard.change(|heard| {
                         let volume = VolumeName::from(resumed.volume);
                         heard.released.remove(&volume);
+                        heard.held.remove(&volume);
                         heard.resumed.insert(volume);
                     });
                 }

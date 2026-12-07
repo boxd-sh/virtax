@@ -24,7 +24,10 @@ enum Subject {
 
 #[derive(Debug, Clone)]
 enum Job {
-    Warm(VolumeName),
+    Warm {
+        volume: VolumeName,
+        until_resumed: bool,
+    },
     Freeze {
         volume: VolumeName,
         live: LayerName,
@@ -58,6 +61,7 @@ enum Job {
     TakeOver {
         volume: VolumeName,
         tail: Tail,
+        until_resumed: bool,
     },
     Unfollow(VolumeName),
 }
@@ -69,7 +73,7 @@ const RELEASING: std::time::Duration = std::time::Duration::from_secs(10);
 impl Job {
     fn subject(&self) -> Subject {
         match self {
-            Self::Warm(volume)
+            Self::Warm { volume, .. }
             | Self::Freeze { volume, .. }
             | Self::Drop(volume)
             | Self::Grow { volume, .. }
@@ -88,8 +92,12 @@ impl Job {
     fn ordered(&self) -> crate::Ordered {
         crate::Ordered {
             order: Some(match self {
-                Self::Warm(volume) => crate::ordered::Order::Warm(crate::OrderWarm {
+                Self::Warm {
+                    volume,
+                    until_resumed,
+                } => crate::ordered::Order::Warm(crate::OrderWarm {
                     volume: volume.as_str().to_owned(),
+                    until_resumed: *until_resumed,
                 }),
                 Self::Freeze { volume, live } => {
                     crate::ordered::Order::Freeze(crate::OrderFreeze {
@@ -157,16 +165,19 @@ impl Job {
                         })
                         .collect(),
                 }),
-                Self::TakeOver { volume, tail } => {
-                    crate::ordered::Order::TakeOver(crate::OrderTakeOver {
-                        volume: volume.as_str().to_owned(),
-                        live: tail.live.as_str().to_owned(),
-                        end: tail.end,
-                        sequence: tail.seq,
-                        newest_slot: tail.newest.map(|newest| u32::from(newest.slot)),
-                        newest_at: tail.newest.map(|newest| newest.at),
-                    })
-                }
+                Self::TakeOver {
+                    volume,
+                    tail,
+                    until_resumed,
+                } => crate::ordered::Order::TakeOver(crate::OrderTakeOver {
+                    volume: volume.as_str().to_owned(),
+                    live: tail.live.as_str().to_owned(),
+                    end: tail.end,
+                    sequence: tail.seq,
+                    newest_slot: tail.newest.map(|newest| u32::from(newest.slot)),
+                    newest_at: tail.newest.map(|newest| newest.at),
+                    until_resumed: *until_resumed,
+                }),
                 Self::Unfollow(volume) => crate::ordered::Order::Unfollow(crate::OrderUnfollow {
                     volume: volume.as_str().to_owned(),
                 }),
@@ -177,7 +188,7 @@ impl Job {
 
     fn kind_name(&self) -> Option<&'static str> {
         match self {
-            Self::Warm(_) => Some("warm"),
+            Self::Warm { .. } => Some("warm"),
             Self::Freeze { .. } => Some("freeze"),
             Self::Save(_) => Some("save"),
             Self::Bring(_) => Some("bring"),
@@ -256,7 +267,13 @@ impl Orders {
     ) {
         tracing::info!(?order, "ordered");
         let jobs = match order {
-            Order::Warm(volume) => vec![Job::Warm(volume)],
+            Order::Warm {
+                volume,
+                until_resumed,
+            } => vec![Job::Warm {
+                volume,
+                until_resumed,
+            }],
             Order::Freeze { volume, live } => vec![Job::Freeze { volume, live }],
             Order::Save(layer) => vec![Job::Save(layer)],
             Order::Bring(layers) => layers.into_iter().map(Job::Bring).collect(),
@@ -283,7 +300,15 @@ impl Orders {
                 through: Some(through),
                 held,
             }],
-            Order::TakeOver { volume, tail } => vec![Job::TakeOver { volume, tail }],
+            Order::TakeOver {
+                volume,
+                tail,
+                until_resumed,
+            } => vec![Job::TakeOver {
+                volume,
+                tail,
+                until_resumed,
+            }],
             Order::Unfollow(volume) => vec![Job::Unfollow(volume)],
         };
         for job in jobs {
@@ -360,11 +385,18 @@ impl Orders {
 
     fn carry_out(&self, job: &Job) -> Result<(), Failed> {
         match job {
-            Job::Warm(volume) => {
-                self.engine.warm(volume)?;
+            Job::Warm {
+                volume,
+                until_resumed,
+            } => {
+                let disk = match until_resumed {
+                    true => self.engine.warm_until_resumed(volume)?,
+                    false => self.engine.warm(volume)?,
+                };
                 self.link.tell(Told::Warm {
                     volume: volume.clone(),
                     live: self.engine.live_of(volume),
+                    held: disk.held(),
                 });
             }
             Job::Keep { point, state, seen } => {
@@ -422,11 +454,16 @@ impl Orders {
                     followed,
                 });
             }
-            Job::TakeOver { volume, tail } => {
-                self.engine.take_over(volume, tail)?;
+            Job::TakeOver {
+                volume,
+                tail,
+                until_resumed,
+            } => {
+                let disk = self.engine.take_over(volume, tail, *until_resumed)?;
                 self.link.tell(Told::Warm {
                     volume: volume.clone(),
                     live: self.engine.live_of(volume),
+                    held: disk.held(),
                 });
             }
             Job::Unfollow(volume) => self.engine.unfollow(volume),

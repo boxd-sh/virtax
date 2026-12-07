@@ -67,6 +67,10 @@ struct Promise {
 #[derive(Debug, Default)]
 pub struct RunsHere {
     guests: BTreeMap<MachineId, Guest>,
+    /// What was known of the guest of a machine given up here whose guest ran
+    /// or may have: kept while the machine is still on its way here, so that
+    /// no promise is made over what the guest wrote.
+    ended: BTreeMap<MachineId, Guest>,
     promised: BTreeMap<MachineId, Promise>,
     path: Option<PathBuf>,
     /// The position of this worker's view when it was last followed.
@@ -147,7 +151,7 @@ pub fn answer(runs: &Runs, id: &MachineId, at: Option<u64>, keep: bool) -> Answe
     if !here.ready {
         return Answer::CannotTell;
     }
-    match here.guests.get(id) {
+    match here.guests.get(id).or_else(|| here.ended.get(id)) {
         Some(Guest::Ran) => Answer::Runs,
         Some(Guest::Starting { .. }) => Answer::Starting,
         Some(Guest::MayRun) => Answer::CannotTell,
@@ -197,8 +201,9 @@ pub fn may_start(runs: &Runs, id: &MachineId, toward: bool) -> anyhow::Result<()
         Some(Guest::Ran) => return Ok(()),
         Some(Guest::Unknown | Guest::MayRun) => true,
         Some(Guest::Starting { unsure }) => *unsure,
-        None => false,
+        None => here.ended.get(id).is_some_and(|ended| *ended != Guest::Ran),
     };
+    here.ended.remove(id);
     here.guests.insert(id.clone(), Guest::Starting { unsure });
     Ok(())
 }
@@ -260,9 +265,17 @@ pub fn found(runs: &Runs, id: &MachineId, running: bool) {
     lock(runs).guests.insert(id.clone(), guest);
 }
 
-/// `id` is no longer held here: whatever was known of its guest is over.
+/// `id` is no longer held here. A guest that ran here, or may have, is still
+/// answered so while the machine is on its way here ([`follow`] ends it):
+/// the cluster never brings back a machine over what its guest wrote here.
 pub fn gone(runs: &Runs, id: &MachineId) {
-    lock(runs).guests.remove(id);
+    let mut here = lock(runs);
+    match here.guests.remove(id) {
+        Some(guest @ (Guest::Ran | Guest::MayRun | Guest::Unknown)) => {
+            here.ended.insert(id.clone(), guest);
+        }
+        Some(Guest::Starting { .. }) | None => {}
+    }
 }
 
 /// Follows each promise with this worker's view: `view` gives the position it
@@ -274,6 +287,12 @@ pub fn follow(runs: &Runs, view: impl FnOnce() -> (u64, Arc<State>), node: &Node
     let (seen, state) = view();
     let mut here = lock(runs);
     here.seen = here.seen.max(seen);
+    here.ended.retain(|id, _| {
+        state
+            .machines
+            .get(id)
+            .is_some_and(|machine| machine.on.as_ref() == Some(node) && machine.arriving.is_some())
+    });
     if here.promised.is_empty() {
         return;
     }
@@ -340,6 +359,44 @@ mod tests {
         let mut state = State::new(64 << 20, Vec::new());
         state.machines.insert(id(), machine(on, arriving));
         Arc::new(state)
+    }
+
+    /// A machine whose guest ran here and that is given up here while it is
+    /// still on its way here (its guest stopped by itself before the cluster
+    /// knew it ran) is answered as run, never promised, until a view has it
+    /// no longer arriving here: a back would go over what its guest wrote.
+    #[test]
+    fn a_guest_that_ran_and_was_given_up_is_never_promised_while_it_arrives() {
+        let runs = Runs::default();
+        let node = NodeName::from("worker-1");
+        ready(&runs);
+        may_start(&runs, &id(), true).unwrap();
+        started(&runs, &id(), true);
+        gone(&runs, &id());
+        follow(&runs, || (5, view("worker-1", Some("worker-0"))), &node);
+        assert_eq!(
+            answer(&runs, &id(), Some(5), true),
+            Answer::Runs,
+            "its guest ran here: given up, it is still answered so while it arrives"
+        );
+        assert!(!promised(&runs, &id()));
+        follow(&runs, || (6, view("worker-1", None)), &node);
+        assert_eq!(
+            answer(&runs, &id(), Some(6), false),
+            Answer::DoesNot,
+            "once it no longer arrives here, what was known of it is over"
+        );
+        let started_again = MachineId::from("again");
+        may_start(&runs, &started_again, true).unwrap();
+        started(&runs, &started_again, true);
+        gone(&runs, &started_again);
+        may_start(&runs, &started_again, true).unwrap();
+        started(&runs, &started_again, false);
+        assert_eq!(
+            answer(&runs, &started_again, None, false),
+            Answer::DoesNot,
+            "a start here anew is what is known of it from then on"
+        );
     }
 
     #[test]
