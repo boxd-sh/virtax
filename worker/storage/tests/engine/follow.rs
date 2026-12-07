@@ -1223,3 +1223,80 @@ fn a_follow_carrying_the_writers_places_keeps_up_with_a_writer_the_view_lags() {
         .expect("a take over");
     model.check(&taken);
 }
+
+/// On main: a machine moved and never ran on the destination, then stopped:
+/// the source gives its released disk up unfrozen, the destination only
+/// followed it and lets it go; the record then freezes the live layer as
+/// copy_disk does, and a third worker opens the copy and the disk.
+#[test]
+fn probe_a_copy_of_a_disk_let_go_unfrozen_by_both_workers() {
+    for destination_restarted in [false, true] {
+        let place = Place::small();
+        let volume = VolumeName::from("v");
+        place
+            .record
+            .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+        let mut model = Model::new(SIZE);
+        let source = place.worker("worker-0");
+        let disk = source.warm(&volume).expect("warm");
+        scribble(&mut model, &disk, 41, 100);
+        disk.flush().expect("a flush");
+        let destination = place.worker("worker-1");
+        destination
+            .follow(&volume, Some(pushed(&place, "v-0")))
+            .expect("a follow");
+        let released = source
+            .release(&volume, Duration::from_secs(30))
+            .expect("a release");
+        switched(&place, "v-0", "worker-0", "worker-1");
+        source.give_up_volume(&volume).expect("given up");
+        let destination = match destination_restarted {
+            true => {
+                destination.stop();
+                place.worker("worker-1")
+            }
+            false => destination,
+        };
+        let local_v0 = place.dir.path().join("worker-1/layers/v-0/layer").exists();
+        let since = place.record.state.lock().expect("record").told.len();
+        destination.drop_volume(&volume).expect("dropped");
+        let told: Vec<String> = place.record.state.lock().expect("record").told[since..]
+            .iter()
+            .map(|(by, told)| format!("{by}: {told:?}").chars().take(80).collect())
+            .collect();
+        let held: Vec<String> = place
+            .record
+            .state
+            .lock()
+            .expect("record")
+            .segments
+            .iter()
+            .filter_map(|s| match &s.usage {
+                Use::Held { by, layer } => Some(format!("{by}:{layer:?}")),
+                _ => None,
+            })
+            .collect();
+        eprintln!(
+            "PROBEC restarted={destination_restarted} local_v0={local_v0} told={told:?} held={held:?} released_end={}",
+            released.tail.end
+        );
+        place.record.put("v", SIZE, &["v-0"], Some("v-1"), None);
+        place
+            .record
+            .put("c", SIZE, &["v-0"], Some("c-0"), Some("worker-2"));
+        let third = place.worker("worker-2");
+        let copy = third.warm(&VolumeName::from("c"));
+        eprintln!(
+            "PROBEC restarted={destination_restarted} copy: {}",
+            match &copy {
+                Ok(_) => "opened".to_owned(),
+                Err(e) => format!("{e}"),
+            }
+        );
+        if let Ok(copy) = copy {
+            model.check(&copy);
+        }
+        destination.stop();
+        source.stop();
+    }
+}
