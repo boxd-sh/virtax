@@ -1042,3 +1042,123 @@ fn how_long_writes_wait_once_a_held_volume_is_resumed() {
         );
     }
 }
+
+/// A live layer written over its log's bound on worker-0 with the pool
+/// starved, so that nothing of it could be cleaned, then let go with the
+/// pool's segments freed: over its bound, all of it in the pool.
+fn over_bound_let_go(
+    place: &Place,
+    model: &mut Model,
+    follower: Option<&Engine>,
+) -> (Arc<Engine>, Tail) {
+    place.record.state.lock().expect("record").segments.clear();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", 16 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    if let Some(follower) = follower {
+        follower.follow(&volume, None).expect("a follow");
+    }
+    let mut state = 13u64;
+    for _ in 0..256 {
+        state = next(state);
+        let at = (state >> 33) % ((16 * MIB) / (256 << 10)) * (256 << 10);
+        model.write(&disk, at, &pattern(state, 256 << 10));
+    }
+    disk.flush().expect("a flush");
+    place.record.free("pool-a", 0, 128 * MIB, place.segment);
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    let log = source.log_stats(&LayerName::from("v-0")).expect("stats");
+    let reached: u64 = log.live.values().sum();
+    assert!(
+        log.live.len() as u64 * place.segment
+            > reached / 100 * LOG_BOUND_PERCENT + 2 * place.segment,
+        "let go over its bound: {log:?}"
+    );
+    switched(place, "v-0", "worker-0", "worker-1");
+    (source, released.tail)
+}
+
+fn of_worker_1(place: &Place, since: usize) -> Vec<String> {
+    let state = place.record.state.lock().expect("record");
+    state.told[since..]
+        .iter()
+        .filter(|(by, _)| by.as_str() == "worker-1")
+        .map(|(_, told)| format!("{told:?}").chars().take(90).collect())
+        .collect()
+}
+
+#[test]
+fn probe_held_over_its_bound_writes_nothing_until_resumed() {
+    for how in ["take over", "warm held"] {
+        let place = Place::new(128 * MIB, 4 * MIB, 2 * MIB);
+        let volume = VolumeName::from("v");
+        let mut model = Model::new(16 * MIB);
+        let destination = place.worker("worker-1");
+        let follower = (how == "take over").then_some(destination.as_ref());
+        let (source, tail) = over_bound_let_go(&place, &mut model, follower);
+        source.give_up_volume(&volume).expect("given up");
+        let stray = {
+            let mut state = place.record.state.lock().expect("record");
+            let free = state
+                .segments
+                .iter_mut()
+                .rev()
+                .find(|s| s.usage == Use::Free)
+                .expect("free");
+            free.usage = Use::Held {
+                by: NodeName::from("worker-1"),
+                layer: AnyLayer::Disk(LayerName::from("v-0")),
+            };
+            (free.on.clone(), free.at)
+        };
+        let pool_file = place.dir.path().join("pool");
+        let before = std::fs::read(&pool_file).expect("the pool");
+        let segments_before = place.record.state.lock().expect("record").segments.clone();
+        let since = place.record.state.lock().expect("record").told.len();
+        let disk = match how {
+            "take over" => destination
+                .take_over(&volume, &tail, true)
+                .expect("a take over"),
+            _ => destination
+                .warm_until_resumed(&volume)
+                .expect("a held warm"),
+        };
+        assert!(disk.held(), "{how}: held");
+        thread::sleep(Duration::from_secs(2));
+        let told_held = of_worker_1(&place, since);
+        let segments_same = place.record.state.lock().expect("record").segments == segments_before;
+        let pool_same = std::fs::read(&pool_file).expect("the pool") == before;
+        eprintln!(
+            "PROBE939 {how}: held 2 s: told={told_held:?} segments_same={segments_same} pool_same={pool_same}"
+        );
+        destination.resume(&volume).expect("resumed");
+        thread::sleep(Duration::from_secs(3));
+        let told_after = of_worker_1(&place, since);
+        let stray_still = place
+            .record
+            .state
+            .lock()
+            .expect("record")
+            .segments
+            .iter()
+            .any(|s| {
+                (s.on.clone(), s.at) == stray
+                    && matches!(&s.usage, Use::Held { by, .. } if by.as_str() == "worker-1")
+            });
+        eprintln!(
+            "PROBE939 {how}: resumed 3 s: tells={} stray_still_held={stray_still}",
+            told_after.len()
+        );
+        model.check(&disk);
+        assert!(
+            told_held.is_empty() && segments_same && pool_same,
+            "{how}: nothing written while held"
+        );
+        destination.stop();
+    }
+}
