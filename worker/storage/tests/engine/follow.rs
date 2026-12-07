@@ -1384,3 +1384,67 @@ fn a_disk_stopped_normally_is_copied_as_before() {
     model.check(&other.warm(&volume).expect("and the disk"));
     other.stop();
 }
+
+/// The way out under heavy writing: the start on worker-2 writes over its
+/// disk again and again (cleaning, checkpoints and give-backs run over the
+/// old holder's places), then stops; a copy and the disk open whole.
+#[test]
+fn probe_a_disk_let_go_unfrozen_made_whole_by_a_start_that_writes_hard() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    let_go_unfrozen_by_both(&place, &mut model);
+    let held_before = held_by(&place, "worker-1", "v-0");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-2"));
+    let third = place.worker("worker-2");
+    let started = third.warm(&volume).expect("its machine starts");
+    for seed in 0..4 {
+        scribble(&mut model, &started, 500 + seed, 300);
+    }
+    started.flush().expect("a flush");
+    settle(&third);
+    let stats = third.log_stats(&LayerName::from("v-0")).expect("stats");
+    let told = place.record.told().len();
+    third.drop_volume(&volume).expect("its machine stops");
+    let given_back_w1: usize = place.record.told()[..]
+        .iter()
+        .filter(|told| matches!(told, Told::GivenBack { segments, .. } if segments.iter().any(|s| held_before.contains(s))))
+        .count();
+    let fresh = place.record.told()[told..]
+        .iter()
+        .find_map(|told| match told {
+            Told::Frozen {
+                volume: frozen,
+                live,
+            } if *frozen == volume => Some(live.clone()),
+            _ => None,
+        })
+        .expect("frozen at the stop");
+    eprintln!(
+        "PROBE945 held by worker-1 before={} after={} given_back_tells_naming_them={given_back_w1} checkpoint={} given_back={}",
+        held_before.len(),
+        held_by(&place, "worker-1", "v-0").len(),
+        stats.checkpoint,
+        stats.given_back.len()
+    );
+    third.stop();
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some(fresh.as_str()), None);
+    place
+        .record
+        .put("c", SIZE, &["v-0"], Some("c-0"), Some("worker-3"));
+    let fourth = place.worker("worker-3");
+    model.check(
+        &fourth
+            .warm(&VolumeName::from("c"))
+            .expect("a copy opens whole"),
+    );
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some(fresh.as_str()), Some("worker-3"));
+    model.check(&fourth.warm(&volume).expect("and so does the disk"));
+    fourth.stop();
+}
