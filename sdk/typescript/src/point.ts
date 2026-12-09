@@ -1,5 +1,5 @@
 import type { Described, DiskId, MachineId, Matching, PointId, Ref, Update } from "./common.js";
-import type { Shape } from "./machine.js";
+import type { Machine, Shape } from "./machine.js";
 
 interface PointCommon extends Described {
   readonly id: PointId;
@@ -20,8 +20,8 @@ export interface EfiPoint extends PointCommon {
 export type Point = OciPoint | EfiPoint;
 
 export interface Points {
-  get(point: PointId): Promise<Point>;
-  list(options?: { of?: MachineId } & Matching): Promise<Point[]>;
+  get(point: Ref<Point>): Promise<Point>;
+  list(options?: { of?: Ref<Machine> } & Matching): Promise<Point[]>;
   update: Update<Point>;
   remove(point: Ref<Point>): Promise<void>;
 }

@@ -17,7 +17,7 @@ export interface RegistryCredential extends Described {
 export interface RegistryCredentials {
   /** Saves a sign-in for a registry. A password given as a secret is read from it each time an image is fetched, and the secret cannot be removed while the credential refers to it. */
   create(options: { registry: RegistryName; username: string; password: string | SecretRef } & Described): Promise<RegistryCredential>;
-  get(credential: CredentialId): Promise<RegistryCredential>;
+  get(credential: Ref<RegistryCredential>): Promise<RegistryCredential>;
   list(options?: Matching & { registry?: RegistryName }): Promise<RegistryCredential[]>;
   /** Changes what is given; the rest stays as it was. The registry never changes. */
   update(credential: Ref<RegistryCredential>, changes: { username?: string; password?: string | SecretRef } & Described): Promise<RegistryCredential>;

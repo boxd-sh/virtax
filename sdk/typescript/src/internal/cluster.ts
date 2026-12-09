@@ -1,4 +1,4 @@
-import type { Cancel, Described, KeyId, MachineId, Matching, NodeName, Ref, ServiceName } from "../common.js";
+import type { Cancel, Described, KeyId, Matching, NodeName, Ref, ServiceName } from "../common.js";
 import type { Machine } from "../machine.js";
 import type { Applies, Cluster, Health, Membership, Node, NodeKind, Nodes, Pool, Totals, Version } from "../node.js";
 import type { ClusterEvent, Events } from "../events.js";
@@ -250,10 +250,10 @@ export function eventOut(wire: W): ClusterEvent | undefined {
 export class Events$ implements Events {
   constructor(private readonly wire: Wire) {}
 
-  async *watch(options: { after?: number; about?: { machine?: MachineId; node?: NodeName } } & Cancel = {}): AsyncIterable<ClusterEvent> {
+  async *watch(options: { after?: number; about?: { machine?: Ref<Machine>; node?: NodeName } } & Cancel = {}): AsyncIterable<ClusterEvent> {
     const request: W = { follow: true };
     if (options.after !== undefined) request["after"] = options.after;
-    if (options.about?.machine !== undefined) request["machine"] = inward("machine", options.about.machine);
+    if (options.about?.machine !== undefined) request["machine"] = inward("machine", ref(options.about.machine));
     if (options.about?.node !== undefined) request["node"] = options.about.node;
     for await (const event of this.wire.stream("Cluster", "Events", request, options)) {
       const out = eventOut(event);

@@ -1,4 +1,5 @@
-import type { Cancel, Described, DiskId, MachineId, Matching, PointId, Ref } from "../common.js";
+import type { Cancel, Described, DiskId, Matching, Ref } from "../common.js";
+import type { Machine } from "../machine.js";
 import type { Point, Points } from "../point.js";
 import { VirtaxError } from "../errors.js";
 import { describing, described, matching, present, ref } from "./convert.js";
@@ -27,13 +28,13 @@ export function pointOut(wire: W): Point {
 export class Points$ implements Points {
   constructor(private readonly wire: Wire) {}
 
-  async get(point: PointId): Promise<Point> {
-    return pointOut(await this.wire.unary("Point", "Get", { point: inward("point", point) }));
+  async get(point: Ref<Point>): Promise<Point> {
+    return pointOut(await this.wire.unary("Point", "Get", { point: inward("point", ref(point)) }));
   }
 
-  async list(options: { of?: MachineId } & Matching = {}): Promise<Point[]> {
+  async list(options: { of?: Ref<Machine> } & Matching = {}): Promise<Point[]> {
     const request: W = matching(options);
-    if (options.of !== undefined) request["of"] = inward("machine", options.of);
+    if (options.of !== undefined) request["of"] = inward("machine", ref(options.of));
     return ((await this.wire.unary("Point", "List", request))["points"] ?? []).map(pointOut);
   }
 

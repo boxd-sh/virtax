@@ -103,3 +103,26 @@ ids! {
     /// A certificate's id.
     CertificateId;
 }
+
+macro_rules! of_things {
+    ($($thing:ty => $id:ident;)*) => {$(
+        impl From<&$thing> for $id {
+            fn from(thing: &$thing) -> Self {
+                thing.id.clone()
+            }
+        }
+    )*};
+}
+
+of_things! {
+    crate::Machine => MachineId;
+    crate::Disk => DiskId;
+    crate::Network => NetworkId;
+    crate::Point => PointId;
+    crate::SecretStore => StoreId;
+    crate::RegistryCredential => CredentialId;
+    crate::PublicPort => PortId;
+    crate::Host => HostId;
+    crate::Zone => ZoneId;
+    crate::Certificate => CertificateId;
+}

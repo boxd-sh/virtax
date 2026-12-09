@@ -16,7 +16,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .disks()
         .from_image("docker.io/library/nginx:1.29")
         .await?;
-    client.disk(&boot.id).ready().await?;
+    client.disk(&boot).ready().await?;
     let machine = client
         .machines()
         .create_oci(&boot.id, Size::default())
@@ -27,15 +27,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .await?
         .machine()
         .clone();
-    let operated = client.machine(&machine.id);
+    let operated = client.machine(&machine);
 
     operated.add_cpus(4).await?;
     let grown = operated.add_memory(Bytes::gib(8)).await?;
     println!("{} processors, {}", grown.shape.cpus, grown.shape.memory);
 
     let scratch = client.disks().create(Bytes::gib(5)).name("scratch").await?;
-    client.disk(&scratch.id).ready().await?;
-    let with_scratch = operated.add_block(&scratch.id).mount_at("/scratch").await?;
+    client.disk(&scratch).ready().await?;
+    let with_scratch = operated.add_block(&scratch).mount_at("/scratch").await?;
     let name = with_scratch
         .shape
         .blocks()
@@ -43,7 +43,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .map(|block| block.name.clone())
         .ok_or("the scratch disk is not on the machine")?;
     operated.unplug(&name).await?;
-    client.disk(&scratch.id).remove().await?;
+    client.disk(&scratch).remove().await?;
 
     let mut changes = operated.watch();
     let watching = tokio::spawn(async move {
@@ -70,7 +70,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     operated.stop().force().wait().await?;
     operated.remove().await?;
     watching.await?;
-    client.disk(&boot.id).remove().await?;
-    client.network(&network.id).remove().await?;
+    client.disk(&boot).remove().await?;
+    client.network(&network).remove().await?;
     Ok(())
 }

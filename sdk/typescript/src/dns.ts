@@ -20,7 +20,7 @@ export interface DnsRecord {
 
 export interface Zones {
   create(options: { domain: string } & Described): Promise<Zone>;
-  get(zone: ZoneId): Promise<Zone>;
+  get(zone: Ref<Zone>): Promise<Zone>;
   list(options?: Matching): Promise<Zone[]>;
   update: Update<Zone>;
   set(zone: Ref<Zone>, record: Omit<DnsRecord, "by">): Promise<Zone>;

@@ -1,4 +1,4 @@
-import type { CredentialId, Described, Matching, Ref } from "../common.js";
+import type { Described, Matching, Ref } from "../common.js";
 import type { RegistryCredential, RegistryCredentials, RegistryName } from "../registry.js";
 import type { SecretRef } from "../secret.js";
 import { describing, described, matching, present, ref, time } from "./convert.js";
@@ -31,8 +31,8 @@ export class RegistryCredentials$ implements RegistryCredentials {
     return credentialOut(await this.wire.unary("RegistryCredential", "Create", request));
   }
 
-  async get(credential: CredentialId): Promise<RegistryCredential> {
-    return credentialOut(await this.wire.unary("RegistryCredential", "Get", { credential: inward("credential", credential) }));
+  async get(credential: Ref<RegistryCredential>): Promise<RegistryCredential> {
+    return credentialOut(await this.wire.unary("RegistryCredential", "Get", { credential: inward("credential", ref(credential)) }));
   }
 
   async list(options: Matching & { registry?: RegistryName } = {}): Promise<RegistryCredential[]> {

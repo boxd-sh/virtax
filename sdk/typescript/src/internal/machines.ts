@@ -365,17 +365,17 @@ export class Machines$ implements Machines {
     return this.out(await this.wire.unary("Machine", "Create", request));
   }
 
-  async get(machine: MachineId): Promise<Machine> {
-    return this.out(await this.wire.unary("Machine", "Get", { machine: inward("machine", machine) }));
+  async get(machine: Ref<Machine>): Promise<Machine> {
+    return this.out(await this.wire.unary("Machine", "Get", { machine: inward("machine", ref(machine)) }));
   }
 
-  async list(options: { on?: NodeName; phase?: Phase; kind?: Kind; network?: NetworkId; disk?: DiskId } & Matching = {}): Promise<Machine[]> {
+  async list(options: { on?: NodeName; phase?: Phase; kind?: Kind; network?: Ref<Network>; disk?: Ref<Disk> } & Matching = {}): Promise<Machine[]> {
     const request: W = matching(options);
     if (options.on !== undefined) request["on"] = options.on;
     if (options.phase !== undefined) request["phase"] = enumValue(options.phase, "phase");
     if (options.kind !== undefined) request["kind"] = enumValue(options.kind, "kind");
-    if (options.network !== undefined) request["network"] = inward("network", options.network);
-    if (options.disk !== undefined) request["disk"] = inward("disk", options.disk);
+    if (options.network !== undefined) request["network"] = inward("network", ref(options.network));
+    if (options.disk !== undefined) request["disk"] = inward("disk", ref(options.disk));
     return ((await this.wire.unary("Machine", "List", request))["machines"] ?? []).map(machineOut);
   }
 

@@ -17,7 +17,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .disks()
         .from_image("docker.io/library/redis:8")
         .await?;
-    client.disk(&boot.id).ready().await?;
+    client.disk(&boot).ready().await?;
     let machine = client
         .machines()
         .create_oci(&boot.id, Size::default())
@@ -27,7 +27,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .await?
         .machine()
         .clone();
-    let sleeper = client.machine(&machine.id);
+    let sleeper = client.machine(&machine);
 
     match sleeper.hibernate().wait().await? {
         Arrival::Arrived(_) => println!("{} sleeps, using no worker", machine.id),
@@ -49,8 +49,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     sleeper.stop().force().wait().await?;
     sleeper.remove().await?;
-    client.point(&point.id).remove().await?;
-    client.disk(&boot.id).remove().await?;
-    client.network(&network.id).remove().await?;
+    client.point(&point).remove().await?;
+    client.disk(&boot).remove().await?;
+    client.network(&network).remove().await?;
     Ok(())
 }

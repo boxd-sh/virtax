@@ -45,8 +45,8 @@ export interface Ports {
       from?: readonly string[];
     } & Described,
   ): Promise<PublicPort>;
-  get(port: PortId): Promise<PublicPort>;
-  list(options?: { range?: RangeName; machine?: MachineId } & Matching): Promise<PublicPort[]>;
+  get(port: Ref<PublicPort>): Promise<PublicPort>;
+  list(options?: { range?: RangeName; machine?: Ref<Machine> } & Matching): Promise<PublicPort[]>;
   update: Update<PublicPort>;
   point(port: Ref<PublicPort>, to: { machine: Ref<Machine>; net: string; port: number } | undefined): Promise<PublicPort>;
   allow(port: Ref<PublicPort>, from: readonly string[] | undefined): Promise<PublicPort>;
@@ -83,8 +83,8 @@ export interface Hosts {
       wakes?: boolean;
     } & Described,
   ): Promise<Host>;
-  get(host: HostId): Promise<Host>;
-  list(options?: { machine?: MachineId; certificate?: CertificateId } & Matching): Promise<Host[]>;
+  get(host: Ref<Host>): Promise<Host>;
+  list(options?: { machine?: Ref<Machine>; certificate?: Ref<Certificate> } & Matching): Promise<Host[]>;
   update: Update<Host>;
   point(host: Ref<Host>, to: { machine: Ref<Machine>; port: number } | undefined): Promise<Host>;
   certify(host: Ref<Host>, certificate: Ref<Certificate> | { issuer: IssuerName }): Promise<Host>;

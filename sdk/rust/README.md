@@ -104,6 +104,8 @@ These are beyond the control API's own operations. Each says what it calls:
 
 ## Good to know
 
+- Wherever a call takes the id of a thing, to change it, read it or narrow a list by it, it takes the thing too:
+  `client.machine(&machine)` is `client.machine(&machine.id)`.
 - Every disk is made in the background, an empty one from `disks().create(…)` too: wait for it with
   `client.disk(&id).ready()` before a machine has it, or the call fails with `Conflict::NotReady`.
 - A `main` that returns `Result<(), Box<dyn Error>>` prints a failure with `Debug`, which is the whole failure for

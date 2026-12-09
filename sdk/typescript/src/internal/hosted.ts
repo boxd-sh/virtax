@@ -1,11 +1,12 @@
 import * as grpc from "@grpc/grpc-js";
 import { readFileSync } from "node:fs";
-import type { Json, MachineId, ServiceName } from "../common.js";
+import type { Json, Ref, ServiceName } from "../common.js";
 import type { Machine } from "../machine.js";
 import type { GuestChannel, HostServiceRuntime } from "../services.js";
 import { VirtaxError } from "../errors.js";
 import { machineOut } from "./machines.js";
 import { channelOver, type Opened } from "./channel.js";
+import { ref } from "./convert.js";
 import { failureOf, serviceIn, type Cancel, type Method } from "./wire.js";
 
 type W = Record<string, any>;
@@ -70,8 +71,8 @@ export class Runtime$ implements HostServiceRuntime {
     });
   }
 
-  service(machine: MachineId, service: ServiceName): GuestChannel {
-    return channelOver(machine, service, (options) => this.#open(options));
+  service(machine: Ref<Machine>, service: ServiceName): GuestChannel {
+    return channelOver(ref(machine), service, (options) => this.#open(options));
   }
 
   #open(options: Cancel): Opened {

@@ -54,7 +54,7 @@ export interface HostServiceRuntime {
   readonly listen: string;
   readonly config: Json;
   whoIs(address: string): Promise<Machine | undefined>;
-  service(machine: MachineId, service: ServiceName): GuestChannel;
+  service(machine: Ref<Machine>, service: ServiceName): GuestChannel;
   close(): void;
 }
 

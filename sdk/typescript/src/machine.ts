@@ -226,8 +226,8 @@ export interface Machines {
   create(options: CreateOci): Promise<OciMachine>;
   create(options: CreateMachine, waiting: Waiting): Promise<Arrival>;
 
-  get(machine: MachineId): Promise<Machine>;
-  list(options?: { on?: NodeName; phase?: Phase; kind?: Kind; network?: NetworkId; disk?: DiskId } & Matching): Promise<Machine[]>;
+  get(machine: Ref<Machine>): Promise<Machine>;
+  list(options?: { on?: NodeName; phase?: Phase; kind?: Kind; network?: Ref<Network>; disk?: Ref<Disk> } & Matching): Promise<Machine[]>;
   update: Update<Machine>;
   /** The machine as it is now, then again each time something of it changes, until it is removed. An event that changes nothing of the machine gives nothing. */
   watch(machine: Ref<Machine>, options?: Cancel): AsyncIterable<Machine>;

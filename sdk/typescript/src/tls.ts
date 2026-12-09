@@ -40,7 +40,7 @@ export interface Certificate extends Described {
 export interface Certificates {
   given(options: { certificate: SecretRef; key: SecretRef } & Described): Promise<Certificate>;
   issue(options: { hostnames: readonly string[]; issuer: IssuerName } & Described): Promise<Certificate>;
-  get(certificate: CertificateId): Promise<Certificate>;
+  get(certificate: Ref<Certificate>): Promise<Certificate>;
   list(options?: { issuer?: IssuerName; covering?: string } & Matching): Promise<Certificate[]>;
   update: Update<Certificate>;
   ready(certificate: Ref<Certificate>): Promise<Certificate>;

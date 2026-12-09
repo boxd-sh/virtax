@@ -1,6 +1,6 @@
 import type { Health } from "./node.js";
-import type { Cancel, DiskId, MachineId, NetworkId, NodeName, PointId } from "./common.js";
-import type { Phase } from "./machine.js";
+import type { Cancel, DiskId, MachineId, NetworkId, NodeName, PointId, Ref } from "./common.js";
+import type { Machine, Phase } from "./machine.js";
 import type { Membership } from "./node.js";
 
 interface Base {
@@ -27,5 +27,5 @@ export type ClusterEvent = Base &
   );
 
 export interface Events {
-  watch(options?: { after?: number; about?: { machine?: MachineId; node?: NodeName } } & Cancel): AsyncIterable<ClusterEvent>;
+  watch(options?: { after?: number; about?: { machine?: Ref<Machine>; node?: NodeName } } & Cancel): AsyncIterable<ClusterEvent>;
 }

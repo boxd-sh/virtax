@@ -22,7 +22,7 @@ export interface Secret {
 
 export interface Secrets {
   createStore(options?: { secrets?: Readonly<Record<SecretName, string>> } & Described): Promise<SecretStore>;
-  getStore(store: StoreId): Promise<SecretStore>;
+  getStore(store: Ref<SecretStore>): Promise<SecretStore>;
   listStores(options?: Matching): Promise<SecretStore[]>;
   updateStore: Update<SecretStore>;
   removeStore(store: Ref<SecretStore>): Promise<void>;

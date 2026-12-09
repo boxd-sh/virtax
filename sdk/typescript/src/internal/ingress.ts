@@ -1,4 +1,4 @@
-import type { Cancel, CertificateId, Described, GatewayId, HostId, MachineId, Matching, PortId, Ref, SshKeyId, ZoneId } from "../common.js";
+import type { Cancel, Described, Matching, Ref } from "../common.js";
 import type { SshGateway, SshKey, Gateways } from "../gateway.js";
 import type { Host, HostMode, Hosts, Ports, PublicPort, PublicRange, RangeName, Ranges, Target } from "../ingress.js";
 import type { Machine, OciMachine } from "../machine.js";
@@ -99,14 +99,14 @@ export class Ports$ implements Ports {
     );
   }
 
-  async get(port: PortId): Promise<PublicPort> {
-    return portOut(await this.wire.unary("Port", "Get", { port: inward("port", port) }));
+  async get(port: Ref<PublicPort>): Promise<PublicPort> {
+    return portOut(await this.wire.unary("Port", "Get", { port: inward("port", ref(port)) }));
   }
 
-  async list(options: { range?: RangeName; machine?: MachineId } & Matching = {}): Promise<PublicPort[]> {
+  async list(options: { range?: RangeName; machine?: Ref<Machine> } & Matching = {}): Promise<PublicPort[]> {
     const request: W = matching(options);
     if (options.range !== undefined) request["range"] = options.range;
-    if (options.machine !== undefined) request["machine"] = inward("machine", options.machine);
+    if (options.machine !== undefined) request["machine"] = inward("machine", ref(options.machine));
     return ((await this.wire.unary("Port", "List", request))["ports"] ?? []).map(portOut);
   }
 
@@ -179,14 +179,14 @@ export class Gateways$ implements Gateways {
     );
   }
 
-  async get(gateway: GatewayId): Promise<SshGateway> {
-    return gatewayOut(await this.wire.unary("Gateway", "Get", { gateway: inward("gateway", gateway) }));
+  async get(gateway: Ref<SshGateway>): Promise<SshGateway> {
+    return gatewayOut(await this.wire.unary("Gateway", "Get", { gateway: inward("gateway", ref(gateway)) }));
   }
 
-  async list(options: { range?: RangeName; machine?: MachineId } & Matching = {}): Promise<SshGateway[]> {
+  async list(options: { range?: RangeName; machine?: Ref<Machine> } & Matching = {}): Promise<SshGateway[]> {
     const request: W = matching(options);
     if (options.range !== undefined) request["range"] = options.range;
-    if (options.machine !== undefined) request["machine"] = inward("machine", options.machine);
+    if (options.machine !== undefined) request["machine"] = inward("machine", ref(options.machine));
     return ((await this.wire.unary("Gateway", "List", request))["gateways"] ?? []).map(gatewayOut);
   }
 
@@ -207,8 +207,8 @@ export class Gateways$ implements Gateways {
     );
   }
 
-  async revoke(gateway: Ref<SshGateway>, key: SshKeyId): Promise<void> {
-    await this.wire.unary("Gateway", "Revoke", { gateway: inward("gateway", ref(gateway)), key: inward("sshKey", key) });
+  async revoke(gateway: Ref<SshGateway>, key: Ref<SshKey>): Promise<void> {
+    await this.wire.unary("Gateway", "Revoke", { gateway: inward("gateway", ref(gateway)), key: inward("sshKey", ref(key)) });
   }
 
   async remove(gateway: Ref<SshGateway>): Promise<void> {
@@ -266,14 +266,14 @@ export class Hosts$ implements Hosts {
     );
   }
 
-  async get(host: HostId): Promise<Host> {
-    return hostOut(await this.wire.unary("Host", "Get", { host: inward("host", host) }));
+  async get(host: Ref<Host>): Promise<Host> {
+    return hostOut(await this.wire.unary("Host", "Get", { host: inward("host", ref(host)) }));
   }
 
-  async list(options: { machine?: MachineId; certificate?: CertificateId } & Matching = {}): Promise<Host[]> {
+  async list(options: { machine?: Ref<Machine>; certificate?: Ref<Certificate> } & Matching = {}): Promise<Host[]> {
     const request: W = matching(options);
-    if (options.machine !== undefined) request["machine"] = inward("machine", options.machine);
-    if (options.certificate !== undefined) request["certificate"] = inward("certificate", options.certificate);
+    if (options.machine !== undefined) request["machine"] = inward("machine", ref(options.machine));
+    if (options.certificate !== undefined) request["certificate"] = inward("certificate", ref(options.certificate));
     return ((await this.wire.unary("Host", "List", request))["hosts"] ?? []).map(hostOut);
   }
 
@@ -332,8 +332,8 @@ export class Zones$ implements Zones {
     return zoneOut(await this.wire.unary("Zone", "Create", { domain: options.domain, ...describing(options) }));
   }
 
-  async get(zone: ZoneId): Promise<Zone> {
-    return zoneOut(await this.wire.unary("Zone", "Get", { zone: inward("zone", zone) }));
+  async get(zone: Ref<Zone>): Promise<Zone> {
+    return zoneOut(await this.wire.unary("Zone", "Get", { zone: inward("zone", ref(zone)) }));
   }
 
   async list(options: Matching = {}): Promise<Zone[]> {
@@ -423,8 +423,8 @@ export class Certificates$ implements Certificates {
     return certificateOut(await this.wire.unary("Certificate", "Issue", { ...describing(options), hostnames: [...options.hostnames], issuer: options.issuer }));
   }
 
-  async get(certificate: CertificateId): Promise<Certificate> {
-    return certificateOut(await this.wire.unary("Certificate", "Get", { certificate: inward("certificate", certificate) }));
+  async get(certificate: Ref<Certificate>): Promise<Certificate> {
+    return certificateOut(await this.wire.unary("Certificate", "Get", { certificate: inward("certificate", ref(certificate)) }));
   }
 
   async list(options: { issuer?: IssuerName; covering?: string } & Matching = {}): Promise<Certificate[]> {

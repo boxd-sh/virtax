@@ -36,7 +36,7 @@ export interface Disks {
 
   grow(disk: Ref<Disk>, options: { size: Bytes }): Promise<Disk>;
 
-  get(disk: DiskId): Promise<Disk>;
+  get(disk: Ref<Disk>): Promise<Disk>;
   list(options?: { frozen?: boolean; unused?: boolean } & Matching): Promise<Disk[]>;
   update: Update<Disk>;
   remove(disk: Ref<Disk>): Promise<void>;

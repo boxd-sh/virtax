@@ -1,6 +1,6 @@
 import type { Described, GatewayId, MachineId, Matching, NodeName, Ref, SshKeyId, Update } from "./common.js";
 import type { RangeName } from "./ingress.js";
-import type { OciMachine } from "./machine.js";
+import type { Machine, OciMachine } from "./machine.js";
 
 export interface SshKey extends Described {
   readonly id: SshKeyId;
@@ -34,12 +34,12 @@ export interface Gateways {
       keys?: readonly { key: string; users?: readonly string[]; name?: string }[];
     } & Described,
   ): Promise<SshGateway>;
-  get(gateway: GatewayId): Promise<SshGateway>;
-  list(options?: { range?: RangeName; machine?: MachineId } & Matching): Promise<SshGateway[]>;
+  get(gateway: Ref<SshGateway>): Promise<SshGateway>;
+  list(options?: { range?: RangeName; machine?: Ref<Machine> } & Matching): Promise<SshGateway[]>;
   update: Update<SshGateway>;
   point(gateway: Ref<SshGateway>, to: Ref<OciMachine> | undefined): Promise<SshGateway>;
   allow(gateway: Ref<SshGateway>, from: readonly string[] | undefined): Promise<SshGateway>;
   authorize(gateway: Ref<SshGateway>, key: string, options?: { users?: readonly string[] } & Described): Promise<SshKey>;
-  revoke(gateway: Ref<SshGateway>, key: SshKeyId): Promise<void>;
+  revoke(gateway: Ref<SshGateway>, key: Ref<SshKey>): Promise<void>;
   remove(gateway: Ref<SshGateway>): Promise<void>;
 }

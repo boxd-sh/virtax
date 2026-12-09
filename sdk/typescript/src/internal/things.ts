@@ -1,4 +1,4 @@
-import type { Cancel, Bytes, Described, DiskId, Matching, NetworkId, Ref, SecretName, StoreId } from "../common.js";
+import type { Cancel, Bytes, Described, DiskId, Matching, Ref, SecretName } from "../common.js";
 import type { Disk, Disks } from "../disk.js";
 import type { Waiting } from "../machine.js";
 import type { EfiImage, EfiResume, Images, OciImage, OciResume } from "../image.js";
@@ -29,8 +29,8 @@ export class Networks$ implements Networks {
     return networkOut(await this.wire.unary("Network", "Create", { ...describing(options), ...(options.range !== undefined ? { range: options.range } : {}) }));
   }
 
-  async get(network: NetworkId): Promise<Network> {
-    return networkOut(await this.wire.unary("Network", "Get", { network: inward("network", network) }));
+  async get(network: Ref<Network>): Promise<Network> {
+    return networkOut(await this.wire.unary("Network", "Get", { network: inward("network", ref(network)) }));
   }
 
   async list(options: Matching = {}): Promise<Network[]> {
@@ -103,8 +103,8 @@ export class Disks$ implements Disks {
     return diskOut(await this.wire.unary("Disk", "Grow", { disk: inward("disk", ref(disk)), size: options.size }));
   }
 
-  async get(disk: DiskId): Promise<Disk> {
-    return diskOut(await this.wire.unary("Disk", "Get", { disk: inward("disk", disk) }));
+  async get(disk: Ref<Disk>): Promise<Disk> {
+    return diskOut(await this.wire.unary("Disk", "Get", { disk: inward("disk", ref(disk)) }));
   }
 
   async list(options: { frozen?: boolean; unused?: boolean } & Matching = {}): Promise<Disk[]> {
@@ -227,8 +227,8 @@ export class Secrets$ implements Secrets {
     return storeOut(await this.wire.unary("Secret", "CreateStore", request));
   }
 
-  async getStore(store: StoreId): Promise<SecretStore> {
-    return storeOut(await this.wire.unary("Secret", "GetStore", { store: inward("store", store) }));
+  async getStore(store: Ref<SecretStore>): Promise<SecretStore> {
+    return storeOut(await this.wire.unary("Secret", "GetStore", { store: inward("store", ref(store)) }));
   }
 
   async listStores(options: Matching = {}): Promise<SecretStore[]> {

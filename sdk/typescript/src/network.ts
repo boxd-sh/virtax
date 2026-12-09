@@ -18,7 +18,7 @@ export type Egress = boolean | readonly Rule[];
 export interface Networks {
   /** A new network. With `range`, such as `10.70.4.0/24`, its nets are given addresses from that block, which lies within the addresses the cluster gives machines and shares none with another network's range. */
   create(options?: { range?: string } & Described): Promise<Network>;
-  get(network: NetworkId): Promise<Network>;
+  get(network: Ref<Network>): Promise<Network>;
   list(options?: Matching): Promise<Network[]>;
   update: Update<Network>;
   members(network: Ref<Network>): Promise<{ machine: MachineId; net: string; ip: string; mac: string }[]>;

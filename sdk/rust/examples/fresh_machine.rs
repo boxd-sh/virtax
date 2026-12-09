@@ -17,13 +17,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .from_image("docker.io/library/nginx:1.29")
         .name("example boot")
         .await?;
-    let boot = client.disk(&boot.id).ready().await?;
+    let boot = client.disk(&boot).ready().await?;
     let data = client
         .disks()
         .create(Bytes::gib(1))
         .name("example data")
         .await?;
-    client.disk(&data.id).ready().await?;
+    client.disk(&data).ready().await?;
 
     let arrival = client
         .machines()
@@ -54,10 +54,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Arrival::Overtaken(machine) => println!("someone wanted it {} meanwhile", machine.wanted),
     }
 
-    client.machine(&machine.id).stop().force().wait().await?;
-    client.machine(&machine.id).remove().await?;
-    client.disk(&data.id).remove().await?;
-    client.disk(&boot.id).remove().await?;
-    client.network(&network.id).remove().await?;
+    client.machine(&machine).stop().force().wait().await?;
+    client.machine(&machine).remove().await?;
+    client.disk(&data).remove().await?;
+    client.disk(&boot).remove().await?;
+    client.network(&network).remove().await?;
     Ok(())
 }
