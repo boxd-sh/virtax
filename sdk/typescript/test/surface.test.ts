@@ -96,11 +96,11 @@ test("machines: listed, pausing and resuming, restarting, watched, egress by rul
 test("points: listed, described, removed", async () => {
   const machine = await aMachine();
   const point = await client.machine.capture(machine, { name: "p" });
-  expect(point).toMatchObject({ kind: "oci", of: machine.id, ready: true });
+  expect(point).toMatchObject({ kind: "oci", of: machine.id, ready: false });
   expect(Object.keys(point.disks)).toEqual(["boot"]);
   expect((await client.point.update(point, { tags: ["t"] })).tags).toEqual(["t"]);
   expect((await client.point.list({ of: machine.id })).map((p) => p.id)).toEqual([point.id]);
-  expect(await client.waitForReady(point)).toMatchObject({ id: point.id });
+  expect(await client.waitForReady(point)).toMatchObject({ id: point.id, ready: true });
   await client.point.remove(point);
   expect(await code(client.point.get(point.id))).toBe("no-such-point");
 });

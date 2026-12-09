@@ -11,8 +11,7 @@ export async function makeTemplate(client: Client, image: string, network: Netwo
     devices: [device.net({ name: "main", network })],
   });
 
-  const point = await client.machine.capture(first, { name: `template of ${image}` });
-  await client.waitForReady(point);
+  const point = await client.waitForReady(await client.machine.capture(first, { name: `template of ${image}` }));
 
   await client.machine.stop(first);
   await client.machine.remove(first);

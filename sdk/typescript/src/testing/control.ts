@@ -163,6 +163,12 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
 
   const machine = (id: string) => get("machine", state.machines, id);
   const disk = (id: string) => get("disk", state.disks, id);
+
+  const pointSettles = 20;
+  const settling = new Set<ReturnType<typeof setTimeout>>();
+  const settled = async (done: () => boolean): Promise<void> => {
+    while (!done()) await new Promise((later) => setTimeout(later, 2));
+  };
   const store = (id: string) => {
     const found = state.stores.get(id);
     if (!found) throw new Failed("missing", "no such secret store", { store: id });
@@ -251,12 +257,22 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     for (const device of m["shape"]["devices"]) {
       if (!device["block"]) continue;
       const source = disk(device["block"]["disk"]);
-      const frozen = { ...source, id: newId("dsk"), frozen: true, made: now() };
+      const frozen = { ...source, id: newId("dsk"), frozen: true, ready: false, made: now() };
       state.disks.set(frozen["id"], frozen);
       disks.push({ name: device["block"]["name"], disk: frozen["id"] });
     }
-    const point = { id: newId("pnt"), of: m["id"], shape: structuredClone(m["shape"]), disks, ready: true, ...inherit(request, m), made: now(), inside: m["inside"] };
+    const point: W = { id: newId("pnt"), of: m["id"], shape: structuredClone(m["shape"]), disks, ready: false, ...inherit(request, m), made: now(), inside: m["inside"] };
     state.points.set(point.id, point);
+    settling.add(
+      setTimeout(() => {
+        if (point["failed"] !== undefined) return;
+        point["ready"] = true;
+        for (const frozen of disks) {
+          const kept = state.disks.get(frozen["disk"]);
+          if (kept !== undefined) kept["ready"] = true;
+        }
+      }, pointSettles),
+    );
     happen({ point_captured: { point: point.id, of: m["id"] } });
     return point;
   };
@@ -533,6 +549,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Disk.FromUrl": ({ request }) => newDisk(request, { size: 40 * 1024 ** 3 }),
     "Disk.Copy": ({ request }) => {
+      if (disk(request["disk"])["ready"] === false) throw new Failed("conflict", "it is still being made", { disk: request["disk"] });
       const source = disk(request["disk"]);
       return newDisk(request, { size: source["size"], says: source["says"], ...inherit(request, source) });
     },
@@ -548,7 +565,10 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
         disks: listOf(state.disks, request, (d) => (request["frozen"] === undefined || d["frozen"] === request["frozen"]) && (!request["unused"] || !usedBy(d["id"]))),
       }),
     "Disk.Update": ({ request }) => redescribe(disk(request["disk"]), request),
-    "Disk.Ready": ({ request }) => disk(request["disk"]),
+    "Disk.Ready": async ({ request }) => {
+      await settled(() => disk(request["disk"])["ready"] !== false);
+      return disk(request["disk"]);
+    },
     "Disk.Remove": ({ request }) => {
       disk(request["disk"]);
       const user = usedBy(request["disk"]);
@@ -735,7 +755,11 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       points: listOf(state.points, request, (p) => request["of"] === undefined || p["of"] === request["of"]).map(({ inside: _inside, ...point }) => point),
     }),
     "Point.Update": ({ request }) => redescribe(get("point", state.points, request["point"]), request),
-    "Point.Ready": ({ request }) => {
+    "Point.Ready": async ({ request }) => {
+      await settled(() => {
+        const point = get("point", state.points, request["point"]);
+        return point["ready"] !== false || point["failed"] !== undefined;
+      });
       const { inside: _inside, ...point } = get("point", state.points, request["point"]);
       return point;
     },
@@ -1210,6 +1234,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     state,
     files: (machine: string) => files(machine) as Map<string, FakeEntry>,
     async close() {
+      for (const timer of settling) clearTimeout(timer);
       state.listeners.clear();
       await server.close();
     },

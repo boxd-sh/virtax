@@ -91,23 +91,24 @@ const { device } = client.machine;
 
 const network = await client.network.create({ name: "web" });
 
-const first = await client.machine.create({
-  name: "web-1",
-  cpus: 2,
-  memory: GiB(2),
-  from: await client.image.oci("docker.io/library/busybox:1.37"),
-  args: ["httpd", "-f", "-p", "8080"],
-  devices: [device.net({ name: "eth0", network })],
-});
-
-for await (const now of client.machine.watch(first)) {
-  if (now.phase === "running") break;
-}
+const started = await client.machine.create(
+  {
+    name: "web-1",
+    cpus: 2,
+    memory: GiB(2),
+    from: await client.image.oci("docker.io/library/busybox:1.37"),
+    args: ["httpd", "-f", "-p", "8080"],
+    devices: [device.net({ name: "eth0", network })],
+  },
+  { wait: true, signal: AbortSignal.timeout(120_000) },
+);
+if (!("arrived" in started)) throw new Error("web-1 did not start");
+const first = started.arrived;
 
 const { output } = await client.machine.exec(first, ["hostname"]);
 console.log(new TextDecoder().decode(output)); // web-1
 
-const point = await client.machine.capture(first, { name: "web-1-ready" });
+const point = await client.waitForReady(await client.machine.capture(first, { name: "web-1-ready" }));
 
 const second = await client.machine.create({
   name: "web-2",
@@ -117,7 +118,7 @@ const second = await client.machine.create({
 console.log(second.id);
 ```
 
-`endpoint` names the API as [above](#the-apis-address). `client.image.oci` makes the disk and waits until it is ready. `client.image.point` copies the point's boot disk for the new machine unless you give one. Failures are thrown as errors that carry the same kinds as the table above, with the reason and the fields that go with it.
+`endpoint` names the API as [above](#the-apis-address). `client.image.oci` makes the disk and waits until it is ready. `{ wait: true }` makes a call that starts, stops or moves a machine answer once the machine is there, or once what was asked was called off or someone asked for something else of it; it has no time limit of its own, and `signal` gives up the wait, never what was asked. A point is ready once all of it is in the pool, and its disks are copied only from then on, so wait for it with `client.waitForReady` before `client.image.point` copies its boot disk, which it does unless you give one. Failures are thrown as errors that carry the same kinds as the table above, with the reason and the fields that go with it.
 
 The package also has a fake control API for tests, as `@virtax/sdk/testing`, which answers in memory the way a cluster would.
 
