@@ -1,5 +1,5 @@
-//! Fork a running machine: take a point of it, copy the point's boot disk, and make a machine that carries on from the
-//! point, on a network of its own.
+//! Fork a running machine: take a point of it, wait for it and copy its boot disk, and make a machine that carries on
+//! from the point, on a network of its own.
 
 use std::error::Error;
 
@@ -30,8 +30,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .capture()
         .name("fork of source")
         .await?;
-    let frozen = point.disk("boot").ok_or("the point has no boot disk")?;
-    let copy = client.disk(frozen).copy().name("fork root").await?;
+    let copy = client.point(&point.id).boot_disk().await?;
 
     let fork = match client
         .machines()

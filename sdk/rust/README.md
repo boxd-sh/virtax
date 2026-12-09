@@ -95,6 +95,8 @@ These are beyond the control API's own operations. Each says what it calls:
 - [`MachineHandle::watch`]: the machine each time something of it changes, until it is removed.
 - [`Size::default`]: 1 processor and 1 GiB of memory, as `vx machine create` gives a machine; set either with
   [`Size::cpus`] or [`Size::memory`] and the other keeps its default.
+- A boot disk made and waited for in one call: `wait()` on [`Disks::from_image`] and [`Disks::from_url`], and
+  [`PointHandle::boot_disk`], which waits for the point, copies its boot disk and waits for the copy.
 - Changes by how much: [`MachineHandle::add_cpus`], [`MachineHandle::add_memory`], [`MachineHandle::set_env`],
   [`MachineHandle::add_service`], [`MachineHandle::remove_service`], [`MachineHandle::add_block`] and
   [`MachineHandle::add_net`]. Each reads the machine and then asks for the result, so two callers changing the same

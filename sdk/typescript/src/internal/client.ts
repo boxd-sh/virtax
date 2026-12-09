@@ -36,8 +36,8 @@ export class Client$ implements Client {
     this.machine = new Machines$(wire);
     this.network = new Networks$(wire, this.machine);
     this.disk = new Disks$(wire);
-    this.image = new Images$(wire, this.disk);
     this.point = new Points$(wire);
+    this.image = new Images$(wire, this.disk, this.point);
     this.range = new Ranges$(wire);
     this.port = new Ports$(wire);
     this.gateway = new Gateways$(wire);

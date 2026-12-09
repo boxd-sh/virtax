@@ -9,6 +9,7 @@ import type { Secret, SecretRef, SecretStore, Secrets } from "../secret.js";
 import { VirtaxError } from "../errors.js";
 import { bytes, describing, described, matching, present, ref, time } from "./convert.js";
 import { inward, outward } from "./ids.js";
+import type { Points$ } from "./points.js";
 import { mac, secretRefIn, type Machines$ } from "./machines.js";
 import { passwordIn } from "./registries.js";
 import type { Wire } from "./wire.js";
@@ -159,6 +160,7 @@ export class Images$ implements Images {
   constructor(
     private readonly wire: Wire,
     private readonly disks: Disks$,
+    private readonly points: Points$,
   ) {}
 
   oci(reference: string, options?: { credentials?: Ref<RegistryCredential> | { username: string; password: string | SecretRef } } & Described & Cancel): Promise<OciImage>;
@@ -184,16 +186,19 @@ export class Images$ implements Images {
     return { kind: "efi", disk: ref(from) };
   }
 
-  point(point: OciPoint, options?: { disk?: Ref<Disk> }): Promise<OciResume>;
-  point(point: EfiPoint, options?: { disk?: Ref<Disk> }): Promise<EfiResume>;
-  async point(point: OciPoint | EfiPoint, options: { disk?: Ref<Disk> } = {}): Promise<OciResume | EfiResume> {
+  point(point: OciPoint, options?: { disk?: Ref<Disk> } & Cancel): Promise<OciResume>;
+  point(point: EfiPoint, options?: { disk?: Ref<Disk> } & Cancel): Promise<EfiResume>;
+  async point(point: OciPoint | EfiPoint, options: { disk?: Ref<Disk> } & Cancel = {}): Promise<OciResume | EfiResume> {
+    const cancel: Cancel = options.signal !== undefined ? { signal: options.signal } : {};
+    await this.points.ready(point, cancel);
     let disk: DiskId;
     if (options.disk !== undefined) {
       disk = ref(options.disk);
     } else {
       const boot = point.disks["boot"];
       if (boot === undefined) throw new VirtaxError({ class: "missing", code: "no-such-device", name: "boot", message: "the point has no boot disk" });
-      disk = outward("disk", (await this.wire.unary("Disk", "Copy", { disk: inward("disk", boot) }))["id"]);
+      const copy = await this.wire.unary("Disk", "Copy", { disk: inward("disk", boot) }, cancel);
+      disk = outward("disk", (await this.disks.readyRaw(outward("disk", copy["id"]), cancel))["id"]);
     }
     return { kind: point.kind, point: point.id, disk } as OciResume | EfiResume;
   }

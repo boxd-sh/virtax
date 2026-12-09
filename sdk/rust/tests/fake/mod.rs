@@ -914,7 +914,9 @@ impl p::point_server::Point for Fake {
         request: Request<p::ReadyRequest>,
     ) -> Result<Response<model::Point>, Status> {
         self.state.asked("Point.Ready", request.get_ref())?;
-        Ok(Response::new(point(&request.into_inner().point)))
+        let id = request.into_inner().point;
+        let kept = lock(&self.state.points).get(&id).cloned();
+        Ok(Response::new(kept.unwrap_or_else(|| point(&id))))
     }
 
     async fn remove(

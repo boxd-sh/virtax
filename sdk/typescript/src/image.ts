@@ -47,6 +47,7 @@ export interface Images {
   /** Makes a disk from a raw disk image at a URL and waits until it is ready. Give `signal` to stop waiting. */
   efi(from: { url: string }, options?: Described & Cancel): Promise<EfiImage>;
 
-  point(point: OciPoint, options?: { disk?: Ref<Disk> }): Promise<OciResume>;
-  point(point: EfiPoint, options?: { disk?: Ref<Disk> }): Promise<EfiResume>;
+  /** Waits until the point is ready, then, unless `disk` is given, copies the point's boot disk and waits until the copy is ready: it answers with what `machine.create` takes to carry on from the point. A point that can never become ready ends it with `point-failed`. Give `signal` to stop waiting; the copy, once asked for, stays. */
+  point(point: OciPoint, options?: { disk?: Ref<Disk> } & Cancel): Promise<OciResume>;
+  point(point: EfiPoint, options?: { disk?: Ref<Disk> } & Cancel): Promise<EfiResume>;
 }

@@ -8,6 +8,7 @@ use virtax_machine::proto as model;
 
 use crate::Error;
 use crate::client::Client;
+use crate::disk::Disk;
 use crate::ids::{DiskId, MachineId, PointId};
 use crate::machine::{Inside, Shape};
 use crate::wire::{self, Describing, Matching, describing, matching, sends};
@@ -183,6 +184,33 @@ impl PointHandle {
         };
         let point = self.client.services.point.clone().ready(request).await?;
         Ok(Point::from_wire(point.into_inner()))
+    }
+
+    /// A boot disk to carry on from the point with, made and waited for in one call: it waits until the point is
+    /// ready, copies the point's boot disk and waits until the copy is ready, and answers the copy, for
+    /// [`Machines::create_from_point`](crate::Machines::create_from_point). With a disk of your own, wait with
+    /// [`PointHandle::ready`] alone. Dropping it gives up the wait only: a copy once asked for stays.
+    ///
+    /// # Errors
+    ///
+    /// [`Missing::NoSuchPoint`](crate::Missing::NoSuchPoint) when there is none of this id;
+    /// [`Conflict::PointFailed`](crate::Conflict::PointFailed) when it could not be kept and never becomes ready;
+    /// [`Missing::NoSuchDevice`](crate::Missing::NoSuchDevice) when its machine had no block named `boot`; and
+    /// what [`DiskHandle::copy`](crate::DiskHandle::copy) and [`DiskHandle::ready`](crate::DiskHandle::ready) give.
+    pub async fn boot_disk(&self) -> Result<Disk, Error> {
+        let point = self.ready().await?;
+        if let PointState::Failed { why } = point.state {
+            return Err(Error::Conflict(crate::Conflict::PointFailed {
+                point: point.id,
+                why,
+            }));
+        }
+        let Some(boot) = point.disk("boot") else {
+            return Err(Error::Missing(crate::Missing::NoSuchDevice {
+                name: "boot".to_owned(),
+            }));
+        };
+        self.client.disk(boot).copy().wait().await
     }
 
     /// Changes its name, labels or tags.

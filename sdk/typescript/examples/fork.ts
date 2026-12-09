@@ -3,7 +3,7 @@ import type { Client, Device, Machine, Network, OciMachine } from "@virtax/sdk";
 export async function fork(client: Client, source: OciMachine, network: Network): Promise<OciMachine> {
   const { device } = client.machine;
 
-  const point = await client.waitForReady(await client.machine.capture(source, { name: `fork of ${source.name}` }));
+  const point = await client.machine.capture(source, { name: `fork of ${source.name}` });
 
   return client.machine.create({
     name: `fork of ${source.name}`,
