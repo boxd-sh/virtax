@@ -3,7 +3,7 @@
 
 use std::error::Error;
 
-use virtax::{Api, ApiKey, Bytes, Client, HostTarget, Net, PortProtocol, RangeUse, Size, Target};
+use virtax::{Api, ApiKey, Client, HostTarget, Net, PortProtocol, RangeUse, Size, Target};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -25,7 +25,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     client.disk(&boot.id).ready().await?;
     let machine = client
         .machines()
-        .create_oci(&boot.id, Size::new(1, Bytes::gib(1)))
+        .create_oci(&boot.id, Size::default())
         .name("reached")
         .net(Net::new("main", &network.id))
         .wait()

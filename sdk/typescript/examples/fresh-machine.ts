@@ -15,8 +15,6 @@ const store = await client.secret.createStore({
 
 export const simple = await client.machine.create({
   name: "simple",
-  cpus: 1,
-  memory: GiB(1),
   from: await client.image.oci("docker.io/library/nginx:1.29"),
 });
 

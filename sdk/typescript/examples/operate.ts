@@ -13,8 +13,6 @@ export async function operate(
 
   let machine: Machine = await client.machine.create({
     name: "operated",
-    cpus: 1,
-    memory: GiB(1),
     most: { cpus: 5, memory: GiB(9) },
     from: await client.image.oci(options.image ?? "docker.io/library/nginx:1.29"),
     devices: [client.machine.device.net({ name: "main", network })],

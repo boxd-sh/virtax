@@ -20,8 +20,6 @@ export async function windows(client: Client, network: Network): Promise<EfiMach
 
   await client.machine.create({
     name: "no",
-    cpus: 1,
-    memory: GiB(1),
     // @ts-expect-error
     from: await client.image.efi({ url: "https://images.example.com/windows-2025.raw" }),
     command: ["cmd.exe"],

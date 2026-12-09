@@ -4,8 +4,6 @@ export async function byId(client: Client, network: Ref<Network>): Promise<strin
   const disk = await client.disk.create({ name: "kept by id", size: GiB(1) });
   const machine = await client.machine.create({
     name: "kept by id",
-    cpus: 1,
-    memory: GiB(1),
     from: await client.image.oci("docker.io/library/nginx:1.29"),
     devices: [client.machine.device.net({ name: "main", network })],
   });

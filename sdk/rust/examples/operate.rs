@@ -19,7 +19,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     client.disk(&boot.id).ready().await?;
     let machine = client
         .machines()
-        .create_oci(&boot.id, Size::new(1, Bytes::gib(1)))
+        .create_oci(&boot.id, Size::default())
         .most(Most::new().cpus(5).memory(Bytes::gib(9)))
         .name("operated")
         .net(Net::new("main", &network.id))

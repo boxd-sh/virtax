@@ -351,7 +351,7 @@ export class Machines$ implements Machines {
       }
       request["start"] = { point: { point: inward("point", from["point"]), disk: inward("disk", from["disk"]) } };
     } else {
-      const size: W = { cpus: given["cpus"], memory: given["memory"] };
+      const size: W = { cpus: given["cpus"] ?? 1, memory: given["memory"] ?? 1024 ** 3 };
       if (given["most"] !== undefined) size["most"] = { cpus: given["most"].cpus, memory: given["most"].memory };
       const disk = inward("disk", from["disk"]);
       if (from["kind"] === "efi") {

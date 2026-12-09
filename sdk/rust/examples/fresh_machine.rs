@@ -27,7 +27,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let arrival = client
         .machines()
-        .create_oci(&boot.id, Size::new(1, Bytes::gib(1)))
+        .create_oci(&boot.id, Size::default())
         .most(Most::new().cpus(4).memory(Bytes::gib(4)))
         .name("example")
         .label("made-by", "virtax-sdk-example")

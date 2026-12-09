@@ -4,7 +4,7 @@
 use std::error::Error;
 use std::time::Duration;
 
-use virtax::{Api, ApiKey, Arrival, Bytes, Client, Error as Failed, Exhausted, Net, Size};
+use virtax::{Api, ApiKey, Arrival, Client, Error as Failed, Exhausted, Net, Size};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -20,7 +20,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     client.disk(&boot.id).ready().await?;
     let machine = client
         .machines()
-        .create_oci(&boot.id, Size::new(1, Bytes::gib(1)))
+        .create_oci(&boot.id, Size::default())
         .name("sleeper")
         .net(Net::new("main", &network.id))
         .wait()

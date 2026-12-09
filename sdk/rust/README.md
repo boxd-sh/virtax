@@ -95,6 +95,8 @@ These are beyond the control API's own operations. Each says what it calls:
   cluster's events from before the call and reads the machine until it is there, and ends with an [`Arrival`]. It
   has no time limit of its own; dropping it gives up the wait, never what was asked.
 - [`MachineHandle::watch`]: the machine each time something of it changes, until it is removed.
+- [`Size::default`]: 1 processor and 1 GiB of memory, as `vx machine create` gives a machine; set either with
+  [`Size::cpus`] or [`Size::memory`] and the other keeps its default.
 - Changes by how much: [`MachineHandle::add_cpus`], [`MachineHandle::add_memory`], [`MachineHandle::set_env`],
   [`MachineHandle::add_service`], [`MachineHandle::remove_service`], [`MachineHandle::add_block`] and
   [`MachineHandle::add_net`]. Each reads the machine and then asks for the result, so two callers changing the same

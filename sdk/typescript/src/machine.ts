@@ -132,8 +132,10 @@ interface CreateCommon extends Described {
 }
 
 interface Size {
-  cpus: number;
-  memory: Bytes;
+  /** How many processors it has: 1 unless given, as `vx machine create` gives it. */
+  cpus?: number;
+  /** How much memory it has: 1 GiB unless given, as `vx machine create` gives it. */
+  memory?: Bytes;
   most?: { cpus: number; memory: Bytes };
 }
 

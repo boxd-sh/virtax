@@ -181,7 +181,9 @@ impl fmt::Display for Most {
     }
 }
 
-/// The processors and memory a machine starts with, and how far it may be grown.
+/// The processors and memory a machine starts with, and how far it may be grown. [`Size::default`] is 1 processor and
+/// 1 GiB of memory, as `vx machine create` gives a machine; set either with [`Size::cpus`] or [`Size::memory`] and the
+/// other keeps its default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Size {
@@ -204,6 +206,20 @@ impl Size {
         }
     }
 
+    /// This many processors.
+    #[must_use]
+    pub fn cpus(mut self, cpus: u32) -> Self {
+        self.cpus = cpus;
+        self
+    }
+
+    /// This much memory.
+    #[must_use]
+    pub fn memory(mut self, memory: Bytes) -> Self {
+        self.memory = memory;
+        self
+    }
+
     /// Never grown past this.
     #[must_use]
     pub fn most(mut self, most: Most) -> Self {
@@ -217,6 +233,12 @@ impl Size {
             memory: self.memory.get(),
             most: self.most.map(Most::wire),
         }
+    }
+}
+
+impl Default for Size {
+    fn default() -> Self {
+        Self::new(1, Bytes::gib(1))
     }
 }
 
