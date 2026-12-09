@@ -22,19 +22,17 @@ virtax-sdk = { version = "0.1", registry = "virtax" }
 
 ## A five-minute tour
 
-Connect with the API's name and an API key, make a disk from an image and a machine that boots from it, wait until
+Connect with the API and the key vx reads, `VIRTAX_API` and `VIRTAX_API_KEY`, make a disk from an image and a machine that boots from it, wait until
 the machine runs, and remove it again.
 
 ```rust,no_run
-use virtax::{Api, ApiKey, Arrival, Bytes, Client, Net, Size};
+use virtax::{Arrival, Bytes, Client, Net, Size};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // A bare name or address is the cluster's own API, whose control nodes are followed to the leader;
-    // https:// and a name is the API as the outside reaches it.
-    let api: Api = std::env::var("VIRTAX_API")?.parse()?;
-    let key: ApiKey = std::env::var("VIRTAX_API_KEY")?.parse()?;
-    let client = Client::connect(&api, key).await?;
+    // VIRTAX_API: a bare name or address is the cluster's own API, whose control nodes are followed to the leader;
+    // https:// and a name is the API as the outside reaches it. Client::connect takes both in the program instead.
+    let client = Client::from_env().await?;
 
     let network = client.networks().create().name("tour").await?;
 

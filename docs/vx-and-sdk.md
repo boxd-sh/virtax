@@ -86,7 +86,7 @@ This program makes a machine from an image, runs a command in it, and starts a s
 ```typescript
 import { GiB, connect } from "@virtax/sdk";
 
-const client = await connect({ endpoint: "https://api.example.com", apiKey: process.env.VIRTAX_API_KEY! });
+const client = await connect();
 const { device } = client.machine;
 
 const network = await client.network.create({ name: "web" });
@@ -118,7 +118,7 @@ const second = await client.machine.create({
 console.log(second.id);
 ```
 
-`endpoint` names the API as [above](#the-apis-address). `client.image.oci` makes the disk and waits until it is ready. `{ wait: true }` makes a call that starts, stops or moves a machine answer once the machine is there, or once what was asked was called off or someone asked for something else of it; it has no time limit of its own, and `signal` gives up the wait, never what was asked. A point is ready once all of it is in the pool, and its disks are copied only from then on, so wait for it with `client.waitForReady` before `client.image.point` copies its boot disk, which it does unless you give one. Wherever a call takes the id of a thing, to change it, read it or narrow a list by it, it takes the thing itself too, such as `client.machine.get(first)` or `client.machine.list({ network })`. Failures are thrown as errors that carry the same kinds as the table above, with the reason and the fields that go with it.
+`connect()` reads the API from `VIRTAX_API` and the key from `VIRTAX_API_KEY`, as `vx` does, and fails at once when no API is set; `connect({ endpoint, apiKey })` gives either in the program, and what it gives wins. `endpoint` names the API as [above](#the-apis-address). `client.image.oci` makes the disk and waits until it is ready. `{ wait: true }` makes a call that starts, stops or moves a machine answer once the machine is there, or once what was asked was called off or someone asked for something else of it; it has no time limit of its own, and `signal` gives up the wait, never what was asked. A point is ready once all of it is in the pool, and its disks are copied only from then on, so wait for it with `client.waitForReady` before `client.image.point` copies its boot disk, which it does unless you give one. Wherever a call takes the id of a thing, to change it, read it or narrow a list by it, it takes the thing itself too, such as `client.machine.get(first)` or `client.machine.list({ network })`. Failures are thrown as errors that carry the same kinds as the table above, with the reason and the fields that go with it.
 
 The package also has a fake control API for tests, as `@virtax/sdk/testing`, which answers in memory the way a cluster would. While it runs, a client in the same program reaches it whichever form of the endpoint it is given, a bare name or `https://` and a name, so a test can use the endpoint the program is given.
 

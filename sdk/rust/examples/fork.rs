@@ -3,13 +3,11 @@
 
 use std::error::Error;
 
-use virtax::{Api, ApiKey, Arrival, Client, Net, Size};
+use virtax::{Arrival, Client, Net, Size};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let api: Api = std::env::var("VIRTAX_API")?.parse()?;
-    let key: ApiKey = std::env::var("VIRTAX_API_KEY")?.parse()?;
-    let client = Client::connect(&api, key).await?;
+    let client = Client::from_env().await?;
 
     let network = client.networks().create().name("example network").await?;
     let boot = client

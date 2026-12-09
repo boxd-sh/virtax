@@ -88,6 +88,9 @@ impl Proof {
     }
 }
 
+const API_VARIABLE: &str = "VIRTAX_API";
+const KEY_VARIABLE: &str = "VIRTAX_API_KEY";
+
 /// A connection to a cluster's control API. Cloning it is cheap, and every clone shares the one connection.
 ///
 /// ```no_run
@@ -122,6 +125,40 @@ impl Client {
     pub async fn connect(api: &Api, proof: impl Into<Proof>) -> Result<Self, Error> {
         let services = api.reach(Some(proof.into().carried())).await?;
         Ok(Self { services })
+    }
+
+    /// Connects as vx would: to the API `VIRTAX_API` names, proving the caller with the key in `VIRTAX_API_KEY`, each
+    /// read only when it is set and not empty. Without a key it connects as [`Client::signing_in`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`Invalid::NoApi`](crate::Invalid::NoApi) at once, calling nothing, when `VIRTAX_API` is not set or empty;
+    /// [`Invalid::NotReadable`](crate::Invalid::NotReadable) when a variable holds what it cannot stand for; and
+    /// what [`Client::connect`] gives.
+    pub async fn from_env() -> Result<Self, Error> {
+        let read = |variable: &str| {
+            std::env::var(variable)
+                .ok()
+                .filter(|value| !value.is_empty())
+        };
+        let unreadable = |variable: &str| {
+            Error::Invalid(crate::Invalid::NotReadable {
+                variable: variable.to_owned(),
+            })
+        };
+        let Some(api) = read(API_VARIABLE) else {
+            return Err(Error::Invalid(crate::Invalid::NoApi {
+                variable: API_VARIABLE.to_owned(),
+            }));
+        };
+        let api: Api = api.parse().map_err(|_| unreadable(API_VARIABLE))?;
+        match read(KEY_VARIABLE) {
+            Some(key) => {
+                let key: ApiKey = key.parse().map_err(|_| unreadable(KEY_VARIABLE))?;
+                Self::connect(&api, key).await
+            }
+            None => Self::signing_in(&api).await,
+        }
     }
 
     /// Connects without proving anyone, for signing a person in: the control API answers nothing else from it.

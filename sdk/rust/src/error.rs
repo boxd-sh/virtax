@@ -358,6 +358,18 @@ pub enum Invalid {
         /// The network's range.
         range: String,
     },
+    /// [`Client::from_env`](crate::Client::from_env) was given no API: the variable that names it is not set, or
+    /// is empty. Nothing was called.
+    NoApi {
+        /// The variable, `VIRTAX_API`.
+        variable: String,
+    },
+    /// A variable [`Client::from_env`](crate::Client::from_env) reads holds what it cannot stand for: an API that is
+    /// not a name or an address, or a key that is not a secret. Nothing was called.
+    NotReadable {
+        /// The variable, `VIRTAX_API` or `VIRTAX_API_KEY`.
+        variable: String,
+    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure, such as `virtax.machine.Something`; empty when it sent none.
@@ -416,6 +428,8 @@ impl Invalid {
                 "the range is not within the addresses the cluster gives machines, or holds the gateway's address"
             }
             Self::NotOfTheNetwork { .. } => "the address is not one of the network's range",
+            Self::NoApi { .. } => "no API was given, and the variable that names it is not set",
+            Self::NotReadable { .. } => "the variable does not hold what it stands for",
             Self::Other { reason, .. } => reason,
         }
     }
@@ -478,6 +492,9 @@ impl fmt::Display for Invalid {
             Self::NotOfTheNetwork { address, range } => Said::new(self.reason())
                 .field("address", address)
                 .field("range", range),
+            Self::NoApi { variable } | Self::NotReadable { variable } => {
+                Said::new(self.reason()).field("variable", variable)
+            }
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)

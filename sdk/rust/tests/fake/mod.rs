@@ -151,6 +151,11 @@ impl Fake {
         (fake, client)
     }
 
+    /// The loopback address it listens on, port 7400, as an API names it.
+    pub fn at(&self) -> Ipv4Addr {
+        self.at
+    }
+
     /// The calls made so far of this method, decoded.
     pub fn asked<T: Message + Default>(&self, method: &str) -> Vec<T> {
         lock(&self.state.calls)

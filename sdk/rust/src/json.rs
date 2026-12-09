@@ -457,6 +457,9 @@ fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<()
             out.field("address", address)?;
             out.field("range", range)
         }
+        Invalid::NoApi { variable } | Invalid::NotReadable { variable } => {
+            out.field("variable", variable)
+        }
         Invalid::Other { .. } => Ok(()),
     }
 }

@@ -3,13 +3,11 @@
 
 use std::error::Error;
 
-use virtax::{Api, ApiKey, Client, Error as Failed, MachineId, Missing};
+use virtax::{Client, Error as Failed, MachineId, Missing};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let api: Api = std::env::var("VIRTAX_API")?.parse()?;
-    let key: ApiKey = std::env::var("VIRTAX_API_KEY")?.parse()?;
-    let client = Client::connect(&api, key).await?;
+    let client = Client::from_env().await?;
 
     for machine in client.machines().list().await? {
         let saved: String = machine.id.to_string();

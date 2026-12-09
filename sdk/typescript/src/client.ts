@@ -1,5 +1,6 @@
 import { Client$ } from "./internal/client.js";
 import { Wire } from "./internal/wire.js";
+import { VirtaxError } from "./errors.js";
 import type { Access } from "./access.js";
 import type { Cancel } from "./common.js";
 import type { Disk, Disks } from "./disk.js";
@@ -50,13 +51,29 @@ export interface Client {
 }
 
 export interface ConnectOptions {
-  endpoint: string;
+  /** The API: `https://` and its name, or the cluster's own name or a control node's address. `VIRTAX_API` when not given, as vx reads it. */
+  endpoint?: string;
+  /** An API key's secret that proves the caller. `VIRTAX_API_KEY` when neither this nor `session` is given, as vx reads it. */
   apiKey?: string;
   session?: string;
 }
 
-export async function connect(options: ConnectOptions): Promise<Client> {
-  const wire = new Wire(options.endpoint, options.apiKey ?? options.session);
+function variable(name: "VIRTAX_API" | "VIRTAX_API_KEY"): string | undefined {
+  const value = typeof process === "undefined" ? undefined : process.env[name];
+  return value === undefined || value === "" ? undefined : value;
+}
+
+/**
+ * Connects to the control API. What is not given is read where vx reads it: the API from `VIRTAX_API` and the key
+ * from `VIRTAX_API_KEY`, each only when it is set and not empty; what the call gives wins. With no API given or set
+ * it fails at once, `invalid`, and calls nothing.
+ */
+export async function connect(options: ConnectOptions = {}): Promise<Client> {
+  const endpoint = options.endpoint ?? variable("VIRTAX_API");
+  if (endpoint === undefined) {
+    throw new VirtaxError({ class: "invalid", code: "no-api", proposed: true, message: "no API was given, and VIRTAX_API is not set" });
+  }
+  const wire = new Wire(endpoint, options.apiKey ?? options.session ?? variable("VIRTAX_API_KEY"));
   await wire.open();
   return new Client$(wire);
 }
