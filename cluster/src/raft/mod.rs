@@ -22,6 +22,8 @@ pub mod metrics {
     pub fn copy_brought_up() {}
 
     pub fn copy_copied() {}
+
+    pub fn places_differed() {}
 }
 mod network;
 

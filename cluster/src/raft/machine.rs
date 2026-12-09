@@ -795,6 +795,13 @@ impl Machine {
         let since = self.compared.map(|compared| compared.elapsed());
         if compares(cfg!(debug_assertions), self.kept_bytes, since) {
             self.compared = Some(Instant::now());
+            if !state.places_are_whole() {
+                tracing::error!(
+                    at = self.kept.applied.as_ref().map(|id| id.index),
+                    "what is worked out beside the pool's places is not what they give, or the collection missed a place: this node goes on as it was, and the build is not rolled"
+                );
+                crate::raft::metrics::places_differed();
+            }
             if *current != state {
                 tracing::error!(
                     at = self.kept.applied.as_ref().map(|id| id.index),

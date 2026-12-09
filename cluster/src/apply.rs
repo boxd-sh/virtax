@@ -475,6 +475,10 @@ pub fn apply_again(state: &mut State, change: proto::Change, collected: Collecte
             for (_, pass) in passes {
                 pass(state);
             }
+            debug_assert!(
+                state.places_are_whole(),
+                "what is worked out beside the pool's places is what they give"
+            );
             Outcome::Done(answer)
         }
         Err(refusal) => Outcome::Refused(refusal),
@@ -509,7 +513,12 @@ fn settle(state: &mut State) -> Collected {
     for (_, pass) in passes {
         pass(state);
     }
-    pool::collect(state)
+    let collected = pool::collect(state);
+    debug_assert!(
+        state.places_are_whole(),
+        "what is worked out beside the pool's places is what they give"
+    );
+    collected
 }
 
 fn tell_stranded(state: &mut proto::State) {
@@ -4323,6 +4332,7 @@ pub fn pool_of(state: &State, worker: &str) -> Option<(u64, u64)> {
 
 mod pool;
 pub use pool::{Counts, Places, Segments};
+pub(crate) use pool::would_free_any;
 #[cfg(test)]
 mod pool_tests;
 pub(crate) mod public;

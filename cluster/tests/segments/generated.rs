@@ -33,6 +33,8 @@ const POOLS: [&str; 2] = ["storage-1", "storage-2"];
 /// Places are drawn from few, so that they are granted again, freed and
 /// granted again, and sometimes named twice.
 const PLACES: u64 = 40;
+/// A piece of a pool volume as the cluster hands room, 64 GiB.
+const PIECE: u64 = 64 << 30;
 
 fn disk_layer(name: &str) -> proto::StoredLayerName {
     proto::StoredLayerName {
@@ -94,7 +96,7 @@ impl Log {
         let on = self.dice.pick(&POOLS);
         proto::Segment {
             on: String::from(on),
-            at: self.dice.roll(PLACES) << 26,
+            at: (self.dice.roll(PLACES) << 26) + self.dice.roll(3) * PIECE,
             r#use: None,
         }
     }
@@ -270,6 +272,44 @@ impl Log {
         self.running.push((format!("m{m}"), disk, String::from(on)));
     }
 
+    /// A machine made running captured, its point taken with a memory
+    /// layer, its state granted places and told kept, naming them as the
+    /// dice say.
+    fn kept(&mut self) {
+        if self.running.is_empty() {
+            return;
+        }
+        let at = self.dice.roll(self.running.len() as u64) as usize;
+        let (machine, _, on) = self.running[at].clone();
+        let point = format!("{}-k{}", machine.replacen('m', "p", 1), self.dice.roll(1_000));
+        self.push(C::CaptureMachine(proto::CaptureMachine {
+            machine: machine.clone(),
+            point: point.clone(),
+            disks: vec![proto::CapturedDisk {
+                name: String::from("boot"),
+                disk: format!("{point}-boot"),
+                live: format!("{point}-live"),
+            }],
+            ..Default::default()
+        }));
+        let memory = format!("{machine}-mem{}", self.dice.roll(3));
+        self.grant(memory_layer(&memory), &on);
+        self.report(Reported::Taken(proto::TakenHere {
+            point: point.clone(),
+            of: Some(proto::Taken {
+                memory: vec![proto::MemoryRegion {
+                    at: 0,
+                    size: 1 << 30,
+                    layers: vec![memory],
+                }],
+                disks: Vec::new(),
+            }),
+            machine: String::new(),
+        }));
+        let written = self.grant(state_layer(&point), &on);
+        self.told(&on, Reported::Kept(point.clone()), state_layer(&point), &written);
+    }
+
     /// A grant made before, given back in part, by whom it was granted to.
     fn give_back(&mut self) {
         if self.granted.is_empty() {
@@ -381,7 +421,27 @@ impl Log {
 
     /// One thing done to what the log has made so far, as the dice say.
     fn step(&mut self) {
-        match self.dice.roll(25) {
+        match self.dice.roll(29) {
+            25 => {
+                let node = self.worker();
+                self.report(Reported::RoomWanted(proto::reported::RoomWanted {
+                    node: String::from(node),
+                }));
+            }
+            26 => {
+                let node = self.worker();
+                let pool = self.dice.pick(&POOLS);
+                let piece = self.dice.roll(4);
+                self.report(Reported::RoomGiven(proto::reported::RoomGiven {
+                    node: String::from(node),
+                    piece: Some(proto::PoolStretch {
+                        pool: String::from(pool),
+                        from: piece * PIECE,
+                        to: (piece + 1) * PIECE,
+                    }),
+                }));
+            }
+            27 | 28 => self.kept(),
             22 => self.give_back(),
             23 | 24 => self.moving(),
             0 | 1 => self.running(),
@@ -587,9 +647,14 @@ impl Log {
             19 => {
                 let node = self.worker();
                 match self.dice.roll(4) {
-                    0 => self.push(C::Leave(proto::LeaveNode {
-                        node: String::from(node),
-                    })),
+                    0 => {
+                        self.push(C::Drain(proto::DrainNode {
+                            node: String::from(node),
+                        }));
+                        self.push(C::Leave(proto::LeaveNode {
+                            node: String::from(node),
+                        }));
+                    }
                     _ => self.join(node),
                 }
             }
@@ -642,6 +707,25 @@ pub fn generated(seed: u64, steps: usize) -> Vec<Change> {
     for worker in WORKERS {
         log.join(worker);
     }
+    for (worker, segment) in WORKERS.iter().zip([64 << 20, 64 << 20, 128 << 20]) {
+        log.push(C::Capacity(proto::Capacity {
+            node: String::from(*worker),
+            cpus: 8,
+            memory_total: 32 << 30,
+            segment,
+            volumes: POOLS
+                .iter()
+                .map(|pool| proto::PoolSeen {
+                    pool: String::from(*pool),
+                    size: 4 << 40,
+                })
+                .collect(),
+            ..Default::default()
+        }));
+        log.report(Reported::RoomWanted(proto::reported::RoomWanted {
+            node: String::from(*worker),
+        }));
+    }
     log.push(C::CreateNetwork(proto::CreateNetwork {
         id: String::from("n1"),
         made: None,
@@ -652,4 +736,50 @@ pub fn generated(seed: u64, steps: usize) -> Vec<Change> {
         log.step();
     }
     log.changes
+}
+
+/// A state to start a log from that apply never makes itself: places listed
+/// twice, and places held by a worker that is not a member.
+pub fn seeded(seed: u64, rules: u32) -> proto::State {
+    let mut dice = Dice(seed ^ 0x5eed);
+    let mut segments = Vec::new();
+    for at in 0..24u64 {
+        let on = String::from(dice.pick(&POOLS));
+        let place = (dice.roll(PLACES) << 26) + dice.roll(2) * PIECE;
+        let layer = match dice.roll(3) {
+            0 => disk_layer(&format!("d{}-live", dice.roll(4))),
+            1 => memory_layer(&format!("m{}-mem{}", dice.roll(4), dice.roll(3))),
+            _ => state_layer(&format!("p{}-{}", dice.roll(4), dice.roll(3))),
+        };
+        let by = match at % 4 {
+            0 => "w9",
+            _ => WORKERS[dice.roll(3) as usize],
+        };
+        let held = proto::segment::Use::Held(proto::segment::Held {
+            by: String::from(by),
+            layer: Some(layer),
+            incarnation: 1,
+            sequence: dice.roll(5),
+        });
+        segments.push(proto::Segment {
+            on: on.clone(),
+            at: place,
+            r#use: Some(held.clone()),
+        });
+        if at % 3 == 0 {
+            segments.push(proto::Segment {
+                on,
+                at: place,
+                r#use: Some(match dice.chance() {
+                    true => held,
+                    false => proto::segment::Use::Free(proto::segment::Free {}),
+                }),
+            });
+        }
+    }
+    proto::State {
+        rules,
+        segments,
+        ..Default::default()
+    }
 }

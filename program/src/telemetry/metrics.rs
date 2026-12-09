@@ -66,6 +66,7 @@ pub mod raft {
     pub const COPY_DIFFERED: &str = "virtax.raft.copy.differed";
     pub const COPY_BROUGHT_UP: &str = "virtax.raft.copy.brought_up";
     pub const COPY_COPIED: &str = "virtax.raft.copy.copied";
+    pub const PLACES_DIFFERED: &str = "virtax.raft.places.differed";
 }
 
 pub mod cluster {

@@ -183,6 +183,8 @@ mod collect_oracle_tests;
 mod given_back_tests;
 #[cfg(test)]
 mod local_tests;
+#[cfg(test)]
+mod places_tests;
 mod places;
 mod segments;
 
@@ -220,24 +222,26 @@ fn local_agreed(
         carried: &state.carried,
     });
     let kept: HashSet<&proto::StoredLayerName> = local.layers.iter().collect();
-    let freed: Vec<usize> = places
-        .iter()
-        .enumerate()
-        .filter(|(_, segment)| {
-            if let Some(Use::Held(held)) = &segment.r#use
+    let mut freed = Vec::new();
+    for (layer, positions) in places.layers() {
+        if !matches!(layer.name, Some(Name::Memory(_) | Name::State(_)))
+            || referenced.holds(layer)
+            || kept.contains(layer)
+        {
+            continue;
+        }
+        for position in positions.iter() {
+            let position = *position as usize;
+            if let Some(Use::Held(held)) = places.get(position).and_then(|s| s.r#use.as_ref())
+                && held.layer.as_ref() == Some(layer)
                 && held.by == by
                 && (held.incarnation, held.sequence) <= (local.incarnation, local.sequence)
-                && let Some(layer) = held.layer.as_ref()
-                && matches!(layer.name, Some(Name::Memory(_) | Name::State(_)))
-                && !referenced.holds(layer)
-                && !kept.contains(layer)
             {
-                return true;
+                freed.push(position);
             }
-            false
-        })
-        .map(|(position, _)| position)
-        .collect();
+        }
+    }
+    freed.sort_unstable();
     for position in freed {
         places.set_use(position, Some(Use::Free(proto::segment::Free {})));
     }
@@ -300,28 +304,7 @@ fn collect_agreed(
             proto::learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
         })
         .collect();
-    let mut last: Option<(proto::StoredLayerName, bool)> = None;
-    let mut holds = |layer: &proto::StoredLayerName| match &last {
-        Some((seen, held)) if seen == layer => *held,
-        _ => {
-            let held = referenced.holds(layer);
-            last = Some((layer.clone(), held));
-            held
-        }
-    };
-    let mut freed = Vec::new();
-    for (position, segment) in places.iter().enumerate() {
-        let free = match &segment.r#use {
-            Some(Use::Sealed(sealed)) => sealed.layer.as_ref().is_some_and(|layer| !holds(layer)),
-            Some(Use::Held(held)) => held.layer.as_ref().is_some_and(|layer| {
-                !holds(layer) && (!members.contains(held.by.as_str()) || named_first(layer))
-            }),
-            Some(Use::Free(_)) | None => false,
-        };
-        if free {
-            freed.push(position);
-        }
-    }
+    let freed = unkept(places, &referenced, &members);
     changed |= !freed.is_empty();
     for position in freed {
         places.set_use(position, Some(Use::Free(proto::segment::Free {})));
@@ -362,6 +345,76 @@ fn collect_agreed(
         true => Collected::Something,
         false => Collected::Nothing,
     }
+}
+
+/// The positions of the places nothing keeps any longer, in order: those
+/// sealed for a layer nothing refers to, and those held for one by a worker
+/// that is no longer a member, or held for a disk's layer. Only the places
+/// of layers nothing refers to are looked at, each checked as it is listed.
+fn unkept(
+    places: &Places,
+    referenced: &Referenced<'_>,
+    members: &HashSet<&str, Quickly>,
+) -> Vec<usize> {
+    let mut freed = Vec::new();
+    for (layer, positions) in places.layers() {
+        if referenced.holds(layer) {
+            continue;
+        }
+        for position in positions.iter() {
+            let position = *position as usize;
+            let Some(segment) = places.get(position) else {
+                continue;
+            };
+            if layer_of(segment) != Some(layer) {
+                continue;
+            }
+            let free = match &segment.r#use {
+                Some(Use::Sealed(_)) => true,
+                Some(Use::Held(held)) => {
+                    !members.contains(held.by.as_str()) || named_first(layer)
+                }
+                Some(Use::Free(_)) | None => false,
+            };
+            if free {
+                freed.push(position);
+            }
+        }
+    }
+    freed.sort_unstable();
+    freed
+}
+
+/// Whether the collection would free a place if it went through every place
+/// rather than through the layers nothing refers to: what is worked out
+/// beside the places checked against the places themselves.
+pub(crate) fn would_free_any(state: &State) -> bool {
+    let referenced = Referenced::of(Referrers {
+        volumes: &state.volumes,
+        images: &state.images,
+        taken: &state.taken,
+        regions: &state.regions,
+        points: &state.points,
+        carried: &state.carried,
+    });
+    let members: HashSet<&str, Quickly> = state
+        .members
+        .iter()
+        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
+            proto::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
+            proto::learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
+        })
+        .collect();
+    state.segments().iter().any(|segment| match &segment.r#use {
+        Some(Use::Sealed(sealed)) => sealed
+            .layer
+            .as_ref()
+            .is_some_and(|layer| !referenced.holds(layer)),
+        Some(Use::Held(held)) => held.layer.as_ref().is_some_and(|layer| {
+            !referenced.holds(layer) && (!members.contains(held.by.as_str()) || named_first(layer))
+        }),
+        Some(Use::Free(_)) | None => false,
+    })
 }
 
 /// Whether a collection changed the state it was given. Collecting is a
@@ -421,10 +474,8 @@ fn used(state: &proto::State, places: &Places, held: &[bool]) -> Vec<bool> {
     if asked.is_empty() {
         return vec![false; state.layers.len()];
     }
-    for layer in places.iter().filter_map(layer_of) {
-        if let Some(found) = asked.get_mut(layer) {
-            *found = true;
-        }
+    for (layer, found) in &mut asked {
+        *found = !places.of_layer(layer).is_empty();
     }
     state
         .layers
@@ -441,3 +492,4 @@ fn used(state: &proto::State, places: &Places, held: &[bool]) -> Vec<bool> {
 pub fn seal(state: &mut State, layer: &proto::StoredLayerName) {
     state.seal_layer(layer);
 }
+

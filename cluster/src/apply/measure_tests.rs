@@ -359,3 +359,4 @@ fn measure_apply_against_the_state_s_size() {
         }
     }
 }
+

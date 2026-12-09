@@ -38,6 +38,20 @@ pub fn copy_differed() {
     COPY_DIFFERED.add(1, &[]);
 }
 
+static PLACES_DIFFERED: LazyLock<Counter<u64>> = LazyLock::new(|| {
+    global::meter("virtax-cluster")
+        .u64_counter(metric_names::PLACES_DIFFERED)
+        .with_unit("{check}")
+        .build()
+});
+
+/// What is worked out beside the pool's places differed from what they give
+/// when it is worked out again, or the collection would have freed a place
+/// it did not look at.
+pub fn places_differed() {
+    PLACES_DIFFERED.add(1, &[]);
+}
+
 static COPY_BROUGHT_UP: LazyLock<Counter<u64>> = LazyLock::new(|| {
     global::meter("virtax-cluster")
         .u64_counter(metric_names::COPY_BROUGHT_UP)

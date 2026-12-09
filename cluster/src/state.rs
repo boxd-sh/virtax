@@ -109,10 +109,25 @@ impl State {
         );
     }
 
+    /// Whether what is worked out beside the pool's places is what they give
+    /// when it is worked out again, and the collection that ends a change
+    /// would free no place it did not look at. Every node checks it now and
+    /// then, and says so when it is not: it changes nothing.
+    pub fn places_are_whole(&self) -> bool {
+        self.places.is_whole() && !crate::apply::would_free_any(self)
+    }
+
     /// The positions of the pool's places written since this was last
     /// asked, appended ones included, in order.
     pub fn take_touched(&mut self) -> std::collections::BTreeSet<u32> {
         self.places.take_touched()
+    }
+
+    /// The pool's places with what is worked out beside them, for the pool's
+    /// own tests.
+    #[cfg(test)]
+    pub(crate) fn parts_ref(&self) -> &Places {
+        &self.places
     }
 
     /// The rest of the agreed state and the pool's places, for the pool's
