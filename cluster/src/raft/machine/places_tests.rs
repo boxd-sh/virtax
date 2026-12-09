@@ -12,14 +12,12 @@ use openraft::entry::RaftEntry;
 use openraft::storage::IOFlushed;
 use openraft::type_config::alias::CommittedLeaderIdOf;
 use openraft::vote::RaftLeaderId;
-use virtax_machine::proto as model;
 
 use super::*;
 use crate::proto::{self, change::Change as C, reported::Reported};
 use crate::raft::Proposal;
 
-#[path = "../../../tests/segments/generated.rs"]
-mod generated;
+use crate::test_logs::generated;
 
 fn id(index: u64) -> LogIdOf<Types> {
     LogIdOf::<Types>::new(CommittedLeaderIdOf::<Types>::new(1, 7), index)
@@ -73,7 +71,12 @@ async fn a_machine_applying_generated_logs_in_batches_hands_readers_the_state_on
         let mut machine = Machine::open(&directory.path().join("state.sqlite"), &mut log)
             .await
             .expect("the state opens");
-        let mut reference = machine.shared().current().state.as_ref().clone();
+        let opened = machine.shared().current();
+        assert!(
+            matches!(opened.touched.places, crate::raft::Written::Whole),
+            "a state opened hands its places whole"
+        );
+        let mut reference = opened.state.as_ref().clone();
         let mut dice = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         let mut roll = |sides: u64| {
             dice ^= dice << 13;
@@ -105,17 +108,22 @@ async fn a_machine_applying_generated_logs_in_batches_hands_readers_the_state_on
                 *current.state == reference,
                 "seed {seed}, after change {at}: readers have the state one copy reaches"
             );
+            let crate::raft::Written::Since(touched) = &current.touched.places else {
+                panic!(
+                    "seed {seed}, after change {at}: a batch hands the places it wrote, not the whole"
+                );
+            };
             let now = current.state.segments();
             let was = before.segments();
             for (position, segment) in now.iter().enumerate() {
                 if was.get(position) != Some(segment) {
                     assert!(
-                        current.touched.contains(&(position as u32)),
+                        touched.contains(&(position as u32)),
                         "seed {seed}, after change {at}: position {position} changed and is not said touched"
                     );
                 }
             }
-            touched_any += usize::from(!current.touched.is_empty());
+            touched_any += usize::from(!touched.is_empty());
             before = Arc::clone(&current.state);
             match roll(4) {
                 0 => held.push(Arc::clone(&current.state)),

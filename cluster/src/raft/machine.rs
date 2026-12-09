@@ -24,10 +24,28 @@ use crate::{Agreed, Position, apply};
 pub struct Current {
     pub at: Position,
     pub state: Arc<State>,
-    /// The positions of the pool's places the changes since the version
-    /// handed before wrote, appended ones included, as the first apply of
-    /// them found; none for a state opened, installed or copied whole.
-    pub touched: Arc<std::collections::BTreeSet<u32>>,
+    /// What the changes since the version handed before wrote, as the
+    /// first apply of them found: the whole state for one opened or
+    /// installed.
+    pub touched: Touched,
+}
+
+/// What a version handed to readers wrote since the one handed before it,
+/// for each collection kept beside the rest of the agreed state.
+#[derive(Debug, Clone, Default)]
+pub struct Touched {
+    /// The pool's places.
+    pub places: Written,
+}
+
+/// What of a collection a version wrote since the one before it.
+#[derive(Debug, Clone, Default)]
+pub enum Written {
+    /// The positions written, appended ones included, in order.
+    Since(Arc<std::collections::BTreeSet<u32>>),
+    /// All of it: the state was opened or installed whole.
+    #[default]
+    Whole,
 }
 
 pub struct Shared {
@@ -51,7 +69,7 @@ impl Shared {
             current: watch::Sender::new(Current {
                 at: Position(1),
                 state: Arc::new(state.into()),
-                touched: Arc::default(),
+                touched: Touched::default(),
             }),
             agreed: broadcast::Sender::new(16),
             stopped: watch::Sender::new(false),
@@ -70,7 +88,7 @@ impl Shared {
         self.current.send_replace(Current {
             at: Position(at),
             state: Arc::new(state.into()),
-            touched: Arc::default(),
+            touched: Touched::default(),
         });
     }
 
@@ -475,10 +493,13 @@ impl Machine {
                 "the state is brought from where it was kept to what was applied"
             );
         }
+        // Opened whole: what the replay wrote is in the whole the first
+        // version hands.
+        kept.state.take_touched();
         let (current, _) = watch::channel(Current {
             at: Position(kept.applied.as_ref().map_or(0, |id| id.index)),
             state: Arc::new(kept.state.clone()),
-            touched: Arc::default(),
+            touched: Touched::default(),
         });
         let (agreed, _) = broadcast::channel(4096);
         let kept_at = log.kept();
@@ -662,11 +683,11 @@ impl Machine {
         }
         self.rules
             .store(crate::rules_of(&self.kept.state), Ordering::Release);
-        let touched = Arc::new(self.kept.state.take_touched());
+        self.kept.state.take_touched();
         let replaced = self.shared.current.send_replace(Current {
             at: Position(self.kept.applied.as_ref().map_or(0, |id| id.index)),
             state: Arc::new(self.kept.state.clone()),
-            touched,
+            touched: Touched::default(),
         });
         self.dropper.hand(replaced.state);
     }
@@ -689,7 +710,9 @@ impl Machine {
         let at = self.kept.applied.as_ref().map_or(0, |id| id.index);
         self.rules
             .store(crate::rules_of(&self.kept.state), Ordering::Release);
-        let touched = Arc::new(self.kept.state.take_touched());
+        let touched = Touched {
+            places: Written::Since(Arc::new(self.kept.state.take_touched())),
+        };
         let state = Arc::new(std::mem::take(&mut self.kept.state));
         let replaced = self.shared.current.send_replace(Current {
             at: Position(at),

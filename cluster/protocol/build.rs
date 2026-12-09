@@ -22,6 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         roots,
     )?;
     methods(&files)?;
+    state_fields(&files)?;
     tonic_prost_build::configure()
         .field_attribute(
             "virtax.cluster.State.segments",
@@ -51,4 +52,42 @@ fn methods(files: &protox::prost_reflect::prost_types::FileDescriptorSet) -> std
     table.push(']');
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     std::fs::write(out.join("methods.rs"), table)
+}
+
+/// The numbers of `State`'s fields that prost encodes before its segments
+/// (it encodes fields in the order of their numbers), in that order, and the
+/// number of the segments' own field.
+fn state_fields(
+    files: &protox::prost_reflect::prost_types::FileDescriptorSet,
+) -> std::io::Result<()> {
+    let state = files
+        .file
+        .iter()
+        .filter(|file| file.package() == "virtax.cluster")
+        .flat_map(|file| &file.message_type)
+        .find(|message| message.name() == "State")
+        .ok_or_else(|| std::io::Error::other("no message virtax.cluster.State"))?;
+    let segments = state
+        .field
+        .iter()
+        .find(|field| field.name() == "segments")
+        .ok_or_else(|| std::io::Error::other("virtax.cluster.State has no segments"))?
+        .number();
+    let mut numbers: Vec<i32> = state
+        .field
+        .iter()
+        .map(|field| field.number())
+        .filter(|number| *number < segments)
+        .collect();
+    numbers.sort_unstable();
+    let before: Vec<String> = numbers.iter().map(i32::to_string).collect();
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    std::fs::write(
+        out.join("state_fields.rs"),
+        format!(
+            "/// The numbers of `State`'s fields encoded before its segments, in order.\npub const STATE_BEFORE_SEGMENTS: &[u32] = &[{}];\n/// The number of `State`'s segments.\npub const STATE_SEGMENTS: u32 = {};\n",
+            before.join(", "),
+            segments
+        ),
+    )
 }

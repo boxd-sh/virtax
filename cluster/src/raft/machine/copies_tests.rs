@@ -482,6 +482,13 @@ async fn a_snapshot_installed_while_a_reader_holds_a_copy_replaces_both_copies()
         .await
         .expect("installed");
     same(&machine, &reference, "after the snapshot");
+    assert!(
+        matches!(
+            machine.shared().current().touched.places,
+            crate::raft::Written::Whole
+        ),
+        "a state installed hands its places whole"
+    );
     let after: Vec<EntryOf<Types>> = (21..=24)
         .map(|index| entry(index, change(index, &mut dice)))
         .collect();

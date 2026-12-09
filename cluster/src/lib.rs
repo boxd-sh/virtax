@@ -420,3 +420,8 @@ impl Cluster {
         )
     }
 }
+
+/// The generated logs that read and write the pool's places, for the tests
+/// inside the crate (the integration tests load them themselves).
+#[cfg(test)]
+mod test_logs;

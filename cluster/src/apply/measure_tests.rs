@@ -339,10 +339,18 @@ fn measure_apply_against_the_state_s_size() {
             median(budget, || drop(std::hint::black_box(state.encode_to_vec()))),
         ));
         rows.push((
-            String::from("decode of the state (open, install)"),
+            String::from("decode of the proto alone"),
             median(budget, || {
                 drop(std::hint::black_box(
                     proto::State::decode(encoded.as_slice()).expect("the state decodes"),
+                ))
+            }),
+        ));
+        rows.push((
+            String::from("decode of the state (open, install)"),
+            median(budget, || {
+                drop(std::hint::black_box(
+                    State::decode(encoded.as_slice()).expect("the state decodes"),
                 ))
             }),
         ));

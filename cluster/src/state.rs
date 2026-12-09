@@ -69,12 +69,12 @@ impl State {
     }
 
     /// The agreed state, encoded whole: as a `proto::State` with these places
-    /// encodes, its fields in the order they are declared and the pool's
-    /// places where their field is, without a copy of the rest.
+    /// encodes, byte for byte, the pool's places where prost puts their field,
+    /// without a copy of the rest.
     pub fn encoded(&self) -> Vec<u8> {
         self.held_apart();
         let rest = self.rest.encode_to_vec();
-        let split = declared_before_segments(&rest);
+        let split = encoded_before_segments(&rest);
         let mut whole = Vec::with_capacity(rest.len() + PLACE_ESTIMATE * self.places.len());
         whole.extend_from_slice(&rest[..split]);
         for segment in self.places.iter() {
@@ -153,6 +153,56 @@ impl State {
     pub fn encode(&self, buf: &mut impl prost::bytes::BufMut) -> Result<(), prost::EncodeError> {
         self.to_proto().encode(buf)
     }
+
+    /// Shadows the proto's encoder: the proto a state derefs to lacks the
+    /// pool's places.
+    #[deprecated(note = "the proto a State derefs to lacks the pool's places: use State::encoded")]
+    pub fn encode_length_delimited(
+        &self,
+        buf: &mut impl prost::bytes::BufMut,
+    ) -> Result<(), prost::EncodeError> {
+        self.to_proto().encode_length_delimited(buf)
+    }
+
+    /// Shadows the proto's encoder: the proto a state derefs to lacks the
+    /// pool's places.
+    #[deprecated(note = "the proto a State derefs to lacks the pool's places: use State::encoded")]
+    pub fn encode_raw(&self, buf: &mut impl prost::bytes::BufMut) {
+        self.to_proto().encode_raw(buf);
+    }
+
+    /// Shadows the proto's merge, which would merge into the rest alone:
+    /// decode a whole state with [`State::decode`] instead.
+    #[deprecated(
+        note = "the proto a State derefs to lacks the pool's places: decode with State::decode"
+    )]
+    pub fn merge(&mut self, buf: impl prost::bytes::Buf) -> Result<(), prost::DecodeError> {
+        let mut whole = self.to_proto();
+        whole.merge(buf)?;
+        *self = Self::from(whole);
+        Ok(())
+    }
+
+    /// Shadows the proto's merge, which would merge into the rest alone:
+    /// decode a whole state with [`State::decode`] instead.
+    #[deprecated(
+        note = "the proto a State derefs to lacks the pool's places: decode with State::decode"
+    )]
+    pub fn merge_length_delimited(
+        &mut self,
+        buf: impl prost::bytes::Buf,
+    ) -> Result<(), prost::DecodeError> {
+        let mut whole = self.to_proto();
+        whole.merge_length_delimited(buf)?;
+        *self = Self::from(whole);
+        Ok(())
+    }
+
+    /// Shadows the proto's clear, which would clear the rest alone.
+    #[deprecated(note = "the proto a State derefs to lacks the pool's places: use State::default")]
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// About how many bytes a place takes encoded, for the room an encode asks
@@ -160,15 +210,16 @@ impl State {
 const PLACE_ESTIMATE: usize = 64;
 
 /// The field number of the state's segments.
-const SEGMENTS: u32 = 16;
+const SEGMENTS: u32 = proto::STATE_SEGMENTS;
 
-/// The field numbers of `proto::State` declared before its segments, in the
-/// order prost encodes them, which is the order they are declared.
-const BEFORE_SEGMENTS: [u32; 17] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 25, 12, 13, 14, 24, 15];
+/// The field numbers of `proto::State` that prost encodes before its
+/// segments (it encodes fields in the order of their numbers), in order: read
+/// from the proto when it is built.
+const BEFORE_SEGMENTS: &[u32] = proto::STATE_BEFORE_SEGMENTS;
 
 /// Where in `rest`, a state encoded without its segments, the segments' field
-/// goes: after every field declared before it.
-fn declared_before_segments(rest: &[u8]) -> usize {
+/// goes: after every field encoded before it.
+fn encoded_before_segments(rest: &[u8]) -> usize {
     let mut at = rest;
     let mut split = 0;
     while !at.is_empty() {
@@ -238,3 +289,7 @@ impl DerefMut for State {
         &mut self.rest
     }
 }
+
+#[cfg(test)]
+#[path = "state_tests.rs"]
+mod tests;
