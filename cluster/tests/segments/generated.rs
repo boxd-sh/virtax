@@ -281,7 +281,11 @@ impl Log {
         }
         let at = self.dice.roll(self.running.len() as u64) as usize;
         let (machine, _, on) = self.running[at].clone();
-        let point = format!("{}-k{}", machine.replacen('m', "p", 1), self.dice.roll(1_000));
+        let point = format!(
+            "{}-k{}",
+            machine.replacen('m', "p", 1),
+            self.dice.roll(1_000)
+        );
         self.push(C::CaptureMachine(proto::CaptureMachine {
             machine: machine.clone(),
             point: point.clone(),
@@ -307,7 +311,12 @@ impl Log {
             machine: String::new(),
         }));
         let written = self.grant(state_layer(&point), &on);
-        self.told(&on, Reported::Kept(point.clone()), state_layer(&point), &written);
+        self.told(
+            &on,
+            Reported::Kept(point.clone()),
+            state_layer(&point),
+            &written,
+        );
     }
 
     /// A grant made before, given back in part, by whom it was granted to.
@@ -710,8 +719,8 @@ pub fn generated(seed: u64, steps: usize) -> Vec<Change> {
     for (worker, segment) in WORKERS.iter().zip([64 << 20, 64 << 20, 128 << 20]) {
         log.push(C::Capacity(proto::Capacity {
             node: String::from(*worker),
-            cpus: 8,
-            memory_total: 32 << 30,
+            cpus: 4096,
+            memory_total: 64 << 40,
             segment,
             volumes: POOLS
                 .iter()

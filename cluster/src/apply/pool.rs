@@ -156,6 +156,28 @@ impl<'a> Referenced<'a> {
         }
     }
 
+    /// Every layer referred to, by its fixed hash.
+    fn hashes(&self) -> HashSet<u64> {
+        let mut hashes =
+            HashSet::with_capacity(self.disks.len() + self.memory.len() + self.states.len());
+        hashes.extend(
+            self.disks
+                .iter()
+                .map(|name| places::layer_hash(places::DISK, name)),
+        );
+        hashes.extend(
+            self.memory
+                .iter()
+                .map(|name| places::layer_hash(places::MEMORY, name)),
+        );
+        hashes.extend(
+            self.states
+                .iter()
+                .map(|name| places::layer_hash(places::STATE, name)),
+        );
+        hashes
+    }
+
     fn holds(&self, layer: &proto::StoredLayerName) -> bool {
         match layer.name.as_ref() {
             Some(Name::Disk(name)) => self.disks.contains(name.as_str()),
@@ -176,6 +198,10 @@ pub fn given_back(state: &mut State, report: &proto::reported::GivenBack) -> sup
 }
 
 #[cfg(test)]
+mod again_tests;
+#[cfg(test)]
+mod candidates_tests;
+#[cfg(test)]
 mod collect_once_tests;
 #[cfg(test)]
 mod collect_oracle_tests;
@@ -183,9 +209,9 @@ mod collect_oracle_tests;
 mod given_back_tests;
 #[cfg(test)]
 mod local_tests;
+mod places;
 #[cfg(test)]
 mod places_tests;
-mod places;
 mod segments;
 
 pub use places::Places;
@@ -304,11 +330,17 @@ fn collect_agreed(
             proto::learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
         })
         .collect();
-    let freed = unkept(places, &referenced, &members);
+    let hashes = referenced.hashes();
+    let named = named(&members);
+    let freed = match places.candidates(&hashes, &named) {
+        Some(layers) => unkept(places, layers, &referenced, &members),
+        None => unkept(places, places.layers(), &referenced, &members),
+    };
     changed |= !freed.is_empty();
     for position in freed {
         places.set_use(position, Some(Use::Free(proto::segment::Free {})));
     }
+    places.collected(hashes, named);
     let held: Vec<bool> = state
         .layers
         .iter()
@@ -351,13 +383,14 @@ fn collect_agreed(
 /// sealed for a layer nothing refers to, and those held for one by a worker
 /// that is no longer a member, or held for a disk's layer. Only the places
 /// of layers nothing refers to are looked at, each checked as it is listed.
-fn unkept(
+fn unkept<'p>(
     places: &Places,
+    layers: impl IntoIterator<Item = (&'p proto::StoredLayerName, &'p std::sync::Arc<Vec<u32>>)>,
     referenced: &Referenced<'_>,
     members: &HashSet<&str, Quickly>,
 ) -> Vec<usize> {
     let mut freed = Vec::new();
-    for (layer, positions) in places.layers() {
+    for (layer, positions) in layers {
         if referenced.holds(layer) {
             continue;
         }
@@ -371,9 +404,7 @@ fn unkept(
             }
             let free = match &segment.r#use {
                 Some(Use::Sealed(_)) => true,
-                Some(Use::Held(held)) => {
-                    !members.contains(held.by.as_str()) || named_first(layer)
-                }
+                Some(Use::Held(held)) => !members.contains(held.by.as_str()) || named_first(layer),
                 Some(Use::Free(_)) | None => false,
             };
             if free {
@@ -383,6 +414,38 @@ fn unkept(
     }
     freed.sort_unstable();
     freed
+}
+
+/// The members' names, in order.
+fn named(members: &HashSet<&str, Quickly>) -> Vec<String> {
+    let mut named: Vec<String> = members.iter().map(|name| String::from(*name)).collect();
+    named.sort_unstable();
+    named
+}
+
+/// Keeps what the collection that ends a change finds, as it is found when a
+/// change is applied again without its collection, which changed nothing the
+/// first time: the layers referred to and the members, the layers written
+/// before it forgotten.
+pub(crate) fn collected_again(state: &mut State) {
+    let (state, places) = state.parts_mut();
+    let referenced = Referenced::of(Referrers {
+        volumes: &state.volumes,
+        images: &state.images,
+        taken: &state.taken,
+        regions: &state.regions,
+        points: &state.points,
+        carried: &state.carried,
+    });
+    let members: HashSet<&str, Quickly> = state
+        .members
+        .iter()
+        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
+            proto::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
+            proto::learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
+        })
+        .collect();
+    places.collected(referenced.hashes(), named(&members));
 }
 
 /// Whether the collection would free a place if it went through every place
@@ -492,4 +555,3 @@ fn used(state: &proto::State, places: &Places, held: &[bool]) -> Vec<bool> {
 pub fn seal(state: &mut State, layer: &proto::StoredLayerName) {
     state.seal_layer(layer);
 }
-

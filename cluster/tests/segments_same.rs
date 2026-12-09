@@ -7,14 +7,14 @@
 //! must leave after every change the same state, encoded, and the same
 //! outcome, as the build before; and no change moves or takes out a place
 //! listed before it the pool's places were read and written
-//! through one interface (ef19b9f8).
+//! through one interface (26b9a037).
 //!
 //! This build applies each log to one state kept across the whole log, as a
 //! node keeps it, never one made again from a bare state for each change.
 //!
 //! What each log came to there is a chain of SHA-256 digests over each
 //! change's outcome and the state it left, encoded: equal chains are equal
-//! states after every change. The digests were made by ef19b9f8's build with
+//! states after every change. The digests were made by 26b9a037's build with
 //! the `apply_log` example of this build (it computes the chain the same way)
 //! over the logs this test writes when VIRTAX_WRITE_SEGMENTS_LOGS names a
 //! directory:
@@ -96,48 +96,48 @@ const STEPS: usize = 1_200;
 
 const SEEDS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
-/// For each seed, the chains ef19b9f8 came to at the third and the fourth
+/// For each seed, the chains 26b9a037 came to at the third and the fourth
 /// rules.
 const BEFORE: [(u64, &str, &str); 8] = [
     (
         1,
-        "e52e868f7e191201d787898a8b030869f8681126a7454b67fb7a7d415ad2b5f8",
-        "7f05f36668a3a95a3cc97db361ffa1774430457a89e9d9eea236b718b00770c7",
+        "c7ef6c51a9301ea671888ae75ea49147d3bc84ed40a27a9b76cd936059bc1f04",
+        "7c344c40400b23494fec9068dfeddf876a34c07607d3432451f921d58a409dec",
     ),
     (
         2,
-        "19a485e743834b9800d37af34dc8abf742f954a6244681b70eeac533fc99f5d1",
-        "802bf298946e5e3eb57ebdef2ecc0d27c1ac766f739eb9fdf7cf332957eb823a",
+        "6054e86078a34af11ec94de9b96f08fe061ad92eab8907d8754bb75a665b7cc8",
+        "3b97f4d29a023084b127cc1eafb462327bd1a6f993c9593cc8b85680bef2f652",
     ),
     (
         3,
-        "275307d93a3187b8c3864d01a1e1834fcfc82d9fc66f85f272e6c18342951ac7",
-        "0ddb6ce8629e7f9b29e3cf2e4dc592208fb7b540d04ebd30246be81cba75efed",
+        "bfc5e3ccb099008bf1f48d7f43cf9b829751fec2ac47aef26981d3de7b494865",
+        "4934fb3e0f5fdc7f1ab9b334adc3e0b23c0658794c11f57a61910226a39ebc52",
     ),
     (
         4,
-        "d1230fd0a49123b4de96eb560de579b68543299094fd5d44a9fddb585cad0552",
-        "548379e0b9de1892a39200d99e2c037ed4e99bd8164d02f08c32166f35ea0d31",
+        "7c935ef932b96d692b05b20e0151bd1c8a978c97a00be2c4e143e1c2cbb7f225",
+        "ca7977767e337339cd0962115dece165dc1ea7f093b45a4b8771e25569a6bc03",
     ),
     (
         5,
-        "238e1130afcacab8fffa3ee4d46c8fc188dc2a180c3e18368a0d58c616f25cea",
-        "47065d97255063bf7635f206f37da2105b0056035d4995cddc1d15666f3d906a",
+        "248a33c5108c676fb6a19de79927b0fe1f486d13142fbe09509b7191f3553d45",
+        "07386d372ae953fd7b2ef344047754667d63f5da4173b435ded80b34e5db48e8",
     ),
     (
         6,
-        "70c21bb2380fb43adfef06a752c2eec75c1d5a05cc9a408356bb51d3a9e28a82",
-        "df80d24ee79bfc33261968974f8eab914af9c52c9c4a8b50ed91a73677d74a0a",
+        "11452cef453f30245a31d2cfb662c1cb3546790fdc66619dd49e18b2541211b9",
+        "25d9e7b1b84815f4f7963aca33f5c8ca8dcfd0c1eb337e2eff1397fc579d26cd",
     ),
     (
         7,
-        "8428084f0403a4fc4c61df76314da28648e1b1d477ce01ae3175afb51f829b45",
-        "2eccd8f8db7dc2958547df689d59bf51ae4b9a5421de07a34cfe3470936ce04a",
+        "8e712a3f1361632cc716901eda7ba0ec10f69e6edc13ffef57e9a7bcc16b402d",
+        "e23780738f09b440b508fbeb3c8d79247db95377a0ffef750fad30c380606f80",
     ),
     (
         8,
-        "cbaa6e8eba5eaae0a83a94bff49225bedf3e1f9d73179f3faf94e8d10e5c6afd",
-        "9d2e20f92c4bd82ff2a99d73c667255864605deb8fdbc2b2892e339986419567",
+        "ebd92bf146df8ef4939cf0bcd9e794aaa474396dbf108bfb8e448a7f6a998f88",
+        "5b883949f35a12e539e290f6b4dae88953dfa22cacb2c417522a5aa63e0318d5",
     ),
 ];
 
@@ -193,10 +193,25 @@ fn fixture(name: &str) -> proto::State {
     proto::State::decode(std::fs::read(path).expect("the fixture").as_slice()).expect("a state")
 }
 
-/// Whole, maps and all, two logs end where they ended at ef19b9f8: its
+/// Whole, maps and all, two logs end where they ended at 26b9a037: its
 /// `apply_log` example wrote the fixtures.
 #[test]
 fn two_generated_logs_end_in_the_whole_state_the_build_before_left() {
     assert!(left(4, &generated(1, STEPS)) == fixture("seed-1.fourth"));
     assert!(left(3, &generated(2, STEPS)) == fixture("seed-2.third"));
+}
+
+/// From a state apply never makes itself (places listed twice, places held
+/// by a worker that is not a member), every change collects as going through
+/// every place would, and what is worked out beside the places stays what
+/// they give: checked after every change.
+#[test]
+fn logs_from_a_seeded_state_collect_as_going_through_every_place_does() {
+    for seed in [1, 2, 3, 4] {
+        let mut state = State::from(generated::seeded(seed, 4));
+        for (at, change) in generated(seed, 600).into_iter().enumerate() {
+            apply_to(&mut state, change);
+            assert!(state.places_are_whole(), "seed {seed}, change {at}");
+        }
+    }
 }

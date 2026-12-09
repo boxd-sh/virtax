@@ -72,7 +72,10 @@ fn free() -> Option<Use> {
 
 /// The writes as going through every place makes them.
 fn set_or_push(all: &mut Vec<proto::Segment>, on: &str, at: u64, with: Option<Use>) {
-    match all.iter_mut().find(|known| known.on == on && known.at == at) {
+    match all
+        .iter_mut()
+        .find(|known| known.on == on && known.at == at)
+    {
         Some(known) => known.r#use = with,
         None => all.push(proto::Segment {
             on: String::from(on),
@@ -96,12 +99,20 @@ fn reads_agree(state: &State, all: &[proto::Segment], case: &str) {
     assert!(segments.iter().eq(all.iter()), "{case}: the places");
     assert_eq!(segments.len(), all.len(), "{case}: how many");
     let places: BTreeSet<(&str, u64)> = all.iter().map(|s| (s.on.as_str(), s.at)).collect();
-    for (on, at) in places.iter().copied().chain([("storage-1", 1), ("none", 0)]) {
+    for (on, at) in places
+        .iter()
+        .copied()
+        .chain([("storage-1", 1), ("none", 0)])
+    {
         let first = all
             .iter()
             .enumerate()
             .find(|(_, s)| s.on == on && s.at == at);
-        assert_eq!(segments.at(on, at), first, "{case}: the first place at {on} {at}");
+        assert_eq!(
+            segments.at(on, at),
+            first,
+            "{case}: the first place at {on} {at}"
+        );
         for by in BY {
             for layer in (0..6).map(layer).map(Some).chain([None]) {
                 let holds = all.iter().any(|s| {
@@ -121,12 +132,19 @@ fn reads_agree(state: &State, all: &[proto::Segment], case: &str) {
     let mut asked = HashSet::new();
     for one in (0..6).map(layer) {
         let of: Vec<&proto::Segment> = all.iter().filter(|s| layer_of(s) == Some(&one)).collect();
-        assert!(segments.of_layer(&one).eq(of.iter().copied()), "{case}: of a layer");
+        assert!(
+            segments.of_layer(&one).eq(of.iter().copied()),
+            "{case}: of a layer"
+        );
         assert_eq!(segments.has_layer(&one), !of.is_empty(), "{case}: has");
         assert_eq!(segments.count_of(&one), of.len(), "{case}: count");
-        let held: Vec<&proto::Segment> = all.iter().filter(|s| held_layer(s) == Some(&one)).collect();
+        let held: Vec<&proto::Segment> =
+            all.iter().filter(|s| held_layer(s) == Some(&one)).collect();
         assert!(
-            segments.held_for(&one).map(|(s, _)| s).eq(held.iter().copied()),
+            segments
+                .held_for(&one)
+                .map(|(s, _)| s)
+                .eq(held.iter().copied()),
             "{case}: held for a layer"
         );
         assert_eq!(segments.is_held(&one), !held.is_empty(), "{case}: is held");
@@ -134,17 +152,30 @@ fn reads_agree(state: &State, all: &[proto::Segment], case: &str) {
             let theirs = all.iter().filter(|s| {
                 matches!(&s.r#use, Some(Use::Held(h)) if h.by == by && h.layer.as_ref() == Some(&one))
             });
-            assert!(segments.held_by(by, &one).eq(theirs), "{case}: held by {by}");
+            assert!(
+                segments.held_by(by, &one).eq(theirs),
+                "{case}: held by {by}"
+            );
         }
         asked.insert(one);
     }
     let counted = segments.count_each(&asked);
     for one in &asked {
         let count = all.iter().filter(|s| layer_of(s) == Some(one)).count() as u32;
-        assert_eq!(counted.get(one).copied().unwrap_or(0), count, "{case}: each count");
+        assert_eq!(
+            counted.get(one).copied().unwrap_or(0),
+            count,
+            "{case}: each count"
+        );
     }
     for on in ON {
-        for (from, to) in [(0, 64 * MIB), (0, 1 << 40), (32 * MIB, 640 * MIB), (0, u64::MAX), (4096, 4098)] {
+        for (from, to) in [
+            (0, 64 * MIB),
+            (0, 1 << 40),
+            (32 * MIB, 640 * MIB),
+            (0, u64::MAX),
+            (4096, 4098),
+        ] {
             let used = all
                 .iter()
                 .filter(|s| {
@@ -153,7 +184,11 @@ fn reads_agree(state: &State, all: &[proto::Segment], case: &str) {
                         && matches!(s.r#use, Some(Use::Held(_) | Use::Sealed(_)))
                 })
                 .count();
-            assert_eq!(segments.used_in(on, from, to), used, "{case}: used in {on} {from}..{to}");
+            assert_eq!(
+                segments.used_in(on, from, to),
+                used,
+                "{case}: used in {on} {from}..{to}"
+            );
         }
     }
     let taken: Vec<(&str, u64)> = all
@@ -177,7 +212,10 @@ fn reads_agree(state: &State, all: &[proto::Segment], case: &str) {
         all.iter().map(|s| s.on.as_str()).collect::<BTreeSet<_>>(),
         "{case}: volumes"
     );
-    assert!(state.parts_ref().is_whole(), "{case}: the index is what the places give");
+    assert!(
+        state.parts_ref().is_whole(),
+        "{case}: the index is what the places give"
+    );
 }
 
 #[test]
@@ -213,7 +251,7 @@ fn every_read_agrees_with_going_through_every_place_after_every_write() {
             match dice.roll(7) {
                 0 => {
                     let (on, at) = (ON[dice.roll(2) as usize], at(&mut dice));
-                    let with = some_use(&mut dice).unwrap_or_else(|| Use::Free(proto::segment::Free {}));
+                    let with = some_use(&mut dice).unwrap_or(Use::Free(proto::segment::Free {}));
                     state.hold(on, at, &with);
                     set_or_push(&mut all, on, at, Some(with));
                 }
@@ -238,7 +276,9 @@ fn every_read_agrees_with_going_through_every_place_after_every_write() {
                         .collect();
                     state.seal_named(&one, &named, by);
                     for s in &mut all {
-                        let Some(Use::Held(held)) = &s.r#use else { continue };
+                        let Some(Use::Held(held)) = &s.r#use else {
+                            continue;
+                        };
                         if held.layer.as_ref() != Some(&one) {
                             continue;
                         }
