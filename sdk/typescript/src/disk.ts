@@ -1,5 +1,7 @@
 import type { Bytes, Described, DiskId, Matching, PointId, Ref, Update } from "./common.js";
 import type { Waiting } from "./machine.js";
+import type { RegistryCredential } from "./registry.js";
+import type { SecretRef } from "./secret.js";
 
 export interface Disk extends Described {
   readonly id: DiskId;
@@ -19,6 +21,12 @@ export interface Disks {
 
   /** Copies a disk, in the background: it answers at once with a copy that is not ready yet. With `{ wait: true }` it answers once the copy is ready: two calls. */
   copy(disk: Ref<Disk>, options?: Described, waiting?: Waiting): Promise<Disk>;
+
+  /** Makes a disk from an OCI image, such as `docker.io/library/nginx:1.27`, in the background: it answers at once with a disk that is not ready yet, and the disk is ready when the image has been turned into a block. `credentials` signs in to the image's registry: as registry credentials saved earlier, which have to be for that registry (`other-registry`), or as a user and password given for this one image. With `{ wait: true }` it answers once the disk is ready, through the API's own `ready`: two calls. */
+  fromImage(image: string, options?: { credentials?: Ref<RegistryCredential> | { username: string; password: string | SecretRef } } & Described, waiting?: Waiting): Promise<Disk>;
+
+  /** Makes a disk that holds, byte for byte, the raw disk image a URL serves, in the background: it answers at once with a disk that is not ready yet, and the disk is ready when all of it has arrived. With `{ wait: true }` it answers once the disk is ready: two calls. */
+  fromUrl(url: string, options?: Described, waiting?: Waiting): Promise<Disk>;
 
   grow(disk: Ref<Disk>, options: { size: Bytes }): Promise<Disk>;
 

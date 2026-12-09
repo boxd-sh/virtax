@@ -86,6 +86,14 @@ export class Disks$ implements Disks {
     return this.#waited(await this.wire.unary("Disk", "Copy", { disk: inward("disk", ref(disk)), ...describing(options) }), waiting);
   }
 
+  async fromImage(image: string, options: { credentials?: Ref<RegistryCredential> | { username: string; password: string | SecretRef } } & Described = {}, waiting?: Waiting): Promise<Disk> {
+    return this.#waited(await this.wire.unary("Disk", "FromImage", fromImageRequest(image, options)), waiting);
+  }
+
+  async fromUrl(url: string, options: Described = {}, waiting?: Waiting): Promise<Disk> {
+    return this.#waited(await this.wire.unary("Disk", "FromUrl", { url, ...describing(options) }), waiting);
+  }
+
   async #waited(made: W, waiting?: Waiting): Promise<Disk> {
     if (!waiting?.wait) return diskOut(made);
     return diskOut(await this.readyRaw(outward("disk", made["id"]), waiting));
@@ -120,6 +128,17 @@ export class Disks$ implements Disks {
   }
 }
 
+function fromImageRequest(image: string, options: { credentials?: Ref<RegistryCredential> | { username: string; password: string | SecretRef } } & Described): W {
+  const request: W = { image, ...describing(options) };
+  const credentials = options.credentials;
+  if (typeof credentials === "string" || (credentials !== undefined && "id" in credentials)) {
+    request["credential"] = inward("credential", ref(credentials));
+  } else if (credentials !== undefined) {
+    request["credentials"] = { username: credentials.username, ...passwordIn(credentials.password) };
+  }
+  return request;
+}
+
 function ociImage(raw: W): OciImage {
   const says: W = raw["says"] ?? {};
   const defaults: { command: string[]; args: string[]; env: Record<string, string>; workdir?: string; user?: string; stopSignal?: string } = {
@@ -147,14 +166,7 @@ export class Images$ implements Images {
   async oci(from: string | Ref<Disk>, options: { credentials?: Ref<RegistryCredential> | { username: string; password: string | SecretRef } } & Described & Cancel = {}): Promise<OciImage> {
     const cancel: Cancel = options.signal !== undefined ? { signal: options.signal } : {};
     if (typeof from === "string" && !from.startsWith("dsk_")) {
-      const request: W = { image: from, ...describing(options) };
-      const credentials = options.credentials;
-      if (typeof credentials === "string" || (credentials !== undefined && "id" in credentials)) {
-        request["credential"] = inward("credential", ref(credentials));
-      } else if (credentials !== undefined) {
-        request["credentials"] = { username: credentials.username, ...passwordIn(credentials.password) };
-      }
-      const made = await this.wire.unary("Disk", "FromImage", request, cancel);
+      const made = await this.wire.unary("Disk", "FromImage", fromImageRequest(from, options), cancel);
       return ociImage(await this.disks.readyRaw(outward("disk", made["id"]), cancel));
     }
     return ociImage(await this.disks.readyRaw(ref(from as Ref<Disk>), cancel));
