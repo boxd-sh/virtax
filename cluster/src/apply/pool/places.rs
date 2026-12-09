@@ -164,30 +164,79 @@ struct Index {
 
 impl Index {
     fn built(all: &Chunked<proto::Segment, 256>) -> Self {
-        let mut index = Self::default();
-        let mut layers: std::collections::HashMap<&proto::StoredLayerName, Vec<u32>, super::Quickly> =
-            std::collections::HashMap::default();
-        let mut on: Option<(&str, &mut Volume)> = None;
-        let mut volumes: BTreeMap<&str, Volume> = BTreeMap::new();
+        /// A volume's index as it is built, in plain collections.
+        #[derive(Default)]
+        struct Building {
+            grid: Vec<u32>,
+            off: BTreeMap<u64, u32>,
+            held: u64,
+            sealed: u64,
+        }
+        let mut named_again = false;
+        let mut layers: std::collections::HashMap<
+            &proto::StoredLayerName,
+            Vec<u32>,
+            super::Quickly,
+        > = std::collections::HashMap::default();
+        let mut volumes: BTreeMap<&str, Building> = BTreeMap::new();
         for (position, segment) in all.iter().enumerate() {
             let position = position_of(position);
-            if on.as_ref().is_none_or(|(name, _)| *name != segment.on.as_str()) {
-                let volume = volumes.entry(segment.on.as_str()).or_default();
-                on = Some((segment.on.as_str(), volume));
+            let volume = match volumes.get_mut(segment.on.as_str()) {
+                Some(volume) => volume,
+                None => volumes.entry(segment.on.as_str()).or_default(),
+            };
+            let noted = match on_grid(segment.at) {
+                Some(slot) => {
+                    if volume.grid.len() <= slot {
+                        volume.grid.resize(slot + 1, NONE);
+                    }
+                    match volume.grid[slot] {
+                        NONE => {
+                            volume.grid[slot] = position;
+                            true
+                        }
+                        _ => false,
+                    }
+                }
+                None => match volume.off.entry(segment.at) {
+                    std::collections::btree_map::Entry::Vacant(vacant) => {
+                        vacant.insert(position);
+                        true
+                    }
+                    std::collections::btree_map::Entry::Occupied(_) => false,
+                },
+            };
+            named_again |= !noted;
+            match segment.r#use {
+                Some(Use::Held(_)) => volume.held += 1,
+                Some(Use::Sealed(_)) => volume.sealed += 1,
+                Some(Use::Free(_)) | None => {}
             }
-            let (_, volume) = on.as_mut().expect("a volume");
-            if !volume.note(segment.at, position) {
-                index.named_again = true;
-            }
-            volume.count(segment.r#use.as_ref(), 1);
             if let Some(layer) = layer_of(segment) {
                 layers.entry(layer).or_default().push(position);
             }
         }
-        drop(on);
+        let mut index = Self {
+            named_again,
+            ..Self::default()
+        };
         index.volumes = volumes
             .into_iter()
-            .map(|(name, volume)| (String::from(name), volume))
+            .map(|(name, built)| {
+                let mut off = RedBlackTreeMapSync::new_sync();
+                for (at, position) in built.off {
+                    off.insert_mut(at, position);
+                }
+                (
+                    String::from(name),
+                    Volume {
+                        grid: Chunked::from_vec(built.grid),
+                        off,
+                        held: built.held,
+                        sealed: built.sealed,
+                    },
+                )
+            })
             .collect();
         for (layer, positions) in layers {
             index
@@ -526,24 +575,17 @@ impl<T: Clone, const N: usize> Chunked<T, N> {
     }
 
     fn set(&mut self, at: usize, item: T) {
-        let Some(chunk) = self.chunks.get(at / N) else {
-            return;
-        };
-        let mut chunk = Arc::clone(chunk);
-        if let Some(slot) = Arc::make_mut(&mut chunk).get_mut(at % N) {
+        if let Some(chunk) = self.chunks.get_mut(at / N)
+            && let Some(slot) = Arc::make_mut(chunk).get_mut(at % N)
+        {
             *slot = item;
         }
-        self.chunks.set_mut(at / N, chunk);
     }
 
     fn push(&mut self, item: T) {
         let last = self.chunks.len().checked_sub(1);
-        match last.and_then(|last| self.chunks.get(last).map(|chunk| (last, chunk))) {
-            Some((last, chunk)) if chunk.len() < N => {
-                let mut chunk = Arc::clone(chunk);
-                Arc::make_mut(&mut chunk).push(item);
-                self.chunks.set_mut(last, chunk);
-            }
+        match last.and_then(|last| self.chunks.get_mut(last)) {
+            Some(chunk) if chunk.len() < N => Arc::make_mut(chunk).push(item),
             _ => {
                 let mut chunk = Vec::with_capacity(N);
                 chunk.push(item);
@@ -557,12 +599,10 @@ impl<T: Clone, const N: usize> Chunked<T, N> {
     fn grow(&mut self, len: usize, fill: T) {
         while self.len < len {
             let last = self.chunks.len().checked_sub(1);
-            match last.and_then(|last| self.chunks.get(last).map(|chunk| (last, chunk))) {
-                Some((last, chunk)) if chunk.len() < N => {
-                    let mut chunk = Arc::clone(chunk);
+            match last.and_then(|last| self.chunks.get_mut(last)) {
+                Some(chunk) if chunk.len() < N => {
                     let more = (N - chunk.len()).min(len - self.len);
-                    Arc::make_mut(&mut chunk).extend(std::iter::repeat_n(fill.clone(), more));
-                    self.chunks.set_mut(last, chunk);
+                    Arc::make_mut(chunk).extend(std::iter::repeat_n(fill.clone(), more));
                     self.len += more;
                 }
                 _ => {
