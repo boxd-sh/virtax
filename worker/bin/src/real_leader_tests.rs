@@ -428,7 +428,7 @@ impl Bench {
 fn holder(cluster: &virtax_cluster::Cluster, at: u64) -> Option<(String, String)> {
     let state = cluster.repository().agreed().1;
     state
-        .segments
+        .segments()
         .iter()
         .find(|segment| segment.on == "pool-0" && segment.at == at << 20)
         .and_then(|segment| match &segment.r#use {

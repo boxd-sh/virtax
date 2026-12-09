@@ -85,7 +85,7 @@ fn unsettled(state: &State) -> Vec<(usize, bool)> {
 
 pub fn settle(state: &mut State) {
     let unsettled = unsettled(state);
-    let state = state.agreed_mut();
+    let state = state.parts_mut().0;
     for (at, idle_reset) in unsettled {
         let Ok(digest) = Digest::parse(&state.images[at].digest) else {
             continue;

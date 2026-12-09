@@ -24,6 +24,10 @@ use crate::{Agreed, Position, apply};
 pub struct Current {
     pub at: Position,
     pub state: Arc<State>,
+    /// The positions of the pool's places the changes since the version
+    /// handed before wrote, appended ones included, as the first apply of
+    /// them found; none for a state opened, installed or copied whole.
+    pub touched: Arc<std::collections::BTreeSet<u32>>,
 }
 
 pub struct Shared {
@@ -47,6 +51,7 @@ impl Shared {
             current: watch::Sender::new(Current {
                 at: Position(1),
                 state: Arc::new(state.into()),
+                touched: Arc::default(),
             }),
             agreed: broadcast::Sender::new(16),
             stopped: watch::Sender::new(false),
@@ -65,6 +70,7 @@ impl Shared {
         self.current.send_replace(Current {
             at: Position(at),
             state: Arc::new(state.into()),
+            touched: Arc::default(),
         });
     }
 
@@ -472,6 +478,7 @@ impl Machine {
         let (current, _) = watch::channel(Current {
             at: Position(kept.applied.as_ref().map_or(0, |id| id.index)),
             state: Arc::new(kept.state.clone()),
+            touched: Arc::default(),
         });
         let (agreed, _) = broadcast::channel(4096);
         let kept_at = log.kept();
@@ -535,7 +542,7 @@ impl Machine {
         self.ready();
         let applied = serde_json::to_string(&self.kept.applied).map_err(io)?;
         let membership = serde_json::to_string(&self.kept.membership).map_err(io)?;
-        let state = self.kept.state.encode_to_vec();
+        let state = self.kept.state.encoded();
         self.kept_bytes = state.len();
         let connection = self
             .connection
@@ -655,9 +662,11 @@ impl Machine {
         }
         self.rules
             .store(crate::rules_of(&self.kept.state), Ordering::Release);
+        let touched = Arc::new(self.kept.state.take_touched());
         let replaced = self.shared.current.send_replace(Current {
             at: Position(self.kept.applied.as_ref().map_or(0, |id| id.index)),
             state: Arc::new(self.kept.state.clone()),
+            touched,
         });
         self.dropper.hand(replaced.state);
     }
@@ -680,10 +689,12 @@ impl Machine {
         let at = self.kept.applied.as_ref().map_or(0, |id| id.index);
         self.rules
             .store(crate::rules_of(&self.kept.state), Ordering::Release);
+        let touched = Arc::new(self.kept.state.take_touched());
         let state = Arc::new(std::mem::take(&mut self.kept.state));
         let replaced = self.shared.current.send_replace(Current {
             at: Position(at),
             state,
+            touched,
         });
         self.spares.push((replaced.at.0, replaced.state));
         if self.spares.len() > SPARES {
@@ -749,6 +760,7 @@ impl Machine {
             for (change, collected) in lacking {
                 apply::apply_again(&mut state, change, collected);
             }
+            state.take_touched();
         });
         self.brought_up += 1;
         crate::raft::metrics::copy_brought_up();
@@ -805,7 +817,7 @@ impl Machine {
                 last_log_id: self.kept.applied,
                 last_membership: self.kept.membership.clone(),
             },
-            snapshot: self.kept.state.encode_to_vec(),
+            snapshot: self.kept.state.encoded(),
         }
     }
 }
@@ -974,3 +986,6 @@ mod copies_tests;
 
 #[cfg(test)]
 mod compact_tests;
+
+#[cfg(test)]
+mod places_tests;

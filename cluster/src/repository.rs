@@ -145,7 +145,7 @@ impl Repository {
     /// The agreed state with this node's own changes on top; see
     /// [`Repository::merged`].
     pub fn state(&self) -> crate::proto::State {
-        self.merged().agreed().clone()
+        self.merged().to_proto()
     }
 
     /// The agreed state with this node's own changes on top, made once for
@@ -403,7 +403,7 @@ mod merged_tests {
     }
 
     fn holds(state: &State, at: u64) -> bool {
-        state.segments.iter().any(|segment| {
+        state.segments().iter().any(|segment| {
             segment.on == "pool"
                 && segment.at == at
                 && matches!(segment.r#use, Some(proto::segment::Use::Held(_)))
@@ -424,7 +424,7 @@ mod merged_tests {
         });
         let mut after = before.clone();
         let before = Arc::new(before);
-        let applied = apply::apply(&mut after, granted(7));
+        let applied = apply::apply_to(&mut after, granted(7));
         assert!(matches!(applied, apply::Outcome::Done(_)), "{applied:?}");
         let after = Arc::new(after);
         // The report is agreed and forgotten the moment the first of the two
@@ -445,8 +445,8 @@ mod merged_tests {
         assert!(
             holds(&state, 7),
             "the place is held, in one or the other: {:?} after {:?}",
-            state.segments,
-            after.segments
+            state.segments().iter().collect::<Vec<_>>(),
+            after.segments().iter().collect::<Vec<_>>()
         );
     }
 }
@@ -549,7 +549,7 @@ mod light_tests {
         );
         let merged = repository.merged();
         let held = |state: &State, at: u64| {
-            state.segments.iter().any(|segment| {
+            state.segments().iter().any(|segment| {
                 segment.at == at && matches!(segment.r#use, Some(proto::segment::Use::Held(_)))
             })
         };

@@ -381,11 +381,23 @@ type Applied = Result<Answer, Refusal>;
 /// for the change and given back after it, for what holds a bare agreed
 /// state (tests, tools). A node applies to the [`State`] it keeps, with
 /// [`apply_to`].
-pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
-    let mut held = State::from(std::mem::take(state));
+pub fn apply<Bare: Whole>(state: &mut Bare, change: proto::Change) -> Outcome {
+    let mut held = State::from(std::mem::take(state.whole()));
     let outcome = apply_to(&mut held, change);
-    *state = held.into_proto();
+    *state.whole() = held.into_proto();
     outcome
+}
+
+/// An agreed state given whole, with its pool's places in it: never a
+/// [`State`], whose proto lacks them, though a `&mut State` derefs to one.
+pub trait Whole {
+    fn whole(&mut self) -> &mut proto::State;
+}
+
+impl Whole for proto::State {
+    fn whole(&mut self) -> &mut proto::State {
+        self
+    }
 }
 
 pub fn apply_to(state: &mut State, change: proto::Change) -> Outcome {
@@ -4310,8 +4322,7 @@ pub fn pool_of(state: &State, worker: &str) -> Option<(u64, u64)> {
 }
 
 mod pool;
-pub(crate) use pool::replace_all;
-pub use pool::{Counts, Segments};
+pub use pool::{Counts, Places, Segments};
 #[cfg(test)]
 mod pool_tests;
 pub(crate) mod public;

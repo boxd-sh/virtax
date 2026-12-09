@@ -71,7 +71,7 @@ async fn grants_while_agreement_is_held_back_never_give_one_place_twice_and_cost
                         Ok(segment) => {
                             took.push(started.elapsed());
                             assert!(
-                                control.repository().agreed().1.segments.iter().any(|known| known.on == segment.on.0
+                                control.repository().agreed().1.segments().iter().any(|known| known.on == segment.on.0
                                     && known.at == segment.at
                                     && matches!(&known.r#use, Some(cluster::segment::Use::Held(held)) if held.by == "worker-1")),
                                 "{}:{} was given before the cluster held it for worker-1",

@@ -178,7 +178,7 @@ async fn probe_a_change_s_round_trip_against_the_number_of_machines() {
         made = count;
         let took = round_trip(&cluster, "mch_00000").await;
         let state = cluster.repository().agreed().1;
-        let bytes = prost::Message::encoded_len(state.agreed());
+        let bytes = state.encoded_size();
         let copy = (*state).clone();
         let started = Instant::now();
         let equal = *state == copy;

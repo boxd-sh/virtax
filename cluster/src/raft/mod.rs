@@ -203,7 +203,7 @@ pub async fn replay(keep: &Path) -> std::io::Result<(Option<u64>, u64, crate::pr
         return Err(std::io::Error::other(format!("held up: {why}")));
     }
     let current = machine.shared().current();
-    Ok((kept, current.at.0, current.state.agreed().clone()))
+    Ok((kept, current.at.0, current.state.to_proto()))
 }
 
 /// `start`, for a build that applies `applies`.

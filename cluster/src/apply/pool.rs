@@ -183,17 +183,11 @@ mod collect_oracle_tests;
 mod given_back_tests;
 #[cfg(test)]
 mod local_tests;
+mod places;
 mod segments;
 
+pub use places::Places;
 pub use segments::{Counts, Segments};
-
-/// Lists `segments`, in their order, as every place of `state`.
-pub(crate) fn replace_all(
-    state: &mut proto::State,
-    segments: impl IntoIterator<Item = proto::Segment>,
-) {
-    state.segments = segments.into_iter().collect();
-}
 
 /// What a worker's storage keeps after it started: a memory or state layer
 /// the worker holds places for, that nothing refers to and that its storage
@@ -202,11 +196,13 @@ pub(crate) fn replace_all(
 /// when its storage told it are judged: a later grant may be of a layer the
 /// storage began after it told.
 pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> super::Applied {
-    local_agreed(state.agreed_mut(), by, local)
+    let (state, places) = state.parts_mut();
+    local_agreed(state, places, by, local)
 }
 
 fn local_agreed(
     state: &mut proto::State,
+    places: &mut Places,
     by: &str,
     local: &proto::reported::Local,
 ) -> super::Applied {
@@ -224,17 +220,26 @@ fn local_agreed(
         carried: &state.carried,
     });
     let kept: HashSet<&proto::StoredLayerName> = local.layers.iter().collect();
-    for segment in &mut state.segments {
-        if let Some(Use::Held(held)) = &segment.r#use
-            && held.by == by
-            && (held.incarnation, held.sequence) <= (local.incarnation, local.sequence)
-            && let Some(layer) = held.layer.as_ref()
-            && matches!(layer.name, Some(Name::Memory(_) | Name::State(_)))
-            && !referenced.holds(layer)
-            && !kept.contains(layer)
-        {
-            segment.r#use = Some(Use::Free(proto::segment::Free {}));
-        }
+    let freed: Vec<usize> = places
+        .iter()
+        .enumerate()
+        .filter(|(_, segment)| {
+            if let Some(Use::Held(held)) = &segment.r#use
+                && held.by == by
+                && (held.incarnation, held.sequence) <= (local.incarnation, local.sequence)
+                && let Some(layer) = held.layer.as_ref()
+                && matches!(layer.name, Some(Name::Memory(_) | Name::State(_)))
+                && !referenced.holds(layer)
+                && !kept.contains(layer)
+            {
+                return true;
+            }
+            false
+        })
+        .map(|(position, _)| position)
+        .collect();
+    for position in freed {
+        places.set_use(position, Some(Use::Free(proto::segment::Free {})));
     }
     Ok(super::Answer::of(&proto::Noted {}))
 }
@@ -251,7 +256,7 @@ pub fn collect(state: &mut State) -> Collected {
         state.layers.len(),
     );
     {
-        let state = state.agreed_mut();
+        let state = state.parts_mut().0;
         forget_taken(state);
         if !state.point_on.is_empty() {
             let unready: HashSet<&str, Quickly> = state
@@ -267,12 +272,17 @@ pub fn collect(state: &mut State) -> Collected {
     }
     super::images::settle(state);
     super::images::forget_unmade(state);
-    collect_agreed(state.agreed_mut(), sizes)
+    let (state, places) = state.parts_mut();
+    collect_agreed(state, places, sizes)
 }
 
 /// The collection of what nothing keeps, once the points and images are
 /// settled: `sizes` is what the state's sizes were before.
-fn collect_agreed(state: &mut proto::State, sizes: (usize, usize, u64, usize, usize)) -> Collected {
+fn collect_agreed(
+    state: &mut proto::State,
+    places: &mut Places,
+    sizes: (usize, usize, u64, usize, usize),
+) -> Collected {
     let mut changed = false;
     let referenced = Referenced::of(Referrers {
         volumes: &state.volumes,
@@ -299,7 +309,8 @@ fn collect_agreed(state: &mut proto::State, sizes: (usize, usize, u64, usize, us
             held
         }
     };
-    for segment in &mut state.segments {
+    let mut freed = Vec::new();
+    for (position, segment) in places.iter().enumerate() {
         let free = match &segment.r#use {
             Some(Use::Sealed(sealed)) => sealed.layer.as_ref().is_some_and(|layer| !holds(layer)),
             Some(Use::Held(held)) => held.layer.as_ref().is_some_and(|layer| {
@@ -308,9 +319,12 @@ fn collect_agreed(state: &mut proto::State, sizes: (usize, usize, u64, usize, us
             Some(Use::Free(_)) | None => false,
         };
         if free {
-            segment.r#use = Some(Use::Free(proto::segment::Free {}));
-            changed = true;
+            freed.push(position);
         }
+    }
+    changed |= !freed.is_empty();
+    for position in freed {
+        places.set_use(position, Some(Use::Free(proto::segment::Free {})));
     }
     let held: Vec<bool> = state
         .layers
@@ -322,7 +336,7 @@ fn collect_agreed(state: &mut proto::State, sizes: (usize, usize, u64, usize, us
                 .is_some_and(|layer| referenced.holds(layer))
         })
         .collect();
-    let used = used(state, &held);
+    let used = used(state, places, &held);
     let mut at = 0;
     state.layers.retain_mut(|known| {
         let kept = held.get(at).copied().unwrap_or(false) || used.get(at).copied().unwrap_or(false);
@@ -395,7 +409,7 @@ fn forget_taken(state: &mut proto::State) {
 /// For each of the state's layers, whether it is named, not `held` by a
 /// reference, and still has a segment held or sealed for it; the segments
 /// are looked through only when some named layer is not referenced.
-fn used(state: &proto::State, held: &[bool]) -> Vec<bool> {
+fn used(state: &proto::State, places: &Places, held: &[bool]) -> Vec<bool> {
     let mut asked: HashMap<&proto::StoredLayerName, bool, Quickly> = state
         .layers
         .iter()
@@ -407,7 +421,7 @@ fn used(state: &proto::State, held: &[bool]) -> Vec<bool> {
     if asked.is_empty() {
         return vec![false; state.layers.len()];
     }
-    for layer in state.segments.iter().filter_map(layer_of) {
+    for layer in places.iter().filter_map(layer_of) {
         if let Some(found) = asked.get_mut(layer) {
             *found = true;
         }

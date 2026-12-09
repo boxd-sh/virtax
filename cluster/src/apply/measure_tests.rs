@@ -316,7 +316,7 @@ fn measure_apply_against_the_state_s_size() {
             state.layers.len(),
             state.points.len(),
             state.taken.len(),
-            state.segments.len(),
+            state.segments().len(),
         );
         let mut rows: Vec<(String, (Duration, Duration))> = vec![(
             String::from("apply, a change that does nothing (all passes)"),

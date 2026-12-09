@@ -93,7 +93,7 @@ fn unnamed_cost() {
         let agreed = Arc::new(virtax_cluster::state::State::from(state));
         let layer = stored("lyr_7");
         let named: Vec<(PoolVolumeName, u64)> = agreed
-            .segments
+            .segments()
             .iter()
             .filter(|segment| {
                 matches!(&segment.r#use, Some(cluster::segment::Use::Held(held))
@@ -114,7 +114,7 @@ fn unnamed_cost() {
         assert_eq!(found.len(), 1, "the one place not named is found");
         println!(
             "unnamed: {} segments, {VOLUMES} live layers, {} named, {pending} own reports on their way: {:.2} ms",
-            agreed.segments.len(),
+            agreed.segments().len(),
             named.len(),
             took[took.len() / 2].as_secs_f64() * 1000.0
         );

@@ -10,14 +10,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use super::{layer_of, proto};
+use super::{Places, layer_of, proto};
 use crate::state::State;
 use proto::segment::{Held, Use};
 
 /// The pool's places as a state lists them.
 #[derive(Clone, Copy)]
 pub struct Segments<'a> {
-    all: &'a [proto::Segment],
+    all: &'a Places,
 }
 
 /// How many places of a pool volume are held and sealed.
@@ -28,10 +28,8 @@ pub struct Counts {
 }
 
 impl<'a> Segments<'a> {
-    pub(crate) fn of(state: &'a proto::State) -> Self {
-        Self {
-            all: &state.segments,
-        }
+    pub(crate) fn of(all: &'a Places) -> Self {
+        Self { all }
     }
 
     /// How many places are listed.
@@ -44,9 +42,7 @@ impl<'a> Segments<'a> {
     }
 
     /// Every place listed, in position order.
-    pub fn iter(
-        self,
-    ) -> impl DoubleEndedIterator<Item = &'a proto::Segment> + ExactSizeIterator + use<'a> {
+    pub fn iter(self) -> impl Iterator<Item = &'a proto::Segment> + use<'a> {
         self.all.iter()
     }
 
@@ -184,7 +180,7 @@ impl<'a> Segments<'a> {
     /// places are held and sealed.
     pub fn counts(self) -> BTreeMap<&'a str, Counts> {
         let mut counts: BTreeMap<&'a str, Counts> = BTreeMap::new();
-        for segment in self.all {
+        for segment in self.all.iter() {
             let counted = counts.entry(segment.on.as_str()).or_default();
             match segment.r#use {
                 Some(Use::Held(_)) => counted.held += 1,
@@ -202,46 +198,25 @@ impl State {
     /// Gives the place at `at` of `on` the use `held`: the first place listed
     /// there, or a new place appended when none is.
     pub(crate) fn hold(&mut self, on: &str, at: u64, held: &Use) {
-        let all = &mut self.agreed_mut().segments;
-        match all
-            .iter_mut()
-            .find(|known| known.on == on && known.at == at)
-        {
-            Some(known) => known.r#use = Some(held.clone()),
-            None => all.push(proto::Segment {
-                on: String::from(on),
-                at,
-                r#use: Some(held.clone()),
-            }),
-        }
+        set_or_push(self.parts_mut().1, on, at, Some(held.clone()));
     }
 
     /// Seals for `layer` every place held for it.
     pub(crate) fn seal_layer(&mut self, layer: &proto::StoredLayerName) {
-        for segment in &mut self.agreed_mut().segments {
-            if let Some(Use::Held(held)) = &segment.r#use
-                && held.layer.as_ref() == Some(layer)
-            {
-                segment.r#use = sealed(layer);
-            }
+        let places = self.parts_mut().1;
+        let held: Vec<usize> = positions(
+            places,
+            |segment| matches!(&segment.r#use, Some(Use::Held(held)) if held.layer.as_ref() == Some(layer)),
+        );
+        for position in held {
+            places.set_use(position, sealed(layer));
         }
     }
 
     /// Seals for `layer` the first place listed at `at` of `on`, or a new
     /// place appended when none is.
     pub(crate) fn seal_at(&mut self, on: &str, at: u64, layer: &proto::StoredLayerName) {
-        let all = &mut self.agreed_mut().segments;
-        match all
-            .iter_mut()
-            .find(|known| known.on == on && known.at == at)
-        {
-            Some(known) => known.r#use = sealed(layer),
-            None => all.push(proto::Segment {
-                on: String::from(on),
-                at,
-                r#use: sealed(layer),
-            }),
-        }
+        set_or_push(self.parts_mut().1, on, at, sealed(layer));
     }
 
     /// Of the places held for `layer`: those `named` are sealed for it, and
@@ -252,7 +227,10 @@ impl State {
         named: &BTreeSet<(String, u64)>,
         by: &str,
     ) {
-        for segment in &mut self.agreed_mut().segments {
+        let places = self.parts_mut().1;
+        let mut sealing = Vec::new();
+        let mut freeing = Vec::new();
+        for (position, segment) in places.iter().enumerate() {
             let Some(Use::Held(held)) = &segment.r#use else {
                 continue;
             };
@@ -260,25 +238,30 @@ impl State {
                 continue;
             }
             if named.contains(&(segment.on.clone(), segment.at)) {
-                segment.r#use = sealed(layer);
+                sealing.push(position);
             } else if held.by == by {
-                segment.r#use = free();
+                freeing.push(position);
             }
+        }
+        for position in sealing {
+            places.set_use(position, sealed(layer));
+        }
+        for position in freeing {
+            places.set_use(position, free());
         }
     }
 
     /// Frees the places sealed for `layer`, and with `held_too` those held
     /// for it as well.
     pub(crate) fn free_layer(&mut self, layer: &proto::StoredLayerName, held_too: bool) {
-        for segment in &mut self.agreed_mut().segments {
-            let freed = match &segment.r#use {
-                Some(Use::Sealed(sealed)) => sealed.layer.as_ref() == Some(layer),
-                Some(Use::Held(held)) => held_too && held.layer.as_ref() == Some(layer),
-                Some(Use::Free(_)) | None => false,
-            };
-            if freed {
-                segment.r#use = free();
-            }
+        let places = self.parts_mut().1;
+        let freed = positions(places, |segment| match &segment.r#use {
+            Some(Use::Sealed(sealed)) => sealed.layer.as_ref() == Some(layer),
+            Some(Use::Held(held)) => held_too && held.layer.as_ref() == Some(layer),
+            Some(Use::Free(_)) | None => false,
+        });
+        for position in freed {
+            places.set_use(position, free());
         }
     }
 
@@ -287,19 +270,20 @@ impl State {
         &mut self,
         by: &str,
         layer: Option<&proto::StoredLayerName>,
-        places: &[proto::SegmentAt],
+        named: &[proto::SegmentAt],
     ) {
-        for named in places {
-            for segment in &mut self.agreed_mut().segments {
-                let theirs = segment.on == named.on
-                    && segment.at == named.at
+        let places = self.parts_mut().1;
+        for one in named {
+            let theirs = positions(places, |segment| {
+                segment.on == one.on
+                    && segment.at == one.at
                     && matches!(
                         &segment.r#use,
                         Some(Use::Held(held)) if held.by == by && held.layer.as_ref() == layer
-                    );
-                if theirs {
-                    segment.r#use = free();
-                }
+                    )
+            });
+            for position in theirs {
+                places.set_use(position, free());
             }
         }
     }
@@ -311,17 +295,58 @@ impl State {
         to: &str,
         layers: &HashSet<proto::StoredLayerName>,
     ) {
-        for segment in &mut self.agreed_mut().segments {
-            if let Some(Use::Held(held)) = &mut segment.r#use
-                && held.by == from
-                && held
-                    .layer
-                    .as_ref()
-                    .is_some_and(|layer| layers.contains(layer))
-            {
-                held.by = String::from(to);
-            }
+        let places = self.parts_mut().1;
+        let handed: Vec<(usize, Held)> = places
+            .iter()
+            .enumerate()
+            .filter_map(|(position, segment)| match &segment.r#use {
+                Some(Use::Held(held))
+                    if held.by == from
+                        && held
+                            .layer
+                            .as_ref()
+                            .is_some_and(|layer| layers.contains(layer)) =>
+                {
+                    Some((
+                        position,
+                        Held {
+                            by: String::from(to),
+                            ..held.clone()
+                        },
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        for (position, held) in handed {
+            places.set_use(position, Some(Use::Held(held)));
         }
+    }
+}
+
+/// The positions of the places `picked` picks, in order.
+fn positions(places: &Places, picked: impl Fn(&proto::Segment) -> bool) -> Vec<usize> {
+    places
+        .iter()
+        .enumerate()
+        .filter(|(_, segment)| picked(segment))
+        .map(|(position, _)| position)
+        .collect()
+}
+
+/// Gives the first place listed at `at` of `on` the use `with`, or appends a
+/// new place with it when none is.
+fn set_or_push(places: &mut Places, on: &str, at: u64, with: Option<Use>) {
+    let found = places
+        .iter()
+        .position(|known| known.on == on && known.at == at);
+    match found {
+        Some(position) => places.set_use(position, with),
+        None => places.push(proto::Segment {
+            on: String::from(on),
+            at,
+            r#use: with,
+        }),
     }
 }
 

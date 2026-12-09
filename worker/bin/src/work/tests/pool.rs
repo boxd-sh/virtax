@@ -393,7 +393,7 @@ impl Pool {
     }
 
     fn agreed(&self) -> cluster::State {
-        cluster::State::clone(&self.control.repository().agreed().1)
+        self.control.repository().agreed().1.to_proto()
     }
 
     /// The pieces each worker holds, as control has agreed them; checks that

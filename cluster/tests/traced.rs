@@ -3,7 +3,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use prost::Message as _;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 use virtax_cluster::proto::{Change, CreateNetwork, change};
@@ -121,7 +120,7 @@ fn traced() -> TraceContext {
 }
 
 fn keeps_no_trace(cluster: &Cluster) {
-    let state = cluster.repository().agreed().1.encode_to_vec();
+    let state = cluster.repository().agreed().1.encoded();
     assert!(
         !state
             .windows(b"4bf92f3577b34da6".len())

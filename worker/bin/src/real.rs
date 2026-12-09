@@ -3098,8 +3098,8 @@ mod tests {
         let place = (PoolVolumeName::from("storage-1"), 64 << 20);
         let mut granted = Places::default();
         granted.insert(place.0.clone(), place.1);
-        let mut agreed = Agreed::default();
-        keep_until_agreed(&mut granted, &held_places(&agreed));
+        let mut agreed = cluster::State::default();
+        keep_until_agreed(&mut granted, &held_places(&Agreed::from(agreed.clone())));
         assert!(
             granted.holds(&place.0, place.1),
             "a report on its way, or one agreed and not yet seen, keeps it"
@@ -3113,13 +3113,13 @@ mod tests {
                 ..Default::default()
             })),
         });
-        keep_until_agreed(&mut granted, &held_places(&agreed));
+        keep_until_agreed(&mut granted, &held_places(&Agreed::from(agreed.clone())));
         assert!(
             !granted.holds(&place.0, place.1),
             "the agreed state holds it from now on"
         );
         agreed.segments[0].r#use = Some(segment::Use::Free(segment::Free {}));
-        keep_until_agreed(&mut granted, &held_places(&agreed));
+        keep_until_agreed(&mut granted, &held_places(&Agreed::from(agreed.clone())));
         assert!(
             !granted.holds(&place.0, place.1),
             "given back and agreed: it may be granted again"
@@ -3266,16 +3266,16 @@ mod tests {
         const MACHINES: usize = 50;
         const CHANGES: usize = 10;
         let fitted = fitted();
-        let mut agreed = Agreed::from(busy_cluster(MACHINES, 5000));
+        let mut busy = busy_cluster(MACHINES, 5000);
         let made = Mutex::new(None);
         let builds = std::sync::atomic::AtomicUsize::new(0);
         let once = std::time::Instant::now();
-        drop(from_cluster(&agreed, &fitted));
+        drop(from_cluster(&Agreed::from(busy.clone()), &fitted));
         let one_build = once.elapsed();
         let started = std::time::Instant::now();
         for change in 0..CHANGES {
-            agreed.segments[change].at += 1 << 40;
-            let state = Arc::new(agreed.clone());
+            busy.segments[change].at += 1 << 40;
+            let state = Arc::new(Agreed::from(busy.clone()));
             for _ in 0..MACHINES {
                 let view = shared_view(&made, Arc::clone(&state), |state| {
                     builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -3345,7 +3345,7 @@ mod tests {
             Box::new(|| {
                 let mut state = agreed.clone();
                 for change in &pending {
-                    let _ = virtax_cluster::apply::apply(&mut state, change.clone());
+                    let _ = virtax_cluster::apply::apply_to(&mut state, change.clone());
                 }
                 drop(std::hint::black_box(state));
             }),
