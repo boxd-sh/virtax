@@ -1,7 +1,7 @@
 import { isIP } from "node:net";
 import * as grpc from "@grpc/grpc-js";
 import protobuf from "protobufjs";
-import { dialWith, protos } from "../internal/wire.js";
+import { dialWith, outsideWith, protos } from "../internal/wire.js";
 import { byReason, kebab, renamed } from "../internal/failures.js";
 
 export type Handler = (call: any, callback?: grpc.sendUnaryData<unknown>) => unknown;
@@ -162,13 +162,17 @@ export async function fake(handlers: Handlers, at: { address?: string; port?: nu
   const port = await new Promise<number>((resolve, reject) =>
     server.bindAsync(`${at.address ?? "127.0.0.1"}:${at.port ?? 0}`, grpc.ServerCredentials.createInsecure(), (error, bound) => (error ? reject(error) : resolve(bound))),
   );
-  if (at.dial !== false) dialWith({ resolve: async (name) => [isIP(name) ? name : (at.address ?? "127.0.0.1")], port });
+  if (at.dial !== false) {
+    dialWith({ resolve: async (name) => [isIP(name) ? name : (at.address ?? "127.0.0.1")], port });
+    outsideWith({ port, fake: at.address ?? "127.0.0.1" });
+  }
   return {
     port,
     calls,
     close: () =>
       new Promise<void>((resolve) => {
         dialWith(undefined);
+        if (at.dial !== false) outsideWith(undefined);
         server.tryShutdown(() => resolve());
         setTimeout(() => server.forceShutdown(), 100).unref();
       }),

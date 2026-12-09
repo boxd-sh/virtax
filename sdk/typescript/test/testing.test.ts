@@ -60,3 +60,10 @@ test("a test overrides any call of the fake control plane", async () => {
   expect((await client.network.list()).map((network) => network.id)).toEqual(["net_given"]);
   expect((await client.network.create({ name: "still made" })).name).toBe("still made");
 });
+
+test("the fake answers an https:// endpoint too, so a test uses the endpoint a program is given", async () => {
+  cluster = await control();
+  client = await connect({ endpoint: "https://api.virtax.example", apiKey: "key-1" });
+  expect((await client.network.create({ name: "over https" })).name).toBe("over https");
+  expect(cluster.server.calls.map((call) => [call.method, call.authorization])).toEqual([["Network.Create", "Bearer key-1"]]);
+});

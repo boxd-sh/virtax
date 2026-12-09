@@ -34,6 +34,8 @@ export const outsidePort = 443;
 export interface Outside {
   port: number;
   roots?: Buffer;
+  /** Reach this address in place of the name, without TLS: only the testing fake sets it. */
+  fake?: string;
 }
 
 const theWeb: Outside = { port: outsidePort };
@@ -355,6 +357,7 @@ export class Wire {
 
   async open(): Promise<void> {
     if (this.#outside !== undefined) {
+      if (outside.fake !== undefined) return;
       const found = await lookup(this.#outside, { all: true }).catch(() => []);
       if (found.length === 0) {
         throw new VirtaxError({ class: "unavailable", code: "no-address", proposed: true, message: `${this.#endpoint} has no address` });
@@ -407,10 +410,11 @@ export class Wire {
   }
 
   #outsideClient(host: string): grpc.Client {
-    const target = outside.port === outsidePort ? host : `${host}:${outside.port}`;
+    const target = outside.fake !== undefined ? hostPort(outside.fake, outside.port) : outside.port === outsidePort ? host : `${host}:${outside.port}`;
     let client = this.#clients.get(target);
     if (client === undefined) {
-      client = new grpc.Client(target, grpc.credentials.createSsl(outside.roots ?? null), channelOptions);
+      const credentials = outside.fake !== undefined ? grpc.credentials.createInsecure() : grpc.credentials.createSsl(outside.roots ?? null);
+      client = new grpc.Client(target, credentials, channelOptions);
       this.#clients.set(target, client);
     }
     return client;
@@ -423,7 +427,7 @@ export class Wire {
       const slice = Math.min(waiting.left(), 1_000);
       const ready = slice > 0 && (await new Promise<boolean>((resolve) => client.waitForReady(Date.now() + slice, (error) => resolve(!error))));
       if (ready) return client;
-      if (this.#outside !== undefined && !probed) {
+      if (this.#outside !== undefined && outside.fake === undefined && !probed) {
         probed = true;
         const refused = await certificateOf(this.#outside, outside.port, outside.roots);
         if (refused !== undefined) throw this.#plain(refused);
