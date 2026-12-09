@@ -282,6 +282,8 @@ export interface Machines {
    */
   addNet(machine: Ref<Machine>, options: { network: Ref<Network>; ip?: string; egress?: Egress; names?: readonly string[] }): Promise<Machine>;
   removeDevice(machine: Ref<Machine>, name: string): Promise<Machine>;
+  /** Gives a running machine this many processors, this much memory or both, with the one call `resize`: memory changes in steps of 128 MiB from what it started with, and never past what the machine may be grown to (`over-most`). */
+  resize(machine: Ref<Machine>, size: { cpus?: number; memory?: Bytes }): Promise<Machine>;
   addCpu(machine: Ref<Machine>, count?: number): Promise<Machine>;
   addMemory(machine: Ref<Machine>, amount: Bytes): Promise<Machine>;
   removeCpu(machine: Ref<Machine>, count?: number): Promise<Machine>;

@@ -593,6 +593,13 @@ export class Machines$ implements Machines {
     return this.out(await this.wire.unary("Machine", "Resize", { machine: inward("machine", now.id), ...change(now) }));
   }
 
+  async resize(machine: Ref<Machine>, size: { cpus?: number; memory?: Bytes }): Promise<Machine> {
+    const request: W = { machine: inward("machine", ref(machine)) };
+    if (size.cpus !== undefined) request["cpus"] = size.cpus;
+    if (size.memory !== undefined) request["memory"] = size.memory;
+    return this.out(await this.wire.unary("Machine", "Resize", request));
+  }
+
   addCpu(machine: Ref<Machine>, count = 1): Promise<Machine> {
     return this.#resize(machine, (now) => ({ cpus: now.cpus + count }));
   }
