@@ -1,6 +1,8 @@
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -18,6 +20,8 @@ use tokio_stream::StreamExt;
 use super::{Applied, Log, Types, io};
 use crate::proto::{Change, State};
 use crate::{Agreed, Position, apply};
+
+mod keeper;
 
 #[derive(Debug, Clone, Default)]
 pub struct Current {
@@ -110,6 +114,9 @@ struct Kept {
 
 /// How many entries a node applies before it keeps its state again, at most.
 const KEEP_AFTER_ENTRIES: usize = 500;
+/// How far the state kept on disk may fall behind what is applied, in
+/// entries, before the node says so loudly.
+const KEEP_BEHIND_AT_MOST: u64 = 5_000;
 /// How many entries apart the replay bases are taken. The first keep takes
 /// the base; a kept state this far past the base becomes the next base, and
 /// one this far past the next base moves the next base to the base and
@@ -154,12 +161,20 @@ pub struct Machine {
     /// The state as applied, which is kept on disk only now and then.
     kept: Kept,
     shared: Arc<Shared>,
-    /// The position of the state last kept on disk.
-    on_disk: Option<LogIdOf<Types>>,
+    /// Writes the versions readers were handed to disk, off the apply task.
+    keeper: keeper::Keeper,
+    /// The position and membership of the version readers hold now.
+    published: (Option<LogIdOf<Types>>, StoredMembershipOf<Types>),
+    /// The position of the version last handed to the keeper.
+    handed: Option<LogIdOf<Types>>,
+    /// Whether the state on disk is far behind what is applied, said once
+    /// until it is not.
+    far_behind: bool,
     since_kept: usize,
     keep_after_entries: usize,
     kept_when: Instant,
-    /// Tells the log how far it may be purged: one past the position kept.
+    /// Where the keeper tells the log how far it may be purged, for tests.
+    #[cfg(test)]
     kept_at: Arc<AtomicU64>,
     /// Tells the log and the network the rules of the state as applied.
     rules: Arc<std::sync::atomic::AtomicU32>,
@@ -175,11 +190,13 @@ pub struct Machine {
     /// kept on disk as it came and told as applied, so that the log purged up
     /// to it is never missed: a build that can installs it when it opens.
     set_aside: Option<(SnapshotMetaOf<Types>, Vec<u8>)>,
-    /// Where the replay base, an older kept state, stands: the log is purged
-    /// no further than it, so that every entry after it is still there.
+    /// Where the replay base, an older kept state, stands on disk as last
+    /// committed: the log is purged no further than it, so that every entry
+    /// after it is still there.
     base: Option<u64>,
-    /// Where the next replay base stands, a kept state taken a stride after
-    /// the base, which becomes the base a stride later.
+    /// Where the next replay base stands on disk as last committed, a kept
+    /// state taken a stride after the base, which becomes the base a stride
+    /// later.
     next: Option<u64>,
     replay_stride: u64,
     /// What the state as applied lacks: readers are handed the state itself
@@ -235,13 +252,6 @@ fn compares(debug: bool, kept_bytes: usize, since_compared: Option<Duration>) ->
 /// readers that hold the copy before the newest (as control's events do, to
 /// compare it with the next) leave the one before that free.
 const SPARES: usize = 3;
-
-/// How far the log may be purged: one past the replay base when there is one,
-/// else one past the kept state.
-fn purge_bound(kept: Option<&LogIdOf<Types>>, base: Option<u64>) -> u64 {
-    let kept = kept.map_or(0, |id| id.index + 1);
-    base.map_or(kept, |base| (base + 1).min(kept))
-}
 
 /// Whether a build that applies `applies` can work on a state at `rules`.
 fn can_follow(applies: crate::proto::Applies, rules: u32) -> Result<(), String> {
@@ -472,9 +482,24 @@ impl Machine {
         let kept_at = log.kept();
         let rules = log.rules();
         rules.store(crate::rules_of(&kept.state), Ordering::Release);
-        kept_at.store(purge_bound(on_disk.as_ref(), base), Ordering::Release);
+        let connection = Arc::new(Mutex::new(connection));
+        let keeper = keeper::Keeper::start(
+            Arc::clone(&connection),
+            Arc::clone(&kept_at),
+            keeper::Committed {
+                on_disk,
+                base,
+                next,
+                bytes: 0,
+            },
+        )?;
+        let published = (kept.applied, kept.membership.clone());
         let mut machine = Self {
-            connection: Arc::new(Mutex::new(connection)),
+            connection,
+            keeper,
+            published,
+            handed: on_disk,
+            far_behind: false,
             kept,
             shared: Arc::new(Shared {
                 current,
@@ -483,10 +508,10 @@ impl Machine {
                 held: watch::Sender::new(held.clone()),
                 told,
             }),
-            on_disk,
             since_kept: 0,
             keep_after_entries: KEEP_AFTER_ENTRIES,
             kept_when: Instant::now(),
+            #[cfg(test)]
             kept_at,
             rules,
             flushed: log.flushed(),
@@ -507,6 +532,7 @@ impl Machine {
             brought_up: 0,
             copied: 0,
         };
+        machine.keeper.publish(machine.version());
         if let Some(why) = &machine.held {
             tracing::error!(at = ?machine.kept.applied, "this node is held up: {why}");
         }
@@ -524,77 +550,77 @@ impl Machine {
         Arc::clone(&self.shared)
     }
 
-    /// Keeps the state on disk, as one statement: the row is the old state or
-    /// the new one, never a part of either.
-    fn keep(&mut self) -> io::Result<()> {
-        self.ready();
-        let applied = serde_json::to_string(&self.kept.applied).map_err(io)?;
-        let membership = serde_json::to_string(&self.kept.membership).map_err(io)?;
-        let state = self.kept.state.encode_to_vec();
-        self.kept_bytes = state.len();
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| io::Error::other("the state's connection was poisoned"))?;
-        connection
-            .execute(
-                "INSERT INTO kept (one, applied, membership, state) VALUES (1, ?1, ?2, ?3)
-                 ON CONFLICT (one) DO UPDATE SET applied = ?1, membership = ?2, state = ?3",
-                params![applied, membership, state],
-            )
-            .map_err(io)?;
-        let index = self.kept.applied.as_ref().map(|id| id.index);
-        let take = |table: &str| {
-            connection
-                .execute(
-                    &format!(
-                        "INSERT INTO {table} (one, applied, membership, state) VALUES (1, ?1, ?2, ?3)
-                         ON CONFLICT (one) DO UPDATE SET applied = ?1, membership = ?2, state = ?3"
-                    ),
-                    params![applied, membership, state],
-                )
-                .map_err(io)
-        };
-        if let Some(index) = index {
-            let stride = self.replay_stride;
-            match (self.base, self.next) {
-                (None, _) => {
-                    take("replay_base")?;
-                    connection
-                        .execute("DELETE FROM replay_next", [])
-                        .map_err(io)?;
-                    self.base = Some(index);
-                    self.next = None;
-                }
-                (Some(base), None) if index >= base + stride => {
-                    take("replay_next")?;
-                    self.next = Some(index);
-                }
-                (Some(_), Some(next)) if index >= next + stride => {
-                    connection
-                        .execute(
-                            "INSERT INTO replay_base (one, applied, membership, state)
-                             SELECT 1, applied, membership, state FROM replay_next WHERE one = 1
-                             ON CONFLICT (one) DO UPDATE SET applied = excluded.applied,
-                                 membership = excluded.membership, state = excluded.state",
-                            [],
-                        )
-                        .map_err(io)?;
-                    take("replay_next")?;
-                    self.base = Some(next);
-                    self.next = Some(index);
-                }
-                _ => {}
-            }
+    /// The version readers hold now, which is the state as applied at the
+    /// position published with it.
+    fn version(&self) -> keeper::Version {
+        keeper::Version {
+            applied: self.published.0,
+            membership: self.published.1.clone(),
+            state: Arc::clone(&self.shared.current.borrow().state),
         }
-        drop(connection);
-        self.on_disk = self.kept.applied;
-        self.kept_at.store(
-            purge_bound(self.on_disk.as_ref(), self.base),
-            Ordering::Release,
-        );
+    }
+
+    /// Asks the keeper to keep the version readers hold, without waiting for
+    /// it. A state on disk [`KEEP_BEHIND_AT_MOST`] entries behind what is
+    /// applied is said loudly, and applying still never waits: the log is
+    /// purged no further than what is kept, so a slow disk only lengthens
+    /// what a node stopped then replays.
+    fn hand_keep(&mut self, bases: keeper::Bases) -> io::Result<u64> {
+        let committed = self.mirror()?;
+        let asked = self.keeper.hand(bases, self.replay_stride);
+        self.handed = self.published.0;
         self.since_kept = 0;
         self.kept_when = Instant::now();
+        let applied = self.published.0.as_ref().map_or(0, |id| id.index);
+        let behind = applied.saturating_sub(committed.index().unwrap_or(0));
+        if committed.on_disk.is_some() && behind > KEEP_BEHIND_AT_MOST {
+            if !std::mem::replace(&mut self.far_behind, true) {
+                tracing::warn!(
+                    applied,
+                    kept = committed.index(),
+                    "the state kept on disk is far behind what is applied: the log is kept from it on, and a node stopped now replays every change since"
+                );
+            }
+        } else if std::mem::take(&mut self.far_behind) {
+            tracing::info!(
+                applied,
+                kept = committed.index(),
+                "the state kept on disk follows what is applied again"
+            );
+        }
+        Ok(asked)
+    }
+
+    /// Takes what the keeper last committed into the machine's own view of
+    /// the disk; an error once a keep failed.
+    fn mirror(&mut self) -> io::Result<keeper::Committed> {
+        let committed = self.keeper.committed()?;
+        self.base = committed.base;
+        self.next = committed.next;
+        if committed.bytes > 0 {
+            self.kept_bytes = committed.bytes;
+        }
+        Ok(committed)
+    }
+
+    /// Keeps the version readers hold on disk and waits until it is: the
+    /// position, the membership and the state in one transaction.
+    fn keep(&mut self) -> io::Result<()> {
+        self.keep_with(keeper::Bases::Follow)
+    }
+
+    /// Waits until every version handed to the keeper is on disk, for tests
+    /// that read what is kept.
+    #[cfg(test)]
+    fn settled(&mut self) -> io::Result<()> {
+        self.keeper.wait(self.keeper.asked())?;
+        self.mirror().map(drop)
+    }
+
+    fn keep_with(&mut self, bases: keeper::Bases) -> io::Result<()> {
+        let asked = self.hand_keep(bases)?;
+        self.keeper.wait(asked)?;
+        self.mirror()?;
         Ok(())
     }
 
@@ -635,8 +661,9 @@ impl Machine {
         Ok(())
     }
 
+    /// Whether the version readers hold was never handed to the keeper.
     fn unkept(&self) -> bool {
-        self.on_disk != self.kept.applied
+        self.handed != self.published.0
     }
 
     /// Hands readers a copy of the state as applied, which replaced it whole:
@@ -654,6 +681,8 @@ impl Machine {
             at: Position(self.kept.applied.as_ref().map_or(0, |id| id.index)),
             state: Arc::new(self.kept.state.clone()),
         });
+        self.published = (self.kept.applied, self.kept.membership.clone());
+        self.keeper.publish(self.version());
         self.dropper.hand(replaced.state);
     }
 
@@ -680,6 +709,8 @@ impl Machine {
             at: Position(at),
             state,
         });
+        self.published = (self.kept.applied, self.kept.membership.clone());
+        self.keeper.publish(self.version());
         self.spares.push((replaced.at.0, replaced.state));
         if self.spares.len() > SPARES {
             let (_, oldest) = self.spares.remove(0);
@@ -788,30 +819,63 @@ impl Machine {
         );
     }
 
-    fn snapshot(&self) -> SnapshotOf<Types, Vec<u8>> {
-        if let Some((meta, snapshot)) = &self.set_aside {
-            return SnapshotOf::<Types, Vec<u8>> {
+    /// What a snapshot is made of now: the snapshot set aside as it came,
+    /// or the version readers hold with its own position and membership,
+    /// taken together and encoded only when the snapshot is built.
+    fn snapshot_of(&self) -> Builder {
+        match &self.set_aside {
+            Some((meta, snapshot)) => Builder::Aside(SnapshotOf::<Types, Vec<u8>> {
                 meta: meta.clone(),
                 snapshot: snapshot.clone(),
-            };
-        }
-        SnapshotOf::<Types, Vec<u8>> {
-            meta: SnapshotMetaOf::<Types> {
-                last_log_id: self.kept.applied,
-                last_membership: self.kept.membership.clone(),
-            },
-            snapshot: self.kept.state.encode_to_vec(),
+            }),
+            None => {
+                let version = self.version();
+                Builder::Of {
+                    meta: SnapshotMetaOf::<Types> {
+                        last_log_id: version.applied,
+                        last_membership: version.membership,
+                    },
+                    state: version.state,
+                }
+            }
         }
     }
 }
 
-pub struct Builder(SnapshotOf<Types, Vec<u8>>);
+pub enum Builder {
+    Aside(SnapshotOf<Types, Vec<u8>>),
+    Of {
+        meta: SnapshotMetaOf<Types>,
+        state: Arc<State>,
+    },
+}
+
+impl Builder {
+    fn built(&self) -> SnapshotOf<Types, Vec<u8>> {
+        match self {
+            Self::Aside(snapshot) => snapshot.clone(),
+            Self::Of { meta, state } => SnapshotOf::<Types, Vec<u8>> {
+                meta: meta.clone(),
+                snapshot: state.encode_to_vec(),
+            },
+        }
+    }
+}
 
 impl RaftSnapshotBuilder<Types> for Builder {
     type SnapshotData = Vec<u8>;
 
     async fn build_snapshot(&mut self) -> Result<SnapshotOf<Types, Vec<u8>>, io::Error> {
-        Ok(self.0.clone())
+        let builder = match self {
+            Self::Aside(snapshot) => Self::Aside(snapshot.clone()),
+            Self::Of { meta, state } => Self::Of {
+                meta: meta.clone(),
+                state: Arc::clone(state),
+            },
+        };
+        tokio::task::spawn_blocking(move || builder.built())
+            .await
+            .map_err(io)
     }
 }
 
@@ -834,6 +898,7 @@ impl RaftStateMachine<Types> for Machine {
             + Unpin
             + openraft::OptionalSend,
     {
+        self.mirror()?;
         self.ready();
         let mut answers = Vec::new();
         let mut agreed = Vec::new();
@@ -878,19 +943,18 @@ impl RaftStateMachine<Types> for Machine {
         tokio::task::yield_now().await;
         self.ready();
         if self.since_kept >= self.keep_after_entries || self.kept_when.elapsed() >= KEEP_AFTER {
-            self.keep()?;
+            self.hand_keep(keeper::Bases::Follow)?;
         }
         Ok(())
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
-        self.ready();
         if self.unkept()
-            && let Err(error) = self.keep()
+            && let Err(error) = self.hand_keep(keeper::Bases::Follow)
         {
             tracing::warn!(%error, "the state could not be kept before a snapshot of it");
         }
-        Builder(self.snapshot())
+        self.snapshot_of()
     }
 
     async fn install_snapshot(
@@ -914,32 +978,36 @@ impl RaftStateMachine<Types> for Machine {
             membership: meta.last_membership.clone(),
             state,
         };
-        self.base = None;
-        self.next = None;
         self.behind = false;
-        self.keep()?;
         self.publish();
+        self.keep_with(keeper::Bases::Anew)?;
         Ok(())
     }
 
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<SnapshotOf<Types, Vec<u8>>>, io::Error> {
-        self.ready();
         if self.unkept() {
-            self.keep()?;
+            self.hand_keep(keeper::Bases::Follow)?;
         }
-        Ok(self.kept.applied.is_some().then(|| self.snapshot()))
+        Ok(self
+            .kept
+            .applied
+            .is_some()
+            .then(|| self.snapshot_of().built()))
     }
 }
 
 impl Drop for Machine {
     fn drop(&mut self) {
-        if self.unkept()
-            && let Err(error) = self.keep()
-        {
+        let kept = match self.unkept() {
+            true => self.keep(),
+            false => self.keeper.wait(self.keeper.asked()).map(drop),
+        };
+        if let Err(error) = kept {
             tracing::warn!(%error, "the state could not be kept as the node stops");
         }
+        self.keeper.stop();
         self.shared.stopped.send_replace(true);
     }
 }
@@ -967,3 +1035,9 @@ mod copies_tests;
 
 #[cfg(test)]
 mod compact_tests;
+
+#[cfg(test)]
+mod killed_tests;
+
+#[cfg(test)]
+mod held_by_keep_tests;

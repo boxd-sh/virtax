@@ -207,6 +207,7 @@ async fn a_control_node_whose_build_cannot_apply_the_agreed_rules_takes_no_part(
         .await
         .expect("the state opens");
         machine.kept.state.rules = 5;
+        machine.publish();
         machine.keep().expect("kept as a newer build left it");
     }
     let common: crate::Common = toml::from_str(

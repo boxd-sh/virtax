@@ -63,7 +63,7 @@ fn block(name: &str, disk: &str) -> model::Device {
 
 /// A state shaped like staging's during the walk, `history` times what
 /// history leaves and `pool` times the segments.
-fn generated(history: usize, pool: usize) -> proto::State {
+pub(crate) fn generated(history: usize, pool: usize) -> proto::State {
     let mut state = proto::State {
         members: WORKERS
             .iter()

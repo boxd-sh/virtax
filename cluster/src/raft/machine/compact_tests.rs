@@ -90,6 +90,7 @@ async fn appended_and_applied(log: &mut Log, machine: &mut Machine, entries: Vec
         ))
         .await
         .expect("applied");
+    machine.settled().expect("kept");
 }
 
 /// Whether each entry from `from` to `to` is stored compact.

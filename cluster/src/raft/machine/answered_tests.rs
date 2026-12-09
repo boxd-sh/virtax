@@ -49,15 +49,30 @@ async fn a_change_is_published_and_told_before_the_state_is_kept() {
         .await
         .expect("appended");
     log.save_committed(Some(id(1))).await.expect("committed");
-    let applied = machine
+    machine
         .apply(tokio_stream::iter([Ok((joined(1), None))]))
-        .await;
-    assert!(applied.is_err(), "keeping fails without its table");
+        .await
+        .expect("applying never waits for the keep");
     assert_eq!(machine.shared().current().at, Position(1));
     assert_eq!(told.try_recv().expect("the change is told").at, Position(1));
+    assert!(
+        machine.settled().is_err(),
+        "keeping fails without its table"
+    );
     assert_eq!(
         machine.kept_at.load(Ordering::Acquire),
         0,
         "the log may be purged only past what was kept"
+    );
+    log.append([joined(2)], IOFlushed::noop())
+        .await
+        .expect("appended");
+    log.save_committed(Some(id(2))).await.expect("committed");
+    assert!(
+        machine
+            .apply(tokio_stream::iter([Ok((joined(2), None))]))
+            .await
+            .is_err(),
+        "the next apply ends on the failed keep, as a keep that failed in it did before"
     );
 }

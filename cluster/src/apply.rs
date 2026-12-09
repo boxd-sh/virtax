@@ -543,7 +543,7 @@ fn forget_disks_waiting(state: &mut proto::State) {
 }
 
 #[cfg(test)]
-mod measure_tests;
+pub(crate) mod measure_tests;
 
 fn applied(state: &mut proto::State, change: Change) -> Applied {
     match change {
