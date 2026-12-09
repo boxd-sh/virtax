@@ -53,6 +53,13 @@ What the machine mch_4e2d81f6a09c4b37d512 may send out: eth0: deny 0.0.0.0/0 tcp
 $ vx machine egress mch_4e2d81f6a09c4b37d512 eth0 --none
 ```
 
+A net can be given its rules from the start, so that it never sends what it should not: `vx machine create` takes `--egress NET=all`, `NET=none` or `NET=RULE` once for each rule, and `vx machine plug` takes `--none` or `--rule`:
+
+```text
+$ vx machine create dsk_18d4e2a7c06b4f93a5e1 --net eth0=net_7c1e5a90b2d44f0e8a31 --egress eth0=none
+$ vx machine plug mch_4e2d81f6a09c4b37d512 net eth1 net_7c1e5a90b2d44f0e8a31 --rule 'allow 10.0.0.0/8'
+```
+
 A rule is `allow` or `deny`, a block of addresses, and optionally a protocol (`tcp`, `udp` or `icmp`) and ports, such as `allow 10.0.0.0/8 tcp 80,443,8000-8099`. Rules are tried in order, the first that matches decides, and what no rule matches is let out. Rules only judge what goes to the outside. Machines on the same network always reach each other.
 
 ## Coming in

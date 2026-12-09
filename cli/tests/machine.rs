@@ -1434,3 +1434,108 @@ async fn every_wait_under_json_prints_one_json_value_and_its_words_on_standard_e
         );
     }
 }
+
+#[tokio::test]
+async fn egress_is_said_at_create_for_each_net_and_at_plug() {
+    let api = serve(40).await;
+    let output = vx(
+        api,
+        &[
+            "--json",
+            "machine",
+            "create",
+            "d-1",
+            "--net",
+            "eth0=n-1",
+            "--net",
+            "eth1=n-2",
+            "--net",
+            "eth2=n-3",
+            "--egress",
+            "eth0=none",
+            "--egress",
+            "eth1=deny 0.0.0.0/0 tcp 25",
+            "--egress",
+            "eth1=allow 10.0.0.0/8",
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let devices = &json["shape"]["devices"];
+    assert_eq!(devices[0]["egress"], serde_json::json!(false));
+    assert_eq!(devices[1]["egress"].as_array().map(Vec::len), Some(2));
+    assert_eq!(devices[1]["egress"][0]["action"], "deny");
+    assert_eq!(devices[2]["egress"], serde_json::json!(true));
+
+    for wrong in [
+        ["--egress", "eth9=none", "--egress", "eth0=none"],
+        ["--egress", "eth0=none", "--egress", "eth0=deny 0.0.0.0/0"],
+    ] {
+        let mut words = vec!["machine", "create", "d-1", "--net", "eth0=n-1"];
+        words.extend(wrong);
+        let output = vx(api, &words, b"").await;
+        assert_eq!(output.status.code(), Some(2), "{}", text(&output.stderr));
+        assert!(
+            text(&output.stderr).starts_with(
+                "error: --egress names a net the machine is not given, or mixes all or none with rules for one net\n"
+            ),
+            "{}",
+            text(&output.stderr)
+        );
+    }
+
+    let plugged = |words: &'static [&'static str]| {
+        let mut all = vec!["--json", "machine", "plug", "m-1", "net", "eth1", "n-2"];
+        all.extend(words);
+        all
+    };
+    let output = vx(api, &plugged(&["--none"]), b"").await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        json["shape"]["devices"][2]["egress"],
+        serde_json::json!(false)
+    );
+    let output = vx(
+        api,
+        &plugged(&[
+            "--rule",
+            "deny 0.0.0.0/0 tcp 25",
+            "--rule",
+            "allow 10.0.0.0/8",
+        ]),
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        json["shape"]["devices"][2]["egress"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+    let output = vx(
+        api,
+        &[
+            "machine",
+            "plug",
+            "m-1",
+            "net",
+            "eth1",
+            "n-2",
+            "--none",
+            "--rule",
+            "allow 10.0.0.0/8",
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        text(&output.stderr),
+        "error: give --none or --rule, not both\n"
+    );
+}

@@ -6,7 +6,9 @@ use virtax::Bytes;
 use crate::completion::{self, Thing};
 use crate::failure::Failure;
 
-use crate::words::{self, Action, BlockDevice, Inner, NetDevice, Ports, Protocol, Rule, Services};
+use crate::words::{
+    self, Action, BlockDevice, EgressWord, Inner, NetDevice, Ports, Protocol, Rule, Services,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Kind {
@@ -116,6 +118,13 @@ pub struct Making {
     pub known_as: Vec<(String, String)>,
     #[arg(
         long,
+        value_parser = words::egress_word,
+        value_name = "NET=RULE",
+        help = "what one of its nets may send out, NET=all, NET=none or NET=RULE; give it once for each rule, in the order they are tried; a net it names nowhere lets everything out"
+    )]
+    pub egress: Vec<(String, EgressWord)>,
+    #[arg(
+        long,
         add = completion::thing(Thing::Node),
         help = "the worker it goes on; the one the cluster picks, unless given"
     )]
@@ -123,6 +132,13 @@ pub struct Making {
 }
 
 pub const ONE_GIB: u64 = 1 << 30;
+
+fn egress_not_of_a_net(net: &str) -> Failure {
+    Failure::invalid(
+        "--egress names a net the machine is not given, or mixes all or none with rules for one net",
+    )
+    .detail("net", net)
+}
 
 fn not_from_point(flag: String) -> Failure {
     Failure::invalid(
@@ -371,19 +387,56 @@ impl Making {
                     .detail("net", unknown.as_str()),
             );
         }
-        let nets = self.net.iter().map(|device| {
-            let mut made = net(device);
-            for (_, name) in self.known_as.iter().filter(|(of, _)| *of == device.name) {
-                made = made.found_as(name.clone());
-            }
-            virtax::Device::Net(made)
-        });
+        let nets = self
+            .net
+            .iter()
+            .map(|device| {
+                let mut made = net(device);
+                for (_, name) in self.known_as.iter().filter(|(of, _)| *of == device.name) {
+                    made = made.found_as(name.clone());
+                }
+                if let Some(egress) = self.egress_of(&device.name)? {
+                    made = made.egress(egress);
+                }
+                Ok(virtax::Device::Net(made))
+            })
+            .collect::<Result<Vec<_>, Failure>>()?;
+        if let Some((unknown, _)) = self
+            .egress
+            .iter()
+            .find(|(of, _)| !self.net.iter().any(|device| device.name == *of))
+        {
+            return Err(egress_not_of_a_net(unknown));
+        }
         Ok(self
             .block
             .iter()
             .map(|device| virtax::Device::Block(block(device)))
             .chain(nets)
             .collect())
+    }
+
+    fn egress_of(&self, name: &str) -> Result<Option<virtax::Egress>, Failure> {
+        let said: Vec<&EgressWord> = self
+            .egress
+            .iter()
+            .filter(|(of, _)| of == name)
+            .map(|(_, said)| said)
+            .collect();
+        Ok(match said.as_slice() {
+            [] => None,
+            [EgressWord::All] => Some(virtax::Egress::Everything),
+            [EgressWord::None] => Some(virtax::Egress::Nothing),
+            rules => Some(virtax::Egress::Rules(
+                rules
+                    .iter()
+                    .map(|said| match said {
+                        EgressWord::Rule(made) => Ok(rule(made)),
+                        EgressWord::All | EgressWord::None => Err(egress_not_of_a_net(name)),
+                    })
+                    .collect::<Result<_, _>>()?,
+            )),
+        })
     }
 }
 

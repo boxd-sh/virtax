@@ -910,6 +910,14 @@ pub struct Plug {
         help = "for a net: a name other machines on the same network find it by; give it once for each"
     )]
     pub known_as: Vec<String>,
+    #[arg(long, help = "for a net: let nothing out")]
+    pub none: bool,
+    #[arg(
+        long,
+        value_parser = words::rule,
+        help = "for a net: a rule for what it may send out; give it once for each, in the order they are tried. What no rule matches is let out"
+    )]
+    pub rule: Vec<Rule>,
 }
 
 fn has_devices(machine: &Placed) -> View {
@@ -922,6 +930,18 @@ fn has_devices(machine: &Placed) -> View {
 
 impl Plug {
     async fn run(self, cx: &mut Cx) -> Ran {
+        if self.none && !self.rule.is_empty() {
+            return Err(Failure::invalid("give --none or --rule, not both"));
+        }
+        let egress = if self.none {
+            Some(virtax::Egress::Nothing)
+        } else if self.rule.is_empty() {
+            None
+        } else {
+            Some(virtax::Egress::Rules(
+                self.rule.iter().map(making::rule).collect(),
+            ))
+        };
         let device = match self.kind {
             DeviceKind::Block if !self.known_as.is_empty() => {
                 return Err(Failure::invalid("--known-as is for a net"));
@@ -939,6 +959,9 @@ impl Plug {
                 });
                 for name in self.known_as {
                     net = net.found_as(name);
+                }
+                if let Some(egress) = egress {
+                    net = net.egress(egress);
                 }
                 Device::Net(net)
             }

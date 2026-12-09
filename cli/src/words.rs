@@ -121,6 +121,13 @@ pub struct BlockDevice {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EgressWord {
+    All,
+    None,
+    Rule(Rule),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetDevice {
     pub name: String,
     pub network: String,
@@ -320,6 +327,22 @@ pub fn rule(word: &str) -> Result<Rule, String> {
         protocol,
         ports,
     })
+}
+
+pub fn egress_word(word: &str) -> Result<(String, EgressWord), String> {
+    let wrong = || {
+        format!("'{word}' is not what a net may send out, written NET=all, NET=none or NET=RULE")
+    };
+    let (net, said) = word.split_once('=').ok_or_else(wrong)?;
+    if net.is_empty() {
+        return Err(wrong());
+    }
+    let said = match said {
+        "all" => EgressWord::All,
+        "none" => EgressWord::None,
+        rule_word => EgressWord::Rule(rule(rule_word)?),
+    };
+    Ok((net.to_owned(), said))
 }
 
 pub fn block_device(word: &str) -> Result<BlockDevice, String> {
@@ -578,6 +601,25 @@ mod tests {
         );
         assert!(net_device("eth0=n-1:nowhere").is_err());
         assert!(net_device("eth0").is_err());
+    }
+
+    #[test]
+    fn egress_words() {
+        assert_eq!(
+            egress_word("eth0=all"),
+            Ok(("eth0".into(), EgressWord::All))
+        );
+        assert_eq!(
+            egress_word("eth0=none"),
+            Ok(("eth0".into(), EgressWord::None))
+        );
+        assert!(matches!(
+            egress_word("eth0=deny 0.0.0.0/0 tcp 25"),
+            Ok((net, EgressWord::Rule(_))) if net == "eth0"
+        ));
+        assert!(egress_word("eth0=maybe").is_err());
+        assert!(egress_word("=none").is_err());
+        assert!(egress_word("none").is_err());
     }
 
     #[test]
