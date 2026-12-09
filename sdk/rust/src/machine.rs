@@ -977,7 +977,8 @@ pub struct Machine {
     pub ended: Option<Ended>,
     /// The worker it is on; none while it is stopped or hibernated.
     pub on: Option<NodeName>,
-    /// The phase it is in.
+    /// The phase it is in: the machine's, not its command's. With `when_it_ends` set to start the command again, a
+    /// command that keeps failing leaves the machine running, and only what it writes says how it goes.
     pub phase: Phase,
     /// The phase it is wanted in.
     pub wanted: Phase,

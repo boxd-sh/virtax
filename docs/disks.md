@@ -52,6 +52,12 @@ For a single image, `--username` with `--password` or `--password-stdin` on `vx 
 
 A disk that cannot be made, because its image or its address cannot be read, shows `State: failed` and why, and never becomes ready. Remove it and make another.
 
+## What a flush keeps
+
+A machine's flush, such as a database's `fsync`, is answered as soon as the storage server on its worker has the write, in memory: it waits neither for the worker's own disk nor for the pool. The worker writes it out and pushes it to the pool in the background. A worker that is told to stop pushes everything it has first, so stopping, draining or upgrading a worker loses nothing. Only a worker that dies without warning loses what it had not pushed yet, and that is never more than what one layer is allowed to have unpushed. Workers are built not to die that way: each has two power feeds, and every stop is announced. There is no setting that makes a disk answer a flush later, once the write is in the pool.
+
+So a fast flush in a benchmark measures the worker's memory, not the pool.
+
 ## Copies and consistency
 
 A copy of a disk that a running machine is writing to holds what was on the disk at that instant, as if the power had been cut. Most file systems and databases recover from that, but programs that keep state in memory lose it. When you need a machine's disks and its memory of the same instant, take a point instead: see [Points](points.md).

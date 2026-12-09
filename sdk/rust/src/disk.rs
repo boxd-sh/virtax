@@ -53,6 +53,11 @@ pub struct ImageSays {
 }
 
 /// A disk, as the cluster has it.
+///
+/// A machine's flush of it is answered as soon as the storage server on its worker has the write, in memory, and the
+/// worker pushes it to the pool in the background. A worker that is told to stop pushes everything first; only a
+/// worker that dies without warning loses what it had not pushed yet, never more than one layer may have unpushed.
+/// No setting makes a flush wait for the pool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Disk {

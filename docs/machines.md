@@ -51,7 +51,7 @@ Before a disk is taken away, init writes out what is cached for it and unmounts 
 
 ## Phases
 
-A machine is `running`, `paused`, `hibernated` or `stopped`.
+A machine is `running`, `paused`, `hibernated` or `stopped`. That is the machine's phase, not its command's: `running` says the machine runs, not that its command is well. When an oci machine's command ends, the machine stops, unless `--when-it-ends` says to start the command again in the same machine; then a command that keeps failing leaves the machine `running`, and only what the command writes (`vx machine logs`) says how it goes. `vx machine get` shows how the command last ended once the machine has stopped by itself.
 
 | Command | From | What happens |
 |---|---|---|
