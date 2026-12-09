@@ -108,6 +108,12 @@ struct Kept {
     state: State,
 }
 
+/// A dispatcher that logs nothing, made once, for applying agreed batches to
+/// a spare copy again: it registers no callsite, so entering it costs nothing
+/// and leaves the process's level hint where the node's logging set it.
+static QUIET: std::sync::LazyLock<tracing::Dispatch> =
+    std::sync::LazyLock::new(tracing::Dispatch::none);
+
 /// How many entries a node applies before it keeps its state again, at most.
 const KEEP_AFTER_ENTRIES: usize = 500;
 /// How many entries apart the replay bases are taken. The first keep takes
@@ -740,7 +746,7 @@ impl Machine {
             .filter(|(ended, _)| *ended > from)
             .flat_map(|(_, batch)| batch.iter().cloned())
             .collect();
-        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::new(), || {
+        tracing::dispatcher::with_default(&QUIET, || {
             for (change, collected) in lacking {
                 apply::apply_again(&mut state, change, collected);
             }
