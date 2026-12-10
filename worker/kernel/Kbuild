@@ -1,27 +1,10 @@
 obj-m := virtax_host.o
 virtax_host-y := c/main.o c/parallel.o c/heap.o c/lock.o c/store.o c/page.o c/file.o c/inode.o \
-		c/fault.o c/control.o c/memory.o c/storage.o c/away.o host.o
-ccflags-y := -flto
+		c/fault.o c/control.o c/memory.o c/storage.o c/away.o zig.o
 ccflags-$(VIRTAX_TEST_HOOKS) += -DVIRTAX_TEST_HOOKS
 
-zig-features := x86_64-sse-sse2-mmx-x87
-zig-features := $(zig-features)$(if $(CONFIG_MITIGATION_RETPOLINE),+retpoline+retpoline_external_thunk+retpoline_indirect_branches+retpoline_indirect_calls)
-zig-features := $(zig-features)$(if $(CONFIG_MITIGATION_SLS),+harden_sls_ijmp+harden_sls_ret)
-zig-attributes := $(if $(CONFIG_MITIGATION_RETHUNK), fn_ret_thunk_extern)
-zig-attributes += $(if $(CONFIG_CALL_PADDING), "patchable-function-entry"="0" "patchable-function-prefix"="$(CONFIG_FUNCTION_PADDING_BYTES)")
-zig-attributes += $(if $(CONFIG_ZERO_CALL_USED_REGS), "zero-call-used-regs"="used-gpr")
-zig-attributes += $(if $(CONFIG_STACKPROTECTOR_STRONG), sspstrong "stack-protector-buffer-size"="8",$(if $(CONFIG_STACKPROTECTOR), ssp "stack-protector-buffer-size"="8"))
-
-quiet_cmd_zig = ZIG [M]  $@
-      cmd_zig = rm -f $@ $@.zig.bc $@.ll $@.attributed.ll && \
-		zig build-obj -target x86_64-linux-none -mcmodel=kernel -mno-red-zone -mcpu=$(zig-features) \
-		-fno-stack-check -fno-PIC -fno-omit-frame-pointer -O ReleaseSmall -fno-emit-bin -femit-llvm-bc=$@.zig.bc $< && \
-		llvm-dis$(LLVM) $@.zig.bc -o $@.ll && \
-		sed -e 's/^define private /define internal /' \
-		    -e '/^attributes \#[0-9]* = {.*"target-cpu"/s/ }$$/$(zig-attributes) }/' $@.ll >$@.attributed.ll && \
-		llvm-as$(LLVM) $@.attributed.ll -o $@
-
-$(obj)/host.o: $(src)/zig/host.zig $(wildcard $(src)/zig/*.zig) FORCE
-	$(call if_changed,zig)
-
-targets += host.o
+# The Zig, as the C it writes out (host.c through zig.c), with zig.h and the
+# few standard headers zig.h asks for; and quiet about what that C does by
+# its nature: locals it leaves unused, the math builtins zig.h declares in its
+# own words, and zig.h's tests of float macros a kernel does not define.
+CFLAGS_zig.o := -I$(src)/zig-kernel -Wno-unused-variable -Wno-builtin-declaration-mismatch -Wno-undef
