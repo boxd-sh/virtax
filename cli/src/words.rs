@@ -57,8 +57,12 @@ pub struct Inner {
         help = "every secret of a store as a variable of the secret's name; give it once for each store"
     )]
     pub env_from: Vec<String>,
-    #[arg(long, value_parser = pair, help = "a secret as a file inside the machine, PATH=STORE/SECRET; give it once for each file")]
-    pub file: Vec<(String, String)>,
+    #[arg(
+        long,
+        value_parser = secret_file,
+        help = "a secret as a file inside the machine, PATH=STORE/SECRET, or PATH=STORE/SECRET:MODE with the mode in octal, such as /run/secrets/db=sto_1/DB:0400; 0644 unless given; give it once for each file"
+    )]
+    pub file: Vec<SecretFileWord>,
 }
 
 #[derive(Args, Clone, Debug, Default)]
@@ -222,6 +226,39 @@ pub fn time(word: &str) -> Result<jiff::Timestamp, String> {
         .and_then(|seconds| jiff::SignedDuration::from_secs(seconds).try_into().ok())
         .and_then(|later: jiff::Span| jiff::Timestamp::now().checked_add(later).ok())
         .ok_or_else(|| format!("'{word}' is too far from now"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretFileWord {
+    pub path: String,
+    pub secret: SecretRef,
+    pub mode: Option<u32>,
+}
+
+pub fn secret_file(word: &str) -> Result<SecretFileWord, String> {
+    let (path, rest) = word
+        .split_once('=')
+        .filter(|(path, _)| !path.is_empty())
+        .ok_or_else(|| {
+            format!("'{word}' is not a secret's file, written PATH=STORE/SECRET or PATH=STORE/SECRET:MODE")
+        })?;
+    let (secret_word, mode) = match rest.rsplit_once(':') {
+        Some((secret_word, mode)) => {
+            let read = (!mode.is_empty() && mode.bytes().all(|digit| matches!(digit, b'0'..=b'7')))
+                .then(|| u32::from_str_radix(mode, 8).ok())
+                .flatten()
+                .ok_or_else(|| {
+                    format!("'{mode}' in '{word}' is not a mode in octal, such as 0400")
+                })?;
+            (secret_word, Some(read))
+        }
+        None => (rest, None),
+    };
+    Ok(SecretFileWord {
+        path: path.to_owned(),
+        secret: secret(secret_word)?,
+        mode,
+    })
 }
 
 pub fn secret(word: &str) -> Result<SecretRef, String> {

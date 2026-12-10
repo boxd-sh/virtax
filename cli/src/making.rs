@@ -463,8 +463,15 @@ pub fn environment(flags: &Inner) -> Result<virtax::Environment, Failure> {
             )));
         }
     }
-    for (path, word) in &flags.file {
-        environment = environment.file(virtax::SecretFile::new(path.clone(), secret(word)?));
+    for file in &flags.file {
+        let given = virtax::SecretFile::new(
+            file.path.clone(),
+            virtax::SecretRef::new(file.secret.store.clone(), file.secret.name.clone()),
+        );
+        environment = environment.file(match file.mode {
+            Some(mode) => given.mode(mode),
+            None => given,
+        });
     }
     for store in &flags.env_from {
         environment = environment.env_from(store.clone());

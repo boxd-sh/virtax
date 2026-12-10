@@ -405,6 +405,7 @@ impl m::machine_server::Machine for Fake {
             && let (Some(inside), Some(given)) = (machine.inside.as_mut(), oci.inside)
         {
             inside.run = given.run;
+            inside.environment = given.environment;
         }
         Ok(Response::new(machine))
     }
@@ -1616,6 +1617,54 @@ async fn without_input_exec_gives_the_command_none_and_leaves_vx_standard_input_
     assert_eq!(
         text(&output.stdout),
         "cat -n:|\nrest\n",
+        "{}",
+        text(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn a_secret_file_can_say_its_mode_in_octal() {
+    let api = serve(61).await;
+    let output = vx(
+        api,
+        &[
+            "--json",
+            "machine",
+            "create",
+            "d-1",
+            "--file",
+            "/run/secrets/db=sto_1/DB:0400",
+            "--file",
+            "/run/secrets/key=sto_1/KEY",
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let files = &json["inside"]["files"];
+    assert_eq!(files[0]["path"], "/run/secrets/db");
+    assert_eq!(files[0]["secret"]["name"], "DB");
+    assert_eq!(files[0]["mode"], 0o400);
+    assert_eq!(files[1]["secret"]["name"], "KEY");
+    assert!(files[1].get("mode").is_none(), "{files}");
+
+    let output = vx(
+        api,
+        &[
+            "machine",
+            "create",
+            "d-1",
+            "--file",
+            "/run/secrets/db=sto_1/DB:rw",
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr)
+            .contains("'rw' in '/run/secrets/db=sto_1/DB:rw' is not a mode in octal"),
         "{}",
         text(&output.stderr)
     );

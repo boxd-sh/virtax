@@ -79,7 +79,7 @@ An oci machine is asked to shut down by sending its command the stop signal, `TE
 
 ## What an oci machine runs
 
-Everything the image says is the default, and you can replace each part: `--command` for the entrypoint (once for each word), the words after `--` for the arguments, `--workdir`, `--user`. Variables come from the image, then from `--env` and `--env-secret`, and `--env-from` takes every secret of a store. `--file` puts a secret in a file. `vx machine env` changes them later; what is already running keeps what it was started with, and everything started afterwards gets the new ones.
+Everything the image says is the default, and you can replace each part: `--command` for the entrypoint (once for each word), the words after `--` for the arguments, `--workdir`, `--user`. Variables come from the image, then from `--env` and `--env-secret`, and `--env-from` takes every secret of a store. `--file PATH=STORE/SECRET` puts a secret in a file, which belongs to root and every user inside can read (mode 0644), and `PATH=STORE/SECRET:MODE` gives it another mode in octal, such as `--file /run/secrets/db=sto_2b7d9e04a1c64f38e5b0/DATABASE_URL:0400`. `vx machine env` changes them later; what is already running keeps what it was started with, and everything started afterwards gets the new ones.
 
 ```text
 $ vx secret store create --name api --secret DATABASE_URL=database-url.txt
