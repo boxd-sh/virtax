@@ -2,10 +2,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::RecvError;
 use tokio_stream::Stream;
-use tokio_stream::wrappers::BroadcastStream;
-use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+use tokio_util::sync::ReusableBoxFuture;
 
 use crate::proto::Change;
 use crate::raft::Shared;
@@ -275,11 +274,11 @@ impl Repository {
         Changes(
             self.shared
                 .as_ref()
-                .map(|shared| BroadcastStream::new(shared.agreed())),
+                .map(|shared| ReusableBoxFuture::new(heard(shared.agreed()))),
         )
     }
 
-    pub fn subscribe(&self) -> Option<broadcast::Receiver<Agreed>> {
+    pub fn subscribe(&self) -> Option<crate::agreed::Receiver> {
         self.shared.as_ref().map(|shared| shared.agreed())
     }
 
@@ -303,7 +302,13 @@ impl Moves {
     }
 }
 
-pub struct Changes(Option<BroadcastStream<Agreed>>);
+type Heard = (Result<Agreed, RecvError>, crate::agreed::Receiver);
+
+async fn heard(mut receiver: crate::agreed::Receiver) -> Heard {
+    (receiver.recv().await, receiver)
+}
+
+pub struct Changes(Option<ReusableBoxFuture<'static, Heard>>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("this node fell behind by {0} changes; read the state again")]
@@ -313,14 +318,16 @@ impl Stream for Changes {
     type Item = Result<Agreed, Behind>;
 
     fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match &mut self.0 {
-            None => Poll::Pending,
-            Some(stream) => Pin::new(stream).poll_next(context).map(|next| {
-                next.map(|item| {
-                    item.map_err(|BroadcastStreamRecvError::Lagged(missed)| Behind(missed))
-                })
-            }),
-        }
+        let Some(waiting) = &mut self.0 else {
+            return Poll::Pending;
+        };
+        let (next, receiver) = std::task::ready!(waiting.poll(context));
+        waiting.set(heard(receiver));
+        Poll::Ready(match next {
+            Ok(agreed) => Some(Ok(agreed)),
+            Err(RecvError::Lagged(missed)) => Some(Err(Behind(missed))),
+            Err(RecvError::Closed) => None,
+        })
     }
 }
 

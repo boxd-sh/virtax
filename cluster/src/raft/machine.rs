@@ -12,7 +12,7 @@ use openraft::type_config::alias::{
 use openraft::{EntryPayload, RaftLogReader, RaftSnapshotBuilder};
 use prost::Message;
 use rusqlite::{Connection, OptionalExtension, params};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 use tokio_stream::StreamExt;
 
 use super::{Applied, Log, Types, io};
@@ -31,7 +31,7 @@ pub struct Shared {
     /// What holds this node up, when its build cannot apply what the cluster
     /// agreed: it applies nothing from there on.
     held: watch::Sender<Option<String>>,
-    agreed: broadcast::Sender<Agreed>,
+    agreed: crate::agreed::Sender,
     /// Whether the state machine has stopped, its state kept.
     stopped: watch::Sender<bool>,
     /// What each node's newest stamped reports came to, as this node applied
@@ -48,7 +48,7 @@ impl Shared {
                 at: Position(1),
                 state: Arc::new(state.into()),
             }),
-            agreed: broadcast::Sender::new(16),
+            agreed: crate::agreed::Sender::new(),
             stopped: watch::Sender::new(false),
             told: crate::told::Told::default(),
             held: watch::Sender::new(None),
@@ -72,7 +72,7 @@ impl Shared {
         self.current.subscribe()
     }
 
-    pub fn agreed(&self) -> broadcast::Receiver<Agreed> {
+    pub fn agreed(&self) -> crate::agreed::Receiver {
         self.agreed.subscribe()
     }
 
@@ -473,7 +473,6 @@ impl Machine {
             at: Position(kept.applied.as_ref().map_or(0, |id| id.index)),
             state: Arc::new(kept.state.clone()),
         });
-        let (agreed, _) = broadcast::channel(4096);
         let kept_at = log.kept();
         let rules = log.rules();
         rules.store(crate::rules_of(&kept.state), Ordering::Release);
@@ -483,7 +482,7 @@ impl Machine {
             kept,
             shared: Arc::new(Shared {
                 current,
-                agreed,
+                agreed: crate::agreed::Sender::new(),
                 stopped: watch::Sender::new(false),
                 held: watch::Sender::new(held.clone()),
                 told,
@@ -875,7 +874,7 @@ impl RaftStateMachine<Types> for Machine {
         }
         self.hand_over();
         for agreed in agreed {
-            let _ = self.shared.agreed.send(agreed);
+            self.shared.agreed.send(agreed);
         }
         for (responder, applied) in answers {
             responder.send(applied);
@@ -950,6 +949,9 @@ impl Drop for Machine {
         self.shared.stopped.send_replace(true);
     }
 }
+
+#[cfg(test)]
+mod agreed_tests;
 
 #[cfg(test)]
 mod answered_tests;

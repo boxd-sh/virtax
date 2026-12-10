@@ -98,7 +98,7 @@ async fn propose(
 }
 
 async fn heard(
-    heard: &mut tokio::sync::broadcast::Receiver<virtax_cluster::Agreed>,
+    heard: &mut virtax_cluster::agreed::Receiver,
     at: virtax_cluster::Position,
 ) -> virtax_cluster::Agreed {
     tokio::time::timeout(PATIENCE, async {

@@ -9,7 +9,7 @@ use super::*;
 /// it agrees it, until the machine is reported hibernated or the hibernation
 /// is called off.
 async fn agreed_until_settled(
-    agreed: &mut tokio::sync::broadcast::Receiver<virtax_cluster::Agreed>,
+    agreed: &mut virtax_cluster::agreed::Receiver,
     machine: &str,
 ) -> Vec<cluster::reported::Reported> {
     use cluster::reported::Reported as R;

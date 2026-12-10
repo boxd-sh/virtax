@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use tokio::sync::Mutex;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
-use tokio::sync::{Mutex, broadcast};
 use virtax_cluster::Agreed;
 use virtax_cluster::proto as cluster;
 use virtax_program::TraceContext;
@@ -27,7 +27,7 @@ pub struct Triggered {
 pub struct Triggers(Mutex<Heard>);
 
 struct Heard {
-    agreed: broadcast::Receiver<Agreed>,
+    agreed: virtax_cluster::agreed::Receiver,
     latest: u64,
     waited: u64,
     by: BTreeMap<Subject, Triggered>,
@@ -77,7 +77,7 @@ impl Heard {
 }
 
 impl Triggers {
-    pub fn new(agreed: broadcast::Receiver<Agreed>) -> Self {
+    pub fn new(agreed: virtax_cluster::agreed::Receiver) -> Self {
         Self(Mutex::new(Heard {
             agreed,
             latest: 0,
@@ -185,10 +185,11 @@ mod tests {
 
     #[tokio::test]
     async fn work_links_to_the_change_that_triggered_it_once() {
-        let (agreed, heard) = broadcast::channel(16);
+        let agreed = virtax_cluster::agreed::Sender::new();
+        let heard = agreed.subscribe();
         let triggers = Triggers::new(heard);
-        agreed.send(started("m1", 3, traced(1))).unwrap();
-        agreed.send(other(4)).unwrap();
+        agreed.send(started("m1", 3, traced(1)));
+        agreed.send(other(4));
         assert_eq!(
             triggers.take(&of("m1"), 4).await,
             Some(Triggered {
@@ -197,7 +198,7 @@ mod tests {
             })
         );
         assert_eq!(triggers.take(&of("m1"), 4).await, None);
-        agreed.send(other(5)).unwrap();
+        agreed.send(other(5));
         assert_eq!(
             triggers.take(&of("m1"), 5).await,
             None,
@@ -207,9 +208,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_change_newer_than_the_state_acted_on_waits_for_its_work() {
-        let (agreed, heard) = broadcast::channel(16);
+        let agreed = virtax_cluster::agreed::Sender::new();
+        let heard = agreed.subscribe();
         let triggers = Triggers::new(heard);
-        agreed.send(started("m1", 7, traced(2))).unwrap();
+        agreed.send(started("m1", 7, traced(2)));
         assert_eq!(triggers.take(&of("m1"), 6).await, None);
         triggers.keep(6, &|_| false).await;
         assert_eq!(triggers.take(&of("m1"), 7).await.map(|t| t.at), Some(7));
@@ -217,25 +219,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_change_heard_just_after_its_state_still_triggers() {
-        let (agreed, heard) = broadcast::channel(16);
+        let agreed = virtax_cluster::agreed::Sender::new();
+        let heard = agreed.subscribe();
         let triggers = std::sync::Arc::new(Triggers::new(heard));
         let taking = {
             let triggers = std::sync::Arc::clone(&triggers);
             tokio::spawn(async move { triggers.take(&of("m1"), 8).await })
         };
         tokio::time::sleep(Duration::from_millis(5)).await;
-        agreed.send(started("m1", 8, traced(3))).unwrap();
+        agreed.send(started("m1", 8, traced(3)));
         assert_eq!(taking.await.unwrap().map(|t| t.at), Some(8));
     }
 
     #[tokio::test]
     async fn only_what_concerns_this_worker_is_kept() {
-        let (agreed, heard) = broadcast::channel(64);
+        let agreed = virtax_cluster::agreed::Sender::new();
+        let heard = agreed.subscribe();
         let triggers = Triggers::new(heard);
         for n in 0..20 {
-            agreed
-                .send(started(&format!("m{n}"), n + 1, traced(1)))
-                .unwrap();
+            agreed.send(started(&format!("m{n}"), n + 1, traced(1)));
         }
         triggers.keep(20, &|subject| *subject == of("m3")).await;
         assert_eq!(triggers.held().await, 1);
@@ -243,10 +245,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_untraced_change_replaces_an_earlier_traced_one() {
-        let (agreed, heard) = broadcast::channel(16);
+        let agreed = virtax_cluster::agreed::Sender::new();
+        let heard = agreed.subscribe();
         let triggers = Triggers::new(heard);
-        agreed.send(started("m1", 1, traced(1))).unwrap();
-        agreed.send(started("m1", 2, None)).unwrap();
+        agreed.send(started("m1", 1, traced(1)));
+        agreed.send(started("m1", 2, None));
         assert_eq!(
             triggers.take(&of("m1"), 2).await,
             Some(Triggered { at: 2, trace: None })

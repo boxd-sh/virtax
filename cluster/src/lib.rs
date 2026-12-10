@@ -9,6 +9,7 @@ pub fn rules_of(state: &proto::State) -> u32 {
     state.rules.max(1)
 }
 
+pub mod agreed;
 pub mod apply;
 pub mod configuration;
 pub mod heard;
