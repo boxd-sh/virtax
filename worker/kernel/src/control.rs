@@ -426,6 +426,56 @@ impl Control {
         }
     }
 
+    /// Every layer the module has, as it tells them (see [`LayerListed`]);
+    /// None from a module that cannot list them (ABI 1 and 2 answer ENOTTY).
+    /// Each call tells up to 4096 of them under the module's lock; a layer
+    /// made or forgotten between two calls may be missed or told twice.
+    pub fn layers(&self) -> io::Result<Option<Vec<LayerListed>>> {
+        const AT_ONCE: usize = 4096;
+        let mut entries: Vec<abi::LayerListed> =
+            std::iter::repeat_with(|| *abi::LayerListed::zeroed())
+                .take(AT_ONCE)
+                .collect();
+        let mut all = Vec::new();
+        loop {
+            let mut argument = abi::Layers::zeroed();
+            argument.entries = entries.as_mut_ptr().addr() as u64;
+            argument.capacity = AT_ONCE as u64;
+            argument.from = all.len() as u64;
+            // SAFETY: the argument is the struct this ioctl takes and points at entries, which has room for capacity entries; both live through the call.
+            match unsafe { abi::layers(self.0.as_raw_fd(), &mut *argument) } {
+                Err(nix::errno::Errno::ENOTTY) => return Ok(None),
+                answer => answer?,
+            };
+            let count = usize::try_from(argument.count).map_err(|_| io::ErrorKind::InvalidData)?;
+            for entry in entries.iter().take(count.min(AT_ONCE)) {
+                all.push(LayerListed {
+                    name: MemoryLayerName(decoded(&entry.name)),
+                    is: match entry.is {
+                        abi::PROVIDED => Is::Provided,
+                        abi::SHARED => Is::Shared,
+                        abi::OWN => Is::Own,
+                        other => return Err(told_unknown("kind", other)),
+                    },
+                    origin: match entry.origin {
+                        abi::FROM_FILE => Origin::File,
+                        abi::RECEIVED => Origin::Received,
+                        abi::KEPT => Origin::Kept,
+                        other => return Err(told_unknown("origin", other)),
+                    },
+                    whole: entry.whole != 0,
+                    regions_on: entry.under,
+                    size: Bytes(entry.pages * PAGE),
+                    held: Bytes(entry.held * PAGE),
+                    away: Bytes(entry.away * PAGE),
+                });
+            }
+            if count == 0 || all.len() as u64 >= argument.total {
+                return Ok(Some(all));
+            }
+        }
+    }
+
     pub fn receive(
         &self,
         layer: &MemoryLayerName,
@@ -540,6 +590,47 @@ pub struct Held {
     pub room: Bytes,
     pub layers: u64,
     pub regions: u64,
+}
+
+fn told_unknown(what: &str, number: u32) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("the host module tells a layer of an unknown {what} {number}"),
+    )
+}
+
+/// What a layer is: a region's own, written as its machine runs; shared, a
+/// layer that was a region's own and lies under regions now; or provided,
+/// imported or received whole from elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Is {
+    Provided,
+    Shared,
+    Own,
+}
+
+/// Where a layer's pages come from: a file it was imported from, pages
+/// received into it, or pages kept in memory as they were written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    File,
+    Received,
+    Kept,
+}
+
+/// One layer the module has: its name, what it is, where its pages come
+/// from, whether it is whole, how many regions lie on it, its size, and its
+/// pages in memory and put away.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerListed {
+    pub name: MemoryLayerName,
+    pub is: Is,
+    pub origin: Origin,
+    pub whole: bool,
+    pub regions_on: u32,
+    pub size: Bytes,
+    pub held: Bytes,
+    pub away: Bytes,
 }
 
 /// One region the module has: its name, its own layer, the memory it lies

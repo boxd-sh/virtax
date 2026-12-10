@@ -13,7 +13,7 @@
  * makes it one more in all three. The module will not load when abi.zig
  * says another, and programs refuse a module whose number they do not know.
  */
-#define VIRTAX_ABI 2
+#define VIRTAX_ABI 3
 
 struct virtax_open {
 	char layer[VIRTAX_NAME_SIZE];

@@ -150,6 +150,43 @@ fn writtenPages(argument: *abi.Written) c_int {
 /// stays small (about 1.5 MiB): a caller asks again from where it got to.
 const most_listed = 4096;
 
+/// The most layers told in one call, so that the module's buffer for them
+/// stays small (about 400 KiB): a caller asks again from where it got to.
+const most_layers_listed = 4096;
+
+/// Lists the layers from `from` on, at most `capacity` of them, and says how
+/// many there are in all: each one read under the module's lock, so that no
+/// layer is forgotten while it is read, and copied to the caller once that
+/// lock is released, since the copy may fault.
+fn listLayers(argument: *abi.Layers) c_int {
+    const most = @min(argument.capacity, most_layers_listed);
+    const listed: ?[*]abi.LayerListed = if (most == 0) null else kernel.heap.many(abi.LayerListed, most) orelse return -E.NOMEM;
+    defer if (listed) |made| kernel.heap.free(made);
+    var total: u64 = 0;
+    var count: u64 = 0;
+    kernel.lock.hold();
+    var at = Layer.all;
+    while (at) |layer| : (at = layer.next) {
+        defer total += 1;
+        if (total < argument.from or count >= most) continue;
+        const entry = &listed.?[count];
+        @memset(std.mem.asBytes(entry), 0);
+        entry.name = layer.name;
+        entry.is = layer.is;
+        entry.origin = @intFromEnum(layer.origin);
+        entry.whole = @intFromBool(layer.isWhole());
+        entry.under = layer.under;
+        entry.pages = layer.pages;
+        kernel.store.counts(layer.store, &entry.held, &entry.away);
+        count += 1;
+    }
+    kernel.lock.release();
+    if (count != 0 and kernel.heap.copyToUser(argument.entries, listed.?, count * @sizeOf(abi.LayerListed)) != 0) return -E.FAULT;
+    argument.count = count;
+    argument.total = total;
+    return 0;
+}
+
 /// Lists the regions from `from` on, at most `capacity` of them, and says how
 /// many there are in all: each one taken under the module's lock, so that no
 /// region is removed nor frozen while it is read, and copied to the caller
@@ -279,6 +316,7 @@ export fn virtax_control_ioctl(command: u32, argument: [*]u8) callconv(.c) c_int
     if (command == abi.control.written) return writtenPages(@ptrCast(@alignCast(argument)));
     if (command == abi.control.holds) return holdsLayer(@ptrCast(@alignCast(argument)));
     if (command == abi.control.regions) return listRegions(@ptrCast(@alignCast(argument)));
+    if (command == abi.control.layers) return listLayers(@ptrCast(@alignCast(argument)));
     kernel.lock.hold();
     const answer = switch (command) {
         abi.control.import => importLayer(@ptrCast(@alignCast(argument))),

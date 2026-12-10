@@ -5,7 +5,8 @@ const Away = @import("Away.zig");
 
 const Layer = @This();
 
-pub const Origin = enum { file, received, kept };
+/// Where a layer's pages come from; the layers listing tells it by number.
+pub const Origin = enum(u32) { file = 0, received = 1, kept = 2 };
 pub const Error = error{ OutOfMemory, Unreadable };
 
 name: abi.Name,

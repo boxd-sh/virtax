@@ -2,7 +2,7 @@ pub const name_size = 64;
 pub const path_size = 4096;
 pub const most_layers = 64;
 /// The number of this ABI, as abi.h and src/abi.rs say it.
-pub const version: u32 = 2;
+pub const version: u32 = 3;
 
 pub const Name = [name_size]u8;
 pub const Path = [path_size]u8;
@@ -186,6 +186,29 @@ pub const Listed = extern struct {
     mapped: u32,
 };
 
+/// One layer, as the layers listing tells it: its name, what it is (own,
+/// shared or provided) and where its pages come from (a file, received, or
+/// kept in memory), whether it is whole, how many regions lie on it, and its
+/// pages: in all, in memory and put away.
+pub const LayerListed = extern struct {
+    name: Name,
+    is: Is,
+    origin: u32,
+    whole: u32,
+    under: u32,
+    pages: u64,
+    held: u64,
+    away: u64,
+};
+
+pub const Layers = extern struct {
+    entries: u64,
+    capacity: u64,
+    from: u64,
+    count: u64,
+    total: u64,
+};
+
 pub const Regions = extern struct {
     entries: u64,
     capacity: u64,
@@ -241,6 +264,7 @@ pub const control = struct {
     pub const read = readWrite(14, Read);
     pub const write = readWrite(15, Write);
     pub const regions = readWrite(16, Regions);
+    pub const layers = readWrite(17, Layers);
 };
 
 pub const memory = struct {
