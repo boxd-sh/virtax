@@ -936,7 +936,7 @@ async fn exec_passes_bytes_and_exits_as_the_command() {
     let api = serve(4).await;
     let output = vx(
         api,
-        &["machine", "exec", "m-1", "--", "cat", "-n"],
+        &["machine", "exec", "m-1", "--input", "--", "cat", "-n"],
         b"typed",
     )
     .await;
@@ -1588,5 +1588,35 @@ async fn egress_is_said_at_create_for_each_net_and_at_plug() {
     assert_eq!(
         text(&output.stderr),
         "error: give --none or --rule, not both\n"
+    );
+}
+
+#[tokio::test]
+async fn without_input_exec_gives_the_command_none_and_leaves_vx_standard_input_unread() {
+    let api = serve(60).await;
+    let output = vx(
+        api,
+        &["machine", "exec", "m-1", "--", "cat", "-n"],
+        b"typed",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "cat -n:");
+
+    let script =
+        format!("printf 'rest\\n' | {{ '{CLI}' machine exec m-1 -- cat -n; echo '|'; cat; }}");
+    let output = Command::new("sh")
+        .args(["-c", &script])
+        .env("VIRTAX_API", api.to_string())
+        .env("VIRTAX_API_KEY", "secret")
+        .env("HOME", home("loop"))
+        .output()
+        .await
+        .expect("sh to run");
+    assert_eq!(
+        text(&output.stdout),
+        "cat -n:|\nrest\n",
+        "{}",
+        text(&output.stderr)
     );
 }

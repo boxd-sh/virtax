@@ -144,6 +144,11 @@ pub struct Exec {
         help = "give it no terminal; it has one whenever vx's standard input and standard output are both a terminal, unless this is given"
     )]
     pub no_terminal: bool,
+    #[arg(
+        long,
+        help = "without a terminal, send vx's standard input to the command; it gets none unless this is given"
+    )]
+    pub input: bool,
 }
 
 fn typed(typed: api::typed::Typed) -> api::ExecRequest {
@@ -205,8 +210,14 @@ impl Exec {
         let mut resized = listen_for(SignalKind::window_change())?;
         let raw = window.map(|_| Raw::enter()).transpose()?;
         let terminal = raw.is_some();
-        let mut keys = stdin();
-        let mut typing = true;
+        let reads = terminal || self.input;
+        let mut keys = if reads {
+            stdin()
+        } else {
+            let _ = sender.send(typed(api::typed::Typed::End(true))).await;
+            mpsc::channel(1).1
+        };
+        let mut typing = reads;
         loop {
             tokio::select! {
                 key = keys.recv(), if typing => {

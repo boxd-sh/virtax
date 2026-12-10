@@ -100,7 +100,7 @@ $ vx machine fs read mch_4e2d81f6a09c4b37d512 /etc/hostname
 $ vx machine tunnel mch_4e2d81f6a09c4b37d512 5432 --listen 15432
 ```
 
-`exec` runs as root unless you give `--user`, with the machine's variables and secrets and any `--env` you add, in `--cwd` if you give one. It has a terminal when `vx`'s own input and output are a terminal, unless you say `--no-terminal`, and `--timeout` kills it when it has not ended in time. `vx` exits with the command's own exit code. `logs --follow` goes on printing what the command writes.
+`exec` runs as root unless you give `--user`, with the machine's variables and secrets and any `--env` you add, in `--cwd` if you give one. It has a terminal when `vx`'s own input and output are a terminal, unless you say `--no-terminal`, and `--timeout` kills it when it has not ended in time. Without a terminal the command gets no input unless you give `--input`, which sends it `vx`'s standard input, such as `vx machine exec --input mch_4e2d81f6a09c4b37d512 -- psql < dump.sql`; so a loop in a script that reads its own standard input keeps it. `vx` exits with the command's own exit code. `logs --follow` goes on printing what the command writes.
 
 `fs` reads and writes the machine's files as its command sees them: `read` (to standard output, or `--output` a file here), `write` (from a file here or standard input), `stat`, `list`, `mkdir`, `remove`, `rename` and `realpath`.
 

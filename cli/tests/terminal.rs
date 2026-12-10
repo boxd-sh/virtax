@@ -335,7 +335,7 @@ async fn exec_without_a_terminal_leaves_the_terminal_alone() {
     let (api, seen) = serve(4).await;
     let mut terminal = Terminal::open(
         api,
-        &["machine", "exec", "m-1", "--no-terminal", "sh"],
+        &["machine", "exec", "m-1", "--no-terminal", "--input", "sh"],
         100,
         30,
     );
