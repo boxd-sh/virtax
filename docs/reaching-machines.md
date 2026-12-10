@@ -59,7 +59,7 @@ Shells with a terminal, commands, `scp`, `sftp` and port forwarding all work. `v
 A host makes a port of a machine reachable by a name in DNS, on ports 80 and 443 of the addresses for hosts:
 
 ```text
-$ vx host create www.example.com mch_4e2d81f6a09c4b37d512:8080
+$ vx host create www.example.com --to mch_4e2d81f6a09c4b37d512:8080
             ID: hst_51f9d3a0c82e4b67a4d3
       Hostname: www.example.com
           Mode: http
@@ -76,7 +76,7 @@ $ vx host wait hst_51f9d3a0c82e4b67a4d3
 
 A host has one of three modes. With `http`, the default, the ingress node ends TLS with the host's certificate, sends callers on port 80 over to HTTPS, and passes each request to the machine with the caller's address in `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`. With `tls`, it ends TLS and passes what is inside on as plain TCP. With `pass`, it reads the name the caller asks for and passes the whole connection on, and the machine ends TLS itself. With `--proxy-protocol`, each connection to the machine starts with the PROXY protocol's header, which carries the caller's address in any mode; `vx host proxy-protocol HOST on` or `off` changes it later.
 
-A name can be a wildcard one level deep, such as `*.preview.example.com`. Two hosts never have the same name. A host reaches its machine on the machine's first net. `vx host route` sends it to another machine or port, or nowhere when you give none, and `vx host allow` changes which callers it lets in. When the machine is not running, an `http` host answers 502, and the other modes close the connection. A host made without a machine's port points nowhere, and so does one whose machine is removed: `vx host get` says `nowhere` on its `To` line, and it answers as for a machine that is not running until it is routed again.
+A name can be a wildcard one level deep, such as `*.preview.example.com`. Two hosts never have the same name. A host reaches its machine on the machine's first net. `vx host route` sends it to another machine or port with `--to`, or nowhere without it, and `vx host allow` changes which callers it lets in, with `--from` once for each block of addresses, or everyone without it. `vx port route --to` and `vx port allow --from` do the same for a port. When the machine is not running, an `http` host answers 502, and the other modes close the connection. A host made without `--to` points nowhere, and so does one whose machine is removed: `vx host get` says `nowhere` on its `To` line, and it answers as for a machine that is not running until it is routed again.
 
 A host made with `--wakes` wakes its machine when it is hibernated: a connection that arrives for it is held while the cluster wakes the machine, for ten seconds at most, and then passed on.
 

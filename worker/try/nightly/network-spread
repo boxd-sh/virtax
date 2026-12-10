@@ -148,7 +148,7 @@ class Spread:
             hostname, cert = network.certificate(self.stage)
             self.certificate = cert
             if cert:
-                host = self.made_json("host", "host", "create", hostname, f"{a}:8080", "--name", "nspread-host",
+                host = self.made_json("host", "host", "create", hostname, "--to", f"{a}:8080", "--name", "nspread-host",
                                       "--certificate", cert)
                 self.host_id = host["id"]
                 self.stage.vx("host", "wait", host["id"], timeout=300, as_json=False)
@@ -254,7 +254,7 @@ class Spread:
             self.stage.remove("host", self.host_id)
             time.sleep(wait)
             began = time.monotonic()
-            host = self.made_json("host", "host", "create", self.hostname, f"{a}:8080", "--name", "nspread-host",
+            host = self.made_json("host", "host", "create", self.hostname, "--to", f"{a}:8080", "--name", "nspread-host",
                                   "--certificate", self.certificate)
             created = time.monotonic()
             self.host_id = host["id"]

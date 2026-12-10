@@ -247,8 +247,9 @@ pub struct Allow {
     #[arg(help = "the port", add = completion::thing(Thing::Port))]
     id: String,
     #[arg(
+        long,
         value_parser = words::block,
-        help = "each block of addresses let in; with none, everyone"
+        help = "let in only callers from these addresses; give it once for each block; everyone, unless given"
     )]
     from: Vec<String>,
 }

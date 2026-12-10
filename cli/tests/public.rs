@@ -169,6 +169,22 @@ impl port::port_server::Port for Fake {
         port.to = request.into_inner().to;
         Ok(Response::new(port))
     }
+
+    async fn allow(
+        &self,
+        request: Request<port::AllowRequest>,
+    ) -> Result<Response<cluster::PublicPort>, Status> {
+        let request = request.into_inner();
+        heard(
+            &self.heard,
+            format!(
+                "port.allow {} from={:?}",
+                request.port,
+                request.from.map(|from| from.blocks).unwrap_or_default()
+            ),
+        );
+        Ok(Response::new(public_port()))
+    }
 }
 
 #[tonic::async_trait]
@@ -201,6 +217,44 @@ impl host::host_server::Host for Fake {
             format!(
                 "host.create {} mode={:?} proxy={:?} choice={:?}",
                 request.hostname, request.mode, request.proxy_protocol, request.certificate
+            ),
+        );
+        if let Some(to) = request.to {
+            heard(
+                &self.heard,
+                format!("host.create to={}:{}", to.machine, to.port),
+            );
+        }
+        Ok(Response::new(a_host()))
+    }
+
+    async fn point(
+        &self,
+        request: Request<host::PointRequest>,
+    ) -> Result<Response<cluster::Host>, Status> {
+        let request = request.into_inner();
+        heard(
+            &self.heard,
+            format!(
+                "host.point {} to={:?}",
+                request.host,
+                request.to.map(|to| format!("{}:{}", to.machine, to.port))
+            ),
+        );
+        Ok(Response::new(a_host()))
+    }
+
+    async fn allow(
+        &self,
+        request: Request<host::AllowRequest>,
+    ) -> Result<Response<cluster::Host>, Status> {
+        let request = request.into_inner();
+        heard(
+            &self.heard,
+            format!(
+                "host.allow {} from={:?}",
+                request.host,
+                request.from.map(|from| from.blocks).unwrap_or_default()
             ),
         );
         Ok(Response::new(a_host()))
@@ -540,6 +594,7 @@ async fn what_the_spec_refuses_is_refused_before_anything_is_called() {
                 "host",
                 "create",
                 "a.example.com",
+                "--to",
                 "m-1:80",
                 "--certificate",
                 "c",
@@ -657,6 +712,66 @@ async fn a_port_is_shown_as_an_item_and_listed_as_a_table() {
 }
 
 #[tokio::test]
+async fn routes_and_allows_take_to_and_from_as_flags_and_no_longer_as_arguments() {
+    let api = serve().await;
+    for words in [
+        vec!["host", "create", "app.example.com", "--to", "m-1:80"],
+        vec!["host", "route", "h-1", "--to", "m-1:80"],
+        vec!["host", "route", "h-1"],
+        vec![
+            "host",
+            "allow",
+            "h-1",
+            "--from",
+            "192.0.2.0/24",
+            "--from",
+            "198.51.100.7",
+        ],
+        vec!["port", "allow", "p-1", "--from", "192.0.2.0/24"],
+    ] {
+        let out = vx(&api, &words).await;
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{words:?}: {}",
+            text(&out.stderr)
+        );
+    }
+    let heard = api.heard();
+    for said in [
+        "host.create to=m-1:80",
+        "host.point h-1 to=Some(\"m-1:80\")",
+        "host.point h-1 to=None",
+        "host.allow h-1 from=[\"192.0.2.0/24\", \"198.51.100.7\"]",
+        "port.allow p-1 from=[\"192.0.2.0/24\"]",
+    ] {
+        assert!(
+            heard.iter().any(|one| one == said),
+            "{said} not in {heard:?}"
+        );
+    }
+    for words in [
+        vec!["host", "create", "app.example.com", "m-1:80"],
+        vec!["host", "route", "h-1", "m-1:80"],
+        vec!["host", "allow", "h-1", "192.0.2.0/24"],
+        vec!["port", "allow", "p-1", "192.0.2.0/24"],
+    ] {
+        let out = alone(&words).await;
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{words:?}: {}",
+            text(&out.stderr)
+        );
+        assert!(
+            text(&out.stderr).contains("unexpected argument"),
+            "{words:?}: {}",
+            text(&out.stderr)
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_host_is_waited_for_and_its_failures_keep_their_fields() {
     let api = serve().await;
     let out = vx(&api, &["host", "wait", "h-1"]).await;
@@ -672,6 +787,7 @@ async fn a_host_is_waited_for_and_its_failures_keep_their_fields() {
             "host",
             "create",
             "app.example.com",
+            "--to",
             "m-7f3a:8080",
             "--mode",
             "tls",
@@ -688,7 +804,8 @@ async fn a_host_is_waited_for_and_its_failures_keep_their_fields() {
         api.heard(),
         vec![
             "host.create app.example.com mode=Some(1) proxy=Some(true) choice=Some(CertificateChoice { choice: Some(Issuer(\"le\")) })"
-                .to_owned()
+                .to_owned(),
+            "host.create to=m-7f3a:8080".to_owned()
         ]
     );
 }

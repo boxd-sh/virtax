@@ -641,7 +641,7 @@ class Inside:
         ok, said, _ = stage.vx("certificate", "wait", cert, timeout=180, as_json=False)
         if not ok:
             raise nightly.Failed(f"the inside host's certificate ({INSIDE_ISSUER}) is not issued: {said}")
-        self.make("host", "host", "create", self.hostname, f"{self.server}:8081", "--certificate", cert, "--name",
+        self.make("host", "host", "create", self.hostname, "--to", f"{self.server}:8081", "--certificate", cert, "--name",
                   "nightly-inside")
         ok, out, _ = stage.inside(self.client, f"for i in $(seq 60); do [ \"$({self.curl(5)} -w '%{{http_code}}' "
                                                f"https://{self.hostname}/bytes/1)\" = 200 ] && exit 0; sleep 1; done; "

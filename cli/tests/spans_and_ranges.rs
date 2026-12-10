@@ -220,13 +220,24 @@ async fn a_host_that_wakes_its_machine_says_so() {
     let fake = serve().await;
     let output = vx(
         &fake,
-        &["host", "create", "www.example.org", "mch_1:80", "--wakes"],
+        &[
+            "host",
+            "create",
+            "www.example.org",
+            "--to",
+            "mch_1:80",
+            "--wakes",
+        ],
     )
     .await;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     let shown = text(&output.stdout);
     assert!(shown.contains("Wakes: yes"), "{shown}");
-    let output = vx(&fake, &["host", "create", "api.example.org", "mch_1:80"]).await;
+    let output = vx(
+        &fake,
+        &["host", "create", "api.example.org", "--to", "mch_1:80"],
+    )
+    .await;
     assert!(
         text(&output.stdout).contains("Wakes: no"),
         "{}",

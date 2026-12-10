@@ -445,7 +445,7 @@ fn a_port_of_a_machine_completes_the_machine() {
         values(offered(
             Shell::Zsh,
             &api,
-            &["host", "create", "app.example.com", "m-"]
+            &["host", "create", "app.example.com", "--to", "m-"]
         )),
         ["m-5e21\\::web, oci, running"]
     );

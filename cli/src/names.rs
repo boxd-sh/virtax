@@ -132,9 +132,10 @@ pub struct Create {
     )]
     hostname: String,
     #[arg(
+        long,
         value_parser = words::host_target,
         add = completion::host_target(),
-        help = "the machine's port it reaches, MACHINE:PORT; nowhere, when left out"
+        help = "the machine's port it reaches, MACHINE:PORT; nowhere, unless given"
     )]
     to: Option<HostTarget>,
     #[command(flatten)]
@@ -264,9 +265,10 @@ pub struct Route {
     #[arg(help = "the host", add = completion::thing(Thing::Host))]
     id: String,
     #[arg(
+        long,
         value_parser = words::host_target,
         add = completion::host_target(),
-        help = "the machine's port it reaches from now on, MACHINE:PORT; nowhere, when left out"
+        help = "the machine's port it reaches from now on, MACHINE:PORT; nowhere, unless given"
     )]
     to: Option<HostTarget>,
 }
@@ -315,8 +317,9 @@ pub struct Allow {
     #[arg(help = "the host", add = completion::thing(Thing::Host))]
     id: String,
     #[arg(
+        long,
         value_parser = words::block,
-        help = "each block of addresses let in; with none, everyone"
+        help = "let in only callers from these addresses; give it once for each block; everyone, unless given"
     )]
     from: Vec<String>,
 }

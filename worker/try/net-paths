@@ -671,17 +671,28 @@ for home in "${homes[@]}"; do
     # host
     notes=$state/$p-host.notes
     start=$(began_at)
-    host_id=""
+    host_id="" refused=""
     host_made=$(date +%s.%N)
     if [ -n "${NET_HOST_ID:-}" ]; then
         NET_HOST=$(json host get "$NET_HOST_ID" | jq -r '.hostname // empty')
-        "$vx" host route "$NET_HOST_ID" "$(id_of "$p-a"):8080" >/dev/null 2>&1 && host_id=$NET_HOST_ID
+        if said=$("$vx" host route "$NET_HOST_ID" --to "$(id_of "$p-a"):8080" 2>&1); then
+            host_id=$NET_HOST_ID
+        else
+            refused="vx host route $NET_HOST_ID refused: $(tr '\n' ' ' <<<"$said")"
+        fi
         echo "$NET_HOST_ID" >"$state/routed-host"
     elif [ -n "${NET_HOST:-}" ] && [ -n "${NET_HOST_CERTIFICATE:-}" ]; then
-        host_id=$(json host create "$NET_HOST" "$(id_of "$p-a"):8080" --name "$p-host" --label "$label" --certificate "$NET_HOST_CERTIFICATE" | jq -r '.id // empty')
-        [ -n "$host_id" ] && made host "$host_id"
+        if said=$(json host create "$NET_HOST" --to "$(id_of "$p-a"):8080" --name "$p-host" --label "$label" --certificate "$NET_HOST_CERTIFICATE" 2>"$state/host-create.errors"); then
+            host_id=$(jq -r '.id // empty' <<<"$said")
+            [ -n "$host_id" ] && made host "$host_id"
+        else
+            refused="vx host create $NET_HOST refused: $(tr '\n' ' ' <"$state/host-create.errors")"
+        fi
     fi
-    if [ -n "${NET_HOST_ID:-}" ] || [ -n "${NET_HOST_CERTIFICATE:-}" ]; then
+    if [ -n "$refused" ]; then
+        say "$refused"
+        echo "fail $refused" >>"$notes"
+    elif [ -n "${NET_HOST_ID:-}" ] || [ -n "${NET_HOST_CERTIFICATE:-}" ]; then
         if [ -n "$host_id" ] && [ -n "${NET_HOST:-}" ]; then
             "$vx" host wait "$host_id" >/dev/null 2>&1
             # A new host's name may not resolve for its first seconds (a resolver keeps a "no such name" it was
