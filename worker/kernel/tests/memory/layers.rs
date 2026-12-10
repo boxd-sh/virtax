@@ -1,6 +1,6 @@
 use virtax_host_module::{
-    Control, CreateFailure, ExportFailure, FreezeFailure, LayerExists, Memory, NoSuchLayer,
-    NoSuchRegion, PAGE, RegionName, Under,
+    Control, CreateFailure, ExportFailure, FreezeFailure, Is, LayerExists, LayerListed, Memory,
+    MemoryLayerName, NoSuchLayer, NoSuchRegion, Origin, PAGE, RegionName, Under,
 };
 use virtax_machine::{Bytes, HostFile};
 
@@ -351,4 +351,84 @@ fn chains_three_and_four_deep_read_through_every_layer() {
     );
     forgotten(&control, [&e, &c, &b, &a]);
     base.forgotten(&control);
+}
+
+/// The module lists its layers by name with what each is and holds: a base
+/// imported from a file (provided), a region's frozen layer (shared) and its
+/// own, each with the regions on it and its pages in memory or put away; a
+/// layer forgotten is listed no more.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn the_module_lists_its_layers_by_name_with_what_each_holds() {
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let base = Base::imported(&control, "listed", 16);
+    let (region, mapping) = mapped(
+        &control,
+        16,
+        std::slice::from_ref(&base.layer),
+        &format!("listed-{run}"),
+    );
+    for index in [1, 2, 3] {
+        mapping.write(index, 7);
+    }
+    let region = freeze(&control, &region);
+    let shared = frozen_layer(&region);
+    mapping.write(5, 9);
+    let listed = control
+        .layers()
+        .unwrap()
+        .expect("this module lists its layers");
+    let find = |name: &MemoryLayerName| -> LayerListed {
+        listed
+            .iter()
+            .find(|layer| layer.name == *name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name} is listed"))
+    };
+    let pages_of = |layer: &LayerListed| (layer.held.0 + layer.away.0) / PAGE;
+    let listed_base = find(&base.layer);
+    assert_eq!(
+        (
+            listed_base.is,
+            listed_base.origin,
+            listed_base.regions_on,
+            listed_base.size.0
+        ),
+        (Is::Provided, Origin::File, 1, 16 * PAGE),
+        "the base: provided, from its file, under the one region"
+    );
+    let listed_shared = find(&shared);
+    assert_eq!(
+        (
+            listed_shared.is,
+            listed_shared.origin,
+            listed_shared.regions_on,
+            pages_of(&listed_shared)
+        ),
+        (Is::Shared, Origin::Kept, 1, 3),
+        "the frozen layer: shared, its three pages written before the freeze"
+    );
+    let listed_own = find(&region.chain.own);
+    assert_eq!(
+        (listed_own.is, listed_own.regions_on, pages_of(&listed_own)),
+        (Is::Own, 1, 1),
+        "the region's own: the one page written since"
+    );
+    println!(
+        "virtax-try: the module lists {} layers; this test's: {listed_base:?}, {listed_shared:?}, {listed_own:?}",
+        listed.len()
+    );
+    let own_layer = region.chain.own.clone();
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, [&shared]);
+    let base_layer = base.layer.clone();
+    base.forgotten(&control);
+    let after = control.layers().unwrap().unwrap();
+    for gone in [&base_layer, &shared, &own_layer] {
+        assert!(
+            after.iter().all(|layer| layer.name != *gone),
+            "{gone} is listed no more"
+        );
+    }
 }
