@@ -49,6 +49,14 @@ impl Api {
     }
 
     pub async fn propose<A: Message + Default>(&self, change: change::Change) -> Result<A, Status> {
+        self.propose_at(change).await.map(|(_, answer)| answer)
+    }
+
+    /// As [`Api::propose`], with where the change was agreed.
+    pub async fn propose_at<A: Message + Default>(
+        &self,
+        change: change::Change,
+    ) -> Result<(virtax_cluster::Position, A), Status> {
         let (at, outcome) = self
             .cluster
             .proposer()
@@ -65,6 +73,7 @@ impl Api {
         match outcome {
             Some(Outcome::Done(answer)) => answer
                 .decode::<A>()
+                .map(|answer| (at, answer))
                 .map_err(|error| Status::internal(error.to_string())),
             Some(Outcome::Refused(refusal)) => Err(failure::of_refusal(refusal)),
             None => Err(Status::internal("the change was agreed without an answer")),

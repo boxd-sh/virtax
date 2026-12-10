@@ -278,6 +278,13 @@ impl Repository {
         )
     }
 
+    /// How many snapshots this node has installed since it started: a change
+    /// of it between two reads means the state was replaced whole between
+    /// them, and the changes it covers were never announced to subscribers.
+    pub fn snapshots_installed(&self) -> u64 {
+        self.shared.as_ref().map_or(0, |shared| shared.installed())
+    }
+
     pub fn subscribe(&self) -> Option<crate::agreed::Receiver> {
         self.shared.as_ref().map(|shared| shared.agreed())
     }

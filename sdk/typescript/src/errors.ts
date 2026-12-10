@@ -69,6 +69,7 @@ export type Failure = { readonly message: string } & (
   | { class: "forbidden"; code: "needs-person" }
   | { class: "unavailable"; code: "no-leader" }
   | { class: "unavailable"; code: "not-settled"; machine: MachineId; on: NodeName }
+  | { class: "unavailable"; code: "disks-not-said"; machine: MachineId }
   | { class: "unavailable"; code: "no-provider" }
   | { class: "unavailable"; code: "api-unreachable" | "connection-lost" | "certificate-refused" | "timed-out" | "outcome-unknown" | "cancelled" | "closed" }
   | { class: FailureClass; code: string; proposed: true }

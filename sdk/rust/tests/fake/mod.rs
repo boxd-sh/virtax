@@ -466,14 +466,27 @@ impl m::machine_server::Machine for Fake {
     ) -> Result<Response<m::RemoveAnswer>, Status> {
         self.state.asked("Machine.Remove", request.get_ref())?;
         let id = request.into_inner().machine;
-        lock(&self.state.machines)
+        let removed = lock(&self.state.machines)
             .remove(&id)
             .ok_or_else(|| not_found(&id))?;
+        let mut blocks: Vec<(bool, String)> = removed
+            .shape
+            .iter()
+            .flat_map(|shape| &shape.devices)
+            .filter_map(|device| match &device.kind {
+                Some(model::device::Kind::Block(block)) => {
+                    Some((block.name != "boot", block.disk.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        blocks.sort_by_key(|(after_boot, _)| *after_boot);
+        let left: Vec<String> = blocks.into_iter().map(|(_, disk)| disk).collect();
         self.state
             .emit(c::event::What::MachineRemoved(c::MachineRemoved {
                 machine: id.clone(),
             }));
-        Ok(Response::new(m::RemoveAnswer { removed: id }))
+        Ok(Response::new(m::RemoveAnswer { removed: id, left }))
     }
 
     async fn start(

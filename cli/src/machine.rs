@@ -33,8 +33,10 @@ pub enum Machine {
     List(List),
     #[command(about = "Change a machine's name, labels or tags")]
     Update(Update),
-    #[command(about = "Remove a stopped or hibernated machine; its disks stay")]
-    Remove(Id),
+    #[command(
+        about = "Remove a stopped or hibernated machine; its disks stay unless --disks says otherwise"
+    )]
+    Remove(Remove),
     #[command(about = "Start a stopped machine")]
     Start(Lifecycled),
     #[command(about = "Stop a machine: it loses its memory and keeps its disks")]
@@ -106,7 +108,7 @@ impl Machine {
             Self::Get(id) => get(id, cx).await,
             Self::List(command) => command.run(cx).await,
             Self::Update(command) => command.run(cx).await,
-            Self::Remove(id) => remove(id, cx).await,
+            Self::Remove(command) => remove(command, cx).await,
             Self::Start(id) => lifecycle(Lifecycle::Start, id, cx).await,
             Self::Stop(command) => command.run(cx).await,
             Self::Pause(id) => lifecycle(Lifecycle::Pause, id, cx).await,
@@ -650,12 +652,57 @@ impl Update {
     }
 }
 
-async fn remove(id: Id, cx: &mut Cx) -> Ran {
-    let removed = cx.client().await?.machine(id.machine).remove().await?;
-    let view = View::Text(format!("Removed the machine {removed}."));
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum DisksToo {
+    #[value(help = "its boot disk")]
+    Boot,
+    #[value(help = "every disk it has")]
+    All,
+}
+
+#[derive(Args)]
+pub struct Remove {
+    #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
+    pub machine: String,
+    #[arg(
+        long,
+        value_enum,
+        help = "remove its disks too: boot for its boot disk, all for every disk it has; none, unless given"
+    )]
+    pub disks: Option<DisksToo>,
+}
+
+async fn remove(command: Remove, cx: &mut Cx) -> Ran {
+    let remove = cx.client().await?.machine(command.machine).remove();
+    let removed = match command.disks {
+        None => remove.await?,
+        Some(DisksToo::Boot) => remove.disks(virtax::RemoveDisks::Boot).await?,
+        Some(DisksToo::All) => remove.disks(virtax::RemoveDisks::All).await?,
+    };
+    let joined = |disks: &[virtax::DiskId]| {
+        disks
+            .iter()
+            .map(virtax::DiskId::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut lines = vec![format!("Removed the machine {}.", removed.removed)];
+    if !removed.disks.is_empty() {
+        lines.push(format!("Removed its disks {}.", joined(&removed.disks)));
+    }
+    if !removed.left.is_empty() {
+        lines.push(format!("Its disks stay: {}.", joined(&removed.left)));
+    }
+    let as_strs = |disks: &[virtax::DiskId]| -> Vec<String> {
+        disks.iter().map(|disk| disk.as_str().to_owned()).collect()
+    };
     cx.out.answer(
-        Json::from(serde_json::json!({ "removed": removed.as_str() })),
-        view,
+        Json::from(serde_json::json!({
+            "removed": removed.removed.as_str(),
+            "disks": as_strs(&removed.disks),
+            "left": as_strs(&removed.left),
+        })),
+        View::Text(lines.join("\n")),
     );
     Ok(0)
 }

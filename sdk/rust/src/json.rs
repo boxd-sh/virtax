@@ -385,9 +385,9 @@ impl Serialize for Error {
             }
             Self::Unavailable(Unavailable::OutcomeUnknown { why }) => out.field("why", why)?,
             Self::Unavailable(Unavailable::NotBuilt { what }) => out.field("what", what)?,
-            Self::Unavailable(Unavailable::Unreachable { machine }) => {
-                out.field("machine", machine)?
-            }
+            Self::Unavailable(
+                Unavailable::Unreachable { machine } | Unavailable::DisksNotSaid { machine },
+            ) => out.field("machine", machine)?,
             Self::Unavailable(Unavailable::NotSettled { machine, on }) => {
                 out.field("machine", machine)?;
                 out.field("on", on)?

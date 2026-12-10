@@ -53,7 +53,8 @@ pub use machine::{
 };
 pub use machines::{
     AddBlock, AddNet, Back, Capture, CreateEfi, CreateFromPoint, CreateOci, Lifecycle,
-    ListMachines, MachineHandle, Machines, Move, Resize, Stop, UpdateMachine,
+    ListMachines, MachineHandle, Machines, Move, RemoveDisks, RemoveMachine, Removed, Resize, Stop,
+    UpdateMachine,
 };
 pub use network::{CreateNetwork, ListNetworks, Network, NetworkHandle, Networks, UpdateNetwork};
 pub use point::{

@@ -517,12 +517,15 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
             }),
         )
         .await;
-        machines
+        let removed = machines
             .remove(machine::RemoveRequest {
                 machine: placed.id.clone(),
             })
             .await
-            .unwrap();
+            .unwrap()
+            .into_inner();
+        assert_eq!(removed.removed, placed.id);
+        assert_eq!(removed.left, std::slice::from_ref(&made.id), "the disks it leaves, boot first");
 
         let mut seen = Vec::new();
         let mut first = None;

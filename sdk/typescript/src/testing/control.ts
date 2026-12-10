@@ -659,9 +659,11 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Machine.Remove": ({ request }) => {
       const m = machine(request["machine"]);
       running(m, "PHASE_STOPPED", "PHASE_HIBERNATED");
+      const blocks = (m["shape"]["devices"] as W[]).filter((device) => device["block"]).map((device) => device["block"]);
+      const left = [...blocks.filter((block) => block["name"] === "boot"), ...blocks.filter((block) => block["name"] !== "boot")].map((block) => block["disk"]);
       state.machines.delete(m["id"]);
       happen({ machine_removed: { machine: m["id"] } });
-      return { removed: m["id"] };
+      return { removed: m["id"], left };
     },
     "Machine.Start": ({ request }) => {
       const m = machine(request["machine"]);

@@ -233,7 +233,16 @@ export interface Machines {
   watch(machine: Ref<Machine>, options?: Cancel): AsyncIterable<Machine>;
   net(machine: Ref<Machine>, name: string): Promise<NetState>;
   block(machine: Ref<Machine>, name: string): Promise<BlockState>;
-  remove(machine: Ref<Machine>): Promise<void>;
+  /** Removes a stopped or a hibernated machine with the one call `remove`, and answers the disks it leaves, its boot disk first: they stay, as things of their own. */
+  remove(machine: Ref<Machine>): Promise<{ removed: MachineId; left: DiskId[] }>;
+  /**
+   * Removes the machine, then its boot disk alone (`"boot"`) or every disk it leaves (`"all"`), one `disk.remove`
+   * after another, and answers the disks removed and those still left. The first disk that cannot be removed ends it
+   * with that disk's failure; the machine and the disks before that one are removed by then. An answer that names no
+   * disk at all, as a control node of a build before it named them gives, or one that could not tell which disks the
+   * machine had at that change, ends it with `disks-not-said`: no disk is removed, and the machine is.
+   */
+  remove(machine: Ref<Machine>, options: { disks: "boot" | "all" }): Promise<{ removed: MachineId; disks: DiskId[]; left: DiskId[] }>;
 
   /** These change what is wanted of the machine and answer with it at once, before the machine is in that phase. With `{ wait: true }` they answer once it is there ({@link Waiting}). */
   start(machine: Ref<Machine>): Promise<Wanted>;

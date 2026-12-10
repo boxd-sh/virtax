@@ -95,6 +95,133 @@ impl Api {
     }
 }
 
+/// How long the agreement of a removal may take to reach this node's changes
+/// before the disks it leaves are not told.
+const SEEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A removal watched from before it is proposed, so that the disks it leaves
+/// are named as the machine had them at the change that removed it, whatever
+/// was agreed between this node's read and that change.
+struct Watching {
+    changes: Option<virtax_cluster::agreed::Receiver>,
+    installed: u64,
+    from: virtax_cluster::Position,
+    before: std::sync::Arc<virtax_cluster::state::State>,
+}
+
+impl Watching {
+    fn start(repository: &virtax_cluster::Repository) -> Self {
+        let changes = repository.subscribe();
+        let installed = repository.snapshots_installed();
+        let (from, before) = repository.agreed();
+        Self {
+            changes,
+            installed,
+            from,
+            before,
+        }
+    }
+
+    /// The disks the machine had at `at`, the change that removed it; none
+    /// when that cannot be told exactly, said in the log.
+    async fn left(
+        mut self,
+        repository: &virtax_cluster::Repository,
+        machine: &str,
+        at: virtax_cluster::Position,
+    ) -> Vec<String> {
+        match self.between(repository, at).await {
+            Ok(between) => left_of(&self.before, &between, machine),
+            Err(why) => {
+                tracing::warn!(
+                    machine,
+                    why,
+                    "the disks a removed machine leaves cannot be told exactly, so none are named"
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// Every change agreed after the read and before `at`, in order.
+    async fn between(
+        &mut self,
+        repository: &virtax_cluster::Repository,
+        at: virtax_cluster::Position,
+    ) -> Result<Vec<virtax_cluster::Agreed>, &'static str> {
+        use tokio::sync::broadcast::error::RecvError;
+        let Some(changes) = self.changes.as_mut() else {
+            return Err("this node keeps no copy of the state");
+        };
+        let mut between = Vec::new();
+        loop {
+            let Ok(next) = tokio::time::timeout(SEEN_WITHIN, changes.recv()).await else {
+                return Err(if repository.snapshots_installed() == self.installed {
+                    "the removal was not seen among this node's changes in time"
+                } else {
+                    "a snapshot replaced this node's state meanwhile"
+                });
+            };
+            let agreed = match next {
+                Ok(agreed) => agreed,
+                Err(RecvError::Lagged(_)) => return Err("this node fell behind its changes"),
+                Err(RecvError::Closed) => return Err("this node's changes ended"),
+            };
+            if agreed.at.0 >= at.0 {
+                break;
+            }
+            if agreed.at.0 > self.from.0 {
+                between.push(agreed);
+            }
+        }
+        if repository.snapshots_installed() != self.installed {
+            return Err("a snapshot replaced this node's state meanwhile");
+        }
+        Ok(between)
+    }
+}
+
+/// The disks `machine` has as blocks once `between` is applied to `before`,
+/// its boot disk first. Only a plug or an unplug of the machine itself
+/// changes its blocks, so `before` is read as it is unless one is among them;
+/// then every change is applied again, in order, as every node applied it.
+fn left_of(
+    before: &virtax_cluster::state::State,
+    between: &[virtax_cluster::Agreed],
+    machine: &str,
+) -> Vec<String> {
+    let alters = between.iter().any(|agreed| match &agreed.change.change {
+        Some(Change::PlugDevice(plug)) => plug.machine == machine,
+        Some(Change::UnplugDevice(unplug)) => unplug.machine == machine,
+        _ => false,
+    });
+    if !alters {
+        return disks_of(before, machine);
+    }
+    let mut state = before.clone();
+    for agreed in between {
+        let _ = virtax_cluster::apply::apply_to(&mut state, agreed.change.clone());
+    }
+    disks_of(&state, machine)
+}
+
+/// The disks a machine has as blocks in `state`, its boot disk first.
+fn disks_of(state: &virtax_cluster::state::State, machine: &str) -> Vec<String> {
+    let mut blocks: Vec<(bool, String)> = state
+        .machines
+        .iter()
+        .find(|placed| placed.id == machine)
+        .into_iter()
+        .flat_map(|placed| placed.shape.iter().flat_map(|shape| &shape.devices))
+        .filter_map(|device| match &device.kind {
+            Some(device::Kind::Block(block)) => Some((block.name != "boot", block.disk.clone())),
+            _ => None,
+        })
+        .collect();
+    blocks.sort_by_key(|(after_boot, _)| *after_boot);
+    blocks.into_iter().map(|(_, disk)| disk).collect()
+}
+
 type Typed = Pin<Box<dyn Stream<Item = Result<Chunk, Status>> + Send>>;
 
 #[tonic::async_trait]
@@ -164,15 +291,18 @@ impl Service for Api {
         request: Request<RemoveRequest>,
     ) -> Result<Response<RemoveAnswer>, Status> {
         let request = request.into_inner();
-        self.propose::<Removed>(Change::RemoveMachine(RemoveMachine {
-            machine: request.machine,
+        let repository = self.cluster.repository();
+        let watching = Watching::start(repository);
+        let (at, removed) = self
+            .propose_at::<Removed>(Change::RemoveMachine(RemoveMachine {
+                machine: request.machine.clone(),
+            }))
+            .await?;
+        let left = watching.left(repository, &request.machine, at).await;
+        Ok(Response::new(RemoveAnswer {
+            removed: removed.removed,
+            left,
         }))
-        .await
-        .map(|removed| {
-            Response::new(RemoveAnswer {
-                removed: removed.removed,
-            })
-        })
     }
 
     async fn start(&self, request: Request<StartRequest>) -> Result<Response<Wanted>, Status> {
@@ -493,3 +623,6 @@ pub(crate) fn judged(heard: crate::reach::Heard, silent: bool) -> Back {
 
 #[cfg(test)]
 mod back_tests;
+
+#[cfg(test)]
+mod left_tests;

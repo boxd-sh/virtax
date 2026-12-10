@@ -13,6 +13,7 @@ use tonic::codegen::BoxStream;
 use tonic::{Code, Request, Response, Status, Streaming, async_trait};
 use virtax_cluster::proto::{Placed, Wanted};
 use virtax_control_api::cluster as c;
+use virtax_control_api::disk as d;
 use virtax_control_api::fs as f;
 use virtax_control_api::inside as i;
 use virtax_control_api::machine as m;
@@ -339,6 +340,23 @@ impl c::cluster_server::Cluster for Fake {
 
 #[async_trait]
 impl m::machine_server::Machine for Fake {
+    async fn remove(
+        &self,
+        request: Request<m::RemoveRequest>,
+    ) -> Result<Response<m::RemoveAnswer>, Status> {
+        let request = request.into_inner();
+        note(&ORDER, format!("remove {}", request.machine));
+        let left = if request.machine == "m-old" {
+            Vec::new()
+        } else {
+            vec!["d-1".to_owned(), "d-2".to_owned()]
+        };
+        Ok(Response::new(m::RemoveAnswer {
+            removed: request.machine,
+            left,
+        }))
+    }
+
     async fn get(&self, request: Request<m::GetRequest>) -> Result<Response<Placed>, Status> {
         let machine = request.into_inner().machine;
         if let Some(placed) = waited_for(&machine) {
@@ -519,6 +537,18 @@ fn written(written: i::written::Written) -> Result<i::Written, Status> {
 }
 
 #[async_trait]
+impl d::disk_server::Disk for Fake {
+    async fn remove(
+        &self,
+        request: Request<d::RemoveRequest>,
+    ) -> Result<Response<d::RemoveAnswer>, Status> {
+        let disk = request.into_inner().disk;
+        note(&ORDER, format!("remove {disk}"));
+        Ok(Response::new(d::RemoveAnswer { removed: disk }))
+    }
+}
+
+#[async_trait]
 impl i::inside_server::Inside for Fake {
     async fn call(
         &self,
@@ -673,6 +703,7 @@ async fn serve(last: u8) -> Ipv4Addr {
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(m::machine_server::MachineServer::new(Fake))
+            .add_service(d::disk_server::DiskServer::new(Fake))
             .add_service(c::cluster_server::ClusterServer::new(Fake))
             .add_service(i::inside_server::InsideServer::new(Fake))
             .add_service(f::fs_server::FsServer::new(Fake))
@@ -1668,4 +1699,47 @@ async fn a_secret_file_can_say_its_mode_in_octal() {
         "{}",
         text(&output.stderr)
     );
+}
+
+#[tokio::test]
+async fn remove_says_the_disks_it_leaves_and_removes_them_when_asked() {
+    let api = serve(62).await;
+    let output = vx(api, &["machine", "remove", "m-1"], b"").await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "Removed the machine m-1.\nIts disks stay: d-1, d-2.\n"
+    );
+    let output = vx(api, &["machine", "remove", "m-1", "--disks", "boot"], b"").await;
+    assert_eq!(
+        text(&output.stdout),
+        "Removed the machine m-1.\nRemoved its disks d-1.\nIts disks stay: d-2.\n"
+    );
+    let output = vx(
+        api,
+        &["--json", "machine", "remove", "m-1", "--disks", "all"],
+        b"",
+    )
+    .await;
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({ "removed": "m-1", "disks": ["d-1", "d-2"], "left": [] })
+    );
+    assert!(has(&ORDER, "remove d-2"));
+    let output = vx(api, &["machine", "remove", "m-1", "--disks", "some"], b"").await;
+    assert_eq!(output.status.code(), Some(2));
+
+    let output = vx(api, &["machine", "remove", "m-old"], b"").await;
+    assert_eq!(text(&output.stdout), "Removed the machine m-old.\n");
+    let output = vx(api, &["machine", "remove", "m-old", "--disks", "all"], b"").await;
+    assert_eq!(output.status.code(), Some(7), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains(
+            "the control node did not say which disks the machine had, so none of them was removed"
+        ),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(!has(&ORDER, "remove d-old"));
 }

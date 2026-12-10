@@ -153,17 +153,14 @@ impl MachineHandle {
         }
     }
 
-    /// Removes a stopped or a hibernated machine. Its disks stay, the boot disk too.
-    ///
-    /// # Errors
-    ///
-    /// [`Conflict::WrongPhase`](crate::Conflict::WrongPhase) when it is running or paused: stop it first.
-    pub async fn remove(&self) -> Result<MachineId, Error> {
-        let request = api::RemoveRequest {
-            machine: self.id.clone().into(),
-        };
-        let removed = self.client.services.machine.clone().remove(request).await?;
-        Ok(removed.into_inner().removed.into())
+    /// Removes a stopped or a hibernated machine: [`RemoveMachine`]. Its disks stay, the boot disk too, and the
+    /// answer names them, unless [`RemoveMachine::disks`] removes them after it.
+    pub fn remove(&self) -> RemoveMachine {
+        RemoveMachine {
+            client: self.client.clone(),
+            id: self.id.clone(),
+            disks: None,
+        }
     }
 
     /// Starts a stopped machine: it boots again from its boot disk.
@@ -1192,4 +1189,78 @@ sends!(AddNet => Machine, |this| {
     let mut net = this.net;
     net.name = this.handle.next_name("net").await?;
     this.handle.plug(net).await
+});
+
+/// Which of a removed machine's disks go after it: [`RemoveMachine::disks`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoveDisks {
+    /// Its boot disk alone.
+    Boot,
+    /// Every disk it had.
+    All,
+}
+
+/// What a removal did: the machine, the disks removed after it, and the disks it left, the boot disk first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Removed {
+    /// The machine.
+    pub removed: MachineId,
+    /// The disks removed after it; none unless [`RemoveMachine::disks`] was given.
+    pub disks: Vec<DiskId>,
+    /// The disks it had that stay.
+    pub left: Vec<DiskId>,
+}
+
+/// Removes a machine: [`MachineHandle::remove`]. `.await` it, with [`disks`](Self::disks) to remove its disks too.
+///
+/// # Errors
+///
+/// [`Conflict::WrongPhase`](crate::Conflict::WrongPhase) when it is running or paused: stop it first. With
+/// [`disks`](Self::disks), the first disk that cannot be removed ends it with that disk's failure; the machine and
+/// the disks before that one are removed by then; and an answer that names no disk at all, as a control node of a
+/// build before it named them gives, or one that could not tell which disks the machine had at that change, ends it
+/// with [`Unavailable::DisksNotSaid`](crate::Unavailable::DisksNotSaid), no disk removed.
+#[derive(Clone, Debug)]
+#[must_use = "nothing is removed until this is awaited"]
+pub struct RemoveMachine {
+    client: Client,
+    id: MachineId,
+    disks: Option<RemoveDisks>,
+}
+
+impl RemoveMachine {
+    /// Removes its boot disk, or every disk it had, after it, one `disk.remove` after another.
+    pub fn disks(mut self, disks: RemoveDisks) -> Self {
+        self.disks = Some(disks);
+        self
+    }
+}
+
+sends!(RemoveMachine => Removed, |this| {
+    let request = api::RemoveRequest {
+        machine: this.id.into(),
+    };
+    let answer = this.client.services.machine.clone().remove(request).await?.into_inner();
+    let mut left: Vec<DiskId> = answer.left.into_iter().map(DiskId::from).collect();
+    if this.disks.is_some() && left.is_empty() {
+        return Err(Error::Unavailable(crate::Unavailable::DisksNotSaid {
+            machine: answer.removed.into(),
+        }));
+    }
+    let going = match this.disks {
+        None => 0,
+        Some(RemoveDisks::Boot) => left.len().min(1),
+        Some(RemoveDisks::All) => left.len(),
+    };
+    let mut disks = Vec::with_capacity(going);
+    for disk in left.drain(..going) {
+        this.client.disk(&disk).remove().await?;
+        disks.push(disk);
+    }
+    Ok(Removed {
+        removed: answer.removed.into(),
+        disks,
+        left,
+    })
 });

@@ -37,6 +37,9 @@ pub struct Shared {
     /// What each node's newest stamped reports came to, as this node applied
     /// them: beside the state, for the answers to reports sent again.
     told: crate::told::Told,
+    /// How many snapshots this node has installed since it started: each
+    /// replaces the state whole, and the changes it covers are not announced.
+    installed: std::sync::atomic::AtomicU64,
 }
 
 impl Shared {
@@ -52,11 +55,17 @@ impl Shared {
             stopped: watch::Sender::new(false),
             told: crate::told::Told::default(),
             held: watch::Sender::new(None),
+            installed: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     pub fn current(&self) -> Current {
         self.current.borrow().clone()
+    }
+
+    /// How many snapshots this node has installed since it started.
+    pub fn installed(&self) -> u64 {
+        self.installed.load(Ordering::Acquire)
     }
 
     /// Hands readers `state` as agreed at `at`, as the machine does, for tests.
@@ -486,6 +495,7 @@ impl Machine {
                 stopped: watch::Sender::new(false),
                 held: watch::Sender::new(held.clone()),
                 told,
+                installed: std::sync::atomic::AtomicU64::new(0),
             }),
             on_disk,
             since_kept: 0,
@@ -924,6 +934,7 @@ impl RaftStateMachine<Types> for Machine {
         self.next = None;
         self.behind = false;
         self.keep()?;
+        self.shared.installed.fetch_add(1, Ordering::AcqRel);
         self.publish();
         Ok(())
     }

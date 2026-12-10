@@ -111,7 +111,8 @@ async function remove(client: Client, thing: Thing): Promise<void> {
   switch (thing.kind) {
     case "machine":
       await stopped(client, thing.id);
-      return client.machine.remove(outward("machine", thing.id));
+      await client.machine.remove(outward("machine", thing.id));
+      return;
     case "point":
       return client.point.remove(outward("point", thing.id));
     case "disk":

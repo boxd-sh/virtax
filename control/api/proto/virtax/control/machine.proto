@@ -71,6 +71,8 @@ message RemoveRequest {
 
 message RemoveAnswer {
   string removed = 1;
+  // The disks the machine had as blocks, its boot disk first: they stay.
+  repeated string left = 2;
 }
 
 message StartRequest {

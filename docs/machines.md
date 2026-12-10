@@ -62,7 +62,7 @@ A machine is `running`, `paused`, `hibernated` or `stopped`. That is the machine
 | `vx machine hibernate` | running, paused | Its memory is put in the pool and it stops using a worker. |
 | `vx machine wake` | hibernated | It carries on where it left off, on whichever worker has room. |
 | `vx machine move` | running, paused | It goes on running on another worker: see [Moving a running machine](points.md#moving-a-running-machine). |
-| `vx machine remove` | stopped, hibernated | It is gone. Its disks stay. |
+| `vx machine remove` | stopped, hibernated | It is gone. Its disks stay, and `vx` names them, unless `--disks boot` removes its boot disk after it, or `--disks all` every disk it had. |
 
 A pause lasts until you resume. Nothing pauses or hibernates a machine by itself. A hibernated machine wakes by itself only when a connection arrives for one of its hosts made with `--wakes` (see [Hibernating and waking](points.md#hibernating-and-waking)).
 

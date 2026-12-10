@@ -3,7 +3,7 @@
 
 use std::error::Error;
 
-use virtax::{Arrival, Block, Bytes, Client, Most, Net, Size, WhenItEnds};
+use virtax::{Arrival, Block, Bytes, Client, Most, Net, RemoveDisks, Size, WhenItEnds};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -53,9 +53,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     client.machine(&machine).stop().force().wait().await?;
-    client.machine(&machine).remove().await?;
-    client.disk(&data).remove().await?;
-    client.disk(&boot).remove().await?;
+    client
+        .machine(&machine)
+        .remove()
+        .disks(RemoveDisks::All)
+        .await?;
     client.network(&network).remove().await?;
     Ok(())
 }

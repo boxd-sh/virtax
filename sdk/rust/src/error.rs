@@ -1102,6 +1102,13 @@ pub enum Unavailable {
         /// The worker it moved to.
         on: NodeName,
     },
+    /// A machine was removed with its disks, and the control node did not say which disks it had: one of a build
+    /// before it named them, or one that could not tell which disks the machine had at the change that removed it.
+    /// None of them was removed; the machine is, and its disks are still there to be removed one by one.
+    DisksNotSaid {
+        /// The machine.
+        machine: MachineId,
+    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -1128,6 +1135,9 @@ impl Unavailable {
             Self::NotSettled { .. } => {
                 "the worker the machine moved to answers and cannot say yet whether it runs the machine"
             }
+            Self::DisksNotSaid { .. } => {
+                "the control node did not say which disks the machine had, so none of them was removed"
+            }
             Self::Other { reason, .. } => reason,
         }
     }
@@ -1144,6 +1154,7 @@ impl fmt::Display for Unavailable {
             Self::NotSettled { machine, on } => Said::new(self.reason())
                 .field("machine", machine)
                 .field("on", on),
+            Self::DisksNotSaid { machine } => Said::new(self.reason()).field("machine", machine),
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
