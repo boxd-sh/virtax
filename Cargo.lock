@@ -5320,6 +5320,7 @@ version = "0.0.0"
 dependencies = [
  "libc",
  "nix 0.32.0",
+ "serde_json",
  "thiserror",
  "virtax-machine",
 ]

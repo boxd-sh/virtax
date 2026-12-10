@@ -311,6 +311,26 @@ macro_rules! plain {
 }
 
 plain!(
-    Import, Create, Export, Map, Freeze, Merge, Read, Write, Written, Receive, Holds, Remove,
-    Forget, PutAway, Held, Open, Runs, Take, Listed, Regions, LayerListed, Layers
+    Import,
+    Create,
+    Export,
+    Map,
+    Freeze,
+    Merge,
+    Read,
+    Write,
+    Written,
+    Receive,
+    Holds,
+    Remove,
+    Forget,
+    PutAway,
+    Held,
+    Open,
+    Runs,
+    Take,
+    Listed,
+    Regions,
+    LayerListed,
+    Layers
 );
