@@ -197,6 +197,14 @@ impl Compiler {
             .into());
         }
         let major = major("CONFIG_GCC_VERSION")?;
+        // The very name the kernel's build used, when it is here and says
+        // the same major version: Kbuild then finds the compiler the same.
+        if let Some(own) = value("CONFIG_CC_VERSION_TEXT")
+            .and_then(|text| text.split_whitespace().next().map(str::to_owned))
+            .filter(|own| own.contains("gcc") && major_of(own) == Some(major))
+        {
+            return Ok(Self::Gcc { command: own });
+        }
         if found(&format!("gcc-{major}")) {
             return Ok(Self::Gcc {
                 command: format!("gcc-{major}"),
