@@ -225,27 +225,33 @@ impl Gateways {
 struct Heard {
     disconnected: oneshot::Receiver<String>,
     forwarded: mpsc::Receiver<russh::Channel<client::Msg>>,
+    /// The window the gateway granted each channel the client opened.
+    granted: mpsc::UnboundedReceiver<u32>,
 }
 
 struct Client {
     host: russh::keys::PublicKey,
     disconnected: Option<oneshot::Sender<String>>,
     forwarded: mpsc::Sender<russh::Channel<client::Msg>>,
+    granted: mpsc::UnboundedSender<u32>,
 }
 
 impl Client {
     fn new(host: russh::keys::PublicKey) -> (Self, Heard) {
         let (told, disconnected) = oneshot::channel();
         let (forward, forwarded) = mpsc::channel(4);
+        let (grant, granted) = mpsc::unbounded_channel();
         (
             Self {
                 host,
                 disconnected: Some(told),
                 forwarded: forward,
+                granted: grant,
             },
             Heard {
                 disconnected,
                 forwarded,
+                granted,
             },
         )
     }
@@ -264,6 +270,17 @@ impl client::Handler for Client {
             }
             russh::keys::PublicKeyOrCertificate::Certificate(_) => false,
         })
+    }
+
+    async fn channel_open_confirmation(
+        &mut self,
+        _id: russh::ChannelId,
+        _max_packet_size: u32,
+        window_size: u32,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let _ = self.granted.send(window_size);
+        Ok(())
     }
 
     async fn disconnected(
@@ -323,6 +340,27 @@ async fn signs_in_with_a_key_and_runs_a_command_with_its_exit_status() {
     let (output, status) = run(&handle, "printf %s \"$USER\"").await;
     assert_eq!(output, b"anyone");
     assert_eq!(status, Some(0));
+    drop(handle);
+    gateways.stop().await;
+}
+
+/// A channel a client opens may carry 16 MiB before the gateway grants more:
+/// at russh's own 2 MiB an upload over the internet carried a third of what a
+/// download did. Sessions and forwarded ports take the same window.
+#[tokio::test]
+async fn grants_each_channel_a_window_of_16_mib() {
+    let gateways = Gateways::start().await;
+    let (handle, mut heard) = gateways
+        .sign_in(gateways.open, "anyone", &gateways.known)
+        .await
+        .unwrap();
+    let (output, status) = run(&handle, "echo hi").await;
+    assert_eq!((output.as_slice(), status), (&b"hi\n"[..], Some(0)));
+    assert_eq!(
+        heard.granted.try_recv(),
+        Ok(16 << 20),
+        "the window granted to a session"
+    );
     drop(handle);
     gateways.stop().await;
 }

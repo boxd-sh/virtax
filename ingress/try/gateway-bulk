@@ -1,0 +1,138 @@
+#!/bin/bash
+# What an SSH gateway carries each way, measured as the nightly's net-paths
+# measures a gateway (an exec session: `cat /dev/zero | ssh gw "wc -c"` toward
+# the machine, `ssh gw "cat /dev/zero" | wc -c` from it), on this host alone:
+# the ingress built from this checkout answers one gateway on loopback with
+# its fake init (commands run here, as this user), and the same is measured
+# again through a relay that holds every byte DELAY_MS (30) each way, as a
+# path over the internet would. The relay buffers without bound, so it shows
+# what SSH's own windows do over a round trip, not what TCP's would.
+#
+# usage: ingress/try/gateway-bulk        (DELAY_MS=30 GATEWAY_SECONDS=10 CONNECTIONS="1 8")
+# Needs ssh, ssh-keygen and python3. Touches no other host.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../.." && pwd)
+delay=${DELAY_MS:-30}
+seconds=${GATEWAY_SECONDS:-10}
+connections=${CONNECTIONS:-1 8}
+
+cd "$repository"
+cargo build --release --package virtax-ingress
+ingress=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/release/virtax-ingress
+
+work=$(mktemp -d)
+pids=()
+cleanup() {
+    local pid
+    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+    rm -rf "${work:?}"
+}
+trap cleanup EXIT
+
+free_port() {
+    python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+}
+port=$(free_port)
+relayed=$(free_port)
+
+ssh-keygen -q -t ed25519 -N '' -C gateway -f "$work/host"
+ssh-keygen -q -t ed25519 -N '' -C client -f "$work/client"
+mkdir "$work/inside"
+cat >"$work/ingress.toml" <<CONFIG
+[common]
+controls = [{ name = "ctl-0", at = "127.0.77.250" }]
+kek = "kek"
+node_key = "node key"
+
+[own]
+name = "ingress-try"
+at = "127.0.0.1"
+listen = "127.0.0.1"
+addresses = []
+CONFIG
+cat >"$work/state.toml" <<STATE
+[[ranges]]
+name = "ports"
+use = "ports"
+blocks = ["127.0.0.1/32"]
+held = [{ address = "127.0.0.1", by = "ingress-try" }]
+
+[[machines]]
+id = "m1"
+on = "worker-0"
+phase = "running"
+
+[[gateways]]
+id = "try"
+address = "127.0.0.1"
+port = $port
+to = "m1"
+host-key = """$(cat "$work/host")"""
+keys = [{ id = "client", key = "$(cat "$work/client.pub")" }]
+STATE
+
+VIRTAX_LOG=warn "$ingress" --config "$work/ingress.toml" --state "$work/state.toml" --fake-init "$work/inside" >"$work/ingress.log" 2>&1 &
+pids+=($!)
+
+cat >"$work/relay.py" <<'RELAY'
+import asyncio, sys, time
+listen, target, delay = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3]) / 1000
+
+async def pipe(reader, writer):
+    queue = asyncio.Queue()
+    async def take():
+        while True:
+            data = await reader.read(1 << 16)
+            await queue.put((time.monotonic() + delay, data))
+            if not data:
+                return
+    async def give():
+        while True:
+            due, data = await queue.get()
+            wait = due - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            if not data:
+                writer.close()
+                return
+            writer.write(data)
+            await writer.drain()
+    await asyncio.gather(take(), give())
+
+async def handle(client_reader, client_writer):
+    server_reader, server_writer = await asyncio.open_connection("127.0.0.1", target)
+    await asyncio.gather(pipe(client_reader, server_writer), pipe(server_reader, client_writer), return_exceptions=True)
+
+async def main():
+    server = await asyncio.start_server(handle, "127.0.0.1", listen)
+    async with server:
+        await server.serve_forever()
+asyncio.run(main())
+RELAY
+python3 -I "$work/relay.py" "$relayed" "$port" "$delay" &
+pids+=($!)
+
+ssh_to() {
+    ssh -q -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i "$work/client" -p "$1" root@127.0.0.1 "${@:2}"
+}
+for _ in $(seq 50); do ssh_to "$port" true 2>/dev/null && break; sleep 0.2; done
+ssh_to "$port" true || { echo "the gateway does not answer: $(tail -n 5 "$work/ingress.log")" >&2; exit 1; }
+
+# The bytes N connections carry in DIR over the measure, in Mb/s.
+bulk() {
+    local at=$1 dir=$2 n=$3 total
+    total=$(for _ in $(seq 1 "$n"); do
+        if [ "$dir" = from ]; then ssh_to "$at" "timeout $seconds cat /dev/zero" | wc -c &
+        else timeout "$seconds" cat /dev/zero | ssh_to "$at" "wc -c" & fi
+    done; wait)
+    awk -v s="$seconds" '{ t += $1 } END { printf "%.0f", t * 8 / s / 1e6 }' <<<"$total"
+}
+
+for path in "direct:$port" "${delay} ms each way:$relayed"; do
+    for n in $connections; do
+        printf 'gateway-bulk: %s, %s connection(s): toward the machine %s Mb/s, from it %s Mb/s\n' \
+            "${path%%:*}" "$n" "$(bulk "${path##*:}" toward "$n")" "$(bulk "${path##*:}" from "$n")"
+    done
+done

@@ -23,6 +23,14 @@ pub use inside::Backend;
 const BIND_AGAIN: Duration = Duration::from_secs(2);
 const KEEPALIVE: Duration = Duration::from_secs(30);
 const KEEPALIVE_MISSED: usize = 3;
+/// What a client may send on a channel before the gateway grants it more:
+/// russh grants more only once less than half is left, so a client has about
+/// half of it in flight a round trip, and at russh's default of 2 MiB an upload
+/// over 60 ms carried a third of what a download did. The window bounds no
+/// memory: russh grants as bytes arrive, and what the machine has not taken
+/// yet waits in the channel's queues, which stop the connection's reading
+/// when full, whatever the window.
+const WINDOW: u32 = 16 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Answered {
@@ -91,6 +99,7 @@ fn config(host_key: &str) -> Result<Arc<russh::server::Config>, russh::keys::Err
         keepalive_interval: Some(KEEPALIVE),
         keepalive_max: KEEPALIVE_MISSED,
         nodelay: true,
+        window_size: WINDOW,
         ..Default::default()
     }))
 }
