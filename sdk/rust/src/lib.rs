@@ -28,7 +28,7 @@ pub use certificates::{
     Certificates, Challenge, GivenCertificate, IssueCertificate, Issuer, IssuerFound, IssuerList,
     Issuers, ListCertificates, UpdateCertificate,
 };
-pub use client::{Api, ApiKey, Client, InvalidApi, NotASecret, Proof, SessionToken};
+pub use client::{Api, ApiKey, Client, Connecting, InvalidApi, NotASecret, Proof, SessionToken};
 pub use cluster::{Applies, Raise, Version, Waiting};
 pub use disk::{
     CopyDisk, CreateDisk, Disk, DiskHandle, DiskState, Disks, FromImage, FromUrl, ImageSays,

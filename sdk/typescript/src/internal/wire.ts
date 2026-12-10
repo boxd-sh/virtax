@@ -46,6 +46,10 @@ export function outsideWith(next: Outside | undefined): void {
   outside = next ?? theWeb;
 }
 
+export function outsideNow(): Outside {
+  return outside;
+}
+
 const https = "https://";
 
 export function outsideHost(endpoint: string): string | undefined {

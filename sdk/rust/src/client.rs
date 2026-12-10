@@ -128,37 +128,31 @@ impl Client {
     }
 
     /// Connects as vx would: to the API `VIRTAX_API` names, proving the caller with the key in `VIRTAX_API_KEY`, each
-    /// read only when it is set and not empty. Without a key it connects as [`Client::signing_in`] does.
+    /// read only when it is set and not empty. Without a key it connects as [`Client::signing_in`] does. It is
+    /// [`Client::builder`] given nothing.
     ///
     /// # Errors
     ///
-    /// [`Invalid::NoApi`](crate::Invalid::NoApi) at once, calling nothing, when `VIRTAX_API` is not set or empty;
-    /// [`Invalid::NotReadable`](crate::Invalid::NotReadable) when a variable holds what it cannot stand for; and
-    /// what [`Client::connect`] gives.
+    /// As [`Connecting`].
     pub async fn from_env() -> Result<Self, Error> {
-        let read = |variable: &str| {
-            std::env::var(variable)
-                .ok()
-                .filter(|value| !value.is_empty())
-        };
-        let unreadable = |variable: &str| {
-            Error::Invalid(crate::Invalid::NotReadable {
-                variable: variable.to_owned(),
-            })
-        };
-        let Some(api) = read(API_VARIABLE) else {
-            return Err(Error::Invalid(crate::Invalid::NoApi {
-                variable: API_VARIABLE.to_owned(),
-            }));
-        };
-        let api: Api = api.parse().map_err(|_| unreadable(API_VARIABLE))?;
-        match read(KEY_VARIABLE) {
-            Some(key) => {
-                let key: ApiKey = key.parse().map_err(|_| unreadable(KEY_VARIABLE))?;
-                Self::connect(&api, key).await
-            }
-            None => Self::signing_in(&api).await,
-        }
+        Self::builder().await
+    }
+
+    /// Connects to the API and with the proof it is given, and reads what it is not given where vx does: the API
+    /// from `VIRTAX_API` and the key from `VIRTAX_API_KEY`, each only when it is set and not empty. What is given
+    /// wins over the environment. Give either with its method, then `.await` it.
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// use virtax::{Api, Client};
+    ///
+    /// let api: Api = "https://api.virtax.example".parse()?;
+    /// let client = Client::builder().api(api).await?; // the key from VIRTAX_API_KEY
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn builder() -> Connecting {
+        Connecting::default()
     }
 
     /// Connects without proving anyone, for signing a person in: the control API answers nothing else from it.
@@ -204,5 +198,78 @@ impl Client {
     #[must_use]
     pub fn waiting(&self) -> tokio::sync::watch::Receiver<virtax_client::Waiting> {
         self.services.waiting()
+    }
+}
+
+/// A connection being asked for: [`Client::builder`]. What it is not given it reads from the environment, as vx
+/// does; `.await` it to connect.
+///
+/// # Errors
+///
+/// When awaited: [`Invalid::NoApi`](crate::Invalid::NoApi) at once, calling nothing, when it is given no API and
+/// `VIRTAX_API` is not set or empty; [`Invalid::NotReadable`](crate::Invalid::NotReadable) when a variable it reads
+/// holds what it cannot stand for; and what [`Client::connect`] gives.
+#[derive(Clone, Debug, Default)]
+#[must_use]
+pub struct Connecting {
+    api: Option<Api>,
+    proof: Option<Proof>,
+}
+
+impl Connecting {
+    /// This API, in place of `VIRTAX_API`.
+    pub fn api(mut self, api: Api) -> Self {
+        self.api = Some(api);
+        self
+    }
+
+    /// This proof, in place of the key in `VIRTAX_API_KEY`.
+    pub fn proof(mut self, proof: impl Into<Proof>) -> Self {
+        self.proof = Some(proof.into());
+        self
+    }
+
+    async fn connect(self) -> Result<Client, Error> {
+        let read = |variable: &str| {
+            std::env::var(variable)
+                .ok()
+                .filter(|value| !value.is_empty())
+        };
+        let unreadable = |variable: &str| {
+            Error::Invalid(crate::Invalid::NotReadable {
+                variable: variable.to_owned(),
+            })
+        };
+        let api = match self.api {
+            Some(api) => api,
+            None => {
+                let Some(api) = read(API_VARIABLE) else {
+                    return Err(Error::Invalid(crate::Invalid::NoApi {
+                        variable: API_VARIABLE.to_owned(),
+                    }));
+                };
+                api.parse().map_err(|_| unreadable(API_VARIABLE))?
+            }
+        };
+        let proof = match self.proof {
+            Some(proof) => Some(proof),
+            None => read(KEY_VARIABLE)
+                .map(|key| key.parse::<ApiKey>().map(Proof::ApiKey))
+                .transpose()
+                .map_err(|_| unreadable(KEY_VARIABLE))?,
+        };
+        match proof {
+            Some(proof) => Client::connect(&api, proof).await,
+            None => Client::signing_in(&api).await,
+        }
+    }
+}
+
+impl std::future::IntoFuture for Connecting {
+    type Output = Result<Client, Error>;
+    type IntoFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Self::Output> + Send>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(self.connect())
     }
 }

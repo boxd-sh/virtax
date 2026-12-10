@@ -31,7 +31,8 @@ use virtax::{Arrival, Bytes, Client, Net, Size};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // VIRTAX_API: a bare name or address is the cluster's own API, whose control nodes are followed to the leader;
-    // https:// and a name is the API as the outside reaches it. Client::connect takes both in the program instead.
+    // https:// and a name is the API as the outside reaches it. Client::builder().api(…) or .proof(…) gives either
+    // in the program instead.
     let client = Client::from_env().await?;
 
     let network = client.networks().create().name("tour").await?;

@@ -946,6 +946,12 @@ impl Plug {
             DeviceKind::Block if !self.known_as.is_empty() => {
                 return Err(Failure::invalid("--known-as is for a net"));
             }
+            DeviceKind::Block if self.none => {
+                return Err(Failure::invalid("--none is for a net"));
+            }
+            DeviceKind::Block if !self.rule.is_empty() => {
+                return Err(Failure::invalid("--rule is for a net"));
+            }
             DeviceKind::Block => Device::Block(making::block(&words::BlockDevice {
                 name: self.name,
                 disk: self.thing,

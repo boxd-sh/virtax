@@ -792,6 +792,22 @@ fn an_efi_machine_runs_nothing_of_virtax() {
 }
 
 #[test]
+fn what_a_net_may_send_out_is_refused_for_a_block() {
+    for flag in [["--none", ""], ["--rule", "deny 0.0.0.0/0"]] {
+        let mut words = vec!["machine", "plug", "m-1", "block", "data", "d-1", flag[0]];
+        if !flag[1].is_empty() {
+            words.push(flag[1]);
+        }
+        let output = offline(&words);
+        assert_eq!(output.status.code(), Some(2), "{}", text(&output.stderr));
+        assert_eq!(
+            text(&output.stderr),
+            format!("error: {} is for a net\n", flag[0])
+        );
+    }
+}
+
+#[test]
 fn egress_takes_exactly_one() {
     let output = offline(&["machine", "egress", "m-1", "eth0", "--all", "--none"]);
     assert_eq!(output.status.code(), Some(2));

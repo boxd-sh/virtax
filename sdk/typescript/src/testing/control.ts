@@ -169,6 +169,12 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
   const settled = async (done: () => boolean): Promise<void> => {
     while (!done()) await new Promise((later) => setTimeout(later, 2));
   };
+  const neverMade = (id: string): string | undefined => {
+    const kept = state.disks.get(id);
+    if (kept?.["failed"] !== undefined) return kept["failed"];
+    const of = [...state.points.values()].find((point: W) => point["failed"] !== undefined && point["disks"].some((frozen: W) => frozen["disk"] === id));
+    return of?.["failed"];
+  };
   const store = (id: string) => {
     const found = state.stores.get(id);
     if (!found) throw new Failed("missing", "no such secret store", { store: id });
@@ -549,6 +555,8 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Disk.FromUrl": ({ request }) => newDisk(request, { size: 40 * 1024 ** 3 }),
     "Disk.Copy": ({ request }) => {
+      const never = neverMade(request["disk"]);
+      if (never !== undefined) throw new Failed("conflict", "the disk could not be made, and never becomes ready", { disk: request["disk"], why: never });
       if (disk(request["disk"])["ready"] === false) throw new Failed("conflict", "it is still being made", { disk: request["disk"] });
       const source = disk(request["disk"]);
       return newDisk(request, { size: source["size"], says: source["says"], ...inherit(request, source) });
@@ -566,8 +574,9 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       }),
     "Disk.Update": ({ request }) => redescribe(disk(request["disk"]), request),
     "Disk.Ready": async ({ request }) => {
-      await settled(() => disk(request["disk"])["ready"] !== false);
-      return disk(request["disk"]);
+      await settled(() => disk(request["disk"])["ready"] !== false || neverMade(request["disk"]) !== undefined);
+      const never = neverMade(request["disk"]);
+      return never === undefined ? disk(request["disk"]) : { ...disk(request["disk"]), failed: never };
     },
     "Disk.Remove": ({ request }) => {
       disk(request["disk"]);

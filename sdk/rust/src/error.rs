@@ -358,13 +358,13 @@ pub enum Invalid {
         /// The network's range.
         range: String,
     },
-    /// [`Client::from_env`](crate::Client::from_env) was given no API: the variable that names it is not set, or
+    /// [`Client::builder`](crate::Client::builder) was given no API: the variable that names it is not set, or
     /// is empty. Nothing was called.
     NoApi {
         /// The variable, `VIRTAX_API`.
         variable: String,
     },
-    /// A variable [`Client::from_env`](crate::Client::from_env) reads holds what it cannot stand for: an API that is
+    /// A variable [`Client::builder`](crate::Client::builder) reads holds what it cannot stand for: an API that is
     /// not a name or an address, or a key that is not a secret. Nothing was called.
     NotReadable {
         /// The variable, `VIRTAX_API` or `VIRTAX_API_KEY`.

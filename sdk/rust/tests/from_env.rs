@@ -3,7 +3,7 @@
 mod fake;
 
 use fake::{Fake, placed};
-use virtax::{Client, Error, Invalid};
+use virtax::{Api, ApiKey, Client, Error, Invalid};
 use virtax_machine::proto as model;
 
 fn set(variable: &str, value: Option<&str>) {
@@ -68,4 +68,36 @@ async fn a_client_from_the_environment_reads_the_api_and_the_key_where_vx_does()
     );
     set("VIRTAX_API_KEY", Some(""));
     Client::from_env().await.unwrap();
+
+    let api: Api = fake.at().to_string().parse().unwrap();
+    set("VIRTAX_API", Some("not a name"));
+    set("VIRTAX_API_KEY", Some("secret"));
+    let given_api = Client::builder().api(api.clone()).await.unwrap();
+    assert_eq!(
+        given_api.machines().get("mch_1").await.unwrap().id.as_str(),
+        "mch_1"
+    );
+
+    set("VIRTAX_API", Some(&fake.at().to_string()));
+    set("VIRTAX_API_KEY", Some("not a secret"));
+    let key: ApiKey = "secret".parse().unwrap();
+    let given_key = Client::builder().proof(key.clone()).await.unwrap();
+    assert_eq!(
+        given_key.machines().get("mch_1").await.unwrap().id.as_str(),
+        "mch_1"
+    );
+    assert_eq!(
+        invalid(Client::builder().api(api.clone()).await),
+        Invalid::NotReadable {
+            variable: "VIRTAX_API_KEY".into()
+        }
+    );
+
+    set("VIRTAX_API", None);
+    set("VIRTAX_API_KEY", None);
+    assert!(matches!(
+        invalid(Client::builder().proof(key.clone()).await),
+        Invalid::NoApi { .. }
+    ));
+    Client::builder().api(api).proof(key).await.unwrap();
 }
