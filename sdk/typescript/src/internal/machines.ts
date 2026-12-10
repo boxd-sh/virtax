@@ -33,7 +33,7 @@ import { bytes, concat, describing, described, enumValue, matching, present, ref
 import { inward, outward } from "./ids.js";
 import type { Wire } from "./wire.js";
 import { Files } from "./fs.js";
-import { pointOut } from "./points.js";
+import { pointOut, Points$ } from "./points.js";
 
 type W = Record<string, any>;
 
@@ -525,9 +525,11 @@ export class Machines$ implements Machines {
     return this.#lifecycle("Wake", machine, { phase: "running" }, "start", waiting);
   }
 
-  capture(machine: any, options?: Described): Promise<any>;
-  async capture(machine: Ref<Machine>, options: Described = {}): Promise<Point> {
-    return pointOut(await this.wire.unary("Machine", "Capture", { machine: inward("machine", ref(machine)), ...describing(options) }));
+  capture(machine: any, options?: Described, waiting?: Waiting): Promise<any>;
+  async capture(machine: Ref<Machine>, options: Described = {}, waiting?: Waiting): Promise<Point> {
+    const taken = pointOut(await this.wire.unary("Machine", "Capture", { machine: inward("machine", ref(machine)), ...describing(options) }));
+    if (!waiting?.wait) return taken;
+    return new Points$(this.wire).ready(taken, waiting.signal !== undefined ? { signal: waiting.signal } : {});
   }
 
   move(machine: any, options?: any): Promise<any>;

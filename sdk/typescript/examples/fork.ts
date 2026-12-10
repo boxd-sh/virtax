@@ -14,7 +14,7 @@ export async function fork(client: Client, source: OciMachine, network: Network)
 
 export async function forkAll(client: Client, source: OciMachine, network: Network): Promise<OciMachine> {
   const { device } = client.machine;
-  const point = await client.waitForReady(await client.machine.capture(source));
+  const point = await client.machine.capture(source, {}, { wait: true });
 
   const boot = await client.disk.copy(point.disks["boot"]!, { name: "fork root" });
 

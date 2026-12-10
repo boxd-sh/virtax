@@ -56,7 +56,9 @@ pub use machines::{
     ListMachines, MachineHandle, Machines, Move, Resize, Stop, UpdateMachine,
 };
 pub use network::{CreateNetwork, ListNetworks, Network, NetworkHandle, Networks, UpdateNetwork};
-pub use point::{ListPoints, Point, PointDisk, PointHandle, PointState, Points, UpdatePoint};
+pub use point::{
+    ListPoints, Point, PointDisk, PointHandle, PointState, Points, ReadyPoint, UpdatePoint,
+};
 pub use ports::{
     Allocate, Held, ListPorts, PortHandle, PortProtocol, PublicPort, PublicPorts, Range, RangeUse,
     Ranges, Target, UpdatePort,

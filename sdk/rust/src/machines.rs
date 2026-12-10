@@ -11,7 +11,7 @@ use crate::machine::{
     Block, Device, Egress, EnvValue, Environment, Inside, Kind, Machine, Most, Net, Phase,
     SecretFile, Size, UsesService, WhenItEnds,
 };
-use crate::point::Point;
+use crate::point::{Point, ReadyPoint};
 use crate::units::Bytes;
 use crate::wait::{Arriving, Until, Watch};
 use crate::wire::{Describing, Matching, describing, matching, sends};
@@ -1000,6 +1000,12 @@ pub struct Capture {
 }
 
 impl Capture {
+    /// Takes the point, then waits until it is ready or could not be kept: [`ReadyPoint`].
+    pub fn wait(self) -> ReadyPoint {
+        let client = self.client.clone();
+        ReadyPoint::after(client, std::future::IntoFuture::into_future(self))
+    }
+
     describing!();
 }
 

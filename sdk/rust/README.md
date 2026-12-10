@@ -90,6 +90,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 These are beyond the control API's own operations. Each says what it calls:
 
 - `wait()` on a call that makes a disk: it makes the disk, then asks the API's own `ready`, two calls.
+- `wait()` on [`Capture`]: it takes the point, then asks the API's own `ready`, two calls; a point that could not be
+  kept comes back failed, with why.
 - `wait()` on a call that starts, stops, pauses, resumes, hibernates, wakes, moves or makes a machine: it follows the
   cluster's events from before the call and reads the machine until it is there, and ends with an [`Arrival`]. It
   has no time limit of its own; dropping it gives up the wait, never what was asked.

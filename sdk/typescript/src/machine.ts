@@ -255,9 +255,10 @@ export interface Machines {
   wake(machine: Ref<Machine>, waiting: Waiting): Promise<Arrival>;
 
 
-  capture(machine: OciMachine, options?: Described): Promise<OciPoint>;
-  capture(machine: EfiMachine, options?: Described): Promise<EfiPoint>;
-  capture(machine: Machine | MachineId, options?: Described): Promise<Point>;
+  /** Takes a point of the machine. It answers once the cluster has agreed, with a point that is not ready yet: it can start machines on the worker the machine is on at once, and on any worker once all of it is in the pool. With `{ wait: true }` it answers once the point is ready, through the API's own `ready`: two calls; a point that could not be kept ends the wait with `point-failed` and why. */
+  capture(machine: OciMachine, options?: Described, waiting?: Waiting): Promise<OciPoint>;
+  capture(machine: EfiMachine, options?: Described, waiting?: Waiting): Promise<EfiPoint>;
+  capture(machine: Machine | MachineId, options?: Described, waiting?: Waiting): Promise<Point>;
 
   /** Moves a running or a paused machine to another worker without stopping it. `heldStillAtMost`, in milliseconds, such as 50, is the longest the machine may be held still for the switch rather than what the cluster is set to: the rounds of the move aim at it, and a switch that cannot be done within it is called off, leaving the machine running where it was. */
   move(machine: Ref<Machine>, options?: { to?: NodeName; heldStillAtMost?: number } & Cancel): Promise<Machine>;

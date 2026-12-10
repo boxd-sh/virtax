@@ -285,3 +285,40 @@ sends!(ListPoints => Vec<Point>, |this| {
     let list = this.client.services.point.clone().list(request).await?;
     Ok(list.into_inner().points.into_iter().map(Point::from_wire).collect())
 });
+
+/// A point being taken and waited for: [`Capture::wait`](crate::Capture::wait). `.await` it for the point once it is
+/// ready, after the call that takes it and then [`PointHandle::ready`], two calls. A point that could not be kept
+/// comes back with [`PointState::Failed`] and the reason.
+#[must_use = "nothing is taken until this is awaited"]
+pub struct ReadyPoint(
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Point, Error>> + Send>>,
+);
+
+impl std::fmt::Debug for ReadyPoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReadyPoint")
+    }
+}
+
+impl ReadyPoint {
+    pub(crate) fn after(
+        client: Client,
+        taken: impl std::future::Future<Output = Result<Point, Error>> + Send + 'static,
+    ) -> Self {
+        Self(Box::pin(async move {
+            let point = taken.await?;
+            client.point(&point.id).ready().await
+        }))
+    }
+}
+
+impl std::future::Future for ReadyPoint {
+    type Output = Result<Point, Error>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        self.0.as_mut().poll(cx)
+    }
+}
