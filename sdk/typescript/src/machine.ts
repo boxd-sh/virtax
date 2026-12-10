@@ -231,6 +231,8 @@ export interface Machines {
   update: Update<Machine>;
   /** The machine as it is now, then again each time something of it changes, until it is removed. An event that changes nothing of the machine gives nothing. */
   watch(machine: Ref<Machine>, options?: Cancel): AsyncIterable<Machine>;
+  /** Waits until the machine is in `phase`, without asking anything of it, and answers it as it is then: so a machine whose command ends by itself is waited for until it has stopped, and `ended` then says how its command ended. A machine removed meanwhile ends the wait with `no-such-machine`. The cluster's events are followed from before the machine is read; there is no time limit of its own, and aborting `signal` gives up the wait only. A machine nothing carries to `phase` is waited for until the wait is given up. */
+  until(machine: Ref<Machine>, phase: Phase, options?: Cancel): Promise<Machine>;
   net(machine: Ref<Machine>, name: string): Promise<NetState>;
   block(machine: Ref<Machine>, name: string): Promise<BlockState>;
   /** Removes a stopped or a hibernated machine with the one call `remove`, and answers the disks it leaves, its boot disk first: they stay, as things of their own. */

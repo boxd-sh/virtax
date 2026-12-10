@@ -77,6 +77,14 @@ A start, a hibernation or a move that cannot be done is called off. The machine 
 
 An oci machine is asked to shut down by sending its command the stop signal, `TERM` unless the image or `--stop-signal` names another. An efi machine is asked through its power button. When the command ends on its own, the machine stops, unless you said `--when-it-ends restart` or `restart-on-failure`, in which case init starts the command again in the same machine.
 
+`vx machine wait` waits until a machine is in a phase without asking anything of it, and then shows it as `vx machine get` does. A machine whose command ends by itself is waited for until it has stopped, and its `Ended` line says how the command ended. A machine removed meanwhile ends the wait with `no such machine`; one that nothing brings to the phase is waited for until you press Ctrl-C:
+
+```text
+$ vx machine wait mch_4e2d81f6a09c4b37d512 stopped
+```
+
+In the SDKs the same wait is `client.machine.until(machine, "stopped")` in TypeScript and `client.machine(&id).until(Phase::Stopped)` in Rust.
+
 ## What an oci machine runs
 
 Everything the image says is the default, and you can replace each part: `--command` for the entrypoint (once for each word), the words after `--` for the arguments, `--workdir`, `--user`. Variables come from the image, then from `--env` and `--env-secret`, and `--env-from` takes every secret of a store. `--file PATH=STORE/SECRET` puts a secret in a file, which belongs to root and every user inside can read (mode 0644), and `PATH=STORE/SECRET:MODE` gives it another mode in octal, such as `--file /run/secrets/db=sto_2b7d9e04a1c64f38e5b0/DATABASE_URL:0400`. `vx machine env` changes them later; what is already running keeps what it was started with, and everything started afterwards gets the new ones.

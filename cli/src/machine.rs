@@ -51,6 +51,10 @@ pub enum Machine {
     Hibernate(Lifecycled),
     #[command(about = "Wake a hibernated machine where it left off")]
     Wake(Lifecycled),
+    #[command(
+        about = "Wait until a machine is in a phase, such as stopped once its command has ended"
+    )]
+    Wait(Wait),
     #[command(about = "Capture a point: the machine's memory and disks at one instant")]
     Capture(Capture),
     #[command(about = "Move a running machine to another worker without stopping it")]
@@ -115,6 +119,7 @@ impl Machine {
             Self::Resume(id) => lifecycle(Lifecycle::Resume, id, cx).await,
             Self::Hibernate(id) => lifecycle(Lifecycle::Hibernate, id, cx).await,
             Self::Wake(id) => lifecycle(Lifecycle::Wake, id, cx).await,
+            Self::Wait(command) => command.run(cx).await,
             Self::Capture(command) => command.run(cx).await,
             Self::Move(command) => command.run(cx).await,
             Self::Back(command) => command.run(cx).await,
@@ -540,6 +545,37 @@ impl Create {
             }
             None => Ok(INTERRUPTED),
         }
+    }
+}
+
+#[derive(Args)]
+pub struct Wait {
+    #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
+    pub machine: String,
+    #[arg(
+        value_enum,
+        help = "the phase waited for: stopped, running, paused or hibernated"
+    )]
+    pub phase: Phase,
+}
+
+impl Wait {
+    async fn run(self, cx: &mut Cx) -> Ran {
+        let handle = cx.client().await?.machine(self.machine.clone());
+        cx.out.status(
+            Status::Doing,
+            &format!(
+                "Waiting for the machine {} to be {}…",
+                self.machine,
+                self.phase.sdk()
+            ),
+        );
+        let Some(waited) = crate::cluster::interruptible(handle.until(self.phase.sdk())).await
+        else {
+            return Ok(INTERRUPTED);
+        };
+        let machine = waited?;
+        placed_answer(cx, &machine, machine_item(&machine))
     }
 }
 

@@ -197,6 +197,7 @@ function environmentOf(inside: W | undefined): Environment {
 
 /** How often a wait reads the machine although no event about it came, in case its stream of events is lost. */
 const guardEvery = 3_000;
+const followAgainAfter = 250;
 
 function pause(ms: number, signal: AbortSignal | undefined): Promise<boolean> {
   return new Promise((resolve) => {
@@ -384,16 +385,55 @@ export class Machines$ implements Machines {
 
   async *watch(machine: Ref<Machine>, options: Cancel = {}): AsyncIterable<Machine> {
     const id = ref(machine);
-    const events = await this.wire.follow("Cluster", "Events", { machine: inward("machine", id), follow: true }, options);
-    let given = await this.get(id);
-    yield given;
-    for await (const event of events) {
-      if (event["what"] === "machine_removed" || (event["what"] === "changed" && event["changed"]?.["gone"])) return;
-      const now = await this.get(id);
-      if (JSON.stringify(now) === JSON.stringify(given)) continue;
-      given = now;
-      yield now;
+    let given: Machine | undefined;
+    let last: number | undefined;
+    for (;;) {
+      const request: W = { machine: inward("machine", id), follow: true, ...(last !== undefined ? { after: last } : {}) };
+      const events = await this.wire.follow("Cluster", "Events", request, options);
+      if (given === undefined) {
+        given = await this.get(id);
+        yield given;
+      } else {
+        const now = await this.#present(id);
+        if (now === undefined) return;
+        if (JSON.stringify(now) !== JSON.stringify(given)) {
+          given = now;
+          yield now;
+        }
+      }
+      for await (const event of events) {
+        if (event["at"] !== undefined) last = Number(event["at"]);
+        if (event["what"] === "machine_removed" || (event["what"] === "changed" && event["changed"]?.["gone"])) return;
+        const now = await this.get(id);
+        if (JSON.stringify(now) === JSON.stringify(given)) continue;
+        given = now;
+        yield now;
+      }
+      // The events ended under the watch: given up by the caller, it ends; else it follows them again from where
+      // they stopped, a moment later, so that a stream that keeps ending does not spin.
+      if (!(await pause(followAgainAfter, options.signal))) return;
     }
+  }
+
+  /** The machine, or nothing once it has been removed. */
+  async #present(id: MachineId): Promise<Machine | undefined> {
+    try {
+      return await this.get(id);
+    } catch (error) {
+      if (error instanceof VirtaxError && error.failure.code === "no-such-machine") return undefined;
+      throw error;
+    }
+  }
+
+  async until(machine: Ref<Machine>, phase: Phase, options: Cancel = {}): Promise<Machine> {
+    for await (const now of this.watch(machine, options)) {
+      if (now.phase === phase) return now;
+    }
+    // The watch ends when the caller gives the wait up or the machine is removed: never answered as arrived.
+    if (options.signal?.aborted) throw options.signal.reason;
+    const now = await this.get(ref(machine));
+    if (now.phase === phase) return now;
+    return this.until(machine, phase, options);
   }
 
   async net(machine: Ref<Machine>, name: string): Promise<NetState> {

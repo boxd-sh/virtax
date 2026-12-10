@@ -96,6 +96,8 @@ These are beyond the control API's own operations. Each says what it calls:
   cluster's events from before the call and reads the machine until it is there, and ends with an [`Arrival`]. It
   has no time limit of its own; dropping it gives up the wait, never what was asked.
 - [`MachineHandle::watch`]: the machine each time something of it changes, until it is removed.
+- [`MachineHandle::until`]: the machine once it is in a phase, without asking anything of it; it follows the cluster's
+  events and reads the machine, and a machine removed meanwhile ends it with `NoSuchMachine`.
 - [`Size::default`]: 1 processor and 1 GiB of memory, as `vx machine create` gives a machine; set either with
   [`Size::cpus`] or [`Size::memory`] and the other keeps its default.
 - A boot disk made and waited for in one call: `wait()` on [`Disks::from_image`] and [`Disks::from_url`], and

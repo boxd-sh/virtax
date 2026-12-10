@@ -376,6 +376,30 @@ impl MachineHandle {
         Watch::start(self.client.clone(), self.id.clone())
     }
 
+    /// Waits until the machine is in `phase`, without asking anything of it, and answers it as it is then: so a
+    /// machine whose command ends by itself is waited for until it has stopped, and then says how its command ended.
+    /// It follows the cluster's events from before it reads the machine, has no time limit of its own, and dropping
+    /// it gives up only the wait. A machine nothing carries to `phase` is waited for until the wait is dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`Missing::NoSuchMachine`](crate::Missing::NoSuchMachine) when it is removed meanwhile, or was not there; and
+    /// what reading it or following the events gives.
+    pub async fn until(&self, phase: Phase) -> Result<Machine, Error> {
+        let mut changes = self.watch();
+        while let Some(now) = changes.next().await {
+            let now = now?;
+            if now.phase == phase {
+                return Ok(now);
+            }
+        }
+        Err(self.get().await.err().unwrap_or_else(|| {
+            Error::Missing(crate::Missing::NoSuchMachine {
+                machine: self.id.clone(),
+            })
+        }))
+    }
+
     /// Gives a running machine this many more processors.
     ///
     /// Reads the machine, then asks for the total: two callers at once can undo one another. Where that matters,

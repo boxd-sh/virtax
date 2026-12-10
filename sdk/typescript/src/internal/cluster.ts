@@ -95,19 +95,27 @@ export class Nodes$ implements Nodes {
   async drain(node: NodeName, options: { wait?: boolean } & Cancel = {}): Promise<Node> {
     const draining = memberOut(await this.wire.unary("Cluster", "Drain", { node }, options));
     if (options.wait === false || draining.membership === "drained") return draining;
-    const stop = new AbortController();
-    const signal = options.signal ? AbortSignal.any([options.signal, stop.signal]) : stop.signal;
-    const events = this.wire.stream("Cluster", "Events", { node, follow: true }, { signal });
-    try {
-      const now = await this.get(node);
-      if (now.membership === "drained") return now;
-      for await (const event of events) {
-        const out = eventOut(event);
-        if (out?.what === "node-membership" && out.node === node && out.to === "drained") break;
+    // Followed until the worker is drained: a wait given up ends with the reason it was given up for, never as if the
+    // worker were drained, and events that end under the wait are followed again a moment later.
+    for (;;) {
+      const stop = new AbortController();
+      const signal = options.signal ? AbortSignal.any([options.signal, stop.signal]) : stop.signal;
+      const events = this.wire.stream("Cluster", "Events", { node, follow: true }, { signal });
+      try {
+        const now = await this.get(node);
+        if (now.membership === "drained") return now;
+        for await (const event of events) {
+          const out = eventOut(event);
+          if (out?.what === "node-membership" && out.node === node && out.to === "drained") break;
+        }
+        if (options.signal?.aborted) throw options.signal.reason;
+        const after = await this.get(node);
+        if (after.membership === "drained") return after;
+      } finally {
+        stop.abort();
       }
-      return await this.get(node);
-    } finally {
-      stop.abort();
+      await new Promise((later) => setTimeout(later, 250));
+      if (options.signal?.aborted) throw options.signal.reason;
     }
   }
 

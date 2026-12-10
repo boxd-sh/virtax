@@ -1743,3 +1743,41 @@ async fn remove_says_the_disks_it_leaves_and_removes_them_when_asked() {
     );
     assert!(!has(&ORDER, "remove d-old"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_waits_for_a_phase_without_asking_and_shows_the_machine() {
+    let api = serve(63).await;
+    let output = vx(api, &["machine", "wait", "m-json-stop", "stopped"], b"").await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let shown = text(&output.stdout);
+    assert!(shown.contains("ID: m-json-stop\n"), "{shown}");
+    assert!(shown.contains("Phase: stopped\n"), "{shown}");
+    assert!(
+        text(&output.stderr).contains("Waiting for the machine m-json-stop to be stopped"),
+        "{}",
+        text(&output.stderr)
+    );
+    let output = vx(api, &["machine", "wait", "m-1", "sleeping"], b"").await;
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_for_a_phase_nothing_brings_ends_only_when_interrupted() {
+    let api = serve(64).await;
+    let child = Command::new(CLI)
+        .args(["machine", "wait", "m-off", "stopped"])
+        .env("VIRTAX_API", api.to_string())
+        .env("VIRTAX_API_KEY", "secret")
+        .env("HOME", home("interrupted"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("vx to start");
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id().expect("a pid")).expect("a pid"));
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).expect("the signal is sent");
+    let output = child.wait_with_output().await.expect("vx to end");
+    assert_eq!(output.status.code(), Some(130), "{}", text(&output.stderr));
+    assert!(output.stdout.is_empty());
+}
