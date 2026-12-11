@@ -3965,7 +3965,11 @@ fn fail_points(state: &mut State) {
             failed.push((point.id.clone(), String::from(why)));
         }
     }
+    let fifth = crate::rules::fifth(state);
     for (id, why) in failed {
+        if fifth {
+            fail_frozen(state, &id, &why);
+        }
         state.update::<Points, _>(&id, |point| point.failed = Some(why));
         state.carried.remove(&id);
         state.delete::<PointsTaken>(&id);
@@ -3982,6 +3986,25 @@ fn fail_points(state: &mut State) {
 
 #[cfg(test)]
 mod same_order_tests;
+
+/// From the fifth rules: each disk the point `id` froze that is not made
+/// yet is failed with it, so whoever waits for that disk hears that it
+/// could not be made, as of a disk whose image could not be made. A disk
+/// made already stays as it is.
+fn fail_frozen(state: &mut State, id: &str, why: &str) {
+    let Some(point) = state.table::<Points>().get(&String::from(id)) else {
+        return;
+    };
+    let frozen: HashSet<String> = point.disks.iter().map(|disk| disk.disk.clone()).collect();
+    let told = format!("its point {id} failed: {why}");
+    for disk in state
+        .disks
+        .iter_mut()
+        .filter(|disk| !disk.ready && frozen.contains(&disk.id))
+    {
+        disk.failed = Some(told.clone());
+    }
+}
 
 /// A machine made from a point and waiting to start rests stopped, and says
 /// why, once that point has failed or is gone: nothing can start it from it.

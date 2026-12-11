@@ -93,3 +93,71 @@ fn at_the_raise_the_points_are_numbered_in_the_order_they_stand() {
         "a point captured after the raise stands last"
     );
 }
+
+fn failing(rules: u32) -> State {
+    let mut state = holding(
+        proto::State {
+            rules,
+            disks: vec![
+                model::Disk {
+                    id: String::from("dsk_frozen"),
+                    ..Default::default()
+                },
+                model::Disk {
+                    id: String::from("dsk_made"),
+                    ready: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+        [model::Point {
+            disks: vec![
+                model::PointDisk {
+                    name: String::from("boot"),
+                    disk: String::from("dsk_frozen"),
+                },
+                model::PointDisk {
+                    name: String::from("data"),
+                    disk: String::from("dsk_made"),
+                },
+            ],
+            ..point("pnt_lost", "dsk_frozen")
+        }],
+        [],
+    );
+    fail_points(&mut state);
+    state
+}
+
+#[test]
+fn from_the_fifth_rules_a_point_that_fails_leaves_each_disk_it_froze_failed() {
+    let state = failing(5);
+    assert!(
+        state
+            .table::<Points>()
+            .get(&String::from("pnt_lost"))
+            .unwrap()
+            .failed
+            .is_some()
+    );
+    let frozen = &state.disks[0];
+    assert!(!frozen.ready);
+    assert_eq!(
+        frozen.failed.as_deref(),
+        Some(
+            "its point pnt_lost failed: its machine was removed before the point's state was kept"
+        ),
+        "whoever waits for the disk hears it could not be made"
+    );
+    assert!(
+        state.disks[1].ready && state.disks[1].failed.is_none(),
+        "a disk made already stays as it is"
+    );
+}
+
+#[test]
+fn below_the_fifth_rules_a_point_that_fails_leaves_its_disks_as_they_were() {
+    let state = failing(4);
+    assert!(state.disks.iter().all(|disk| disk.failed.is_none()));
+}
