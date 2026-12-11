@@ -7,7 +7,7 @@ use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use crate::certificates::{Certificate, CertificateSource, Issuer, IssuerFound, IssuerList};
 use crate::disk::{Disk, DiskState, ImageSays};
 use crate::error::{
-    AskedPort, Conflict, Error, Exhausted, Forbidden, Invalid, Missing, Unavailable, Unready,
+    AskedPort, Conflict, Error, Exhausted, Forbidden, Given, Invalid, Missing, Unavailable, Unready,
 };
 use crate::hosts::{Host, HostDns, HostTarget};
 use crate::machine::{
@@ -64,7 +64,7 @@ fn object<S: Serializer>(serializer: S) -> Result<Object<S::SerializeMap>, S::Er
 
 impl Serialize for Bytes {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_u64(self.get())
+        serializer.serialize_u128(self.whole())
     }
 }
 
@@ -72,7 +72,7 @@ impl Serialize for Most {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut out = object(serializer)?;
         out.field("cpus", &self.cpus.unwrap_or_default())?;
-        out.field("memory", &self.memory.map(Bytes::get).unwrap_or_default())?;
+        out.field("memory", &self.memory.map(Bytes::whole).unwrap_or_default())?;
         out.end()
     }
 }
@@ -464,6 +464,13 @@ fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<()
             out.field("zone", zone)
         }
         Invalid::NoIssuer | Invalid::NotAKey => Ok(()),
+        Invalid::NotAsGiven { field, given } => {
+            out.field("field", field)?;
+            match given {
+                Given::Span(span) => out.field("given", &format!("{span:?}")),
+                Given::Total(total) => out.field("given", total),
+            }
+        }
         Invalid::OutsideZones { hostname } | Invalid::CannotProveWildcard { hostname } => {
             out.field("hostname", hostname)
         }

@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
+import { useWrongInForm } from "@/ui/form";
 import { TextField } from "@/ui/text-field";
 
 const whole = /^-?\d+$/;
@@ -6,6 +7,11 @@ const whole = /^-?\d+$/;
 function read(typed: string): number | undefined {
   const trimmed = typed.trim();
   return whole.test(trimmed) ? Number(trimmed) : undefined;
+}
+
+function fitting(value: number | undefined, least: number | undefined, most: number | undefined): number | undefined {
+  if (value === undefined || (least !== undefined && value < least) || (most !== undefined && value > most)) return undefined;
+  return value;
 }
 
 export function NumberField({
@@ -33,8 +39,8 @@ export function NumberField({
   const [room, setRoom] = useState(0);
   const unitRef = useRef<HTMLSpanElement>(null);
 
-  if (read(typed) !== holds) {
-    setTyped(holds === undefined ? "" : String(holds));
+  if (holds !== undefined && read(typed) !== holds) {
+    setTyped(String(holds));
   }
 
   useLayoutEffect(() => {
@@ -55,11 +61,15 @@ export function NumberField({
 
   const change = (next: string) => {
     setTyped(next);
-    set(read(next));
+    set(fitting(read(next), least, most));
   };
 
+  const at = useWrongInForm(label, wrong);
+
   return (
-    <TextField
+    <>
+      <span ref={at} hidden />
+      <TextField
       label={label}
       holds={typed}
       set={change}
@@ -82,5 +92,6 @@ export function NumberField({
         )
       }
     />
+    </>
   );
 }

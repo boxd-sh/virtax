@@ -23,6 +23,7 @@
 //! [`Debug`] prints it whole, with its class, the API's name for it and every field.
 
 use std::fmt;
+use std::time::Duration;
 
 use prost::Message;
 use tonic::Code;
@@ -326,6 +327,14 @@ pub enum Invalid {
         /// The port asked for.
         port: u16,
     },
+    /// The SDK refused to send a number its field cannot carry as it was given: not whole in the field's unit, or
+    /// more than the field holds. Nothing was sent.
+    NotAsGiven {
+        /// The field, as the control API names it.
+        field: String,
+        /// What was given.
+        given: Given,
+    },
     /// This is not a public key in OpenSSH's form.
     NotAKey,
     /// This is not a port, or not a span of ports.
@@ -448,6 +457,7 @@ impl Invalid {
             Self::PortNotGiven { .. } => "the range never gives out this port",
             Self::NotAPort { .. } => "this is not a port, or not a span of ports",
             Self::NotAKey => "this is not a public key in OpenSSH's form",
+            Self::NotAsGiven { .. } => "the field cannot carry this number as it was given",
             Self::Unneeded { .. } => "a host that passes TLS through has no certificate",
             Self::NotInZone { .. } => "the name is not in the zone",
             Self::NoIssuer => {
@@ -472,6 +482,24 @@ impl Invalid {
             Self::NoApi { .. } => "no API was given, and the variable that names it is not set",
             Self::NotReadable { .. } => "the variable does not hold what it stands for",
             Self::Other { reason, .. } => reason,
+        }
+    }
+}
+
+/// A number a caller gave that its field cannot carry: [`Invalid::NotAsGiven`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Given {
+    /// A length of time.
+    Span(Duration),
+    /// A number worked out from what was given, such as a machine's processors and the ones added.
+    Total(u128),
+}
+
+impl fmt::Display for Given {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Span(span) => write!(f, "{span:?}"),
+            Self::Total(total) => write!(f, "{total}"),
         }
     }
 }
@@ -517,6 +545,9 @@ impl fmt::Display for Invalid {
                 .field("range", range)
                 .field("port", port),
             Self::NotAKey => Said::new(self.reason()),
+            Self::NotAsGiven { field, given } => Said::new(self.reason())
+                .field("field", field)
+                .field("given", given),
             Self::NotAPort {
                 asked: AskedPort::Port(port),
             } => Said::new(self.reason()).field("port", port),

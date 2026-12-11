@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { SelectField } from "@/ui/select-field";
+import { useWrongInForm } from "@/ui/form";
 import { TextField } from "@/ui/text-field";
 
 export type Unit = "MiB" | "GiB" | "TiB";
@@ -48,7 +49,7 @@ export function SizeField({
   const [unit, setUnit] = useState<Unit>(unitFor(holds));
   const [typed, setTyped] = useState(holds === undefined ? "" : written(holds, unitFor(holds)));
 
-  if (bytesFrom(typed, unit) !== holds) {
+  if (holds !== undefined && bytesFrom(typed, unit) !== holds) {
     const next = unitFor(holds);
     setUnit(next);
     setTyped(holds === undefined ? "" : written(holds, next));
@@ -64,13 +65,21 @@ export function SizeField({
           ? `At least ${written(least, unitFor(least))} ${unitFor(least)}`
           : undefined;
 
+  const handed = (text: string, of: Unit) => {
+    const given = bytesFrom(text, of);
+    return given === undefined || (least !== undefined && given < least) ? undefined : given;
+  };
+  const at = useWrongInForm(label, wrong);
+
   return (
-    <TextField
+    <>
+      <span ref={at} hidden />
+      <TextField
       label={label}
       holds={typed}
       set={(next) => {
         setTyped(next);
-        set(bytesFrom(next, unit));
+        set(handed(next, unit));
       }}
       hint={hint}
       problem={problem ?? wrong}
@@ -91,11 +100,12 @@ export function SizeField({
           choose={(next) => {
             const now = next ?? unit;
             setUnit(now);
-            set(bytesFrom(typed, now));
+            set(handed(typed, now));
           }}
           triggerClassName="-ml-px w-[76px] shrink-0 rounded-l-none font-mono focus-visible:relative focus-visible:z-[1]"
         />
       }
     />
+    </>
   );
 }

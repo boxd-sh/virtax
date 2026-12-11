@@ -91,6 +91,10 @@ impl Future for Arriving {
 }
 
 impl Arriving {
+    pub(crate) fn refused(refused: Error) -> Self {
+        Self(Box::pin(std::future::ready(Err(refused))))
+    }
+
     pub(crate) fn new(
         client: Client,
         machine: Option<MachineId>,

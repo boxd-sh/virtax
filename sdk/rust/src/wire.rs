@@ -3,6 +3,40 @@ use std::time::{Duration, SystemTime};
 
 use virtax_machine::proto as model;
 
+use crate::error::{Error, Given, Invalid};
+
+/// How a number a caller gave goes on the wire.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Carried {
+    /// A length of time, in whole seconds.
+    Seconds(Duration),
+    /// A length of time, in whole milliseconds.
+    Millis(Duration),
+    /// A number worked out from what the caller gave, such as a total.
+    Total(u128),
+}
+
+/// The one way a number reaches a request when its type does not already bound it: as it was given, or refused
+/// before anything is sent.
+pub(crate) fn as_given<T: TryFrom<u128>>(field: &str, carried: Carried) -> Result<T, Error> {
+    let refused = || {
+        Error::Invalid(Invalid::NotAsGiven {
+            field: field.to_owned(),
+            given: match carried {
+                Carried::Seconds(span) | Carried::Millis(span) => Given::Span(span),
+                Carried::Total(total) => Given::Total(total),
+            },
+        })
+    };
+    let count = match carried {
+        Carried::Seconds(span) if span.subsec_nanos() == 0 => u128::from(span.as_secs()),
+        Carried::Millis(span) if span.subsec_nanos() % 1_000_000 == 0 => span.as_millis(),
+        Carried::Seconds(_) | Carried::Millis(_) => return Err(refused()),
+        Carried::Total(total) => total,
+    };
+    T::try_from(count).map_err(|_| refused())
+}
+
 pub(crate) fn time(at: Option<&prost_types::Timestamp>) -> Option<SystemTime> {
     let at = at?;
     let seconds = u64::try_from(at.seconds).ok()?;

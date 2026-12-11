@@ -252,7 +252,7 @@ impl DiskHandle {
     pub async fn grow(&self, size: Bytes) -> Result<Disk, Error> {
         let request = api::GrowRequest {
             disk: self.id.clone().into(),
-            size: size.get(),
+            size: size.sent("size")?,
         };
         let disk = self.client.services.disk.clone().grow(request).await?;
         Ok(Disk::from_wire(disk.into_inner()))
@@ -313,7 +313,7 @@ impl CreateDisk {
 
 sends!(CreateDisk => Disk, |this| {
     let request = api::CreateRequest {
-        size: this.size.get(),
+        size: this.size.sent("size")?,
         described: this.described.wire(),
     };
     let disk = this.client.services.disk.clone().create(request).await?;

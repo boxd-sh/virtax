@@ -1,6 +1,7 @@
 import type { Bytes, Cancel, Described, DiskId, Duplex, Json, MachineId, Matching, NetworkId, NodeName, Ref, Seconds, ServiceName } from "../common.js";
 import type { Egress, Network, Rule } from "../network.js";
 import type { Disk } from "../disk.js";
+import { notANumber } from "./given.js";
 import type { Point } from "../point.js";
 import type { SecretRef } from "../secret.js";
 import type { GuestChannel } from "../services.js";
@@ -58,7 +59,8 @@ export function portOrRangeOut(wire: W): number | { from: number; to: number } {
 }
 
 export function portOrRangeIn(port: number | { from: number; to: number }): W {
-  return typeof port === "number" ? { port } : { ports: { from: port.from, to: port.to } };
+  if (port === null || port === undefined) throw notANumber("port", port);
+  return typeof port === "object" ? { ports: { from: port.from, to: port.to } } : { port };
 }
 
 function ruleOut(wire: W): Rule {
@@ -403,7 +405,7 @@ export class Machines$ implements Machines {
         }
       }
       for await (const event of events) {
-        if (event["at"] !== undefined) last = Number(event["at"]);
+        if (event["at"] !== undefined) last = event["at"];
         if (event["what"] === "machine_removed" || (event["what"] === "changed" && event["changed"]?.["gone"])) return;
         const now = await this.get(id);
         if (JSON.stringify(now) === JSON.stringify(given)) continue;
@@ -547,7 +549,7 @@ export class Machines$ implements Machines {
             if (ending.signal.aborted) throw ending.signal.reason;
             events = await follow();
           } else {
-            if (got.next.value["at"] !== undefined) last = Number(got.next.value["at"]);
+            if (got.next.value["at"] !== undefined) last = got.next.value["at"];
             if (!about(got.next.value, machine)) continue;
           }
         }
