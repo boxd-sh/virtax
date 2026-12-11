@@ -510,6 +510,55 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
 /// takes them out of the generated state.
 const HELD: &[&str] = proto::HELD_FIELDS;
 
+/// Files where a field named as a kind held as a table is another thing,
+/// which no state ever held: each file with that field.
+const OTHER_THINGS: &[(&str, &str)] = &[
+    // a report's own report, and a queued report's
+    ("cluster/examples/order.rs", "reported"),
+    ("cluster/examples/wholes.rs", "reported"),
+    ("cluster/src/apply.rs", "reported"),
+    ("cluster/src/apply/order.rs", "reported"),
+    ("cluster/src/apply/unchanged.rs", "reported"),
+    ("cluster/src/proposer.rs", "reported"),
+    ("cluster/tests/same_state.rs", "reported"),
+    ("worker/bin/src/real.rs", "reported"),
+    ("worker/bin/src/real/batch_tests.rs", "reported"),
+    ("worker/bin/src/real_batch_tests.rs", "reported"),
+    ("worker/bin/src/real_leader_tests.rs", "reported"),
+    ("worker/bin/src/reported.rs", "reported"),
+    ("worker/bin/src/work/tests/hibernation.rs", "reported"),
+    ("worker/bin/src/work/tests/hibernation/order.rs", "reported"),
+    // a vsock connection's count of what it told its peer it consumed
+    ("worker/vmm/src/vm/virtio/vsock/connections.rs", "reported"),
+    // the worker's own view of the disks it makes and the images' layers
+    ("worker/bin/src/control.rs", "making"),
+    ("worker/bin/src/link.rs", "images"),
+    ("worker/bin/src/link/gone_tests.rs", "images"),
+    ("worker/bin/src/real.rs", "images"),
+    ("worker/bin/src/real.rs", "making"),
+    ("worker/bin/src/state.rs", "images"),
+    ("worker/bin/src/state.rs", "making"),
+    ("worker/bin/src/work.rs", "images"),
+    ("worker/bin/src/work.rs", "making"),
+    ("worker/bin/src/work/tests.rs", "images"),
+    ("worker/bin/src/work/tests.rs", "making"),
+    ("worker/bin/src/work/tests/disks.rs", "making"),
+    // a file made beside its place before it is renamed in
+    ("cluster/src/raft/made.rs", "making"),
+    ("cluster/src/raft/made/tests.rs", "making"),
+    ("worker/bin/src/services/guest.rs", "making"),
+    ("worker/bin/src/services/host.rs", "making"),
+    // the machine being made by vx's command
+    ("cli/src/machine.rs", "making"),
+    // the images' table the collection reads through
+    ("cluster/src/apply/pool.rs", "images"),
+    // the rows a test lists beside the rest it builds
+    ("cluster/src/apply/pool/collect_oracle_tests.rs", "images"),
+    ("cluster/src/apply/pool/collect_oracle_tests.rs", "making"),
+    ("cluster/tests/same_state/generator.rs", "images"),
+    ("cluster/tests/same_state/generator.rs", "making"),
+];
+
 #[test]
 fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -532,6 +581,12 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
         let text = std::fs::read_to_string(&file).expect("read");
         for (at, line) in text.lines().enumerate() {
             for field in HELD {
+                if OTHER_THINGS
+                    .iter()
+                    .any(|(other, named)| relative == Path::new(other) && named == field)
+                {
+                    continue;
+                }
                 let reads = line
                     .match_indices(&format!(".{field}"))
                     .any(|(start, found)| {
@@ -1249,5 +1304,6 @@ pub(crate) mod allocations {
 
 mod bytes;
 mod derived;
+mod images;
 mod indexes;
 mod writes;
