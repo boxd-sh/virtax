@@ -1,11 +1,23 @@
 use std::fmt::Write as _;
 use std::fs;
+use std::io::{self, Write as _};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose,
+    PublicKeyData,
 };
+
+use crate::failure::{Failure, Lack};
+
+const SEALING_KEY: &str = "kek";
+const NODE_KEY: &str = "node-key";
+const CERTIFICATE: &str = "ca.pem";
+const AUTHORITY_KEY: &str = "ca-key.pem";
+const API_KEY: &str = "api-key";
+const LINKS_FOLLOWED: usize = 40;
 
 #[derive(Debug, Clone)]
 pub struct ClusterState {
@@ -17,35 +29,259 @@ pub struct ClusterState {
     pub api_key: Option<String>,
 }
 
+/// The steps the state is written with: a file is created with its mode from
+/// the start, and is on disk only once it is synced.
+pub trait Steps {
+    fn create_dir(&self, path: &Path) -> io::Result<()>;
+    fn create_file(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+    fn sync_file(&self, path: &Path) -> io::Result<()>;
+    fn sync_dir(&self, path: &Path) -> io::Result<()>;
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+}
+
+pub struct Disk;
+
+/// A new file that only its owner can read or write, from the moment it is
+/// there.
+pub(crate) fn private_file(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+impl Steps for Disk {
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+
+    fn create_file(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        private_file(path)?.write_all(bytes)
+    }
+
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        fs::File::open(path)?.sync_all()
+    }
+
+    fn sync_dir(&self, path: &Path) -> io::Result<()> {
+        fs::File::open(path)?.sync_all()
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
+    }
+}
+
+enum Look {
+    Missing,
+    Empty,
+    There,
+}
+
+fn look(dir: &Path) -> Result<Look> {
+    match fs::read_dir(dir) {
+        Ok(mut entries) => Ok(match entries.next() {
+            None => Look::Empty,
+            Some(_) => Look::There,
+        }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Look::Missing),
+        Err(error) => {
+            Err(error).with_context(|| format!("failed to read state directory {}", dir.display()))
+        }
+    }
+}
+
+/// Where `dir` leads once every link on it is followed: the state is made and
+/// read there.
+fn followed(dir: &Path) -> Result<PathBuf> {
+    let mut path = dir.to_path_buf();
+    for _ in 0..LINKS_FOLLOWED {
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = fs::read_link(&path)
+                    .with_context(|| format!("failed to read the link {}", path.display()))?;
+                path = parent_of(&path).join(target);
+            }
+            _ => return Ok(path),
+        }
+    }
+    anyhow::bail!("{} is a link that leads to no end", dir.display())
+}
+
+/// The lock every run takes on the directory a state is made in, from before
+/// the state is looked at until it is whole or refused: a second run waits.
+fn hold(parent: &Path) -> Result<fs::File> {
+    let held = fs::File::open(parent)
+        .with_context(|| format!("failed to open directory {}", parent.display()))?;
+    held.lock()
+        .with_context(|| format!("failed to lock directory {}", parent.display()))?;
+    Ok(held)
+}
+
+/// What a secret of the state reads as: a key of 64 hex characters, or
+/// nothing that counts as one.
+fn secret(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let key = text.trim();
+    (key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| key.to_owned())
+}
+
+enum Authority {
+    Absent,
+    Whole {
+        certificate: String,
+        key: String,
+    },
+    /// A making cut between its two renames: one of the pair in place, the
+    /// other written aside beside it, and the two belong together.
+    Cut {
+        certificate: String,
+        key: String,
+        aside: PathBuf,
+        to: PathBuf,
+    },
+    NotWhole,
+}
+
+fn asides(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let prefix = format!(".{name}.new-");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|entry| entry.path())
+        .collect();
+    found.sort();
+    found
+}
+
+fn authority(dir: &Path) -> Authority {
+    let (certificate, key) = (dir.join(CERTIFICATE), dir.join(AUTHORITY_KEY));
+    let read = |path: &Path| fs::read_to_string(path).ok();
+    match (read(&certificate), read(&key)) {
+        (None, None) if !certificate.exists() && !key.exists() => Authority::Absent,
+        (Some(certificate), Some(key)) if belong_together(&certificate, &key) => {
+            Authority::Whole { certificate, key }
+        }
+        (Some(certificate), None) if !key.exists() => asides(dir, AUTHORITY_KEY)
+            .into_iter()
+            .find_map(|aside| {
+                let found = read(&aside)?;
+                belong_together(&certificate, &found).then(|| Authority::Cut {
+                    certificate: certificate.clone(),
+                    key: found,
+                    aside,
+                    to: key.clone(),
+                })
+            })
+            .unwrap_or(Authority::NotWhole),
+        (None, Some(found_key)) if !certificate.exists() => asides(dir, CERTIFICATE)
+            .into_iter()
+            .find_map(|aside| {
+                let found = read(&aside)?;
+                belong_together(&found, &found_key).then(|| Authority::Cut {
+                    certificate: found,
+                    key: found_key.clone(),
+                    aside,
+                    to: certificate.clone(),
+                })
+            })
+            .unwrap_or(Authority::NotWhole),
+        _ => Authority::NotWhole,
+    }
+}
+
+/// Whether `certificate` is one PEM certificate whose public key is the one of
+/// the PEM key `key`.
+fn belong_together(certificate: &str, key: &str) -> bool {
+    let Ok((_, pem)) = x509_parser::pem::parse_x509_pem(certificate.as_bytes()) else {
+        return false;
+    };
+    if pem.label != "CERTIFICATE" {
+        return false;
+    }
+    let Ok(parsed) = pem.parse_x509() else {
+        return false;
+    };
+    let Ok(pair) = KeyPair::from_pem(key) else {
+        return false;
+    };
+    parsed.tbs_certificate.subject_pki.raw == pair.subject_public_key_info().as_slice()
+}
+
 impl ClusterState {
     pub fn load_or_init(dir: &Path, need_default_ca: bool) -> Result<Self> {
-        fs::create_dir_all(dir)
-            .with_context(|| format!("failed to create state directory {}", dir.display()))?;
-        restrict_dir_permissions(dir)?;
+        Self::load_or_make(dir, need_default_ca, &Disk)
+    }
 
-        let kek = read_or_create_secret(&dir.join("kek"), random_hex_32)?;
-        let node_key = read_or_create_secret(&dir.join("node-key"), random_hex_32)?;
-
-        let (ca_cert_pem, ca_key_pem) = if need_default_ca {
-            let cert_path = dir.join("ca.pem");
-            let key_path = dir.join("ca-key.pem");
-            if cert_path.exists() && key_path.exists() {
-                let cert = fs::read_to_string(&cert_path)
-                    .with_context(|| format!("failed to read {}", cert_path.display()))?;
-                let key = fs::read_to_string(&key_path)
-                    .with_context(|| format!("failed to read {}", key_path.display()))?;
-                (Some(cert), Some(key))
-            } else {
-                let (cert, key) = generate_default_ca()?;
-                write_secret_file(&cert_path, &cert)?;
-                write_secret_file(&key_path, &key)?;
-                (Some(cert), Some(key))
+    /// The state in `dir`: made whole at once when it is missing or empty,
+    /// refused when it is there and not whole, nothing written then. One run
+    /// at a time looks at it and makes it.
+    pub fn load_or_make(dir: &Path, need_default_ca: bool, steps: &dyn Steps) -> Result<Self> {
+        let real = followed(dir)?;
+        let parent = parent_of(&real);
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        let _held = hold(parent)?;
+        match look(&real)? {
+            Look::Missing | Look::Empty => make(&real, need_default_ca, steps)?,
+            Look::There => {}
+        }
+        let kek = secret(&real.join(SEALING_KEY));
+        let node_key = secret(&real.join(NODE_KEY));
+        let found = match need_default_ca {
+            true => authority(&real),
+            false => Authority::Absent,
+        };
+        let mut lacks = Vec::new();
+        if kek.is_none() {
+            lacks.push(Lack::SealingKey);
+        }
+        if node_key.is_none() {
+            lacks.push(Lack::NodeKey);
+        }
+        if matches!(found, Authority::NotWhole) {
+            lacks.push(Lack::Authority);
+        }
+        let (Some(kek), Some(node_key), true) = (kek, node_key, lacks.is_empty()) else {
+            return Err(Failure::StateNotWhole {
+                state: dir.to_path_buf(),
+                lacks,
             }
-        } else {
-            (None, None)
+            .into());
+        };
+        let (ca_cert_pem, ca_key_pem) = match (need_default_ca, found) {
+            (false, _) => (None, None),
+            (true, Authority::Whole { certificate, key }) => (Some(certificate), Some(key)),
+            (
+                true,
+                Authority::Cut {
+                    certificate,
+                    key,
+                    aside,
+                    to,
+                },
+            ) => {
+                steps
+                    .rename(&aside, &to)
+                    .with_context(|| format!("failed to put {} in place", to.display()))?;
+                steps
+                    .sync_dir(&real)
+                    .with_context(|| format!("failed to sync {}", real.display()))?;
+                (Some(certificate), Some(key))
+            }
+            (true, Authority::Absent) => {
+                let (certificate, key) = generate_default_ca()?;
+                make_authority(steps, &real, &certificate, &key)?;
+                (Some(certificate), Some(key))
+            }
+            (true, Authority::NotWhole) => unreachable!("an authority not whole is refused above"),
         };
 
-        let api_key_path = dir.join("api-key");
+        let api_key_path = real.join(API_KEY);
         let api_key = if api_key_path.exists() {
             let text = fs::read_to_string(&api_key_path)
                 .with_context(|| format!("failed to read {}", api_key_path.display()))?;
@@ -70,36 +306,153 @@ impl ClusterState {
     }
 
     pub fn api_key_path(&self) -> PathBuf {
-        self.dir.join("api-key")
+        self.dir.join(API_KEY)
     }
 
     pub fn save_api_key(&mut self, key: &str) -> Result<()> {
         let trimmed = key.trim();
-        write_secret_file(&self.api_key_path(), &format!("{trimmed}\n"))?;
+        let real = followed(&self.dir)?;
+        write_whole(&Disk, &real, API_KEY, format!("{trimmed}\n").as_bytes())?;
         self.api_key = Some(trimmed.to_owned());
         Ok(())
     }
 }
 
-fn read_or_create_secret(path: &Path, make: fn() -> Result<String>) -> Result<String> {
-    if path.exists() {
-        let existing = fs::read_to_string(path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        let trimmed = existing.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_owned());
-        }
+fn parent_of(dir: &Path) -> &Path {
+    match dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
     }
-    let secret = make()?;
-    write_secret_file(path, &format!("{secret}\n"))?;
-    Ok(secret)
 }
 
-fn random_hex_32() -> Result<String> {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("randomness failed: {error}"))?;
-    let mut out = String::with_capacity(64);
-    for byte in bytes {
+fn making_prefix(dir: &Path) -> String {
+    let name = dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state".to_owned());
+    format!(".{name}.making-")
+}
+
+/// Makes the state whole beside `dir` and puts it in place as one. Called
+/// with the lock held, so a making found beside it is a cut run's and is
+/// removed; a making of this run that fails is removed too.
+fn make(dir: &Path, need_default_ca: bool, steps: &dyn Steps) -> Result<()> {
+    let parent = parent_of(dir);
+    let prefix = making_prefix(dir);
+    for entry in fs::read_dir(parent)
+        .with_context(|| format!("failed to read directory {}", parent.display()))?
+        .flatten()
+    {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    let making = parent.join(format!("{prefix}{}", random_hex(8)?));
+    steps
+        .create_dir(&making)
+        .with_context(|| format!("failed to make the state in {}", making.display()))?;
+    match fill(&making, need_default_ca, steps) {
+        Ok(()) => {}
+        Err(error) => {
+            let _ = fs::remove_dir_all(&making);
+            return Err(error);
+        }
+    }
+    if let Err(error) = steps.rename(&making, dir) {
+        let _ = fs::remove_dir_all(&making);
+        return Err(error)
+            .with_context(|| format!("failed to put the state in place at {}", dir.display()));
+    }
+    steps
+        .sync_dir(parent)
+        .with_context(|| format!("failed to sync {}", parent.display()))?;
+    Ok(())
+}
+
+fn fill(making: &Path, need_default_ca: bool, steps: &dyn Steps) -> Result<()> {
+    let made = |what: &str| format!("failed to make the state in {}: {what}", making.display());
+    let mut files = vec![
+        (SEALING_KEY, format!("{}\n", random_hex(32)?)),
+        (NODE_KEY, format!("{}\n", random_hex(32)?)),
+    ];
+    if need_default_ca {
+        let (certificate, key) = generate_default_ca()?;
+        files.push((AUTHORITY_KEY, key));
+        files.push((CERTIFICATE, certificate));
+    }
+    for (name, bytes) in &files {
+        let path = making.join(name);
+        steps
+            .create_file(&path, bytes.as_bytes())
+            .with_context(|| made(name))?;
+        steps.sync_file(&path).with_context(|| made(name))?;
+    }
+    steps.sync_dir(making).with_context(|| made("syncing it"))?;
+    Ok(())
+}
+
+fn aside(dir: &Path, name: &str) -> Result<PathBuf> {
+    Ok(dir.join(format!(".{name}.new-{}", random_hex(8)?)))
+}
+
+fn put_aside(steps: &dyn Steps, path: &Path, bytes: &[u8]) -> Result<()> {
+    steps
+        .create_file(path, bytes)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    steps
+        .sync_file(path)
+        .with_context(|| format!("failed to sync {}", path.display()))?;
+    Ok(())
+}
+
+/// Makes the authority in a state that is there: both files written aside
+/// and on disk first, then put in place one after the other, so that a run
+/// cut between the two leaves what the next run finishes.
+fn make_authority(steps: &dyn Steps, dir: &Path, certificate: &str, key: &str) -> Result<()> {
+    for stale in asides(dir, AUTHORITY_KEY)
+        .into_iter()
+        .chain(asides(dir, CERTIFICATE))
+    {
+        let _ = fs::remove_file(stale);
+    }
+    let (key_aside, certificate_aside) = (aside(dir, AUTHORITY_KEY)?, aside(dir, CERTIFICATE)?);
+    put_aside(steps, &key_aside, key.as_bytes())?;
+    put_aside(steps, &certificate_aside, certificate.as_bytes())?;
+    for (from, name) in [
+        (&key_aside, AUTHORITY_KEY),
+        (&certificate_aside, CERTIFICATE),
+    ] {
+        let to = dir.join(name);
+        steps
+            .rename(from, &to)
+            .with_context(|| format!("failed to put {} in place", to.display()))?;
+    }
+    steps
+        .sync_dir(dir)
+        .with_context(|| format!("failed to sync {}", dir.display()))?;
+    Ok(())
+}
+
+/// Writes `name` in `dir` whole: made aside with its mode, on disk, renamed
+/// over, and the directory's entry on disk.
+pub(crate) fn write_whole(steps: &dyn Steps, dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let path = dir.join(name);
+    let aside = aside(dir, name)?;
+    put_aside(steps, &aside, bytes)?;
+    steps
+        .rename(&aside, &path)
+        .with_context(|| format!("failed to put {} in place", path.display()))?;
+    steps
+        .sync_dir(dir)
+        .with_context(|| format!("failed to sync {}", dir.display()))?;
+    Ok(())
+}
+
+fn random_hex(bytes: usize) -> Result<String> {
+    let mut random = vec![0u8; bytes];
+    getrandom::fill(&mut random).map_err(|error| anyhow::anyhow!("randomness failed: {error}"))?;
+    let mut out = String::with_capacity(bytes * 2);
+    for byte in random {
         let _ = write!(&mut out, "{byte:02x}");
     }
     Ok(out)
@@ -118,25 +471,4 @@ fn generate_default_ca() -> Result<(String, String)> {
         .self_signed(&key_pair)
         .context("failed to self-sign default cluster CA")?;
     Ok((cert.pem(), key_pair.serialize_pem()))
-}
-
-fn write_secret_file(path: &Path, contents: &str) -> Result<()> {
-    fs::write(path, contents).with_context(|| format!("failed to write {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("failed to chmod 0600 {}", path.display()))?;
-    }
-    Ok(())
-}
-
-fn restrict_dir_permissions(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("failed to chmod 0700 {}", path.display()))?;
-    }
-    Ok(())
 }

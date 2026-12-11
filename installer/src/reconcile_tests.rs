@@ -980,9 +980,15 @@ fn module_swap(
     if depmod_fails_once {
         std::fs::write(dir.path().join("depmod-fails"), "").expect("depmod fails once");
     }
-    let put_back = install_node_function("swap_put_back")
-        .replace("/sbin/", "")
-        .replace("/proc/modules", &modules.display().to_string());
+    let put_back = format!(
+        "{}\n{}\n{}\n{}",
+        install_node_function("put_whole"),
+        install_node_function("put_text"),
+        install_node_function("modules_whole"),
+        install_node_function("swap_put_back")
+            .replace("/sbin/", "")
+            .replace("/proc/modules", &modules.display().to_string())
+    );
     let refused = format!(
         "{}\n{}",
         install_node_function("module_swap_holds"),
@@ -1380,8 +1386,10 @@ fn kvm_reload(
             &dir.path().join("modprobe.d").display().to_string(),
         );
     let script = format!(
-        "set -euo pipefail\nscratch='{}'\nrestart_worker=0\ndaemon_reload=0\nswap_armed=0\nswap_dest=''\nswap_before=''\nswap_new_loaded=0\nprograms_down=0\nsay() {{ :; }}\n{}\n{}\n{}\n{}\ntrap swap_put_back EXIT\n{reload}\n{function}\n{then}\n",
+        "set -euo pipefail\nscratch='{}'\nrestart_worker=0\ndaemon_reload=0\nswap_armed=0\nswap_dest=''\nswap_before=''\nswap_new_loaded=0\nprograms_down=0\nsay() {{ :; }}\n{}\n{}\n{}\n{}\n{}\n{}\ntrap swap_put_back EXIT\n{reload}\n{function}\n{then}\n",
         dir.path().display(),
+        install_node_function("put_whole"),
+        install_node_function("put_text"),
         install_node_function("is_module_param_enabled"),
         install_node_function("worker_program_files"),
         install_node_function("put_back_worker_programs"),

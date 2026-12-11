@@ -18,6 +18,7 @@ reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
 sha2.workspace = true
+x509-parser.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "time"] }
 toml.workspace = true
 tonic.workspace = true
