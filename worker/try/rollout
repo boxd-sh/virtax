@@ -91,6 +91,54 @@
 #   'worker_swap WORKER NODE_DIR SHA module; worker_up WORKER NODE_DIR SHA
 #   new || { worker_restore WORKER NODE_DIR SHA; exit 1; }', then the
 #   undrain and the checks by hand (rollout check SHA WORKER moves|ends).
+# - "The worker stopped" means BOTH its units: virtax-worker-HOST and
+#   virtax-storage-HOST run the same virtax-worker program, and the forget
+#   refuses while any virtax-worker process runs; worker_down stops both.
+# - A worker keeps some layers with no region on purpose, and names them,
+#   with why, in left-over.json beside its held.json: those under a region it
+#   let go while the machine may still be sent to it again (placed, on its
+#   way or expected there), given up once the machine runs there or no longer
+#   comes; and those whose forget the module refused or failed ("their forget
+#   was refused or failed, and is tried again"), tried again by its sweep.
+#   leftover-layers, drained and verify print them. Never forget one of those
+#   by hand. A name of the record the module no longer holds (after a forget)
+#   stays in the file until the worker gives that entry up, at its next
+#   decision on that machine; nothing is given up twice.
+# - leftover-layers takes the record's place from exactly three sources:
+#   the loaded unit (the running main process's own command line, read
+#   exactly, only when its /proc/PID/exe is the program the unit's ExecStart
+#   names; loaded and not running, systemd's text, refused where a space may
+#   cut the place); LEFTOVER_HELD; and, with the unit not loaded, nothing
+#   alone: it lists the argvs worker_down kept (/var/tmp/virtax-SHA/
+#   before-HOST/argv-worker, of any age only a hint) and what is at each
+#   place, refuses, and says to run again with LEFTOVER_HELD=PLACE. No step
+#   of this tool runs it. A command line counts only when it is not empty,
+#   names virtax-worker first and carries --config; anything else is not the
+#   worker and is never read. A --held given twice is refused, as the worker
+#   refuses it. A place counts only with the worker's record or its held.json
+#   there, the latter a file, not a link, that reads, is not empty and parses
+#   as the worker's (fields the tool does not know let through): no file
+#   is written at every start, so a directory with neither is refused, never
+#   read as nothing kept, and nothing kept on the word of held.json alone is
+#   said with its age. It refuses too, offering
+#   nothing, a record that is a link, that it cannot read, of a shape the
+#   worker does not write, or naming anything outside printable ASCII.
+#   drained and verify warn instead. worker_down keeps no empty argv: with a
+#   unit not loaded it says so and leaves before-HOST where it was.
+# - drained, and so a roll (which undrains and stops), says NO on a node
+#   whose held.json does not read (empty, not JSON, not a file): "machines in
+#   the worker's held.json: ?". The worker itself would not start with such a
+#   file (it reads held.json first), and a power loss can leave it empty (the
+#   worker does not sync it). A worker running now holds what the file should
+#   say in memory and writes it whole at its next change of what it holds;
+#   once it reads, roll again. With the worker stopped, a person looks at the
+#   file and puts it right before the worker can start.
+# - A roll back to a worker built before 66268cef turns kept layers into
+#   orphans again: the older build reads a kept entry as a region named
+#   "kept", finds no such region and drops it, and drops the layers listed
+#   under every other entry; those layers stay in the module with no region
+#   and no record (name them from the logs with leftover-layers) and refuse
+#   the next module change until forgotten.
 # - A failed module change is put back (the module before and the old
 #   programs, started again). A failure BEFORE it, while the programs are
 #   copied in, is not: the roll stops saying "IT DOES NOT RUN AS BEFORE"
@@ -983,7 +1031,11 @@ PYTHON
 # processes (from /proc/*/comm), regions in the host module (its ioctl 12;
 # /dev/virtax-control), machines in the worker's held.json (its --held, as
 # the worker unit's command line says), and taps named with its --taps
-# prefix in /sys/class/net.
+# prefix in /sys/class/net. Then the worker's left-over.json beside that
+# held.json, only while the unit says where it is: each entry with its
+# distinct layers, checked against the shape the worker writes (anything else
+# is said to be unread), and how many of those layers the module holds, as
+# the node's look beside the worker answers `holds` (no line when it cannot).
 node_holds() {
     local host=$1
     set -uo pipefail
@@ -1001,18 +1053,103 @@ import fcntl, os, struct
 fd = os.open("/dev/virtax-control", os.O_RDWR)
 buf = bytearray(40)
 fcntl.ioctl(fd, (3 << 30) | (40 << 16) | (ord("x") << 8) | 12, buf, True)
-print(struct.unpack("<5Q", buf)[4])' 2>/dev/null) || regions="?"
-        printf 'regions\t%s\t%s\n' "$regions" "srcversion $(cat /sys/module/virtax_host/srcversion 2>/dev/null)"
+numbers = struct.unpack("<5Q", buf)
+print(numbers[4], numbers[3])' 2>/dev/null) || regions="? ?"
+        printf 'regions\t%s\t%s\n' "${regions% *}" "srcversion $(cat /sys/module/virtax_host/srcversion 2>/dev/null)"
+        printf 'layers\t%s\t\n' "${regions#* }"
     else
         printf 'regions\t0\tthe host module is not loaded\n'
+        printf 'layers\t0\t\n'
     fi
-    python3 - "$held" <<'PYTHON'
-import json, os, sys
-path = sys.argv[1]
-held = json.load(open(path)) if os.path.exists(path) else {}
-names = sorted(held)
-print("held\t%d\t%s" % (len(names), " ".join(names[:5])))
-print("held_taps\t%s" % " ".join(t for m in held.values() for t in m.get("taps", [])))
+    python3 - "$held" "${argv:+known}" "${argv%% *}" <<'PYTHON'
+import json, os, re, subprocess, sys
+path, known, program = sys.argv[1], sys.argv[2] == "known", sys.argv[3]
+try:
+    held = json.load(open(path)) if os.path.exists(path) else {}
+    names = sorted(held)
+    taps = " ".join(t for m in held.values() for t in m.get("taps", []))
+    shown = ["held\t%d\t%s" % (len(names), " ".join(names[:5])), "held_taps\t%s" % taps]
+except Exception:
+    shown = None
+if shown:
+    print("\n".join(shown))
+else:
+    print("held\t?\t%s does not read" % path)
+    print("held_taps\t")
+FIELDS = {"region", "own", "under", "attempt", "kept", "refused_at"}
+NAME, TEXT = re.compile(r"[!-~]+\Z"), re.compile(r"[ -~]+\Z")
+def pairs(items):
+    if len({key for key, _ in items}) != len(items):
+        raise ValueError("a field is named twice")
+    return dict(items)
+def checked(value, pattern=NAME):
+    if not isinstance(value, str) or not pattern.match(value):
+        raise ValueError("not what the worker writes: %r" % (value,))
+    return value
+def entries(record):
+    if not isinstance(record, dict):
+        raise ValueError("not an object of machines")
+    lines = []
+    for machine, listed in sorted(record.items()):
+        checked(machine)
+        if not isinstance(listed, list) or sum(1 for entry in listed if isinstance(entry, dict) and "kept" in entry) > 1:
+            raise ValueError("the entries of a machine")
+        for entry in listed:
+            if not isinstance(entry, dict) or not set(entry) <= FIELDS or not {"region", "own"} <= set(entry):
+                raise ValueError("an entry")
+            under = entry.get("under", [])
+            if not isinstance(under, list):
+                raise ValueError("under")
+            under = [checked(layer) for layer in under]
+            if "attempt" in entry:
+                checked(entry["attempt"], TEXT)
+            if "kept" in entry:
+                if (entry["region"], entry["own"]) != ("kept", "") or ("refused_at" in entry and (type(entry["refused_at"]) is not int or entry["refused_at"] < 0)):
+                    raise ValueError("a kept entry")
+                lines.append("kept\t%s\t%s\t%d\t%s" % (machine, checked(entry["kept"], TEXT), len(set(under)), " ".join(under)))
+            else:
+                region, own = checked(entry["region"]), checked(entry["own"])
+                if region == "kept" or "refused_at" in entry:
+                    raise ValueError("an entry")
+                lines.append("left_over\t%s\t%s\t%d\t%s" % (machine, region, len(set(under + [own])), " ".join(under + [own])))
+    return lines
+record = os.path.join(os.path.dirname(path), "left-over.json")
+def proved(path):
+    try:
+        if os.path.islink(path) or not os.path.isfile(path):
+            return False
+        held = json.loads(open(path, "rb").read() or b"x", object_pairs_hook=pairs)
+        return isinstance(held, dict) and all(isinstance(kept, dict) and all(isinstance(kept.get(key), list) for key in ("regions", "taps")) and all(isinstance(kept[key], list) for key in ("volumes", "left") if key in kept) for kept in held.values())
+    except Exception:
+        return False
+if not known:
+    print("left_over_unplaced\t%s\tits unit is not loaded, so where its record is cannot be told" % os.path.dirname(record))
+elif not (os.path.lexists(record) or proved(path)):
+    known = False
+    print("left_over_unplaced\t%s\t%s has neither a held.json that reads as the worker writes it nor a record, so nothing shows the worker ran there" % ((os.path.dirname(record),) * 2))
+else:
+    try:
+        if os.path.islink(record):
+            raise ValueError("a symlink, which the worker never writes")
+        lines = entries(json.loads(open(record).read(), object_pairs_hook=pairs)) if os.path.lexists(record) else []
+    except Exception:
+        lines = None
+        print("left_over_unread\t%s" % record)
+    if lines:
+        print("\n".join(lines))
+if known and lines is not None:
+    named = sorted({layer for line in lines if line.split("\t")[0] in ("kept", "left_over") for layer in line.split("\t")[4].split()})
+    look = os.path.join(os.path.dirname(program), "virtax-module-look")
+    try:
+        found = []
+        for at in range(0, len(named), 1000):
+            said = subprocess.run([look, "holds"] + named[at:at + 1000], capture_output=True, text=True, timeout=60, check=True).stdout
+            found += [json.loads(line) for line in said.splitlines() if line.strip()]
+        if sorted(layer["layer"] for layer in found) != named or any(not isinstance(layer["held"], bool) for layer in found):
+            raise ValueError("the look answered other names")
+        print("named_held\t%d" % sum(1 for layer in found if layer["held"]))
+    except Exception:
+        pass
 PYTHON
     local found
     found=$(cd /sys/class/net && find . -maxdepth 1 -name "$taps*" -printf '%P ')
@@ -1030,6 +1167,58 @@ PYTHON
         rc=1
     fi
     printf 'serving\t%s\t%s\n' "$rc" "$(tr -d '\n' <<<"${said:-}" | cut -c1-300)"
+}
+
+# From node_holds' lines for WORKER: what the worker's record (left-over.json)
+# keeps, each entry on a line, and a warning when the host module holds layers
+# with no region (whether or not a roll changes the module): how many distinct
+# layers the record names and the module holds, and that the rest have no
+# keeper; a record unread or with no known place is warned of as telling
+# nothing. One line each, VERDICT (- or WARN), a tab, and what it says.
+record_lines() {
+    local worker=$1 holds=$2
+    python3 -c '
+import sys
+worker, holds = sys.argv[1], sys.argv[2]
+regions = layers = None
+kept, left, unread, unplaced, names, named_held = [], [], None, None, set(), None
+for line in holds.splitlines():
+    parts = line.split("\t")
+    if parts[0] == "regions" and len(parts) > 1 and parts[1].isdigit():
+        regions = int(parts[1])
+    elif parts[0] == "layers" and len(parts) > 1 and parts[1].isdigit():
+        layers = int(parts[1])
+    elif parts[0] in ("kept", "left_over") and len(parts) == 5 and parts[3].isdigit():
+        (kept if parts[0] == "kept" else left).append((parts[1], parts[2], int(parts[3])))
+        names.update(parts[4].split())
+    elif parts[0] == "named_held" and len(parts) == 2 and parts[1].isdigit():
+        named_held = int(parts[1])
+    elif parts[0] == "left_over_unread":
+        unread = parts[1] if len(parts) > 1 else "left-over.json"
+    elif parts[0] == "left_over_unplaced":
+        unplaced = parts[2] if len(parts) > 2 else "where its record is cannot be told"
+    elif parts[0] in ("kept", "left_over"):
+        unread = "left-over.json"
+for machine, reason, count in kept:
+    print("-\tnode: layers kept for %s (%s): %d, in the worker'"'"'s left-over.json; the worker gives them up itself once the machine runs here or no longer comes, or once their forget goes through" % (machine, reason, count))
+for machine, region, count in left:
+    print("-\tnode: region %s left over for %s, %d layers with it, in the worker'"'"'s left-over.json; the worker removes it once nothing maps it" % (region, machine, count))
+if unread:
+    print("WARN\tnode: the worker'"'"'s %s does not parse: what it keeps cannot be told" % unread)
+elif unplaced:
+    print("WARN\tnode: the worker'"'"'s record: %s: what it keeps cannot be told" % unplaced)
+if layers and regions == 0:
+    if unread or unplaced:
+        print("WARN\tnode: the host module holds %d layers with no region, and what the worker keeps cannot be told: name them with worker/try/leftover-layers %s (a module change refuses while any is held)" % (layers, worker))
+    elif named_held is not None and layers > named_held:
+        print("WARN\tnode: the host module holds %d layers with no region; the worker'"'"'s record names %d distinct layers, %d of them held, so %d have no keeper: name them with worker/try/leftover-layers %s (a module change refuses while any is held)" % (layers, len(names), named_held, layers - named_held, worker))
+    elif named_held is not None:
+        print("WARN\tnode: the host module holds %d layers with no region, all kept by the worker'"'"'s record (above): a module change refuses until the worker gives them up" % layers)
+    elif layers > len(names):
+        print("WARN\tnode: the host module holds %d layers with no region; the worker'"'"'s record names %d distinct layers, so at least %d have no keeper: name them with worker/try/leftover-layers %s (a module change refuses while any is held)" % (layers, len(names), layers - len(names), worker))
+    else:
+        print("WARN\tnode: the host module holds %d layers with no region, and the worker'"'"'s record names %d distinct layers: perhaps all are kept, but which it holds is told only by worker/try/leftover-layers %s (a module change refuses until none is held)" % (layers, len(names), worker))
+' "$worker" "$holds" || printf 'WARN\tnode: what the worker keeps cannot be told: its lines do not read\n'
 }
 
 # Whether WORKER holds nothing a module swap or a stop could lose, from
@@ -1091,6 +1280,12 @@ print("%s\tcontrol: pool segments held by it (a sealed segment belongs to the po
             ;;
         esac
     done <<<"$holds"
+    while IFS=$'\t' read -r verdict what; do
+        case "$verdict" in
+        WARN) proof WARN "$what" ;;
+        -) printf '  -    %s\n' "$what" ;;
+        esac
+    done < <(record_lines "$worker" "$holds")
     if [ "$failing" = 0 ]; then
         say "$worker is DRAINED: every proof holds"
         return 0
@@ -1231,7 +1426,8 @@ for line in holds.splitlines():
 print("left: control places %s machines here (vx machine list); the node has %s vmm processes, %s regions, %s machines in held.json, %s taps" % (
     placed, counts.get("vmm", "?"), counts.get("regions", "?"), counts.get("held", "?"), counts.get("taps", "?")))
 ' "$listed" "$holds" "$host")
-        printf '%s\n' "$shown" | sed 's/^/  /'
+        shown+=$'\n'$(record_lines "$host" "$holds" | sed 's/^-\t/note: /; s/^WARN\t/WARN: /')
+        printf '%s\n' "$shown" | grep . | sed 's/^/  /'
         grep -q '^DIFFERS' <<<"$shown" && differs=1
     done
     local programs=()
@@ -1459,15 +1655,25 @@ print(struct.unpack("<5Q", buf)[4])' 2>/dev/null || echo 0)
             exit 1
         fi
     fi
-    local keep unit
+    local keep unit argv every=1
     keep=/var/tmp/virtax-$sha/before-$host-$(date -u +%Y%m%dT%H%M%SZ)
     mkdir -p "$keep"
     for unit in storage worker; do
         systemctl show "virtax-$unit-$host" >"$keep/unit-$unit"
-        systemctl show -p ExecStart --value "virtax-$unit-$host" | sed 's/.*argv\[\]=//; s/ ; ignore_errors.*//' >"$keep/argv-$unit"
+        argv=$(systemctl show -p ExecStart --value "virtax-$unit-$host" | sed 's/.*argv\[\]=//; s/ ; ignore_errors.*//')
+        if [ -n "$argv" ]; then
+            printf '%s\n' "$argv" >"$keep/argv-$unit"
+        else
+            every=""
+            echo "virtax-$unit-$host shows no command line (it is not loaded): no argv-$unit is kept in $keep" >&2
+        fi
         cp "/run/systemd/transient/virtax-$unit-$host.service" "$keep/unit-$unit.service" 2>/dev/null || :
     done
-    ln -sfn "$keep" "/var/tmp/virtax-$sha/before-$host"
+    if [ -n "$every" ]; then
+        ln -sfn "$keep" "/var/tmp/virtax-$sha/before-$host"
+    else
+        echo "/var/tmp/virtax-$sha/before-$host is left as it was ($(readlink "/var/tmp/virtax-$sha/before-$host" || echo "none")): worker_up starts the worker again with what was kept before" >&2
+    fi
     systemctl stop "virtax-worker-$host"
     systemctl stop "virtax-storage-$host"
     local pid left
@@ -1502,7 +1708,7 @@ print(json.dumps({"in_memory": in_memory, "put_away": put_away, "room": room, "l
     fi
     echo "the host module holds: $held"
     if python3 -c 'import json, sys; held = json.loads(sys.argv[1]); sys.exit(0 if held["layers"] and (held["put_away"], held["regions"]) == (0, 0) else 1)' "$held"; then
-        echo "layers with no region are held, and the module lists no layer names. Name them (read only) from a checkout: worker/try/leftover-layers WORKER, with this worker's name; a layer it shows held that the cluster names nowhere may be forgotten on this host, with the worker stopped, by: virtax-module-look forget NAME... (see the notes for a driver in rollout's help)"
+        echo "layers with no region are held, and the module lists no layer names. Name them (read only) from a checkout: worker/try/leftover-layers WORKER, with this worker's name (it reads the worker's left-over.json first: a layer kept there is the worker's to give up, never forgotten by hand); a layer it shows held with no keeper that the cluster names nowhere may be forgotten on this host, with the worker stopped, by: virtax-module-look forget NAME... (see the notes for a driver in rollout's help)"
     fi
     python3 -c 'import json, sys; held = json.loads(sys.argv[1]); sys.exit(0 if (held["put_away"], held["regions"], held["layers"]) == (0, 0, 0) else 1)' "$held"
 }

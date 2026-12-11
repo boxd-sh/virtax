@@ -1,0 +1,233 @@
+#!/bin/bash
+# What rollout says of a worker's own record of what it keeps (left-over.json beside its held.json), tested with
+# a fake worker directory and stand-ins for the host (systemctl, ssh, control's record, the node's look), so that
+# nothing here reaches a host or a module: node_holds lists each machine's kept layers with why and each region
+# left over; drained prints them and warns, without failing, when the host module holds layers with no region,
+# counting each layer the record names once and, where the node's look answers, only those the module holds, and
+# saying how many have no keeper; verify's own lines say the same; a record that is not of the shape the worker
+# writes, or cannot be read, or whose place cannot be told, is warned of; with regions held, layers are not called
+# regionless.
+#
+# usage: rollout-record-test [ROLLOUT]     prints one line per case, then PASS or FAIL
+#
+# shellcheck disable=SC2016 # each case's check is a string run by eval
+# shellcheck disable=SC2034,SC2218,SC2317 # the functions taken from rollout read these names and call these stand-ins
+set -uo pipefail
+tool=${1:-$(cd "$(dirname "$0")" && pwd)/rollout}
+here=$(mktemp -d)
+mkdir -p "$here/worker" "$here/bin"
+eval "$(sed -n '/^say() {/p;/^fail() {/p;/^record_lines() {/,/^}/p;/^node_holds() {/,/^}/p;/^drained() {/,/^}/p;/^verify() {/,/^}/p' "$tool")"
+# worker_down, with /var/tmp/ under this test's directory.
+eval "$(sed -n '/^worker_down() {/,/^}/p' "$tool" | sed "s|/var/tmp/|$here/var/|g")"
+unit_argv="$here/bin/virtax-worker --config /node/node.toml --held $here/worker/held.json --taps vx"
+systemctl() {
+    [ "${1:-}" = show ] || return 0
+    case "$*" in
+    *virtax-worker-*) [ -z "$unit_argv" ] || echo "argv[]=$unit_argv ; ignore_errors=no" ;;
+    *) echo "" ;;
+    esac
+}
+pids_named() { :; }
+# The host is this machine, without sudo; control's record says the worker is drained.
+ssh() { shift; eval "$(cat)"; }
+control_record() { echo '{"applied": 7, "member": true, "membership": "drained", "on": [], "moving": [], "volumes": [], "segments": 0, "segment_layers": {}}'; }
+control_host=ctl-test node_dir=/node
+a=mch_78e9609a869e1c280eba.18ee83ceaff9b595
+b=mch_92546b9aa4cfa43d928b.18eecfcd540e0545
+k=mch_bbbbbbbbbbbbbbbbbbbb.18f0000000000001
+echo '{}' > "$here/worker/held.json"
+record() { rm -rf "$here/worker/left-over.json"; printf '%s\n' "$1" > "$here/worker/left-over.json"; }
+kept_and_left='{"mch_aaaaaaaaaaaaaaaaaaaa": [{"region": "kept", "own": "", "under": ["'$a'", "'$b'"], "kept": "on its way here"}],
+ "mch_bbbbbbbbbbbbbbbbbbbb": [{"region": "mch_bbbbbbbbbbbbbbbbbbbb.r1", "own": "'$k'", "under": ["'$a'"], "attempt": "t1"}]}'
+record "$kept_and_left"
+# The node's look beside the worker, once placed: holds answers held for the names in HELD_NAMES.
+look_holds() {
+    cat > "$here/bin/virtax-module-look" <<LOOK
+#!/bin/bash
+[ "\${1:-}" = holds ] || exit 2
+shift
+for name in "\$@"; do
+    case " $1 " in *" \$name "*) echo "{\"layer\":\"\$name\",\"held\":true,\"runs\":1,\"bytes\":4096}" ;; *) echo "{\"layer\":\"\$name\",\"held\":false}" ;; esac
+done
+LOOK
+    chmod +x "$here/bin/virtax-module-look"
+}
+
+result() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; sed 's/^/  /' "$here/out"; failed=1; fi; }
+failed=0
+
+node_holds worker-9 > "$here/out" 2>&1
+result "node_holds lists what the record keeps and what is left over, each layer once" 'grep -q "^kept	mch_aaaaaaaaaaaaaaaaaaaa	on its way here	2	$a $b$" "$here/out" && grep -q "^left_over	mch_bbbbbbbbbbbbbbbbbbbb	mch_bbbbbbbbbbbbbbbbbbbb.r1	2	$a $k$" "$here/out" && grep -q "^layers	" "$here/out" && ! grep -q "^named_held" "$here/out"'
+
+# As a module holding some layers and no region says it.
+eval "$(declare -f node_holds | sed '1s/^node_holds/host_holds/')"
+holds_with() { host_holds worker-9 2>/dev/null | sed "s/^regions\t[^\t]*/regions\t$1/; s/^layers\t[^\t]*/layers\t$2/"; }
+record_lines worker-0 "$(holds_with 0 5)" > "$here/out"
+result "with no look, a layer under two entries is counted once, and what has no keeper is said" 'grep -q "^WARN	node: the host module holds 5 layers with no region; the worker.s record names 3 distinct layers, so at least 2 have no keeper: name them with worker/try/leftover-layers worker-0" "$here/out"'
+result "each kept entry is said with its machine, why and count" 'grep -q "^-	node: layers kept for mch_aaaaaaaaaaaaaaaaaaaa (on its way here): 2, in the worker.s left-over.json" "$here/out" && grep -q "^-	node: region mch_bbbbbbbbbbbbbbbbbbbb.r1 left over for mch_bbbbbbbbbbbbbbbbbbbb, 2 layers with it" "$here/out"'
+record_lines worker-0 "$(holds_with 0 4)" > "$here/out"
+result "with no look, three distinct names do not account for four layers" 'grep -q "names 3 distinct layers, so at least 1 have no keeper" "$here/out" && ! grep -q "all kept" "$here/out"'
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+result "with no look, as many names as layers are not called all kept" 'grep -q "perhaps all are kept, but which it holds is told only by worker/try/leftover-layers worker-0" "$here/out" && ! grep -q "all kept by" "$here/out"'
+record_lines worker-0 "$(holds_with 2 9)" > "$here/out"
+result "with regions held, layers are not called regionless" '! grep -q "^WARN" "$here/out" && grep -q "layers kept for mch_aaaaaaaaaaaaaaaaaaaa" "$here/out"'
+
+look_holds "$a $b"
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+result "with the node's look, only the names it holds count: one of three layers has no keeper" 'grep -q "names 3 distinct layers, 2 of them held, so 1 have no keeper" "$here/out"'
+record_lines worker-0 "$(holds_with 0 2)" > "$here/out"
+result "with the node's look, layers all held under the record are warned of as kept" 'grep -q "^WARN	node: the host module holds 2 layers with no region, all kept by the worker.s record" "$here/out"'
+record '{"mch_aaaaaaaaaaaaaaaaaaaa": [{"region": "kept", "own": "", "under": ["'$a'", "'$b'"], "kept": "on its way here"}],
+ "mch_cccccccccccccccccccc": [{"region": "kept", "own": "", "under": ["'$a'", "'$b'"], "kept": "their forget was refused or failed, and is tried again", "refused_at": 3}]}'
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+result "two machines keeping the same two layers do not account for three" 'grep -q "names 2 distinct layers, 2 of them held, so 1 have no keeper" "$here/out" && ! grep -q "all kept" "$here/out" && grep -q "kept for mch_cccccccccccccccccccc (their forget was refused or failed, and is tried again): 2" "$here/out"'
+rm "$here/bin/virtax-module-look"
+record "$kept_and_left"
+
+# drained, on a module of the stand-in host: a worker named as the tool knows them, the module seen through
+# record_lines' input as node_holds gives it, with five layers and no region.
+real_node_holds=$(declare -f node_holds)
+node_holds() { holds_with 0 5; }
+drained worker-0 > "$here/out" 2>&1; status=$?
+result "drained prints the record and warns, and the worker is still drained" '[ $status = 0 ] && grep -q "  -    node: layers kept for mch_aaaaaaaaaaaaaaaaaaaa (on its way here): 2" "$here/out" && grep -q "  WARN node: the host module holds 5 layers with no region" "$here/out" && grep -q "worker-0 is DRAINED" "$here/out"'
+
+# verify itself, for worker-0 alone: the host's own comparison and control stood in for.
+manifest_value() { :; }
+find_control_vx() { :; }
+machines() { :; }
+vx_on_control() { echo '{}'; }
+verify_worker() { echo "same: worker-0 runs the build"; }
+workers=(worker-0)
+verify abc0123456789 worker-0 > "$here/out" 2>&1; status=$?
+result "verify's own lines print the record as notes and warn of layers with no keeper" '[ $status = 0 ] && grep -q "^  note: node: layers kept for mch_aaaaaaaaaaaaaaaaaaaa (on its way here): 2" "$here/out" && grep -q "^  WARN: node: the host module holds 5 layers with no region; .* at least 2 have no keeper" "$here/out" && grep -q "every node named (worker-0) runs abc012345678" "$here/out"'
+eval "$real_node_holds"
+
+# Records the worker never writes, or that cannot be read: each is warned of, with no traceback, and drained
+# still decides as before.
+unread() {
+    local shape=$1
+    holds=$(holds_with 0 2 2>&1)
+    { record_lines worker-0 "$holds"; printf '%s\n' "$holds"; } > "$here/lines"
+    if ! grep -q "^WARN	node: the worker.s .*left-over.json does not parse: what it keeps cannot be told" "$here/lines" ||
+        ! grep -q "what the worker keeps cannot be told: name them with worker/try/leftover-layers worker-0" "$here/lines" ||
+        grep -q "Traceback\|^kept\|^left_over	\|^named_held" "$here/lines"; then
+        echo "  as $shape"
+        sed 's/^/  /' "$here/lines"
+        return 1
+    fi
+}
+for shape in '{"mch_aaaaaaaaaaaaaaaaaaaa": [' '' '[]' 'null' '"text"' '{"m": {}}' '{"m": [{"own": "o"}]}' \
+    '{"m": [{"region": "kept", "own": "", "under": "'$a'", "kept": "x"}]}' \
+    '{"m": [{"region": "kept", "own": "'$a'", "kept": "x"}]}' \
+    '{"m": [{"region": "r", "own": "o", "layers": ["'$a'"]}]}' \
+    '{"m": [{"region": "r", "own": "o", "under": ["has space"]}]}' \
+    '{"m": [{"region": "r", "own": "o", "own": "p"}]}' \
+    '{"m": [{"region": "kept", "own": "", "kept": "x", "refused_at": true}]}'; do
+    record "$shape"
+    unread "$shape" > "$here/why" || break
+done
+cp "$here/why" "$here/out" 2>/dev/null
+result "a record of any shape the worker does not write is warned of, never read as nothing kept" '[ ! -s "$here/why" ]'
+rm -rf "$here/worker/left-over.json"; mkdir "$here/worker/left-over.json"
+unread directory > "$here/out"
+result "a directory at the record's place is warned of" '[ ! -s "$here/out" ]'
+rm -rf "$here/worker/left-over.json"; ln -s "$here/nowhere" "$here/worker/left-over.json"
+unread "dangling symlink" > "$here/out"
+result "a dangling symlink at the record's place is warned of" '[ ! -s "$here/out" ]'
+record '{"m": [{"own": "o"}]}'
+node_holds() { holds_with 0 2; }
+drained worker-0 > "$here/out" 2>&1; status=$?
+result "drained warns of a record it cannot read, and the worker is still drained" '[ $status = 0 ] && grep -q "  WARN node: the worker.s .*left-over.json does not parse" "$here/out" && grep -q "worker-0 is DRAINED" "$here/out" && ! grep -q Traceback "$here/out"'
+verify abc0123456789 worker-0 > "$here/out" 2>&1
+result "verify warns of a record it cannot read" 'grep -q "^  WARN: node: the worker.s .*left-over.json does not parse" "$here/out"'
+eval "$real_node_holds"
+
+unit_argv=""
+record "$kept_and_left"
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+result "with the worker's unit not loaded, the record is not guessed at and that is warned of" 'grep -q "^WARN	node: the worker.s record: its unit is not loaded, so where its record is cannot be told: what it keeps cannot be told" "$here/out" && ! grep -q "layers kept for" "$here/out"'
+unit_argv="$here/bin/virtax-worker --config /node/node.toml --held $here/worker/held.json --taps vx"
+
+record '{"mch_aaaaaaaaaaaaaaaaaaaa": [{"region": "kept", "own": "", "under": ["'$a'", "'$a'"], "kept": "on its way here"}]}'
+holds=$(holds_with 0 2)
+{ printf '%s\n' "$holds"; record_lines worker-0 "$holds"; } > "$here/out"
+result "each entry's count is of its distinct layers" 'grep -q "^kept	mch_aaaaaaaaaaaaaaaaaaaa	on its way here	1	" "$here/out" && grep -q "^-	node: layers kept for mch_aaaaaaaaaaaaaaaaaaaa (on its way here): 1," "$here/out"'
+
+# worker_down keeps the units' command lines for worker_up, and never an empty one: with the unit not loaded it
+# keeps none, says so, and leaves before-HOST at what was kept before.
+mkdir -p "$here/var/virtax-s1/before-worker-9-old"
+echo "/b/virtax-worker --held /kept/before/held.json" > "$here/var/virtax-s1/before-worker-9-old/argv-worker"
+ln -s "$here/var/virtax-s1/before-worker-9-old" "$here/var/virtax-s1/before-worker-9"
+real_systemctl=$(declare -f systemctl)
+# As the real systemctl: show of a unit not loaded says nothing; its stop fails with 5.
+systemctl() {
+    case "$1" in
+    show) [ -z "$unit_argv" ] || echo "argv[]=$unit_argv ; ignore_errors=no" ;;
+    stop) [ -n "$unit_argv" ] || { echo "Failed to stop $2.service: Unit $2.service not loaded." >&2; return 5; } ;;
+    esac
+    return 0
+}
+unit_argv=""
+(worker_down worker-9 /node s1) > "$here/out" 2>&1; status=$?
+result "worker_down with the unit not loaded keeps no empty argv, leaves before-HOST as it was, and fails at the stop" '[ $status = 5 ] && grep -q "Failed to stop virtax-worker-worker-9.service: Unit virtax-worker-worker-9.service not loaded." "$here/out" && ! grep -q "is down" "$here/out" && [ "$(readlink "$here/var/virtax-s1/before-worker-9")" = "$here/var/virtax-s1/before-worker-9-old" ] && ! ls "$here"/var/virtax-s1/before-worker-9-2*/argv-worker > /dev/null 2>&1 && grep -q "virtax-worker-worker-9 shows no command line (it is not loaded): no argv-worker is kept" "$here/out" && grep -q "before-worker-9 is left as it was" "$here/out"'
+unit_argv="/b/virtax-worker --held /now/held.json"
+sleep 1
+(worker_down worker-9 /node s1) > "$here/out" 2>&1
+result "worker_down with the units loaded keeps their argv and points before-HOST at it" '[ "$(cat "$here/var/virtax-s1/before-worker-9/argv-worker")" = "/b/virtax-worker --held /now/held.json" ] && grep -q "worker-9 is down" "$here/out"'
+unit_argv="$here/bin/virtax-worker --config /node/node.toml --held $here/worker/held.json --taps vx"
+eval "$real_systemctl"
+
+rm "$here/worker/left-over.json" "$here/worker/held.json"
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+unplaced() { grep -q "^WARN	node: the worker.s record: $here/worker has neither a held.json that reads as the worker writes it nor a record, so nothing shows the worker ran there: what it keeps cannot be told" "$here/out" && grep -q "what the worker keeps cannot be told: name them" "$here/out" && ! grep -q "have no keeper" "$here/out"; }
+result "a place with neither held.json nor a record is not read as nothing kept" 'unplaced'
+echo '{}' > "$here/elsewhere.json" && ln -s "$here/elsewhere.json" "$here/worker/held.json"
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+result "a symlinked held.json is no proof" 'unplaced'
+rm "$here/worker/held.json" && touch "$here/worker/held.json"
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+result "an empty held.json is no proof" 'unplaced'
+if [ "$(id -u)" = 0 ]; then
+    echo "SKIP a held.json that does not read is no proof (as root every file reads)"
+else
+    echo '{}' > "$here/worker/held.json" && chmod 000 "$here/worker/held.json"
+    record_lines worker-0 "$(holds_with 0 3 2>/dev/null)" > "$here/out"
+    result "a held.json that does not read is no proof" 'unplaced'
+    chmod 600 "$here/worker/held.json"
+fi
+echo '{"m": {"regions": "r", "taps": []}}' > "$here/worker/held.json"
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+result "a held.json whose known field is of the wrong kind is no proof" 'unplaced'
+echo '{"m": {"regions": [], "taps": [], "volumes": "v"}}' > "$here/worker/held.json"
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+result "a held.json whose volumes are not a list is no proof" 'unplaced'
+echo '{"m": {"regions": [], "taps": [], "left": 5}}' > "$here/worker/held.json"
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+result "a held.json whose left is not a list is no proof" 'unplaced'
+echo '{"m": {"regions": [], "taps": [], "volumes": [], "left": [], "later": {"a": 1}}}' > "$here/worker/held.json"
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+result "a held.json with a field the tool does not know is still proof" '! grep -q "the worker.s record:" "$here/out" && grep -q "names 0 distinct layers, 0 of them held, so 3 have no keeper" "$here/out"'
+echo '[]' > "$here/worker/held.json"
+holds_with 0 3 > "$here/out"
+result "a held.json that is a list gives one held line" '[ "$(grep -c "^held	" "$here/out")" = 1 ] && grep -q "^held	?	$here/worker/held.json does not read" "$here/out"'
+: > "$here/worker/held.json"
+saved_holds=$(declare -f node_holds)
+node_holds() { holds_with 0 0; }
+drained worker-0 > "$here/out" 2>&1; status=$?
+result "drained says NO, and is not drained, on a held.json that does not read" '[ $status != 0 ] && grep -q "  NO   node: machines in the worker.s held.json: ?: $here/worker/held.json does not read" "$here/out" && ! grep -q "is DRAINED" "$here/out"'
+eval "$saved_holds"
+echo '{}' > "$here/worker/held.json"
+echo '{}' > "$here/other-record.json" && ln -s "$here/other-record.json" "$here/worker/left-over.json"
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+result "a symlinked record is warned of, never read" 'grep -q "^WARN	node: the worker.s $here/worker/left-over.json does not parse: what it keeps cannot be told" "$here/out" && ! grep -q "have no keeper" "$here/out"'
+rm "$here/worker/left-over.json"
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+result "with no record every layer with no region has no keeper" 'grep -q "names 0 distinct layers, 0 of them held, so 3 have no keeper" "$here/out"'
+
+rm -rf "$here"
+if [ $failed = 0 ]; then
+    echo PASS
+else
+    echo FAIL
+    exit 1
+fi
