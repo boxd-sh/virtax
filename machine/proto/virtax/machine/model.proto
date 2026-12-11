@@ -182,7 +182,14 @@ message Device {
 message Size {
   uint32 cpus = 1;
   uint64 memory = 2;
-  Most most = 3;
+  MostGiven most = 3;
+}
+
+// The most a machine may be grown to, as a caller gives it: each half on its
+// own. A half left out is the start's own value, so that half does not grow.
+message MostGiven {
+  optional uint32 cpus = 1;
+  optional uint64 memory = 2;
 }
 
 message Shape {

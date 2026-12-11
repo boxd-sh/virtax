@@ -40,3 +40,108 @@ fn a_resize_between_steps_is_refused_with_the_nearest_steps() {
     assert_eq!(shrinking.below, 1024 * MIB);
     assert_eq!(shrinking.above, Some(1152 * MIB));
 }
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct MostAsOlderBuildsWroteIt {
+    #[prost(uint32, tag = "1")]
+    cpus: u32,
+    #[prost(uint64, tag = "2")]
+    memory: u64,
+}
+
+fn most_from_an_older_build(cpus: u32, memory: u64) -> model::MostGiven {
+    use prost::Message;
+    model::MostGiven::decode(
+        MostAsOlderBuildsWroteIt { cpus, memory }
+            .encode_to_vec()
+            .as_slice(),
+    )
+    .unwrap()
+}
+
+fn shaped_from(most: model::MostGiven) -> Option<model::Most> {
+    let mut state = proto::State::default();
+    let joined = apply(
+        &mut state,
+        proto::Change {
+            change: Some(Change::Join(proto::JoinNode {
+                name: String::from("w1"),
+                at: String::from("10.0.0.1"),
+                kind: proto::NodeKind::Worker as i32,
+                applies: None,
+            })),
+        },
+    );
+    assert!(matches!(joined, Outcome::Done(_)), "{joined:?}");
+    for change in [
+        Change::CreateDisk(proto::CreateDisk {
+            id: String::from("d1"),
+            made: None,
+            size: 1 << 30,
+            described: None,
+            live: String::from("d1-live"),
+            base: String::from("d1-base"),
+        }),
+        Change::Reported(proto::Reported {
+            reported: Some(Reported::Ready(proto::ReadyDisk {
+                disk: String::from("d1"),
+                size: 0,
+                says: None,
+            })),
+            ..Default::default()
+        }),
+        Change::CreateMachine(proto::CreateMachine {
+            id: String::from("m1"),
+            made: None,
+            start: Some(model::Start {
+                from: Some(model::start::From::Efi(model::FromEfi {
+                    disk: String::from("d1"),
+                    size: Some(model::Size {
+                        cpus: 2,
+                        memory: 1024 * MIB,
+                        most: Some(most),
+                    }),
+                })),
+            }),
+            described: None,
+            devices: Vec::new(),
+            on: String::from("w1"),
+        }),
+    ] {
+        let outcome = apply(
+            &mut state,
+            proto::Change {
+                change: Some(change),
+            },
+        );
+        assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    }
+    state.machines[0]
+        .shape
+        .as_ref()
+        .and_then(|shape| shape.most)
+}
+
+#[test]
+fn a_most_an_older_build_wrote_with_one_half_zero_applies_to_the_state_it_gave_then() {
+    assert_eq!(
+        shaped_from(most_from_an_older_build(4, 0)),
+        Some(model::Most { cpus: 4, memory: 0 }),
+        "memory 0 on the wire is a limit of 0, as older builds stored it"
+    );
+    assert_eq!(
+        shaped_from(most_from_an_older_build(0, 4096 * MIB)),
+        Some(model::Most {
+            cpus: 0,
+            memory: 4096 * MIB
+        }),
+        "cpus 0 on the wire is a limit of 0, as older builds stored it"
+    );
+    assert_eq!(
+        shaped_from(most_from_an_older_build(4, 4096 * MIB)),
+        Some(model::Most {
+            cpus: 4,
+            memory: 4096 * MIB
+        })
+    );
+}

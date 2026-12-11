@@ -72,6 +72,7 @@ impl Api {
 impl Service for Api {
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Gateway>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let range = config(self.range(&request.range)?);
         let keys = request
             .keys
@@ -111,6 +112,7 @@ impl Service for Api {
 
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Gateway>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.state()
             .gateways
             .iter()
@@ -127,6 +129,7 @@ impl Service for Api {
 
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         Ok(Response::new(ListAnswer {
             gateways: self
                 .state()
@@ -153,6 +156,7 @@ impl Service for Api {
 
     async fn update(&self, request: Request<UpdateRequest>) -> Result<Response<Gateway>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::UpdateGateway(UpdateGateway {
             gateway: request.gateway,
             described: request.described,
@@ -163,6 +167,7 @@ impl Service for Api {
 
     async fn point(&self, request: Request<PointRequest>) -> Result<Response<Gateway>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::PointGateway(PointGateway {
             gateway: request.gateway,
             to: request.to,
@@ -173,6 +178,7 @@ impl Service for Api {
 
     async fn allow(&self, request: Request<AllowRequest>) -> Result<Response<Gateway>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::AllowGateway(AllowGateway {
             gateway: request.gateway,
             from: request.from,
@@ -186,6 +192,7 @@ impl Service for Api {
         request: Request<AuthorizeRequest>,
     ) -> Result<Response<SshKey>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let key = new_key(&request.key, request.users, request.described)?;
         self.propose(Change::AuthorizeSshKey(AuthorizeSshKey {
             gateway: request.gateway,
@@ -200,6 +207,7 @@ impl Service for Api {
         request: Request<RevokeRequest>,
     ) -> Result<Response<RevokeAnswer>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose::<Revoked>(Change::RevokeSshKey(RevokeSshKey {
             gateway: request.gateway,
             key: request.key,
@@ -217,6 +225,7 @@ impl Service for Api {
         request: Request<RemoveRequest>,
     ) -> Result<Response<RemoveAnswer>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose::<Removed>(Change::RemoveGateway(RemoveGateway {
             gateway: request.gateway,
         }))

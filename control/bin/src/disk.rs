@@ -29,6 +29,7 @@ pub fn no_such_disk(disk: &str) -> Status {
 impl Service for Api {
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::CreateDisk(CreateDisk {
             id: new_id(Kind::Disk)?,
             made: Some(now()),
@@ -46,6 +47,7 @@ impl Service for Api {
         request: Request<FromImageRequest>,
     ) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         if request.credentials.is_some() && request.credential.is_some() {
             return Err(Status::invalid_argument(
                 "a disk from an image signs in with a credential or with a user name and a password, not both",
@@ -85,6 +87,7 @@ impl Service for Api {
 
     async fn from_url(&self, request: Request<FromUrlRequest>) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::DiskFromUrl(DiskFromUrl {
             id: new_id(Kind::Disk)?,
             made: Some(now()),
@@ -98,11 +101,13 @@ impl Service for Api {
     }
 
     async fn copy(&self, request: Request<CopyRequest>) -> Result<Response<Disk>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         copied(self, request.into_inner()).await.map(Response::new)
     }
 
     async fn grow(&self, request: Request<GrowRequest>) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::GrowDisk(GrowDisk {
             disk: request.disk,
             size: request.size,
@@ -113,6 +118,7 @@ impl Service for Api {
 
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.state()
             .disks
             .iter()
@@ -147,6 +153,7 @@ impl Service for Api {
 
     async fn update(&self, request: Request<UpdateRequest>) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::UpdateDisk(UpdateDisk {
             disk: request.disk,
             described: request.described,
@@ -157,6 +164,7 @@ impl Service for Api {
 
     async fn ready(&self, request: Request<ReadyRequest>) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let id = request.disk;
         self.cluster
             .repository()
@@ -177,6 +185,7 @@ impl Service for Api {
         request: Request<RemoveRequest>,
     ) -> Result<Response<RemoveAnswer>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose::<Removed>(Change::RemoveDisk(RemoveDisk { disk: request.disk }))
             .await
             .map(|removed| {

@@ -17,6 +17,7 @@ use crate::things::matching;
 impl Service for Api {
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Zone>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::CreateZone(CreateZone {
             id: new_id(Kind::Zone)?,
             made: Some(now()),
@@ -30,6 +31,7 @@ impl Service for Api {
 
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Zone>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.state()
             .zones
             .iter()
@@ -48,6 +50,7 @@ impl Service for Api {
 
     async fn update(&self, request: Request<UpdateRequest>) -> Result<Response<Zone>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::UpdateZone(UpdateZone {
             zone: request.zone,
             described: request.described,
@@ -58,6 +61,7 @@ impl Service for Api {
 
     async fn set(&self, request: Request<SetRequest>) -> Result<Response<Zone>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         crate::limits::values(request.kind(), &request.values)?;
         self.propose(Change::SetRecord(SetRecord {
             zone: request.zone,
@@ -72,6 +76,7 @@ impl Service for Api {
 
     async fn unset(&self, request: Request<UnsetRequest>) -> Result<Response<Zone>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::UnsetRecord(UnsetRecord {
             zone: request.zone,
             name: request.name,
@@ -86,6 +91,7 @@ impl Service for Api {
         request: Request<RemoveRequest>,
     ) -> Result<Response<RemoveAnswer>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose::<Removed>(Change::RemoveZone(RemoveZone { zone: request.zone }))
             .await
             .map(|removed| {

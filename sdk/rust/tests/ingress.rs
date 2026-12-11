@@ -199,12 +199,16 @@ async fn zones_certificates_secrets_and_credentials_send_what_they_were_given() 
         .issuer("zerossl")
         .await
         .unwrap();
-    client
+    let unnamed = client
         .certificates()
         .issue(["api.example.org"])
         .await
-        .unwrap();
-    let [named, default] = fake
+        .unwrap_err();
+    assert!(
+        matches!(&unnamed, virtax::Error::Invalid(virtax::Invalid::NotGiven { field }) if field == "issuer"),
+        "an issue that names no issuer is refused before it is sent: {unnamed:?}"
+    );
+    let [named] = fake
         .asked::<api::certificate::IssueRequest>("Certificate.Issue")
         .try_into()
         .unwrap();
@@ -212,7 +216,6 @@ async fn zones_certificates_secrets_and_credentials_send_what_they_were_given() 
         (named.issuer.as_str(), named.hostnames.len()),
         ("zerossl", 2)
     );
-    assert_eq!(default.issuer, "");
     client
         .certificates()
         .given(

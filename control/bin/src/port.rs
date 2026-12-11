@@ -21,6 +21,7 @@ impl Service for Api {
         request: Request<AllocateRequest>,
     ) -> Result<Response<PublicPort>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         crate::limits::from(request.from.as_ref())?;
         let range = config(self.range(&request.range)?);
         self.propose(Change::AllocatePort(AllocatePort {
@@ -43,6 +44,7 @@ impl Service for Api {
 
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<PublicPort>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.state()
             .ports
             .iter()
@@ -54,6 +56,7 @@ impl Service for Api {
 
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         Ok(Response::new(ListAnswer {
             ports: self
                 .state()
@@ -81,6 +84,7 @@ impl Service for Api {
         request: Request<UpdateRequest>,
     ) -> Result<Response<PublicPort>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::UpdatePort(UpdatePort {
             port: request.port,
             described: request.described,
@@ -91,6 +95,7 @@ impl Service for Api {
 
     async fn point(&self, request: Request<PointRequest>) -> Result<Response<PublicPort>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::PointPort(PointPort {
             port: request.port,
             to: request.to,
@@ -101,6 +106,7 @@ impl Service for Api {
 
     async fn allow(&self, request: Request<AllowRequest>) -> Result<Response<PublicPort>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         crate::limits::from(request.from.as_ref())?;
         self.propose(Change::AllowPort(AllowPort {
             port: request.port,
@@ -115,6 +121,7 @@ impl Service for Api {
         request: Request<ReleaseRequest>,
     ) -> Result<Response<ReleaseAnswer>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose::<Removed>(Change::ReleasePort(ReleasePort { port: request.port }))
             .await
             .map(|released| {

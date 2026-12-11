@@ -313,9 +313,14 @@ impl Certificates {
         }
     }
 
-    /// A certificate for these names that the cluster gets from an issuer, the default one unless
-    /// [`IssueCertificate::issuer`] names one. It answers at once; [`CertificateHandle::ready`] answers once it is
-    /// issued or has failed.
+    /// A certificate for these names that the cluster gets from the issuer
+    /// [`IssueCertificate::issuer`] names: one must be named. It answers at once;
+    /// [`CertificateHandle::ready`] answers once it is issued or has failed.
+    ///
+    /// # Errors
+    ///
+    /// [`Invalid::NotGiven`](crate::Invalid::NotGiven) naming `issuer`, before anything is sent,
+    /// when no issuer was named.
     pub fn issue<H: Into<String>>(
         &self,
         hostnames: impl IntoIterator<Item = H>,
@@ -482,7 +487,7 @@ pub struct IssueCertificate {
 }
 
 impl IssueCertificate {
-    /// From this issuer rather than the default one.
+    /// From this issuer: the one a certificate is asked of.
     pub fn issuer(mut self, issuer: impl Into<IssuerName>) -> Self {
         self.issuer = Some(issuer.into());
         self
@@ -492,9 +497,14 @@ impl IssueCertificate {
 }
 
 sends!(IssueCertificate => Certificate, |this| {
+    let Some(issuer) = this.issuer else {
+        return Err(Error::Invalid(crate::Invalid::NotGiven {
+            field: String::from("issuer"),
+        }));
+    };
     let request = api::IssueRequest {
         hostnames: this.hostnames,
-        issuer: this.issuer.map(String::from).unwrap_or_default(),
+        issuer: issuer.into(),
         described: this.described.wire(),
     };
     let certificate = this.client.services.certificate.clone().issue(request).await?;

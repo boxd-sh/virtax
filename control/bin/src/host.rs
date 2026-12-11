@@ -56,6 +56,7 @@ impl Api {
 impl Service for Api {
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Host>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         crate::limits::from(request.from.as_ref())?;
         let state = self.state();
         if request.to.is_none() && !virtax_cluster::rules::second(&state) {
@@ -87,6 +88,7 @@ impl Service for Api {
 
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Host>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.state()
             .hosts
             .iter()
@@ -98,6 +100,7 @@ impl Service for Api {
 
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         Ok(Response::new(ListAnswer {
             hosts: self
                 .state()
@@ -122,6 +125,7 @@ impl Service for Api {
 
     async fn update(&self, request: Request<UpdateRequest>) -> Result<Response<Host>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::UpdateHost(UpdateHost {
             host: request.host,
             described: request.described,
@@ -132,6 +136,7 @@ impl Service for Api {
 
     async fn point(&self, request: Request<PointRequest>) -> Result<Response<Host>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let state = self.state();
         if request.to.is_none() && !virtax_cluster::rules::second(&state) {
             return Err(self.rules_not_agreed(&state, 2));
@@ -146,6 +151,7 @@ impl Service for Api {
 
     async fn certify(&self, request: Request<CertifyRequest>) -> Result<Response<Host>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let certificate = self.shown(request.certificate)?;
         self.propose(Change::CertifyHost(CertifyHost {
             host: request.host,
@@ -157,6 +163,7 @@ impl Service for Api {
 
     async fn allow(&self, request: Request<AllowRequest>) -> Result<Response<Host>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         crate::limits::from(request.from.as_ref())?;
         self.propose(Change::AllowHost(AllowHost {
             host: request.host,
@@ -171,6 +178,7 @@ impl Service for Api {
         request: Request<ProxyProtocolRequest>,
     ) -> Result<Response<Host>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::ProxyHost(ProxyHost {
             host: request.host,
             on: request.on,
@@ -181,6 +189,7 @@ impl Service for Api {
 
     async fn ready(&self, request: Request<ReadyRequest>) -> Result<Response<Host>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.until_found(
             |state| match state.hosts.iter().find(|host| host.id == request.host) {
                 None => Some(Err(refused(&NoSuchHost {
@@ -199,6 +208,7 @@ impl Service for Api {
         request: Request<RemoveRequest>,
     ) -> Result<Response<RemoveAnswer>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose::<Removed>(Change::RemoveHost(RemoveHost { host: request.host }))
             .await
             .map(|removed| {

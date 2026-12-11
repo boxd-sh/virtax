@@ -94,15 +94,6 @@ fn read(rules: &[Rule]) -> Result<(), Status> {
         })
 }
 
-/// An egress that says nothing is one left out: never read as everything or
-/// nothing.
-pub fn said(egress: &Egress) -> Result<(), Status> {
-    match egress.egress {
-        Some(_) => Ok(()),
-        None => Err(failure::not_given("egress")),
-    }
-}
-
 pub fn rules(egress: Option<&Egress>) -> Result<(), Status> {
     match egress.and_then(|egress| egress.egress.as_ref()) {
         Some(egress::Egress::Rules(rules)) => {
@@ -117,11 +108,6 @@ pub fn rules(egress: Option<&Egress>) -> Result<(), Status> {
 }
 
 pub fn devices<'a>(devices: impl IntoIterator<Item = &'a Device>) -> Result<(), Status> {
-    let devices: Vec<&Device> = devices.into_iter().collect();
-    devices.iter().try_for_each(|device| match &device.kind {
-        Some(device::Kind::Net(net)) => net.egress.as_ref().map_or(Ok(()), said),
-        _ => Ok(()),
-    })?;
     devices
         .into_iter()
         .try_for_each(|device| match &device.kind {

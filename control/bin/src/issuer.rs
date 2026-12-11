@@ -98,6 +98,7 @@ impl Api {
 impl Service for Api {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<GetAnswer>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let issuer = self.issuer(&request.issuer)?;
         Ok(Response::new(GetAnswer {
             issuer: Some(seen(issuer)),

@@ -2392,10 +2392,16 @@ mod steps_tests;
 fn started(state: &proto::State, start: Option<model::Start>) -> Result<Started, Refusal> {
     let sized = |size: Option<model::Size>| {
         let size = size.unwrap_or_default();
-        let mut most = size.most.unwrap_or(model::Most {
-            cpus: size.cpus,
-            memory: size.memory,
-        });
+        let mut most = size.most.map_or(
+            model::Most {
+                cpus: size.cpus,
+                memory: size.memory,
+            },
+            |most| model::Most {
+                cpus: most.cpus.unwrap_or(0),
+                memory: most.memory.unwrap_or(0),
+            },
+        );
         most.memory = stepped(size.memory, most.memory);
         (size.cpus, size.memory, Some(most))
     };

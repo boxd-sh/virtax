@@ -32,10 +32,11 @@ impl Service for Api {
         request: Request<CreateRequest>,
     ) -> Result<Response<RegistryCredential>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let (secret, sealed) = match request.password {
             Some(create_request::Password::Text(text)) => (None, self.seal(text.as_bytes())?),
             Some(create_request::Password::Secret(secret)) => (Some(secret), Vec::new()),
-            None => return Err(Status::invalid_argument("a credential has a password")),
+            None => (None, Vec::new()),
         };
         let by = request.described.unwrap_or_default();
         let credential = RegistryCredential {
@@ -61,6 +62,7 @@ impl Service for Api {
         request: Request<GetRequest>,
     ) -> Result<Response<RegistryCredential>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.credentials()
             .into_iter()
             .find(|credential| credential.id == request.credential)
@@ -74,6 +76,7 @@ impl Service for Api {
 
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let registry = request
             .registry
             .as_deref()
@@ -94,6 +97,7 @@ impl Service for Api {
         request: Request<UpdateRequest>,
     ) -> Result<Response<RegistryCredential>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let password = match request.password {
             Some(update_request::Password::Text(text)) => Some(
                 update_credential::Password::Sealed(self.seal(text.as_bytes())?),
@@ -118,6 +122,7 @@ impl Service for Api {
         request: Request<RemoveRequest>,
     ) -> Result<Response<RemoveAnswer>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose::<Removed>(Change::RemoveCredential(RemoveCredential {
             credential: request.credential,
         }))

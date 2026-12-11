@@ -18,8 +18,9 @@ use virtax_control_api::PORT;
 use virtax_control_api::cluster::cluster_client::ClusterClient;
 use virtax_control_api::disk::disk_client::DiskClient;
 use virtax_control_api::fs::fs_client::FsClient;
+use virtax_control_api::inside::inside_client::InsideClient;
 use virtax_control_api::machine::machine_client::MachineClient;
-use virtax_control_api::{cluster, disk, fs, machine};
+use virtax_control_api::{cluster, disk, fs, inside, machine};
 use virtax_init_proto::files;
 use virtax_machine::proto::{FromOci, Inside, Phase, Run, Size, Start, start};
 use virtax_program::testing::{Running, tcp};
@@ -144,6 +145,19 @@ impl Reach for Fake {
         else {
             return Err(Status::invalid_argument("no start"));
         };
+        if start.method == "/virtax.files.Files/Write" {
+            while said.message().await?.is_some() {}
+            let entry = files::Entry {
+                name: b"written".to_vec(),
+                ..Default::default()
+            };
+            return Ok(Response::new(Box::pin(tokio_stream::iter([Ok(Chunk {
+                bytes: entry.encode_to_vec(),
+            })]))));
+        }
+        if start.method != "/virtax.files.Files/Stat" {
+            return Ok(Response::new(Box::pin(said.filter_map(|_| None))));
+        }
         let Some(call_request::Request::Chunk(asked)) =
             said.message().await?.and_then(|next| next.request)
         else {
@@ -353,7 +367,117 @@ async fn files_and_the_console_reach_a_machine_through_its_worker() {
             "a machine that is not moving is said to be not moving: {still:?}"
         );
 
-        drop((fs, machines, cluster, written, api));
+        let not_given = |field: &str, refused: Status| {
+            assert_eq!(
+                refused.code(),
+                Code::InvalidArgument,
+                "{field}: {refused:?}"
+            );
+            assert_eq!(refused.message(), format!("the request leaves out {field}"));
+            let detail: virtax_machine::refused::NotGiven =
+                virtax_program::failure_detail(&refused, "virtax.NotGiven")
+                    .expect("the refusal names the field");
+            assert_eq!(detail.field, field);
+        };
+        async fn refused<T>(mut answers: Streaming<T>) -> Status {
+            loop {
+                match answers.next().await {
+                    Some(Err(refused)) => return refused,
+                    Some(Ok(_)) => continue,
+                    None => panic!("the call ends without a refusal"),
+                }
+            }
+        }
+        let mut inside = InsideClient::with_interceptor(api.clone(), proof.clone());
+        let exec_start = inside::ExecRequest {
+            request: Some(inside::exec_request::Request::Start(inside::ExecStart {
+                machine: placed.id.clone(),
+                exec: Some(inside::Exec {
+                    command: vec!["cat".to_owned()],
+                    ..Default::default()
+                }),
+            })),
+        };
+        let typed = |typed: Option<inside::typed::Typed>| inside::ExecRequest {
+            request: Some(inside::exec_request::Request::Typed(inside::Typed {
+                typed,
+            })),
+        };
+        for (field, then) in [
+            ("request", inside::ExecRequest { request: None }),
+            ("typed.typed", typed(None)),
+            ("typed.end", typed(Some(inside::typed::Typed::End(false)))),
+        ] {
+            let answers = inside
+                .exec(tokio_stream::iter([exec_start.clone(), then]))
+                .await
+                .unwrap()
+                .into_inner();
+            not_given(field, refused(answers).await);
+        }
+        let answers = inside
+            .tunnel(tokio_stream::iter([
+                inside::TunnelRequest {
+                    request: Some(inside::tunnel_request::Request::Start(
+                        inside::TunnelStart {
+                            machine: placed.id.clone(),
+                            to: Some(inside::tunnel_start::To::Port(inside::Port {
+                                port: 80,
+                                address: None,
+                            })),
+                        },
+                    )),
+                },
+                inside::TunnelRequest { request: None },
+            ]))
+            .await
+            .unwrap()
+            .into_inner();
+        not_given("request", refused(answers).await);
+        let answers = inside
+            .call(tokio_stream::iter([
+                inside::CallRequest {
+                    request: Some(inside::call_request::Request::Start(inside::CallStart {
+                        machine: placed.id.clone(),
+                        service: "agent".to_owned(),
+                        method: "Ping".to_owned(),
+                    })),
+                },
+                inside::CallRequest { request: None },
+            ]))
+            .await
+            .unwrap()
+            .into_inner();
+        not_given("request", refused(answers).await);
+        let answers = machines
+            .console(tokio_stream::iter([
+                machine::ConsoleRequest {
+                    request: Some(machine::console_request::Request::Machine(
+                        placed.id.clone(),
+                    )),
+                },
+                machine::ConsoleRequest { request: None },
+            ]))
+            .await
+            .unwrap()
+            .into_inner();
+        not_given("request", refused(answers).await);
+        let written_up = fs
+            .write(tokio_stream::iter([
+                fs::WriteRequest {
+                    request: Some(fs::write_request::Request::Start(fs::WriteStart {
+                        machine: placed.id.clone(),
+                        path: b"/tmp/f".to_vec(),
+                        ..Default::default()
+                    })),
+                },
+                fs::WriteRequest { request: None },
+            ]))
+            .await
+            .unwrap_err();
+        not_given("request", written_up);
+
+        drop((fs, machines, cluster, written, api, inside));
         assert!(running.stop().await.success());
     })
     .await

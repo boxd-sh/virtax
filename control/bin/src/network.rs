@@ -51,6 +51,7 @@ pub fn within_addresses(range: &str, addresses: &str) -> bool {
 impl Service for Api {
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Network>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         if let Some(range) = &request.range {
             let addresses = self.cluster.common().addresses.as_str();
             if !within_addresses(range, addresses) {
@@ -77,6 +78,7 @@ impl Service for Api {
 
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Network>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.state()
             .networks
             .iter()
@@ -95,6 +97,7 @@ impl Service for Api {
 
     async fn update(&self, request: Request<UpdateRequest>) -> Result<Response<Network>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::UpdateNetwork(UpdateNetwork {
             network: request.network,
             described: request.described,
@@ -108,6 +111,7 @@ impl Service for Api {
         request: Request<RemoveRequest>,
     ) -> Result<Response<RemoveAnswer>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose::<Removed>(Change::RemoveNetwork(RemoveNetwork {
             network: request.network,
         }))

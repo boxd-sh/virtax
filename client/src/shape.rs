@@ -1558,9 +1558,9 @@ mod tests {
         assert_eq!(oci.size.as_ref().map(|size| size.memory), Some(1 << 30));
         assert_eq!(
             oci.size.and_then(|size| size.most),
-            Some(machine::Most {
-                cpus: 4,
-                memory: 2 << 30
+            Some(machine::MostGiven {
+                cpus: Some(4),
+                memory: Some(2 << 30)
             })
         );
         let inside = oci.inside.expect("what it runs");

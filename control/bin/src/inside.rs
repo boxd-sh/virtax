@@ -22,13 +22,12 @@ impl Service for Api {
         request: Request<Streaming<ExecRequest>>,
     ) -> Result<Response<Answers<Written>>, Status> {
         let mut incoming = request.into_inner();
-        let Some(exec_request::Request::Start(start)) =
-            incoming.message().await?.and_then(|first| first.request)
-        else {
-            return Err(Status::invalid_argument(
-                "an exec starts with the machine and the command",
-            ));
+        let start = match incoming.message().await?.and_then(|first| first.request) {
+            Some(exec_request::Request::Start(start)) => Some(start),
+            Some(exec_request::Request::Typed(_)) | None => None,
         };
+        crate::given::exec_start(start.as_ref())?;
+        let start = start.unwrap_or_default();
         let exec = start.exec.unwrap_or_default();
         let first = init::ExecRequest {
             command: exec.command,
@@ -44,38 +43,42 @@ impl Service for Api {
             keep: None,
             name: None,
         };
-        let rest = incoming.filter_map(|piece| match piece {
-            Ok(ExecRequest {
-                request: Some(exec_request::Request::Typed(typed)),
-            }) => typed.typed.map(|typed| {
-                let typed = match typed {
-                    typed::Typed::Bytes(bytes) => init::typed::Typed::Chunk(init::Chunk { bytes }),
-                    typed::Typed::Resize(resize) => init::typed::Typed::Resize(init::Resize {
-                        columns: resize.columns,
-                        rows: resize.rows,
-                    }),
-                    typed::Typed::Signal(signal) => init::typed::Typed::Signal(signal),
-                    typed::Typed::End(end) => init::typed::Typed::End(end),
-                };
-                Ok(prost::Message::encode_to_vec(&init::ExecRequest {
-                    typed: Some(init::Typed { typed: Some(typed) }),
-                    ..Default::default()
-                }))
-            }),
-            Ok(_) => None,
-            Err(status) => Some(Err(status)),
+        let (rest, refusals) = crate::given::after_opening(incoming, |message: ExecRequest| {
+            let typed = match crate::given::more(message.request)? {
+                exec_request::Request::Typed(typed) => typed,
+                exec_request::Request::Start(_) => return Ok(None),
+            };
+            let typed = match crate::given::typed(&typed)? {
+                typed::Typed::Bytes(bytes) => init::typed::Typed::Chunk(init::Chunk {
+                    bytes: bytes.clone(),
+                }),
+                typed::Typed::Resize(resize) => init::typed::Typed::Resize(init::Resize {
+                    columns: resize.columns,
+                    rows: resize.rows,
+                }),
+                typed::Typed::Signal(signal) => init::typed::Typed::Signal(*signal),
+                typed::Typed::End(end) => init::typed::Typed::End(*end),
+            };
+            Ok(Some(prost::Message::encode_to_vec(&init::ExecRequest {
+                typed: Some(init::Typed { typed: Some(typed) }),
+                ..Default::default()
+            })))
         });
         let said: Pieces =
             Box::pin(tokio_stream::iter([Ok(prost::Message::encode_to_vec(&first))]).chain(rest));
         let answered = self
             .call(&start.machine, "/virtax.init.Init/Exec", said)
             .await?;
-        Ok(Response::new(Box::pin(self.ending(answered.map(
-            |piece| {
-                <Written as prost::Message>::decode(piece?.as_slice())
-                    .map_err(|error| Status::internal(error.to_string()))
-            },
-        )))))
+        Ok(Response::new(Box::pin(
+            self.ending(
+                answered
+                    .map(|piece| {
+                        <Written as prost::Message>::decode(piece?.as_slice())
+                            .map_err(|error| Status::internal(error.to_string()))
+                    })
+                    .merge(refusals.map(Err)),
+            ),
+        )))
     }
 
     async fn tunnel(
@@ -83,56 +86,57 @@ impl Service for Api {
         request: Request<Streaming<TunnelRequest>>,
     ) -> Result<Response<Answers<Chunk>>, Status> {
         let mut incoming = request.into_inner();
-        let Some(tunnel_request::Request::Start(start)) =
-            incoming.message().await?.and_then(|first| first.request)
-        else {
-            return Err(Status::invalid_argument(
-                "a tunnel starts with the machine and where it goes",
-            ));
+        let start = match incoming.message().await?.and_then(|first| first.request) {
+            Some(tunnel_request::Request::Start(start)) => Some(start),
+            Some(tunnel_request::Request::Chunk(_)) | None => None,
         };
+        crate::given::tunnel_start(start.as_ref())?;
+        let start = start.unwrap_or_default();
         let at = match start.to {
             Some(tunnel_start::To::Port(port)) => init::place::At::Port(init::Port {
                 port: port.port,
                 address: port.address,
             }),
             Some(tunnel_start::To::Socket(socket)) => init::place::At::Socket(socket),
-            None => {
-                return Err(Status::invalid_argument(
-                    "a tunnel goes to a port or a socket",
-                ));
-            }
+            None => init::place::At::Socket(String::new()),
         };
         let first = init::TunnelRequest {
             to: Some(init::Place { at: Some(at) }),
             sent: None,
             r#as: None,
         };
-        let rest = incoming.filter_map(|piece| match piece {
-            Ok(TunnelRequest {
-                request: Some(tunnel_request::Request::Chunk(chunk)),
-            }) => Some(Ok(prost::Message::encode_to_vec(&init::TunnelRequest {
-                to: None,
-                sent: Some(init::Chunk { bytes: chunk.bytes }),
-                r#as: None,
-            }))),
-            Ok(_) => None,
-            Err(status) => Some(Err(status)),
+        let (rest, refusals) = crate::given::after_opening(incoming, |message: TunnelRequest| {
+            Ok(match crate::given::more(message.request)? {
+                tunnel_request::Request::Chunk(chunk) => {
+                    Some(prost::Message::encode_to_vec(&init::TunnelRequest {
+                        to: None,
+                        sent: Some(init::Chunk { bytes: chunk.bytes }),
+                        r#as: None,
+                    }))
+                }
+                tunnel_request::Request::Start(_) => None,
+            })
         });
         let said: Pieces =
             Box::pin(tokio_stream::iter([Ok(prost::Message::encode_to_vec(&first))]).chain(rest));
         let answered = self
             .call(&start.machine, "/virtax.init.Init/Tunnel", said)
             .await?;
-        Ok(Response::new(Box::pin(self.ending(answered.map(
-            |piece| {
-                <Chunk as prost::Message>::decode(piece?.as_slice())
-                    .map_err(|error| Status::internal(error.to_string()))
-            },
-        )))))
+        Ok(Response::new(Box::pin(
+            self.ending(
+                answered
+                    .map(|piece| {
+                        <Chunk as prost::Message>::decode(piece?.as_slice())
+                            .map_err(|error| Status::internal(error.to_string()))
+                    })
+                    .merge(refusals.map(Err)),
+            ),
+        )))
     }
 
     async fn logs(&self, request: Request<LogsRequest>) -> Result<Response<Answers<Line>>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let asked = init::LogsRequest {
             follow: request.follow,
             tail: request.tail.map(u64::from),
@@ -156,37 +160,41 @@ impl Service for Api {
         request: Request<Streaming<CallRequest>>,
     ) -> Result<Response<Answers<Chunk>>, Status> {
         let mut incoming = request.into_inner();
-        let Some(call_request::Request::Start(start)) =
-            incoming.message().await?.and_then(|first| first.request)
-        else {
-            return Err(Status::invalid_argument(
-                "a call starts with the machine, the service and the method",
-            ));
+        let start = match incoming.message().await?.and_then(|first| first.request) {
+            Some(call_request::Request::Start(start)) => Some(start),
+            Some(call_request::Request::Chunk(_)) | None => None,
         };
+        crate::given::call_start(start.as_ref())?;
+        let start = start.unwrap_or_default();
         let first = init::CallRequest {
             service: start.service,
             method: start.method,
             said: None,
         };
-        let rest = incoming.filter_map(|piece| match piece {
-            Ok(CallRequest {
-                request: Some(call_request::Request::Chunk(chunk)),
-            }) => Some(Ok(prost::Message::encode_to_vec(&init::CallRequest {
-                said: Some(init::Chunk { bytes: chunk.bytes }),
-                ..Default::default()
-            }))),
-            Ok(_) => None,
-            Err(status) => Some(Err(status)),
+        let (rest, refusals) = crate::given::after_opening(incoming, |message: CallRequest| {
+            Ok(match crate::given::more(message.request)? {
+                call_request::Request::Chunk(chunk) => {
+                    Some(prost::Message::encode_to_vec(&init::CallRequest {
+                        said: Some(init::Chunk { bytes: chunk.bytes }),
+                        ..Default::default()
+                    }))
+                }
+                call_request::Request::Start(_) => None,
+            })
         });
         let said: Pieces =
             Box::pin(tokio_stream::iter([Ok(prost::Message::encode_to_vec(&first))]).chain(rest));
         let answered = Api::call(self, &start.machine, "/virtax.init.Init/Call", said).await?;
-        Ok(Response::new(Box::pin(self.ending(answered.map(
-            |piece| {
-                <Chunk as prost::Message>::decode(piece?.as_slice())
-                    .map_err(|error| Status::internal(error.to_string()))
-            },
-        )))))
+        Ok(Response::new(Box::pin(
+            self.ending(
+                answered
+                    .map(|piece| {
+                        <Chunk as prost::Message>::decode(piece?.as_slice())
+                            .map_err(|error| Status::internal(error.to_string()))
+                    })
+                    .merge(refusals.map(Err)),
+            ),
+        )))
     }
 
     async fn environment(
@@ -194,6 +202,7 @@ impl Service for Api {
         request: Request<EnvironmentRequest>,
     ) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::SetEnvironment(SetEnvironment {
             machine: request.machine,
             environment: request.environment,
@@ -207,6 +216,7 @@ impl Service for Api {
         request: Request<ServicesRequest>,
     ) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.known_services(&request.services)?;
         self.propose(Change::SetServices(SetServices {
             machine: request.machine,

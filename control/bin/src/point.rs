@@ -25,6 +25,7 @@ fn no_such_point(point: &str) -> Status {
 impl Service for Api {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Point>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.state()
             .points
             .iter()
@@ -36,6 +37,7 @@ impl Service for Api {
 
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let points = self
             .state()
             .points
@@ -49,6 +51,7 @@ impl Service for Api {
 
     async fn update(&self, request: Request<UpdateRequest>) -> Result<Response<Point>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::UpdatePoint(UpdatePoint {
             point: request.point,
             described: request.described,
@@ -58,6 +61,7 @@ impl Service for Api {
     }
 
     async fn ready(&self, request: Request<ReadyRequest>) -> Result<Response<Point>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         let id = request.into_inner().point;
         self.cluster
             .repository()
@@ -78,6 +82,7 @@ impl Service for Api {
         request: Request<RemoveRequest>,
     ) -> Result<Response<RemoveAnswer>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose::<Removed>(Change::RemovePoint(RemovePoint {
             point: request.point,
         }))

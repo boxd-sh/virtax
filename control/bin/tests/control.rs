@@ -21,10 +21,9 @@ use virtax_control_api::range::range_client::RangeClient;
 use virtax_control_api::secret::secret_client::SecretClient;
 use virtax_control_api::{PORT, cluster, disk, machine, network, range, secret};
 use virtax_machine::proto::{
-    BlockDevice, Described, Device, DiskInUse, Egress, EnvValue, Environment, FromEfi, FromOci,
-    FromPoint, Inside, Matching, NetDevice, OverLimit, Phase, PortOrRange, PortRange, Rule,
-    RuleNotRead, Rules, Run, SecretFile, SecretRef, Size, Start, device, egress, env_value,
-    over_limit, port_or_range, rule, rule_not_read, start,
+    BlockDevice, Described, Device, DiskInUse, Egress, FromOci, FromPoint, Inside, Matching,
+    NetDevice, OverLimit, Phase, PortOrRange, PortRange, Rule, RuleNotRead, Rules, Run, SecretRef,
+    Size, Start, device, egress, over_limit, port_or_range, rule, rule_not_read, start,
 };
 use virtax_program::testing::{Running, loopback, tcp};
 
@@ -1215,21 +1214,22 @@ async fn a_nets_rules_are_counted_by_their_ports_and_every_call_that_takes_them_
             "no refused list is kept, not even in part"
         );
 
-        let not_given = |refused: tonic::Status| {
+        let not_given = |field: &str, refused: tonic::Status| {
             assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
-            assert_eq!(refused.message(), "the request leaves out egress");
+            assert_eq!(refused.message(), format!("the request leaves out {field}"));
             let detail: virtax_machine::refused::NotGiven =
                 virtax_program::failure_detail(&refused, "virtax.NotGiven")
                     .expect("the refusal names the field");
-            assert_eq!(detail.field, "egress");
+            assert_eq!(detail.field, field);
         };
         let says_nothing = Some(Egress { egress: None });
-        for (machine, egress) in [
-            (placed.id.clone(), None),
-            (placed.id.clone(), says_nothing.clone()),
-            ("mch_none".to_owned(), None),
+        for (field, machine, egress) in [
+            ("egress", placed.id.clone(), None),
+            ("egress.egress", placed.id.clone(), says_nothing.clone()),
+            ("egress", "mch_none".to_owned(), None),
         ] {
             not_given(
+                field,
                 machines
                     .egress(machine::EgressRequest {
                         machine,
@@ -1250,6 +1250,7 @@ async fn a_nets_rules_are_counted_by_their_ports_and_every_call_that_takes_them_
             })),
         };
         not_given(
+            "devices[1].net.egress.egress",
             machines
                 .create(machine::CreateRequest {
                     devices: [oci(32).devices, vec![silent.clone()]].concat(),
@@ -1259,6 +1260,7 @@ async fn a_nets_rules_are_counted_by_their_ports_and_every_call_that_takes_them_
                 .unwrap_err(),
         );
         not_given(
+            "device.net.egress.egress",
             machines
                 .plug(machine::PlugRequest {
                     machine: placed.id.clone(),
@@ -1308,9 +1310,8 @@ async fn a_nets_rules_are_counted_by_their_ports_and_every_call_that_takes_them_
 }
 
 #[tokio::test]
-async fn a_request_that_leaves_out_a_field_its_operation_needs_is_refused_as_not_given_first() {
-    use virtax_control_api::certificate::{self, certificate_client::CertificateClient};
-    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+async fn a_most_that_gives_one_half_lets_that_half_grow_and_keeps_the_other_at_its_start() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
         let directory = tempfile::tempdir().unwrap();
         let address = loopback();
         let config = configure(directory.path(), address);
@@ -1318,228 +1319,144 @@ async fn a_request_that_leaves_out_a_field_its_operation_needs_is_refused_as_not
         let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
         let proof = common::operator(&config).await;
         led(&api, &proof).await;
-        let not_given = |field: &str, refused: tonic::Status| {
-            assert_eq!(
-                refused.code(),
-                Code::InvalidArgument,
-                "{field}: {refused:?}"
-            );
-            assert_eq!(refused.message(), format!("the request leaves out {field}"));
-            let detail: virtax_machine::refused::NotGiven =
-                virtax_program::failure_detail(&refused, "virtax.NotGiven")
-                    .expect("the refusal names the field");
-            assert_eq!(detail.field, field);
-        };
-
+        let key: NodeKey = toml::Value::String("node-key".to_owned())
+            .try_into()
+            .unwrap();
+        let nodes_at = tcp(&mut running, SocketAddr::new(address.into(), ports::NODES)).await;
+        let mut up = NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry());
+        ClusterClient::with_interceptor(api.clone(), proof.clone())
+            .join(cluster::JoinRequest {
+                node: Some(Learner {
+                    kind: Some(learner::Kind::Worker(Worker {
+                        name: "worker-0".to_owned(),
+                        at: "127.0.0.1".to_owned(),
+                    })),
+                }),
+                applies: None,
+            })
+            .await
+            .unwrap();
+        up.usage(UsageRequest {
+            from: "worker-0".to_owned(),
+            build: virtax_cluster::BUILD.to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let disks = DiskClient::with_interceptor(api.clone(), proof.clone());
+        let creating = MachineClient::with_interceptor(api.clone(), proof.clone());
         let mut machines = MachineClient::with_interceptor(api.clone(), proof.clone());
-        for (field, start) in [("start", None), ("from", Some(Start { from: None }))] {
-            not_given(
-                field,
-                machines
-                    .create(machine::CreateRequest {
-                        start,
-                        described: named("m"),
-                        devices: vec![Device { kind: None }],
-                        on: Some("worker-9".to_owned()),
-                    })
-                    .await
-                    .unwrap_err(),
-            );
-        }
-        not_given(
-            "kind",
-            machines
+        let running_with = async |most: virtax_machine::proto::MostGiven| {
+            let disk = disks
+                .clone()
+                .create(disk::CreateRequest {
+                    size: 1 << 30,
+                    described: None,
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            report(
+                &mut up.clone(),
+                reported::Reported::Ready(ReadyDisk {
+                    disk: disk.id.clone(),
+                    size: 0,
+                    says: None,
+                }),
+            )
+            .await;
+            let placed = creating
+                .clone()
                 .create(machine::CreateRequest {
                     start: Some(Start {
                         from: Some(start::From::Oci(Box::new(FromOci {
-                            disk: "dsk_none".to_owned(),
+                            disk: disk.id,
                             size: Some(Size {
                                 cpus: 1,
                                 memory: 1 << 30,
-                                most: None,
+                                most: Some(most),
                             }),
-                            inside: None,
+                            inside: Some(Inside {
+                                run: Some(Run {
+                                    command: vec!["sleep".to_owned()],
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
                         }))),
                     }),
-                    described: named("m"),
-                    devices: vec![
-                        Device {
-                            kind: Some(device::Kind::Block(BlockDevice {
-                                name: "data".to_owned(),
-                                disk: "dsk_none".to_owned(),
-                                mount_at: None,
-                            })),
-                        },
-                        Device {
-                            kind: Some(device::Kind::Net(NetDevice {
-                                name: "eth0".to_owned(),
-                                network: "net_none".to_owned(),
-                                address: None,
-                                egress: Some(Egress { egress: None }),
-                                names: Vec::new(),
-                            })),
-                        },
-                        Device { kind: None },
-                    ],
-                    on: Some("worker-9".to_owned()),
+                    on: Some("worker-0".to_owned()),
+                    ..Default::default()
                 })
                 .await
-                .unwrap_err(),
-        );
-        let oci = |size: Option<Size>, environment: Option<Environment>| {
-            Some(Start {
-                from: Some(start::From::Oci(Box::new(FromOci {
-                    disk: "dsk_none".to_owned(),
-                    size,
-                    inside: Some(Inside {
-                        environment,
-                        ..Default::default()
-                    }),
-                }))),
-            })
+                .unwrap()
+                .into_inner();
+            report(
+                &mut up.clone(),
+                reported::Reported::Transition(Transition {
+                    machine: placed.id.clone(),
+                    to: Phase::Running as i32,
+                    on: String::new(),
+                }),
+            )
+            .await;
+            placed
         };
-        let efi = |size: Option<Size>| {
-            Some(Start {
-                from: Some(start::From::Efi(FromEfi {
-                    disk: "dsk_none".to_owned(),
-                    size,
-                })),
-            })
-        };
-        let sized = |cpus: u32, memory: u64| {
-            Some(Size {
+        let resize =
+            |machine: &str, cpus: Option<u32>, memory: Option<u64>| machine::ResizeRequest {
+                machine: machine.to_owned(),
                 cpus,
                 memory,
-                most: None,
-            })
+            };
+        let over_most = |refused: tonic::Status| {
+            assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+            let detail: virtax_machine::proto::OverMost =
+                virtax_program::failure_detail(&refused, "virtax.machine.OverMost")
+                    .expect("the refusal says how far the machine grows");
+            detail.most.expect("the most it grows to")
         };
-        let value = |value: Option<env_value::EnvValue>| Environment {
-            env: [("A".to_owned(), EnvValue { env_value: value })].into(),
-            ..Default::default()
-        };
-        let file = |secret: Option<SecretRef>| Environment {
-            files: vec![SecretFile {
-                path: "/run/f".to_owned(),
-                secret,
-                mode: None,
-                user: None,
-            }],
-            ..Default::default()
-        };
-        for (field, start) in [
-            ("size", oci(None, None)),
-            ("size", efi(None)),
-            ("cpus", oci(sized(0, 1 << 30), None)),
-            ("cpus", efi(sized(0, 1 << 30))),
-            ("memory", oci(sized(1, 0), None)),
-            ("memory", efi(sized(1, 0))),
-            ("env", oci(sized(1, 1 << 30), Some(value(None)))),
-            ("secret", oci(sized(1, 1 << 30), Some(file(None)))),
-        ] {
-            not_given(
-                field,
-                machines
-                    .create(machine::CreateRequest {
-                        start,
-                        described: named("m"),
-                        devices: Vec::new(),
-                        on: Some("worker-9".to_owned()),
-                    })
-                    .await
-                    .unwrap_err(),
-            );
-        }
-        let given_whole = machines
-            .create(machine::CreateRequest {
-                start: oci(
-                    sized(1, 1 << 30),
-                    Some(Environment {
-                        env: [(
-                            "A".to_owned(),
-                            EnvValue {
-                                env_value: Some(env_value::EnvValue::Value("1".to_owned())),
-                            },
-                        )]
-                        .into(),
-                        ..file(Some(SecretRef {
-                            store: "sto_none".to_owned(),
-                            name: "F".to_owned(),
-                        }))
-                    }),
-                ),
-                described: named("m"),
-                devices: Vec::new(),
-                on: Some("worker-9".to_owned()),
-            })
-            .await
-            .unwrap_err();
-        assert!(
-            virtax_program::failure_detail::<virtax_machine::refused::NotGiven>(
-                &given_whole,
-                "virtax.NotGiven"
-            )
-            .is_none(),
-            "a start given whole is refused for something else: {given_whole:?}"
-        );
-        not_given(
-            "device",
-            machines
-                .plug(machine::PlugRequest {
-                    machine: "mch_none".to_owned(),
-                    device: None,
-                })
-                .await
-                .unwrap_err(),
-        );
-        not_given(
-            "kind",
-            machines
-                .plug(machine::PlugRequest {
-                    machine: "mch_none".to_owned(),
-                    device: Some(Device { kind: None }),
-                })
-                .await
-                .unwrap_err(),
-        );
+        let step = 128 << 20;
 
-        let mut certificates = CertificateClient::with_interceptor(api.clone(), proof.clone());
-        let secret = |name: &str| {
-            Some(SecretRef {
-                store: "sto_none".to_owned(),
-                name: name.to_owned(),
-            })
-        };
-        not_given(
-            "certificate",
-            certificates
-                .given(certificate::GivenRequest {
-                    certificate: None,
-                    key: secret("KEY"),
-                    described: None,
-                })
-                .await
-                .unwrap_err(),
-        );
-        not_given(
-            "key",
-            certificates
-                .given(certificate::GivenRequest {
-                    certificate: secret("CERT"),
-                    key: None,
-                    described: None,
-                })
-                .await
-                .unwrap_err(),
-        );
-        let missing = certificates
-            .given(certificate::GivenRequest {
-                certificate: secret("CERT"),
-                key: secret("KEY"),
-                described: None,
-            })
+        let cpus_only = running_with(virtax_machine::proto::MostGiven {
+            cpus: Some(4),
+            memory: None,
+        })
+        .await;
+        let grown = machines
+            .resize(resize(&cpus_only.id, Some(2), None))
             .await
-            .unwrap_err();
-        assert_eq!(missing.code(), Code::NotFound, "both given: {missing:?}");
+            .unwrap()
+            .into_inner();
+        assert_eq!(grown.shape.as_ref().map(|shape| shape.cpus), Some(2));
+        let most = over_most(
+            machines
+                .resize(resize(&cpus_only.id, None, Some((1 << 30) + step)))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!((most.cpus, most.memory), (4, 1 << 30));
+
+        let memory_only = running_with(virtax_machine::proto::MostGiven {
+            cpus: None,
+            memory: Some(2 << 30),
+        })
+        .await;
+        let grown = machines
+            .resize(resize(&memory_only.id, None, Some((1 << 30) + step)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            grown.shape.as_ref().map(|shape| shape.memory),
+            Some((1 << 30) + step)
+        );
+        let most = over_most(
+            machines
+                .resize(resize(&memory_only.id, Some(2), None))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!((most.cpus, most.memory), (1, 2 << 30));
     })
     .await
     .expect("the test ends in time");

@@ -162,10 +162,10 @@ impl Most {
         }
     }
 
-    pub(crate) fn wire(self) -> model::Most {
-        model::Most {
-            cpus: self.cpus.unwrap_or_default(),
-            memory: self.memory.map(Bytes::get).unwrap_or_default(),
+    pub(crate) fn wire(self) -> model::MostGiven {
+        model::MostGiven {
+            cpus: self.cpus,
+            memory: self.memory.map(Bytes::get),
         }
     }
 }

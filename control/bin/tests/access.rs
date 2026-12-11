@@ -219,6 +219,47 @@ async fn a_person_signs_in_makes_a_key_pairs_a_program_and_nothing_is_open_witho
         assert_eq!(me.person.unwrap().id, "person-1");
         assert_eq!(me.with, Some(me_answer::With::Session(true)));
 
+        let not_given = |field: &str, refused: tonic::Status| {
+            assert_eq!(
+                refused.code(),
+                Code::InvalidArgument,
+                "{field}: {refused:?}"
+            );
+            assert_eq!(refused.message(), format!("the request leaves out {field}"));
+            let detail: virtax_machine::refused::NotGiven =
+                virtax_program::failure_detail(&refused, "virtax.NotGiven")
+                    .expect("the refusal names the field");
+            assert_eq!(detail.field, field);
+        };
+        not_given(
+            "code",
+            signed_in
+                .pairing(access::PairingRequest::default())
+                .await
+                .unwrap_err(),
+        );
+        not_given(
+            "code",
+            signed_in
+                .approve(access::ApproveRequest::default())
+                .await
+                .unwrap_err(),
+        );
+        not_given(
+            "key",
+            signed_in
+                .update_key(access::UpdateKeyRequest::default())
+                .await
+                .unwrap_err(),
+        );
+        not_given(
+            "key",
+            signed_in
+                .revoke_key(access::RevokeKeyRequest::default())
+                .await
+                .unwrap_err(),
+        );
+
         let made = signed_in
             .create_key(access::CreateKeyRequest::default())
             .await

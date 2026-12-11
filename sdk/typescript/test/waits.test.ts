@@ -141,4 +141,10 @@ test("a block or a net without a name of its own is given the next free one; add
   const three = await client!.disk.create({ size: 1024 ** 3 });
   await client!.machine.addDevice(machine, client!.machine.device.block({ name: "data", disk: three }));
   expect(methods()).toEqual(["Machine.Plug"]);
+  const four = await client!.disk.create({ size: 1024 ** 3 });
+  const unnamed = await client!.machine.addDevice(machine, client!.machine.device.block({ disk: four }));
+  expect(unnamed.devices.map((device) => device.name)).toEqual(["boot", "main", "block0", "block1", "net0", "data", "block2"]);
+  const another = await client!.network.create({});
+  const net = await client!.machine.addDevice(machine, client!.machine.device.net({ network: another }));
+  expect(net.devices.at(-1)?.name).toBe("net1");
 });

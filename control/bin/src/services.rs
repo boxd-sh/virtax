@@ -65,6 +65,7 @@ impl Hosts for Api {
         request: Request<hosts::GetRequest>,
     ) -> Result<Response<HostService>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.cluster
             .common()
             .host_services
@@ -101,6 +102,7 @@ impl Guests for Api {
         request: Request<guest_service::GetRequest>,
     ) -> Result<Response<GuestService>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.cluster
             .common()
             .guest_services

@@ -69,9 +69,9 @@ async fn an_oci_machine_is_asked_for_with_everything_its_builder_was_given() {
     assert_eq!((size.cpus, size.memory), (4, 8 << 30));
     assert_eq!(
         size.most.unwrap(),
-        model::Most {
-            cpus: 16,
-            memory: 64 << 30
+        model::MostGiven {
+            cpus: Some(16),
+            memory: Some(64 << 30)
         }
     );
     let inside = oci.inside.unwrap();

@@ -69,6 +69,7 @@ impl Api {
 impl Service for Api {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<proto::Range>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let range = self.range(&request.range)?;
         Ok(Response::new(known(range, &self.state())))
     }

@@ -24,6 +24,7 @@ fn decoded<T: prost::Message + Default>(piece: Result<Vec<u8>, Status>) -> Resul
 impl Service for Api {
     async fn read(&self, request: Request<ReadRequest>) -> Result<Response<Answers<Read>>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let asked = files::ReadRequest {
             path: request.path,
             offset: request.offset,
@@ -57,13 +58,12 @@ impl Service for Api {
         request: Request<Streaming<WriteRequest>>,
     ) -> Result<Response<Entry>, Status> {
         let mut incoming = request.into_inner();
-        let Some(write_request::Request::Start(start)) =
-            incoming.message().await?.and_then(|first| first.request)
-        else {
-            return Err(Status::invalid_argument(
-                "a write starts with the file it writes",
-            ));
+        let start = match incoming.message().await?.and_then(|first| first.request) {
+            Some(write_request::Request::Start(start)) => Some(start),
+            Some(write_request::Request::Chunk(_)) | None => None,
         };
+        crate::given::write_start(start.as_ref())?;
+        let start = start.unwrap_or_default();
         let first = files::WriteRequest {
             path: start.path,
             mode: start.mode,
@@ -71,18 +71,19 @@ impl Service for Api {
             bytes: None,
             user: start.user,
         };
-        let rest = incoming.filter_map(|piece| match piece {
-            Ok(WriteRequest {
-                request: Some(write_request::Request::Chunk(chunk)),
-            }) => Some(Ok(prost::Message::encode_to_vec(&files::WriteRequest {
-                path: Vec::new(),
-                mode: None,
-                size: None,
-                bytes: Some(files::Chunk { bytes: chunk.bytes }),
-                user: None,
-            }))),
-            Ok(_) => None,
-            Err(status) => Some(Err(status)),
+        let (rest, refusals) = crate::given::after_opening(incoming, |message: WriteRequest| {
+            Ok(match crate::given::more(message.request)? {
+                write_request::Request::Chunk(chunk) => {
+                    Some(prost::Message::encode_to_vec(&files::WriteRequest {
+                        path: Vec::new(),
+                        mode: None,
+                        size: None,
+                        bytes: Some(files::Chunk { bytes: chunk.bytes }),
+                        user: None,
+                    }))
+                }
+                write_request::Request::Start(_) => None,
+            })
         });
         let said: Pieces =
             Box::pin(tokio_stream::iter([Ok(prost::Message::encode_to_vec(&first))]).chain(rest));
@@ -93,12 +94,16 @@ impl Service for Api {
         while let Some(piece) = answered.next().await {
             last = Some(piece?);
         }
+        if let Ok(refused) = refusals.into_inner().try_recv() {
+            return Err(refused);
+        }
         let last = last.ok_or_else(|| crate::reach::unreachable(&start.machine))?;
         decoded::<files::Entry>(Ok(last)).map(|entry| Response::new(entry_of(entry)))
     }
 
     async fn stat(&self, request: Request<StatRequest>) -> Result<Response<Entry>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let entry: files::Entry = self
             .unary(
                 &request.machine,
@@ -117,6 +122,7 @@ impl Service for Api {
         request: Request<ListRequest>,
     ) -> Result<Response<Answers<Entry>>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let asked = files::ListRequest {
             path: request.path,
             user: request.user,
@@ -134,6 +140,7 @@ impl Service for Api {
 
     async fn mkdir(&self, request: Request<MkdirRequest>) -> Result<Response<Entry>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let entry: files::Entry = self
             .unary(
                 &request.machine,
@@ -153,6 +160,7 @@ impl Service for Api {
         request: Request<RemoveRequest>,
     ) -> Result<Response<RemoveAnswer>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let removed: files::RemoveAnswer = self
             .unary(
                 &request.machine,
@@ -171,6 +179,7 @@ impl Service for Api {
 
     async fn rename(&self, request: Request<RenameRequest>) -> Result<Response<Entry>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let entry: files::Entry = self
             .unary(
                 &request.machine,
@@ -191,6 +200,7 @@ impl Service for Api {
         request: Request<RealpathRequest>,
     ) -> Result<Response<RealpathAnswer>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let answer: files::RealpathAnswer = self
             .unary(
                 &request.machine,

@@ -38,20 +38,80 @@ pub fn failure(code: Code, reason: &str, name: &str, detail: &impl Message) -> S
 
 /// The refusal of a request that leaves out `field`, a field its operation
 /// does not mark optional: it is never read as its default.
-pub fn not_given(field: &str) -> Status {
+pub fn not_given(field: &Field) -> Status {
+    let name = named(field);
     failure(
         Code::InvalidArgument,
-        &format!("the request leaves out {field}"),
+        &format!("the request leaves out {name}"),
         "virtax.NotGiven",
-        &virtax_machine::refused::NotGiven {
-            field: field.to_owned(),
-        },
+        &virtax_machine::refused::NotGiven { field: name },
     )
 }
 
 /// `value`, or the refusal of a request that leaves out `field`.
-pub fn given<T>(value: Option<T>, field: &str) -> Result<T, Status> {
+pub fn given<T>(value: Option<T>, field: &Field) -> Result<T, Status> {
     value.ok_or_else(|| not_given(field))
+}
+
+/// A field of a request: the way to it from the top of the request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Field(Vec<Step>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Step {
+    Name(String),
+    At(usize),
+    Key(String),
+}
+
+impl Field {
+    /// The field `name` at the top of the request.
+    pub fn of(name: &str) -> Self {
+        Self(vec![Step::Name(name.to_owned())])
+    }
+
+    /// The field `name` of this one.
+    #[must_use]
+    pub fn then(&self, name: &str) -> Self {
+        self.with(Step::Name(name.to_owned()))
+    }
+
+    /// The element at `index` of this repeated field.
+    #[must_use]
+    pub fn at(&self, index: usize) -> Self {
+        self.with(Step::At(index))
+    }
+
+    /// The entry under `key` of this map.
+    #[must_use]
+    pub fn key(&self, key: &str) -> Self {
+        self.with(Step::Key(key.to_owned()))
+    }
+
+    fn with(&self, step: Step) -> Self {
+        let mut steps = self.0.clone();
+        steps.push(step);
+        Self(steps)
+    }
+}
+
+/// The one place a field's name is written: its path from the top of the
+/// request in the protocol's spelling, such as `to.machine`,
+/// `devices[2].kind` or `env["A"]`.
+fn named(field: &Field) -> String {
+    let mut name = String::new();
+    for step in &field.0 {
+        match step {
+            Step::Name(part) if name.is_empty() => name.push_str(part),
+            Step::Name(part) => {
+                name.push('.');
+                name.push_str(part);
+            }
+            Step::At(index) => name.push_str(&format!("[{index}]")),
+            Step::Key(key) => name.push_str(&format!("[{key:?}]")),
+        }
+    }
+    name
 }
 
 pub fn no_leader() -> Status {
@@ -132,4 +192,22 @@ pub fn renamed(status: &Status, name: &str) -> Status {
         .map(|detail| detail.value)
         .unwrap_or_default();
     encoded(status.code(), status.message(), name, detail)
+}
+
+#[cfg(test)]
+mod field_tests {
+    use super::{Field, named};
+
+    #[test]
+    fn a_field_is_named_by_its_path_from_the_top_of_the_request() {
+        assert_eq!(named(&Field::of("egress")), "egress");
+        assert_eq!(named(&Field::of("to").then("machine")), "to.machine");
+        assert_eq!(
+            named(&Field::of("devices").at(2).then("kind")),
+            "devices[2].kind"
+        );
+        assert_eq!(named(&Field::of("env").key("A")), r#"env["A"]"#);
+        assert_eq!(named(&Field::of("secrets").key("")), r#"secrets[""]"#);
+        assert_eq!(named(&Field::of("env").key("a\"b")), r#"env["a\"b"]"#);
+    }
 }

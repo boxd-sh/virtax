@@ -623,7 +623,9 @@ export class Machines$ implements Machines {
   }
 
   async addDevice(machine: Ref<Machine>, device: Device): Promise<Machine> {
-    return this.out(await this.wire.unary("Machine", "Plug", { machine: inward("machine", ref(machine)), device: deviceIn(device) }));
+    const id = ref(machine);
+    const named = device.name === "" ? { ...device, name: await this.#nextName(id, device.kind) } : device;
+    return this.out(await this.wire.unary("Machine", "Plug", { machine: inward("machine", id), device: deviceIn(named) }));
   }
 
   async addBlock(machine: Ref<Machine>, options: { disk: Ref<Disk>; mountAt?: string }): Promise<Machine> {

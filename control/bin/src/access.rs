@@ -238,6 +238,7 @@ impl Service for Api {
     }
 
     async fn finish(&self, request: Request<FinishRequest>) -> Result<Response<Session>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         let provider = self
             .cluster
             .common()
@@ -301,6 +302,7 @@ impl Service for Api {
         request: Request<PairingRequest>,
     ) -> Result<Response<PairingAnswer>, Status> {
         person_caller(&gate::of(&request)?)?;
+        crate::given::Given::given(request.get_ref())?;
         let code = request.into_inner().code;
         let now = prost_types::Timestamp::from(SystemTime::now());
         let pairing = self
@@ -328,6 +330,7 @@ impl Service for Api {
     ) -> Result<Response<ApproveAnswer>, Status> {
         let caller = gate::of(&request)?;
         let person = person_caller(&caller)?.to_owned();
+        crate::given::Given::given(request.get_ref())?;
         let code = request.into_inner().code;
         let token = secret("vxs")?;
         let lasts = Duration::from_secs(self.cluster.common().sessions_last.0);
@@ -351,6 +354,7 @@ impl Service for Api {
     }
 
     async fn paired(&self, request: Request<PairedRequest>) -> Result<Response<Session>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         let id = request.into_inner().pairing;
         let repository = Arc::clone(self.cluster.repository());
         let deadline = tokio::time::Instant::now() + PAIRING_LASTS;
@@ -468,6 +472,7 @@ impl Service for Api {
 
     async fn get_key(&self, request: Request<GetKeyRequest>) -> Result<Response<ApiKey>, Status> {
         let caller = gate::of(&request)?;
+        crate::given::Given::given(request.get_ref())?;
         self.key(&caller.person, &request.into_inner().key)
             .map(Response::new)
     }
@@ -496,6 +501,7 @@ impl Service for Api {
     ) -> Result<Response<ApiKey>, Status> {
         let caller = gate::of(&request)?;
         let person = person_caller(&caller)?.to_owned();
+        crate::given::Given::given(request.get_ref())?;
         let request = request.into_inner();
         self.propose(Change::UpdateKey(UpdateKey {
             key: request.key,
@@ -512,6 +518,7 @@ impl Service for Api {
     ) -> Result<Response<RevokeKeyAnswer>, Status> {
         let caller = gate::of(&request)?;
         let person = person_caller(&caller)?.to_owned();
+        crate::given::Given::given(request.get_ref())?;
         let revoked: Revoked = self
             .propose(Change::RevokeKey(RevokeKey {
                 key: request.into_inner().key,
