@@ -35,6 +35,12 @@ pub fn fourth(state: &proto::State) -> bool {
     crate::rules_of(state) >= 4
 }
 
+/// Whether `state` applies changes by the fifth rules or newer: the one
+/// question every part of the fifth rules asks ([`fifth`]).
+pub fn fifth(state: &proto::State) -> bool {
+    crate::rules_of(state) >= fifth::RULES
+}
+
 fn can(applies: Option<Applies>, rules: u32) -> bool {
     applies.is_some_and(|applies| applies.from <= rules && rules <= applies.to)
 }
@@ -129,6 +135,8 @@ pub fn all_run(state: &State, build: &str) -> bool {
 pub fn all_can(state: &State, rules: u32) -> bool {
     said(state).iter().all(|(_, applies)| can(*applies, rules))
 }
+
+pub mod fifth;
 
 #[cfg(test)]
 mod tests;

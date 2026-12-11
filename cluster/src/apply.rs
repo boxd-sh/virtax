@@ -1656,7 +1656,7 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
             "rules every control node and every member can apply, as the state says",
         ));
     }
-    state.rules = raise.to;
+    crate::rules::fifth::raised_to(state, raise.to);
     noted()
 }
 
