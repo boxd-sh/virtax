@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use virtax_machine::proto as model;
 
 use crate::proto;
-use crate::state::{Certificates, Credentials, Keys, State, Stores};
+use crate::state::{Certificates, Credentials, Keys, Region, Regions, State, Stores};
 use model::{Kind, Phase};
 use proto::chain_layer::Is;
 use proto::change::Change;
@@ -1079,6 +1079,18 @@ fn settle_drains(state: &mut proto::State) {
         {
             member.set_membership(proto::Membership::Drained);
         }
+    }
+}
+
+/// Takes every region of `machine` out, as a retain of the list did: a
+/// machine's ordinals run from 0 with no gap.
+pub(crate) fn forget_regions(state: &mut State, machine: &str) {
+    let mut ordinal = 0;
+    while state
+        .delete::<Regions>(&(machine.to_owned(), ordinal))
+        .is_some()
+    {
+        ordinal += 1;
     }
 }
 
@@ -2656,9 +2668,7 @@ fn remove_machine(state: &mut State, change: proto::RemoveMachine) -> Applied {
             volume.open = None;
         }
     }
-    state
-        .regions
-        .retain(|region| region.machine != change.machine);
+    forget_regions(state, &change.machine);
     let carried: HashSet<String> = state.carried.values().cloned().collect();
     state
         .taken
@@ -2970,9 +2980,7 @@ fn moved(state: &mut State, moved: proto::reported::Moved) -> Applied {
     {
         taken.machine.clone_from(&moved.machine);
     }
-    state
-        .regions
-        .retain(|region| region.machine != moved.machine);
+    forget_regions(state, &moved.machine);
     Ok(answer)
 }
 
@@ -3835,17 +3843,18 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         }
         Some(Reported::Regions(regions)) => {
             machine_at(state, &regions.machine)?;
-            state
-                .regions
-                .retain(|region| region.machine != regions.machine);
-            state
-                .regions
-                .extend(regions.are.into_iter().map(|region| proto::MachineRegion {
-                    machine: regions.machine.clone(),
-                    at: region.at,
-                    size: region.size,
-                    layers: region.layers,
-                }));
+            forget_regions(state, &regions.machine);
+            for (ordinal, region) in (0u64..).zip(regions.are) {
+                let Ok(_) = state.put::<Regions>(Region {
+                    ordinal,
+                    region: proto::MachineRegion {
+                        machine: regions.machine.clone(),
+                        at: region.at,
+                        size: region.size,
+                        layers: region.layers,
+                    },
+                });
+            }
             noted()
         }
         Some(Reported::Ended(ended)) => {
@@ -4262,9 +4271,7 @@ fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
         );
     }
     if matches!(to, Phase::Stopped | Phase::Hibernated) {
-        state
-            .regions
-            .retain(|region| region.machine != transition.machine);
+        forget_regions(state, &transition.machine);
     }
     if to == Phase::Stopped {
         let carried: HashSet<String> = state.carried.values().cloned().collect();
@@ -6157,7 +6164,7 @@ mod tests {
                 }],
             }),
         ));
-        assert_eq!(state.regions.len(), 1);
+        assert_eq!(state.table::<Regions>().len(), 1);
         let ended = done::<proto::Placed>(report(
             &mut state,
             Reported::Ended(proto::Ended {

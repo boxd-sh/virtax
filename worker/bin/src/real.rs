@@ -2735,17 +2735,21 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         .iter()
         .filter_map(|taken| taken.taken.as_ref())
         .flat_map(|taken| taken.memory.iter().map(region))
-        .chain(agreed.regions.iter().map(|found| {
-            Region {
-                at: found.at,
-                size: found.size,
-                layers: found
-                    .layers
-                    .iter()
-                    .map(|layer| layer.as_str().into())
-                    .collect(),
-            }
-        }))
+        .chain(
+            agreed
+                .table::<virtax_cluster::state::Regions>()
+                .in_order()
+                .map(|row| &row.region)
+                .map(|found| Region {
+                    at: found.at,
+                    size: found.size,
+                    layers: found
+                        .layers
+                        .iter()
+                        .map(|layer| layer.as_str().into())
+                        .collect(),
+                }),
+        )
         .flat_map(|region| {
             let size = region.size;
             region.layers.into_iter().map(move |layer| (layer, size))
@@ -2849,9 +2853,8 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
                     .map(|arriving| NodeName::from(arriving.from.as_str())),
                 begin: begin(placed, &secrets),
                 regions: agreed
-                    .regions
-                    .iter()
-                    .filter(|region| region.machine == placed.id)
+                    .table::<virtax_cluster::state::Regions>()
+                    .of_machine(&placed.id)
                     .map(|found| Region {
                         at: found.at,
                         size: found.size,

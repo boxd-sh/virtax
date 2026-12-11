@@ -10,7 +10,7 @@
 )]
 
 use virtax_cluster::state::{
-    Accounts, Certificates, Credentials, Hosts, Keys, State, Stores, Zones,
+    Accounts, Certificates, Credentials, Hosts, Keys, Regions, State, Stores, Zones,
 };
 
 fn read(path: &str) -> std::io::Result<State> {
@@ -113,7 +113,6 @@ fn listed(a: &State, b: &State) -> Vec<&'static str> {
         segments,
         layers,
         taken,
-        regions,
         sessions,
         attempts,
         pairings,
@@ -148,6 +147,9 @@ fn listed(a: &State, b: &State) -> Vec<&'static str> {
     }
     if a.table::<Accounts>() != b.table::<Accounts>() {
         differ.push("accounts");
+    }
+    if a.table::<Regions>() != b.table::<Regions>() {
+        differ.push("regions");
     }
     if a.table::<Credentials>() != b.table::<Credentials>() {
         differ.push("credentials");

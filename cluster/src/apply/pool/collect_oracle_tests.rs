@@ -1,10 +1,66 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
+use crate::state::{Kind, Region, Regions};
+
+/// A state with the machines' memory regions listed beside the rest, in
+/// their order, as the oracle below reads them.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Oracle {
+    rest: proto::State,
+    regions: Vec<proto::MachineRegion>,
+}
+
+impl std::ops::Deref for Oracle {
+    type Target = proto::State;
+
+    fn deref(&self) -> &proto::State {
+        &self.rest
+    }
+}
+
+impl std::ops::DerefMut for Oracle {
+    fn deref_mut(&mut self) -> &mut proto::State {
+        &mut self.rest
+    }
+}
+
+impl Oracle {
+    /// The lists of the state a node holds.
+    fn of(state: &State) -> Self {
+        Self {
+            rest: state.rest(),
+            regions: state
+                .table::<Regions>()
+                .in_order()
+                .map(|row| row.region.clone())
+                .collect(),
+        }
+    }
+
+    /// The state a node holds with these lists, each row put in its order.
+    fn held(&self) -> State {
+        let mut held = State::from(self.rest.clone());
+        let rows = self
+            .regions
+            .iter()
+            .map(|region| Region {
+                ordinal: 0,
+                region: region.clone(),
+            })
+            .collect();
+        for row in <Regions as Kind>::taken_in(rows) {
+            let Ok(_) = held.put::<Regions>(row);
+        }
+        held
+    }
+}
 
 /// The collection as it was before it was made cheap, with the images'
 /// functions and the references of 0d586ddf: the oracle every state is
 /// compared against.
-fn before(state: &mut proto::State) {
+fn before(oracle: &mut Oracle) {
+    let regions = oracle.regions.clone();
+    let state = &mut oracle.rest;
     let points: HashSet<String> = state
         .points
         .iter()
@@ -39,7 +95,7 @@ fn before(state: &mut proto::State) {
     old_images::settle(state);
     old_images::forget_unmade(state);
     let members: HashSet<String> = members(state).into_iter().map(String::from).collect();
-    let referenced = OldReferenced::of(state);
+    let referenced = OldReferenced::of(state, &regions);
     for segment in &mut state.segments {
         let free = match &segment.r#use {
             Some(Use::Sealed(sealed)) => sealed
@@ -261,7 +317,7 @@ struct OldReferenced {
 }
 
 impl OldReferenced {
-    fn of(state: &proto::State) -> Self {
+    fn of(state: &proto::State, regions: &[proto::MachineRegion]) -> Self {
         let disks = state
             .volumes
             .iter()
@@ -275,8 +331,7 @@ impl OldReferenced {
             .flat_map(|made| made.memory.iter())
             .flat_map(|region| region.layers.iter().cloned())
             .chain(
-                state
-                    .regions
+                regions
                     .iter()
                     .flat_map(|region| region.layers.iter().cloned()),
             )
@@ -307,7 +362,7 @@ impl OldReferenced {
 
 /// What followed every applied change at 0d586ddf, pass by pass; the passes
 /// that have not changed since are called as they are.
-fn settled_before(state: &mut proto::State) {
+fn settled_before(state: &mut Oracle) {
     on_state(state, crate::apply::public::settle_hosts);
     old_copies::settle_copies(state);
     on_state(state, crate::apply::settle_unplaced);
@@ -387,10 +442,13 @@ fn worker(name: &str) -> proto::Member {
     }
 }
 
-fn state(dice: &mut Dice) -> proto::State {
-    let mut state = proto::State {
-        members: vec![worker("w1"), worker("w2")],
-        ..Default::default()
+fn state(dice: &mut Dice) -> Oracle {
+    let mut state = Oracle {
+        rest: proto::State {
+            members: vec![worker("w1"), worker("w2")],
+            ..Default::default()
+        },
+        regions: Vec::new(),
     };
     for at in 0..dice.roll(40) {
         let r#use = match dice.roll(4) {
@@ -515,8 +573,9 @@ fn the_cheap_collection_leaves_every_state_as_the_old_one_did() {
         let start = state(&mut dice);
         let mut old = start.clone();
         before(&mut old);
-        let mut new = State::from(start.clone());
+        let mut new = start.held();
         collect(&mut new);
+        let new = Oracle::of(&new);
         assert!(new == old, "{start:?}\nold {old:?}\nnew {new:?}");
         changed += usize::from(old != start);
     }
@@ -534,8 +593,9 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
         let start = state(&mut dice);
         let mut old = start.clone();
         settled_before(&mut old);
-        let mut new = State::from(start.clone());
+        let mut new = start.held();
         crate::apply::settle(&mut new);
+        let new = Oracle::of(&new);
         assert!(new == old, "{start:?}\nold {old:?}\nnew {new:?}");
         changed += usize::from(old != start);
         copies += usize::from(old.disks != start.disks);
@@ -553,10 +613,10 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
 
 /// Whether a collection changed the state, as it says, and the state it
 /// was given and left.
-fn said_and_did(start: &proto::State) -> (bool, proto::State) {
-    let mut state = State::from(start.clone());
+fn said_and_did(start: &Oracle) -> (bool, Oracle) {
+    let mut state = start.held();
     let said = collect(&mut state);
-    let state = state.into_rest();
+    let state = Oracle::of(&state);
     let differs = state != *start;
     assert_eq!(
         said == Collected::Something,

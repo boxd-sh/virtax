@@ -110,7 +110,6 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         segments: one(),
         layers: one(),
         taken: one(),
-        regions: one(),
         sessions: one(),
         attempts: one(),
         pairings: one(),
@@ -179,6 +178,10 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
                 }
                 .encode_to_vec(),
             ],
+        ),
+        (
+            "regions",
+            vec![proto::MachineRegion::default().encode_to_vec()],
         ),
         (
             "credentials",

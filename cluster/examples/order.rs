@@ -40,7 +40,7 @@ use sha2::{Digest, Sha256};
 use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto;
 use virtax_cluster::state::{
-    Accounts, Certificates, Credentials, Held, Hosts, Keys, State, Stores, Zones,
+    Accounts, Certificates, Credentials, Held, Hosts, Keys, Regions, State, Stores, Zones,
 };
 use virtax_machine::proto as model;
 
@@ -126,7 +126,6 @@ lists!(
     segments,
     layers,
     taken,
-    regions,
     sessions,
     attempts,
     pairings,
@@ -141,6 +140,7 @@ lists!(
     Stores,
     Keys,
     Accounts,
+    Regions,
     Credentials,
 );
 

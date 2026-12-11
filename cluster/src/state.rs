@@ -102,7 +102,8 @@ pub mod touched;
 pub use derived::{Counted, Derived, LayerRef};
 pub use hosts_secrets_regions::{
     CertificateByAlone, CertificateIndexes, Certificates, Credentials, HostByHostname,
-    HostByMachine, HostIndexes, Hosts, KeyByHash, KeyByOf, KeyIndexes, Keys, Stores, Zones,
+    HostByMachine, HostIndexes, Hosts, KeyByHash, KeyByOf, KeyIndexes, Keys, Region, Regions,
+    Stores, Zones,
 };
 pub use kinds::{Accounts, Feeds, Held, Holding, Tables, Unreadable};
 #[cfg(any(test, feature = "counted"))]

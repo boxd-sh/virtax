@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use super::hosts_secrets_regions::{Certificates, Credentials, Hosts, Keys, Stores, Zones};
+use super::hosts_secrets_regions::{
+    Certificates, Credentials, Hosts, Keys, Regions, Stores, Zones,
+};
 use super::kinds::{Accounts, Held};
 use super::table::Kind;
 
@@ -81,6 +83,7 @@ pub struct Touched {
     stores: Option<Rows<Stores>>,
     keys: Option<Rows<Keys>>,
     accounts: Option<Rows<Accounts>>,
+    regions: Option<Rows<Regions>>,
     credentials: Option<Rows<Credentials>>,
 }
 
@@ -99,6 +102,7 @@ impl Touched {
             self.stores.is_some().then_some(Stores::FIELD),
             self.keys.is_some().then_some(Keys::FIELD),
             self.accounts.is_some().then_some(Accounts::FIELD),
+            self.regions.is_some().then_some(Regions::FIELD),
             self.credentials.is_some().then_some(Credentials::FIELD),
         ]
         .into_iter()
@@ -182,6 +186,14 @@ impl Touched {
 
     pub(super) fn keys_mut(&mut self) -> &mut Option<Rows<Keys>> {
         &mut self.keys
+    }
+
+    pub(super) fn regions(&self) -> &Option<Rows<Regions>> {
+        &self.regions
+    }
+
+    pub(super) fn regions_mut(&mut self) -> &mut Option<Rows<Regions>> {
+        &mut self.regions
     }
 
     pub(super) fn credentials(&self) -> &Option<Rows<Credentials>> {

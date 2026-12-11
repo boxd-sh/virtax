@@ -5,7 +5,9 @@ use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
 use super::derived::Derived;
-use super::hosts_secrets_regions::{Certificates, Credentials, Hosts, Keys, Stores, Zones};
+use super::hosts_secrets_regions::{
+    Certificates, Credentials, Hosts, Keys, Regions, Stores, Zones,
+};
 use super::table::{Kind, NoIndexes, Table, Untaken, untallied};
 use super::touched::{Rows, Touched};
 use crate::proto;
@@ -77,6 +79,7 @@ held!(
     stores: Table<Stores>,
     keys: Table<Keys>,
     accounts: Table<Accounts>,
+    regions: Table<Regions>,
     credentials: Table<Credentials>,
 );
 
@@ -262,6 +265,24 @@ impl Held for Keys {
 
     fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
         touched.keys_mut()
+    }
+}
+
+impl Held for Regions {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.regions
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.regions
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.regions()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.regions_mut()
     }
 }
 

@@ -374,7 +374,7 @@ fn regions_are_skipped_only_when_they_are_already_the_last_kept() {
     let mut skipped = 0;
     for regions in kept {
         let mut state = base.clone();
-        state.regions = regions;
+        state.put_regions(regions);
         let state = settled(state);
         for are in [
             vec![],

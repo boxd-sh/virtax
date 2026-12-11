@@ -49,6 +49,7 @@ const HELD: &[&str] = &[
     "stores",
     "keys",
     "accounts",
+    "regions",
     "credentials",
 ];
 

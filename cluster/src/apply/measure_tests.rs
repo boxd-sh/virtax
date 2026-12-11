@@ -63,7 +63,8 @@ fn block(name: &str, disk: &str) -> model::Device {
 
 /// A state shaped like staging's during the walk, `history` times what
 /// history leaves and `pool` times the segments.
-fn generated(history: usize, pool: usize) -> proto::State {
+fn generated(history: usize, pool: usize) -> State {
+    let mut regions = Vec::new();
     let mut state = proto::State {
         members: WORKERS
             .iter()
@@ -166,7 +167,7 @@ fn generated(history: usize, pool: usize) -> proto::State {
             .map(|step| format!("mem_{at:012x}{step:08x}"))
             .collect();
         memory_layers.extend(layers.iter().cloned());
-        state.regions.push(proto::MachineRegion {
+        regions.push(proto::MachineRegion {
             machine: id,
             at: 0,
             size: 4 << 30,
@@ -255,7 +256,9 @@ fn generated(history: usize, pool: usize) -> proto::State {
             r#use: Some(r#use),
         });
     }
-    state
+    let mut held = State::from(state);
+    held.put_regions(regions);
+    held
 }
 
 /// The fastest and the median of `work` over enough runs to fill `budget`,
@@ -303,7 +306,7 @@ fn measure_apply_against_the_state_s_size() {
         "shape (history x pool): encoded bytes, volumes, layers over all chains, layers, points, taken, segments; then microseconds, fastest and median"
     );
     for (history, pool) in shapes() {
-        let mut state = State::from(generated(history, pool));
+        let mut state = generated(history, pool);
         assert!(matches!(apply_to(&mut state, noop()), Outcome::Done(_)));
         let encoded = state.encode_to_vec();
         let chains: usize = state.volumes.iter().map(|volume| volume.chain.len()).sum();

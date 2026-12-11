@@ -218,7 +218,12 @@ fn a_switch_as_expected_places_the_machine_on_the_worker_it_moves_to_with_its_vo
         holders(&state),
         [(7, String::from("w2")), (9, String::from("w2"))]
     );
-    assert!(state.regions.iter().all(|region| region.machine != "m1"));
+    assert!(
+        state
+            .table::<crate::state::Regions>()
+            .in_order()
+            .all(|row| row.region.machine != "m1")
+    );
 }
 
 #[test]

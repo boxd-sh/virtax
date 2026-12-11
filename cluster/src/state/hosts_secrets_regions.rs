@@ -1,7 +1,8 @@
 //! The public names the cluster serves (hosts, zones and certificates), the
-//! secrets it keeps (stores, API keys and registry credentials), held as
-//! tables.
+//! secrets it keeps (stores, API keys and registry credentials) and the
+//! memory regions of machines, held as tables.
 
+use super::derived::{Derived, LayerRef};
 use super::kinds::Feeds;
 use super::table::{Kind, NoIndexes, Table};
 use crate::proto;
@@ -197,3 +198,107 @@ impl Kind for Credentials {
 }
 
 impl Feeds for Credentials {}
+
+/// A machine's memory region as the agreed state lists it, with its ordinal
+/// among the regions its machine reported: written and read as the
+/// `MachineRegion` alone, so the agreed bytes are the list's. The ordinal is
+/// given as the rows are put, and as a whole state is taken in (each
+/// machine's rows numbered 0, 1, ... in the list's order).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Region {
+    pub ordinal: u64,
+    pub region: proto::MachineRegion,
+}
+
+impl prost::Message for Region {
+    fn encode_raw(&self, buf: &mut impl prost::bytes::BufMut) {
+        self.region.encode_raw(buf);
+    }
+
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire_type: prost::encoding::WireType,
+        buf: &mut impl prost::bytes::Buf,
+        ctx: prost::encoding::DecodeContext,
+    ) -> Result<(), prost::DecodeError> {
+        self.region.merge_field(tag, wire_type, buf, ctx)
+    }
+
+    fn encoded_len(&self) -> usize {
+        self.region.encoded_len()
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// The memory regions of machines, by machine and ordinal: a machine's
+/// report takes out all of its rows and puts the reported ones in its order,
+/// so they go last, and a machine stopped, hibernated, moved or removed has
+/// all of its rows taken out. A machine's ordinals run from 0 with no gap,
+/// and its rows in key order are its rows in blob order.
+pub struct Regions;
+
+impl Kind for Regions {
+    const FIELD: &'static str = "regions";
+    type Key = (String, u64);
+    type Row = Region;
+    type Indexes = NoIndexes;
+
+    fn key(row: &Region) -> (String, u64) {
+        (row.region.machine.clone(), row.ordinal)
+    }
+
+    fn taken_in(rows: Vec<Region>) -> Vec<Region> {
+        let mut next: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        rows.into_iter()
+            .map(|region| {
+                let ordinal = next.entry(region.region.machine.clone()).or_insert(0);
+                let numbered = Region {
+                    ordinal: *ordinal,
+                    region: region.region,
+                };
+                *ordinal += 1;
+                numbered
+            })
+            .collect()
+    }
+}
+
+/// A region refers to each memory layer it names, once for each time.
+impl Feeds for Regions {
+    fn feed(derived: &mut Derived, before: Option<&Region>, after: Option<&Region>) {
+        let layers = |row: Option<&Region>| {
+            row.into_iter()
+                .flat_map(|row| row.region.layers.iter())
+                .map(|layer| LayerRef::Memory(layer.clone()))
+                .collect::<Vec<_>>()
+        };
+        derived.layers.moved(layers(before), layers(after));
+    }
+}
+
+impl Table<Regions> {
+    /// The regions of `machine`, in their order.
+    pub fn of_machine(&self, machine: &str) -> impl Iterator<Item = &proto::MachineRegion> {
+        self.scan((machine.to_owned(), 0)..=(machine.to_owned(), u64::MAX))
+            .map(|row| &row.region)
+    }
+}
+
+#[cfg(test)]
+impl super::State {
+    /// Puts `regions` into a state that holds none, as a whole state listing
+    /// them in this order is taken in: each machine's numbered from 0.
+    pub(crate) fn put_regions(&mut self, regions: impl IntoIterator<Item = proto::MachineRegion>) {
+        let rows = regions
+            .into_iter()
+            .map(|region| Region { ordinal: 0, region })
+            .collect();
+        for row in Regions::taken_in(rows) {
+            let Ok(_) = self.put::<Regions>(row);
+        }
+    }
+}

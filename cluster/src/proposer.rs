@@ -596,7 +596,7 @@ fn report_kind(change: &Change) -> Option<&'static str> {
     })
 }
 
-pub(crate) fn changes_nothing(state: &crate::proto::State, change: &Change) -> Option<Outcome> {
+pub(crate) fn changes_nothing(state: &crate::state::State, change: &Change) -> Option<Outcome> {
     let Some(crate::proto::change::Change::Reported(reported)) = &change.change else {
         return None;
     };

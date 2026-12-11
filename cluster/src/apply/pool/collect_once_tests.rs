@@ -8,7 +8,10 @@ use virtax_machine::proto::Phase;
 
 /// The collection as it was at f18a98c6, before it skipped what is empty and
 /// asked each layer once: the reference the cheaper one is compared against.
-fn collect_at_f18a98c6(state: &mut proto::State) {
+fn collect_at_f18a98c6(
+    state: &mut proto::State,
+    regions: &crate::state::Table<crate::state::Regions>,
+) {
     let points: HashSet<&str, Quickly> = state
         .points
         .iter()
@@ -54,7 +57,7 @@ fn collect_at_f18a98c6(state: &mut proto::State) {
         volumes: &state.volumes,
         images: &state.images,
         taken: &state.taken,
-        regions: &state.regions,
+        regions,
         points: &state.points,
         carried: &state.carried,
     });
@@ -170,7 +173,8 @@ fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
         pass(state);
     }
     let mut before = state.clone();
-    collect_at_f18a98c6(&mut before);
+    let regions = before.table::<crate::state::Regions>().clone();
+    collect_at_f18a98c6(&mut before, &regions);
     let start = state.clone();
     let mut now = state.clone();
     collect(&mut now);
@@ -185,7 +189,7 @@ fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
         volumes: &start.volumes,
         images: &start.images,
         taken: &start.taken,
-        regions: &start.regions,
+        regions: start.table::<crate::state::Regions>(),
         points: &start.points,
         carried: &start.carried,
     });
