@@ -62,7 +62,7 @@ fn agreed() -> State {
     };
     machine.set_phase(model::Phase::Running);
     machine.set_wanted(model::Phase::Running);
-    State::from(proto::State {
+    let mut state = State::from(proto::State {
         rules: 4,
         machines: vec![machine],
         disks: ["d1", "c1"]
@@ -114,7 +114,13 @@ fn agreed() -> State {
             held(4, state_of("p1")),
         ],
         ..Default::default()
-    })
+    });
+    let Ok(_) = state.put::<crate::state::ReportedUpTo>(proto::ReportsUpTo {
+        node: String::from("w1"),
+        incarnation: 5,
+        sequence: 9,
+    });
+    state
 }
 
 /// The report naming the written place `at`: as w1 registers it, with no
