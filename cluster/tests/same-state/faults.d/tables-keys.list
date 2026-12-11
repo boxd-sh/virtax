@@ -4,7 +4,7 @@ key-number-read-little-end@state::tests::keys|cluster/src/state/keys.rs|a key's 
 key-zero-escaped-as-one@state::tests::keys|cluster/src/state/keys.rs|a 0x00 in a key's string is written 0x00 0x01|s/const ESCAPED: u8 = 0xFF;/const ESCAPED: u8 = 0x01;/
 key-zero-not-escaped@state::tests::keys|cluster/src/state/keys.rs|a 0x00 in a key's string is written as it is|s/        if \*byte == END \{\n            into\.push\(ESCAPED\);\n        \}\n//
 key-bad-escape-read@state::tests::keys|cluster/src/state/keys.rs|a 0x00 followed by any byte is read as a 0x00|s/Some\(&after\) => return Err\(KeyUnread::Escape \{ after \}\),/Some(\&_) => run.push(END),/
-key-trailing-read@state::tests::keys|cluster/src/state/keys.rs|bytes left after a key are let through|s/        0 => Ok\(key\),/        _ => Ok(key),/
+key-trailing-read@state::tests::keys|cluster/src/state/keys.rs|bytes left after a key are let through|s/        left => Err\(KeyUnread::Trailing \{ left \}\),/        _ => Ok(key),/
 key-parts-swapped@state::tests::keys|cluster/src/state/keys.rs|a key of two parts is written last part first|s/        self\.0\.write_key\(into\);\n        self\.1\.write_key\(into\);\n    \}/        self.1.write_key(into);\n        self.0.write_key(into);\n    }/
 key-string-lossy@state::tests::keys|cluster/src/state/keys.rs|a key's string that is not UTF-8 is read with replacement characters|s/String::from_utf8\(read_run\(from\)\?\)\.map_err\(\|_\| KeyUnread::NotUtf8\)/Ok(String::from_utf8_lossy(\&read_run(from)?).into_owned())/
 record-length-delimited@state::tests::keys|cluster/src/state/keys.rs|a row's record is written with its length before it|s/    row\.encode_to_vec\(\)/    row.encode_length_delimited_to_vec()/
