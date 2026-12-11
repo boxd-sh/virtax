@@ -44,11 +44,12 @@ test("a watch gives the machine again only when something of it changed", async 
       if (seen.length === 2) return;
     }
   })();
-  while (cluster.state.listeners.size === 0) await new Promise((resolve) => setTimeout(resolve, 1));
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  const reads = () => cluster!.server.calls.filter((call) => call.method === "Machine.Get").length;
+  while (seen.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+  const before = reads();
   happen(cluster.state, { changed: { of: "OF_MACHINE", id: machine.id, gone: false } });
   happen(cluster.state, { changed: { of: "OF_MACHINE", id: machine.id, gone: false } });
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  while (reads() < before + 1) await new Promise((resolve) => setTimeout(resolve, 1));
   cluster.state.machines.get(machine.id)["name"] = "api";
   happen(cluster.state, { changed: { of: "OF_MACHINE", id: machine.id, gone: false } });
   await watching;

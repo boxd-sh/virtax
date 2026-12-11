@@ -213,6 +213,18 @@ impl Fake {
         *lock(&self.state.behaviour) = behaviour;
     }
 
+    /// Waits until the fake has seen what a test needs before its next step, such as a call that has arrived or a
+    /// machine wanted in a phase; never longer than five seconds.
+    pub async fn seen(&self, what: impl Fn(&Self) -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !what(self) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the fake sees it in time");
+    }
+
     pub fn forget_calls(&self) {
         lock(&self.state.calls).clear();
     }

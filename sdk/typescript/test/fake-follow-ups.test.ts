@@ -28,7 +28,7 @@ test("waiting for a disk of a failed point ends with why, as for a disk that cou
       () => "ready",
       (error: unknown) => error,
     ),
-    new Promise((later) => setTimeout(() => later("still waiting"), 1_000)),
+    new Promise((later) => setTimeout(() => later("still waiting"), 5_000)),
   ]);
   expect(ended).toBeInstanceOf(VirtaxError);
   expect((ended as VirtaxError).failure).toMatchObject({ class: "unavailable", code: "not-made", message: "its machine stopped before the point's state was kept" });

@@ -32,7 +32,14 @@ async fn a_watch_gives_the_machine_again_only_when_something_of_it_changed() {
 
     fake.state.emit(changed("mch_1"));
     fake.state.emit(changed("mch_1"));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    fake.seen(|fake| {
+        fake.methods()
+            .iter()
+            .filter(|method| *method == "Machine.Get")
+            .count()
+            >= 3
+    })
+    .await;
     let mut renamed = placed("mch_1", model::Phase::Running);
     renamed.name = "api".to_owned();
     fake.state.put(renamed);

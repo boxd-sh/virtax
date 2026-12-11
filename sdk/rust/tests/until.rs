@@ -28,9 +28,15 @@ async fn until_waits_for_the_phase_however_the_machine_is_wanted_and_asks_nothin
         let client = client.clone();
         async move { client.machine("mch_1").until(Phase::Stopped).await }
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let reads = |fake: &Fake| {
+        fake.methods()
+            .iter()
+            .filter(|method| *method == "Machine.Get")
+            .count()
+    };
+    fake.seen(|fake| reads(fake) >= 1).await;
     fake.state.emit(changed("mch_1"));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    fake.seen(|fake| reads(fake) >= 2).await;
     assert!(
         !waiting.is_finished(),
         "a machine wanted running is still waited for until it stops"
@@ -60,7 +66,8 @@ async fn a_machine_removed_while_it_is_waited_for_ends_the_wait_with_no_such_mac
         let client = client.clone();
         async move { client.machine("mch_1").until(Phase::Hibernated).await }
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    fake.seen(|fake| fake.methods().iter().any(|method| method == "Machine.Get"))
+        .await;
     lock(&fake.state.machines).remove("mch_1");
     fake.state
         .emit(c::event::What::MachineRemoved(c::MachineRemoved {

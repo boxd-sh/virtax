@@ -103,7 +103,7 @@ test("a wait ends when someone asks for something else of the machine meanwhile"
   });
   await client!.machine.stop(machine, { force: true, wait: true });
   const waiting = client!.machine.start(machine, { wait: true });
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  while (cluster!.state.machines.get(machine.id)["wanted"] !== "PHASE_RUNNING") await new Promise((resolve) => setTimeout(resolve, 1));
   await client!.machine.stop(machine);
   const arrival = await waiting;
   expect("overtaken" in arrival).toBe(true);
@@ -122,7 +122,12 @@ test("giving a wait up gives up the wait only: what was asked stays asked", asyn
   });
   await client!.machine.stop(machine, { force: true, wait: true });
   const stop = new AbortController();
-  setTimeout(() => stop.abort(new Error("enough")), 100);
+  const starts = () => cluster!.server.calls.filter((call) => call.method === "Machine.Start").length;
+  const before = starts();
+  void (async () => {
+    while (starts() === before) await new Promise((resolve) => setTimeout(resolve, 1));
+    stop.abort(new Error("enough"));
+  })();
   const given = await client!.machine.start(machine, { wait: true, signal: stop.signal }).catch((error: unknown) => error);
   expect((given as Error).message).toBe("enough");
   expect((await client!.machine.get(machine.id)).wanted).toBe("running");

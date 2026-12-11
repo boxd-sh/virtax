@@ -78,7 +78,12 @@ async fn a_wait_ends_when_someone_asks_for_something_else_meanwhile() {
         ..Behaviour::default()
     });
     let waiting = tokio::spawn(client.machine("mch_1").start().wait());
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    fake.seen(|fake| {
+        fake.state
+            .machine("mch_1")
+            .is_some_and(|machine| machine.wanted() == model::Phase::Running)
+    })
+    .await;
     client.machine("mch_1").stop().await.unwrap();
     let arrival = tokio::time::timeout(WITHIN, waiting)
         .await
@@ -99,13 +104,16 @@ async fn giving_up_a_wait_gives_up_only_the_wait() {
         stuck: true,
         ..Behaviour::default()
     });
-    let given_up = tokio::time::timeout(
-        Duration::from_millis(300),
-        client.machine("mch_1").start().wait(),
-    )
-    .await;
-    assert!(given_up.is_err());
-    assert!(fake.methods().contains(&"Machine.Start".to_owned()));
+    let waiting = client.machine("mch_1").start().wait();
+    let started = fake.seen(|fake| {
+        fake.methods()
+            .iter()
+            .any(|method| method == "Machine.Start")
+    });
+    tokio::select! {
+        arrival = waiting => panic!("a stuck machine never arrives: {arrival:?}"),
+        () = started => {}
+    }
     assert_eq!(
         client.machines().get("mch_1").await.unwrap().wanted,
         Phase::Running
