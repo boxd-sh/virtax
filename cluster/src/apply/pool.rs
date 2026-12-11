@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use super::proto;
-use crate::state::{Images, Points, PointsTaken, State, Table};
+use crate::state::{ByMemory, Images, Points, PointsTaken, State, Table};
 use proto::segment::Use;
 use proto::stored_layer_name::Name;
 
@@ -29,7 +29,7 @@ pub fn point_known(state: &State, point: &str) -> bool {
         || state.carried.values().any(|hidden| *hidden == point)
 }
 
-fn referenced(state: &State, layer: &proto::StoredLayerName) -> bool {
+pub(super) fn referenced(state: &State, layer: &proto::StoredLayerName) -> bool {
     match layer.name.as_ref() {
         Some(Name::Disk(name)) => {
             state
@@ -39,16 +39,11 @@ fn referenced(state: &State, layer: &proto::StoredLayerName) -> bool {
                 || state.table::<Images>().names(name)
         }
         Some(Name::Memory(name)) => {
-            state.table::<PointsTaken>().in_order().any(|taken| {
-                taken.taken.as_ref().is_some_and(|made| {
-                    made.memory
-                        .iter()
-                        .any(|region| region.layers.contains(name))
-                })
-            }) || state
-                .regions
-                .iter()
-                .any(|region| region.layers.contains(name))
+            state.table::<PointsTaken>().count::<ByMemory>(name) > 0
+                || state
+                    .regions
+                    .iter()
+                    .any(|region| region.layers.contains(name))
         }
         Some(Name::State(point)) => point_known(state, point),
         None => true,
@@ -110,8 +105,10 @@ pub(super) type Quickly = BuildHasherDefault<Quick>;
 struct Referenced<'a> {
     disks: HashSet<&'a str, Quickly>,
     images: &'a Table<Images>,
-    memory: HashSet<&'a str, Quickly>,
-    states: HashSet<&'a str, Quickly>,
+    taken: &'a Table<PointsTaken>,
+    regions: HashSet<&'a str, Quickly>,
+    points: &'a Table<Points>,
+    carried: HashSet<&'a str, Quickly>,
 }
 
 /// The parts of the state that say which layers are referenced.
@@ -131,38 +128,33 @@ impl<'a> Referenced<'a> {
             .iter()
             .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.as_str()))
             .collect();
-        let memory = by
-            .taken
-            .in_order()
-            .filter_map(|taken| taken.taken.as_ref())
-            .flat_map(|made| made.memory.iter())
+        let regions = by
+            .regions
+            .iter()
             .flat_map(|region| region.layers.iter().map(String::as_str))
-            .chain(
-                by.regions
-                    .iter()
-                    .flat_map(|region| region.layers.iter().map(String::as_str)),
-            )
             .collect();
-        let states = by
-            .points
-            .in_order()
-            .map(|point| point.id.as_str())
-            .chain(by.taken.in_order().map(|taken| taken.point.as_str()))
-            .chain(by.carried.values().map(String::as_str))
-            .collect();
+        let carried = by.carried.values().map(String::as_str).collect();
         Self {
             disks,
             images: by.images,
-            memory,
-            states,
+            taken: by.taken,
+            regions,
+            points: by.points,
+            carried,
         }
     }
 
     fn holds(&self, layer: &proto::StoredLayerName) -> bool {
         match layer.name.as_ref() {
             Some(Name::Disk(name)) => self.disks.contains(name.as_str()) || self.images.names(name),
-            Some(Name::Memory(name)) => self.memory.contains(name.as_str()),
-            Some(Name::State(point)) => self.states.contains(point.as_str()),
+            Some(Name::Memory(name)) => {
+                self.regions.contains(name.as_str()) || self.taken.count::<ByMemory>(name) > 0
+            }
+            Some(Name::State(point)) => {
+                self.carried.contains(point.as_str())
+                    || self.points.get(point).is_some()
+                    || self.taken.get(point).is_some()
+            }
             None => true,
         }
     }

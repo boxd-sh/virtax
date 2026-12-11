@@ -6,8 +6,8 @@ use super::derived::fed_is_built_again;
 use crate::proto;
 use crate::state::table::{Kind, Table};
 use crate::state::{
-    ByDisk, ByMachine, ByOf, Derived, Held, LayerRef, Placed, Points, PointsTaken, Rows, State,
-    Touched, Unready, Wrote,
+    ByDisk, ByMachine, ByMemory, ByOf, Derived, Held, LayerRef, Placed, Points, PointsTaken, Rows,
+    State, Touched, Unready, Wrote,
 };
 
 /// Dice for a random run.
@@ -305,6 +305,22 @@ fn taken_by_machine_is_what_a_walk_finds_and_writes_are_touched() {
             scanned(table, machine),
             "a row tied to no machine is in no entry"
         );
+    });
+}
+
+#[test]
+fn taken_by_memory_layer_is_what_a_walk_finds_and_writes_are_touched() {
+    writes_are_touched_and_copies_kept::<PointsTaken>(taken, |state| {
+        let table = state.table::<PointsTaken>();
+        let layers = |taken: &proto::PointTaken| {
+            taken
+                .taken
+                .iter()
+                .flat_map(|made| &made.memory)
+                .flat_map(|region| region.layers.iter().cloned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(table.entries::<ByMemory>(), scanned(table, layers));
     });
 }
 

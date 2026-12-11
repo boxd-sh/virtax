@@ -190,3 +190,39 @@ fn forgetting_what_was_taken_reads_what_has_no_point_alone_however_many_points_h
     assert!(left.is_empty(), "what nothing keeps is forgotten: {left:?}");
     assert_eq!((held, held_many), (1_000, 100_000));
 }
+
+#[test]
+fn asking_whether_a_memory_layer_is_referred_to_reads_its_rows_alone_however_many_there_are() {
+    let cost = |rows: u64| {
+        let ids: Vec<String> = (0..rows).map(|at| format!("pnt_{at:06}")).collect();
+        let state = holding(
+            proto::State::default(),
+            [],
+            ids.iter().map(|id| proto::PointTaken {
+                taken: Some(proto::Taken {
+                    memory: vec![proto::MemoryRegion {
+                        layers: vec![format!("mem_{id}")],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..taken(id)
+            }),
+        );
+        let layer = |name: &str| proto::StoredLayerName {
+            name: Some(proto::stored_layer_name::Name::Memory(String::from(name))),
+        };
+        let mut said = (false, false);
+        let cost = cost_of(|| {
+            said = (
+                pool::referenced(&state, &layer("mem_pnt_000000")),
+                pool::referenced(&state, &layer("mem_nothing")),
+            );
+        });
+        (cost, said)
+    };
+    let ((few, said), (many, said_many)) = (cost(1_000), cost(100_000));
+    assert_eq!(few, many, "the same reads with a hundred times the rows");
+    assert!(few.fits(4, 0), "{few:?}: no walk of what was taken");
+    assert_eq!((said, said_many), ((true, false), (true, false)));
+}

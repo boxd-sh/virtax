@@ -93,7 +93,17 @@ index!(
     pub ByMachine on PointsTaken: String = |taken| (!taken.machine.is_empty()).then(|| taken.machine.clone())
 );
 
-indexes!(pub PointsTakenIndexes for PointsTaken { ByMachine });
+index!(
+    /// What was taken of the points by each memory layer it names: what the
+    /// pool asks of a memory layer before it lets it go.
+    pub ByMemory on PointsTaken: String = |taken| taken
+        .taken
+        .iter()
+        .flat_map(|made| made.memory.iter())
+        .flat_map(|region| region.layers.iter().cloned())
+);
+
+indexes!(pub PointsTakenIndexes for PointsTaken { ByMachine, ByMemory });
 
 /// What was taken of a point refers to the point's state layer and to every
 /// memory layer of its regions, each as often as it names it.
