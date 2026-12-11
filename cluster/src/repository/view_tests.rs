@@ -64,7 +64,7 @@ fn each_view_is_its_changes_applied_to_the_version_through_appends_forgets_and_n
                 repository.forget(&gone);
             }
             1 => {
-                let mut next = State::from(shared.current().state.rest());
+                let mut next = State::clone(&shared.current().state);
                 let Ok(_) = next.put::<Accounts>(proto::AcmeAccount {
                     issuer: format!("agreed-{step}"),
                     directory: "d".into(),

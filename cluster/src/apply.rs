@@ -377,26 +377,8 @@ fn inherited(
 
 type Applied = Result<Answer, Refusal>;
 
-/// Applies `change` to the rest of a state, the part outside every table,
-/// for tests and tools that hold only that. A node applies to the [`State`]
-/// it keeps, with [`apply_to`].
-///
-/// # Panics
-///
-/// When the change writes a table: the rest has nowhere to keep it, so the
-/// caller has to hold a [`State`].
-pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
-    let mut held = State::from(std::mem::take(state));
-    let _ = held.take_touched();
-    let noted = apply_noting(&mut held, change);
-    assert!(
-        noted.touched.is_empty(),
-        "the change writes a table, which the rest of a state cannot keep: hold a State and apply with apply_to"
-    );
-    *state = held.into_rest();
-    noted.outcome
-}
-
+/// Applies `change` to the node's [`State`], its tables with it: with
+/// [`apply_noting`] and [`apply_again`], the only way a change is applied.
 pub fn apply_to(state: &mut State, change: proto::Change) -> Outcome {
     apply_noting(state, change).outcome
 }
@@ -412,7 +394,7 @@ pub struct Noted {
     pub touched: crate::state::Touched,
 }
 
-/// Applies `change` as [`apply`] does, and says what it came to: see [`Noted`].
+/// Applies `change` as [`apply_to`] does, and says what it came to: see [`Noted`].
 pub fn apply_noting(state: &mut State, change: proto::Change) -> Noted {
     let applied = match change.change {
         Some(change) => applied(state, change),

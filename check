@@ -18,6 +18,7 @@ worker/try/leftover-layers-test
 
 cargo build --workspace
 cargo clippy --workspace --all-targets
+cargo clippy --package virtax-cluster --features counted --all-targets
 CC_aarch64_apple_darwin="$PWD/release/zig-macos-cc" AR_aarch64_apple_darwin="$PWD/release/zig-macos-ar" \
     cargo clippy --target aarch64-apple-darwin --package virtax-cli --package virtax-install
 cargo test --workspace

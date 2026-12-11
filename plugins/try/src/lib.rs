@@ -3,17 +3,7 @@ pub mod proto {
         tonic::include_proto!("virtax.init");
     }
 
-    pub mod cluster {
-        tonic::include_proto!("virtax.cluster");
-    }
-
-    #[allow(
-        clippy::large_enum_variant,
-        reason = "the machine's protocol is generated as it is"
-    )]
-    pub mod machine {
-        tonic::include_proto!("virtax.machine");
-    }
+    pub use virtax_cluster_proto as cluster;
 
     pub mod echo {
         tonic::include_proto!("virtax.echo");

@@ -17,6 +17,7 @@ tokio-stream = { workspace = true, features = ["net"] }
 tonic.workspace = true
 tonic-prost.workspace = true
 tower.workspace = true
+virtax-cluster-proto.workspace = true
 virtax-program.workspace = true
 
 [build-dependencies]

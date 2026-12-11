@@ -5621,6 +5621,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tower",
+ "virtax-cluster-proto",
  "virtax-program",
 ]
 

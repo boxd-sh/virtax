@@ -496,119 +496,387 @@ fn the_state_is_written_byte_for_byte_as_prost_writes_it_whole() {
     }
 }
 
-/// The workspace's Rust sources, but for what cargo builds.
-fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).expect("read") {
-        let entry = entry.expect("an entry");
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if entry.file_type().expect("a type").is_dir() {
-            if !matches!(name.as_str(), "target" | ".git" | "node_modules") {
-                sources(&path, into);
-            }
-        } else if name.ends_with(".rs") {
-            into.push(path);
+/// What one line of a `.gitignore` ignores: a name at any depth under the
+/// file's directory, or a path from it when the line starts with or holds a
+/// `/`; with a trailing `/`, directories alone.
+#[derive(Clone)]
+struct Ignored {
+    under: PathBuf,
+    path: PathBuf,
+    anchored: bool,
+    directories: bool,
+}
+
+impl Ignored {
+    /// The lines of `dir`'s `.gitignore`, if it has one. A line these walks
+    /// cannot read as git does (a wildcard, a negation, an escape) fails
+    /// them rather than being read otherwise.
+    fn in_dir(dir: &Path) -> Vec<Ignored> {
+        let Ok(text) = std::fs::read_to_string(dir.join(".gitignore")) else {
+            return Vec::new();
+        };
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| {
+                assert!(
+                    !line.contains(['*', '?', '[', '!', '\\']),
+                    "{}: a pattern the source walks cannot read: {line}",
+                    dir.join(".gitignore").display()
+                );
+                let pattern = line.trim_end_matches('/');
+                Ignored {
+                    under: dir.to_path_buf(),
+                    path: PathBuf::from(pattern.trim_start_matches('/')),
+                    anchored: pattern.contains('/'),
+                    directories: line.ends_with('/'),
+                }
+            })
+            .collect()
+    }
+
+    fn ignores(&self, path: &Path, directory: bool) -> bool {
+        if self.directories && !directory {
+            return false;
+        }
+        match path.strip_prefix(&self.under) {
+            Ok(relative) if self.anchored => relative == self.path,
+            Ok(_) => path.file_name() == Some(self.path.as_os_str()),
+            Err(_) => false,
         }
     }
 }
 
-/// The fields of the agreed state held as tables, as the protocol's build
-/// takes them out of the generated state.
-const HELD: &[&str] = proto::HELD_FIELDS;
-
-/// Files where a field named as a kind held as a table is another thing,
-/// which no state ever held: each file with that field.
-const OTHER_THINGS: &[(&str, &str)] = &[
-    // a report's own report, and a queued report's
-    ("cluster/examples/order.rs", "reported"),
-    ("cluster/examples/wholes.rs", "reported"),
-    ("cluster/src/apply.rs", "reported"),
-    ("cluster/src/apply/order.rs", "reported"),
-    ("cluster/src/apply/unchanged.rs", "reported"),
-    ("cluster/src/proposer.rs", "reported"),
-    ("cluster/tests/same_state.rs", "reported"),
-    ("worker/bin/src/real.rs", "reported"),
-    ("worker/bin/src/real/batch_tests.rs", "reported"),
-    ("worker/bin/src/real_batch_tests.rs", "reported"),
-    ("worker/bin/src/real_leader_tests.rs", "reported"),
-    ("worker/bin/src/reported.rs", "reported"),
-    ("worker/bin/src/work/tests/hibernation.rs", "reported"),
-    ("worker/bin/src/work/tests/hibernation/order.rs", "reported"),
-    // a vsock connection's count of what it told its peer it consumed
-    ("worker/vmm/src/vm/virtio/vsock/connections.rs", "reported"),
-    // the worker's own view of the disks it makes and the images' layers
-    ("worker/bin/src/control.rs", "making"),
-    ("worker/bin/src/link.rs", "images"),
-    ("worker/bin/src/link/gone_tests.rs", "images"),
-    ("worker/bin/src/real.rs", "images"),
-    ("worker/bin/src/real.rs", "making"),
-    ("worker/bin/src/state.rs", "images"),
-    ("worker/bin/src/state.rs", "making"),
-    ("worker/bin/src/work.rs", "images"),
-    ("worker/bin/src/work.rs", "making"),
-    ("worker/bin/src/work/tests.rs", "images"),
-    ("worker/bin/src/work/tests.rs", "making"),
-    ("worker/bin/src/work/tests/disks.rs", "making"),
-    // a file made beside its place before it is renamed in
-    ("cluster/src/raft/made.rs", "making"),
-    ("cluster/src/raft/made/tests.rs", "making"),
-    ("worker/bin/src/services/guest.rs", "making"),
-    ("worker/bin/src/services/host.rs", "making"),
-    // the machine being made by vx's command
-    ("cli/src/machine.rs", "making"),
-    // the images' table the collection reads through
-    ("cluster/src/apply/pool.rs", "images"),
-    // the rows a test lists beside the rest it builds
-    ("cluster/src/apply/pool/collect_oracle_tests.rs", "images"),
-    ("cluster/src/apply/pool/collect_oracle_tests.rs", "making"),
-    ("cluster/tests/same_state/generator.rs", "images"),
-    ("cluster/tests/same_state/generator.rs", "making"),
-];
-
-#[test]
-fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("the workspace");
-    let mut files = Vec::new();
-    sources(workspace, &mut files);
-    let allowed = [
-        "cluster/src/state/kinds.rs",
-        "cluster/src/state/touched.rs",
-        "cluster/src/state/tests.rs",
-        "cluster/protocol/build.rs",
-    ];
-    let mut named = Vec::new();
-    for file in files {
-        let relative = file.strip_prefix(workspace).expect("under it");
-        if allowed.iter().any(|allowed| relative == Path::new(allowed)) {
-            continue;
-        }
-        let text = std::fs::read_to_string(&file).expect("read");
-        for (at, line) in text.lines().enumerate() {
-            for field in HELD {
-                if OTHER_THINGS
-                    .iter()
-                    .any(|(other, named)| relative == Path::new(other) && named == field)
-                {
-                    continue;
-                }
-                let reads = line
-                    .match_indices(&format!(".{field}"))
-                    .any(|(start, found)| {
-                        let after = line[start + found.len()..].chars().next();
-                        !after.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '(')
-                    });
-                if reads {
-                    named.push(format!("{}:{}: {line}", relative.display(), at + 1));
-                }
+/// The files of the repository under `root`, what git would hold there:
+/// not `.git` and nothing a `.gitignore` names (the targets, `node_modules`,
+/// and what the whole check makes in the tree, such as the TypeScript SDK's
+/// copy of the protocol crates), whatever stands on disk; a file not yet
+/// added counts.
+fn repository(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut left = vec![(root.to_path_buf(), Vec::new())];
+    while let Some((dir, mut ignored)) = left.pop() {
+        ignored.extend(Ignored::in_dir(&dir));
+        for entry in std::fs::read_dir(&dir).expect("a directory") {
+            let entry = entry.expect("an entry");
+            let path = entry.path();
+            let directory = entry.file_type().expect("a type").is_dir();
+            if path.file_name() == Some(".git".as_ref())
+                || ignored.iter().any(|line| line.ignores(&path, directory))
+            {
+                continue;
+            }
+            if directory {
+                left.push((path, ignored.clone()));
+            } else {
+                found.push(path);
             }
         }
     }
+    found.sort();
+    found
+}
+
+/// The repository's Rust sources.
+fn sources(root: &Path) -> Vec<PathBuf> {
+    repository(root)
+        .into_iter()
+        .filter(|path| path.extension() == Some("rs".as_ref()))
+        .collect()
+}
+
+/// Why `text` would generate the protocol's package again, if it would:
+/// `build_script` when it is a crate's build script (`build.rs`, or the
+/// file its `Cargo.toml` names as `build`). Comment lines are not read. A
+/// build script that configures prost or tonic names the protocol crate's
+/// types for the package (`extern_path(".virtax.cluster",
+/// "::virtax_cluster_proto")`) at least once a configuration and once a
+/// compile, whatever its roots.
+fn generates_the_package(text: &str, build_script: bool) -> Vec<&'static str> {
+    let code: String = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let squeezed: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut why = Vec::new();
+    if squeezed.contains("include_proto!(\"virtax.cluster\")")
+        || squeezed.contains("/virtax.cluster.rs")
+    {
+        why.push("includes the package's generated code");
+    } else if squeezed.contains("\"virtax.cluster\"") {
+        why.push("names the package where generated code is included");
+    }
+    let configures = ["prost_build", "tonic_build", "tonic_prost_build"]
+        .iter()
+        .any(|name| squeezed.contains(name));
+    if build_script && configures {
+        let configs =
+            squeezed.matches("configure()").count() + squeezed.matches("Config::new()").count();
+        let compiles = squeezed.matches(".compile_protos(").count()
+            + squeezed.matches(".compile_fds(").count()
+            + squeezed.matches(".compile(").count();
+        let named = squeezed
+            .matches("extern_path(\".virtax.cluster\",\"::virtax_cluster_proto\")")
+            .count();
+        if named < configs.max(compiles).max(1) {
+            why.push(
+                "configures prost or tonic without naming the protocol crate's types in every configuration and compile",
+            );
+        }
+    }
+    why
+}
+
+#[test]
+fn the_package_s_generation_is_found_however_it_is_spelled() {
+    let found = [
+        ("tonic::include_proto!(\"virtax.cluster\");", false),
+        (
+            "include!(concat!(env!(\"OUT_DIR\"), \"/virtax.cluster.rs\"));",
+            false,
+        ),
+        ("services! { cluster => \"virtax.cluster\" }", false),
+        (
+            "tonic_prost_build::configure().compile_protos(&[\"x.proto\"], &[\"../cluster/proto\"])?;",
+            true,
+        ),
+        (
+            "tonic_prost_build::configure()\n    .extern_path(\".virtax.cluster\", \"::virtax_cluster_proto\")\n    .compile_protos(&[\"a.proto\"], &[\"../cluster/proto\"])?;\ntonic_prost_build::configure()\n    .include_file(\"all.rs\")\n    .compile_protos(&[\"b.proto\"], &[\"../cluster/proto\"])?;",
+            true,
+        ),
+        (
+            "let mut config = prost_build::Config::new();\nconfig.compile_protos(&[\"a.proto\"], &[\"../../cluster/proto\"])?;",
+            true,
+        ),
+        (
+            "tonic_prost_build::configure()\n    // .extern_path(\".virtax.cluster\", \"::virtax_cluster_proto\")\n    .compile_fds(files)?;",
+            true,
+        ),
+        (
+            "let base = tonic_prost_build::configure();\nbase.clone().extern_path(\".virtax.cluster\", \"::virtax_cluster_proto\").compile_fds(one)?;\nbase.include_file(\"all.rs\").compile_fds(again)?;",
+            true,
+        ),
+        (
+            "let root = Path::new(\"..\").join(\"cluster\").join(\"proto\");\ntonic_build::configure().compile_protos(&[\"a.proto\"], &[root])?;",
+            true,
+        ),
+    ];
+    for (spelling, build_script) in found {
+        assert!(
+            !generates_the_package(spelling, build_script).is_empty(),
+            "not found: {spelling}"
+        );
+    }
+    let fine = [
+        (
+            "tonic_prost_build::configure()\n    .extern_path(\".virtax.machine\", \"::virtax_machine::proto\")\n    .extern_path(\".virtax.cluster\", \"::virtax_cluster_proto\")\n    .compile_fds(files)?;\nlet roots = [\"../../cluster/proto\"];",
+            true,
+        ),
+        (
+            "let files = protox::compile(&found, [\"../cluster/proto\"])?;\nfs::write(out, files.encode_to_vec())?;",
+            true,
+        ),
+        ("tonic::include_proto!(\"virtax.control\");", false),
+        ("pub use virtax_cluster_proto as cluster;", false),
+        ("// tonic::include_proto!(\"virtax.cluster\");", false),
+    ];
+    for (spelling, build_script) in fine {
+        assert_eq!(
+            generates_the_package(spelling, build_script),
+            Vec::<&str>::new(),
+            "{spelling}"
+        );
+    }
+}
+
+/// The build scripts that configure prost or tonic for protocols of their
+/// own, none of which reaches the cluster's package, each with what it
+/// compiles; a script that comes to compile the cluster's files leaves the
+/// list and names the protocol crate's types. The protocol crate, the one
+/// generation of the package, is not scanned.
+const COMPILING_NO_CLUSTER_PROTOS: &[(&str, &str)] = &[
+    ("control/bin/build.rs", "the workers' reach protocol"),
+    (
+        "guest/init/proto/build.rs",
+        "init's and the guest's protocols",
+    ),
+    ("ingress/bin/build.rs", "the workers' reach protocol"),
+    ("machine/build.rs", "the machine's protocol"),
+    ("plugins/try/build.rs", "the echo and guest protocols"),
+    (
+        "worker/bin/build.rs",
+        "the worker's, init's and the vmm's protocols",
+    ),
+    ("worker/storage/build.rs", "the storage protocol"),
+    ("worker/vmm/build.rs", "the vmm's protocol"),
+];
+
+/// The generated agreed state has no field for a kind held as a table, so
+/// any read of one through it does not compile, whatever the field's name
+/// and wherever the read is: the compiler is the check, and no search of
+/// the sources by a field's name is (those names are common words, fields
+/// of other messages and of the nodes' own types). That holds while it is
+/// the only type generated for the agreed state: every build script of the
+/// repository (what a `.gitignore` names is not read) that configures prost
+/// or tonic names the protocol crate's types for the package in every
+/// configuration and compile, whatever its roots, but those listed as
+/// compiling none of the cluster's files; and no source
+/// includes code generated for the package, by `include_proto!`, by its
+/// file's name, or by naming the package to a macro.
+///
+/// Neither the compiler nor this test refuses: reading a state's bytes by a
+/// field's name through reflection (`prost_reflect`, as the same_state
+/// harness's canonical form and this module's `prost_whole` do on
+/// purpose); code generated for the package and kept in the sources
+/// without naming it; a listed build script that comes to compile the
+/// cluster's files; and code behind a `cfg` or a feature that `./check`
+/// never builds. A State made from another's rest is held apart by
+/// [`a_state_is_made_only_from_a_literal_but_where_listed`].
+#[test]
+fn only_the_protocol_crate_generates_the_agreed_state() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the workspace");
+    let generations = generations(workspace);
     assert!(
-        named.is_empty(),
-        "read outside its kind, where it is empty: {named:#?}"
+        generations.scanned >= COMPILING_NO_CLUSTER_PROTOS.len()
+            && generations
+                .scripts
+                .contains(&workspace.join("control/api/build.rs")),
+        "the build scripts were scanned: {}",
+        generations.scanned
     );
+    assert!(
+        generations.found.is_empty(),
+        "the protocol's package would be generated again, its agreed state with the kinds held as tables in it: {:#?}",
+        generations.found
+    );
+}
+
+/// What [`only_the_protocol_crate_generates_the_agreed_state`] reads in a
+/// repository: its build scripts, how many of them stand there, and each
+/// source that would generate the protocol's package again, with why.
+struct Generations {
+    scripts: Vec<PathBuf>,
+    scanned: usize,
+    found: Vec<String>,
+}
+
+fn generations(workspace: &Path) -> Generations {
+    let mut scripts: Vec<PathBuf> = Vec::new();
+    for manifest in walked(workspace, "Cargo.toml") {
+        let text = std::fs::read_to_string(&manifest).expect("read");
+        let dir = manifest.parent().expect("a crate's directory");
+        let named = text.lines().find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == "build").then(|| value.trim().trim_matches(['"', '\'']).to_owned())
+        });
+        match named {
+            Some(script) if script != "false" => scripts.push(dir.join(script)),
+            _ => scripts.push(dir.join("build.rs")),
+        }
+    }
+    let mut found = Vec::new();
+    let mut scanned = 0;
+    for file in sources(workspace) {
+        let relative = file.strip_prefix(workspace).expect("under it");
+        if relative.starts_with("cluster/protocol")
+            || relative == Path::new("cluster/src/state/tests.rs")
+        {
+            continue;
+        }
+        let listed = COMPILING_NO_CLUSTER_PROTOS
+            .iter()
+            .any(|(script, _)| relative == Path::new(script));
+        let text = std::fs::read_to_string(&file).expect("read");
+        let build_script = scripts.contains(&file) && !listed;
+        scanned += usize::from(scripts.contains(&file));
+        for why in generates_the_package(&text, build_script) {
+            found.push(format!("{}: {why}", relative.display()));
+        }
+    }
+    Generations {
+        scripts,
+        scanned,
+        found,
+    }
+}
+
+#[test]
+fn a_build_script_where_the_repository_ignores_it_is_not_read_and_elsewhere_is() {
+    let tree = tempfile::tempdir().expect("a directory");
+    let root = tree.path();
+    let plant = |dir: &str| {
+        let dir = root.join(dir);
+        std::fs::create_dir_all(&dir).expect("made");
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"copy\"\n").expect("written");
+        std::fs::write(
+            dir.join("build.rs"),
+            "fn main() {\n    tonic_prost_build::configure()\n        .compile_protos(&[\"virtax/init/init.proto\"], &[\".\"])\n        .unwrap();\n}\n",
+        )
+        .expect("written");
+    };
+    std::fs::write(
+        root.join(".gitignore"),
+        "# made by the checks\ntarget/\n/sdk/typescript/proto\ndist/\n",
+    )
+    .expect("written");
+    std::fs::create_dir_all(root.join("worker/try")).expect("made");
+    std::fs::write(root.join("worker/try/.gitignore"), "made/\n").expect("written");
+    plant("sdk/typescript/proto");
+    plant("guest/target/copy");
+    plant("console/dist/copy");
+    plant("worker/try/made/copy");
+    plant("sdk/typescript/protos");
+    plant("guest/sdk/typescript/proto");
+    plant("worker/made/copy");
+    std::fs::write(root.join("worker/dist"), "a file, not a directory\n").expect("written");
+    let why = "configures prost or tonic without naming the protocol crate's types in every configuration and compile";
+    assert_eq!(
+        generations(root).found,
+        [
+            "guest/sdk/typescript/proto/build.rs",
+            "sdk/typescript/protos/build.rs",
+            "worker/made/copy/build.rs",
+        ]
+        .map(|script| format!("{script}: {why}"))
+    );
+    let held: Vec<PathBuf> = repository(root)
+        .iter()
+        .map(|path| path.strip_prefix(root).expect("under it").to_path_buf())
+        .collect();
+    assert_eq!(
+        held,
+        [
+            ".gitignore",
+            "guest/sdk/typescript/proto/Cargo.toml",
+            "guest/sdk/typescript/proto/build.rs",
+            "sdk/typescript/protos/Cargo.toml",
+            "sdk/typescript/protos/build.rs",
+            "worker/dist",
+            "worker/made/copy/Cargo.toml",
+            "worker/made/copy/build.rs",
+            "worker/try/.gitignore",
+        ]
+        .map(PathBuf::from)
+    );
+}
+
+#[test]
+#[should_panic(expected = "a pattern the source walks cannot read: *.log")]
+fn a_gitignore_line_the_walks_cannot_read_fails_them() {
+    let tree = tempfile::tempdir().expect("a directory");
+    std::fs::write(tree.path().join(".gitignore"), "target/\n*.log\n").expect("written");
+    repository(tree.path());
+}
+
+/// The repository's files named `name`.
+fn walked(root: &Path, name: &str) -> Vec<PathBuf> {
+    repository(root)
+        .into_iter()
+        .filter(|path| path.file_name() == Some(name.as_ref()))
+        .collect()
 }
 
 /// Where `text` (a source file) reads bytes into the generated agreed
@@ -830,8 +1098,7 @@ fn only_the_state_layer_reads_bytes_into_the_generated_agreed_state() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("the workspace");
-    let mut files = Vec::new();
-    sources(workspace, &mut files);
+    let files = sources(workspace);
     let layer = |relative: &Path| {
         relative.starts_with("cluster/src/state")
             || relative == Path::new("cluster/src/state.rs")
@@ -1450,5 +1717,146 @@ fn a_row_that_cannot_be_read_among_others_refuses_the_whole_state() {
     assert!(
         matches!(State::decode(&whole), Err(super::Unreadable::Bytes(_))),
         "a row that cannot be read is not the end of the rows"
+    );
+}
+
+/// What `text` makes a [`State`] from (`State::from(..)`), squeezed of
+/// whitespace, that is not a literal or a default of a state written out
+/// where it is made: a variable, another state's rest or copy, a decode's
+/// result. A State made from another's rest holds none of the other's
+/// rows, its tables left empty and every change applied to it reading
+/// them so.
+fn made_from_something_else(text: &str) -> Vec<String> {
+    let code: String = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let squeezed: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    squeezed
+        .match_indices("State::from(")
+        .filter_map(|(at, found)| {
+            let given = &squeezed[at + found.len()..];
+            let mut depth = 1usize;
+            let end = given
+                .char_indices()
+                .find(|(_, c)| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                })
+                .map_or(given.len(), |(end, _)| end);
+            let given = &given[..end];
+            let path_end = given
+                .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+                .unwrap_or(given.len());
+            let (path, rest) = given.split_at(path_end);
+            let literal = (path == "State" || path.ends_with("::State")) && rest.starts_with('{')
+                || (path == "State::default" || path.ends_with("::State::default")) && rest == "()";
+            (!literal).then(|| given.to_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn a_state_made_from_anything_but_a_literal_is_found_however_it_is_spelled() {
+    for spelling in [
+        "let next = State::from(current.state.rest());",
+        "let next = State::from(\n    shared.current().state.into_rest(),\n);",
+        "let copy = State::from((*state).clone());",
+        "let taken = State::from(std::mem::take(&mut *state));",
+        "get(&State::from(self.state().rest()), request)",
+        "view(&State::from(repository.state()))",
+        "let held = State::from(rest);",
+        "let held = virtax_cluster::state::State::from(State::decode(&bytes)?.into_rest());",
+    ] {
+        assert!(
+            !made_from_something_else(spelling).is_empty(),
+            "not found: {spelling}"
+        );
+    }
+    for fine in [
+        "let state = State::from(proto::State::default());",
+        "let state = State::from(proto::State { rules: 4, ..Default::default() });",
+        "let state = virtax_cluster::state::State::from(State {\n    rules: 4,\n    ..Default::default()\n});",
+        "let state = State::from(virtax_cluster::proto::State::default());",
+        "// let held = State::from(rest);",
+        "let next = State::clone(&shared.current().state);",
+    ] {
+        assert_eq!(
+            made_from_something_else(fine),
+            Vec::<String>::new(),
+            "{fine}"
+        );
+    }
+}
+
+/// Outside the state layer a [`State`] is made only from a literal or a
+/// default of a state written out where it is made, but in the files listed
+/// here, each for its reason; a state is otherwise copied whole
+/// (`State::clone`), so that no State is made from another's rest, its
+/// tables left empty.
+#[test]
+fn a_state_is_made_only_from_a_literal_but_where_listed() {
+    let listed: &[(&str, &str)] = &[
+        (
+            "cluster/src/apply/measure_tests.rs",
+            "a measurement's generated rest of a size",
+        ),
+        (
+            "cluster/src/apply/pool/collect_oracle_tests.rs",
+            "generated rests and the passes of 0d586ddf that took the rest alone",
+        ),
+        (
+            "cluster/src/apply/pool_tests.rs",
+            "a rest built a field at a time",
+        ),
+        (
+            "cluster/src/raft/machine/versions_tests.rs",
+            "a start rest, applied to two ways",
+        ),
+        (
+            "worker/bin/src/link/gone_tests.rs",
+            "a rest built a field at a time",
+        ),
+        (
+            "worker/bin/src/real_judged_tests.rs",
+            "rests built by helpers",
+        ),
+        (
+            "worker/bin/src/real_unnamed_tests.rs",
+            "a measurement's staged rest",
+        ),
+    ];
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the workspace");
+    let files = sources(workspace);
+    let mut making: Vec<String> = files
+        .iter()
+        .filter_map(|file| {
+            let relative = file.strip_prefix(workspace).expect("under it");
+            let layer = relative.starts_with("cluster/src/state")
+                || relative == Path::new("cluster/src/state.rs");
+            let text = std::fs::read_to_string(file).expect("read");
+            (!layer && !made_from_something_else(&text).is_empty())
+                .then(|| relative.display().to_string())
+        })
+        .collect();
+    making.sort();
+    let mut names: Vec<String> = listed.iter().map(|(file, _)| String::from(*file)).collect();
+    names.sort();
+    let new: Vec<&String> = making.iter().filter(|file| !names.contains(file)).collect();
+    let gone: Vec<&String> = names.iter().filter(|file| !making.contains(file)).collect();
+    assert!(
+        new.is_empty(),
+        "these make a State from something but a literal (another's rest leaves its tables empty): copy the State whole, or list them with a reason: {new:#?}"
+    );
+    assert!(
+        gone.is_empty(),
+        "these no longer do: take them out of the list: {gone:#?}"
     );
 }

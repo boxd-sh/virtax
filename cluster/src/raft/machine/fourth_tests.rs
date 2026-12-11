@@ -143,6 +143,11 @@ async fn a_build_of_the_third_rules_and_one_of_the_fourth_agree_up_to_the_raise_
     for change in &changes[raised + 1..] {
         apply(&mut third, change.clone());
     }
+    assert_eq!(
+        crate::rules_of(&third),
+        3,
+        "the rest of the log applied by the third rules"
+    );
     assert!(
         newer != third,
         "the rest of the log ends elsewhere by the fourth rules than by the third"
