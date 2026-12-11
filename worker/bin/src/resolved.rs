@@ -15,6 +15,7 @@ pub const AT_MOST: Duration = Duration::from_secs(5);
 pub struct Resolved {
     known: Mutex<BTreeMap<String, Vec<Ipv4Addr>>>,
     wanted: Mutex<BTreeSet<String>>,
+    renewed: Mutex<BTreeSet<String>>,
     asked: tokio::sync::Notify,
 }
 
@@ -39,13 +40,14 @@ impl Resolved {
     /// and has none until then.
     pub fn addresses<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Vec<Ipv4Addr> {
         let names: BTreeSet<String> = names.into_iter().map(str::to_owned).collect();
-        let fresh = {
+        let fresh: Vec<String> = {
             let mut wanted = lock(&self.wanted);
-            let fresh = !names.is_subset(&wanted);
+            let fresh = names.difference(&wanted).cloned().collect();
             wanted.clone_from(&names);
             fresh
         };
-        if fresh {
+        if !fresh.is_empty() {
+            lock(&self.renewed).extend(fresh);
             self.asked.notify_one();
         }
         let mut known = lock(&self.known);
@@ -92,10 +94,13 @@ impl Resolved {
             if everyone {
                 next = tokio::time::Instant::now() + every;
             }
+            let renewed = std::mem::take(&mut *lock(&self.renewed));
+            for name in &renewed {
+                failing.remove(name);
+            }
             let names: Vec<String> = {
                 let wanted = lock(&self.wanted);
                 let known = lock(&self.known);
-                failing.retain(|name| wanted.contains(name));
                 wanted
                     .iter()
                     .filter(|name| !in_flight.values().any(|asked| asked == *name))
@@ -197,6 +202,15 @@ mod tests {
     const MOVED: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 31);
     const QUICK: Duration = Duration::from_millis(20);
 
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    /// Held by every test that runs [`Resolved::keep`], so that the one that
+    /// counts warnings sees its own alone: a callsite another thread uses
+    /// at once is not seen by a subscriber set for this thread.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        lock(&ONE_AT_A_TIME)
+    }
+
     async fn settled(resolved: &Resolved, names: &[&str], name: &str, wanted: &[Ipv4Addr]) {
         for _ in 0..200 {
             resolved.addresses(names.iter().copied());
@@ -244,6 +258,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_name_is_resolved_aside_and_its_addresses_follow_the_answer() {
+        let _alone = alone();
         let resolved = Arc::new(Resolved::default());
         let answers = answering(&[("ctl.example", Answer::Addresses(&[CONTROL]))]);
         let changes = Arc::new(AtomicUsize::new(0));
@@ -301,16 +316,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_resolver_that_fails_keeps_the_last_addresses() {
+        let _alone = alone();
         keeps_the_last_addresses_when(Answer::Fails).await;
     }
 
     #[tokio::test]
     async fn a_name_that_gives_no_ipv4_address_keeps_the_last_addresses() {
+        let _alone = alone();
         keeps_the_last_addresses_when(Answer::Addresses(&[])).await;
     }
 
     #[tokio::test]
     async fn a_name_that_takes_too_long_keeps_the_last_addresses() {
+        let _alone = alone();
         keeps_the_last_addresses_when(Answer::Hangs).await;
     }
 
@@ -336,21 +354,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_name_that_fails_is_asked_again_at_the_next_round_and_not_before() {
+        let _alone = alone();
         a_name_without_addresses_waits_for_the_next_round(Answer::Fails).await;
     }
 
     #[tokio::test]
     async fn a_name_with_no_ipv4_address_is_asked_again_at_the_next_round_and_not_before() {
+        let _alone = alone();
         a_name_without_addresses_waits_for_the_next_round(Answer::Addresses(&[])).await;
     }
 
     #[tokio::test]
     async fn a_name_that_takes_too_long_is_asked_again_at_the_next_round_and_not_before() {
+        let _alone = alone();
         a_name_without_addresses_waits_for_the_next_round(Answer::Hangs).await;
     }
 
     #[tokio::test]
     async fn a_name_is_asked_once_at_a_time() {
+        let _alone = alone();
         let resolved = Arc::new(Resolved::default());
         let asked = Arc::new(AtomicUsize::new(0));
         resolved.addresses(["hangs.example"]);
@@ -370,6 +392,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lookup_that_ends_without_an_answer_is_asked_again() {
+        let _alone = alone();
         let resolved = Arc::new(Resolved::default());
         let asked = Arc::new(AtomicUsize::new(0));
         resolved.addresses(["ctl.example"]);
@@ -395,7 +418,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failing_name_given_up_and_wanted_again_is_asked_at_once() {
+        let _alone = alone();
+        let resolved = Arc::new(Resolved::default());
+        let asked = Arc::new(AtomicUsize::new(0));
+        resolved.addresses(["nx.example"]);
+        let kept = tokio::spawn(Arc::clone(&resolved).keep(
+            resolver(answering(&[]), Arc::clone(&asked)),
+            Duration::from_secs(30),
+            QUICK,
+            || {},
+        ));
+        while asked.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(QUICK).await;
+        resolved.addresses([]);
+        resolved.addresses(["nx.example"]);
+        tokio::time::sleep(QUICK * 5).await;
+        kept.abort();
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    struct Warnings(Arc<AtomicUsize>);
+
+    impl tracing::Subscriber for Warnings {
+        fn register_callsite(
+            &self,
+            _: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::always()
+        }
+        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+            Some(tracing::level_filters::LevelFilter::TRACE)
+        }
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[tokio::test]
+    async fn a_lookup_longer_than_a_round_is_asked_once_a_time_and_warned_once_a_streak() {
+        let _alone = alone();
+        let warned = Arc::new(AtomicUsize::new(0));
+        let _counting = tracing::subscriber::set_default(Warnings(Arc::clone(&warned)));
+        tracing::callsite::rebuild_interest_cache();
+        let resolved = Arc::new(Resolved::default());
+        let answers = answering(&[("slow.example", Answer::Hangs)]);
+        let asked = Arc::new(AtomicUsize::new(0));
+        resolved.addresses(["slow.example"]);
+        let kept = tokio::spawn(Arc::clone(&resolved).keep(
+            resolver(Arc::clone(&answers), Arc::clone(&asked)),
+            QUICK,
+            QUICK * 5,
+            || {},
+        ));
+        tokio::time::sleep(QUICK * 27).await;
+        let slow = asked.load(Ordering::SeqCst);
+        assert!(
+            (3..=6).contains(&slow),
+            "asked {slow} times in five lookups' time"
+        );
+        assert_eq!(warned.load(Ordering::SeqCst), 1);
+        lock(&answers).insert("slow.example".to_owned(), Answer::Addresses(&[CONTROL]));
+        settled(&resolved, &["slow.example"], "slow.example", &[CONTROL]).await;
+        lock(&answers).insert("slow.example".to_owned(), Answer::Fails);
+        let before = asked.load(Ordering::SeqCst);
+        while asked.load(Ordering::SeqCst) < before + 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        kept.abort();
+        assert_eq!(warned.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     async fn a_name_that_hangs_holds_up_no_other() {
+        let _alone = alone();
         let resolved = Arc::new(Resolved::default());
         let answers = answering(&[
             ("hangs.example", Answer::Hangs),

@@ -2293,6 +2293,19 @@ fn nothing_a_machine_sends_or_is_answered_writes_an_entry_and_an_idle_flow_stays
     )));
     assert_eq!(entries_made(&mut kernel), made + 1);
     into_the_host(&kernel.sent_by_the_machine(&back_to(SENDER, GATEWAY, protocol::TCP, ACK, b"")));
+    delivered_to_tap(&kernel.sent_by_this_host(&with_ports(
+        answer(GATEWAY, SENDER),
+        53,
+        MACHINE_PORT,
+    )));
+    assert_eq!(entries_made(&mut kernel), made + 1);
+    dropped(
+        &kernel.sent_by_the_machine(&back_to(SENDER, GATEWAY, protocol::UDP, 0, b"")),
+        reason::NODE,
+    );
+    delivered_to_tap(&kernel.sent_by_this_host(&from_this_host(GATEWAY, SENDER, protocol::UDP, 0)));
+    assert_eq!(entries_made(&mut kernel), made + 2);
+    into_the_host(&kernel.sent_by_the_machine(&back_to(SENDER, GATEWAY, protocol::UDP, 0, b"")));
 }
 
 #[test]

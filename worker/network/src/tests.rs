@@ -1608,8 +1608,6 @@ fn tcp_taken() -> std::os::fd::OwnedFd {
     raw
 }
 
-/// Whether the host took a TCP segment from `from` to its port `port` before
-/// the raw socket's timeout.
 /// A TCP socket of the host's, bound to `from`, asking `to` for a
 /// connection: its opening goes out at once and the socket waits.
 fn connecting(from: (Ipv4Addr, u16), to: (Ipv4Addr, u16)) -> std::os::fd::OwnedFd {
@@ -1648,6 +1646,8 @@ fn connecting(from: (Ipv4Addr, u16), to: (Ipv4Addr, u16)) -> std::os::fd::OwnedF
     owned
 }
 
+/// Whether the host took a TCP segment from `from` to its port `port` before
+/// the raw socket's timeout.
 fn took(raw: &std::os::fd::OwnedFd, from: Ipv4Addr, port: u16) -> bool {
     let mut buffer = [0u8; 128];
     loop {
