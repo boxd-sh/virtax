@@ -266,6 +266,9 @@ pub struct SetAll {
 impl SetAll {
     async fn run(self, cx: &mut Cx) -> Ran {
         let values = self.values.read()?;
+        if values.is_empty() {
+            return Err(Failure::invalid("give at least one secret"));
+        }
         let store = cx.client().await?.store(self.store).set_all(values).await?;
         cx.out.answer(answer(&store), holds(&store_seen(&store)));
         Ok(0)
