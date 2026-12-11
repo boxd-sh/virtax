@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Writes the fixtures of cluster/tests/same_state.rs with the build of BASE,
+# the commit before the change they judge: BASE is checked out on its own,
+# given this tree's test (which reaches a node's state only through
+# same_state/adapter.rs, and BASE keeps its own adapter when it has one),
+# run there in write mode, and what it wrote replaces the fixtures here,
+# with the commit that wrote them.
+#
+#   cluster/tests/same-state/make BASE
+set -euo pipefail
+
+base=$(git rev-parse --verify "${1:?the commit that writes the fixtures}^{commit}")
+root=$(git rev-parse --show-toplevel)
+here="$root/cluster/tests/same-state"
+work=$(mktemp -d)
+tree="$work/tree"
+out="$work/out"
+cleanup() {
+    git -C "$root" worktree remove --force "$tree" 2>/dev/null || true
+    rm -rf "${work:?}"
+}
+trap cleanup EXIT
+
+git -C "$root" worktree add --quiet --detach "$tree" "$base"
+mkdir -p "$tree/cluster/tests/same_state"
+cp "$root/cluster/tests/same_state.rs" "$tree/cluster/tests/"
+for file in "$root"/cluster/tests/same_state/*.rs; do
+    name=$(basename "$file")
+    # The commit before reaches its state through its own adapter, when it has one.
+    if [ "$name" = adapter.rs ] && [ -f "$tree/cluster/tests/same_state/adapter.rs" ]; then
+        continue
+    fi
+    cp "$file" "$tree/cluster/tests/same_state/"
+done
+for crate in prost-reflect protox; do
+    if ! grep -q "^$crate" "$tree/cluster/Cargo.toml"; then
+        sed -i "/^\[dev-dependencies\]/a $crate.workspace = true" "$tree/cluster/Cargo.toml"
+    fi
+done
+
+grep -q "fn hold_whole" "$tree/cluster/tests/same_state/adapter.rs" || printf "\n/// The state a node holds, made from the agreed state written out whole.\npub fn hold_whole(whole: &[u8]) -> Held {\n    State::decode(whole).expect(\"a start the generator wrote reads\")\n}\n" >> "$tree/cluster/tests/same_state/adapter.rs"
+VIRTAX_WRITE_SAME_STATE="$out" CARGO_TARGET_DIR="${SAME_STATE_TARGET:-$root/target/same-state-base}" \
+    cargo test --quiet --manifest-path "$tree/Cargo.toml" -p virtax-cluster --test same_state \
+    every_change_of_long_generated_logs_leaves_the_state_the_build_before_left
+
+find "$here" -maxdepth 1 -name 'seed-*' -delete
+cp "$out"/* "$here/"
+echo "$base" > "$here/written-by"
+echo "the fixtures are written by $base"
