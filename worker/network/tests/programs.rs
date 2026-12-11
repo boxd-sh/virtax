@@ -311,6 +311,15 @@ impl Kernel {
         config.set(0, &changed, 0).expect("config");
     }
 
+    /// Has the programs take `gateway` and `mask` for the machines' network.
+    fn served_as(&mut self, gateway: Address, mask: Address) {
+        let mut config = self.array::<Config>(names::CONFIG);
+        let mut changed = config.get(&0, 0).expect("config");
+        changed.gateway = gateway;
+        changed.mask = mask;
+        config.set(0, &changed, 0).expect("config");
+    }
+
     fn counted(&mut self, why: u32) -> u64 {
         let counts = aya::maps::PerCpuArray::<_, u64>::try_from(
             self.ebpf.map(names::DROPS).expect("the drops' counts"),
@@ -2234,6 +2243,12 @@ fn with_ports(mut packet: Vec<u8>, source: u16, destination: u16) -> Vec<u8> {
 #[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
 fn nothing_a_machine_sends_or_is_answered_writes_an_entry_and_an_idle_flow_stays() {
     let mut kernel = Kernel::new();
+    for local in [GATEWAY, SERVICE] {
+        kernel
+            .hash::<Address, u8>(names::NODES)
+            .insert(&local, &virtax_network_maps::node::HERE, 0)
+            .expect("the host's own, as on a worker");
+    }
     delivered_to_tap(&kernel.sent_by_this_host(&from_this_host(
         THIS_HOST,
         SENDER,
@@ -2350,4 +2365,45 @@ fn a_bare_reset_answers_a_recorded_flow_and_nothing_else() {
     let mut unopened = back_to(SENDER, THIS_HOST, protocol::TCP, RST, b"");
     unopened[36..38].copy_from_slice(&(NODE_PORT + 1).to_be_bytes());
     dropped(&kernel.sent_by_the_machine(&unopened), reason::NODE);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn the_networks_broadcast_is_its_last_address_whatever_its_width() {
+    let mut kernel = Kernel::new();
+    for (gateway, mask, last, unicast) in [
+        (
+            [10, 64, 0, 1],
+            [255, 192, 0, 0],
+            [10, 127, 255, 255],
+            [[10, 64, 0, 255], [10, 64, 255, 255], [10, 127, 0, 255]],
+        ),
+        (
+            [10, 64, 8, 1],
+            [255, 255, 248, 0],
+            [10, 64, 15, 255],
+            [[10, 64, 8, 255], [10, 64, 14, 255], [10, 64, 16, 255]],
+        ),
+    ] {
+        kernel.served_as(gateway, mask);
+        for packet in [
+            from_machine(SENDER, last, protocol::UDP, &udp(40000, 9997, &[0; 8])),
+            tcp_from_sender(last, 22),
+        ] {
+            dropped(&kernel.sent_by_the_machine(&packet), reason::NODE);
+        }
+        for to in unicast {
+            let run = kernel.sent_by_the_machine(&from_machine(
+                SENDER,
+                to,
+                protocol::UDP,
+                &udp(40000, 9997, &[0; 8]),
+            ));
+            assert_eq!(
+                (run.action, run.trace.reason),
+                (REDIRECTED, reason::NONE),
+                "{to:?}"
+            );
+        }
+    }
 }
