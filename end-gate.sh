@@ -297,19 +297,30 @@ fi
     >"$logs/g6-takes-in.log" 2>&1 || fail G6 "the takes_in test fails (see g6-takes-in.log)"
 grep -E '^test result' "$logs/g6-takes-in.log" | tee -a "$logs/gate.log"
 # The tool itself, as the lead runs it on a host, on the keep of a worker
-# the released build wrote (a learner, from the leader's snapshot).
-(
-    cd "$g6" &&
-        timeout $T cargo build -q -p virtax-cluster --example takes_in --target-dir "$root/target-head" &&
-        mkdir -p "$root/g6-worker" &&
-        tar -C "$root/g6-worker" -xzf cluster/tests/takes-in/keep-worker.tar.gz &&
-        timeout 600 "$root/target-head/debug/examples/takes_in" "$root/g6-worker/keep" "$root/g6-worker/scratch"
-) >"$logs/g6-worker.log" 2>&1 || fail G6 "the tool does not take in the worker's keep (see g6-worker.log)"
-for line in "the state the node kept: the same" "the start: opened at" "the copy is unchanged" \
-    "by node kind: a control node starts; a worker or an ingress node starts"; do
-    grep -qF "$line" "$logs/g6-worker.log" || fail G6 "the tool on the worker's keep does not say: $line"
-done
-grep -E '^(kept at|the start: opened|replayed from|by node kind|the copy)' "$logs/g6-worker.log" | cut -c1-160 | tee -a "$logs/gate.log"
+# the released build wrote (a learner, from the leader's snapshot): exit 0
+# and the PASSED line; and on that keep without its log: exit 1 and the
+# FAILED line. Its exit code and last line, not words on the way.
+g6tool() { # name, damage, exit wanted, last line wanted (a prefix)
+    local at=$root/g6-$1
+    rm -rf "$at" && mkdir -p "$at" &&
+        tar -C "$at" -xzf "$g6/cluster/tests/takes-in/keep-worker.tar.gz" &&
+        eval "$2" &&
+        timeout 600 "$root/target-head/debug/examples/takes_in" --end "$at/end.state" "$at/keep" "$at/scratch" \
+            >"$logs/g6-$1.log" 2>&1
+    local code=$?
+    local last
+    last=$(tail -1 "$logs/g6-$1.log")
+    echo "G6 $1: exit $code: ${last:0:150}" | tee -a "$logs/gate.log"
+    [ "$code" = "$3" ] && [[ "$last" == "$4"* ]] ||
+        fail G6 "the tool on the worker's keep ($1) did not exit $3 with: $4 (see g6-$1.log)"
+}
+if (cd "$g6" && timeout $T cargo build -q -p virtax-cluster --example takes_in --target-dir "$root/target-head") \
+    >"$logs/g6-build.log" 2>&1; then
+    g6tool worker : 0 "takes_in: PASSED: "
+    g6tool worker-no-log 'rm -r "$at/keep/log"' 1 "takes_in: FAILED: the keep has no log/"
+else
+    fail G6 "the takes_in example does not build (see g6-build.log)"
+fi
 fi
 
 # ---------------------------------------------------------------------- G7
