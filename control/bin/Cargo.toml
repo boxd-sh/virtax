@@ -39,6 +39,7 @@ virtax-program = { workspace = true, features = ["otel"] }
 x509-parser.workspace = true
 
 [dev-dependencies]
+virtax-cluster = { workspace = true, features = ["from-rest", "telemetry"] }
 axum = { workspace = true, features = ["json", "form"] }
 bytes.workspace = true
 http.workspace = true

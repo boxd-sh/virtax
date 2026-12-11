@@ -1767,7 +1767,11 @@ fn a_state_made_from_anything_but_a_literal_is_found_however_it_is_spelled() {
 /// default of a state written out where it is made, but in the files listed
 /// here, each for its reason; a state is otherwise copied whole
 /// (`State::clone`), so that no State is made from another's rest, its
-/// tables left empty.
+/// tables left empty. This holds tests and tools; programs cannot make a
+/// State from a rest at all: `From<proto::State>` and `State::from_ordered`
+/// exist only with the crate's `from-rest` feature, which only
+/// dev-dependencies turn on, and `./check`'s plain `cargo build --workspace`
+/// builds every program without it.
 #[test]
 fn a_state_is_made_only_from_a_literal_but_where_listed() {
     let listed: &[(&str, &str)] = &[

@@ -188,6 +188,7 @@ mod segments;
 pub use segments::{Counts, Segments};
 
 /// Lists `segments`, in their order, as every place of `state`.
+#[cfg(any(test, feature = "from-rest"))]
 pub(crate) fn replace_all(
     state: &mut proto::State,
     segments: impl IntoIterator<Item = proto::Segment>,

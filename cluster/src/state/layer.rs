@@ -310,6 +310,10 @@ impl State {
     }
 }
 
+/// Made from a rest, for tests and tools only (the crate's `from-rest`
+/// feature, which only their dev-dependencies turn on): a program takes a
+/// state in by [`State::decode`] alone.
+#[cfg(any(test, feature = "from-rest"))]
 impl State {
     /// The state `rest` with the pool's places `segments`, in their order:
     /// what `rest` lists of them itself is replaced.
@@ -324,7 +328,10 @@ impl State {
 }
 
 /// An agreed state given without its kinds held as tables (its Rust type
-/// has no field for them): those tables are empty.
+/// has no field for them): those tables are empty. For tests and tools
+/// only (the crate's `from-rest` feature): a program takes a state in by
+/// [`State::decode`], so it never makes one from another's rest.
+#[cfg(any(test, feature = "from-rest"))]
 impl From<proto::State> for State {
     fn from(agreed: proto::State) -> Self {
         let mut touched = Touched::default();
