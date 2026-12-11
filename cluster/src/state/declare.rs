@@ -37,9 +37,9 @@ macro_rules! index {
             type Value = $value;
 
             fn values(
-                row: &<$kind as $crate::state::Kind>::Row,
+                row: &<$kind as $crate::state::Field>::Row,
             ) -> impl ::core::iter::IntoIterator<Item = $value> {
-                $crate::state::declare::values::<<$kind as $crate::state::Kind>::Row, $value, _>(
+                $crate::state::declare::values::<<$kind as $crate::state::Field>::Row, $value, _>(
                     row, $values,
                 )
             }
@@ -62,7 +62,7 @@ macro_rules! indexes {
         $crate::indexes!(@made $(#[$meta])* $vis $name, $kind, [$($index),+], [], ::core::convert::Infallible);
     };
     ($(#[$meta:meta])* $vis:vis $name:ident for $kind:ty { $($index:ident),* ; unique $($unique:ident),+ $(,)? }) => {
-        $crate::indexes!(@made $(#[$meta])* $vis $name, $kind, [$($index),*], [$($unique),+], $crate::state::Clash<<$kind as $crate::state::Kind>::Key>);
+        $crate::indexes!(@made $(#[$meta])* $vis $name, $kind, [$($index),*], [$($unique),+], $crate::state::Clash<<$kind as $crate::state::Field>::Key>);
     };
     (@made $(#[$meta:meta])* $vis:vis $name:ident, $kind:ty, [$($index:ident),*], [$($unique:ident),*], $clash:ty) => {
         $(#[$meta])*
@@ -91,8 +91,8 @@ macro_rules! indexes {
 
             fn clash(
                 &self,
-                key: &<$kind as $crate::state::Kind>::Key,
-                row: &<$kind as $crate::state::Kind>::Row,
+                key: &<$kind as $crate::state::Field>::Key,
+                row: &<$kind as $crate::state::Field>::Row,
             ) -> ::core::result::Result<(), $clash> {
                 let _ = (key, row);
                 $(self.$unique.clash(key, row)?;)*
@@ -101,9 +101,9 @@ macro_rules! indexes {
 
             fn write(
                 &mut self,
-                key: &<$kind as $crate::state::Kind>::Key,
-                before: ::core::option::Option<&<$kind as $crate::state::Kind>::Row>,
-                after: ::core::option::Option<&<$kind as $crate::state::Kind>::Row>,
+                key: &<$kind as $crate::state::Field>::Key,
+                before: ::core::option::Option<&<$kind as $crate::state::Field>::Row>,
+                after: ::core::option::Option<&<$kind as $crate::state::Field>::Row>,
             ) {
                 #[allow(non_snake_case, reason = "each field is named by its index")]
                 struct Worked {

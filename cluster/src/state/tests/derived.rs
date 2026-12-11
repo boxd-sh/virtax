@@ -2,7 +2,7 @@ use super::{Accounts, State, account, cost_of};
 use crate::proto;
 use crate::state::Held;
 use crate::state::table::Cost;
-use crate::state::{Counted, LayerRef};
+use crate::state::{Counted, Derived, LayerRef};
 
 #[test]
 fn a_count_says_how_many_rows_stand_for_each_value_and_forgets_one_at_zero() {
@@ -47,16 +47,19 @@ impl Dice {
     }
 }
 
-/// The proof every kind that feeds [`Derived`](crate::state::Derived) runs:
-/// a random run of puts and deletes of rows `row` makes (a quarter of them
-/// deletes of a made row's key), where after every write what the writes
-/// fed equals what the state's bytes build again when taken in, and `check`
-/// is given the state; versions held along the way keep what they had.
+/// The proof every kind that feeds [`Derived`] runs: a random run of puts
+/// and deletes of rows `row` makes (a quarter of them deletes of a made
+/// row's key), where after every write what the writes fed equals what the
+/// state's bytes build again when taken in and what `model` says its rows
+/// make, worked out from them by the test's own reckoning; versions held
+/// along the way keep what they had. A model that makes nothing at every
+/// step fails it, so a kind whose feeding is left out cannot pass.
 pub(super) fn fed_is_built_again<K: Held>(
     steps: u32,
     mut row: impl FnMut(&mut Dice) -> K::Row,
-    mut check: impl FnMut(&State, u32),
+    model: impl Fn(&State) -> Derived,
 ) {
+    let mut made_something = false;
     let mut state = State::from(proto::State::default());
     let mut dice = Dice(0x2545_f491_4f6c_dd1d);
     let mut versions = Vec::new();
@@ -73,7 +76,13 @@ pub(super) fn fed_is_built_again<K: Held>(
             state.derived(),
             "step {step}: what the writes fed is not what the bytes build again"
         );
-        check(&state, step);
+        let wanted = model(&state);
+        made_something |= wanted != Derived::default();
+        assert_eq!(
+            *state.derived(),
+            wanted,
+            "step {step}: fed as the model says"
+        );
         if step % 250 == 0 {
             versions.push((state.clone(), taken_in.derived().clone(), step));
         }
@@ -85,6 +94,7 @@ pub(super) fn fed_is_built_again<K: Held>(
             "the version held since step {step}"
         );
     }
+    assert!(made_something, "the model made nothing at any step");
 }
 
 #[test]
@@ -98,12 +108,12 @@ fn what_the_accounts_feed_is_what_their_rows_make_after_every_write() {
                 1,
             )
         },
-        |state, step| {
-            let mut wanted = Counted::<String>::default();
+        |state| {
+            let mut wanted = Derived::default();
             for row in state.table::<Accounts>().ordered_rows() {
-                wanted.add(row.directory.clone());
+                wanted.directories.add(row.directory.clone());
             }
-            assert_eq!(state.derived().directories, wanted, "step {step}: fed");
+            wanted
         },
     );
 }
@@ -175,8 +185,8 @@ fn a_write_whose_feeding_panics_leaves_the_state_as_it_was() {
     }
     let _ = state.take_touched();
     let before = state.clone();
-    state.derived.directories = Counted::default();
-    let emptied = state.derived.clone();
+    state.test_derived_mut().directories = Counted::default();
+    let emptied = state.derived().clone();
     for write in [
         (|state: &mut State| {
             state.delete::<Accounts>(&"a".into());
@@ -191,7 +201,7 @@ fn a_write_whose_feeding_panics_leaves_the_state_as_it_was() {
             "feeding takes from a value it never added"
         );
         assert_eq!(state, before, "the rows");
-        assert_eq!(state.derived, emptied, "what is derived");
+        assert_eq!(*state.derived(), emptied, "what is derived");
         assert!(state.take_touched().is_empty(), "nothing touched");
     }
 }

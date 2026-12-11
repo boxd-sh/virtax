@@ -13,7 +13,7 @@ use crate::proto::change::Change;
 use crate::proto::reported::Reported;
 use crate::state::table::{Has, Index};
 use crate::state::{
-    Counted, Held, ImageByLayer, Images, Kind, LayerRef, MakingByDigest, Makings, ReportedUpTo,
+    Derived, Held, ImageByLayer, Images, Kind, LayerRef, MakingByDigest, Makings, ReportedUpTo,
     Rows, State, Table, Touched,
 };
 
@@ -392,12 +392,12 @@ fn what_the_images_feed_is_what_their_rows_make_after_every_write() {
     fed_is_built_again::<Images>(
         2_000,
         |dice| image(&digest(dice.roll(9) + 1), &format!("l{}", dice.roll(4))),
-        |state, step| {
-            let mut wanted = Counted::<LayerRef>::default();
+        |state| {
+            let mut wanted = Derived::default();
             for row in state.table::<Images>().in_order() {
-                wanted.add(LayerRef::Disk(row.layer.clone()));
+                wanted.layers.add(LayerRef::Disk(row.layer.clone()));
             }
-            assert_eq!(state.derived().layers, wanted, "step {step}: fed");
+            wanted
         },
     );
 }

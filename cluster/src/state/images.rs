@@ -3,7 +3,7 @@
 
 use super::derived::{Derived, LayerRef};
 use super::kinds::Feeds;
-use super::table::{Kind, NoIndexes, Table};
+use super::table::{Field, Kind, NoIndexes, Table};
 use crate::proto;
 
 /// The layer made of each image, by its digest: a disk resolved to a digest
@@ -21,10 +21,13 @@ crate::index!(
 );
 crate::indexes!(pub ImageIndexes for Images { ImageByLayer });
 
-impl Kind for Images {
+impl Field for Images {
     const FIELD: &'static str = "images";
     type Key = String;
     type Row = proto::ImageLayer;
+}
+
+impl Kind for Images {
     type Indexes = ImageIndexes;
 
     fn key(row: &proto::ImageLayer) -> String {
@@ -71,10 +74,13 @@ crate::index!(
 );
 crate::indexes!(pub MakingIndexes for Makings { MakingByDigest });
 
-impl Kind for Makings {
+impl Field for Makings {
     const FIELD: &'static str = "making";
     type Key = String;
     type Row = proto::Making;
+}
+
+impl Kind for Makings {
     type Indexes = MakingIndexes;
 
     fn key(row: &proto::Making) -> String {
@@ -102,10 +108,13 @@ impl Table<Makings> {
 /// node that leaves takes it out (`apply::order`).
 pub struct ReportedUpTo;
 
-impl Kind for ReportedUpTo {
+impl Field for ReportedUpTo {
     const FIELD: &'static str = "reported";
     type Key = String;
     type Row = proto::ReportsUpTo;
+}
+
+impl Kind for ReportedUpTo {
     type Indexes = NoIndexes;
 
     fn key(row: &proto::ReportsUpTo) -> String {

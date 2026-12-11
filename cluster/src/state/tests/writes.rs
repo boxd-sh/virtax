@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use super::{Accounts, Kind, Rows, State, Table, account, around, cost_of, written};
+use super::{Accounts, Field, Kind, Rows, State, Table, account, around, cost_of, written};
 use crate::proto;
 use crate::state::{Touched, Written};
 
@@ -170,10 +170,13 @@ thread_local! {
 
 struct PanickingKind;
 
-impl Kind for PanickingKind {
+impl Field for PanickingKind {
     const FIELD: &'static str = "accounts";
     type Key = String;
     type Row = proto::AcmeAccount;
+}
+
+impl Kind for PanickingKind {
     type Indexes = PanickingIndexes;
 
     fn key(row: &proto::AcmeAccount) -> String {

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use prost::Message;
 
-use super::table::{Index, Kind, Table};
+use super::table::{Field, Index, Kind, Table};
 use super::{Accounts, Placed, Rows, State, Untaken, Wrote, cost_of};
 use crate::proto;
 
@@ -113,10 +113,13 @@ fn issuers<K: Kind<Row = proto::AcmeAccount>>(table: &Table<K>) -> Vec<String> {
 /// on, declared as any kind declares them.
 struct ByDirectoryKind;
 
-impl Kind for ByDirectoryKind {
+impl Field for ByDirectoryKind {
     const FIELD: &'static str = "accounts";
     type Key = String;
     type Row = proto::AcmeAccount;
+}
+
+impl Kind for ByDirectoryKind {
     type Indexes = DirectoryIndexes;
 
     fn key(row: &proto::AcmeAccount) -> String {
@@ -136,10 +139,13 @@ crate::indexes!(DirectoryIndexes for ByDirectoryKind { ByDirectory });
 /// Accounts again, whose directory is unique.
 struct UniqueKind;
 
-impl Kind for UniqueKind {
+impl Field for UniqueKind {
     const FIELD: &'static str = "accounts";
     type Key = String;
     type Row = proto::AcmeAccount;
+}
+
+impl Kind for UniqueKind {
     type Indexes = UniqueIndexes;
 
     fn key(row: &proto::AcmeAccount) -> String {
@@ -656,8 +662,23 @@ fn bare_state_reads(text: &str, in_the_cluster_crate: bool) -> Vec<String> {
             for (at, _) in collapsed.match_indices(&format!("{base}::{{")) {
                 if starts_a_path(at) {
                     let inside = &collapsed[at + base.len() + 3..];
-                    let inside = &inside[..inside.find('}').unwrap_or(inside.len())];
-                    for part in inside.split(',') {
+                    let (mut parts, mut nested, mut from) = (Vec::new(), 0usize, 0);
+                    for (at, c) in inside.char_indices() {
+                        match c {
+                            '{' => nested += 1,
+                            '}' if nested == 0 => {
+                                parts.push(&inside[from..at]);
+                                break;
+                            }
+                            '}' => nested -= 1,
+                            ',' if nested == 0 => {
+                                parts.push(&inside[from..at]);
+                                from = at + 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    for part in parts {
                         if let Some(alias) = part.trim().strip_prefix("self as ") {
                             aliases.push(identifier(alias));
                         }
@@ -853,6 +874,7 @@ fn every_spelling_of_a_read_into_the_generated_state_is_found() {
         "use virtax_cluster::proto as cluster;\nlet state = cluster::State::decode_length_delimited(bytes)?;",
         "use virtax_cluster_proto::{self as zz};\nlet state = <zz::State as prost::Message>::decode(bytes)?;",
         "use virtax_cluster_proto::{Change, self as zz};\nlet state = zz::State::decode(bytes)?;",
+        "use virtax_cluster_proto::{change::{Change}, self as zz};\nlet state = zz::State::decode(bytes)?;",
         "use virtax_cluster_proto as cluster;\nuse cluster as zz;\nlet state = <zz::State as prost::Message>::decode(bytes)?;",
         "use virtax_cluster::proto as a;\nuse a as b;\nuse b as c;\nlet state = c::State::decode(bytes)?;",
         "let state: Result<proto::State, _> = <_>::decode(bytes);",
@@ -1201,7 +1223,7 @@ pub(crate) mod allocations {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
 
-    use super::{Kind, Table, account, proto};
+    use super::{Field, Kind, Table, account, proto};
 
     thread_local! {
         static COUNTING: Cell<bool> = const { Cell::new(false) };
@@ -1272,10 +1294,13 @@ pub(crate) mod allocations {
         ($kind:ident, $indexes:ident) => {
             struct $kind;
 
-            impl Kind for $kind {
+            impl Field for $kind {
                 const FIELD: &'static str = "accounts";
                 type Key = String;
                 type Row = proto::AcmeAccount;
+            }
+
+            impl Kind for $kind {
                 type Indexes = $indexes;
 
                 fn key(row: &proto::AcmeAccount) -> String {
@@ -1324,8 +1349,106 @@ pub(crate) mod allocations {
 
 mod bytes;
 mod derived;
+pub(in crate::state) mod holdings;
 mod images;
 mod indexes;
 mod paired;
 mod walk;
 mod writes;
+
+#[test]
+fn the_kinds_held_are_the_fields_the_protocol_leaves_out_of_the_rest() {
+    let mut held = super::Tables::FIELDS.to_vec();
+    let mut left_out = proto::HELD_FIELDS.to_vec();
+    held.sort_unstable();
+    left_out.sort_unstable();
+    assert_eq!(
+        held, left_out,
+        "a field in HELD (build.rs) is in the held! list, and the other way round"
+    );
+}
+
+#[test]
+fn a_kind_is_reached_by_its_field_for_its_length_its_order_and_how_two_states_differ() {
+    let mut state = State::from(proto::State::default());
+    for issuer in ["a", "b", "c"] {
+        let Ok(_) = state.put::<Accounts>(account(issuer, "x", 1));
+    }
+    assert_eq!(state.rows_of("accounts"), Some(3));
+    assert_eq!(state.rows_of("machines"), None, "a field of the rest");
+    let before = state.clone();
+    let _ = state.take_touched();
+    assert_eq!(state.put_again("accounts", &[2, 0, 1]), Some(true));
+    assert_eq!(state.put_again("machines", &[0]), None);
+    assert_eq!(
+        issuers(state.table::<Accounts>()),
+        ["c", "a", "b"],
+        "in the order given, by blob place"
+    );
+    assert_eq!(state.differing_tables(&before), ["accounts"]);
+    assert_eq!(state.differing_tables(&state.clone()), Vec::<&str>::new());
+    assert_eq!(
+        state.take_touched().kinds().collect::<Vec<_>>(),
+        ["accounts"],
+        "put again by its own writes, which are noted"
+    );
+}
+
+#[test]
+fn the_held_list_names_each_kind_by_its_field_in_the_order_the_state_declares_them() {
+    let mut at = Vec::new();
+    for (named, field) in super::Tables::LINES {
+        assert_eq!(
+            named, field,
+            "a line of held! names its field as its kind does"
+        );
+        at.push(
+            proto::STATE_FIELDS
+                .iter()
+                .position(|(name, _)| name == field)
+                .expect("a field of the state"),
+        );
+    }
+    assert!(
+        at.is_sorted(),
+        "held! lists its kinds in the order the agreed state declares their fields: {:?}",
+        super::Tables::LINES
+    );
+}
+
+#[test]
+fn a_panic_inside_an_uncounted_call_leaves_counting_on() {
+    let table = {
+        let mut table = Table::<ByDirectoryKind>::default();
+        table.put(account("a", "x", 1)).expect("put");
+        table
+    };
+    let cost = cost_of(|| {
+        let panicked = std::panic::catch_unwind(|| {
+            super::table::untallied::<()>(|| panic!("inside an uncounted call"));
+        });
+        assert!(panicked.is_err());
+        let _ = table.get(&"a".into());
+    });
+    assert_eq!(
+        cost.read, 1,
+        "the read after the panic is counted: {cost:?}"
+    );
+}
+
+#[test]
+fn a_row_that_cannot_be_read_among_others_refuses_the_whole_state() {
+    let number = proto::STATE_FIELDS
+        .iter()
+        .find(|(name, _)| *name == "accounts")
+        .map(|(_, number)| *number)
+        .expect("the field");
+    let mut whole = Vec::new();
+    prost::encoding::message::encode(number, &account("a", "x", 1), &mut whole);
+    prost::encoding::bytes::encode(number, &vec![0xff, 0xff, 0xff], &mut whole);
+    prost::encoding::message::encode(number, &account("b", "x", 2), &mut whole);
+    assert!(
+        matches!(State::decode(&whole), Err(super::Unreadable::Bytes(_))),
+        "a row that cannot be read is not the end of the rows"
+    );
+}

@@ -1,0 +1,294 @@
+//! The kinds held only in the state's own tests, in the test part of
+//! `held!`'s list: held in memory and never written, so a state taken in
+//! has none of their rows. One is a table with a unique index that feeds;
+//! the other a list keyed by place, which is not a table and not a kind.
+
+use super::{State, account};
+use crate::proto;
+use crate::state::{Counted, Derived, Feeds, Field, Holding, Kind, Registered, Unreadable};
+
+/// Accounts whose directory is unique, feeding the directories they name.
+pub(in crate::state) struct Clashing;
+
+impl Field for Clashing {
+    const FIELD: &'static str = "clashing";
+    type Key = String;
+    type Row = proto::AcmeAccount;
+}
+
+impl Kind for Clashing {
+    type Indexes = ClashingIndexes;
+
+    fn key(row: &proto::AcmeAccount) -> String {
+        row.issuer.clone()
+    }
+
+    /// Of two rows of an issuer the later is taken in, as a map's entries
+    /// are, in issuer order.
+    fn taken_in(rows: Vec<proto::AcmeAccount>) -> Vec<proto::AcmeAccount> {
+        let mut last = std::collections::BTreeMap::new();
+        for row in rows {
+            last.insert(row.issuer.clone(), row);
+        }
+        last.into_values().collect()
+    }
+}
+
+crate::index!(pub(in crate::state) unique ClashingDirectory on Clashing: String = |row| Some(row.directory.clone()));
+crate::indexes!(pub(in crate::state) ClashingIndexes for Clashing { ; unique ClashingDirectory });
+
+impl Feeds for Clashing {
+    fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
+        derived.directories.moved(
+            before.map(|row| row.directory.clone()),
+            after.map(|row| row.directory.clone()),
+        );
+    }
+}
+
+/// Places by their number in a list: rows go on at the end or are set where
+/// they are, and a row's key is its place, which it carries (a segment's
+/// `at`), so the kind has no key to work out and is no [`Kind`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(in crate::state) struct Numbered;
+
+impl Field for Numbered {
+    const FIELD: &'static str = "numbered";
+    type Key = u64;
+    type Row = proto::Segment;
+}
+
+impl Feeds for Numbered {
+    fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
+        derived.directories.moved(
+            before.map(|row| row.on.clone()),
+            after.map(|row| row.on.clone()),
+        );
+    }
+}
+
+/// A list of rows keyed by their place: a holding that is not a table.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(in crate::state) struct Positions<K: Field> {
+    rows: Vec<K::Row>,
+}
+
+impl Holding for Positions<Numbered> {
+    type Kind = Numbered;
+
+    fn of(
+        rows: impl Iterator<Item = Result<proto::Segment, Unreadable>>,
+    ) -> Result<Self, Unreadable> {
+        Ok(Self {
+            rows: rows.collect::<Result<_, _>>()?,
+        })
+    }
+
+    fn rows(&self) -> impl Iterator<Item = &proto::Segment> {
+        self.rows.iter()
+    }
+
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn held(&self, key: &u64) -> Option<&proto::Segment> {
+        self.rows.get(usize::try_from(*key).ok()?)
+    }
+
+    fn put_again(_: &mut State, _: &[usize]) -> bool {
+        false
+    }
+}
+
+fn place(at: u64, on: &str) -> proto::Segment {
+    proto::Segment {
+        on: String::from(on),
+        at,
+        ..Default::default()
+    }
+}
+
+/// A row put on at the end, through the state's write.
+fn append(state: &mut State, on: &str) {
+    let at = Numbered::holding(state.test_tables()).len() as u64;
+    state.write::<Numbered>(at, Some(place(at, on)), |holding, row| {
+        holding.rows.push(row?);
+        Some((at, None))
+    });
+}
+
+/// The row at `at` set anew, through the state's write.
+fn set(state: &mut State, at: u64, on: &str) -> Option<proto::Segment> {
+    state.write::<Numbered>(at, Some(place(at, on)), |holding, row| {
+        let held = holding.rows.get_mut(usize::try_from(at).ok()?)?;
+        Some((at, Some(std::mem::replace(held, row?))))
+    })
+}
+
+fn directories(state: &State) -> Vec<(String, u64)> {
+    state
+        .derived()
+        .directories
+        .values()
+        .map(|(value, count)| (value.clone(), count))
+        .collect()
+}
+
+#[test]
+fn a_put_the_table_refuses_leaves_the_rows_what_is_derived_and_touched_as_they_were() {
+    let mut state = State::from(proto::State::default());
+    assert!(state.put::<Clashing>(account("a", "d", 1)).is_ok());
+    let _ = state.take_touched();
+    let before = state.clone();
+    let derived = state.derived().clone();
+    assert!(
+        state.put::<Clashing>(account("b", "d", 2)).is_err(),
+        "another issuer with the same directory"
+    );
+    assert!(
+        state.table::<Clashing>() == before.table::<Clashing>(),
+        "the rows"
+    );
+    assert_eq!(*state.derived(), derived, "what is derived");
+    assert!(state.take_touched().is_empty(), "nothing touched");
+    assert_eq!(directories(&state), [(String::from("d"), 1)]);
+}
+
+#[test]
+fn a_list_keyed_by_place_joins_the_state_and_feeds_from_its_own_writes() {
+    let mut state = State::from(proto::State::default());
+    for on in ["x", "y", "x"] {
+        append(&mut state, on);
+        assert_eq!(
+            *state.derived(),
+            state.test_tables().derived(),
+            "fed as built again"
+        );
+    }
+    assert_eq!(
+        directories(&state),
+        [(String::from("x"), 2), (String::from("y"), 1)]
+    );
+    let _ = state.take_touched();
+    assert_eq!(set(&mut state, 1, "z"), Some(place(1, "y")));
+    assert_eq!(
+        *state.derived(),
+        state.test_tables().derived(),
+        "fed as built again"
+    );
+    assert_eq!(
+        directories(&state),
+        [(String::from("x"), 2), (String::from("z"), 1)]
+    );
+    let touched = state.take_touched();
+    assert_eq!(touched.kinds().collect::<Vec<_>>(), ["numbered"]);
+    assert!(
+        matches!(touched.of::<Numbered>(), Some(crate::state::Rows::Changed(changed)) if changed.len() == 1),
+        "the one place set: {touched:?}"
+    );
+    let derived = state.derived().clone();
+    assert_eq!(
+        set(&mut state, 9, "w"),
+        None,
+        "no row at 9: nothing written"
+    );
+    assert!(state.take_touched().is_empty());
+    assert_eq!(*state.derived(), derived, "nor fed");
+    assert_eq!(
+        state.rows_of("numbered"),
+        None,
+        "a test kind has no field of the state"
+    );
+    let before = state.clone();
+    state.test_derived_mut().directories = Counted::default();
+    let emptied = state.derived().clone();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        set(&mut state, 0, "v");
+    }));
+    assert!(
+        panicked.is_err(),
+        "feeding takes from a value it never added"
+    );
+    assert!(
+        Numbered::holding(state.test_tables()) == Numbered::holding(before.test_tables()),
+        "the rows"
+    );
+    assert_eq!(*state.derived(), emptied, "what is derived");
+    assert!(state.take_touched().is_empty(), "nothing touched");
+}
+
+/// A write whose closure writes its copy and then answers that it wrote
+/// nothing, or panics, leaves the holding, what is derived and what is
+/// touched as they were.
+#[test]
+fn a_write_that_says_it_wrote_nothing_or_panics_changes_nothing() {
+    let mut state = State::from(proto::State::default());
+    append(&mut state, "x");
+    let _ = state.take_touched();
+    let before = state.clone();
+    let derived = state.derived().clone();
+    let unchanged = |state: &mut State, what: &str| {
+        assert!(
+            Numbered::holding(state.test_tables()) == Numbered::holding(before.test_tables()),
+            "{what}: the rows"
+        );
+        assert_eq!(*state.derived(), derived, "{what}: what is derived");
+        assert!(state.take_touched().is_empty(), "{what}: nothing touched");
+    };
+    let said_nothing = state.write::<Numbered>(0, Some(place(0, "y")), |holding, row| {
+        holding.rows[0] = row?;
+        None
+    });
+    assert_eq!(said_nothing, None);
+    unchanged(&mut state, "answered None");
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.write::<Numbered>(0, Some(place(0, "z")), |holding, row| {
+            holding.rows[0] = row.expect("a row");
+            panic!("after writing");
+        });
+    }));
+    assert!(panicked.is_err());
+    unchanged(&mut state, "panicked");
+}
+
+#[test]
+fn a_table_takes_its_rows_in_as_its_kind_works_them_out() {
+    let rows = [
+        account("b", "d1", 1),
+        account("a", "d2", 2),
+        account("b", "d3", 3),
+    ];
+    let table =
+        <crate::state::Table<Clashing> as Holding>::of(rows.into_iter().map(Ok)).expect("taken in");
+    let issuers: Vec<(String, String)> = table
+        .in_order()
+        .map(|row| (row.issuer.clone(), row.directory.clone()))
+        .collect();
+    assert_eq!(
+        issuers,
+        [
+            (String::from("a"), String::from("d2")),
+            (String::from("b"), String::from("d3"))
+        ],
+        "the later of two rows of an issuer, in issuer order"
+    );
+}
+
+#[test]
+fn the_test_kinds_are_no_part_of_a_state_s_equality_its_differences_or_its_taking_in() {
+    let plain = State::from(proto::State::default());
+    let mut held = plain.clone();
+    append(&mut held, "x");
+    assert!(held.put::<Clashing>(account("a", "d", 1)).is_ok());
+    assert!(held == plain, "the test kinds' rows are no part of ==");
+    assert_eq!(held.differing_tables(&plain), Vec::<&str>::new());
+    assert_eq!(held.encode(), plain.encode(), "nor of the bytes");
+    let mut taken_in = State::decode(&held.encode()).expect("read");
+    assert!(taken_in == held, "a state is its own round trip");
+    assert_eq!(
+        taken_in.take_touched().kinds().collect::<Vec<_>>(),
+        crate::state::Tables::FIELDS,
+        "taking a state in marks the kinds of the list whole, no test kind"
+    );
+}

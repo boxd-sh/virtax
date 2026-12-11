@@ -4,9 +4,8 @@
 
 use std::collections::BTreeMap;
 
-use super::images::{Images, Makings, ReportedUpTo};
-use super::kinds::{Accounts, Held};
-use super::table::Kind;
+use super::kinds::{Registered, Slots};
+use super::table::Field;
 
 /// A row with the number of its place in blob order. Rows are written in
 /// the order of these numbers, so a row put again keeps its number and a row
@@ -26,10 +25,10 @@ pub struct Wrote<R> {
 }
 
 /// Each key written whose row or place is not what it was.
-pub type Written<K> = BTreeMap<<K as Kind>::Key, Wrote<<K as Kind>::Row>>;
+pub type Written<K> = BTreeMap<<K as Field>::Key, Wrote<<K as Field>::Row>>;
 
 /// What a kind's rows came to since the last take.
-pub enum Rows<K: Kind> {
+pub enum Rows<K: Field> {
     /// The kind was taken in whole (a state loaded, a snapshot installed):
     /// every row counts as touched.
     Whole,
@@ -37,7 +36,7 @@ pub enum Rows<K: Kind> {
     Changed(Written<K>),
 }
 
-impl<K: Kind> Clone for Rows<K> {
+impl<K: Field> Clone for Rows<K> {
     fn clone(&self) -> Self {
         match self {
             Self::Whole => Self::Whole,
@@ -46,7 +45,7 @@ impl<K: Kind> Clone for Rows<K> {
     }
 }
 
-impl<K: Kind> PartialEq for Rows<K> {
+impl<K: Field> PartialEq for Rows<K> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Whole, Self::Whole) => true,
@@ -56,7 +55,7 @@ impl<K: Kind> PartialEq for Rows<K> {
     }
 }
 
-impl<K: Kind> std::fmt::Debug for Rows<K> {
+impl<K: Field> std::fmt::Debug for Rows<K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Whole => f.write_str("Whole"),
@@ -75,39 +74,29 @@ impl<K: Kind> std::fmt::Debug for Rows<K> {
 /// were is dropped.
 #[derive(Default)]
 pub struct Touched {
-    accounts: Option<Rows<Accounts>>,
-    making: Option<Rows<Makings>>,
-    images: Option<Rows<Images>>,
-    reported: Option<Rows<ReportedUpTo>>,
+    pub(super) slots: Slots,
 }
 
 impl Touched {
     /// What `K`'s rows came to; `None` when none was touched.
-    pub fn of<K: Held>(&self) -> Option<&Rows<K>> {
+    pub fn of<K: Registered>(&self) -> Option<&Rows<K>> {
         K::touched(self).as_ref()
     }
 
     /// The kinds touched, by field, in order.
     pub fn kinds(&self) -> impl Iterator<Item = &'static str> + '_ {
-        [
-            self.accounts.is_some().then_some(Accounts::FIELD),
-            self.making.is_some().then_some(Makings::FIELD),
-            self.images.is_some().then_some(Images::FIELD),
-            self.reported.is_some().then_some(ReportedUpTo::FIELD),
-        ]
-        .into_iter()
-        .flatten()
+        self.slots.kinds()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.kinds().next().is_none()
+        self.slots.is_empty()
     }
 
-    pub(super) fn whole<K: Held>(&mut self) {
+    pub(super) fn whole<K: Registered>(&mut self) {
         *K::touched_mut(self) = Some(Rows::Whole);
     }
 
-    pub(super) fn wrote<K: Held>(
+    pub(super) fn wrote<K: Registered>(
         &mut self,
         key: K::Key,
         before: Option<Placed<K::Row>>,
@@ -128,38 +117,6 @@ impl Touched {
         if changed.is_empty() {
             *rows = None;
         }
-    }
-
-    pub(super) fn accounts(&self) -> &Option<Rows<Accounts>> {
-        &self.accounts
-    }
-
-    pub(super) fn accounts_mut(&mut self) -> &mut Option<Rows<Accounts>> {
-        &mut self.accounts
-    }
-
-    pub(super) fn making(&self) -> &Option<Rows<Makings>> {
-        &self.making
-    }
-
-    pub(super) fn making_mut(&mut self) -> &mut Option<Rows<Makings>> {
-        &mut self.making
-    }
-
-    pub(super) fn images(&self) -> &Option<Rows<Images>> {
-        &self.images
-    }
-
-    pub(super) fn images_mut(&mut self) -> &mut Option<Rows<Images>> {
-        &mut self.images
-    }
-
-    pub(super) fn reported(&self) -> &Option<Rows<ReportedUpTo>> {
-        &self.reported
-    }
-
-    pub(super) fn reported_mut(&mut self) -> &mut Option<Rows<ReportedUpTo>> {
-        &mut self.reported
     }
 }
 

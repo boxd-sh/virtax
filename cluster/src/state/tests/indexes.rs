@@ -1,14 +1,17 @@
 use std::collections::BTreeMap;
 
-use super::{Kind, Table};
+use super::{Field, Kind, Table};
 use crate::proto;
 
 struct Things;
 
-impl Kind for Things {
+impl Field for Things {
     const FIELD: &'static str = "accounts";
     type Key = String;
     type Row = proto::AcmeAccount;
+}
+
+impl Kind for Things {
     type Indexes = ThingIndexes;
 
     fn key(row: &proto::AcmeAccount) -> String {
@@ -23,10 +26,13 @@ crate::indexes!(ThingIndexes for Things { ByGroup, ByLabel, ByPair });
 
 struct Named;
 
-impl Kind for Named {
+impl Field for Named {
     const FIELD: &'static str = "accounts";
     type Key = String;
     type Row = proto::AcmeAccount;
+}
+
+impl Kind for Named {
     type Indexes = NamedIndexes;
 
     fn key(row: &proto::AcmeAccount) -> String {
@@ -40,10 +46,13 @@ crate::indexes!(NamedIndexes for Named { NamedLabel; unique UniqueName });
 
 struct Fragile;
 
-impl Kind for Fragile {
+impl Field for Fragile {
     const FIELD: &'static str = "accounts";
     type Key = String;
     type Row = proto::AcmeAccount;
+}
+
+impl Kind for Fragile {
     type Indexes = FragileIndexes;
 
     fn key(row: &proto::AcmeAccount) -> String {

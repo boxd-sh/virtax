@@ -41,7 +41,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// `virtax_cluster::state`: they keep their numbers on the wire (the state's
 /// one encoder and decoder write and read them there), but the Rust type of
 /// the agreed state has no field for them, so nothing outside the tables can
-/// read or write them in any build. A kind's pull request adds its field.
+/// read or write them in any build. A kind's pull request adds its field on
+/// a line of its own, in the order the agreed state declares its fields.
 #[rustfmt::skip]
 const HELD: &[&str] = &[
     "accounts",
