@@ -1063,15 +1063,16 @@ fn settle_drains(state: &mut State) {
     }
 }
 
-/// Takes every region of `machine` out, as a retain of the list did: a
-/// machine's ordinals run from 0 with no gap.
+/// Takes every region of `machine` out, as a retain of the list did,
+/// whatever its ordinals.
 pub(crate) fn forget_regions(state: &mut State, machine: &str) {
-    let mut ordinal = 0;
-    while state
-        .delete::<Regions>(&(machine.to_owned(), ordinal))
-        .is_some()
-    {
-        ordinal += 1;
+    let ordinals: Vec<u64> = state
+        .table::<Regions>()
+        .scan((machine.to_owned(), 0)..=(machine.to_owned(), u64::MAX))
+        .map(|row| row.ordinal)
+        .collect();
+    for ordinal in ordinals {
+        let _taken = state.delete::<Regions>(&(machine.to_owned(), ordinal));
     }
 }
 

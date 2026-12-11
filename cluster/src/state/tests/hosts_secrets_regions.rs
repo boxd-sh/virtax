@@ -1303,6 +1303,24 @@ fn regions_lying_apart_are_taken_in_in_their_order_and_written_as_they_were() {
     assert!(state.encode() == whole, "the same bytes");
 }
 
+/// A machine forgotten loses every one of its regions, whatever its
+/// ordinals, and another machine keeps all of its own.
+#[test]
+fn a_machine_forgotten_loses_every_region_whatever_its_ordinals() {
+    let mut state = machines(&["m1", "m2"]);
+    for (machine, ordinal, at) in [("m1", 0, 1), ("m1", 1, 2), ("m1", 3, 3), ("m2", 0, 1), ("m2", 1, 2)] {
+        let Ok(_) = state.put::<Regions>(Region {
+            ordinal,
+            region: machine_region(machine, at, &["a"]),
+        });
+    }
+    crate::apply::forget_regions(&mut state, "m1");
+    assert_eq!(
+        regions_in_order(&state),
+        [(String::from("m2"), 1, 0), (String::from("m2"), 2, 1)]
+    );
+}
+
 /// After every write of a random run of reports and forgettings, and after
 /// taking the state in again, a machine's rows in key order are its rows in
 /// blob order, and its ordinals run from 0 with no gap.
