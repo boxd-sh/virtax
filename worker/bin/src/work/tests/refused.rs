@@ -28,6 +28,7 @@ async fn until_freezes(bench: &Bench, count: usize) {
 /// the refused freeze once and not again on every change it hears.
 #[tokio::test]
 async fn a_freeze_the_storage_server_refused_is_not_ordered_again_for_the_same_live_layer() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m", "10.64.0.3").await;
     want(&bench.local, phase_of("m", Phase::Running)).await;
@@ -59,6 +60,7 @@ async fn a_freeze_the_storage_server_refused_is_not_ordered_again_for_the_same_l
 /// state names is still ordered here.
 #[tokio::test]
 async fn a_freeze_after_a_pass_that_saw_the_volume_open_nowhere_is_still_ordered() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m", "10.64.0.3").await;
     want(&bench.local, phase_of("m", Phase::Running)).await;
@@ -88,6 +90,7 @@ async fn a_freeze_after_a_pass_that_saw_the_volume_open_nowhere_is_still_ordered
 /// copy then freezes that disk in the state: the worker orders the freeze.
 #[tokio::test]
 async fn a_worker_started_again_beside_a_running_machine_freezes_what_a_copy_froze() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -237,6 +240,7 @@ fn a_volume_whose_storage_server_is_behind_by_several_layers_is_frozen_one_layer
 /// while later, and the layer the state named is then frozen.
 #[tokio::test]
 async fn a_freeze_refused_for_a_reason_that_passes_is_ordered_again_later() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m", "10.64.0.3").await;
     want(&bench.local, phase_of("m", Phase::Running)).await;
@@ -261,6 +265,7 @@ async fn a_freeze_refused_for_a_reason_that_passes_is_ordered_again_later() {
 /// freezes it needs itself.
 #[tokio::test]
 async fn nothing_is_frozen_for_a_machine_whose_own_work_is_under_way() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m", "10.64.0.3").await;
     want(&bench.local, phase_of("m", Phase::Running)).await;
@@ -293,6 +298,7 @@ async fn nothing_is_frozen_for_a_machine_whose_own_work_is_under_way() {
 /// the same layer fail at once: the capture is taken in one hold.
 #[tokio::test]
 async fn a_capture_is_taken_although_a_freeze_of_the_same_layer_was_refused_before() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m", "10.64.0.3").await;
     want(&bench.local, phase_of("m", Phase::Running)).await;

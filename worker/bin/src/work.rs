@@ -1674,6 +1674,7 @@ async fn fetched_into(
         if end.is_none_or(|end| end > chunk.size) {
             bail!("a piece of them lies past their end");
         }
+        tracing::debug!(at = chunk.at, len = chunk.data.len(), size = chunk.size, "probe: a piece of the assets came");
         file.write_all_at(&chunk.data, chunk.at)
             .with_context(|| format!("cannot write {}", making.display()))?;
         bytes += chunk.data.len() as u64;
@@ -1683,6 +1684,7 @@ async fn fetched_into(
         .with_context(|| format!("cannot write {}", making.display()))?;
     drop(file);
     let (checking, wanted) = (making.to_path_buf(), name.clone());
+    tracing::debug!(bytes, "probe: every piece came, checking");
     tokio::task::spawn_blocking(move || virtax_vmm::assets::seen::opened_as(&checking, &wanted))
         .await
         .map_err(|error| anyhow!("they could not be read back: {error}"))?

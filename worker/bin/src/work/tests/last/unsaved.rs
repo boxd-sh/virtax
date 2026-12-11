@@ -104,6 +104,7 @@ impl Coming {
 /// pages as sent.
 #[tokio::test]
 async fn a_layer_not_whole_in_the_pool_is_not_brought_nor_waited_for() {
+    crate::probe_log();
     let mut coming = coming_shaped(Some(built()), |state| {
         regions(state, &["m.base", "m.saving", "m.own"]);
         layer(state, "m.saving", false);
@@ -129,6 +130,7 @@ async fn a_layer_not_whole_in_the_pool_is_not_brought_nor_waited_for() {
 /// expected; the one being saved is sent, never brought.
 #[tokio::test]
 async fn a_move_right_after_a_capture_or_a_wake_brings_what_is_whole_and_takes_the_rest_as_sent() {
+    crate::probe_log();
     for (shape, whole, saving) in [
         (vec!["m.base", "m.captured", "m.own"], None, "m.captured"),
         (
@@ -171,6 +173,7 @@ async fn a_move_right_after_a_capture_or_a_wake_brings_what_is_whole_and_takes_t
 /// the machine runs over it with its pages as sent.
 #[tokio::test]
 async fn a_destination_whose_view_lags_brings_the_layer_round_0_did_not_send() {
+    crate::probe_log();
     let mut coming = coming_shaped(Some(built()), |state| {
         regions(state, &["m.base", "m.late", "m.own"]);
         layer(state, "m.late", false);
@@ -207,6 +210,7 @@ async fn a_destination_whose_view_lags_brings_the_layer_round_0_did_not_send() {
 /// worker holds no second vmm.
 #[tokio::test]
 async fn an_expect_asked_again_keeps_one_vmm_for_the_machine() {
+    crate::probe_log();
     let mut coming = coming_built(Some(built())).await;
     let kept = coming.vmms();
     assert_eq!(kept.len(), 1);

@@ -19,6 +19,7 @@ fn holds(processes: &FakeProcesses, socket: &Path, machine: &str) {
 #[tokio::test]
 async fn a_vmm_the_worker_forgot_is_ended_for_the_memory_it_holds_and_one_of_another_machine_is_left()
  {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m", "10.64.0.3").await;
     want(&bench.local, phase_of("m", Phase::Running)).await;

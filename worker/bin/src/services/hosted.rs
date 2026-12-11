@@ -214,6 +214,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_host_service_learns_who_calls_it_and_calls_that_machines_guest_service() {
+    crate::probe_log();
         let place = tempfile::tempdir().unwrap();
         let stop = CancellationToken::new();
         let vmm_at = place.path().join("vmm.sock");

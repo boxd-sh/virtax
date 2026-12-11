@@ -461,6 +461,7 @@ fn within(placed: &cluster::Segment, pieces: &[cluster::PoolStretch]) -> bool {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_same_place() {
+    crate::probe_log();
     let pool = Pool::up(0).await;
 
     pool.until(
@@ -671,6 +672,7 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_whose_segments_come_and_go_grants_again_where_they_were_given_back() {
+    crate::probe_log();
     let pool = Pool::up(1).await;
     pool.until(
         "worker-1, started with nothing, is handed a piece",
@@ -738,6 +740,7 @@ async fn a_worker_whose_segments_come_and_go_grants_again_where_they_were_given_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn grants_from_many_tasks_while_their_reports_are_agreed_never_give_one_place_twice() {
+    crate::probe_log();
     let pool = Pool::up(2).await;
     pool.until(
         "worker-1, started with nothing, is handed a piece",

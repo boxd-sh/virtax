@@ -768,6 +768,7 @@ pub(super) async fn hand_over_shaped(
 
 #[tokio::test]
 async fn only_the_hand_over_gives_the_machines_address_to_the_worker_it_moves_to() {
+    crate::probe_log();
     let Handed { comings, .. } = hand_over(None).await;
     let [last] = comings.as_slice() else {
         panic!(
@@ -785,6 +786,7 @@ async fn only_the_hand_over_gives_the_machines_address_to_the_worker_it_moves_to
 /// vmm here says, so that it builds the vmm it keeps for it ahead the same.
 #[tokio::test]
 async fn the_worker_a_machine_moves_to_is_told_how_its_vmm_here_has_it_built() {
+    crate::probe_log();
     let built = vmm::AsBuilt {
         memory: 64 * MIB,
         room_cpus: 2,
@@ -817,6 +819,7 @@ async fn the_worker_a_machine_moves_to_is_told_how_its_vmm_here_has_it_built() {
 /// moves to without it: that worker then takes and starts the machine.
 #[tokio::test]
 async fn a_vmm_that_does_not_say_how_its_machine_is_built_sends_nothing_ahead() {
+    crate::probe_log();
     let Handed { expected, .. } = hand_over(None).await;
     assert_eq!(
         expected,

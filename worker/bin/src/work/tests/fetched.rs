@@ -618,6 +618,7 @@ async fn moves_straight_after(gain: Gain) {
 /// under their name, and builds its vmm ahead over them.
 #[tokio::test]
 async fn a_machine_that_gained_a_library_moves_by_a_switch_to_a_worker_that_never_saw_its_assets() {
+    crate::probe_log();
     moves_straight_after(Gain::Library).await;
 }
 
@@ -625,6 +626,7 @@ async fn a_machine_that_gained_a_library_moves_by_a_switch_to_a_worker_that_neve
 #[tokio::test]
 async fn a_machine_that_gained_a_guest_service_moves_by_a_switch_to_a_worker_that_never_saw_its_assets()
  {
+    crate::probe_log();
     moves_straight_after(Gain::Service).await;
 }
 
@@ -652,6 +654,7 @@ async fn goes_the_longer_way(gained: &Gained, source: Source) -> Arriving {
 /// machine moves the longer way, through a point.
 #[tokio::test]
 async fn a_damaged_copy_of_the_assets_is_refused_and_the_move_goes_through_a_point() {
+    crate::probe_log();
     let gained = gained(Gain::Library);
     let damaged = gained._directory.path().join("damaged.assets");
     let mut bytes = std::fs::read(&gained.file).unwrap();
@@ -678,6 +681,7 @@ async fn a_damaged_copy_of_the_assets_is_refused_and_the_move_goes_through_a_poi
 /// to send them, and the machine moves through a point.
 #[tokio::test]
 async fn assets_the_worker_it_moves_from_does_not_have_send_the_move_through_a_point() {
+    crate::probe_log();
     let gained = gained(Gain::Library);
     goes_the_longer_way(&gained, Source::ShowsNothing)
         .await
@@ -691,6 +695,7 @@ async fn assets_the_worker_it_moves_from_does_not_have_send_the_move_through_a_p
 #[tokio::test]
 async fn a_machine_moving_from_a_worker_of_the_build_before_is_not_asked_for_assets_and_goes_through_a_point()
  {
+    crate::probe_log();
     let gained = gained(Gain::Library);
     goes_the_longer_way(&gained, Source::Before)
         .await
@@ -704,6 +709,7 @@ async fn a_machine_moving_from_a_worker_of_the_build_before_is_not_asked_for_ass
 /// machine is held still, does not wait for the assets.
 #[tokio::test]
 async fn assets_that_stall_on_the_way_hold_neither_the_switch_nor_the_carry_on_back() {
+    crate::probe_log();
     let gained = gained(Gain::Library);
     let stall = Duration::from_secs(30);
     let mut arriving = arriving(&gained.name, Source::Stalls(gained.file.clone(), stall)).await;
@@ -736,6 +742,7 @@ async fn assets_that_stall_on_the_way_hold_neither_the_switch_nor_the_carry_on_b
 /// carry-on uses as it was is not built ahead behind its back.
 #[tokio::test]
 async fn assets_that_come_after_the_carry_on_is_decided_do_not_build_its_vmm_ahead() {
+    crate::probe_log();
     let gained = gained(Gain::Library);
     let stall = Duration::from_millis(1500);
     let mut arriving = arriving(&gained.name, Source::Stalls(gained.file.clone(), stall)).await;
@@ -762,6 +769,7 @@ async fn assets_that_come_after_the_carry_on_is_decided_do_not_build_its_vmm_ahe
 /// kept, and the move goes through a point.
 #[tokio::test]
 async fn assets_said_to_be_larger_than_any_image_are_refused() {
+    crate::probe_log();
     let gained = gained(Gain::Library);
     let arriving = goes_the_longer_way(&gained, Source::Boasts).await;
     let left: Vec<_> = std::fs::read_dir(arriving.cache.join("seen"))
@@ -800,6 +808,7 @@ fn what_a_fetch_left_when_the_worker_ended_is_removed_when_it_starts_again() {
 /// vmm being built is ended and another takes the machine.
 #[tokio::test]
 async fn a_build_ahead_after_the_fetch_that_never_answers_holds_nothing_back() {
+    crate::probe_log();
     let gained = gained(Gain::Library);
     let mut arriving = arriving(&gained.name, Source::Shows(gained.file.clone())).await;
     *arriving.processes.starts.gate.at.lock().unwrap() = Some(super::overtaken::Step::Prepare);
@@ -831,6 +840,7 @@ async fn a_build_ahead_after_the_fetch_that_never_answers_holds_nothing_back() {
 /// and the vmm that was being built is ended, as a failed one is.
 #[tokio::test]
 async fn a_first_build_ahead_answered_after_the_decision_leaves_nothing_built_ahead() {
+    crate::probe_log();
     let gained = gained(Gain::Library);
     let mut arriving = arriving(&gained.name, Source::Shows(gained.file.clone())).await;
     let kept = arriving.kept(&gained.name);
@@ -875,6 +885,7 @@ async fn a_first_build_ahead_answered_after_the_decision_leaves_nothing_built_ah
 /// ahead, as shortly as any other.
 #[tokio::test]
 async fn a_build_ahead_that_takes_seconds_and_ends_before_the_switch_is_used() {
+    crate::probe_log();
     let gained = gained(Gain::Library);
     let mut arriving = arriving(&gained.name, Source::Shows(gained.file.clone())).await;
     let kept = arriving.kept(&gained.name);

@@ -70,6 +70,7 @@ fn in_module(memory: &FakeMemory, layer: &MemoryLayerName) -> bool {
 /// it, since each forget checks again right before it.
 #[tokio::test]
 async fn a_layer_a_task_comes_to_use_after_the_pass_read_what_is_used_is_not_forgotten() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (local, memory, shared) = alone(&directory);
     let layer = listed_here(&local, &memory, "m.wake");
@@ -100,6 +101,7 @@ async fn a_layer_a_task_comes_to_use_after_the_pass_read_what_is_used_is_not_for
 /// goes on with a layer that is leaving the module.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_that_comes_to_use_a_layer_being_forgotten_waits_for_the_forget_and_finds_it_gone() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (local, memory, shared) = alone(&directory);
     let layer = listed_here(&local, &memory, "m.leaving");
@@ -130,6 +132,7 @@ async fn a_task_that_comes_to_use_a_layer_being_forgotten_waits_for_the_forget_a
 /// meanwhile does not wait for the removal.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_left_over_kept_while_others_are_swept_does_not_wait_for_their_removal() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (_local, memory, shared) = alone(&directory);
     let region = |name: &str| HeldRegion {
@@ -173,6 +176,7 @@ async fn a_left_over_kept_while_others_are_swept_does_not_wait_for_their_removal
 /// thread: the runtime's own thread goes on with other work meanwhile.
 #[tokio::test(flavor = "current_thread")]
 async fn letting_go_of_a_coming_machines_regions_leaves_the_runtime_to_other_work() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (_local, memory, shared) = alone(&directory);
     memory.0.lock().unwrap().regions.insert(
@@ -234,6 +238,7 @@ fn hand(shared: &Arc<Shared<Local, FakeProcesses>>) -> Hand<Local, FakeProcesses
 /// layer afterwards does not wait for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forget_that_panics_leaves_no_task_waiting_for_it() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (local, memory, shared) = alone(&directory);
     let layer = listed_here(&local, &memory, "m.panics");
@@ -258,6 +263,7 @@ async fn a_forget_that_panics_leaves_no_task_waiting_for_it() {
 /// one the module still holds.
 #[tokio::test(flavor = "multi_thread")]
 async fn bringing_a_layer_being_forgotten_waits_and_finds_it_gone() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (local, memory, shared) = alone(&directory);
     let layer = listed_here(&local, &memory, "m.wakes");
@@ -295,6 +301,7 @@ async fn bringing_a_layer_being_forgotten_waits_and_finds_it_gone() {
 /// too: a hibernation or a stop that follows says so only then.
 #[tokio::test(flavor = "multi_thread")]
 async fn giving_up_a_machine_returns_once_its_layers_are_given_up() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (local, memory, shared) = alone(&directory);
     let under = listed_here(&local, &memory, "m.under");
@@ -346,6 +353,7 @@ async fn giving_up_a_machine_returns_once_its_layers_are_given_up() {
 /// no forget of them begins.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_coming_machines_layer_being_forgotten_is_lacking_and_brought_again() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (local, memory, shared) = alone(&directory);
     let layer = listed_here(&local, &memory, "m.coming");
@@ -395,6 +403,7 @@ async fn a_coming_machines_layer_being_forgotten_is_lacking_and_brought_again() 
 /// brought, is refused, and goes through once the receive has let go.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_layer_a_coming_machine_needs_is_not_forgotten_while_its_regions_are_made() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (local, memory, shared) = alone(&directory);
     let needed = listed_here(&local, &memory, "m.needed");
@@ -495,6 +504,7 @@ async fn a_layer_a_coming_machine_needs_is_not_forgotten_while_its_regions_are_m
 /// answered at the end.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_give_up_pass_goes_on_past_a_layer_it_cannot_forget() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (local, memory, shared) = alone(&directory);
     let layers = ["m.first", "m.second", "m.third"].map(|name| listed_here(&local, &memory, name));
@@ -522,6 +532,7 @@ async fn a_give_up_pass_goes_on_past_a_layer_it_cannot_forget() {
 /// here uses are never told gone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_layer_in_use_or_kept_is_never_told_gone() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (local, memory, shared) = alone(&directory);
     let in_use = listed_here(&local, &memory, "m.in-use");
@@ -542,6 +553,7 @@ async fn a_layer_in_use_or_kept_is_never_told_gone() {
 /// give-up pass reports: told gone, no longer being saved.
 #[tokio::test(flavor = "multi_thread")]
 async fn layers_a_merge_replaced_are_forgotten_and_told_gone() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (local, memory, shared) = alone(&directory);
     let replaced = listed_here(&local, &memory, "m.merged-away");
@@ -565,6 +577,7 @@ async fn layers_a_merge_replaced_are_forgotten_and_told_gone() {
 /// listed here: the pass told it gone as it forgot it, before it came back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_layer_brought_back_while_the_pass_forgets_another_stays_listed_here() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (local, memory, shared) = alone(&directory);
     let first = listed_here(&local, &memory, "m.first");
@@ -610,6 +623,7 @@ async fn a_layer_brought_back_while_the_pass_forgets_another_stays_listed_here()
 /// it), or that a task here uses, is never told gone.
 #[tokio::test(flavor = "multi_thread")]
 async fn layers_a_merge_replaced_that_are_in_use_or_kept_are_never_told_gone() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (local, memory, shared) = alone(&directory);
     let in_use = listed_here(&local, &memory, "m.merged-in-use");

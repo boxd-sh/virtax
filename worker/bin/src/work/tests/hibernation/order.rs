@@ -62,6 +62,7 @@ fn memory_whole(reported: &cluster::reported::Reported) -> Option<&str> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hibernation_s_memory_is_named_before_it_is_whole_and_whole_and_kept_before_it_is_hibernated()
  {
+    crate::probe_log();
     use cluster::reported::Reported as R;
     let staged = Staged::up(27).await;
     staged.machine("mch-order", SMALL).await;
@@ -126,6 +127,7 @@ async fn a_hibernation_s_memory_is_named_before_it_is_whole_and_whole_and_kept_b
 #[tokio::test(flavor = "multi_thread")]
 async fn a_layer_saved_for_a_hibernation_called_off_stays_named_by_the_machine_and_is_never_given_back_under_it()
  {
+    crate::probe_log();
     use cluster::reported::Reported as R;
     let staged = Staged::up(28).await;
     staged.machine("mch-saved-off", SMALL).await;

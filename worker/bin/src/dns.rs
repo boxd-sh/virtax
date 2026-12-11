@@ -739,6 +739,7 @@ mod tests {
 
     #[tokio::test]
     async fn another_name_is_asked_upstream_and_its_answer_passed_back_as_it_is() {
+    crate::probe_log();
         let (upstream, serving) = fake_upstream().await;
         let closed = closed_port().await;
         let question = question("example.com.", RecordType::A);
@@ -755,6 +756,7 @@ mod tests {
 
     #[tokio::test]
     async fn when_no_name_server_answers_the_machine_hears_of_a_failure() {
+    crate::probe_log();
         let closed = closed_port().await;
         let reply = forward(
             &question("example.com.", RecordType::A),
@@ -770,6 +772,7 @@ mod tests {
 
     #[tokio::test]
     async fn over_tcp_another_name_is_asked_upstream_over_tcp() {
+    crate::probe_log();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = listener.local_addr().unwrap();
         let serving = tokio::spawn(async move {
@@ -792,6 +795,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_machine_asking_over_udp_hears_our_names_and_the_world_s() {
+    crate::probe_log();
         let (upstream, serving) = fake_upstream().await;
         let directory = Directory::new(&cluster::State {
             machines: vec![

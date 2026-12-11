@@ -202,6 +202,7 @@ impl Drop for Alone {
 /// it to lie on: the host module holds nothing of the machine afterwards.
 #[tokio::test]
 async fn a_region_let_go_gives_up_the_layers_it_lay_on() {
+    crate::probe_log();
     let alone = Alone::start();
     let id = MachineId::from("mch_a");
     let under = alone.brought("mch_a.18ed0001");
@@ -218,6 +219,7 @@ async fn a_region_let_go_gives_up_the_layers_it_lay_on() {
 /// it, it is removed with the layer it lay on.
 #[tokio::test]
 async fn a_left_over_region_removed_gives_up_the_layers_it_lay_on() {
+    crate::probe_log();
     let alone = Alone::start();
     let id = MachineId::from("mch_b");
     let under = alone.brought("mch_b.18ed0001");
@@ -242,6 +244,7 @@ async fn a_left_over_region_removed_gives_up_the_layers_it_lay_on() {
 /// given up when it is forgotten, though no region was made over them.
 #[tokio::test]
 async fn an_expected_machine_forgotten_gives_up_the_layers_brought_for_it() {
+    crate::probe_log();
     let alone = Alone::start();
     let id = MachineId::from("mch_c");
     let brought = alone.brought("mch_c.18ed0001");
@@ -276,6 +279,7 @@ async fn an_expected_machine_forgotten_gives_up_the_layers_brought_for_it() {
 #[tokio::test]
 async fn layers_kept_for_a_machine_placed_here_go_with_its_own_region_when_it_has_run_and_stopped()
 {
+    crate::probe_log();
     let alone = Alone::start();
     let id = MachineId::from("mch_d");
     alone.place(&id, Some("worker-0"), Phase::Running);
@@ -330,6 +334,7 @@ async fn layers_kept_for_a_machine_placed_here_go_with_its_own_region_when_it_ha
 /// it stops, and once it is gone: nothing is kept, nothing held.
 #[tokio::test]
 async fn layers_kept_for_a_machine_go_once_it_is_placed_elsewhere_stops_or_is_gone() {
+    crate::probe_log();
     for change in ["placed elsewhere", "stopped", "gone"] {
         let alone = Alone::start();
         let id = MachineId::from("mch_e");
@@ -357,6 +362,7 @@ async fn layers_kept_for_a_machine_go_once_it_is_placed_elsewhere_stops_or_is_go
 /// guess: the layer is kept, and given up once it follows again.
 #[tokio::test]
 async fn nothing_is_given_up_while_the_worker_does_not_follow_the_cluster() {
+    crate::probe_log();
     let alone = Alone::start();
     let id = MachineId::from("mch_f");
     let under = alone.brought("mch_f.18ed0001");
@@ -383,6 +389,7 @@ async fn nothing_is_given_up_while_the_worker_does_not_follow_the_cluster() {
 /// the first sweep: nothing is left in the host module.
 #[tokio::test]
 async fn at_a_start_what_was_kept_or_left_over_for_machines_gone_is_given_up() {
+    crate::probe_log();
     let alone = Alone::start();
     let kept_for = MachineId::from("mch_g");
     alone.place(&kept_for, Some("worker-0"), Phase::Running);
@@ -426,6 +433,7 @@ async fn at_a_start_what_was_kept_or_left_over_for_machines_gone_is_given_up() {
 /// left in the host module or kept.
 #[tokio::test]
 async fn a_machine_kept_for_that_runs_here_and_stops_leaves_nothing_held() {
+    crate::probe_log();
     let alone = Alone::start();
     let id = MachineId::from("mch_i");
     alone.place(&id, Some("worker-0"), Phase::Running);
@@ -464,6 +472,7 @@ async fn a_machine_kept_for_that_runs_here_and_stops_leaves_nothing_held() {
 /// periodic pass that gives up what nothing here uses.
 #[tokio::test]
 async fn a_kept_layer_the_pool_has_whole_outlives_the_periodic_pass() {
+    crate::probe_log();
     let alone = Alone::start();
     let id = MachineId::from("mch_j");
     alone.place(&id, Some("worker-0"), Phase::Running);
@@ -497,6 +506,7 @@ async fn a_kept_layer_the_pool_has_whole_outlives_the_periodic_pass() {
 /// one never gives up what is kept for the other.
 #[tokio::test]
 async fn what_is_kept_for_one_machine_is_not_given_up_with_anothers() {
+    crate::probe_log();
     let alone = Alone::start();
     let (first, second) = (MachineId::from("mch_k"), MachineId::from("mch_l"));
     let shared = alone.brought("mch_k.18ed0001");
@@ -522,6 +532,7 @@ async fn what_is_kept_for_one_machine_is_not_given_up_with_anothers() {
 /// and gives it up with them.
 #[tokio::test]
 async fn a_region_s_own_layer_left_behind_is_kept_and_given_up_with_the_rest() {
+    crate::probe_log();
     let alone = Alone::start();
     let id = MachineId::from("mch_m");
     alone.place(&id, Some("worker-0"), Phase::Running);
@@ -548,6 +559,7 @@ async fn a_region_s_own_layer_left_behind_is_kept_and_given_up_with_the_rest() {
 /// tried again only once a region went, and goes then.
 #[tokio::test]
 async fn a_refused_forget_keeps_its_layer_named_until_it_goes() {
+    crate::probe_log();
     let alone = Alone::start();
     let id = MachineId::from("mch_n");
     alone.place(&id, Some("worker-0"), Phase::Running);
@@ -588,6 +600,7 @@ async fn a_refused_forget_keeps_its_layer_named_until_it_goes() {
 /// one entry for what is kept for it, however many attempts were let go.
 #[tokio::test]
 async fn the_reason_is_said_anew_and_a_machine_has_one_kept_entry() {
+    crate::probe_log();
     let alone = Alone::start();
     let id = MachineId::from("mch_o");
     let (one, two) = (
@@ -620,6 +633,7 @@ async fn the_reason_is_said_anew_and_a_machine_has_one_kept_entry() {
 /// still gives up the layers it lay on.
 #[tokio::test]
 async fn a_left_over_region_found_gone_gives_up_what_it_lay_on() {
+    crate::probe_log();
     let alone = Alone::start();
     let id = MachineId::from("mch_p");
     let under = alone.brought("mch_p.18ed0001");
@@ -635,6 +649,7 @@ async fn a_left_over_region_found_gone_gives_up_what_it_lay_on() {
 /// names them: another write of the file meanwhile never leaves them out.
 #[tokio::test]
 async fn regions_being_removed_stay_in_the_file_meanwhile() {
+    crate::probe_log();
     let alone = Alone::start();
     let (id, other) = (MachineId::from("mch_q"), MachineId::from("mch_r"));
     let under = alone.brought("mch_q.18ed0001");
@@ -684,6 +699,7 @@ fn listed_whole(alone: &Alone, layer: &MemoryLayerName) {
 /// it named, and leaves them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pass_while_an_expected_machine_is_let_go_of_leaves_what_was_brought_for_it() {
+    crate::probe_log();
     let alone = Alone::start();
     let id = MachineId::from("mch_s");
     alone.place(&id, Some("worker-0"), Phase::Running);
@@ -732,6 +748,7 @@ async fn a_pass_while_an_expected_machine_is_let_go_of_leaves_what_was_brought_f
 /// still held and named, or gone and not named: never named and gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_name_added_during_a_slow_forget_never_outlives_the_layer() {
+    crate::probe_log();
     let alone = Alone::start();
     let (going, other) = (MachineId::from("mch_t"), MachineId::from("mch_u"));
     let layer = alone.brought("mch_t.18ed0001");
@@ -761,6 +778,7 @@ async fn a_name_added_during_a_slow_forget_never_outlives_the_layer() {
 /// once the region is gone from the module: no forget takes them meanwhile.
 #[tokio::test]
 async fn a_left_over_region_s_entry_holds_its_layers_until_it_is_swept() {
+    crate::probe_log();
     let alone = Alone::start();
     let id = MachineId::from("mch_v");
     let under = alone.brought("mch_v.18ed0001");
@@ -781,6 +799,7 @@ async fn a_left_over_region_s_entry_holds_its_layers_until_it_is_swept() {
 /// left over is removed, and when layers brought for a machine are given up.
 #[tokio::test]
 async fn refused_forgets_after_a_removal_or_of_brought_layers_stay_named() {
+    crate::probe_log();
     let refused = Some("their forget was refused or failed, and is tried again".to_owned());
     let alone = Alone::start();
     let id = MachineId::from("mch_w");
@@ -820,6 +839,7 @@ async fn refused_forgets_after_a_removal_or_of_brought_layers_stay_named() {
 /// machine, and a timer on the runtime.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nothing_waits_for_a_slow_forget() {
+    crate::probe_log();
     let alone = Alone::start();
     let (going, other) = (MachineId::from("mch_y"), MachineId::from("mch_z"));
     let layer = alone.brought("mch_y.18ed0001");
@@ -859,6 +879,7 @@ async fn nothing_waits_for_a_slow_forget() {
 /// region goes, for a failure that passes on a retry.
 #[tokio::test]
 async fn a_refused_forget_is_tried_again_after_a_while() {
+    crate::probe_log();
     let alone = Alone::start();
     let id = MachineId::from("mch_aa");
     let layer = alone.brought("mch_aa.18ed0001");
@@ -887,6 +908,7 @@ async fn a_refused_forget_is_tried_again_after_a_while() {
 /// in the file already.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_layers_under_a_region_let_go_are_named_while_it_is_removed() {
+    crate::probe_log();
     let alone = Alone::start();
     let id = MachineId::from("mch_ab");
     alone.place(&id, Some("worker-0"), Phase::Running);
@@ -910,6 +932,7 @@ async fn the_layers_under_a_region_let_go_are_named_while_it_is_removed() {
 /// The pass leaves out the layers the file names: it never tries them.
 #[tokio::test]
 async fn the_pass_leaves_out_what_the_file_names() {
+    crate::probe_log();
     let alone = Alone::start();
     let id = MachineId::from("mch_ac");
     let layer = alone.brought("mch_ac.18ed0001");
@@ -942,6 +965,7 @@ fn a_layer_two_forgets_race_on_stays_marked_until_the_last_ends() {
 /// named: what add_kept counts as gone runs from before its read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_layer_forgotten_while_its_holding_is_read_is_not_named() {
+    crate::probe_log();
     let alone = Alone::start();
     let (going, other) = (MachineId::from("mch_ae"), MachineId::from("mch_af"));
     let layer = alone.brought("mch_ae.18ed0001");

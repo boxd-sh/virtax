@@ -487,6 +487,7 @@ fn grants_of_the_worker(agreed: &[(Instant, cluster::Change)]) -> Vec<(Instant, 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_set_of_grants_whose_answer_is_lost_while_the_leader_is_alive_and_unheard_is_split()
  {
+    crate::probe_log();
     let bench = Bench::up(40, 3).await;
     bench.held_by_another(128).await;
     let leader = bench.leader().expect("a control node leads");
@@ -516,6 +517,7 @@ async fn a_refused_set_of_grants_whose_answer_is_lost_while_the_leader_is_alive_
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_set_of_grants_whose_answer_is_lost_with_its_leader_is_split_through_the_new_one()
 {
+    crate::probe_log();
     let bench = Bench::up(52, 3).await;
     bench.held_by_another(128).await;
     let gone = bench
@@ -636,11 +638,13 @@ async fn answered_by_a_control_node_started_again(first: u8, refused: bool) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_set_answered_as_repeated_is_judged_refused_once_the_view_has_it_and_split() {
+    crate::probe_log();
     answered_by_a_control_node_started_again(64, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agreed_set_answered_as_repeated_is_judged_agreed_once_the_view_has_it() {
+    crate::probe_log();
     answered_by_a_control_node_started_again(76, false).await;
 }
 
@@ -685,6 +689,7 @@ fn reports(agreed: &[(Instant, cluster::Change)]) -> Vec<(Instant, String, (u64,
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_s_reports_reach_the_new_leader_in_order_and_once_when_the_leader_goes_silent() {
+    crate::probe_log();
     let bench = Bench::up(88, 3).await;
     let mut queued = BTreeMap::new();
     let mut silenced = None;

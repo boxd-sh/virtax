@@ -126,21 +126,25 @@ async fn a_start_overtaken_by_a_stop_at(step: Step) {
 
 #[tokio::test]
 async fn a_start_overtaken_by_a_stop_while_it_gets_a_spare_vmm_leaves_no_vmm() {
+    crate::probe_log();
     a_start_overtaken_by_a_stop_at(Step::Holding).await;
 }
 
 #[tokio::test]
 async fn a_start_overtaken_by_a_stop_while_the_vmm_takes_the_machine_leaves_no_vmm() {
+    crate::probe_log();
     a_start_overtaken_by_a_stop_at(Step::Take).await;
 }
 
 #[tokio::test]
 async fn a_start_overtaken_by_a_stop_while_the_vmm_starts_the_machine_leaves_no_vmm() {
+    crate::probe_log();
     a_start_overtaken_by_a_stop_at(Step::Start).await;
 }
 
 #[tokio::test]
 async fn a_stop_after_the_start_finds_the_vmm_the_start_handed_on_and_leaves_none() {
+    crate::probe_log();
     let bench = Bench::new().await;
     eventually("a spare vmm is stocked", || bench.processes.count() == 1).await;
     in_use_while_held(&bench, "m");

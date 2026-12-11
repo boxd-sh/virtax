@@ -64,6 +64,7 @@ async fn granted(writer: &crate::real::Real) -> (PoolVolumeName, u64) {
 /// both are found; a place it names is not.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_held_place_the_storage_server_does_not_name_is_found_and_one_it_names_is_not() {
+    crate::probe_log();
     let (pool, writer) = up(11).await;
     let named = granted(&writer).await;
     let never_had = granted(&writer).await;
@@ -87,6 +88,7 @@ async fn a_held_place_the_storage_server_does_not_name_is_found_and_one_it_names
 /// given back twice.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_place_whose_give_back_is_on_its_way_is_not_found_again() {
+    crate::probe_log();
     let (pool, writer) = up(12).await;
     let named = granted(&writer).await;
     let unnamed = granted(&writer).await;
@@ -120,6 +122,7 @@ async fn a_place_whose_give_back_is_on_its_way_is_not_found_again() {
 /// state still holds it while the give-back is on its way.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_place_left_unsure_is_found_and_once_given_back_never_given() {
+    crate::probe_log();
     let (pool, writer) = up(13).await;
     writer.leave_the_next_grant_unsure();
     writer
@@ -162,6 +165,7 @@ async fn a_place_left_unsure_is_found_and_once_given_back_never_given() {
 /// found, though the agreed state holds it and no one names it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_place_whose_grant_is_being_made_is_never_found() {
+    crate::probe_log();
     let (pool, writer) = up(14).await;
     let held = Arc::new(tokio::sync::Notify::new());
     writer.hold_answers(Some(Arc::clone(&held)));

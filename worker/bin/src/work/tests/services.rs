@@ -533,6 +533,7 @@ impl Trial {
 #[tokio::test]
 async fn a_machine_gets_its_guest_services_files_when_it_starts_and_gains_the_ones_it_is_given_later()
  {
+    crate::probe_log();
     let trial = Trial::new(Vec::new());
     let parts = trial.directory.path().join("services");
     let echo = service_part(&parts, "echo");
@@ -571,6 +572,7 @@ async fn a_machine_gets_its_guest_services_files_when_it_starts_and_gains_the_on
 
 #[tokio::test]
 async fn guest_services_are_told_before_a_capture_and_after_a_start_from_a_point_or_a_wake() {
+    crate::probe_log();
     let trial = Trial::new(vec![Stretch {
         on: "pool".into(),
         from: 0,
@@ -648,6 +650,7 @@ async fn guest_services_are_told_before_a_capture_and_after_a_start_from_a_point
 
 #[tokio::test]
 async fn a_running_machine_whose_init_is_another_version_gains_this_workers_library_and_uses_it() {
+    crate::probe_log();
     let trial = Trial::new(Vec::new());
     let processes = Arc::new(ServicesProcesses::default());
     want(
@@ -712,6 +715,7 @@ async fn a_running_machine_whose_init_is_another_version_gains_this_workers_libr
 #[tokio::test]
 async fn a_machine_whose_init_is_the_build_befores_is_begun_and_replaced_up_to_this_workers_library()
  {
+    crate::probe_log();
     let trial = Trial::new(Vec::new());
     let processes = Arc::new(ServicesProcesses {
         before: true,

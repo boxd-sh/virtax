@@ -933,3 +933,14 @@ async fn serve<C: cluster::Cluster>(
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+pub(crate) fn probe_log() {
+    if std::env::var_os("VIRTAX_LOG").is_some() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_env("VIRTAX_LOG"))
+            .with_test_writer()
+            .with_thread_names(true)
+            .try_init();
+    }
+}

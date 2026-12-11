@@ -5,6 +5,7 @@ use super::*;
 /// point kept. Nothing is taken or started before the move is agreed.
 #[tokio::test]
 async fn the_state_of_a_machine_handed_over_here_is_brought_before_the_move_is_agreed() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(

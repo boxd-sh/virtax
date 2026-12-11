@@ -117,6 +117,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_follower_sees_where_a_move_stands_then_each_step_to_its_end() {
+    crate::probe_log();
         assert!(follow(&MachineId::from("mch_progress")).is_none());
         told(moving("mch_progress", Step::Preparing));
         told(moving(

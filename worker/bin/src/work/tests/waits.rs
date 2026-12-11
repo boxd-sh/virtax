@@ -50,6 +50,7 @@ impl Cluster for Viewed {
 /// however often the cluster changes meanwhile.
 #[tokio::test]
 async fn a_wait_for_what_the_storage_server_says_makes_no_view_of_the_cluster() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(

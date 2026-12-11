@@ -75,6 +75,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_services_part_is_gained_in_one_order_and_gaining_it_again_changes_nothing() {
+    crate::probe_log();
         let part = tempfile::tempdir().unwrap();
         let socket = tempfile::tempdir().unwrap();
         let at = socket.path().join("vmm.sock");

@@ -370,6 +370,7 @@ mod tests {
     /// one whose landing ends without it running here.
     #[tokio::test]
     async fn a_request_for_a_machine_landing_here_waits_for_it_to_run_here() {
+    crate::probe_log();
         let reached = reached(&[]);
         reached
             .landing
@@ -445,6 +446,7 @@ mod tests {
     #[tokio::test]
     async fn a_machine_that_is_not_here_is_no_such_machine_and_one_here_that_does_not_move_is_not_moving()
      {
+    crate::probe_log();
         let reached = reached(&["progress-still"]);
         let missing = followed(&reached, "progress-elsewhere")
             .await
@@ -459,6 +461,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_follower_hears_where_the_move_stands_then_each_step_and_nothing_after_it_is_done() {
+    crate::probe_log();
         let machine = "progress-done";
         let reached = reached(&[machine]);
         told(moving(machine, Step::Preparing));
@@ -502,6 +505,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_move_called_off_ends_with_its_words_also_for_one_who_asks_after() {
+    crate::probe_log();
         let machine = "progress-failed";
         let reached = reached(&[machine]);
         told(moving(machine, Step::Preparing));
@@ -524,6 +528,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_follower_that_reads_slowly_still_hears_the_end() {
+    crate::probe_log();
         let machine = "progress-slow";
         let reached = reached(&[machine]);
         told(moving(machine, Step::Preparing));
@@ -554,6 +559,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "types into the console of a machine a vmm runs already, through reach"]
     async fn types_into_a_running_machine_through_reach() {
+    crate::probe_log();
         let orders = std::env::var("VIRTAX_TRY_ORDERS").expect("VIRTAX_TRY_ORDERS");
         let machine = std::env::var("VIRTAX_TRY_MACHINE").expect("VIRTAX_TRY_MACHINE");
         let sockets = Sockets::default();

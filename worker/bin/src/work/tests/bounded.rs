@@ -4,6 +4,7 @@ use super::*;
 #[tokio::test]
 async fn a_hand_over_the_other_worker_does_not_take_in_time_is_called_off_and_the_machine_runs_on_here()
  {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -199,6 +200,7 @@ async fn a_hand_over_the_other_worker_does_not_take_in_time_is_called_off_and_th
 
 #[tokio::test]
 async fn a_hand_over_taken_up_after_the_move_was_forgotten_takes_nothing() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -348,6 +350,7 @@ async fn a_hand_over_taken_up_after_the_move_was_forgotten_takes_nothing() {
 
 #[tokio::test]
 async fn a_hand_over_taken_up_before_the_move_is_forgotten_leaves_nothing_once_it_is() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -497,6 +500,7 @@ async fn a_hand_over_taken_up_before_the_move_is_forgotten_leaves_nothing_once_i
 #[tokio::test]
 async fn a_move_that_asks_for_a_shorter_stillness_is_called_off_beyond_it_and_not_at_the_configured_bound()
  {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(

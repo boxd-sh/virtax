@@ -22,6 +22,7 @@ fn held_for(agreed: &cluster::State, on: &str, at: u64, layer: &str) -> bool {
 /// layer, gives it, and never takes it back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_grant_the_cluster_made_while_its_answer_was_lost_is_given_and_never_taken_back() {
+    crate::probe_log();
     let pool = Pool::up(3).await;
     pool.until(
         "worker-1, started with nothing, is handed a piece",
@@ -60,6 +61,7 @@ async fn a_grant_the_cluster_made_while_its_answer_was_lost_is_given_and_never_t
 /// cluster never learns the place picked for it; once agreed, it does.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ask_while_a_grant_waits_for_the_cluster_never_learns_its_place() {
+    crate::probe_log();
     let pool = Pool::up(3).await;
     pool.until(
         "worker-1, started with nothing, is handed a piece",

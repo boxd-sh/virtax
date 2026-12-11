@@ -86,6 +86,7 @@ fn without_bytes(local: &Local, point: &PointId) {
 
 #[tokio::test]
 async fn a_hibernation_carried_on_keeps_the_state_taken_again_from_the_vmm_never_an_empty_one() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-again", "10.64.0.3").await;
     want(&bench.local, phase_of("m-again", Phase::Running)).await;
@@ -114,6 +115,7 @@ async fn a_hibernation_carried_on_keeps_the_state_taken_again_from_the_vmm_never
 
 #[tokio::test]
 async fn a_hibernation_whose_state_cannot_be_taken_again_is_called_off_and_the_machine_runs() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-off", "10.64.0.3").await;
     want(&bench.local, phase_of("m-off", Phase::Running)).await;
@@ -165,6 +167,7 @@ async fn a_hibernation_whose_state_cannot_be_taken_again_is_called_off_and_the_m
 
 #[tokio::test]
 async fn a_machine_is_not_given_up_before_its_kept_state_reads_back_as_the_bytes_saved() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-back", "10.64.0.3").await;
     want(&bench.local, phase_of("m-back", Phase::Running)).await;
@@ -286,6 +289,7 @@ impl Cluster for Slowly {
 
 #[tokio::test]
 async fn a_points_state_is_ordered_kept_only_once_the_cluster_has_agreed_on_the_point() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -390,6 +394,7 @@ async fn a_points_state_is_ordered_kept_only_once_the_cluster_has_agreed_on_the_
 #[tokio::test]
 async fn a_start_the_vmm_refuses_is_tried_again_after_a_while_and_left_after_a_few_tries_until_the_wish_changes()
  {
+    crate::probe_log();
     use std::sync::atomic::Ordering;
     let bench = Bench::new().await;
     let starts = bench.processes.starts.clone();
@@ -427,6 +432,7 @@ async fn a_start_the_vmm_refuses_is_tried_again_after_a_while_and_left_after_a_f
 
 #[tokio::test]
 async fn a_stop_is_acted_on_at_once_while_a_hibernation_waits_for_its_memory() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-stop", "10.64.0.3").await;
     want(&bench.local, phase_of("m-stop", Phase::Running)).await;
@@ -471,6 +477,7 @@ async fn a_stop_is_acted_on_at_once_while_a_hibernation_waits_for_its_memory() {
 
 #[tokio::test]
 async fn a_vmm_that_said_its_machine_stopped_is_given_a_short_while_to_exit() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-ended", "10.64.0.3").await;
     want(&bench.local, phase_of("m-ended", Phase::Running)).await;
@@ -495,6 +502,7 @@ async fn a_vmm_that_said_its_machine_stopped_is_given_a_short_while_to_exit() {
 
 #[tokio::test]
 async fn a_keep_the_storage_server_does_not_answer_is_ordered_again_after_a_silence() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-silent", "10.64.0.3").await;
     want(&bench.local, phase_of("m-silent", Phase::Running)).await;
@@ -519,6 +527,7 @@ async fn a_keep_the_storage_server_does_not_answer_is_ordered_again_after_a_sile
 #[tokio::test]
 async fn work_on_orders_the_storage_server_never_answers_fails_with_the_reason_after_a_few_silences()
  {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-mute", "10.64.0.3").await;
     want(&bench.local, phase_of("m-mute", Phase::Running)).await;
@@ -546,6 +555,7 @@ async fn work_on_orders_the_storage_server_never_answers_fails_with_the_reason_a
 
 #[tokio::test]
 async fn a_machine_says_why_it_waits_in_words_without_the_forms_a_program_holds_things_in() {
+    crate::probe_log();
     use std::sync::atomic::Ordering;
     let bench = Bench::new().await;
     bench
@@ -596,6 +606,7 @@ async fn a_machine_says_why_it_waits_in_words_without_the_forms_a_program_holds_
 #[tokio::test]
 async fn a_called_off_hibernation_reports_the_machine_running_so_its_point_goes_and_a_later_hibernation_works()
  {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-again-off", "10.64.0.3").await;
     want(&bench.local, phase_of("m-again-off", Phase::Running)).await;
@@ -650,6 +661,7 @@ async fn a_called_off_hibernation_reports_the_machine_running_so_its_point_goes_
 
 #[tokio::test]
 async fn a_save_the_storage_server_is_slow_on_is_never_ordered_twice() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-slow-save", "10.64.0.3").await;
     want(&bench.local, phase_of("m-slow-save", Phase::Running)).await;
@@ -676,6 +688,7 @@ async fn a_save_the_storage_server_is_slow_on_is_never_ordered_twice() {
 
 #[tokio::test]
 async fn a_hibernation_whose_first_wait_fails_after_its_state_was_kept_completes_with_that_state() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-kept-first", "10.64.0.3").await;
     want(&bench.local, phase_of("m-kept-first", Phase::Running)).await;
@@ -716,6 +729,7 @@ async fn a_hibernation_whose_first_wait_fails_after_its_state_was_kept_completes
 
 #[tokio::test]
 async fn a_machine_that_starts_paused_is_told_to_begin_only_once_it_is_resumed() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-paused", "10.64.0.3").await;
     want(&bench.local, phase_of("m-paused", Phase::Running)).await;
@@ -824,6 +838,7 @@ fn lone_machine(state: &mut State, id: &str, point: Option<&str>) {
 
 #[tokio::test]
 async fn a_machine_wanted_hibernated_with_no_vmm_here_is_hibernated_when_its_hibernation_is_kept() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench
         .local
@@ -835,6 +850,7 @@ async fn a_machine_wanted_hibernated_with_no_vmm_here_is_hibernated_when_its_hib
 
 #[tokio::test]
 async fn a_machine_wanted_hibernated_with_no_vmm_and_no_hibernation_says_its_memory_is_lost() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench
         .local
@@ -896,6 +912,7 @@ fn the_same_begin_encoded_in_another_order_is_the_same_thing_asked() {
 
 #[tokio::test]
 async fn a_wake_waits_for_its_memory_and_state_to_be_in_the_pool_as_this_worker_sees_it() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-lag", "10.64.0.3").await;
     want(&bench.local, phase_of("m-lag", Phase::Running)).await;
@@ -955,6 +972,7 @@ async fn a_wake_waits_for_its_memory_and_state_to_be_in_the_pool_as_this_worker_
 
 #[tokio::test]
 async fn a_move_called_off_before_it_paused_the_machine_does_not_ask_its_vmm_to_resume_it() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-stays", "10.64.0.3").await;
     want(&bench.local, phase_of("m-stays", Phase::Running)).await;
@@ -1014,6 +1032,7 @@ fn a_freeze_refused_for_want_of_layers_is_said_in_words_and_any_other_names_the_
 
 #[tokio::test]
 async fn a_machine_with_almost_as_many_layers_as_a_region_may_have_moves_with_no_rounds() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-deep", "10.64.0.3").await;
     want(&bench.local, phase_of("m-deep", Phase::Running)).await;
@@ -1061,6 +1080,7 @@ async fn a_machine_with_almost_as_many_layers_as_a_region_may_have_moves_with_no
 
 #[tokio::test]
 async fn a_machine_whose_memory_was_made_short_moves_with_its_merged_layer() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-merged", "10.64.0.3").await;
     want(&bench.local, phase_of("m-merged", Phase::Running)).await;
@@ -1134,6 +1154,7 @@ async fn a_machine_whose_memory_was_made_short_moves_with_its_merged_layer() {
 
 #[tokio::test]
 async fn a_machine_stopped_before_it_ever_ran_lets_go_of_its_worker() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench
         .local
@@ -1161,6 +1182,7 @@ async fn a_machine_stopped_before_it_ever_ran_lets_go_of_its_worker() {
 
 #[tokio::test]
 async fn a_machine_waiting_for_its_point_is_let_go_at_once_when_its_start_is_called_off() {
+    crate::probe_log();
     let bench = Bench::new().await;
     let id = MachineId::from("m-orphan");
     bench
@@ -1208,6 +1230,7 @@ async fn a_machine_waiting_for_its_point_is_let_go_at_once_when_its_start_is_cal
 
 #[tokio::test]
 async fn a_hibernation_whose_memory_is_slow_to_be_saved_says_how_far_the_save_is() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-slow", "10.64.0.3").await;
     want(&bench.local, phase_of("m-slow", Phase::Running)).await;
@@ -1270,6 +1293,7 @@ async fn moved_away(bench: &Bench, machine: &str) -> String {
 #[tokio::test]
 async fn a_move_whose_state_does_not_reach_the_pool_while_the_machine_may_be_held_still_says_the_pool_is_too_slow()
  {
+    crate::probe_log();
     let bench = Bench::with_silences(patient()).await;
     bench.create("m-held", "10.64.0.3").await;
     want(&bench.local, phase_of("m-held", Phase::Running)).await;
@@ -1297,6 +1321,7 @@ async fn a_move_whose_state_does_not_reach_the_pool_while_the_machine_may_be_hel
 
 #[tokio::test]
 async fn a_move_that_would_hold_the_machine_still_too_long_says_where_the_time_went() {
+    crate::probe_log();
     let bench = Bench::with_silences(patient()).await;
     bench.create("m-long", "10.64.0.3").await;
     want(&bench.local, phase_of("m-long", Phase::Running)).await;
@@ -1338,6 +1363,7 @@ async fn a_move_that_would_hold_the_machine_still_too_long_says_where_the_time_w
 
 #[tokio::test]
 async fn a_volume_not_open_here_has_no_freeze_ordered_here_when_it_gets_a_new_live_layer() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-cold", "10.64.0.3").await;
     want(&bench.local, phase_of("m-cold", Phase::Running)).await;

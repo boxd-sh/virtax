@@ -21,6 +21,7 @@ fn chunk(at: u64, data: Vec<u8>, zeros: u64) -> crate::proto::PageChunk {
 #[tokio::test]
 async fn a_coming_machines_pages_are_written_into_its_regions_here_and_let_go_if_it_does_not_come()
 {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -214,6 +215,7 @@ async fn a_coming_machines_pages_are_written_into_its_regions_here_and_let_go_if
 #[tokio::test]
 async fn the_pages_sent_straight_stand_in_place_of_the_layer_they_were_sent_from_and_it_is_not_brought()
  {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(

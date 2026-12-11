@@ -185,6 +185,7 @@ mod tests {
 
     #[tokio::test]
     async fn work_links_to_the_change_that_triggered_it_once() {
+    crate::probe_log();
         let agreed = virtax_cluster::agreed::Sender::new();
         let heard = agreed.subscribe();
         let triggers = Triggers::new(heard);
@@ -208,6 +209,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_change_newer_than_the_state_acted_on_waits_for_its_work() {
+    crate::probe_log();
         let agreed = virtax_cluster::agreed::Sender::new();
         let heard = agreed.subscribe();
         let triggers = Triggers::new(heard);
@@ -219,6 +221,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_change_heard_just_after_its_state_still_triggers() {
+    crate::probe_log();
         let agreed = virtax_cluster::agreed::Sender::new();
         let heard = agreed.subscribe();
         let triggers = std::sync::Arc::new(Triggers::new(heard));
@@ -233,6 +236,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_what_concerns_this_worker_is_kept() {
+    crate::probe_log();
         let agreed = virtax_cluster::agreed::Sender::new();
         let heard = agreed.subscribe();
         let triggers = Triggers::new(heard);
@@ -245,6 +249,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_untraced_change_replaces_an_earlier_traced_one() {
+    crate::probe_log();
         let agreed = virtax_cluster::agreed::Sender::new();
         let heard = agreed.subscribe();
         let triggers = Triggers::new(heard);

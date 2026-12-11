@@ -363,6 +363,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_begin_that_fails_and_then_hangs_is_tried_again_until_init_answers() {
+    crate::probe_log();
         let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counting = Arc::clone(&asked);
         let ask = move || {
@@ -395,6 +396,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_machine_whose_init_never_begins_says_why_it_waits_and_stops_saying_once_it_has() {
+    crate::probe_log();
         let id = MachineId::from("mch_silent");
         let answering = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let answers = Arc::clone(&answering);

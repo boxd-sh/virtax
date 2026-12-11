@@ -4138,6 +4138,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_worker_s_usage_reaches_the_control_node_with_its_name_and_key() {
+    crate::probe_log();
         let [_, b, c, _] = virtax_program::testing::loopback().octets();
         let at = std::net::Ipv4Addr::new(127, b, c, 201);
         let configuration: virtax_cluster::Configuration = toml::from_str(&format!(

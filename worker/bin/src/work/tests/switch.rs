@@ -23,6 +23,7 @@ fn built() -> vmm::AsBuilt {
 /// move's last step ends the vmm here, though the stop has begun.
 #[tokio::test]
 async fn a_stop_during_a_moves_last_step_waits_for_it_and_the_move_ends_its_vmm_here() {
+    crate::probe_log();
     let Handed { state, phases, .. } = hand_over_named("prepared-stopped", Some(built())).await;
     assert!(
         phases.is_empty(),
@@ -40,6 +41,7 @@ async fn a_stop_during_a_moves_last_step_waits_for_it_and_the_move_ends_its_vmm_
 /// here in its vmm for the next worker to find.
 #[tokio::test]
 async fn a_move_called_off_while_the_stop_waits_leaves_the_machine_running_here() {
+    crate::probe_log();
     let Handed { state, phases, .. } =
         hand_over_ending("prepared-stopped-refused", Some(built()), "worker-0").await;
     assert_eq!(
@@ -59,6 +61,7 @@ async fn a_move_called_off_while_the_stop_waits_leaves_the_machine_running_here(
 /// layer the one it had.
 #[tokio::test]
 async fn a_move_to_a_worker_with_a_vmm_built_ahead_switches_as_one_change_with_no_point() {
+    crate::probe_log();
     let Handed {
         comings,
         here,
@@ -125,6 +128,7 @@ async fn a_move_to_a_worker_with_a_vmm_built_ahead_switches_as_one_change_with_n
 /// times sent again, and goes on to its switch.
 #[tokio::test]
 async fn a_round_that_stalls_once_is_sent_again_and_the_move_switches() {
+    crate::probe_log();
     let Handed { state, .. } = hand_over_named("prepared-stalls-once", Some(built())).await;
     assert_eq!(
         state.machines[&MachineId::from("prepared-stalls-once")].on,
@@ -148,6 +152,7 @@ async fn a_round_that_stalls_once_is_sent_again_and_the_move_switches() {
 /// many times as a move may, and switches on the last of them.
 #[tokio::test]
 async fn a_round_that_stalls_twice_goes_on_fresh_connections_each_time_and_the_move_switches() {
+    crate::probe_log();
     let Handed { state, .. } = hand_over_named("prepared-stalls-twice", Some(built())).await;
     assert_eq!(
         state.machines[&MachineId::from("prepared-stalls-twice")].on,
@@ -178,6 +183,7 @@ async fn a_round_that_stalls_twice_goes_on_fresh_connections_each_time_and_the_m
 #[tokio::test]
 async fn a_machine_the_other_worker_does_not_run_after_its_switch_is_kept_held_still_until_it_runs()
 {
+    crate::probe_log();
     let Handed { state, kept, .. } = hand_over_named("prepared-never-runs", Some(built())).await;
     assert_eq!(
         state.machines[&MachineId::from("prepared-never-runs")].on,
@@ -204,6 +210,7 @@ async fn a_machine_the_other_worker_does_not_run_after_its_switch_is_kept_held_s
 /// attempt, and runs there; nothing is given up here before it does.
 #[tokio::test]
 async fn a_machine_the_other_worker_lost_after_its_switch_is_sent_again_and_runs_there() {
+    crate::probe_log();
     let Handed {
         state,
         expected,
@@ -252,6 +259,7 @@ async fn a_machine_the_other_worker_lost_after_its_switch_is_sent_again_and_runs
 /// copy, keeps that copy: its only memory is not given up in the gap.
 #[tokio::test]
 async fn a_machine_wanted_hibernated_before_its_copy_is_looked_at_keeps_it() {
+    crate::probe_log();
     let Handed { kept, .. } =
         hand_over_named("prepared-never-runs-early-hibernated", Some(built())).await;
     let kept = kept.expect("the bench looked at what worker-0 kept");
@@ -269,6 +277,7 @@ async fn a_machine_wanted_hibernated_before_its_copy_is_looked_at_keeps_it() {
 /// whole, never lost.
 #[tokio::test]
 async fn a_machine_sent_again_and_refused_each_time_stays_held_whole() {
+    crate::probe_log();
     let Handed { kept, .. } =
         hand_over_named("prepared-never-runs-forgot-always", Some(built())).await;
     let kept = kept.expect("the bench looked at what worker-0 kept");
@@ -289,6 +298,7 @@ async fn a_machine_sent_again_and_refused_each_time_stays_held_whole() {
 /// meanwhile: nothing is given up until that worker runs it.
 #[tokio::test]
 async fn a_kept_copy_wanted_hibernated_meanwhile_is_not_given_up() {
+    crate::probe_log();
     let Handed { kept, .. } =
         hand_over_named("prepared-never-runs-hibernated", Some(built())).await;
     let kept = kept.expect("the bench looked at what worker-0 kept");
@@ -306,6 +316,7 @@ async fn a_kept_copy_wanted_hibernated_meanwhile_is_not_given_up() {
 /// refused, and the machine runs on here alone.
 #[tokio::test]
 async fn a_late_copy_of_a_refused_switch_is_refused_and_the_machine_runs_on_here_alone() {
+    crate::probe_log();
     let Handed { state, phases, .. } =
         hand_over_ending("prepared-copy-late", Some(built()), "worker-0").await;
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -345,6 +356,7 @@ async fn a_late_copy_of_a_refused_switch_is_refused_and_the_machine_runs_on_here
 #[tokio::test]
 async fn a_switch_control_does_not_answer_for_a_while_holds_the_machine_as_long_and_ends_as_decided()
  {
+    crate::probe_log();
     let Handed {
         state, took, here, ..
     } = hand_over_named("prepared-control-gone", Some(built())).await;
@@ -372,6 +384,7 @@ async fn a_switch_control_does_not_answer_for_a_while_holds_the_machine_as_long_
 /// through a point.
 #[tokio::test]
 async fn a_move_to_a_worker_without_a_vmm_built_ahead_switches_through_a_point() {
+    crate::probe_log();
     let Handed { here, state, .. } = hand_over_named("m", Some(built())).await;
     let here = here.lock().unwrap();
     assert!(here.released.is_empty(), "no disk is let go as it is");
@@ -390,6 +403,7 @@ async fn a_move_to_a_worker_without_a_vmm_built_ahead_switches_through_a_point()
 /// nothing of it is the other worker's.
 #[tokio::test]
 async fn a_switch_whose_disk_is_not_let_go_is_called_off_and_the_machine_runs_on_here() {
+    crate::probe_log();
     let Handed {
         here,
         state,
@@ -425,6 +439,7 @@ async fn a_switch_whose_disk_is_not_let_go_is_called_off_and_the_machine_runs_on
 /// as long as it may be, and the machine runs on here.
 #[tokio::test]
 async fn a_switch_whose_storage_server_does_not_know_release_is_called_off_at_once() {
+    crate::probe_log();
     let started = std::time::Instant::now();
     let Handed { state, phases, .. } =
         hand_over_ending("prepared-unknown", Some(built()), "worker-0").await;
@@ -444,6 +459,7 @@ async fn a_switch_whose_storage_server_does_not_know_release_is_called_off_at_on
 /// back as it was let go, and the machine runs on here.
 #[tokio::test]
 async fn a_refused_switch_takes_its_disk_back_and_the_machine_runs_on_here() {
+    crate::probe_log();
     let Handed {
         here,
         state,
@@ -471,6 +487,7 @@ async fn a_refused_switch_takes_its_disk_back_and_the_machine_runs_on_here() {
 /// machine running, until it says so.
 #[tokio::test]
 async fn a_vmm_built_ahead_late_is_waited_for_and_the_move_still_switches_with_no_point() {
+    crate::probe_log();
     let Handed { here, state, .. } = hand_over_named("late-prepared-m", Some(built())).await;
     let here = here.lock().unwrap();
     assert_eq!(
@@ -526,6 +543,7 @@ fn disk_orders(here: &Here, machine: &str) -> Vec<&'static str> {
 /// given up once the switch is agreed, never taken back.
 #[tokio::test]
 async fn a_moving_machines_disk_is_followed_from_round_0_and_handed_over_where_it_was_let_go() {
+    crate::probe_log();
     let name = "prepared-told";
     let Handed { here, state, .. } = hand_over_named(name, Some(built())).await;
     let pushed = pushed_of(name);
@@ -571,6 +589,7 @@ async fn a_moving_machines_disk_is_followed_from_round_0_and_handed_over_where_i
 /// machine runs on here.
 #[tokio::test]
 async fn a_switch_whose_disk_is_not_read_where_it_was_let_go_is_called_off_and_takes_it_back() {
+    crate::probe_log();
     let name = "prepared-unhanded";
     let Handed {
         here,
@@ -600,6 +619,7 @@ async fn a_switch_whose_disk_is_not_read_where_it_was_let_go_is_called_off_and_t
 /// time, takes the disk back and the machine runs on here.
 #[tokio::test]
 async fn a_switch_never_proposed_takes_its_disk_back_and_the_machine_runs_on_here() {
+    crate::probe_log();
     let name = "prepared-unproposed";
     let Handed {
         here,
@@ -622,6 +642,7 @@ async fn a_switch_never_proposed_takes_its_disk_back_and_the_machine_runs_on_her
 /// never write its live layer.
 #[tokio::test]
 async fn a_switch_agreed_unheard_and_refused_when_proposed_again_gives_its_disk_up() {
+    crate::probe_log();
     let name = "prepared-reproposed";
     let Handed { here, state, .. } = hand_over_named(name, Some(built())).await;
     disk_orders_come_to(&here, name, &["give up"]).await;
@@ -636,6 +657,7 @@ async fn a_switch_agreed_unheard_and_refused_when_proposed_again_gives_its_disk_
 /// left let go while the machine runs on here.
 #[tokio::test]
 async fn a_disk_let_go_after_its_switch_was_called_off_is_taken_back() {
+    crate::probe_log();
     let name = "prepared-late";
     let Handed {
         here,
@@ -662,6 +684,7 @@ async fn a_disk_let_go_after_its_switch_was_called_off_is_taken_back() {
 /// switch is called off before the change and the machine runs on here.
 #[tokio::test]
 async fn a_switch_whose_disk_still_takes_requests_is_called_off_before_the_change() {
+    crate::probe_log();
     let name = "prepared-serving";
     let Handed {
         here,
@@ -688,6 +711,7 @@ async fn a_switch_whose_disk_still_takes_requests_is_called_off_before_the_chang
 /// go: the machine runs on here.
 #[tokio::test]
 async fn a_switch_whose_block_is_lost_is_called_off_before_any_disk_is_let_go() {
+    crate::probe_log();
     let name = "prepared-lost";
     let Handed { here, state, .. } = hand_over_ending(name, Some(built()), "worker-0").await;
     let here = here.lock().unwrap();
@@ -709,6 +733,7 @@ async fn a_switch_whose_block_is_lost_is_called_off_before_any_disk_is_let_go() 
 /// here.
 #[tokio::test]
 async fn a_round_whose_ask_for_what_was_written_fails_calls_the_move_off() {
+    crate::probe_log();
     let Handed {
         state,
         phases,
@@ -741,6 +766,7 @@ async fn a_round_whose_ask_for_what_was_written_fails_calls_the_move_off() {
 /// all through the move, and its last on one call, as before.
 #[tokio::test]
 async fn a_worker_older_than_runs_is_sent_one_run_a_chunk() {
+    crate::probe_log();
     let name = "older-m";
     let Handed { state, .. } = hand_over_named(name, Some(built())).await;
     assert_eq!(
@@ -778,6 +804,7 @@ async fn a_worker_older_than_runs_is_sent_one_run_a_chunk() {
 /// nor once it is called off.
 #[tokio::test]
 async fn a_move_keeps_no_client_of_the_other_worker_once_it_is_over() {
+    crate::probe_log();
     for (name, ends_on) in [
         ("prepared-kept", "worker-1"),
         ("prepared-refused-kept", "worker-0"),
@@ -799,6 +826,7 @@ async fn a_move_keeps_no_client_of_the_other_worker_once_it_is_over() {
 /// no point.
 #[tokio::test]
 async fn a_move_with_a_connection_for_each_call_switches_with_no_point() {
+    crate::probe_log();
     let name = "prepared-each";
     let Handed { here, state, .. } = hand_over_named(name, Some(built())).await;
     assert_eq!(
@@ -818,6 +846,7 @@ async fn a_move_with_a_connection_for_each_call_switches_with_no_point() {
 /// paused is refused.
 #[tokio::test]
 async fn a_machine_the_cluster_does_not_have_running_yet_is_reported_before_it_moves() {
+    crate::probe_log();
     let Handed { here, state, .. } = hand_over_named("prepared-lagging", Some(built())).await;
     assert_eq!(
         state.machines[&MachineId::from("prepared-lagging")].on,
@@ -837,6 +866,7 @@ async fn a_machine_the_cluster_does_not_have_running_yet_is_reported_before_it_m
 /// between are not lost.
 #[tokio::test]
 async fn a_moves_connections_go_ahead_of_its_hold_and_are_caught_up_after_it_runs() {
+    crate::probe_log();
     hand_over_named("prepared-carried", Some(built())).await;
     assert_eq!(
         super::carried::of("prepared-carried"),
@@ -851,6 +881,7 @@ async fn a_moves_connections_go_ahead_of_its_hold_and_are_caught_up_after_it_run
 #[tokio::test]
 async fn a_move_with_a_disk_not_open_here_in_the_view_is_called_off_without_the_machine_held_still()
 {
+    crate::probe_log();
     let name = "prepared-not-open";
     let Handed {
         here,
@@ -894,6 +925,7 @@ fn held_for_live(state: &State, name: &str) -> Vec<(String, u64)> {
 /// finds held only the places it names.
 #[tokio::test]
 async fn a_place_the_storage_server_does_not_name_at_a_release_is_given_back_before_the_switch() {
+    crate::probe_log();
     let name = "prepared-places-one-unnamed";
     let Handed { state, .. } = hand_over_named(name, Some(built())).await;
     assert_eq!(
@@ -912,6 +944,7 @@ async fn a_place_the_storage_server_does_not_name_at_a_release_is_given_back_bef
 /// given back.
 #[tokio::test]
 async fn a_place_the_storage_server_names_at_a_release_is_never_given_back() {
+    crate::probe_log();
     let name = "prepared-places-all-named";
     let Handed { state, .. } = hand_over_named(name, Some(built())).await;
     assert_eq!(

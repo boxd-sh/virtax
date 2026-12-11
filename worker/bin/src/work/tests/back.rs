@@ -35,6 +35,7 @@ fn asked_back(name: &str) -> usize {
 /// have passed, takes its disks and packets back and lets it run on here.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_the_other_worker_does_not_run_is_asked_back_and_runs_on_here() {
+    crate::probe_log();
     let name = "prepared-never-runs-back";
     let handed = hand_over_ending(name, Some(built()), "worker-0").await;
     assert_eq!(
@@ -64,6 +65,7 @@ async fn a_machine_the_other_worker_does_not_run_is_asked_back_and_runs_on_here(
 /// from the copy this worker holds, not let run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_wanted_hibernated_when_brought_back_is_hibernated_here_from_its_copy() {
+    crate::probe_log();
     let name = "prepared-never-runs-back-sleeps";
     let handed = hand_over_ending(name, Some(built()), "worker-0").await;
     assert_eq!(asked_back(name), 1);
@@ -99,6 +101,7 @@ async fn a_machine_wanted_hibernated_when_brought_back_is_hibernated_here_from_i
 /// gives them up with its copy.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_the_cluster_does_not_bring_back_because_the_other_runs_it_is_given_up_here() {
+    crate::probe_log();
     let name = "prepared-never-runs-said-not-but-runs";
     let handed = hand_over_ending(name, Some(built()), "worker-1").await;
     assert!(asked_back(name) >= 1, "asked back, and refused");
@@ -129,6 +132,7 @@ async fn a_machine_the_cluster_does_not_bring_back_because_the_other_runs_it_is_
 /// here.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_brought_back_while_it_is_sent_again_is_sent_no_more_and_runs_on_here() {
+    crate::probe_log();
     let name = "prepared-again-lost-each-time-back-mid";
     let handed = hand_over_ending(name, Some(built()), "worker-0").await;
     let sent = LASTS
@@ -155,6 +159,7 @@ async fn a_machine_brought_back_while_it_is_sent_again_is_sent_no_more_and_runs_
 /// build before, until the other worker runs it.
 #[tokio::test(flavor = "multi_thread")]
 async fn under_the_first_rules_a_machine_is_never_asked_back_and_is_held_until_it_runs_there() {
+    crate::probe_log();
     let name = "prepared-never-runs-back-rules-one";
     let handed = hand_over_ending(name, Some(built()), "worker-1").await;
     assert_eq!(asked_back(name), 0, "not asked back");
@@ -178,6 +183,7 @@ async fn under_the_first_rules_a_machine_is_never_asked_back_and_is_held_until_i
 /// back as they were let go, never opened again from the pool.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_back_that_could_not_be_settled_is_tried_again_and_brings_the_machine_back() {
+    crate::probe_log();
     let name = "prepared-never-runs-back-tells-late";
     let handed = hand_over_ending(name, Some(built()), "worker-0").await;
     let asked = RUNS_ASKED
@@ -210,6 +216,7 @@ async fn a_back_that_could_not_be_settled_is_tried_again_and_brings_the_machine_
 /// so nothing was asked, and sending again stays as the build before had it.
 #[tokio::test(flavor = "multi_thread")]
 async fn under_the_first_rules_a_refusal_then_a_loss_is_still_sent_again() {
+    crate::probe_log();
     let name = "prepared-xr-refused-then-lost-rules-one";
     let _handed = hand_over_ending(name, Some(built()), "worker-1").await;
     let sent = LASTS
@@ -227,6 +234,7 @@ async fn under_the_first_rules_a_refusal_then_a_loss_is_still_sent_again() {
 /// each time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_held_under_the_first_rules_is_asked_back_once_the_second_are_agreed() {
+    crate::probe_log();
     let name = "prepared-never-runs-back-rules-one-raise";
     let handed = hand_over_ending(name, Some(built()), "worker-0").await;
     assert_eq!(asked_back(name), 1, "asked back after the raise");
@@ -237,6 +245,7 @@ async fn a_machine_held_under_the_first_rules_is_asked_back_once_the_second_are_
 /// is not asked whether it runs the machine, and nothing is proposed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_held_source_does_not_ask_a_machine_back() {
+    crate::probe_log();
     let name = "prepared-held-at-switch-never-runs-back";
     let _handed = hand_over_ending(name, Some(built()), "worker-1").await;
     assert_eq!(asked_back(name), 0, "nothing is proposed");
@@ -252,6 +261,7 @@ async fn a_held_source_does_not_ask_a_machine_back() {
 /// brought back, and runs on here from its own copy, never lost.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_whose_sending_again_fails_each_time_is_brought_back_and_runs_on_here() {
+    crate::probe_log();
     let name = "prepared-never-runs-forgot-always-back";
     let handed = hand_over_ending(name, Some(built()), "worker-0").await;
     assert_eq!(asked_back(name), 1, "asked back once");

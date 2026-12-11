@@ -90,6 +90,7 @@ fn refuse_freeing(processes: &FakeProcesses, refuses: bool) {
 
 #[tokio::test]
 async fn a_slowed_machine_runs_freely_again_on_the_way_out() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (worker, processes, socket) = served(directory.path()).await;
     let id = MachineId::from("slowed-out");
@@ -109,6 +110,7 @@ async fn a_slowed_machine_runs_freely_again_on_the_way_out() {
 #[tokio::test]
 async fn a_vmm_that_does_not_let_the_machine_run_freely_leaves_it_marked_and_saying_so_until_its_next_look_succeeds()
  {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (worker, processes, socket) = served(directory.path()).await;
     let id = MachineId::from("slowed-refused");
@@ -141,6 +143,7 @@ async fn a_vmm_that_does_not_let_the_machine_run_freely_leaves_it_marked_and_say
 
 #[tokio::test]
 async fn work_that_ends_with_its_machine_slowed_leaves_it_to_the_next_look() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (worker, processes, socket) = served(directory.path()).await;
     let id = MachineId::from("slowed-cut");
@@ -159,6 +162,7 @@ async fn work_that_ends_with_its_machine_slowed_leaves_it_to_the_next_look() {
 
 #[tokio::test]
 async fn a_worker_counts_on_the_rest_of_its_switches_after_it_starts_again() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     {
         let (worker, _, _) = served(directory.path()).await;
@@ -206,6 +210,7 @@ async fn a_worker_counts_on_the_rest_of_its_switches_after_it_starts_again() {
 
 #[tokio::test]
 async fn a_worker_keeps_its_last_healthy_round_rates_into_each_worker() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (worker, _, _) = served(directory.path()).await;
     let (one, other) = (NodeName::from("worker-1"), NodeName::from("worker-2"));
@@ -243,6 +248,7 @@ async fn found(worker: &Worker<Local, FakeProcesses>, socket: &Path) -> Option<R
 
 #[tokio::test]
 async fn a_machine_found_again_whose_vmm_does_not_let_it_run_freely_is_marked() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (worker, processes, socket) = served(directory.path()).await;
     refuse_freeing(&processes, true);
@@ -266,6 +272,7 @@ async fn a_machine_found_again_whose_vmm_does_not_let_it_run_freely_is_marked() 
 
 #[tokio::test]
 async fn a_machine_given_up_while_marked_takes_its_mark_and_reason_with_it() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (worker, processes, socket) = served(directory.path()).await;
     let id = MachineId::from("slowed-given-up");

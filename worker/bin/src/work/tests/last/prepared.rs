@@ -88,6 +88,7 @@ impl Coming {
 #[tokio::test]
 async fn a_machine_whose_vmm_was_built_ahead_is_restored_into_it_from_its_last_on_being_told_to_run()
  {
+    crate::probe_log();
     let mut coming = coming_built(Some(built())).await;
     coming.sent().await;
     prepared(&coming.processes).await;
@@ -124,6 +125,7 @@ async fn a_machine_whose_vmm_was_built_ahead_is_restored_into_it_from_its_last_o
 /// A machine that was paused where it ran is restored paused.
 #[tokio::test]
 async fn a_paused_machine_whose_vmm_was_built_ahead_is_restored_paused() {
+    crate::probe_log();
     let mut coming = coming_built(Some(built())).await;
     coming.sent().await;
     prepared(&coming.processes).await;
@@ -144,6 +146,7 @@ async fn a_paused_machine_whose_vmm_was_built_ahead_is_restored_paused() {
 /// started at its carry-on, as before.
 #[tokio::test]
 async fn a_machine_whose_vmm_cannot_be_built_ahead_is_taken_and_started_from_its_last() {
+    crate::probe_log();
     let processes_old = |coming: &Coming| {
         coming
             .processes
@@ -172,6 +175,7 @@ async fn a_machine_whose_vmm_cannot_be_built_ahead_is_taken_and_started_from_its
 /// Not told how the machine is built, nothing is built ahead.
 #[tokio::test]
 async fn a_machine_expected_without_how_it_is_built_is_not_built_ahead() {
+    crate::probe_log();
     let mut coming = coming().await;
     coming.sent().await;
     coming.agreed(Phase::Running);
@@ -190,6 +194,7 @@ async fn a_machine_expected_without_how_it_is_built_is_not_built_ahead() {
 /// state, on the memory that was sent.
 #[tokio::test]
 async fn a_machine_whose_state_does_not_fit_the_vmm_built_ahead_is_taken_and_started_by_another() {
+    crate::probe_log();
     let mut coming = coming_built(Some(built())).await;
     coming
         .processes
@@ -223,6 +228,7 @@ async fn a_machine_whose_state_does_not_fit_the_vmm_built_ahead_is_taken_and_sta
 /// go of the region made for its pages.
 #[tokio::test]
 async fn a_move_called_off_after_its_vmm_was_built_ahead_ends_that_vmm() {
+    crate::probe_log();
     let mut coming = coming_built(Some(built())).await;
     coming.sent().await;
     prepared(&coming.processes).await;
@@ -268,6 +274,7 @@ impl Coming {
 #[tokio::test]
 async fn a_machine_switched_here_with_no_point_is_restored_from_its_last_and_its_run_waits_for_it()
 {
+    crate::probe_log();
     let mut coming = coming_built(Some(built())).await;
     coming.sent().await;
     prepared(&coming.processes).await;
@@ -292,6 +299,7 @@ async fn a_machine_switched_here_with_no_point_is_restored_from_its_last_and_its
 /// opened from where it was let go: taken over, not warmed.
 #[tokio::test]
 async fn a_switched_machine_s_disk_handed_over_is_taken_over_and_not_warmed() {
+    crate::probe_log();
     let mut coming = coming_built(Some(built())).await;
     coming.sent().await;
     prepared(&coming.processes).await;
@@ -347,6 +355,7 @@ async fn a_switched_machine_s_disk_handed_over_is_taken_over_and_not_warmed() {
 /// of its memory comes.
 #[tokio::test]
 async fn a_machine_expected_here_has_its_disk_followed_at_once() {
+    crate::probe_log();
     let coming = coming_built(Some(built())).await;
     let followed = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -372,6 +381,7 @@ async fn a_machine_expected_here_has_its_disk_followed_at_once() {
 /// whole from the pool rather than from where it was followed.
 #[tokio::test]
 async fn a_disk_not_read_up_to_where_it_was_let_go_is_refused_and_warmed_whole_at_the_run() {
+    crate::probe_log();
     let mut coming = coming_built(Some(built())).await;
     coming.sent().await;
     prepared(&coming.processes).await;
@@ -416,6 +426,7 @@ async fn a_disk_not_read_up_to_where_it_was_let_go_is_refused_and_warmed_whole_a
 /// storage server here reads them before this worker's view has the grants.
 #[tokio::test]
 async fn a_disk_let_go_is_read_on_with_the_places_its_writer_named() {
+    crate::probe_log();
     let mut coming = coming_built(Some(built())).await;
     coming.sent().await;
     prepared(&coming.processes).await;
@@ -464,6 +475,7 @@ async fn a_disk_let_go_is_read_on_with_the_places_its_writer_named() {
 /// worker it came from takes the same live layer back.
 #[tokio::test]
 async fn a_disk_taken_over_for_a_start_that_failed_is_given_up_and_never_dropped() {
+    crate::probe_log();
     let mut coming = coming_built(Some(built())).await;
     coming
         .processes
@@ -578,6 +590,7 @@ async fn a_disk_taken_over_for_a_start_that_failed_is_given_up_and_never_dropped
 /// and it is given up as it was taken.
 #[tokio::test]
 async fn a_disk_taken_over_for_a_start_that_failed_stays_as_it_was_taken_until_a_late_back() {
+    crate::probe_log();
     let mut coming = coming_built(Some(built())).await;
     coming
         .processes
@@ -711,6 +724,7 @@ async fn a_disk_taken_over_for_a_start_that_failed_stays_as_it_was_taken_until_a
 /// arriving here, it is dropped.
 #[tokio::test]
 async fn a_disk_of_a_machine_kept_as_arriving_is_given_up_whatever_the_storage_server_last_said() {
+    crate::probe_log();
     let mut coming = coming_built(Some(built())).await;
     coming
         .local
@@ -755,6 +769,7 @@ async fn a_disk_of_a_machine_kept_as_arriving_is_given_up_whatever_the_storage_s
 /// by a Drop that could open it here and freeze it.
 #[tokio::test]
 async fn a_disk_of_a_machine_stopped_while_arriving_is_given_up_never_dropped() {
+    crate::probe_log();
     let mut coming = coming_built(Some(built())).await;
     coming
         .local
@@ -810,6 +825,7 @@ async fn a_disk_of_a_machine_stopped_while_arriving_is_given_up_never_dropped() 
 /// never a GiveUp that server would refuse at every pass.
 #[tokio::test]
 async fn beside_a_storage_server_of_the_build_before_a_disk_is_let_go_by_a_drop() {
+    crate::probe_log();
     let mut coming = coming_built(Some(built())).await;
     coming
         .local
@@ -875,6 +891,7 @@ async fn beside_a_storage_server_of_the_build_before_a_disk_is_let_go_by_a_drop(
 #[tokio::test]
 async fn a_disk_of_a_machine_that_never_ran_here_waits_for_the_storage_servers_word_on_a_new_link()
 {
+    crate::probe_log();
     let mut coming = coming_built(Some(built())).await;
     coming
         .local
@@ -935,6 +952,7 @@ async fn a_disk_of_a_machine_that_never_ran_here_waits_for_the_storage_servers_w
 /// is resumed, and then it is given up, never dropped.
 #[tokio::test]
 async fn a_disk_of_a_machine_stopped_while_arriving_waits_for_the_links_word_then_is_given_up() {
+    crate::probe_log();
     let mut coming = coming_built(Some(built())).await;
     coming
         .local
@@ -1006,6 +1024,7 @@ async fn a_disk_of_a_machine_stopped_while_arriving_waits_for_the_links_word_the
 /// server again, and once it says it holds, the disk is given up.
 #[tokio::test]
 async fn a_disk_of_a_machine_stopped_while_arriving_is_held_back_while_the_link_says_nothing() {
+    crate::probe_log();
     let mut coming = coming_built(Some(built())).await;
     coming
         .local
@@ -1067,6 +1086,7 @@ async fn a_disk_of_a_machine_stopped_while_arriving_is_held_back_while_the_link_
 /// once, as before, without waiting for that word.
 #[tokio::test]
 async fn a_disk_of_a_machine_that_ran_here_is_dropped_at_once_after_a_new_link() {
+    crate::probe_log();
     let mut coming = coming_built(Some(built())).await;
     coming
         .local

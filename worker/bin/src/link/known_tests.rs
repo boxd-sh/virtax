@@ -34,6 +34,7 @@ fn told(told: wire::told::Told) -> wire::talk_answer::Said {
 /// what the state does not show is reported, for the cluster to apply.
 #[tokio::test]
 async fn what_the_cluster_shows_already_is_not_reported_again_when_it_is_told_again() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let heard = Arc::new(Hearing::default());
     let cluster = Local::open(

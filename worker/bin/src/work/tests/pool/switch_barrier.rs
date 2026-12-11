@@ -18,6 +18,7 @@ fn switch_of_nothing() -> crate::state::Switch {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_switch_waits_for_every_report_before_it_and_is_not_proposed_when_they_are_not_decided_in_time()
  {
+    crate::probe_log();
     let pool = Pool::up(5).await;
     pool.until(
         "worker-1, started with nothing, is handed a piece",

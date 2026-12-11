@@ -318,6 +318,7 @@ async fn the_gates_restart(found: Found) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_destination_started_again_after_the_last_with_the_switch_agreed_never_stops_the_machine()
 {
+    crate::probe_log();
     the_gates_restart(Found {
         agreed_first: true,
         disk_held: false,
@@ -328,6 +329,7 @@ async fn a_destination_started_again_after_the_last_with_the_switch_agreed_never
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_destination_started_again_after_the_last_before_the_switch_never_stops_the_machine() {
+    crate::probe_log();
     the_gates_restart(Found {
         agreed_first: false,
         disk_held: false,
@@ -341,6 +343,7 @@ async fn a_destination_started_again_after_the_last_before_the_switch_never_stop
 /// them: the arm an upgrade can still meet.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_on_its_way_here_let_go_at_a_start_again_never_has_its_disks_dropped() {
+    crate::probe_log();
     the_gates_restart(Found {
         agreed_first: false,
         disk_held: true,
@@ -354,6 +357,7 @@ async fn a_machine_on_its_way_here_let_go_at_a_start_again_never_has_its_disks_d
 /// never let go here.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_vmm_built_ahead_that_does_not_say_so_never_stops_the_machine() {
+    crate::probe_log();
     the_gates_restart(Found {
         agreed_first: true,
         disk_held: false,
@@ -365,6 +369,7 @@ async fn a_vmm_built_ahead_that_does_not_say_so_never_stops_the_machine() {
 /// The same, let go before the switch is agreed, its held disk named.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_vmm_built_ahead_that_does_not_say_so_let_go_before_the_switch_never_drops_its_disks() {
+    crate::probe_log();
     the_gates_restart(Found {
         agreed_first: false,
         disk_held: true,

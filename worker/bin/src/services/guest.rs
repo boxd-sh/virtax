@@ -352,6 +352,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_guest_service_is_kept_as_a_part_of_the_assets_with_what_init_runs() {
+    crate::probe_log();
         let root = tempfile::tempdir().unwrap();
         let fake = Arc::new(Fake::default());
         *fake.digest.lock().unwrap() = "sha256:abc1".to_owned();
@@ -394,6 +395,7 @@ mod tests {
 
     #[tokio::test]
     async fn files_kept_before_are_used_at_once_and_not_fetched_again() {
+    crate::probe_log();
         let root = tempfile::tempdir().unwrap();
         let fake = Arc::new(Fake::default());
         *fake.digest.lock().unwrap() = "sha256:abc1".to_owned();
@@ -415,6 +417,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_service_whose_image_cannot_be_had_is_not_kept() {
+    crate::probe_log();
         let root = tempfile::tempdir().unwrap();
         let fake = Arc::new(Fake::default());
         *fake.failing.lock().unwrap() = true;

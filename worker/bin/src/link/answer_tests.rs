@@ -174,6 +174,7 @@ async fn next(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_order_goes_to_the_storage_server_at_once_while_an_answer_is_slow_to_make() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let at = directory.path().join("storage.sock");
     let (mut arrivals, stop) = serve(&at, 0, Duration::ZERO);
@@ -202,6 +203,7 @@ async fn an_order_goes_to_the_storage_server_at_once_while_an_answer_is_slow_to_
 #[tokio::test(flavor = "multi_thread")]
 async fn orders_go_through_within_milliseconds_while_the_storage_server_asks_two_hundred_times_a_second()
  {
+    crate::probe_log();
     const ASKS: u64 = 400;
     let directory = tempfile::tempdir().unwrap();
     let at = directory.path().join("storage.sock");
@@ -241,6 +243,7 @@ async fn orders_go_through_within_milliseconds_while_the_storage_server_asks_two
 
 #[tokio::test]
 async fn a_layer_whose_only_trace_is_a_grant_of_this_worker_on_its_way_is_answered_with_it() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let layer = MemoryLayerName::from("mch_a.18ed");
     let placed = crate::state::Placed {
@@ -401,6 +404,7 @@ fn volume_asked(volume: &str) -> wire::Asked {
 #[tokio::test]
 async fn a_volume_is_answered_only_once_this_workers_view_has_caught_up_and_then_with_its_segments()
 {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (cluster, catch_up, _hold) = behind(directory.path()).await;
     let live = cluster.local.state().volumes[&VolumeName::from("dsk_a")]
@@ -441,6 +445,7 @@ async fn a_volume_is_answered_only_once_this_workers_view_has_caught_up_and_then
 /// until the worker follows the cluster again.
 #[tokio::test]
 async fn a_held_worker_answers_no_volumes_question_until_it_follows_again() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let (cluster, catch_up, hold) = behind(directory.path()).await;
     catch_up.send(true).unwrap();

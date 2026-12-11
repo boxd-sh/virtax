@@ -19,6 +19,7 @@ fn chunk(at: u64, data: Vec<u8>, zeros: u64) -> crate::proto::PageChunk {
 /// layer and neither layer is brought from the pool.
 #[tokio::test]
 async fn each_regions_pages_stand_in_place_of_its_own_round_0_layer_on_a_machine_of_two_regions() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(

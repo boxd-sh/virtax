@@ -619,6 +619,7 @@ mod tests {
     #[tokio::test]
     async fn the_assets_a_move_shows_are_sent_whole_with_their_holes_and_only_while_it_shows_them()
     {
+    crate::probe_log();
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("seen.assets");
         let mut bytes = vec![0u8; 5 * PIECE / 2];

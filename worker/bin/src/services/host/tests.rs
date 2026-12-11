@@ -134,6 +134,7 @@ impl Drop for Trial {
 
 #[tokio::test]
 async fn a_host_service_starts_with_its_arguments_then_the_workers_and_its_variables() {
+    crate::probe_log();
     let trial = Trial::new();
     trial
         .secrets
@@ -168,6 +169,7 @@ async fn a_host_service_starts_with_its_arguments_then_the_workers_and_its_varia
 
 #[tokio::test]
 async fn a_host_service_whose_secret_does_not_exist_starts_once_it_does() {
+    crate::probe_log();
     let trial = Trial::new();
     let stop = CancellationToken::new();
     trial.hosts().keep(&[trial.service("")], &stop);
@@ -184,6 +186,7 @@ async fn a_host_service_whose_secret_does_not_exist_starts_once_it_does() {
 
 #[tokio::test]
 async fn a_host_service_that_ends_is_started_again() {
+    crate::probe_log();
     let trial = Trial::new();
     trial
         .secrets
@@ -200,6 +203,7 @@ async fn a_host_service_that_ends_is_started_again() {
 
 #[tokio::test]
 async fn a_restarted_worker_finds_its_host_service_running_and_starts_no_other() {
+    crate::probe_log();
     let trial = Trial::new();
     trial
         .secrets
@@ -241,6 +245,7 @@ impl Users for Nobody {
 #[tokio::test]
 #[ignore = "needs root: ./check runs it with sudo"]
 async fn as_root_a_host_service_runs_as_its_own_user_and_in_no_other_group() {
+    crate::probe_log();
     assert_eq!(
         std::os::unix::fs::MetadataExt::uid(&fs::metadata("/proc/self").unwrap()),
         0,
@@ -272,6 +277,7 @@ async fn as_root_a_host_service_runs_as_its_own_user_and_in_no_other_group() {
 
 #[tokio::test]
 async fn a_host_service_whose_address_is_not_on_the_worker_waits_and_is_not_started() {
+    crate::probe_log();
     let trial = Trial::new();
     trial
         .secrets

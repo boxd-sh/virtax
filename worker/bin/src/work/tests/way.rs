@@ -6,6 +6,7 @@ use super::*;
 
 #[tokio::test]
 async fn a_move_under_the_pool_way_skips_the_rounds_and_takes_the_hand_over() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(

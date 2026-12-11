@@ -6,6 +6,7 @@ use crate::state::State;
 
 #[tokio::test]
 async fn a_volume_told_dropped_is_no_longer_frozen_as_this_worker_heard_it() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let heard = Arc::new(Hearing::default());
     let cluster = Local::open(
@@ -49,6 +50,7 @@ async fn a_volume_told_dropped_is_no_longer_frozen_as_this_worker_heard_it() {
 /// before: its last word wins, whichever kind it is.
 #[tokio::test]
 async fn a_warm_that_names_its_live_layer_wins_over_an_older_freeze() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let heard = Arc::new(Hearing::default());
     let cluster = Local::open(
@@ -109,6 +111,7 @@ async fn a_warm_that_names_its_live_layer_wins_over_an_older_freeze() {
 /// again, as it was.
 #[tokio::test]
 async fn a_volume_is_given_up_only_once_the_storage_server_says_so() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let cluster = Arc::new(
         Local::open(
@@ -208,6 +211,7 @@ async fn a_volume_is_given_up_only_once_the_storage_server_says_so() {
 /// the volume to stays known, so a capture after it does not wait.
 #[tokio::test]
 async fn what_the_storage_server_writes_a_volume_to_stays_known_across_a_release_and_a_resume() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let cluster = Arc::new(
         Local::open(

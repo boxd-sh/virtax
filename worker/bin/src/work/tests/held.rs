@@ -27,6 +27,7 @@ fn built() -> vmm::AsBuilt {
 /// starts it again; it says that it waits for its worker.
 #[tokio::test]
 async fn a_held_source_after_an_agreed_switch_never_starts_the_machine_again() {
+    crate::probe_log();
     let name = "prepared-held-at-switch";
     let handed = hand_over_ending(name, Some(built()), "worker-1").await;
     assert_eq!(
@@ -52,6 +53,7 @@ async fn a_held_source_after_an_agreed_switch_never_starts_the_machine_again() {
 /// the call-off.
 #[tokio::test]
 async fn a_machine_held_still_when_its_worker_is_held_runs_again_once_its_call_off_is_agreed() {
+    crate::probe_log();
     let name = "prepared-held-refused-at-switch";
     let handed = hand_over_ending(name, Some(built()), "worker-0").await;
     assert_eq!(
@@ -66,6 +68,7 @@ async fn a_machine_held_still_when_its_worker_is_held_runs_again_once_its_call_o
 /// again.
 #[tokio::test]
 async fn a_held_worker_whose_view_wants_a_machine_it_does_not_have_starts_nothing() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench
         .local

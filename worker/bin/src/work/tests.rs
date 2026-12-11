@@ -2306,6 +2306,7 @@ fn phase_of(machine: &str, phase: Phase) -> Want {
 
 #[tokio::test]
 async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_machines() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -2524,6 +2525,7 @@ async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_mac
 
 #[tokio::test]
 async fn a_restarted_worker_finds_its_machines_and_spare_vmms_again() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -2850,6 +2852,7 @@ fn alpine() -> Image {
 
 #[tokio::test]
 async fn an_image_is_resolved_first_and_made_from_its_digest_once_the_state_says_so() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let cluster = recorded(directory.path());
     let maker = Arc::new(CountingMaker::default());
@@ -2908,6 +2911,7 @@ async fn an_image_is_resolved_first_and_made_from_its_digest_once_the_state_says
 
 #[tokio::test]
 async fn a_disk_that_waits_for_another_to_make_its_layer_is_neither_resolved_nor_made() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let cluster = recorded(directory.path());
     let maker = Arc::new(CountingMaker::default());
@@ -2931,6 +2935,7 @@ async fn a_disk_that_waits_for_another_to_make_its_layer_is_neither_resolved_nor
 
 #[tokio::test]
 async fn a_layer_left_half_made_or_whole_without_a_size_fails_its_disk_and_is_not_made_again() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let cluster = recorded(directory.path());
     let maker = Arc::new(CountingMaker::default());
@@ -2972,6 +2977,7 @@ async fn a_layer_left_half_made_or_whole_without_a_size_fails_its_disk_and_is_no
 
 #[tokio::test]
 async fn an_image_layer_the_pool_cannot_read_is_reported_unreadable_and_others_are_not() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let cluster = recorded(directory.path());
     let maker = Arc::new(CountingMaker {
@@ -3074,6 +3080,7 @@ async fn told_times(begun: &Begun, machine: &str, times: usize) -> Vec<init::Beg
 
 #[tokio::test]
 async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_told_changes() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -3295,6 +3302,7 @@ fn a_machine_booted_by_firmware_is_fitted_with_the_firmware_and_no_assets() {
 
 #[tokio::test]
 async fn an_oci_machine_is_running_only_once_its_init_has_answered_begin() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -3516,6 +3524,7 @@ fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
 
 #[tokio::test]
 async fn a_layer_absent_twice_while_the_cluster_moves_on_is_ordered_forgotten() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let cluster = recorded(directory.path());
     cluster
@@ -3616,6 +3625,7 @@ async fn a_layer_absent_twice_while_the_cluster_moves_on_is_ordered_forgotten() 
 
 #[tokio::test]
 async fn a_machine_moving_away_is_held_put_in_the_pool_handed_over_and_let_go_once_it_runs_there() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -3783,6 +3793,7 @@ async fn a_machine_moving_away_is_held_put_in_the_pool_handed_over_and_let_go_on
 
 #[tokio::test]
 async fn an_oci_machine_is_shut_down_through_init_before_its_vmm_is_stopped() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -3941,6 +3952,7 @@ async fn an_oci_machine_is_shut_down_through_init_before_its_vmm_is_stopped() {
 
 #[tokio::test]
 async fn an_efi_machine_stopped_gently_is_given_the_grace_to_power_itself_off() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -4089,6 +4101,7 @@ async fn an_efi_machine_stopped_gently_is_given_the_grace_to_power_itself_off() 
 
 #[tokio::test]
 async fn a_machine_shutting_down_holds_up_no_other_machine() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -4253,6 +4266,7 @@ async fn a_machine_shutting_down_holds_up_no_other_machine() {
 
 #[tokio::test]
 async fn a_later_stop_without_a_grace_ends_a_machine_init_does_not_shut_down_at_once() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -4399,6 +4413,7 @@ async fn a_later_stop_without_a_grace_ends_a_machine_init_does_not_shut_down_at_
 
 #[tokio::test]
 async fn a_later_stop_with_a_shorter_grace_shortens_the_wait_for_init() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -4545,6 +4560,7 @@ async fn a_later_stop_with_a_shorter_grace_shortens_the_wait_for_init() {
 
 #[tokio::test]
 async fn every_call_of_another_worker_waiting_is_taken_up_before_the_next_pass() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -4616,6 +4632,7 @@ async fn every_call_of_another_worker_waiting_is_taken_up_before_the_next_pass()
 
 #[tokio::test]
 async fn a_moving_machine_s_calls_are_taken_up_while_the_work_loop_is_busy() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -4696,6 +4713,7 @@ async fn a_moving_machine_s_calls_are_taken_up_while_the_work_loop_is_busy() {
 
 #[tokio::test]
 async fn a_moving_machine_s_call_is_refused_once_the_worker_stops() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -4770,6 +4788,7 @@ fn a_moved_machine_s_stillness_ends_where_it_ran_there_not_at_the_answer() {
 
 #[tokio::test]
 async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_move_is_called_off() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -4965,6 +4984,7 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
 
 #[tokio::test]
 async fn a_paused_machine_moves_and_is_let_go_once_it_is_paused_there() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -5141,6 +5161,7 @@ async fn a_paused_machine_moves_and_is_let_go_once_it_is_paused_there() {
 
 #[tokio::test]
 async fn a_machine_wanted_paused_is_started_paused_and_never_runs() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -5247,6 +5268,7 @@ async fn a_machine_wanted_paused_is_started_paused_and_never_runs() {
 
 #[tokio::test]
 async fn a_machine_that_writes_much_is_moved_in_rounds_until_one_leaves_little() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -5415,6 +5437,7 @@ async fn a_machine_that_writes_much_is_moved_in_rounds_until_one_leaves_little()
 
 #[tokio::test]
 async fn a_live_layer_the_state_froze_under_a_running_machine_is_frozen_and_made_whole_here() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -5690,6 +5713,7 @@ impl Bench {
 #[tokio::test]
 async fn a_disk_of_a_machine_running_here_not_open_here_is_put_right_without_touching_the_machine()
 {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("heal-open", "10.64.0.3").await;
     want(&bench.local, phase_of("heal-open", Phase::Running)).await;
@@ -5748,6 +5772,7 @@ async fn a_disk_of_a_machine_running_here_not_open_here_is_put_right_without_tou
 /// waiting reason says which worker has it, and the disk stays as it is.
 #[tokio::test]
 async fn a_disk_another_worker_still_holds_is_not_taken_from_it_and_the_machine_says_so() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("heal-held", "10.64.0.5").await;
     want(&bench.local, phase_of("heal-held", Phase::Running)).await;
@@ -5782,6 +5807,7 @@ async fn a_disk_another_worker_still_holds_is_not_taken_from_it_and_the_machine_
 #[tokio::test]
 async fn a_start_waiting_for_its_disk_holds_up_no_other_machine_and_what_is_wanted_meanwhile_follows()
  {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench
         .here
@@ -5831,6 +5857,7 @@ async fn a_start_waiting_for_its_disk_holds_up_no_other_machine_and_what_is_want
 
 #[tokio::test]
 async fn a_stopped_machine_is_said_stopped_only_once_its_disks_are_let_go() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m", "10.64.0.3").await;
     want(&bench.local, phase_of("m", Phase::Running)).await;
@@ -5865,6 +5892,7 @@ async fn a_stopped_machine_is_said_stopped_only_once_its_disks_are_let_go() {
 
 #[tokio::test]
 async fn a_hibernation_waiting_for_its_memory_to_be_saved_holds_up_no_other_machine() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m", "10.64.0.3").await;
     want(&bench.local, phase_of("m", Phase::Running)).await;
@@ -5892,6 +5920,7 @@ async fn a_hibernation_waiting_for_its_memory_to_be_saved_holds_up_no_other_mach
 
 #[tokio::test]
 async fn a_hibernation_whose_state_is_not_kept_holds_the_machine_and_says_why_until_it_is() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m", "10.64.0.3").await;
     want(&bench.local, phase_of("m", Phase::Running)).await;
@@ -5932,6 +5961,7 @@ async fn a_hibernation_whose_state_is_not_kept_holds_the_machine_and_says_why_un
 
 #[tokio::test]
 async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_whole() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -6020,6 +6050,7 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
 
 #[tokio::test]
 async fn a_machine_that_restarted_itself_is_begun_again() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m", "10.64.0.3").await;
     bench
@@ -6084,6 +6115,7 @@ async fn a_machine_that_restarted_itself_is_begun_again() {
 #[tokio::test]
 async fn a_machine_woken_where_its_assets_come_out_other_is_carried_on_over_its_own_from_the_pool()
 {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m", "10.64.0.3").await;
     want(&bench.local, phase_of("m", Phase::Running)).await;
@@ -6133,6 +6165,7 @@ async fn a_machine_woken_where_its_assets_come_out_other_is_carried_on_over_its_
 /// the machine runs on; once the vmm can say, it is hibernated with them.
 #[tokio::test]
 async fn a_hibernation_whose_assets_cannot_be_said_is_refused_and_the_machine_runs_on() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m", "10.64.0.3").await;
     want(&bench.local, phase_of("m", Phase::Running)).await;
@@ -6186,6 +6219,7 @@ async fn a_hibernation_whose_assets_cannot_be_said_is_refused_and_the_machine_ru
 
 #[tokio::test]
 async fn a_machine_woken_where_its_assets_come_out_the_same_fetches_none() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m", "10.64.0.3").await;
     want(&bench.local, phase_of("m", Phase::Running)).await;
@@ -6213,6 +6247,7 @@ async fn a_machine_woken_where_its_assets_come_out_the_same_fetches_none() {
 
 #[tokio::test]
 async fn a_block_its_vmm_cannot_get_back_is_the_machines_trouble_until_it_has_it_again() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("lost-block", "10.64.0.5").await;
     want(&bench.local, phase_of("lost-block", Phase::Running)).await;
@@ -6257,6 +6292,7 @@ async fn a_block_its_vmm_cannot_get_back_is_the_machines_trouble_until_it_has_it
 #[tokio::test]
 async fn a_machine_carried_on_from_its_point_is_running_once_its_vmm_runs_it_though_init_does_not_answer()
  {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("carried", "10.64.0.7").await;
     bench
@@ -6327,6 +6363,7 @@ fn took_packets(asking: crate::peers::Asking) -> Option<crate::peers::Asking> {
 /// the program started, which a storage server's open waits for.
 #[tokio::test]
 async fn a_worker_reports_what_its_storage_keeps_at_once_as_it_starts() {
+    crate::probe_log();
     let started = Instant::now();
     let bench = Bench::new().await;
     let reported = tokio::time::timeout(Duration::from_secs(5), async {
@@ -6358,6 +6395,7 @@ async fn a_worker_reports_what_its_storage_keeps_at_once_as_it_starts() {
 /// nothing it knows, in one order; the first failure is answered last.
 #[tokio::test]
 async fn layers_of_memory_given_up_unused_are_told_gone_and_ordered_forgotten_in_one_order() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let cluster = recorded(directory.path());
     let listed = ["m.listed-a", "m.listed-b"].map(MemoryLayerName::from);
@@ -6473,6 +6511,7 @@ fn storage_hearing(directory: &std::path::Path) -> (Arc<Mutex<Here>>, PathBuf, C
 /// ordered forgotten, and no empty order is sent.
 #[tokio::test]
 async fn a_give_up_pass_that_forgets_nothing_orders_the_storage_server_nothing() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let cluster = recorded(directory.path());
     let (here, at, stop) = storage_hearing(directory.path());

@@ -31,6 +31,7 @@ impl crate::vmm::Processes for SlowVmms {
 
 #[tokio::test]
 async fn a_worker_answers_another_while_its_spare_vmms_are_still_starting() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(

@@ -1716,6 +1716,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_question_about_a_point_not_known_yet_is_answered_once_it_is() {
+    crate::probe_log();
         let directory = tempfile::tempdir().unwrap();
         let local = Arc::new(
             Local::open(
@@ -1838,6 +1839,7 @@ mod tests {
 
     #[tokio::test]
     async fn what_the_storage_server_tells_is_in_the_cluster_s_state_before_it_is_marked_heard() {
+    crate::probe_log();
         let directory = tempfile::tempdir().unwrap();
         let heard = Arc::new(Hearing::default());
         let cluster = Watching {

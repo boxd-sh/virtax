@@ -8,6 +8,7 @@ use super::*;
 /// own is agreed and applied there, and from then on at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_is_caught_up_once_a_report_of_its_own_is_agreed_and_at_once_after() {
+    crate::probe_log();
     let pool = Pool::up(15).await;
     let writer = Arc::clone(&pool.workers[1]);
     if tokio::time::timeout(Duration::from_millis(300), writer.caught_up())
@@ -50,6 +51,7 @@ fn ask_layer(question: u64, writing: bool) -> wire::Asked {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_started_worker_answers_a_read_at_once_and_a_saves_question_once_a_report_of_its_own_is_agreed()
  {
+    crate::probe_log();
     let pool = Pool::up(16).await;
     let writer = Arc::clone(&pool.workers[1]);
     assert_eq!(

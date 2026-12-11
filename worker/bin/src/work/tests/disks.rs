@@ -16,6 +16,7 @@ fn waits(cluster: &Recorded, disk: &VolumeName) -> Vec<Option<String>> {
 #[tokio::test]
 async fn a_disk_made_from_an_image_says_it_fetches_it_and_that_the_pool_has_no_room_while_it_waits_for_a_segment()
  {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let cluster = recorded(directory.path());
     let maker = Arc::new(CountingMaker {

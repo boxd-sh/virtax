@@ -348,6 +348,7 @@ impl Coming {
 /// is answered without it.
 #[tokio::test]
 async fn a_machine_whose_last_came_runs_before_this_worker_lets_go_of_its_mapping() {
+    crate::probe_log();
     let mut coming = coming().await;
     coming.memory.0.lock().unwrap().unmap_takes = Some(Duration::from_millis(800));
     coming.sent().await;
@@ -374,6 +375,7 @@ async fn a_machine_whose_last_came_runs_before_this_worker_lets_go_of_its_mappin
 /// The last, then the run: the machine runs at once on what was sent.
 #[tokio::test]
 async fn a_machine_whose_last_came_runs_on_being_told_with_the_memory_and_state_sent() {
+    crate::probe_log();
     let mut coming = coming().await;
     coming.sent().await;
     coming.agreed(Phase::Running);
@@ -400,6 +402,7 @@ async fn a_machine_whose_last_came_runs_on_being_told_with_the_memory_and_state_
 /// move agreed.
 #[tokio::test]
 async fn a_machine_whose_last_came_runs_when_the_move_is_seen_agreed_without_being_told() {
+    crate::probe_log();
     let mut coming = coming().await;
     coming.sent().await;
     coming.agreed(Phase::Running);
@@ -411,6 +414,7 @@ async fn a_machine_whose_last_came_runs_when_the_move_is_seen_agreed_without_bei
 /// The last, then the move called off: nothing is left of it here.
 #[tokio::test]
 async fn a_move_called_off_after_its_last_leaves_nothing_here() {
+    crate::probe_log();
     let mut coming = coming().await;
     coming.sent().await;
     coming
@@ -437,6 +441,7 @@ async fn a_move_called_off_after_its_last_leaves_nothing_here() {
 /// A paused machine that moved is paused here, not run, once told.
 #[tokio::test]
 async fn a_paused_machine_whose_last_came_stays_paused_when_it_is_told_to_run() {
+    crate::probe_log();
     let mut coming = coming().await;
     coming.sent().await;
     coming.agreed(Phase::Paused);
@@ -478,6 +483,7 @@ impl Coming {
 /// attempt does not send, is not left here as it was.
 #[tokio::test]
 async fn a_move_expected_again_under_another_attempt_keeps_nothing_of_the_earlier_one() {
+    crate::probe_log();
     let mut coming = coming().await;
     coming.expect_attempt("first").await;
     coming
@@ -511,6 +517,7 @@ async fn a_move_expected_again_under_another_attempt_keeps_nothing_of_the_earlie
 /// newer one as it is; the same attempt expected again makes nothing more.
 #[tokio::test]
 async fn a_called_off_attempt_that_is_no_longer_expected_leaves_the_newer_one() {
+    crate::probe_log();
     let mut coming = coming().await;
     coming.expect_attempt("second").await;
     coming
@@ -545,6 +552,7 @@ async fn a_called_off_attempt_that_is_no_longer_expected_leaves_the_newer_one() 
 #[tokio::test]
 async fn a_machine_whose_last_came_before_this_worker_started_again_is_never_started_from_its_disks()
  {
+    crate::probe_log();
     let mut coming = coming().await;
     coming
         .local
@@ -616,6 +624,7 @@ async fn a_machine_whose_last_came_before_this_worker_started_again_is_never_sta
 /// and the worker it moved from must keep its copy.
 #[tokio::test]
 async fn a_worker_that_started_again_after_a_machines_last_came_never_says_it_runs() {
+    crate::probe_log();
     let mut coming = coming().await;
     coming
         .local
@@ -708,6 +717,7 @@ async fn a_worker_that_started_again_after_a_machines_last_came_never_says_it_ru
 /// refuse a later start here.
 #[tokio::test]
 async fn a_machine_kept_as_arriving_whose_move_was_called_off_is_let_go() {
+    crate::probe_log();
     let mut coming = coming().await;
     coming
         .local
@@ -753,6 +763,7 @@ async fn a_machine_kept_as_arriving_whose_move_was_called_off_is_let_go() {
 /// came the second time.
 #[tokio::test]
 async fn a_worker_that_lost_a_machines_last_runs_it_once_it_is_sent_again() {
+    crate::probe_log();
     let mut coming = coming().await;
     coming
         .local
@@ -923,6 +934,7 @@ async fn a_worker_that_lost_a_machines_last_runs_it_once_it_is_sent_again() {
 /// no tap is left, its regions are gone and it is no longer kept as arriving.
 #[tokio::test]
 async fn a_machine_stopped_before_it_ran_here_leaves_nothing_of_its_coming() {
+    crate::probe_log();
     let mut coming = coming().await;
     coming
         .local
@@ -1099,6 +1111,7 @@ async fn sent_again(
 /// runs here from what was sent, carried on, never booted.
 #[tokio::test]
 async fn a_machine_sent_again_after_its_switch_runs_from_what_was_sent() {
+    crate::probe_log();
     let mut coming = coming().await;
     coming
         .local
@@ -1167,6 +1180,7 @@ async fn a_machine_sent_again_after_its_switch_runs_from_what_was_sent() {
 /// is not run here, and the worker it moved from keeps it.
 #[tokio::test]
 async fn a_machine_whose_sending_again_cannot_be_held_is_never_started_from_its_disks() {
+    crate::probe_log();
     let mut coming = coming().await;
     coming
         .local

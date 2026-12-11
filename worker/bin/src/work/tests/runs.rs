@@ -10,6 +10,7 @@ use crate::work::runs::{self as runs_here, Answer};
 /// with no vmm here is said not to.
 #[tokio::test]
 async fn a_machine_that_ran_here_runs_and_one_with_no_vmm_does_not() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("runs-ran", "10.64.0.3").await;
     want(&bench.local, phase_of("runs-ran", Phase::Running)).await;
@@ -30,6 +31,7 @@ async fn a_machine_that_ran_here_runs_and_one_with_no_vmm_does_not() {
 /// under way.
 #[tokio::test]
 async fn a_machine_said_not_to_run_here_and_brought_back_is_never_started_here() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench
         .here
@@ -84,6 +86,7 @@ async fn a_machine_said_not_to_run_here_and_brought_back_is_never_started_here()
 /// machine stays arriving for as long as the test needs.
 #[tokio::test]
 async fn a_hibernation_of_a_machine_arriving_here_waits_until_it_is_no_longer_arriving() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("runs-sleeps", "10.64.0.3").await;
     want(&bench.local, phase_of("runs-sleeps", Phase::Running)).await;
@@ -142,6 +145,7 @@ async fn a_hibernation_of_a_machine_arriving_here_waits_until_it_is_no_longer_ar
 /// it does not run it, and promises nothing.
 #[tokio::test]
 async fn a_resume_whose_answer_is_lost_is_never_taken_for_a_guest_that_does_not_run() {
+    crate::probe_log();
     let bench = Bench::new().await;
     let id = MachineId::from("runs-resume-reply-lost");
     bench.create("runs-resume-reply-lost", "10.64.0.3").await;
@@ -229,6 +233,7 @@ async fn resumed_without_an_answer(bench: &Bench, name: &str) {
 /// says so: to an asker that keeps it is said not to run, and promised.
 #[tokio::test]
 async fn a_guest_paused_on_its_vmms_word_after_a_lost_resume_is_promised_to_an_asker_that_keeps() {
+    crate::probe_log();
     let bench = Bench::new().await;
     let name = "runs-resume-reply-lost-then-paused";
     resumed_without_an_answer(&bench, name).await;
@@ -245,6 +250,7 @@ async fn a_guest_paused_on_its_vmms_word_after_a_lost_resume_is_promised_to_an_a
 /// since: whether the guest runs is still not known, and nothing is promised.
 #[tokio::test]
 async fn a_guest_whose_pause_answer_is_lost_too_is_still_never_promised() {
+    crate::probe_log();
     let bench = Bench::new().await;
     let name = "runs-resume-reply-lost-pause-reply-lost";
     resumed_without_an_answer(&bench, name).await;

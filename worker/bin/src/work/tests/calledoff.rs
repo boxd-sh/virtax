@@ -236,6 +236,7 @@ impl CalledOff {
 #[tokio::test]
 async fn a_move_called_off_after_its_disks_were_let_go_runs_on_only_once_its_disks_are_warm_again()
 {
+    crate::probe_log();
     let bench = CalledOff::running("warm-again").await;
     bench
         .until("the machine runs", Duration::from_secs(10), |bench| {
@@ -283,6 +284,7 @@ async fn a_move_called_off_after_its_disks_were_let_go_runs_on_only_once_its_dis
 
 #[tokio::test]
 async fn a_called_off_machine_the_vmm_cannot_resume_stays_paused_says_why_and_is_tried_again() {
+    crate::probe_log();
     let bench = CalledOff::running("cannot-resume").await;
     bench
         .until("the machine runs", Duration::from_secs(10), |bench| {
@@ -346,6 +348,7 @@ async fn a_called_off_machine_the_vmm_cannot_resume_stays_paused_says_why_and_is
 
 #[tokio::test]
 async fn a_source_whose_hand_over_is_called_off_reports_nothing_that_says_it_stopped() {
+    crate::probe_log();
     let bench = CalledOff::running("no-stop-off").await;
     bench
         .until("the machine runs", Duration::from_secs(10), |bench| {
@@ -375,6 +378,7 @@ async fn a_source_whose_hand_over_is_called_off_reports_nothing_that_says_it_sto
 #[tokio::test]
 async fn a_round_the_other_worker_never_holds_is_called_off_within_its_bound_and_the_machine_runs_on()
  {
+    crate::probe_log();
     let bench = CalledOff::running("unheld-rounds").await;
     bench
         .until("the machine runs", Duration::from_secs(10), |bench| {

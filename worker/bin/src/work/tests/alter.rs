@@ -193,6 +193,7 @@ async fn running(most: Option<crate::state::Most>) -> Trial {
 
 #[tokio::test]
 async fn blocks_and_nets_come_and_go_while_the_machine_runs_and_init_lets_go_of_a_block_first() {
+    crate::probe_log();
     let trial = running(None).await;
     let (directory, local, here, processes) = (
         trial.directory.path().to_owned(),
@@ -340,6 +341,7 @@ async fn blocks_and_nets_come_and_go_while_the_machine_runs_and_init_lets_go_of_
 
 #[tokio::test]
 async fn a_running_machine_is_resized_up_and_down_within_its_most_once_for_each_size() {
+    crate::probe_log();
     let most = crate::state::Most {
         cpus: 4,
         memory: 256 * MIB,

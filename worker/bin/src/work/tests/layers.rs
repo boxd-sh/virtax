@@ -68,6 +68,7 @@ async fn let_go(bench: &Bench, layers: &[MemoryLayerName]) -> Vec<MemoryLayerNam
 /// had and which the cluster forgets with the region, is given up with it.
 #[tokio::test]
 async fn a_merged_layer_is_given_up_when_its_machine_stops() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-merged-stops", "10.64.0.3").await;
     want(&bench.local, phase_of("m-merged-stops", Phase::Running)).await;
@@ -129,6 +130,7 @@ async fn stopped(bench: &Bench, name: &str) {
 /// first machine stops, and goes once that one stops too.
 #[tokio::test]
 async fn a_layer_another_machines_region_has_stays_until_that_machine_stops() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-shared", "10.64.0.3").await;
     want(&bench.local, phase_of("m-shared", Phase::Running)).await;
@@ -167,6 +169,7 @@ async fn a_layer_another_machines_region_has_stays_until_that_machine_stops() {
 /// module is kept when its machine stops; the machine's other layers go.
 #[tokio::test]
 async fn a_layer_still_in_use_in_the_host_module_is_kept() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-foreign", "10.64.0.3").await;
     want(&bench.local, phase_of("m-foreign", Phase::Running)).await;
@@ -200,6 +203,7 @@ async fn a_layer_still_in_use_in_the_host_module_is_kept() {
 /// has it.
 #[tokio::test]
 async fn a_layer_a_point_has_not_whole_in_the_pool_stays_until_it_is_whole() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-unsaved", "10.64.0.3").await;
     want(&bench.local, phase_of("m-unsaved", Phase::Running)).await;
@@ -244,6 +248,7 @@ async fn a_layer_a_point_has_not_whole_in_the_pool_stays_until_it_is_whole() {
 /// here, the merged one included.
 #[tokio::test]
 async fn a_machine_that_moves_away_leaves_none_of_its_layers() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-away", "10.64.0.3").await;
     want(&bench.local, phase_of("m-away", Phase::Running)).await;
@@ -330,6 +335,7 @@ fn lost_while_unsaved(
 /// here loses nothing; while the pool is still saving them, they stay.
 #[tokio::test]
 async fn a_hibernating_machine_is_given_up_only_once_its_point_is_whole() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-sleeps", "10.64.0.3").await;
     want(&bench.local, phase_of("m-sleeps", Phase::Running)).await;
@@ -398,6 +404,7 @@ async fn a_hibernating_machine_is_given_up_only_once_its_point_is_whole() {
 /// before it is whole.
 #[tokio::test]
 async fn a_stop_during_a_save_keeps_the_layers_being_saved() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-cut", "10.64.0.3").await;
     want(&bench.local, phase_of("m-cut", Phase::Running)).await;
@@ -501,6 +508,7 @@ async fn saved_for_a_deleted_point(bench: &Bench, name: &str, fails: bool) -> Ve
 /// once the save ends whole: nothing names it any more.
 #[tokio::test]
 async fn a_layer_saved_for_a_point_deleted_meanwhile_is_given_up_once_the_save_ends() {
+    crate::probe_log();
     let bench = Bench::new().await;
     let kept = saved_for_a_deleted_point(&bench, "m-gone-point", false).await;
     let left = let_go(&bench, &kept).await;
@@ -516,6 +524,7 @@ async fn a_layer_saved_for_a_point_deleted_meanwhile_is_given_up_once_the_save_e
 /// nothing.
 #[tokio::test]
 async fn a_layer_whose_save_failed_is_kept_though_nothing_names_it() {
+    crate::probe_log();
     let bench = Bench::new().await;
     let kept = saved_for_a_deleted_point(&bench, "m-failed-save", true).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -541,6 +550,7 @@ async fn a_layer_whose_save_failed_is_kept_though_nothing_names_it() {
 /// the worker's count is the module's removals and merges together.
 #[tokio::test]
 async fn merges_count_with_removals_for_refused_forgets() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("m-merges-count", "10.64.0.9").await;
     want(&bench.local, phase_of("m-merges-count", Phase::Running)).await;

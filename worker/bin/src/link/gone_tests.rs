@@ -114,6 +114,7 @@ fn reported(cluster: &Local) -> Vec<String> {
 /// all, or a place the view holds for something else.
 #[tokio::test]
 async fn a_whole_or_a_kept_of_what_the_cluster_has_no_record_of_is_forgotten_not_reported() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let heard = Arc::new(Hearing::default());
     let cluster = cluster(&directory);
@@ -178,6 +179,7 @@ async fn a_whole_or_a_kept_of_what_the_cluster_has_no_record_of_is_forgotten_not
 /// held or sealed for; and a point the view has, or whose state has a place.
 #[tokio::test]
 async fn a_whole_or_a_kept_that_may_not_be_applied_yet_is_still_reported() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let heard = Arc::new(Hearing::default());
     let cluster = cluster(&directory);
@@ -266,6 +268,7 @@ async fn a_whole_or_a_kept_that_may_not_be_applied_yet_is_still_reported() {
 /// reported, never forgotten, whatever it names.
 #[tokio::test]
 async fn a_disk_layer_with_only_a_place_in_the_cluster_is_in_the_view_and_its_whole_is_reported() {
+    crate::probe_log();
     use virtax_cluster::proto::{self as cluster_proto, segment, stored_layer_name};
     let disk = |name: &str| {
         Some(cluster_proto::StoredLayerName {
@@ -362,6 +365,7 @@ async fn a_disk_layer_with_only_a_place_in_the_cluster_is_in_the_view_and_its_wh
 /// is still held for the state, and forgotten once none is.
 #[tokio::test]
 async fn a_kept_of_a_point_gone_is_reported_while_a_place_is_still_held_for_its_state() {
+    crate::probe_log();
     use virtax_cluster::proto::{self as cluster_proto, segment, stored_layer_name};
     let fitted = crate::real::Fitted {
         kernel: "/kernel".into(),
@@ -510,6 +514,7 @@ impl Cluster for Pending {
 /// when told again once nothing of its own is on its way.
 #[tokio::test]
 async fn nothing_with_a_report_of_this_worker_s_own_on_its_way_is_forgotten() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let heard = Arc::new(Hearing::default());
     let things = [
@@ -578,6 +583,7 @@ fn three() -> ([AnyLayer; 3], impl Fn(&AnyLayer) -> wire::talk_answer::Said) {
 /// whole or kept told meanwhile is reported, never forgotten.
 #[tokio::test]
 async fn a_whole_or_a_kept_of_a_thing_with_a_grant_on_its_way_is_reported() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let heard = Arc::new(Hearing::default());
     let cluster = Pending::over(cluster(&directory));
@@ -601,6 +607,7 @@ async fn a_whole_or_a_kept_of_a_thing_with_a_grant_on_its_way_is_reported() {
 /// report the cluster has not agreed would be forgotten and never told again.
 #[tokio::test]
 async fn a_view_older_than_the_answer_that_this_worker_follows_never_forgets() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let heard = Arc::new(Hearing::default());
     let cluster = Pending::over(cluster(&directory));

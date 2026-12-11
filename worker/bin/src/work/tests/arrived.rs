@@ -51,6 +51,7 @@ async fn no_longer_arriving(local: &Local, machine: &str) {
 
 #[tokio::test]
 async fn a_running_machine_switched_here_is_said_to_run_here_once_and_arrives() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("arrived-runs", "10.64.0.3").await;
     want(&bench.local, phase_of("arrived-runs", Phase::Running)).await;
@@ -69,6 +70,7 @@ async fn a_running_machine_switched_here_is_said_to_run_here_once_and_arrives() 
 
 #[tokio::test]
 async fn a_paused_machine_switched_here_is_said_to_be_held_paused_here_and_arrives() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("arrived-paused", "10.64.0.4").await;
     want(&bench.local, phase_of("arrived-paused", Phase::Running)).await;
@@ -100,6 +102,7 @@ async fn a_paused_machine_switched_here_is_said_to_be_held_paused_here_and_arriv
 /// long as it stays arriving.
 #[tokio::test]
 async fn a_said_phase_the_cluster_drops_leaves_the_machine_running_and_arriving_as_before() {
+    crate::probe_log();
     let bench = Bench::new().await;
     bench.create("arrived-dropped", "10.64.0.5").await;
     want(&bench.local, phase_of("arrived-dropped", Phase::Running)).await;
@@ -273,6 +276,7 @@ async fn started_again(paused: bool, kept_arriving: bool, settle: Duration) -> (
 /// said to run here then.
 #[tokio::test]
 async fn a_machine_found_running_after_a_start_again_is_said_to_run_here_while_it_arrives() {
+    crate::probe_log();
     assert_eq!(
         started_again(false, false, Duration::from_secs(10)).await,
         (vec![Phase::Running], false)
@@ -286,6 +290,7 @@ async fn a_machine_found_running_after_a_start_again_is_said_to_run_here_while_i
 #[tokio::test]
 async fn a_machine_kept_as_never_run_here_found_held_paused_after_a_start_again_is_never_said_here()
 {
+    crate::probe_log();
     assert_eq!(
         started_again(true, true, Duration::from_secs(3)).await,
         (Vec::new(), true)

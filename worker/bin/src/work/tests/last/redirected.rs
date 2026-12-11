@@ -7,6 +7,7 @@ use crate::work::redirect::flips;
 #[tokio::test]
 async fn a_coming_machines_packets_come_here_when_it_is_held_still_and_go_back_when_it_is_forgotten()
  {
+    crate::probe_log();
     let mut coming = coming().await;
     let before = flips::of("m").len();
     let answer = coming

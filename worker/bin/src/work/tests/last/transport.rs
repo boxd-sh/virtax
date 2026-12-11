@@ -65,6 +65,7 @@ fn mb_per_s(bytes: u64, took: Duration) -> f64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a measurement: prints how fast a move's memory travels"]
 async fn how_fast_a_moves_last_and_rounds_travel_scattered_against_in_one_piece() {
+    crate::probe_log();
     let mut coming = coming().await;
     coming.sent().await;
     let shared = vec![peer_of(&coming)];
@@ -187,6 +188,7 @@ fn part_chunks(
 /// and every page of every part is in the machine's memory then.
 #[tokio::test]
 async fn a_last_in_parts_is_ready_only_once_every_part_is_laid() {
+    crate::probe_log();
     let mut coming = coming().await;
     coming.sent().await;
     let mut first = coming.client.clone();
@@ -275,6 +277,7 @@ fn laid_at(coming: &Coming, page: u64, byte: u8) -> bool {
 /// laid.
 #[tokio::test]
 async fn pages_of_an_attempt_not_expected_are_not_laid() {
+    crate::probe_log();
     let mut coming = coming().await;
     coming.sent().await;
     expect_attempt(&mut coming, "second").await;
@@ -302,6 +305,7 @@ async fn pages_of_an_attempt_not_expected_are_not_laid() {
 /// attempt lays none of its chunks after that.
 #[tokio::test]
 async fn a_call_of_an_earlier_attempt_lays_nothing_once_another_is_expected() {
+    crate::probe_log();
     let mut coming = coming().await;
     coming.sent().await;
     expect_attempt(&mut coming, "first").await;
@@ -344,6 +348,7 @@ async fn a_call_of_an_earlier_attempt_lays_nothing_once_another_is_expected() {
 /// laid its round 0 there (03b1f89e laid it, over the newer page).
 #[tokio::test]
 async fn a_call_of_a_called_off_attempt_lays_nothing_into_the_next_attempts_memory() {
+    crate::probe_log();
     let mut coming = coming().await;
     expect_attempt(&mut coming, "first").await;
     let (chunks, stream) = tokio::sync::mpsc::channel(4);
@@ -410,6 +415,7 @@ async fn a_call_of_a_called_off_attempt_lays_nothing_into_the_next_attempts_memo
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_stuck_write_holds_nothing_behind_it_and_nothing_is_laid_after_its_attempt_is_called_off()
 {
+    crate::probe_log();
     let mut coming = coming().await;
     expect_attempt(&mut coming, "first").await;
     let gate: crate::work::tests::Gate =
@@ -517,6 +523,7 @@ async fn a_stuck_write_holds_nothing_behind_it_and_nothing_is_laid_after_its_att
 /// last of the attempt expected now.
 #[tokio::test]
 async fn a_part_of_an_earlier_attempts_last_does_not_count_for_the_next() {
+    crate::probe_log();
     let mut coming = coming().await;
     coming.sent().await;
     expect_attempt(&mut coming, "second").await;

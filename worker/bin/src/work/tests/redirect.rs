@@ -51,6 +51,7 @@ fn redirected_while_held_still(handed: &Handed) {
 /// worker takes them first, then this one sends them there, once.
 #[tokio::test]
 async fn a_switching_machines_packets_go_to_the_other_worker_the_moment_it_is_held_still() {
+    crate::probe_log();
     let handed = hand_over_named("prepared-net-switching", Some(built())).await;
     redirected_while_held_still(&handed);
     let told = flips::of("prepared-net-switching");
@@ -85,6 +86,7 @@ async fn a_switching_machines_packets_go_to_the_other_worker_the_moment_it_is_he
 #[tokio::test]
 async fn a_machine_moving_through_a_point_has_its_packets_go_to_the_other_worker_when_it_is_held_still()
  {
+    crate::probe_log();
     let handed = hand_over_named("net-through-point", None).await;
     redirected_while_held_still(&handed);
     let told = flips::of("net-through-point");
@@ -131,6 +133,7 @@ fn called_off_in_order(handed: &Handed, machine: &str) {
 /// the packets, so worker-0 never sends them there.
 #[tokio::test]
 async fn a_move_whose_packets_the_other_worker_does_not_take_is_called_off_with_its_net_here() {
+    crate::probe_log();
     let handed = hand_over_ending("net-redirect-refused", None, "worker-0").await;
     let told = flips::of("net-redirect-refused");
     assert!(
@@ -145,6 +148,7 @@ async fn a_move_whose_packets_the_other_worker_does_not_take_is_called_off_with_
 /// worker-1 forget the machine.
 #[tokio::test]
 async fn a_move_called_off_after_the_other_worker_took_the_packets_but_before_this_one_sent_them() {
+    crate::probe_log();
     let handed = hand_over_ending("net-redirect-dropped", None, "worker-0").await;
     let told = flips::of("net-redirect-dropped");
     assert!(
@@ -158,6 +162,7 @@ async fn a_move_called_off_after_the_other_worker_took_the_packets_but_before_th
 /// of the pool part fails.
 #[tokio::test]
 async fn a_move_called_off_after_both_workers_pointed_the_net_takes_it_back_first() {
+    crate::probe_log();
     let handed = hand_over_ending("net-bring-refused", None, "worker-0").await;
     let told = flips::of("net-bring-refused");
     assert!(
@@ -171,6 +176,7 @@ async fn a_move_called_off_after_both_workers_pointed_the_net_takes_it_back_firs
 /// A switch the cluster refuses after both workers pointed the net.
 #[tokio::test]
 async fn a_switch_the_cluster_refuses_takes_the_net_back_before_the_other_worker_forgets() {
+    crate::probe_log();
     let handed = hand_over_ending("prepared-refused-net", Some(built()), "worker-0").await;
     let told = flips::of("prepared-refused-net");
     assert!(
@@ -189,6 +195,7 @@ async fn a_switch_the_cluster_refuses_takes_the_net_back_before_the_other_worker
 #[tokio::test]
 async fn a_move_whose_other_worker_is_slow_to_take_its_packets_is_called_off_within_its_stillness()
 {
+    crate::probe_log();
     let handed = hand_over_ending("net-redirect-slow", None, "worker-0").await;
     let told = flips::of("net-redirect-slow");
     assert!(

@@ -6,6 +6,7 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_questions_a_wait_asks_are_answered_as_the_view_answers_them() {
+    crate::probe_log();
     let pool = Pool::up(6).await;
     pool.until(
         "worker-1, started with nothing, is handed a piece",

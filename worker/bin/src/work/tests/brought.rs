@@ -182,6 +182,7 @@ impl Destination {
 #[tokio::test]
 async fn a_worker_a_machine_moves_to_brings_the_layers_of_its_memory_the_pool_has_before_its_rounds()
  {
+    crate::probe_log();
     let destination = Destination::new().await;
     assert!(!destination.holds(), "worker-1 holds none of its layers");
 
@@ -209,6 +210,7 @@ async fn a_worker_a_machine_moves_to_brings_the_layers_of_its_memory_the_pool_ha
 #[tokio::test]
 async fn a_layer_the_pool_is_slow_to_give_is_waited_for_and_the_machine_is_expected_once_it_is_here()
  {
+    crate::probe_log();
     let destination = Destination::new().await;
     destination.here.lock().unwrap().bringing_slowly = true;
 
@@ -256,6 +258,7 @@ async fn a_layer_the_pool_is_slow_to_give_is_waited_for_and_the_machine_is_expec
 
 #[tokio::test]
 async fn round_0s_own_frozen_layer_is_not_waited_for_even_when_the_view_already_lists_it() {
+    crate::probe_log();
     let destination = Destination::new().await;
     let frozen = MemoryLayerName::from("m.18ed0002");
     destination
@@ -331,6 +334,7 @@ async fn round_0s_own_frozen_layer_is_not_waited_for_even_when_the_view_already_
 #[tokio::test]
 async fn a_machine_of_two_regions_as_after_a_resize_is_held_with_each_regions_own_frozen_layer_left_out()
  {
+    crate::probe_log();
     let destination = Destination::new().await;
     tokio::time::timeout(Duration::from_secs(20), destination.expect())
         .await
@@ -410,6 +414,7 @@ async fn a_machine_of_two_regions_as_after_a_resize_is_held_with_each_regions_ow
 
 #[tokio::test]
 async fn a_machine_moved_here_again_soon_after_a_move_was_forgotten_has_its_layers_brought_again() {
+    crate::probe_log();
     let destination = Destination::new().await;
     let whole = |whole: bool, here: &[&str]| {
         let layer = destination.layer.clone();
@@ -516,6 +521,7 @@ async fn a_machine_moved_here_again_soon_after_a_move_was_forgotten_has_its_laye
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_sender_whose_pages_are_slow_to_lay_holds_up_no_other_sender_of_the_round() {
+    crate::probe_log();
     let destination = Destination::new().await;
     tokio::time::timeout(Duration::from_secs(20), destination.expect())
         .await

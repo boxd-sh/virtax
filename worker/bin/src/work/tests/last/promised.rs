@@ -21,6 +21,7 @@ fn built() -> vmm::AsBuilt {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_that_said_it_does_not_run_a_coming_machine_takes_nothing_more_and_never_runs_it()
 {
+    crate::probe_log();
     let coming = coming_built(Some(built())).await;
     let mut client = coming.client.clone();
     client
@@ -79,6 +80,7 @@ async fn a_worker_that_said_it_does_not_run_a_coming_machine_takes_nothing_more_
 /// for a switch whose machine this worker could not run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_worker_takes_no_moves_last() {
+    crate::probe_log();
     let coming = coming_built(Some(built())).await;
     let mut client = coming.client.clone();
     client

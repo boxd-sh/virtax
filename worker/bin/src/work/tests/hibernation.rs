@@ -586,7 +586,7 @@ impl Staged {
         after_waking: Duration,
     ) -> Self {
         static LOGS: std::sync::Once = std::sync::Once::new();
-        LOGS.call_once(virtax_program::logs);
+        LOGS.call_once(crate::probe_log);
         let directory = tempfile::tempdir().unwrap();
         let [_, b, c, _] = virtax_program::testing::loopback().octets();
         let (control_at, worker_at) = (
@@ -1007,6 +1007,7 @@ impl Staged {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn one_machine_hibernates_and_wakes_with_its_memory_and_state() {
+    crate::probe_log();
     let staged = Staged::up(0).await;
     staged.machine("mch-one", SMALL).await;
     staged.hibernate("mch-one").await;
@@ -1019,6 +1020,7 @@ async fn one_machine_hibernates_and_wakes_with_its_memory_and_state() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn three_machines_hibernated_at_once_wake_with_their_memory_and_state() {
+    crate::probe_log();
     let staged = Staged::up(1).await;
     let machines = ["mch-a", "mch-b", "mch-c"];
     for machine in machines {
@@ -1039,6 +1041,7 @@ async fn three_machines_hibernated_at_once_wake_with_their_memory_and_state() {
 #[tokio::test(flavor = "multi_thread")]
 async fn six_machines_hibernated_one_after_another_without_pause_wake_with_their_memory_and_state()
 {
+    crate::probe_log();
     let staged = Staged::up(2).await;
     let machines: Vec<String> = (1..=6).map(|n| format!("mch-{n}")).collect();
     for machine in &machines {
@@ -1056,6 +1059,7 @@ async fn six_machines_hibernated_one_after_another_without_pause_wake_with_their
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hibernation_whose_first_keep_is_refused_keeps_the_state_after_all() {
+    crate::probe_log();
     let staged = Staged::up(3).await;
     staged.machine("mch-refused", SMALL).await;
     staged.between.refusing.store(1, Ordering::SeqCst);
@@ -1074,6 +1078,7 @@ async fn a_hibernation_whose_first_keep_is_refused_keeps_the_state_after_all() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_restarted_in_the_middle_of_a_hibernation_completes_it() {
+    crate::probe_log();
     let mut staged = Staged::up(4).await;
     staged.machine("mch-restart", SMALL).await;
     staged.memories.holding_saves.store(true, Ordering::SeqCst);
@@ -1096,6 +1101,7 @@ async fn a_worker_restarted_in_the_middle_of_a_hibernation_completes_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_of_a_gibibyte_hibernates_and_wakes_through_the_pieces_many_times_over() {
+    crate::probe_log();
     let staged = Staged::up(5).await;
     staged.machine("mch-large", 1 << 30).await;
     staged.hibernate("mch-large").await;
@@ -1113,6 +1119,7 @@ async fn a_machine_of_a_gibibyte_hibernates_and_wakes_through_the_pieces_many_ti
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hibernation_called_off_leaves_the_machine_running_and_a_later_one_goes_through() {
+    crate::probe_log();
     let mut staged = Staged::up(6).await;
     staged.machine("mch-off", SMALL).await;
     staged.between.refusing.store(usize::MAX, Ordering::SeqCst);
@@ -1209,6 +1216,7 @@ async fn a_hibernation_called_off_leaves_the_machine_running_and_a_later_one_goe
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hibernation_called_off_after_its_state_was_kept_leaves_no_point_and_a_later_one_goes_through()
  {
+    crate::probe_log();
     let mut staged = Staged::up(8).await;
     staged.machine("mch-kept-off", SMALL).await;
     staged.memories.holding_saves.store(true, Ordering::SeqCst);
@@ -1291,6 +1299,7 @@ async fn a_hibernation_called_off_after_its_state_was_kept_leaves_no_point_and_a
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bring_that_says_nothing_for_long_is_waited_for_and_never_ordered_twice() {
+    crate::probe_log();
     let staged = Staged::up_with(
         7,
         crate::work::Silences {
@@ -1337,6 +1346,7 @@ async fn a_bring_that_says_nothing_for_long_is_waited_for_and_never_ordered_twic
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hibernation_asked_for_the_instant_one_is_called_off_goes_through_every_time() {
+    crate::probe_log();
     let staged = Staged::up(9).await;
     staged.machine("mch-race", SMALL).await;
     for round in 1..=20 {
@@ -1384,6 +1394,7 @@ async fn a_hibernation_asked_for_the_instant_one_is_called_off_goes_through_ever
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hibernation_asked_for_the_instant_a_machine_runs_begins_without_waiting_for_a_tick() {
+    crate::probe_log();
     let staged = Staged::up(10).await;
     staged.machine("mch-at-once", SMALL).await;
     for round in 1..=5 {
@@ -1412,6 +1423,7 @@ async fn a_hibernation_asked_for_the_instant_a_machine_runs_begins_without_waiti
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hibernation_asked_as_the_machine_s_last_work_ends_begins_without_waiting_for_a_tick() {
+    crate::probe_log();
     let staged = Staged::up_lingering(
         33,
         crate::work::Silences {
@@ -1449,6 +1461,7 @@ async fn a_hibernation_asked_as_the_machine_s_last_work_ends_begins_without_wait
 #[tokio::test(flavor = "multi_thread")]
 async fn a_point_captured_while_its_machine_was_hibernated_starts_a_machine_with_its_memory_and_state_after_the_wake_and_the_removal()
  {
+    crate::probe_log();
     let staged = Staged::up(24).await;
     staged.machine("mch-carry-src", SMALL).await;
     staged.hibernate("mch-carry-src").await;
@@ -1529,6 +1542,7 @@ async fn a_point_captured_while_its_machine_was_hibernated_starts_a_machine_with
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_hibernated_and_woken_more_times_than_a_region_may_have_layers_keeps_its_memory_short()
  {
+    crate::probe_log();
     let staged = Staged::up(25).await;
     staged.machine("mch-short", SMALL).await;
     let mut deepest = 0;
@@ -1563,6 +1577,7 @@ async fn a_machine_hibernated_and_woken_more_times_than_a_region_may_have_layers
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_merge_cut_short_by_a_restart_is_finished_and_leaves_nothing_in_the_pool() {
+    crate::probe_log();
     let mut staged = Staged::up(26).await;
     staged.machine("mch-cut", SMALL).await;
     for _ in 0..7 {
@@ -1764,6 +1779,7 @@ impl Staged {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_point_captured_while_its_machine_was_hibernated_outlives_a_later_hibernation_and_the_removal()
  {
+    crate::probe_log();
     let staged = Staged::up(30).await;
     staged.machine("mch-again-src", SMALL).await;
     staged.hibernate("mch-again-src").await;
@@ -1788,6 +1804,7 @@ async fn a_point_captured_while_its_machine_was_hibernated_outlives_a_later_hibe
 #[tokio::test(flavor = "multi_thread")]
 async fn points_captured_while_hibernated_and_after_the_wake_both_start_machines_as_they_were_taken()
  {
+    crate::probe_log();
     let staged = Staged::up(31).await;
     staged.machine("mch-twice-src", SMALL).await;
     staged.hibernate("mch-twice-src").await;
@@ -1821,6 +1838,7 @@ async fn points_captured_while_hibernated_and_after_the_wake_both_start_machines
 /// with no layer recorded empty by hand.
 #[tokio::test(flavor = "multi_thread")]
 async fn copies_made_while_the_worker_was_stopped_are_both_ready_and_the_disk_still_starts() {
+    crate::probe_log();
     let mut staged = Staged::up(33).await;
     staged.machine("mch-ahead", SMALL).await;
     staged.stop_worker().await;
@@ -1877,6 +1895,7 @@ async fn copies_made_while_the_worker_was_stopped_are_both_ready_and_the_disk_st
 #[tokio::test(flavor = "multi_thread")]
 async fn a_point_asked_for_while_the_worker_is_two_layers_behind_is_taken_and_every_layer_is_whole()
 {
+    crate::probe_log();
     let mut staged = Staged::up(34).await;
     staged.machine("mch-behind", SMALL).await;
     staged.stop_worker().await;
@@ -1955,6 +1974,7 @@ async fn a_point_asked_for_while_the_worker_is_two_layers_behind_is_taken_and_ev
 /// wakes with its disk whole.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hibernation_asked_for_while_the_worker_is_two_layers_behind_leaves_every_layer_whole() {
+    crate::probe_log();
     let mut staged = Staged::up(35).await;
     staged.machine("mch-sleepy", SMALL).await;
     staged.stop_worker().await;
@@ -1997,6 +2017,7 @@ async fn a_hibernation_asked_for_while_the_worker_is_two_layers_behind_leaves_ev
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hibernation_asked_for_while_two_layers_behind_waits_to_hear_what_its_storage_server_writes()
  {
+    crate::probe_log();
     let mut staged = Staged::up(37).await;
     staged.machine("mch-told-late", SMALL).await;
     staged.stop_worker().await;
@@ -2041,6 +2062,7 @@ async fn a_hibernation_asked_for_while_two_layers_behind_waits_to_hear_what_its_
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hibernation_whose_storage_server_says_too_late_what_it_writes_holds_nothing_until_it_does()
  {
+    crate::probe_log();
     let mut staged = Staged::up(38).await;
     staged.machine("mch-unsaid", SMALL).await;
     staged.stop_worker().await;
@@ -2104,6 +2126,7 @@ async fn a_hibernation_whose_storage_server_says_too_late_what_it_writes_holds_n
 /// capture goes through.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_capture_not_gone_through_yet_says_so_on_the_machine_until_it_does() {
+    crate::probe_log();
     let mut staged = Staged::up(39).await;
     staged.machine("mch-cap-says", SMALL).await;
     staged.stop_worker().await;
@@ -2152,6 +2175,7 @@ async fn a_capture_not_gone_through_yet_says_so_on_the_machine_until_it_does() {
 /// machine.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_point_failed_by_its_machines_stop_is_never_taken_when_the_machine_runs_again() {
+    crate::probe_log();
     a_failed_point_and_the_machine_started_again("mch-failed-point", "pnt-failed", false).await;
 }
 
@@ -2161,6 +2185,7 @@ async fn a_point_failed_by_its_machines_stop_is_never_taken_when_the_machine_run
 /// it is, before it lets the disk go, and the disk opens again from the record.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_whose_disk_was_let_go_after_its_point_failed_runs_again() {
+    crate::probe_log();
     a_failed_point_and_the_machine_started_again("mch-failed-let-go", "pnt-failed-let-go", true)
         .await;
 }
@@ -2322,6 +2347,7 @@ async fn a_failed_point_and_the_machine_started_again(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_point_captured_while_its_machine_was_hibernated_outlives_the_machine_stopped() {
+    crate::probe_log();
     let staged = Staged::up(32).await;
     staged.machine("mch-stopped-src", SMALL).await;
     staged.hibernate("mch-stopped-src").await;
@@ -2359,6 +2385,7 @@ pub(super) async fn learns(control: &Nodes, learner: &Learner) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a measurement"]
 async fn how_soon_a_started_worker_is_caught_up() {
+    crate::probe_log();
     let staged = Staged::up(36).await;
     let started = std::time::Instant::now();
     let before = staged.real.agreed_reports();
@@ -2408,6 +2435,7 @@ fn local_report(incarnation: u64) -> cluster::change::Change {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_with_its_clock_behind_the_last_one_has_its_first_report_applied_and_the_older_program_stops()
  {
+    crate::probe_log();
     let staged = Staged::up(41).await;
     let last = tokio::time::timeout(PATIENCE, async {
         loop {

@@ -5,6 +5,7 @@ use super::*;
 /// again, so that a region can be made over it.
 #[tokio::test]
 async fn a_layer_the_cluster_lists_here_but_the_host_module_let_go_is_brought_again() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(

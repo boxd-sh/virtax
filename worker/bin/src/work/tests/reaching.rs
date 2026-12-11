@@ -61,6 +61,7 @@ impl Cluster for Peered {
 /// listen yet, asks it again for a few seconds before it is called off.
 #[tokio::test]
 async fn a_move_asks_again_a_worker_it_moves_to_that_is_still_coming_up() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(

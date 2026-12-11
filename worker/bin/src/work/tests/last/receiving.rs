@@ -46,6 +46,7 @@ fn poke(coming: &Coming) {
 /// nothing maps it, with no next attempt of the machine coming.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_region_left_over_is_kept_and_removed_once_nothing_maps_it_with_no_next_attempt() {
+    crate::probe_log();
     let mut coming = coming().await;
     coming
         .client
@@ -198,6 +199,7 @@ async fn a_region_left_over_is_kept_and_removed_once_nothing_maps_it_with_no_nex
 /// attempt's until the machine runs on it.
 #[tokio::test]
 async fn a_sweep_between_a_regions_making_and_its_first_page_leaves_the_current_attempts_region() {
+    crate::probe_log();
     let mut coming = coming().await;
     crate::work::left_over::SWEPT_WHEN_MADE
         .lock()
@@ -271,6 +273,7 @@ fn what_is_left_over_is_read_back_from_its_file() {
 /// A machine's move forgotten here keeps no attempt of it.
 #[tokio::test]
 async fn a_forgotten_move_keeps_no_attempt() {
+    crate::probe_log();
     let mut coming = coming().await;
     coming
         .client
@@ -313,6 +316,7 @@ async fn a_forgotten_move_keeps_no_attempt() {
 /// pool hold up no other machine's pages into this worker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_machines_receive_waiting_holds_up_no_other_machines_pages() {
+    crate::probe_log();
     let mut coming = coming_shaped(None, |state| {
         let mut other = state.machines[&MachineId::from("m")].clone();
         other.disks = Vec::new();

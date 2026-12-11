@@ -96,6 +96,7 @@ mod tests {
 
     #[tokio::test]
     async fn two_workers_on_one_pool_take_room_as_they_write_and_give_back_what_they_do_not_use() {
+    crate::probe_log();
         let directory = tempfile::tempdir().unwrap();
         let a = Arc::new(
             Local::open(
@@ -177,6 +178,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_held_worker_asks_for_no_room_and_gives_none_back() {
+    crate::probe_log();
         let directory = tempfile::tempdir().unwrap();
         let a = Arc::new(
             Local::open(

@@ -214,6 +214,7 @@ impl Restartable {
 /// vmm, and the worker started again finds it there.
 #[tokio::test]
 async fn a_worker_stopped_while_a_machines_work_waits_on_its_vmm_ends_no_vmm() {
+    crate::probe_log();
     let mut worker = Restartable::new().await;
     worker.create("stop-look").await;
     let processes = Arc::clone(&worker.processes);
@@ -261,6 +262,7 @@ async fn a_worker_stopped_while_a_machines_work_waits_on_its_vmm_ends_no_vmm() {
 /// again.
 #[tokio::test]
 async fn a_look_that_fails_while_the_vmm_lives_leaves_the_machine_running_and_is_tried_again() {
+    crate::probe_log();
     let worker = Restartable::new().await;
     worker.create("look-fails").await;
     let starts = &worker.processes.starts;
@@ -294,6 +296,7 @@ async fn a_look_that_fails_while_the_vmm_lives_leaves_the_machine_running_and_is
 /// second time meanwhile.
 #[tokio::test]
 async fn a_vmm_that_does_not_answer_the_inventory_keeps_its_socket_and_its_machine() {
+    crate::probe_log();
     let mut worker = Restartable::new().await;
     worker.create("unanswered").await;
     worker.stop().await;
@@ -370,6 +373,7 @@ async fn a_still_copy(worker: &mut Restartable, machine: &str) {
 /// the worker the machine moved to does not say the machine runs there.
 #[tokio::test]
 async fn a_still_copy_is_never_resumed_while_the_worker_it_moved_to_does_not_say_it_runs() {
+    crate::probe_log();
     let mut worker = Restartable::new().await;
     a_still_copy(&mut worker, "copy-kept").await;
     for n in 0..3 {
@@ -393,6 +397,7 @@ async fn a_still_copy_is_never_resumed_while_the_worker_it_moved_to_does_not_say
 /// says the machine runs there; it is never resumed before.
 #[tokio::test]
 async fn a_still_copy_is_ended_once_the_worker_it_moved_to_says_it_runs() {
+    crate::probe_log();
     let mut worker = Restartable::new().await;
     let worker_1 = worker.serve_worker_1();
     a_still_copy(&mut worker, "copy-ended").await;
@@ -423,6 +428,7 @@ async fn a_still_copy_is_ended_once_the_worker_it_moved_to_says_it_runs() {
 /// resumed meanwhile.
 #[tokio::test]
 async fn a_still_copy_whose_machine_the_other_worker_lost_is_sent_again_and_then_ended() {
+    crate::probe_log();
     let mut worker = Restartable::new().await;
     let worker_1 = worker.serve_worker_1();
     a_still_copy(&mut worker, "copy-forgot-once").await;
@@ -459,6 +465,7 @@ async fn a_still_copy_whose_machine_the_other_worker_lost_is_sent_again_and_then
 /// not refused for a memory that never comes.
 #[tokio::test]
 async fn a_still_copy_ended_by_a_stop_tells_the_worker_it_moved_to_that_it_is_gone() {
+    crate::probe_log();
     let mut worker = Restartable::new().await;
     let worker_1 = worker.serve_worker_1();
     a_still_copy(&mut worker, "copy-never-runs-stopped").await;
@@ -525,6 +532,7 @@ async fn a_still_copy_ended_by_a_stop_tells_the_worker_it_moved_to_that_it_is_go
 /// has said what it holds; then it says it runs it.
 #[tokio::test]
 async fn a_worker_started_again_answers_whether_it_runs_a_machine_only_once_its_vmms_have_said() {
+    crate::probe_log();
     let mut worker = Restartable::new().await;
     let id = MachineId::from("runs-survives");
     worker.create("runs-survives").await;
@@ -564,6 +572,7 @@ async fn a_worker_started_again_answers_whether_it_runs_a_machine_only_once_its_
 /// sendings outlives the passes that skip it while it is being sent.
 #[tokio::test]
 async fn a_still_copy_lost_every_time_it_is_sent_is_sent_again_twice_then_kept_held() {
+    crate::probe_log();
     let mut worker = Restartable::new().await;
     let worker_1 = worker.serve_worker_1();
     a_still_copy(&mut worker, "copy-lost-each-time").await;
@@ -601,6 +610,7 @@ async fn a_still_copy_lost_every_time_it_is_sent_is_sent_again_twice_then_kept_h
 /// the stop waits for the work that holds a machine still, and only for it.
 #[tokio::test]
 async fn a_closed_gate_holds_nothing_still_anew_and_lets_only_a_move_that_ran_there_end_its_vmm() {
+    crate::probe_log();
     let gate = Arc::new(Gate::default());
     let mut moving = gate.hold(&MachineId::from("moving")).unwrap();
     let hibernating = gate.hold(&MachineId::from("hibernating")).unwrap();
@@ -700,6 +710,7 @@ fn resumed_disks(worker: &Restartable, machine: &str) -> usize {
 /// was let go: the next worker points its net here again and resumes it.
 #[tokio::test]
 async fn a_switch_cut_short_after_the_redirect_is_undone_and_the_machine_runs_on_here() {
+    crate::probe_log();
     let mut worker = Restartable::new().await;
     a_half_switch(&mut worker, "half-redirected", "worker-0", false).await;
     eventually("the machine runs on here", || {
@@ -725,6 +736,7 @@ async fn a_switch_cut_short_after_the_redirect_is_undone_and_the_machine_runs_on
 /// next worker takes the disk back as it was let go before the machine runs.
 #[tokio::test]
 async fn a_switch_cut_short_after_the_release_takes_the_disk_back_before_the_machine_runs() {
+    crate::probe_log();
     let mut worker = Restartable::new().await;
     a_half_switch(&mut worker, "half-released", "worker-0", true).await;
     eventually("the machine runs on here", || {
@@ -743,6 +755,7 @@ async fn a_switch_cut_short_after_the_release_takes_the_disk_back_before_the_mac
 /// it from the cluster, keeps the copy as it is, and takes nothing back.
 #[tokio::test]
 async fn a_switch_cut_short_after_it_was_agreed_is_the_still_copy_and_nothing_is_taken_back() {
+    crate::probe_log();
     let mut worker = Restartable::new().await;
     a_half_switch(&mut worker, "half-agreed", "worker-1", true).await;
     for n in 0..3 {
@@ -767,6 +780,7 @@ async fn a_switch_cut_short_after_it_was_agreed_is_the_still_copy_and_nothing_is
 /// and that comes after it is refused: the machine is moving nowhere.
 #[tokio::test]
 async fn a_late_switch_after_the_undo_is_refused_and_the_machine_stays_here() {
+    crate::probe_log();
     let mut worker = Restartable::new().await;
     a_half_switch(&mut worker, "half-late", "worker-0", true).await;
     eventually("the machine runs on here", || {

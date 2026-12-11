@@ -570,6 +570,7 @@ fn pages_that_are_all_zeros_are_only_named() {
 
 #[tokio::test]
 async fn a_moving_machines_first_round_names_it_the_round_and_the_layer_its_pages_stand_for() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -947,6 +948,7 @@ impl crate::proto::workers_server::Workers for TakesNothing {
 #[tokio::test]
 async fn a_round_whose_other_worker_stops_taking_chunks_ends_stalled_within_seconds_naming_each_call()
  {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let at = directory.path().join("worker-1.sock");
     let stop = CancellationToken::new();
@@ -1008,6 +1010,7 @@ async fn a_round_whose_other_worker_stops_taking_chunks_ends_stalled_within_seco
 
 #[tokio::test]
 async fn a_round_one_call_of_which_is_refused_ends_at_once_and_lets_the_machines_memory_go() {
+    crate::probe_log();
     let directory = tempfile::tempdir().unwrap();
     let at = directory.path().join("worker-1.sock");
     let stop = CancellationToken::new();

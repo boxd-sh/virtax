@@ -163,6 +163,7 @@ fn seen(cluster: &virtax_cluster::Cluster) -> Option<Instant> {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_leader_hears_a_worker_while_the_first_control_node_follows_and_after_the_leader_changes()
  {
+    crate::probe_log();
     let keep = tempfile::tempdir().unwrap();
     let common = common(210);
     let stop = CancellationToken::new();
@@ -231,6 +232,7 @@ async fn the_leader_hears_a_worker_while_the_first_control_node_follows_and_afte
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_that_knows_no_leader_reaches_it_while_the_first_control_node_is_down() {
+    crate::probe_log();
     let keep = tempfile::tempdir().unwrap();
     let common = common(215);
     let stop = CancellationToken::new();

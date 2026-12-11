@@ -34,6 +34,7 @@ fn mean(times: &[Duration]) -> Duration {
 #[tokio::test(flavor = "multi_thread")]
 async fn grants_while_agreement_is_held_back_never_give_one_place_twice_and_cost_no_more_as_reports_pile_up()
  {
+    crate::probe_log();
     const TASKS: usize = 8;
     const EACH: usize = 60;
     const SAMPLE: usize = 40;
