@@ -510,6 +510,8 @@ mod cannot_follow_tests;
 #[cfg(test)]
 mod differences_tests;
 #[cfg(test)]
+mod taken_order_tests;
+#[cfg(test)]
 mod paired_rows_tests;
 #[cfg(test)]
 mod paired_tests;

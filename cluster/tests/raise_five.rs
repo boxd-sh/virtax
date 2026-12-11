@@ -56,16 +56,35 @@ enum Order {
     /// As a set: the raise puts the kind in key order, and its order
     /// decides nothing but what [`DIFFERING`] lists.
     Free,
+    /// Not as rows: an order kept beside its kind, written from the raise
+    /// on and in run B alone. What it must say is compared instead: the
+    /// kind's taken order in run B is its order in run A ([`taken`]).
+    Beside,
 }
 
 /// Every kind held as a table, by field, with how its rows are compared.
 const ORDERS: &[(&str, Order)] = &[
-    ("members", Order::Standing),
+    ("members", Order::Free),
     ("accounts", Order::Free),
     ("making", Order::Free),
     ("images", Order::Standing),
     ("reported", Order::Free),
+    ("members_taken", Order::Beside),
+    ("counted", Order::Beside),
 ];
+
+/// The order every ordered kind's things are taken in, keys as written
+/// out: the same walk, `State::taken_order`, in both runs, so a list of the
+/// control API answers them in this order in both.
+fn taken(state: &virtax_cluster::state::State) -> Vec<u8> {
+    use virtax_cluster::state::{Kind, Members};
+    let mut out = Vec::new();
+    for key in state.taken_order::<Members>().map(<Members as Kind>::key) {
+        out.extend_from_slice(&(key.len() as u64).to_be_bytes());
+        out.extend_from_slice(key.as_bytes());
+    }
+    out
+}
 
 /// A difference between the two runs that a part of the fifth rules makes
 /// on purpose: the kind of change whose outcome or state differs from the
@@ -200,8 +219,10 @@ impl Compared {
         }
         let mut out = canonical::canonical(&self.shape, &Raw(rest));
         for ((number, _, order), mut records) in self.held.iter().zip(held) {
-            if *order == Order::Free {
-                records.sort();
+            match order {
+                Order::Free => records.sort(),
+                Order::Beside => continue,
+                Order::Standing => {}
             }
             out.extend_from_slice(&number.to_be_bytes());
             for record in records {
@@ -254,7 +275,7 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
 
 /// After each change of a run: the digests of its outcome and of the state
 /// it left, both written out for the comparison.
-type Marks = Vec<([u8; 32], [u8; 32])>;
+type Marks = Vec<([u8; 32], [u8; 32], [u8; 32])>;
 
 /// `changes` applied from `seed`'s start at the fourth rules, the state
 /// raised to the fifth before change `raised` (after the last when it is
@@ -276,6 +297,7 @@ fn run(
         marks.push((
             digest(&compared.outcome(&outcome)),
             digest(&compared.state(&whole)),
+            digest(&taken(&state)),
         ));
     }
     if raised == Some(changes.len()) {
@@ -286,7 +308,8 @@ fn run(
         raised.is_some(),
         "seed {seed}: the run ends at the rules it was given"
     );
-    let last = compared.state(&adapter::whole(&state).encode_to_vec());
+    let mut last = compared.state(&adapter::whole(&state).encode_to_vec());
+    last.extend(taken(&state));
     (marks, last)
 }
 
@@ -342,6 +365,12 @@ fn parted(below: &(Marks, Vec<u8>), raised: &(Marks, Vec<u8>)) -> Parted {
         }
         if one.1 != other.1 {
             return Parted::At { at, what: "state" };
+        }
+        if one.2 != other.2 {
+            return Parted::At {
+                at,
+                what: "taken order",
+            };
         }
     }
     match below.1 == raised.1 {

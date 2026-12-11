@@ -108,6 +108,7 @@ fn lists() -> Vec<&'static str> {
         .filter_map(|(field, _)| {
             REST.iter()
                 .chain(Tables::FIELDS)
+                .filter(|name| !virtax_cluster::state::KEPT_BESIDE.contains(name))
                 .find(|name| *name == field)
                 .copied()
         })
@@ -373,7 +374,11 @@ mod tests {
         let all = super::tallied(&[7], &[4], 120);
         let tried: usize = all.values().map(|(tried, ..)| tried).sum();
         assert!(tried > 1_000, "the order run tried {tried} reorders");
-        for held in proto::HELD_FIELDS.iter().chain(Tables::FIELDS) {
+        for held in proto::HELD_FIELDS
+            .iter()
+            .chain(Tables::FIELDS)
+            .filter(|held| !virtax_cluster::state::KEPT_BESIDE.contains(held))
+        {
             assert!(
                 all.keys().any(|(_, list, _)| list == held),
                 "{held} is held but never reordered: give this test a seed or a length that holds two of its rows"
@@ -383,7 +388,9 @@ mod tests {
 
     /// At the fifth rules a kind held as a table stands in key order, so
     /// its own writes in another order leave it where it stood: no held
-    /// kind decides anything but those whose order waits for a carrier.
+    /// kind decides anything but those whose order waits for a carrier and
+    /// the ordered kinds, whose writes in another order are things taken in
+    /// in another order, which the order kept beside them carries.
     #[test]
     fn at_the_fifth_rules_no_held_kind_decides_but_those_that_wait() {
         let all = super::tallied(&[7], &[5], 120);
@@ -397,6 +404,7 @@ mod tests {
                     .iter()
                     .any(|waiting| waiting.kind == *list)
             })
+            .filter(|list| !virtax_cluster::state::ORDERED.contains(list))
             .collect();
         assert!(deciding.is_empty(), "{deciding:?}");
         assert!(

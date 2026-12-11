@@ -141,7 +141,9 @@ pub use table::{
     Changed, Clash, ClashOf, Cost, Cursor, Entries, Field, Has, Index, Indexes, Kind, NoIndexes,
     Order, Paged, Pairs, Table, Untaken, Values,
 };
-pub use taken::{Beside, Counters, Ordered, Taken, TakenIndexes, TakenThing, Taking};
+pub use taken::{
+    Beside, Counters, KEPT_BESIDE, ORDERED, Ordered, Taken, TakenIndexes, TakenThing, Taking,
+};
 pub use touched::{Placed, Rows, Touched, Written, Wrote};
 
 #[cfg(test)]

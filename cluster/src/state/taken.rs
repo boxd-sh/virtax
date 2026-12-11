@@ -145,6 +145,15 @@ impl Kind for Counters {
 
 impl Feeds for Counters {}
 
+/// The kinds kept beside the ordered kinds, by field: what the layer writes
+/// of their order, in key order by construction, which no write of theirs
+/// puts in another order and nothing reads but [`State::taken_order`].
+pub const KEPT_BESIDE: &[&str] = &[<Taken<super::Members> as Field>::FIELD, Counters::FIELD];
+
+/// The ordered kinds, by field: each takes its order for an answer or a
+/// choice among equals from [`State::taken_order`] alone.
+pub const ORDERED: &[&str] = &[<super::Members as Field>::FIELD];
+
 /// What a write of the layer did to a thing of an ordered kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Taking {
