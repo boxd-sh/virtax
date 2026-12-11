@@ -177,10 +177,9 @@ impl Gateways {
 
     async fn answering(&self, port: u16) {
         for _ in 0..100 {
-            if TcpStream::connect(SocketAddr::new(self.address, port))
-                .await
-                .is_ok()
-            {
+            if let Ok(stream) = TcpStream::connect(SocketAddr::new(self.address, port)).await {
+                let (local, peer) = (stream.local_addr().unwrap(), stream.peer_addr().unwrap());
+                eprintln!("PROBE answering port={port} local={local} peer={peer} self={}", local == peer);
                 return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
