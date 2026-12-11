@@ -913,7 +913,11 @@ impl Staged {
         let made = tokio::time::timeout(PATIENCE, async {
             loop {
                 let (_, agreed) = self.control.repository().agreed();
-                if !agreed.making.iter().any(|making| making.disk == id) {
+                if agreed
+                    .table::<virtax_cluster::state::Makings>()
+                    .get(&String::from(id))
+                    .is_none()
+                {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2378,10 +2382,8 @@ fn reports_of_worker(staged: &Staged) -> Option<(u64, u64)> {
         .repository()
         .agreed()
         .1
-        .reported
-        .iter()
-        .find(|known| known.node == "worker-0")
-        .map(|known| (known.incarnation, known.sequence))
+        .table::<virtax_cluster::state::ReportedUpTo>()
+        .told("worker-0")
 }
 
 fn local_report(incarnation: u64) -> cluster::change::Change {

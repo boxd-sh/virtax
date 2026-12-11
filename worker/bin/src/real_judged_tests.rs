@@ -174,16 +174,18 @@ fn resolved() -> cluster::Reported {
     }
 }
 
-fn making(digest: &str) -> cluster::State {
-    cluster::State {
-        making: vec![cluster::Making {
+fn making(digest: &str) -> virtax_cluster::state::State {
+    crate::real::with_rows(
+        cluster::State::default(),
+        Vec::new(),
+        vec![cluster::Making {
             disk: String::from("dsk_a"),
             from: Some(cluster::making::From::Image(String::from("alpine"))),
             digest: digest.to_owned(),
             ..Default::default()
         }],
-        ..Default::default()
-    }
+        Vec::new(),
+    )
 }
 
 #[test]
@@ -203,7 +205,7 @@ fn a_repeated_digest_the_disk_still_waits_for_was_refused_so_the_disk_fails() {
 fn a_repeated_digest_the_disk_was_resolved_to_or_a_disk_no_longer_made_was_agreed() {
     for agreed in [
         making(&format!("sha256:{}", "ab".repeat(32))),
-        cluster::State::default(),
+        virtax_cluster::state::State::default(),
     ] {
         let outcome = judged(
             &agreed.into(),

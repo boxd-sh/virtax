@@ -14,6 +14,13 @@ fn each<T: prost::Message>(items: &[T]) -> (usize, usize) {
     (items.len(), items.iter().map(prost::Message::encoded_len).sum())
 }
 
+fn table<K: virtax_cluster::state::Kind>(rows: &virtax_cluster::state::Table<K>) -> (usize, usize) {
+    (
+        rows.len(),
+        rows.in_order().map(prost::Message::encoded_len).sum(),
+    )
+}
+
 fn timed<T>(times: u32, mut work: impl FnMut() -> T) -> Duration {
     let started = Instant::now();
     for _ in 0..times {
@@ -43,10 +50,10 @@ fn a_kept_state_what_it_holds_and_what_its_view_costs() {
         ("layers", each(&state.layers)),
         ("taken", each(&state.taken)),
         ("regions", each(&state.regions)),
-        ("making", each(&state.making)),
-        ("images", each(&state.images)),
+        ("making", table(state.table::<virtax_cluster::state::Makings>())),
+        ("images", table(state.table::<virtax_cluster::state::Images>())),
         ("sessions", each(&state.sessions)),
-        ("reported", each(&state.reported)),
+        ("reported", table(state.table::<virtax_cluster::state::ReportedUpTo>())),
     ] {
         println!("virtax-try: {what:<9} {count:>8} items {size:>10} bytes");
     }
