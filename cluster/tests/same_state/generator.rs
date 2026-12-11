@@ -800,6 +800,7 @@ pub fn generated(seed: u64, steps: usize) -> Vec<Change> {
     for _ in 0..steps {
         log.step();
     }
+    log.coverage();
     log.changes
 }
 
@@ -1944,18 +1945,20 @@ impl Log {
     }
 }
 
-/// The state a run of `seed` begins from, at `rules`: an empty one for
+/// The state a run of `seed` begins from, at `rules`, whole as a keep
+/// writes it (the places beside the rest, at their field's number, since
+/// the agreed state's Rust type may have no field for them): an empty one for
 /// seeds 1 to 4 (and every seed below 10 but those), and for seeds 5 to 8 a
 /// state as builds before the cluster held each place once may have left:
 /// places listed twice (some with the same holder and use, some free),
 /// places held by a worker that is no member, and for seeds 7 and 8 a place
 /// off the grid of every worker's segments and one beyond a pebibyte.
-pub fn start(rules: u32, seed: u64) -> proto::State {
+pub fn start(rules: u32, seed: u64) -> Vec<u8> {
     if !(5..=8).contains(&seed) && seed < 10 {
-        return proto::State {
+        return prost::Message::encode_to_vec(&proto::State {
             rules,
             ..Default::default()
-        };
+        });
     }
     let place = |on: &str, at: u64, r#use: proto::segment::Use| proto::Segment {
         on: String::from(on),
@@ -1994,14 +1997,20 @@ pub fn start(rules: u32, seed: u64) -> proto::State {
     }
     let mut state = proto::State {
         rules,
-        segments,
         ..Default::default()
     };
     if matches!(seed, 6..=8) || seed >= 10 {
         seeded_beside(&mut state);
     }
-    state
+    let mut whole = prost::Message::encode_to_vec(&state);
+    for segment in &segments {
+        prost::encoding::message::encode(PLACES_FIELD, segment, &mut whole);
+    }
+    whole
 }
+
+/// The agreed state's field number of its places.
+const PLACES_FIELD: u32 = 16;
 
 /// What a state kept by builds before the refusals that keep them out may
 /// hold beside its places: two images made and named by no volume, so that
@@ -2074,5 +2083,1094 @@ fn seeded_beside(state: &mut proto::State) {
                 .collect(),
             ..Default::default()
         });
+    }
+}
+
+/// The kinds of change the generator cannot make, each with why: none
+/// today. A kind listed here is left out of the test that every kind of
+/// change is made.
+#[allow(
+    dead_code,
+    reason = "read by same_state alone of the generator's users"
+)]
+pub const NOT_MADE: &[(&str, &str)] = &[];
+
+/// The kinds of change no state can refuse, each with why. Every other kind
+/// is refused at least once over the fixtures' runs.
+#[allow(
+    dead_code,
+    reason = "read by same_state alone of the generator's users"
+)]
+pub const NEVER_REFUSED: &[(&str, &str)] = &[
+    (
+        "LeaderElected",
+        "a leader's election is noted whatever the state",
+    ),
+    (
+        "Reported::RoomWanted",
+        "a worker asking for room is answered from the free places, or with none",
+    ),
+    (
+        "Reported::Local",
+        "a worker's own list of what it keeps is taken as it is",
+    ),
+    (
+        "Reported::GivenBack",
+        "places given back that are not the worker's are passed over",
+    ),
+    (
+        "Reported::Dropped",
+        "volumes a worker let go that it never had are passed over",
+    ),
+    (
+        "SignOut",
+        "signing out a session that is not there is noted as done",
+    ),
+    (
+        "ReportedMany",
+        "each report's refusal is part of the answer, never the change's",
+    ),
+    (
+        "Reported::Here",
+        "a layer of memory a worker has is noted, known or not",
+    ),
+    (
+        "Reported::Gone",
+        "a layer of memory a worker no longer has is noted, known or not",
+    ),
+    (
+        "Reported::Unreadable",
+        "a layer that is no image's is passed over, and an image's is made anew",
+    ),
+];
+
+/// How many times the coverage that ends every log goes round its kinds of
+/// change.
+const ROUNDS: u64 = 3;
+
+/// How many names an image can have been given before the one an
+/// unreadable layer names: its name has the count of every image's name the
+/// cluster made, which the logs keep below this.
+const UNREADABLE_WINDOW: u64 = 24;
+
+impl Log {
+    /// Every kind of change the steps before never make, or never make go
+    /// through or be refused, made after them: each in a state where it goes
+    /// through and in one where it is refused, on things made for it, which
+    /// are written, changed in place and taken out. It comes after the steps,
+    /// so that what the steps make is the same as before it was added.
+    fn coverage(&mut self) {
+        for round in 0..ROUNDS {
+            self.covered_nodes(round);
+            self.covered_reports(round);
+            self.covered_disks(round);
+            let (machine, on) = self.covered_machine(round);
+            self.covered_machine_changes(round, &machine, &on);
+            self.covered_secrets(round);
+            self.covered_ports(round, &machine);
+            self.covered_gateways(round, &machine);
+            self.covered_zones_and_hosts(round, &machine, &on);
+            self.covered_credentials(round);
+            self.covered_certificates(round);
+            self.covered_pairing(round);
+            self.covered_many(round);
+        }
+    }
+
+    fn covered_nodes(&mut self, round: u64) {
+        let node = |name: &str| String::from(name);
+        self.push(C::LeaderElected(proto::LeaderElected {
+            node: format!("ctl-{round}"),
+        }));
+        self.push(C::Join(proto::JoinNode {
+            name: String::new(),
+            at: String::from("10.0.9.1"),
+            kind: proto::NodeKind::Worker as i32,
+            applies: None,
+        }));
+        self.push(C::Join(proto::JoinNode {
+            name: node("w9"),
+            at: String::from("10.0.9.9"),
+            kind: proto::NodeKind::Worker as i32,
+            applies: Some(proto::Applies { from: 9, to: 9 }),
+        }));
+        self.push(C::Join(proto::JoinNode {
+            name: node("i9"),
+            at: String::from("10.0.9.19"),
+            kind: proto::NodeKind::Ingress as i32,
+            applies: Some(proto::Applies { from: 1, to: 4 }),
+        }));
+        for name in ["nobody", "i9"] {
+            self.push(C::Exclude(proto::ExcludeNode { node: node(name) }));
+            self.push(C::Include(proto::IncludeNode { node: node(name) }));
+            self.push(C::Undrain(proto::UndrainNode { node: node(name) }));
+            self.push(C::Capacity(proto::Capacity {
+                node: node(name),
+                cpus: 4,
+                memory_total: 8 << 30,
+                ..Default::default()
+            }));
+        }
+        self.push(C::Health(proto::FoundHealth {
+            node: node("nobody"),
+            found: proto::Found::Alive as i32,
+        }));
+        self.push(C::Built(proto::Built {
+            node: String::new(),
+            build: String::from("build0"),
+            applies: None,
+        }));
+        self.push(C::HoldAddresses(proto::HoldAddresses {
+            node: String::new(),
+            held: Vec::new(),
+            dns: None,
+        }));
+        self.push(C::HoldAddresses(proto::HoldAddresses {
+            node: node("i9"),
+            held: vec![proto::RangeHeld {
+                range: String::from("web"),
+                address: format!("198.51.100.{}", 20 + round),
+                ..Default::default()
+            }],
+            dns: Some(proto::Dns {
+                address: format!("198.51.100.{}", 60 + round),
+                name: format!("ns{round}.zone0.example"),
+            }),
+        }));
+        let worker = String::from(self.worker());
+        for held in [Some(String::from("a newer change")), None] {
+            self.push(C::NodeHeld(proto::NodeHeld {
+                node: worker.clone(),
+                held,
+            }));
+        }
+        self.push(C::NodeHeld(proto::NodeHeld {
+            node: node("nobody"),
+            held: None,
+        }));
+        self.push(C::Drain(proto::DrainNode { node: node("w9") }));
+        self.push(C::Leave(proto::LeaveNode { node: node("w9") }));
+        self.push(C::Join(proto::JoinNode {
+            name: node("w8"),
+            at: String::from("10.0.9.8"),
+            kind: proto::NodeKind::Worker as i32,
+            applies: Some(proto::Applies { from: 1, to: 4 }),
+        }));
+        self.push(C::Capacity(proto::Capacity {
+            node: node("w8"),
+            cpus: 4,
+            memory_total: 8 << 30,
+            segment: 64 << 20,
+            pool: vec![proto::PoolStretch {
+                pool: String::from(POOLS[0]),
+                from: 7 << 40,
+                to: (7 << 40) + (1 << 30),
+            }],
+            volumes: vec![proto::PoolSeen {
+                pool: String::from(POOLS[0]),
+                size: (4 << 40) + ((1 + round) << 30),
+            }],
+            ..Default::default()
+        }));
+        self.push(C::Drain(proto::DrainNode { node: node("w8") }));
+        self.push(C::Leave(proto::LeaveNode { node: node("w8") }));
+        for (build, applies) in [
+            (
+                format!("ctl-build{round}"),
+                Some(proto::Applies { from: 1, to: 4 }),
+            ),
+            (
+                format!("ctl-build{round}"),
+                Some(proto::Applies { from: 1, to: 3 }),
+            ),
+            (format!("ctl-other{round}"), None),
+        ] {
+            self.push(C::Built(proto::Built {
+                node: format!("ctl-{}", round % 2),
+                build,
+                applies,
+            }));
+        }
+        self.push(C::Leave(proto::LeaveNode { node: node("i9") }));
+    }
+
+    fn covered_reports(&mut self, round: u64) {
+        let worker = String::from(self.worker());
+        self.report(Reported::Here(proto::reported::Here {
+            here: String::from("m0-mem0"),
+            on: String::new(),
+        }));
+        self.report(Reported::Gone(proto::reported::Gone {
+            gone: String::from("m0-mem0"),
+            on: String::new(),
+        }));
+        self.report(Reported::Unreadable(proto::reported::Unreadable {
+            layer: format!("stray{round}"),
+            why: String::from("its blocks do not read"),
+        }));
+        self.report(Reported::Unreadable(proto::reported::Unreadable {
+            layer: String::new(),
+            why: String::new(),
+        }));
+        let from_image = self.disks;
+        self.disks += 1;
+        let disk = format!("d{from_image}");
+        self.push(C::DiskFromImage(proto::DiskFromImage {
+            id: disk.clone(),
+            made: self.time(),
+            image: format!("registry.example/covered{round}:1"),
+            credentials: None,
+            described: None,
+            live: format!("{disk}-live"),
+            credential: String::new(),
+        }));
+        let stem = format!("c0ffee{round:018x}");
+        self.report(Reported::Resolved(proto::reported::Resolved {
+            disk,
+            digest: format!("sha256:{stem}{:040x}", 0),
+        }));
+        for minted in 1..=UNREADABLE_WINDOW {
+            self.report(Reported::Unreadable(proto::reported::Unreadable {
+                layer: format!("image-{stem}-n{minted}"),
+                why: String::from("its blocks do not read"),
+            }));
+        }
+        self.report(Reported::RoomWanted(proto::reported::RoomWanted {
+            node: worker.clone(),
+        }));
+        self.report(Reported::Dropped(proto::reported::Dropped {
+            node: worker,
+            volumes: vec![format!("cdisk{round}")],
+        }));
+        let empty = self.disks;
+        self.disks += 1;
+        let disk = format!("d{empty}");
+        self.push(C::CreateDisk(proto::CreateDisk {
+            id: disk.clone(),
+            made: None,
+            size: 1 << 30,
+            described: None,
+            live: format!("{disk}-live"),
+            base: format!("{disk}-base"),
+        }));
+        self.report(Reported::Empty(format!("{disk}-live")));
+        self.report(Reported::Frozen(proto::reported::Frozen {
+            frozen: disk.clone(),
+            live: format!("{disk}-live2"),
+        }));
+        self.report(Reported::Empty(format!("{disk}-live")));
+        self.report(Reported::Empty(String::new()));
+    }
+
+    fn covered_disks(&mut self, round: u64) {
+        let at = self.disks;
+        self.disks += 1;
+        let disk = format!("d{at}");
+        for url in ["https://images.example/disk.img", ""] {
+            let described = self.described();
+            self.push(C::DiskFromUrl(proto::DiskFromUrl {
+                id: disk.clone(),
+                made: self.time(),
+                url: String::from(url),
+                described,
+                live: format!("{disk}-live"),
+                base: format!("{disk}-base"),
+            }));
+        }
+        self.push(C::CreateDisk(proto::CreateDisk {
+            id: disk.clone(),
+            made: None,
+            size: 1 << 30,
+            described: None,
+            live: format!("{disk}-live{round}"),
+            base: format!("{disk}-base{round}"),
+        }));
+        self.push(C::DiskFromImage(proto::DiskFromImage {
+            id: disk.clone(),
+            made: self.time(),
+            image: String::from("registry.example/image0:1"),
+            credentials: None,
+            described: None,
+            live: format!("{disk}-live{round}"),
+            credential: String::new(),
+        }));
+        self.push(C::CreateStore(proto::CreateStore {
+            id: disk.clone(),
+            made: self.time(),
+            sealed: std::collections::HashMap::new(),
+            described: None,
+        }));
+        self.push(C::CreateKey(proto::CreateKey {
+            id: disk,
+            of: String::from("person0"),
+            made: self.time(),
+            expires: self.later(86_400),
+            described: None,
+            hash: vec![round as u8; 32],
+        }));
+    }
+
+    /// A disk and a machine that runs from it, from an image, on a worker
+    /// the dice pick: its name and the worker.
+    fn covered_machine(&mut self, round: u64) -> (String, String) {
+        let i = self.disks;
+        self.disks += 1;
+        let m = self.machines;
+        self.machines += 1;
+        let disk = format!("d{i}");
+        let machine = format!("m{m}");
+        let on = String::from(self.worker());
+        self.push(C::Health(proto::FoundHealth {
+            node: on.clone(),
+            found: proto::Found::Alive as i32,
+        }));
+        self.push(C::Undrain(proto::UndrainNode { node: on.clone() }));
+        self.push(C::Include(proto::IncludeNode { node: on.clone() }));
+        self.push(C::NodeHeld(proto::NodeHeld {
+            node: on.clone(),
+            held: None,
+        }));
+        self.push(C::Capacity(proto::Capacity {
+            node: on.clone(),
+            cpus: 1_024,
+            memory_total: 1 << 50,
+            memory_in_use: Some(0),
+            ..Default::default()
+        }));
+        self.push(C::CreateDisk(proto::CreateDisk {
+            id: disk.clone(),
+            made: None,
+            size: 1 << 30,
+            described: None,
+            live: format!("{disk}-live"),
+            base: format!("{disk}-base"),
+        }));
+        let base = self.own_places(i, 8, 1);
+        self.grant_these(disk_layer(&format!("{disk}-base")), &on, base.clone());
+        self.stamped(
+            &on,
+            Reported::Whole(disk_layer(&format!("{disk}-base"))),
+            Some(proto::Places {
+                places: base.iter().map(Log::at).collect(),
+            }),
+        );
+        self.report(Reported::Ready(proto::ReadyDisk {
+            disk: disk.clone(),
+            size: 0,
+            says: None,
+        }));
+        self.push(C::CreateMachine(proto::CreateMachine {
+            id: machine.clone(),
+            made: None,
+            start: Some(model::Start {
+                from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                    disk: disk.clone(),
+                    size: Some(model::Size {
+                        cpus: 1,
+                        memory: 1 << 30,
+                        most: Some(model::Most {
+                            cpus: 2,
+                            memory: 2 << 30,
+                        }),
+                    }),
+                    inside: Some(model::Inside {
+                        run: Some(model::Run {
+                            command: vec![String::from("/bin/sh")],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                }))),
+            }),
+            described: None,
+            devices: vec![proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Net(proto::NewNet {
+                    name: String::from("eth0"),
+                    network: String::from("n1"),
+                    address: format!("10.3.{round}.{}", 2 + m % 200),
+                    ..Default::default()
+                })),
+            }],
+            on: on.clone(),
+        }));
+        self.transition(&machine, model::Phase::Running, &on);
+        self.running.push((machine.clone(), disk, on.clone()));
+        (machine, on)
+    }
+
+    fn covered_machine_changes(&mut self, round: u64, machine: &str, on: &str) {
+        let m = || String::from(machine);
+        self.push(C::SetNames(proto::SetNames {
+            machine: m(),
+            net: String::from("eth0"),
+            names: vec![format!("web{round}"), format!("www{round}")],
+        }));
+        self.push(C::SetNames(proto::SetNames {
+            machine: m(),
+            net: String::from("eth9"),
+            names: vec![String::from("nowhere")],
+        }));
+        for target in [m(), String::from("nobody")] {
+            self.push(C::SetServices(proto::SetServices {
+                machine: target,
+                services: vec![model::UsesService {
+                    service: format!("service{round}"),
+                    config: None,
+                }],
+            }));
+        }
+        self.push(C::ResizeMachine(proto::ResizeMachine {
+            machine: m(),
+            cpus: Some(2),
+            memory: Some(2 << 30),
+        }));
+        self.push(C::ResizeMachine(proto::ResizeMachine {
+            machine: m(),
+            cpus: Some(9),
+            memory: None,
+        }));
+        self.push(C::PauseMachine(proto::PauseMachine { machine: m() }));
+        self.transition(machine, model::Phase::Paused, on);
+        self.push(C::ResumeMachine(proto::ResumeMachine { machine: m() }));
+        self.transition(machine, model::Phase::Running, on);
+        let block = self.disks;
+        self.disks += 1;
+        let disk = format!("d{block}");
+        self.push(C::CreateDisk(proto::CreateDisk {
+            id: disk.clone(),
+            made: None,
+            size: 1 << 30,
+            described: None,
+            live: format!("{disk}-live"),
+            base: format!("{disk}-base"),
+        }));
+        self.report(Reported::Ready(proto::ReadyDisk {
+            disk: disk.clone(),
+            size: 0,
+            says: None,
+        }));
+        self.push(C::PlugDevice(proto::PlugDevice {
+            machine: m(),
+            device: Some(proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Block(model::BlockDevice {
+                    name: String::from("data"),
+                    disk,
+                    mount_at: None,
+                })),
+            }),
+        }));
+        for name in ["data", "boot", "nothing"] {
+            self.push(C::UnplugDevice(proto::UnplugDevice {
+                machine: m(),
+                name: String::from(name),
+            }));
+        }
+        self.push(C::HibernateMachine(proto::HibernateMachine {
+            machine: m(),
+        }));
+        let hidden = format!("{machine}.h{round}");
+        self.report(Reported::Taken(proto::TakenHere {
+            point: hidden.clone(),
+            of: Some(proto::Taken {
+                memory: vec![proto::MemoryRegion {
+                    at: 0,
+                    size: 1 << 30,
+                    layers: vec![format!("{machine}-mem{round}")],
+                }],
+                disks: Vec::new(),
+            }),
+            machine: m(),
+        }));
+        let disk = self
+            .running
+            .iter()
+            .rev()
+            .find(|(name, _, _)| name == machine)
+            .and_then(|(_, disk, _)| disk.strip_prefix('d')?.parse().ok())
+            .unwrap_or(0);
+        let written = self.own_places(disk, 12, 1);
+        self.grant_these(state_layer(&hidden), on, written.clone());
+        self.stamped(
+            on,
+            Reported::Kept(hidden),
+            Some(proto::Places {
+                places: written.iter().map(Log::at).collect(),
+            }),
+        );
+        self.transition(machine, model::Phase::Hibernated, on);
+        let point = format!("cpoint{round}x{}", self.machines);
+        let boot = self
+            .running
+            .iter()
+            .rev()
+            .find(|(name, _, _)| name == machine)
+            .map(|(_, disk, _)| disk.clone())
+            .unwrap_or_default();
+        self.report(Reported::Dropped(proto::reported::Dropped {
+            node: String::from(on),
+            volumes: vec![boot],
+        }));
+        self.push(C::CaptureMachine(proto::CaptureMachine {
+            machine: m(),
+            point: point.clone(),
+            disks: vec![proto::CapturedDisk {
+                name: String::from("boot"),
+                disk: format!("{point}-boot"),
+                live: format!("{point}-live"),
+            }],
+            ..Default::default()
+        }));
+        self.captured.push((point.clone(), String::from(on)));
+        self.push(C::RemovePoint(proto::RemovePoint { point }));
+        self.push(C::WakeMachine(proto::WakeMachine {
+            machine: m(),
+            on: String::new(),
+        }));
+        self.transition(machine, model::Phase::Running, on);
+        self.push(C::WakeMachine(proto::WakeMachine {
+            machine: m(),
+            on: String::new(),
+        }));
+        let to = WORKERS
+            .iter()
+            .find(|worker| **worker != on)
+            .copied()
+            .unwrap_or(WORKERS[0]);
+        for times in 0..2 {
+            self.push(C::MoveMachine(proto::MoveMachine {
+                machine: m(),
+                to: String::from(to),
+                held_still_at_most: None,
+            }));
+            self.report(Reported::Stayed(proto::reported::Stayed {
+                machine: m(),
+                why: format!("the destination refused, {times}"),
+                doing: proto::Doing::Move as i32,
+                at: self.time(),
+                ..Default::default()
+            }));
+        }
+    }
+
+    fn covered_secrets(&mut self, round: u64) {
+        let id = self.another(STORES);
+        let store = format!("s{id}");
+        self.push(C::CreateStore(proto::CreateStore {
+            id: store.clone(),
+            made: self.time(),
+            sealed: [(String::from("CERT"), vec![1; 12])].into_iter().collect(),
+            described: None,
+        }));
+        for target in [store.clone(), String::from("nostore")] {
+            self.push(C::SetAllSecrets(proto::SetAllSecrets {
+                store: target,
+                sealed: [
+                    (String::from("CERT"), vec![2 + round as u8; 12]),
+                    (String::from("KEY"), vec![3; 12]),
+                ]
+                .into_iter()
+                .collect(),
+                made: self.time(),
+            }));
+        }
+    }
+
+    fn covered_ports(&mut self, round: u64, machine: &str) {
+        let target = |net: &str| proto::Target {
+            machine: String::from(machine),
+            net: String::from(net),
+            port: 8080 + round as u32,
+        };
+        let mut ports = Vec::new();
+        for _ in 0..2 {
+            let id = self.another(PORTS);
+            let port = format!("port{id}");
+            self.push(C::AllocatePort(proto::AllocatePort {
+                id: port.clone(),
+                made: self.time(),
+                ask: Some(self.allocation()),
+                to: Some(target("eth0")),
+                from: None,
+                described: None,
+            }));
+            ports.push(port);
+        }
+        let port = ports[0].clone();
+        for which in ports.into_iter().chain([String::from("noport")]) {
+            let described = self.described();
+            self.push(C::UpdatePort(proto::UpdatePort {
+                port: which.clone(),
+                described,
+            }));
+            self.push(C::PointPort(proto::PointPort {
+                port: which.clone(),
+                to: Some(target("eth0")),
+            }));
+            self.push(C::AllowPort(proto::AllowPort {
+                port: which,
+                from: Some(model::AddressBlocks {
+                    blocks: vec![format!("192.0.2.{}/32", round)],
+                }),
+            }));
+        }
+        self.push(C::PointPort(proto::PointPort {
+            port: port.clone(),
+            to: Some(target("eth9")),
+        }));
+        self.push(C::AllowPort(proto::AllowPort {
+            port,
+            from: Some(model::AddressBlocks {
+                blocks: vec![String::from("not a block")],
+            }),
+        }));
+    }
+
+    fn covered_gateways(&mut self, round: u64, machine: &str) {
+        let id = self.another(GATEWAYS);
+        let gateway = format!("gw{id}");
+        self.push(C::CreateGateway(proto::CreateGateway {
+            id: gateway.clone(),
+            made: self.time(),
+            ask: Some(self.allocation()),
+            to: Some(String::from(machine)),
+            from: None,
+            keys: Vec::new(),
+            host_key: Some(proto::gateway::HostKey {
+                key: format!("ssh-ed25519 KEY{id}"),
+                fingerprint: format!("SHA256:{id}"),
+            }),
+            sealed_host_key: vec![id as u8; 16],
+            described: None,
+        }));
+        let second = self.another(GATEWAYS);
+        self.push(C::CreateGateway(proto::CreateGateway {
+            id: format!("gw{second}"),
+            made: self.time(),
+            ask: Some(self.allocation()),
+            to: Some(String::from(machine)),
+            from: None,
+            keys: Vec::new(),
+            host_key: Some(proto::gateway::HostKey {
+                key: format!("ssh-ed25519 KEY{second}"),
+                fingerprint: format!("SHA256:{second}"),
+            }),
+            sealed_host_key: vec![second as u8; 16],
+            described: None,
+        }));
+        let key = |at: u64| proto::NewSshKey {
+            id: format!("sshkey{id}-{at}"),
+            made: None,
+            key: format!("ssh-ed25519 USER{id}{at}"),
+            fingerprint: format!("SHA256:user{id}"),
+            users: vec![String::from("root")],
+            described: None,
+        };
+        for which in [
+            gateway.clone(),
+            format!("gw{second}"),
+            String::from("nogateway"),
+        ] {
+            let described = self.described();
+            self.push(C::UpdateGateway(proto::UpdateGateway {
+                gateway: which.clone(),
+                described,
+            }));
+            self.push(C::PointGateway(proto::PointGateway {
+                gateway: which.clone(),
+                to: Some(String::from(machine)),
+            }));
+            self.push(C::AllowGateway(proto::AllowGateway {
+                gateway: which.clone(),
+                from: Some(model::AddressBlocks {
+                    blocks: vec![format!("192.0.2.{}/32", round)],
+                }),
+            }));
+            self.push(C::AuthorizeSshKey(proto::AuthorizeSshKey {
+                gateway: which,
+                key: Some(key(0)),
+            }));
+        }
+        self.push(C::AuthorizeSshKey(proto::AuthorizeSshKey {
+            gateway: gateway.clone(),
+            key: Some(key(1)),
+        }));
+        for revoked in [format!("sshkey{id}-0"), String::from("nokey")] {
+            self.push(C::RevokeSshKey(proto::RevokeSshKey {
+                gateway: gateway.clone(),
+                key: revoked,
+            }));
+        }
+        self.push(C::PointGateway(proto::PointGateway {
+            gateway,
+            to: Some(String::from("nobody")),
+        }));
+    }
+
+    fn covered_zones_and_hosts(&mut self, round: u64, machine: &str, on: &str) {
+        let zone_id = self.another(ZONES);
+        let zone = format!("zone{zone_id}");
+        self.push(C::CreateZone(proto::CreateZone {
+            id: zone.clone(),
+            made: self.time(),
+            domain: format!("zone{zone_id}.example"),
+            name_servers: Vec::new(),
+            described: None,
+        }));
+        for which in [zone.clone(), String::from("nozone")] {
+            let described = self.described();
+            self.push(C::UpdateZone(proto::UpdateZone {
+                zone: which.clone(),
+                described,
+            }));
+            for delegated in [true, false, true] {
+                self.push(C::ZoneDelegated(proto::ZoneDelegated {
+                    zone: which.clone(),
+                    delegated,
+                }));
+            }
+        }
+        let other = self.another(HOSTS);
+        self.push(C::CreateHost(proto::CreateHost {
+            id: format!("host{other}"),
+            made: self.time(),
+            hostname: format!("h{other}.zone{zone_id}.example"),
+            mode: proto::Mode::Http as i32,
+            to: Some(proto::HostTarget {
+                machine: String::from(machine),
+                port: 8080,
+            }),
+            certificate: Some(proto::HostCertificate {
+                choice: Some(proto::host_certificate::Choice::Issued(proto::IssuedFor {
+                    id: format!("cert{other}"),
+                    made: self.time(),
+                    issuer: Some(self.issuer()),
+                })),
+            }),
+            from: None,
+            proxy_protocol: Some(true),
+            described: None,
+            wakes: None,
+        }));
+        let id = self.another(HOSTS);
+        let host = format!("host{id}");
+        self.push(C::CreateHost(proto::CreateHost {
+            id: host.clone(),
+            made: self.time(),
+            hostname: format!("h{id}.zone{zone_id}.example"),
+            mode: proto::Mode::Http as i32,
+            to: Some(proto::HostTarget {
+                machine: String::from(machine),
+                port: 8080,
+            }),
+            certificate: Some(proto::HostCertificate {
+                choice: Some(proto::host_certificate::Choice::Issued(proto::IssuedFor {
+                    id: format!("cert{id}"),
+                    made: self.time(),
+                    issuer: Some(self.issuer()),
+                })),
+            }),
+            from: None,
+            proxy_protocol: None,
+            described: None,
+            wakes: Some(true),
+        }));
+        for which in [host.clone(), format!("host{other}"), String::from("nohost")] {
+            let described = self.described();
+            self.push(C::UpdateHost(proto::UpdateHost {
+                host: which.clone(),
+                described,
+            }));
+            self.push(C::PointHost(proto::PointHost {
+                host: which.clone(),
+                to: Some(proto::HostTarget {
+                    machine: String::from(machine),
+                    port: 8081,
+                }),
+            }));
+            self.push(C::AllowHost(proto::AllowHost {
+                host: which.clone(),
+                from: Some(model::AddressBlocks {
+                    blocks: vec![format!("192.0.2.{}/32", round)],
+                }),
+            }));
+            for on in [true, false] {
+                self.push(C::ProxyHost(proto::ProxyHost {
+                    host: which.clone(),
+                    on,
+                }));
+            }
+            for resolves in [true, false, true] {
+                self.push(C::HostResolved(proto::HostResolved {
+                    host: which.clone(),
+                    resolves,
+                }));
+            }
+            self.push(C::CertifyHost(proto::CertifyHost {
+                host: which,
+                certificate: Some(proto::HostCertificate {
+                    choice: Some(proto::host_certificate::Choice::Issued(proto::IssuedFor {
+                        id: format!("cert{id}-again"),
+                        made: self.time(),
+                        issuer: Some(self.issuer()),
+                    })),
+                }),
+            }));
+        }
+        self.push(C::CertifyHost(proto::CertifyHost {
+            host: host.clone(),
+            certificate: Some(proto::HostCertificate {
+                choice: Some(proto::host_certificate::Choice::Certificate(String::from(
+                    "nocert",
+                ))),
+            }),
+        }));
+        let wake = || proto::WakeForHost {
+            host: host.clone(),
+            machine: String::from(machine),
+        };
+        self.push(C::WakeForHost(wake()));
+        self.push(C::HibernateMachine(proto::HibernateMachine {
+            machine: String::from(machine),
+        }));
+        self.transition(machine, model::Phase::Hibernated, on);
+        self.push(C::WakeForHost(proto::WakeForHost {
+            host: host.clone(),
+            machine: String::from("nobody"),
+        }));
+        self.push(C::WakeForHost(wake()));
+        self.transition(machine, model::Phase::Running, on);
+        self.push(C::RemoveHost(proto::RemoveHost { host }));
+    }
+
+    fn covered_credentials(&mut self, round: u64) {
+        let id = self.another(CREDENTIALS);
+        let credential = format!("cred{id}");
+        self.push(C::CreateCredential(proto::CreateCredential {
+            credential: Some(model::RegistryCredential {
+                id: credential.clone(),
+                registry: String::from("registry0.example"),
+                username: format!("user{id}"),
+                secret: None,
+                name: credential.clone(),
+                labels: std::collections::HashMap::new(),
+                tags: Vec::new(),
+                made: self.time(),
+            }),
+            sealed: vec![id as u8; 12],
+        }));
+        self.push(C::CreateCredential(proto::CreateCredential {
+            credential: Some(model::RegistryCredential {
+                id: credential.clone(),
+                registry: String::from("registry0.example"),
+                username: String::from("again"),
+                secret: None,
+                name: credential.clone(),
+                labels: std::collections::HashMap::new(),
+                tags: Vec::new(),
+                made: self.time(),
+            }),
+            sealed: vec![1; 12],
+        }));
+        for which in [credential.clone(), String::from("nocred")] {
+            let described = self.described();
+            self.push(C::UpdateCredential(proto::UpdateCredential {
+                credential: which,
+                username: Some(format!("user{id}-{round}")),
+                password: Some(proto::update_credential::Password::Sealed(vec![9; 12])),
+                described,
+            }));
+        }
+        self.push(C::RemoveCredential(proto::RemoveCredential { credential }));
+    }
+
+    fn covered_certificates(&mut self, round: u64) {
+        let zone = self.made[ZONES].saturating_sub(1);
+        let issued = format!("icert{round}x{}", self.dice.roll(1 << 20));
+        let given = format!("gcert{round}x{}", self.dice.roll(1 << 20));
+        let store = format!("s{}", self.made[STORES].saturating_sub(1));
+        let secret = |name: &str| model::SecretRef {
+            store: store.clone(),
+            name: String::from(name),
+        };
+        let issuers = [
+            self.issuer(),
+            proto::IssuerChosen {
+                name: String::from("issuer"),
+                proof: proto::Proof::Http01 as i32,
+            },
+        ];
+        for issuer in issuers {
+            let described = self.described();
+            self.push(C::IssueCertificate(proto::IssueCertificate {
+                id: issued.clone(),
+                made: self.time(),
+                hostnames: vec![format!("app{round}.zone{zone}.example")],
+                issuer: Some(issuer),
+                described,
+            }));
+        }
+        self.push(C::IssueCertificate(proto::IssueCertificate {
+            id: format!("{issued}-none"),
+            made: self.time(),
+            hostnames: Vec::new(),
+            issuer: Some(self.issuer()),
+            described: None,
+        }));
+        for (key, hostnames) in [
+            ("KEY", vec![format!("given{round}.zone{zone}.example")]),
+            ("NOKEY", vec![format!("given{round}.zone{zone}.example")]),
+            ("KEY", Vec::new()),
+        ] {
+            self.push(C::GivenCertificate(proto::GivenCertificate {
+                id: given.clone(),
+                made: self.time(),
+                certificate: Some(secret("CERT")),
+                key: Some(secret(key)),
+                hostnames,
+                expires: self.later(90 * 86_400),
+                described: None,
+            }));
+        }
+        for which in [issued.clone(), given.clone(), String::from("nocert")] {
+            let described = self.described();
+            self.push(C::UpdateCertificate(proto::UpdateCertificate {
+                certificate: which.clone(),
+                described,
+            }));
+            self.push(C::RenewCertificate(proto::RenewCertificate {
+                certificate: which.clone(),
+            }));
+            self.push(C::CertificateOrdered(proto::CertificateOrdered {
+                certificate: which.clone(),
+                url: format!("https://acme.example/order/{round}"),
+                key: vec![5; 16],
+                at: self.now,
+            }));
+            let token = self.dice.roll(1 << 20);
+            for answer in 0..2 {
+                self.push(C::Prove(proto::Prove {
+                    certificate: which.clone(),
+                    dns: Vec::new(),
+                    http: vec![
+                        proto::Http01 {
+                            token: format!("token{token}"),
+                            answer: format!("answer{token}-{answer}"),
+                            hostname: format!("app{round}.zone{zone}.example"),
+                            certificate: which.clone(),
+                        },
+                        proto::Http01 {
+                            token: format!("token{token}b"),
+                            answer: format!("answer{token}b"),
+                            hostname: format!("www{round}.zone{zone}.example"),
+                            certificate: which.clone(),
+                        },
+                    ],
+                }));
+            }
+            self.push(C::Proved(proto::Proved {
+                certificate: which.clone(),
+            }));
+            self.push(C::CertificateFailed(proto::CertificateFailed {
+                certificate: which.clone(),
+                why: String::from("the order was refused"),
+            }));
+            for chain in ["-----BEGIN CERTIFICATE-----", ""] {
+                self.push(C::CertificateIssued(proto::CertificateIssued {
+                    certificate: which.clone(),
+                    chain: String::from(chain),
+                    key: vec![6; 16],
+                    expires: self.later(90 * 86_400),
+                }));
+            }
+        }
+        let host = self.made[HOSTS].saturating_sub(1);
+        for which in [format!("cert{host}"), issued, given, String::from("nocert")] {
+            self.push(C::RemoveCertificate(proto::RemoveCertificate {
+                certificate: which,
+            }));
+        }
+    }
+
+    fn covered_pairing(&mut self, round: u64) {
+        let id = format!("cpairing{round}");
+        let code = format!("CPAIR{round}");
+        self.push(C::Pair(proto::Pair {
+            pairing: Some(proto::WaitingPairing {
+                id: id.clone(),
+                code: code.clone(),
+                what: None,
+                since: self.time(),
+                until: self.later(30 * 86_400),
+                approved: None,
+            }),
+            made: self.time(),
+        }));
+        let session = Some(self.session());
+        self.push(C::ApprovePairing(proto::ApprovePairing {
+            code,
+            session,
+            token: vec![8; 16],
+            made: self.time(),
+        }));
+        for _ in 0..2 {
+            self.push(C::TakePairing(proto::TakePairing {
+                pairing: id.clone(),
+                made: self.time(),
+            }));
+        }
+        self.people();
+        let person = Some(self.person());
+        self.push(C::StartSession(proto::StartSession {
+            person,
+            hash: Vec::new(),
+            until: self.later(3_600),
+        }));
+        self.push(C::BeginSignIn(proto::BeginSignIn {
+            attempt: None,
+            made: self.time(),
+        }));
+        self.push(C::AcmeAccount(proto::AcmeAccount {
+            issuer: String::new(),
+            directory: String::from("https://acme.example/directory"),
+            credentials: vec![1; 16],
+        }));
+        self.push(C::SetOwnNames(proto::SetOwnNames {
+            names: vec![proto::set_own_names::Named {
+                name: Some(proto::OwnName {
+                    hostname: format!("*.own{round}.example"),
+                    certificate: format!("owncert-wild{round}"),
+                    ..Default::default()
+                }),
+                issuer: Some(self.issuer()),
+            }],
+            made: self.time(),
+        }));
+    }
+
+    fn covered_many(&mut self, round: u64) {
+        let disk = self.some_disk();
+        let machine = self.some_machine();
+        self.push(C::ReportedMany(proto::ReportedMany {
+            reports: vec![
+                proto::Reported {
+                    reported: Some(Reported::Ready(proto::ReadyDisk {
+                        disk,
+                        size: 0,
+                        says: None,
+                    })),
+                    ..Default::default()
+                },
+                proto::Reported {
+                    reported: Some(Reported::Waiting(proto::reported::Waiting {
+                        machine,
+                        why: Some(format!("round {round}")),
+                    })),
+                    ..Default::default()
+                },
+            ],
+        }));
+        self.push(C::ReportedMany(proto::ReportedMany {
+            reports: vec![proto::Reported::default()],
+        }));
     }
 }
