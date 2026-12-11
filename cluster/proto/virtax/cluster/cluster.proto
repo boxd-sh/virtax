@@ -305,7 +305,7 @@ message State {
   repeated Volume volumes = 15;
   repeated Segment segments = 16;
   // From rules 5, the pool's places as runs, in place of segments.
-  repeated PlaceRun place_runs = 60;
+  repeated PlaceRun place_runs = 90;
   repeated StoredLayer layers = 17;
   repeated PointTaken taken = 18;
   repeated MachineRegion regions = 19;

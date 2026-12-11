@@ -272,15 +272,15 @@ fn held_unnamed(
             Some(R::GivenBack(given))
                 if given.node == node.0 && given.layer.as_ref() == Some(layer) =>
             {
-                for segment in &given.segments {
-                    held.remove(&(PoolVolumeName::from(segment.on.as_str()), segment.at));
+                for (on, at) in virtax_cluster::apply::given_back_places(given) {
+                    held.remove(&(PoolVolumeName::from(on.as_str()), at));
                 }
             }
             Some(R::Granted(granted))
                 if granted.by == node.0 && granted.to.as_ref() == Some(layer) =>
             {
-                for segment in granted.granted.iter().chain(&granted.also) {
-                    held.insert((PoolVolumeName::from(segment.on.as_str()), segment.at));
+                for (on, at) in virtax_cluster::apply::granted_places(granted) {
+                    held.insert((PoolVolumeName::from(on.as_str()), at));
                 }
             }
             _ => {}
@@ -737,6 +737,21 @@ fn batch_of(pending: &mut std::collections::VecDeque<Queued>) -> Vec<Queued> {
     pending.drain(..taken).collect()
 }
 
+/// `reported` with the places side by side it names as runs, for a cluster
+/// at rules 5, which reads them; any other report as it is.
+fn in_runs(mut reported: cluster::Reported) -> cluster::Reported {
+    match &mut reported.reported {
+        Some(cluster::reported::Reported::Granted(granted)) => {
+            virtax_cluster::apply::granted_by_runs(granted);
+        }
+        Some(cluster::reported::Reported::GivenBack(given)) => {
+            virtax_cluster::apply::given_back_by_runs(given);
+        }
+        _ => {}
+    }
+    reported
+}
+
 /// How many places one set of grants carries at most.
 const SET: usize = 64;
 
@@ -927,12 +942,13 @@ fn judged(
     }
     let came = match &reported.reported {
         Some(cluster::reported::Reported::Granted(granted)) => {
-            let held = |place: &cluster::Segment| {
-                agreed
-                    .segments()
-                    .holds(&place.on, place.at, &granted.by, granted.to.as_ref())
-            };
-            granted.granted.iter().chain(&granted.also).all(held)
+            virtax_cluster::apply::granted_places(granted)
+                .iter()
+                .all(|(on, at)| {
+                    agreed
+                        .segments()
+                        .holds(on, *at, &granted.by, granted.to.as_ref())
+                })
         }
         Some(cluster::reported::Reported::Moved(moved)) => !agreed
             .table::<virtax_cluster::state::Machines>()
@@ -1166,12 +1182,16 @@ async fn report_in_order(
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         let batch = batch_of(&mut pending);
+        let by_runs = virtax_cluster::rules_of(&repository.agreed().1) >= 5;
         let stamped: Vec<cluster::Reported> = batch
             .iter()
             .map(|report| {
                 sequence += 1;
                 match stamped(&report.reported, &by, incarnation, sequence).change {
-                    Some(cluster::change::Change::Reported(reported)) => reported,
+                    Some(cluster::change::Change::Reported(reported)) => match by_runs {
+                        true => in_runs(reported),
+                        false => reported,
+                    },
                     _ => unreachable!("a stamped report is a report"),
                 }
             })

@@ -4524,7 +4524,10 @@ pub fn pool_of(state: &State, worker: &str) -> Option<(u64, u64)> {
 pub(crate) mod held;
 
 mod pool;
-pub use pool::{Counts, Segments, places_as_runs};
+pub use pool::{
+    Counts, Segments, given_back_by_runs, given_back_places, granted_by_runs, granted_places,
+    places_as_runs,
+};
 #[cfg(test)]
 mod pool_tests;
 pub(crate) mod public;

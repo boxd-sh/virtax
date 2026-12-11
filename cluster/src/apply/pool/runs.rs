@@ -363,6 +363,101 @@ pub(crate) fn places_of_span(
     Ok((0..span.places).map(|place| (span.on.clone(), span.at + place * SEGMENT)))
 }
 
+/// Places named one by one, with each place that lies right after the one
+/// before it on the same pool volume folded into one run: the places that
+/// stand alone, and the runs, each of two places or more, in the order they
+/// were named.
+fn folded(places: Vec<(String, u64)>) -> (Vec<(String, u64)>, Vec<proto::PlaceSpan>) {
+    let mut spans: Vec<proto::PlaceSpan> = Vec::new();
+    for (on, at) in places {
+        match spans.last_mut() {
+            Some(last)
+                if last.on == on
+                    && last.at.checked_add(last.places.saturating_mul(SEGMENT)) == Some(at) =>
+            {
+                last.places += 1;
+            }
+            _ => spans.push(proto::PlaceSpan { on, at, places: 1 }),
+        }
+    }
+    let (alone, runs): (Vec<proto::PlaceSpan>, Vec<proto::PlaceSpan>) =
+        spans.into_iter().partition(|span| span.places == 1);
+    (
+        alone.into_iter().map(|span| (span.on, span.at)).collect(),
+        runs,
+    )
+}
+
+/// A set of grants named by runs, for a cluster at rules 5: the places of
+/// `also` that lie side by side go as runs, the first place stays where it
+/// is. Below rules 5 a report is never given runs, as the cluster would drop
+/// them.
+pub fn granted_by_runs(granted: &mut proto::reported::Granted) {
+    let also: Vec<(String, u64)> = std::mem::take(&mut granted.also)
+        .into_iter()
+        .map(|place| (place.on, place.at))
+        .collect();
+    let (alone, runs) = folded(also);
+    granted.also = alone
+        .into_iter()
+        .map(|(on, at)| proto::Segment {
+            on,
+            at,
+            r#use: granted
+                .granted
+                .as_ref()
+                .and_then(|first| first.r#use.clone()),
+        })
+        .collect();
+    granted.runs.extend(runs);
+}
+
+/// A give-back named by runs, for a cluster at rules 5.
+pub fn given_back_by_runs(given: &mut proto::reported::GivenBack) {
+    let named: Vec<(String, u64)> = std::mem::take(&mut given.segments)
+        .into_iter()
+        .map(|place| (place.on, place.at))
+        .collect();
+    let (alone, runs) = folded(named);
+    given.segments = alone
+        .into_iter()
+        .map(|(on, at)| proto::SegmentAt { on, at })
+        .collect();
+    given.runs.extend(runs);
+}
+
+/// Every place a set of grants names, the places of its runs among them; a
+/// run that names no place, or runs past the end, names none.
+pub fn granted_places(granted: &proto::reported::Granted) -> Vec<(String, u64)> {
+    let mut places: Vec<(String, u64)> = granted
+        .granted
+        .iter()
+        .chain(&granted.also)
+        .map(|place| (place.on.clone(), place.at))
+        .collect();
+    for span in &granted.runs {
+        if let Ok(named) = places_of_span(span) {
+            places.extend(named);
+        }
+    }
+    places
+}
+
+/// Every place a give-back names, the places of its runs among them.
+pub fn given_back_places(given: &proto::reported::GivenBack) -> Vec<(String, u64)> {
+    let mut places: Vec<(String, u64)> = given
+        .segments
+        .iter()
+        .map(|place| (place.on.clone(), place.at))
+        .collect();
+    for span in &given.runs {
+        if let Ok(named) = places_of_span(span) {
+            places.extend(named);
+        }
+    }
+    places
+}
+
 impl State {
     /// Each of `places` held as `held` says, the places side by side held
     /// as one run.

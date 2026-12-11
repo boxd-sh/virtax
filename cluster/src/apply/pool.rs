@@ -238,7 +238,9 @@ mod rules_tests;
 pub(crate) mod runs;
 mod segments;
 
-pub use runs::places_as_runs;
+pub use runs::{
+    given_back_by_runs, given_back_places, granted_by_runs, granted_places, places_as_runs,
+};
 pub use segments::{Counts, Segments};
 
 /// What a worker's storage keeps after it started: a memory or state layer
