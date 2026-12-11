@@ -277,3 +277,33 @@ fn the_points_of_a_machine_are_listed_reading_its_points_alone_however_many_othe
     );
     assert_eq!(listed_few, listed_many);
 }
+
+#[test]
+fn from_the_fifth_rules_points_are_listed_in_the_order_they_were_captured_in() {
+    let mut state = State::from(proto::State {
+        rules: 5,
+        ..Default::default()
+    });
+    let put = |state: &mut State, id: &str| {
+        let Ok(_) = state.put::<Points>(Point {
+            id: String::from(id),
+            of: String::from("mch_1"),
+            ..Default::default()
+        });
+    };
+    for id in ["pnt_c", "pnt_a", "pnt_b"] {
+        put(&mut state, id);
+    }
+    state.delete::<Points>(&String::from("pnt_c"));
+    put(&mut state, "pnt_c");
+    let all = listed(&state, &ListRequest::default());
+    assert_eq!(ids(&all.points), ["pnt_a", "pnt_b", "pnt_c"]);
+    let of = listed(
+        &state,
+        &ListRequest {
+            of: Some(String::from("mch_1")),
+            ..Default::default()
+        },
+    );
+    assert_eq!(ids(&of.points), ["pnt_a", "pnt_b", "pnt_c"]);
+}

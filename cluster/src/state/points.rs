@@ -46,8 +46,19 @@ index!(
 
 indexes!(pub PointIndexes for Points { ByDisk, Unready, ByOf });
 
-/// A point refers to the state layer its state is kept in, named by it.
+impl super::Ordered for Points {
+    const TAKEN: &'static str = "points_taken";
+}
+
+impl super::Beside<Points> for super::taken::Taken<Points> {}
+
+/// A point refers to the state layer its state is kept in, named by it, and
+/// from the fifth rules is numbered beside it in the order it was captured.
 impl Feeds for Points {
+    fn taken(state: &mut super::State, key: &String, taking: super::Taking) {
+        super::taken::taken::<Points>(state, key, taking);
+    }
+
     fn feed(derived: &mut Derived, before: Option<&model::Point>, after: Option<&model::Point>) {
         let state = |point: &model::Point| LayerRef::State(point.id.clone());
         derived.layers.moved(before.map(state), after.map(state));

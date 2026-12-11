@@ -340,6 +340,9 @@ message State {
   // From rules 5, the last number given for each kind taken in under one,
   // by the kind's field.
   repeated Counter counted = 42;
+  // From rules 5, the number each point was taken in under: the order the
+  // points were captured in, kept beside the points and never in them.
+  repeated TakenIn points_taken = 43;
 }
 
 // A thing of an ordered kind and the number it was taken in under, counted

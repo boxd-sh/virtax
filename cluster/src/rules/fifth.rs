@@ -22,11 +22,18 @@ pub struct Step {
 /// the rows in the order they stand at the raise ([`crate::state::Table::in_order`],
 /// by rank, never a table's numbers) and writes through [`State::put`] and
 /// [`State::delete`], so the raise is the same on every node.
-pub const AT_THE_RAISE: &[Step] = &[Step {
-    name: "the members numbered in the order they joined in",
-    owner: "stage 3, the raise's frame",
-    run: crate::state::taken::numbered::<crate::state::Members>,
-}];
+pub const AT_THE_RAISE: &[Step] = &[
+    Step {
+        name: "the members numbered in the order they joined in",
+        owner: "stage 3, the raise's frame",
+        run: crate::state::taken::numbered::<crate::state::Members>,
+    },
+    Step {
+        name: "the points numbered in the order they were captured in",
+        owner: "points and taken",
+        run: crate::state::taken::numbered::<crate::state::Points>,
+    },
+];
 
 /// An order that decides an outcome below the fifth rules, by where a row
 /// stands, and that no carrier holds yet: the kind, what will carry it,
@@ -55,11 +62,6 @@ pub const WAITING: &[Waiting] = &[
         kind: "networks",
         carrier: "a kind beside it: the number it was taken in under, for the networks list",
         owner: "networks, gateways, listeners, ports, ranges",
-    },
-    Waiting {
-        kind: "points",
-        carrier: "a kind beside it: the number it was taken in under, for the points list",
-        owner: "points and taken",
     },
     Waiting {
         kind: "ports",

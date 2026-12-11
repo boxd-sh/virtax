@@ -224,7 +224,8 @@ held!(
     images: Table<Images>,
     reported: Table<ReportedUpTo>,
     members_taken: Table<Taken<Members>>,
-    counted: Table<Counters>;
+    counted: Table<Counters>,
+    points_taken: Table<Taken<Points>>;
     #[cfg(test)] tests:
     clashing: Table<Clashing>,
     numbered: Positions<Numbered>,

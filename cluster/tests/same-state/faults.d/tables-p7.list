@@ -41,3 +41,5 @@ forget-taken-never-unit@apply::points_cost|cluster/src/apply/pool.rs|what was ta
 taken-feed-same-length-same@state::tests::points|cluster/src/state/points.rs|a write of what was taken that keeps the number of layers feeds nothing|s/    if before == after \{/    if before.len() == after.len() {/
 taken-report-ties-nothing|cluster/src/apply.rs|a taken report of a hidden point leaves it tied to no machine|s/                            known\.machine\.clone_from\(owner\);\n//
 taken-report-ties-nothing-unit@apply::points_held|cluster/src/apply.rs|a taken report of a hidden point leaves it tied to no machine|s/                            known\.machine\.clone_from\(owner\);\n//
+points-never-numbered@apply::points_fifth|cluster/src/state/points.rs|from the fifth rules a point is given no number beside it|s/        super::taken::taken::<Points>\(state, key, taking\);/        let _ = (state, key, taking);/
+points-listed-where-they-stand@virtax-control=point::tests|control/bin/src/point.rs|from the fifth rules control lists the points where they stand, not by their numbers|s/            \.taken_order::<Points>\(\)/            .table::<Points>().in_order()/

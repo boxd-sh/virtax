@@ -148,11 +148,18 @@ impl Feeds for Counters {}
 /// The kinds kept beside the ordered kinds, by field: what the layer writes
 /// of their order, in key order by construction, which no write of theirs
 /// puts in another order and nothing reads but [`State::taken_order`].
-pub const KEPT_BESIDE: &[&str] = &[<Taken<super::Members> as Field>::FIELD, Counters::FIELD];
+pub const KEPT_BESIDE: &[&str] = &[
+    <Taken<super::Members> as Field>::FIELD,
+    Counters::FIELD,
+    <Taken<super::Points> as Field>::FIELD,
+];
 
 /// The ordered kinds, by field: each takes its order for an answer or a
 /// choice among equals from [`State::taken_order`] alone.
-pub const ORDERED: &[&str] = &[<super::Members as Field>::FIELD];
+pub const ORDERED: &[&str] = &[
+    <super::Members as Field>::FIELD,
+    <super::Points as Field>::FIELD,
+];
 
 /// What a write of the layer did to a thing of an ordered kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,5 +285,29 @@ impl State {
             ),
             false => Box::new(self.table::<K>().in_order()),
         }
+    }
+
+    /// `rows` of `K`, given in the order they stand (a few, found through
+    /// an index), in the order the cluster took them in: from the fifth
+    /// rules by the numbers kept beside them, one read each; below them as
+    /// given.
+    pub fn in_taken_order<'a, K: Ordered>(
+        &'a self,
+        rows: impl IntoIterator<Item = &'a K::Row>,
+    ) -> Vec<&'a K::Row>
+    where
+        Taken<K>: Beside<K>,
+    {
+        let mut rows: Vec<&K::Row> = rows.into_iter().collect();
+        if crate::rules::fifth(self) {
+            let taken = self.table::<Taken<K>>();
+            rows.sort_by_cached_key(|row| {
+                taken
+                    .on::<TakenThing>(&K::key(row))
+                    .next()
+                    .map_or(u64::MAX, |taken| taken.number)
+            });
+        }
+        rows
     }
 }
