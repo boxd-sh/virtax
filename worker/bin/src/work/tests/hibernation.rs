@@ -2462,3 +2462,66 @@ async fn a_start_with_its_clock_behind_the_last_one_has_its_first_report_applied
     assert_eq!(reports_of_worker(&staged), Some((chosen, 1)));
     staged.down().await;
 }
+
+/// The worker's own view (its `state` and `agreed`) holds the disks being
+/// made and the images' layers of the cluster's agreed state, which keeps
+/// them as tables: made out of key order, one disk unresolved, one making an
+/// image's layer and one waiting for it, and that layer among the images.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_worker_s_view_holds_the_disks_being_made_and_the_images_layers_of_the_agreed_state() {
+    let staged = Staged::up(7).await;
+    for disk in ["dsk_z", "dsk_m", "dsk_a"] {
+        staged
+            .propose(cluster::change::Change::DiskFromImage(
+                cluster::DiskFromImage {
+                    id: disk.to_owned(),
+                    image: "alpine:3.20".to_owned(),
+                    live: format!("{disk}-live"),
+                    ..Default::default()
+                },
+            ))
+            .await;
+    }
+    let digest = format!("sha256:{}", "a3".repeat(32));
+    for disk in ["dsk_z", "dsk_a"] {
+        staged
+            .propose(cluster::change::Change::Reported(cluster::Reported {
+                reported: Some(cluster::reported::Reported::Resolved(
+                    cluster::reported::Resolved {
+                        disk: disk.to_owned(),
+                        digest: digest.clone(),
+                    },
+                )),
+                ..Default::default()
+            }))
+            .await;
+    }
+    let layer = LayerName::from(format!("image-{}-n1", "a3".repeat(12)).as_str());
+    let seen = |state: &crate::state::State| {
+        let step = |disk: &str| {
+            state
+                .making
+                .get(&VolumeName::from(disk))
+                .map(|making| making.step.clone())
+        };
+        (
+            matches!(step("dsk_z"), Some(Step::Make { layer: made, .. }) if made == layer),
+            matches!(step("dsk_a"), Some(Step::Wait)),
+            matches!(step("dsk_m"), Some(Step::Resolve(_))),
+            state.images.contains(&layer),
+        )
+    };
+    tokio::time::timeout(PATIENCE, async {
+        while seen(&staged.real.agreed()) != (true, true, true, true) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker's agreed view holds the makings and the image's layer");
+    assert_eq!(
+        seen(&staged.real.state()),
+        (true, true, true, true),
+        "and so does its view with its own changes"
+    );
+    staged.down().await;
+}
