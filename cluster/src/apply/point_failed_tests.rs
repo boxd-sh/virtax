@@ -205,7 +205,7 @@ fn a_point_whose_machine_stops_before_its_state_is_kept_fails_says_why_and_start
     );
     assert!(
         state
-            .table::<Taken>()
+            .table::<PointsTaken>()
             .in_order()
             .all(|taken| taken.point != "p1")
     );

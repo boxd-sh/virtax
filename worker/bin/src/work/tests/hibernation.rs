@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tokio_stream::StreamExt;
 use virtax_cluster::proto as cluster;
-use virtax_cluster::state::{Points, Taken as PointsTaken};
+use virtax_cluster::state::{Points, PointsTaken};
 use virtax_cluster::{Cluster as Nodes, Common, Learner, Node, NodeAddress, NodeName, ports};
 use virtax_host_module::Pages;
 use virtax_machine::Bytes;

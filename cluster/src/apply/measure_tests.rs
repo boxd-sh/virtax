@@ -319,7 +319,7 @@ fn measure_apply_against_the_state_s_size() {
             state.volumes.len(),
             state.layers.len(),
             state.table::<Points>().len(),
-            state.table::<Taken>().len(),
+            state.table::<PointsTaken>().len(),
             state.segments.len(),
         );
         let mut rows: Vec<(String, (Duration, Duration))> = vec![(

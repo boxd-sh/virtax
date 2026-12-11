@@ -3,6 +3,7 @@
 //! follow a change, and nothing more.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use super::kinds::{Registered, Slots};
 use super::table::Field;
@@ -92,6 +93,14 @@ impl Touched {
         self.slots.is_empty()
     }
 
+    /// What this and then `later` touched, as one take over both would
+    /// have noted it: for each key, the row before the first write and
+    /// after the last, a key whose row and place came back to what they
+    /// were dropped; a kind taken in whole in either is taken in whole.
+    pub fn then(&mut self, later: Touched) {
+        self.slots.then(later.slots);
+    }
+
     pub(super) fn whole<K: Registered>(&mut self) {
         *K::touched_mut(self) = Some(Rows::Whole);
     }
@@ -123,5 +132,38 @@ impl Touched {
 impl std::fmt::Debug for Touched {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list().entries(self.kinds()).finish()
+    }
+}
+
+/// What `later` came to for a kind, laid over what `into` came to.
+pub(super) fn then<K: Field>(into: &mut Option<Rows<K>>, later: Option<Rows<K>>) {
+    let Some(later) = later else {
+        return;
+    };
+    let Some(Rows::Changed(changed)) = into else {
+        if into.is_none() {
+            *into = Some(later);
+        }
+        return;
+    };
+    let Rows::Changed(later) = later else {
+        *into = Some(Rows::Whole);
+        return;
+    };
+    for (key, wrote) in later {
+        match changed.entry(key) {
+            Entry::Vacant(vacant) => {
+                vacant.insert(wrote);
+            }
+            Entry::Occupied(mut occupied) => {
+                occupied.get_mut().after = wrote.after;
+                if occupied.get().before == occupied.get().after {
+                    occupied.remove();
+                }
+            }
+        }
+    }
+    if changed.is_empty() {
+        *into = None;
     }
 }

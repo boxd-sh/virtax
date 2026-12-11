@@ -7,7 +7,7 @@ use super::{Change, Repository, of_the_pool};
 use crate::apply;
 use crate::proto;
 use crate::raft::Shared;
-use crate::state::{Accounts, Points, State, Taken};
+use crate::state::{Accounts, Points, PointsTaken, State};
 
 fn account(issuer: &str, credential: u8) -> Change {
     Change {
@@ -126,7 +126,7 @@ fn differs(view: &State, want: &State, what: &str) {
     if view.table::<Points>() != want.table::<Points>() {
         println!("rv: {what}: differs in points");
     }
-    if view.table::<Taken>() != want.table::<Taken>() {
+    if view.table::<PointsTaken>() != want.table::<PointsTaken>() {
         println!("rv: {what}: differs in taken");
     }
     part!(

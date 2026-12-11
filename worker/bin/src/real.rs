@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 use virtax_cluster::proto::{self as cluster, ChainLayer, chain_layer, segment, stored_layer_name};
-use virtax_cluster::state::{Images, Makings, Points, ReportedUpTo, Taken as PointsTaken};
+use virtax_cluster::state::{Images, Makings, Points, PointsTaken, ReportedUpTo};
 use virtax_cluster::{Common, Usage};
 use virtax_machine::proto::{self as model, device};
 

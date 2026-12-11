@@ -578,7 +578,7 @@ fn repository(root: &Path) -> Vec<PathBuf> {
 }
 
 /// The repository's Rust sources.
-fn sources(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn sources(root: &Path) -> Vec<PathBuf> {
     repository(root)
         .into_iter()
         .filter(|path| path.extension() == Some("rs".as_ref()))
@@ -1637,9 +1637,13 @@ mod derived;
 pub(in crate::state) mod holdings;
 mod images;
 mod indexes;
+mod keeper;
+mod kept_logs;
+pub(super) mod keys;
 mod members;
 mod paired;
 mod points;
+mod taken;
 mod walk;
 mod writes;
 
@@ -1822,7 +1826,7 @@ fn a_state_made_from_anything_but_a_literal_is_found_however_it_is_spelled() {
 /// State from a rest at all: `From<proto::State>` and `State::from_ordered`
 /// exist only with the crate's `from-rest` feature, which only
 /// dev-dependencies turn on, and `./check`'s plain `cargo build --workspace`
-/// builds every program without it ([`the_from_rest_feature_is_turned_on_by_dev_dependencies_alone`]).
+/// builds every program without it ([`the_dev_only_features_are_turned_on_by_dev_dependencies_alone`]).
 /// In a test, enable `from-rest` through a dev-dependency on this crate.
 /// Two ways round it stay open to a program: decoding a rest's own bytes
 /// (`State::decode(&rest.encode_to_vec())`, which gives empty tables) and
@@ -1882,11 +1886,16 @@ fn a_state_is_made_only_from_a_literal_but_where_listed() {
     );
 }
 
-/// Where a manifest (`relative`, `text`) names the cluster crate's
-/// `from-rest` feature outside a dev-dependencies table and the feature's
-/// own declaration, the line `from-rest = []` in the cluster crate's
+/// The cluster crate's features that only dev-dependencies may turn on:
+/// `from-rest`, which lets a State be made from a rest, and `rules-five`,
+/// which raises a state to the fifth rules before any build offers them.
+const DEV_ONLY: [&str; 2] = ["from-rest", "rules-five"];
+
+/// Where a manifest (`relative`, `text`) names one of the cluster crate's
+/// [`DEV_ONLY`] features outside a dev-dependencies table and the feature's
+/// own declaration, the line `<feature> = []` in the cluster crate's
 /// `[features]`: each such line with its table. Comment lines are not read.
-fn from_rest_named_out_of_place(relative: &Path, text: &str) -> Vec<String> {
+fn dev_only_named_out_of_place(relative: &Path, text: &str) -> Vec<String> {
     let mut named = Vec::new();
     let mut table = String::new();
     for line in text.lines() {
@@ -1895,31 +1904,33 @@ fn from_rest_named_out_of_place(relative: &Path, text: &str) -> Vec<String> {
             table = line.trim_matches(['[', ']']).to_owned();
             continue;
         }
-        if !line.contains("from-rest") || line.starts_with('#') {
+        if line.starts_with('#') {
             continue;
         }
         let squeezed: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-        let declared = relative == Path::new("cluster/Cargo.toml")
-            && table == "features"
-            && squeezed == "from-rest=[]";
-        let dev = table == "dev-dependencies"
-            || table.starts_with("dev-dependencies.")
-            || table.ends_with(".dev-dependencies");
-        if !declared && !dev {
-            named.push(format!("{}: [{table}] {line}", relative.display()));
+        for feature in DEV_ONLY.iter().filter(|feature| line.contains(**feature)) {
+            let declared = relative == Path::new("cluster/Cargo.toml")
+                && table == "features"
+                && squeezed == format!("{feature}=[]");
+            let dev = table == "dev-dependencies"
+                || table.starts_with("dev-dependencies.")
+                || table.ends_with(".dev-dependencies");
+            if !declared && !dev {
+                named.push(format!("{}: [{table}] {line}", relative.display()));
+            }
         }
     }
     named
 }
 
-/// The cluster crate's `from-rest` feature, which lets a State be made from
-/// a rest, is turned on by dev-dependencies alone: named under any other
-/// table of any manifest, the cluster crate's own `[features]` but its
-/// declaration included (a default, or a feature a program turns on such as
-/// `telemetry`), it would be unified into every program's plain build, and
-/// the gate would stand open without a word.
+/// The cluster crate's [`DEV_ONLY`] features are turned on by
+/// dev-dependencies alone: named under any other table of any manifest,
+/// the cluster crate's own `[features]` but its declaration included (a
+/// default, or a feature a program turns on such as `telemetry`), one would
+/// be unified into every program's plain build, and its gate would stand
+/// open without a word.
 #[test]
-fn the_from_rest_feature_is_turned_on_by_dev_dependencies_alone() {
+fn the_dev_only_features_are_turned_on_by_dev_dependencies_alone() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("the workspace");
@@ -1928,17 +1939,129 @@ fn the_from_rest_feature_is_turned_on_by_dev_dependencies_alone() {
         .flat_map(|manifest| {
             let relative = manifest.strip_prefix(workspace).expect("under it");
             let text = std::fs::read_to_string(manifest).expect("read");
-            from_rest_named_out_of_place(relative, &text)
+            dev_only_named_out_of_place(relative, &text)
         })
         .collect();
     assert!(
         named.is_empty(),
-        "from-rest is named outside the cluster crate's declaration of it and the dev-dependencies: {named:#?}"
+        "a dev-only feature is named outside the cluster crate's declaration of it and the dev-dependencies: {named:#?}"
+    );
+}
+
+/// Every place the workspace turns on the cluster crate's `keeper-rig`
+/// feature, read from cargo's own account of its packages (`cargo
+/// metadata`): a dependency on the crate with it, a feature of any package
+/// that turns it on (a default included), a target that requires it.
+fn keeper_rig_turned_on(metadata: &serde_json::Value) -> Vec<String> {
+    let each = |value: &serde_json::Value, field: &str| -> Vec<serde_json::Value> {
+        value[field].as_array().cloned().unwrap_or_default()
+    };
+    let mut found = Vec::new();
+    for package in each(metadata, "packages") {
+        let name = package["name"].as_str().unwrap_or_default();
+        for dependency in each(&package, "dependencies") {
+            if dependency["name"] == "virtax-cluster"
+                && each(&dependency, "features")
+                    .iter()
+                    .any(|feature| feature == "keeper-rig")
+            {
+                found.push(format!("{name} depends on virtax-cluster with it"));
+            }
+        }
+        for (feature, turns) in package["features"].as_object().into_iter().flatten() {
+            for turned in turns.as_array().into_iter().flatten() {
+                if turned
+                    .as_str()
+                    .is_some_and(|turned| turned.ends_with("keeper-rig"))
+                {
+                    found.push(format!("{name}'s feature {feature} turns it on"));
+                }
+            }
+        }
+        for target in each(&package, "targets") {
+            if each(&target, "required-features")
+                .iter()
+                .any(|feature| feature == "keeper-rig")
+            {
+                found.push(format!(
+                    "{name}'s target {} requires it",
+                    target["name"].as_str().unwrap_or_default()
+                ));
+            }
+        }
+    }
+    found
+}
+
+/// The cluster crate's `keeper-rig` feature, which lets a program outside
+/// the crate reach the keeper, is turned on by nothing but the power-cut
+/// rig, the one example that requires it: turned on anywhere else it would
+/// be unified into every program's plain build. Read from `cargo metadata`,
+/// not from the manifests' text, so that no spelling of a manifest passes
+/// it by.
+#[test]
+fn the_keeper_rig_feature_is_required_by_the_power_cut_example_alone() {
+    let output = std::process::Command::new(env!("CARGO"))
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("cargo metadata runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("cargo metadata's JSON");
+    let cluster = metadata["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|package| package["name"] == "virtax-cluster")
+        .expect("the cluster crate");
+    assert_eq!(
+        cluster["features"]["keeper-rig"],
+        serde_json::json!([]),
+        "the feature is declared and turns nothing else on"
+    );
+    assert_eq!(
+        keeper_rig_turned_on(&metadata),
+        ["virtax-cluster's target powercut requires it"]
     );
 }
 
 #[test]
-fn the_from_rest_feature_is_found_wherever_else_a_manifest_turns_it_on() {
+fn the_keeper_rig_feature_is_found_wherever_else_cargo_says_it_is_on() {
+    let leaks = [
+        serde_json::json!({"packages": [{"name": "virtax-control", "dependencies": [
+            {"name": "virtax-cluster", "rename": "cluster", "features": ["keeper-rig"]}]}]}),
+        serde_json::json!({"packages": [{"name": "virtax-cluster", "features": {
+            "default": ["keeper-rig"], "keeper-rig": []}}]}),
+        serde_json::json!({"packages": [{"name": "virtax-control", "features": {
+            "testing": ["cluster?/keeper-rig"]}}]}),
+        serde_json::json!({"packages": [{"name": "virtax-cluster", "targets": [
+            {"name": "same", "required-features": ["keeper-rig"]}]}]}),
+    ];
+    for leak in leaks {
+        assert_eq!(keeper_rig_turned_on(&leak).len(), 1, "not found: {leak}");
+    }
+}
+
+#[test]
+fn the_dev_only_features_are_found_wherever_else_a_manifest_turns_one_on() {
+    for feature in DEV_ONLY {
+        found_out_of_place(feature);
+    }
+}
+
+fn found_out_of_place(feature: &str) {
+    let named = |text: &str| text.replace("from-rest", feature);
     let cluster = Path::new("cluster/Cargo.toml");
     let control = Path::new("control/bin/Cargo.toml");
     let leaks = [
@@ -1974,7 +2097,7 @@ fn the_from_rest_feature_is_found_wherever_else_a_manifest_turns_it_on() {
     ];
     for (relative, text) in leaks {
         assert_eq!(
-            from_rest_named_out_of_place(relative, text).len(),
+            dev_only_named_out_of_place(relative, &named(text)).len(),
             1,
             "not found: {}: {text}",
             relative.display()
@@ -1997,7 +2120,7 @@ fn the_from_rest_feature_is_found_wherever_else_a_manifest_turns_it_on() {
     ];
     for (relative, text) in fine {
         assert_eq!(
-            from_rest_named_out_of_place(relative, text),
+            dev_only_named_out_of_place(relative, &named(text)),
             Vec::<String>::new(),
             "{}: {text}",
             relative.display()

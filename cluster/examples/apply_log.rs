@@ -20,7 +20,7 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto::{self, Change};
-use virtax_cluster::state::{State, Taken};
+use virtax_cluster::state::{PointsTaken, State};
 
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -80,8 +80,8 @@ fn without_maps(state: &State) -> State {
         regions: state.regions.clone(),
         ..Default::default()
     });
-    for taken in state.table::<Taken>().in_order() {
-        let Ok(_) = parts.put::<Taken>(taken.clone());
+    for taken in state.table::<PointsTaken>().in_order() {
+        let Ok(_) = parts.put::<PointsTaken>(taken.clone());
     }
     parts
 }

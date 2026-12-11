@@ -37,7 +37,7 @@ fn point_ids(state: &State) -> Vec<String> {
 
 fn taken_points(state: &State) -> Vec<String> {
     state
-        .table::<Taken>()
+        .table::<PointsTaken>()
         .in_order()
         .map(|taken| taken.point.clone())
         .collect()
@@ -110,7 +110,7 @@ fn a_taken_report_keeps_a_known_point_in_its_place_and_puts_a_new_one_last() {
     }
     assert_eq!(taken_points(&state), ["pnt_b", "pnt_a", "pnt_c"]);
     let memory = state
-        .table::<Taken>()
+        .table::<PointsTaken>()
         .get(&String::from("pnt_b"))
         .and_then(|taken| taken.taken.clone())
         .map(|made| made.memory[0].layers.clone());
@@ -134,7 +134,7 @@ fn what_is_taken_out_by_machine_is_what_the_list_retain_took_out() {
     let kept = |known: &proto::PointTaken| known.point == "mch_1.hibernate.2";
     listed.retain(|known| known.machine != "mch_1" || kept(known));
     drop_taken_of(&mut state, "mch_1", kept);
-    let held: Vec<proto::PointTaken> = state.table::<Taken>().in_order().cloned().collect();
+    let held: Vec<proto::PointTaken> = state.table::<PointsTaken>().in_order().cloned().collect();
     assert_eq!(held, listed);
     drop_taken_tied(&mut state, "mch_2.move.1", "mch_1");
     assert_eq!(
@@ -160,7 +160,7 @@ fn a_point_kept_marks_what_was_taken_of_it_kept_in_its_place() {
     assert!(outcome.is_ok(), "{outcome:?}");
     assert_eq!(taken_points(&state), ["pnt_a", "pnt_b"]);
     let kept: Vec<bool> = state
-        .table::<Taken>()
+        .table::<PointsTaken>()
         .in_order()
         .map(|taken| taken.kept)
         .collect();
@@ -325,7 +325,7 @@ fn a_hidden_point_tied_to_its_hibernating_machine_keeps_its_place() {
     );
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     let held: Vec<(String, String)> = state
-        .table::<Taken>()
+        .table::<PointsTaken>()
         .in_order()
         .map(|taken| (taken.point.clone(), taken.machine.clone()))
         .collect();
@@ -369,7 +369,7 @@ fn a_move_ties_what_was_taken_to_its_machine_in_its_place() {
     );
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     let held: Vec<(String, String)> = state
-        .table::<Taken>()
+        .table::<PointsTaken>()
         .in_order()
         .map(|taken| (taken.point.clone(), taken.machine.clone()))
         .collect();
@@ -540,7 +540,7 @@ fn a_point_ready_before_what_was_taken_of_it_has_its_disk_made_ready_once_that_i
         !state.disks[0].ready && !state.disks[1].ready,
         "a ready point with nothing taken of it leaves its disk as it was"
     );
-    let Ok(_) = state.put::<Taken>(taken("pnt_a", "", false));
+    let Ok(_) = state.put::<PointsTaken>(taken("pnt_a", "", false));
     settle_points(&mut state);
     assert!(
         state.disks[0].ready,

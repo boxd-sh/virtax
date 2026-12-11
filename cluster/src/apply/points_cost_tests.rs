@@ -179,7 +179,7 @@ fn forgetting_what_was_taken_reads_what_has_no_point_alone_however_many_points_h
         );
         let cost = cost_of(|| pool::forget_taken(&mut state));
         let left: Vec<String> = state.derived().unpointed().alone().cloned().collect();
-        (cost, left, state.table::<Taken>().len())
+        (cost, left, state.table::<PointsTaken>().len())
     };
     let ((few, left, held), (many, _, held_many)) = (cost(1_000), cost(100_000));
     assert_eq!(few, many, "the same reads with a hundred times the points");

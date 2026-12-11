@@ -574,7 +574,7 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         let points = |state: &virtax_cluster::state::State| {
             (
                 state.table::<virtax_cluster::state::Points>().len(),
-                state.table::<virtax_cluster::state::Taken>().len(),
+                state.table::<virtax_cluster::state::PointsTaken>().len(),
             )
         };
         assert_eq!(points(&leader), (1, 1));

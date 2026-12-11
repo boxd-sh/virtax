@@ -116,11 +116,32 @@
 pub mod declare;
 pub mod derived;
 pub mod images;
+#[cfg_attr(
+    not(any(test, feature = "keeper-rig")),
+    expect(dead_code, reason = "no node keeps its state here until rules 5")
+)]
+#[cfg_attr(
+    feature = "keeper-rig",
+    allow(dead_code, reason = "the power-cut rig uses a part of it")
+)]
+mod keeper;
+#[cfg_attr(
+    not(any(test, feature = "keeper-rig")),
+    expect(dead_code, reason = "the keeper, beside it, is its first user")
+)]
+#[cfg_attr(
+    feature = "keeper-rig",
+    allow(dead_code, reason = "the power-cut rig uses a part of it")
+)]
+mod keys;
 pub mod kinds;
 mod layer;
 pub mod members;
 pub mod points;
+#[cfg(feature = "keeper-rig")]
+pub mod rig;
 pub mod table;
+pub mod taken;
 pub mod touched;
 
 pub use derived::{Counted, Derived, LayerRef, Unpointed};
@@ -130,12 +151,15 @@ pub use images::{
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::State;
 pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_name};
-pub use points::{ByDisk, ByMachine, ByOf, Points, Taken, Unready};
+pub use points::{ByDisk, ByMachine, ByOf, Points, PointsTaken, Unready};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{
     Changed, Clash, ClashOf, Cost, Cursor, Entries, Field, Has, Index, Indexes, Kind, NoIndexes,
-    Paged, Pairs, Table, Untaken, Values,
+    Order, Paged, Pairs, Table, Untaken, Values,
+};
+pub use taken::{
+    Beside, Counters, KEPT_BESIDE, ORDERED, Ordered, Taken, TakenIndexes, TakenThing, Taking,
 };
 pub use touched::{Placed, Rows, Touched, Written, Wrote};
 

@@ -60,16 +60,16 @@ impl Feeds for Points {
 /// What was taken of each point, by the point (a hidden one too): a report
 /// that a point was taken puts it in place or last, and it is otherwise
 /// changed in place or removed.
-pub struct Taken;
+pub struct PointsTaken;
 
-impl Field for Taken {
+impl Field for PointsTaken {
     const FIELD: &'static str = "taken";
     type Key = String;
     type Row = proto::PointTaken;
 }
 
-impl Kind for Taken {
-    type Indexes = TakenIndexes;
+impl Kind for PointsTaken {
+    type Indexes = PointsTakenIndexes;
 
     fn key(row: &proto::PointTaken) -> String {
         row.point.clone()
@@ -79,14 +79,14 @@ impl Kind for Taken {
 index!(
     /// What was taken of the points of a machine, by the machine it is tied
     /// to: a row tied to none is in no entry.
-    pub ByMachine on Taken: String = |taken| (!taken.machine.is_empty()).then(|| taken.machine.clone())
+    pub ByMachine on PointsTaken: String = |taken| (!taken.machine.is_empty()).then(|| taken.machine.clone())
 );
 
-indexes!(pub TakenIndexes for Taken { ByMachine });
+indexes!(pub PointsTakenIndexes for PointsTaken { ByMachine });
 
 /// What was taken of a point refers to the point's state layer and to every
 /// memory layer of its regions, each as often as it names it.
-impl Feeds for Taken {
+impl Feeds for PointsTaken {
     fn feed(
         derived: &mut Derived,
         before: Option<&proto::PointTaken>,
@@ -168,7 +168,7 @@ pub(crate) fn holding_in(
         let Ok(_) = state.put::<Points>(point);
     }
     for taken in taken {
-        let Ok(_) = state.put::<Taken>(taken);
+        let Ok(_) = state.put::<PointsTaken>(taken);
     }
     let _ = state.take_touched();
     state

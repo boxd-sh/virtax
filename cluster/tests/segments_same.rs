@@ -28,7 +28,7 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use virtax_cluster::apply::{Outcome, apply_to as apply};
 use virtax_cluster::proto::{self, Change, change::Change as C, reported::Reported};
-use virtax_cluster::state::{State, Taken};
+use virtax_cluster::state::{PointsTaken, State};
 use virtax_machine::proto as model;
 
 struct Dice(u64);
@@ -727,8 +727,8 @@ fn without_maps(state: &State) -> State {
         regions: state.regions.clone(),
         ..Default::default()
     });
-    for taken in state.table::<Taken>().in_order() {
-        let Ok(_) = parts.put::<Taken>(taken.clone());
+    for taken in state.table::<PointsTaken>().in_order() {
+        let Ok(_) = parts.put::<PointsTaken>(taken.clone());
     }
     parts
 }

@@ -304,7 +304,7 @@ fn a_point_of_a_hibernated_machine_has_its_own_id_carries_what_the_hibernation_k
     ));
     assert!(
         state
-            .table::<Taken>()
+            .table::<PointsTaken>()
             .in_order()
             .any(|taken| taken.point == "m1.hibernate.1")
     );

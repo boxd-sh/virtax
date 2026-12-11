@@ -184,7 +184,7 @@ fn a_hibernated_machine_that_is_stopped_is_stopped_at_once_and_forgets_its_memor
         "what the hibernation kept is not started from"
     );
     assert_eq!(machine.gently, None);
-    assert!(state.table::<Taken>().is_empty());
+    assert!(state.table::<PointsTaken>().is_empty());
     done::<proto::Removed>(apply(
         &mut state,
         change(Change::RemoveMachine(proto::RemoveMachine {

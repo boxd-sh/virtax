@@ -46,7 +46,7 @@ fn before(old: &mut Old) {
         .iter()
         .any(|machine| machine.moving.is_some());
     let gone: Vec<String> = state
-        .table::<Taken>()
+        .table::<PointsTaken>()
         .in_order()
         .filter(|taken| {
             !(points.contains(&taken.point)
@@ -60,7 +60,7 @@ fn before(old: &mut Old) {
         .map(|taken| taken.point.clone())
         .collect();
     for point in gone {
-        state.delete::<Taken>(&point);
+        state.delete::<PointsTaken>(&point);
     }
     let unready: HashSet<String> = state
         .table::<Points>()
@@ -295,7 +295,7 @@ impl OldReferenced {
             .chain(images.iter().map(|image| image.layer.clone()))
             .collect();
         let memory = state
-            .table::<Taken>()
+            .table::<PointsTaken>()
             .in_order()
             .filter_map(|taken| taken.taken.as_ref())
             .flat_map(|made| made.memory.iter())
@@ -313,7 +313,7 @@ impl OldReferenced {
             .map(|point| point.id.clone())
             .chain(
                 state
-                    .table::<Taken>()
+                    .table::<PointsTaken>()
                     .in_order()
                     .map(|taken| taken.point.clone()),
             )

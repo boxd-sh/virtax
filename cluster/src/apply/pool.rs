@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use super::proto;
-use crate::state::{Images, Points, State, Table, Taken};
+use crate::state::{Images, Points, PointsTaken, State, Table};
 use proto::segment::Use;
 use proto::stored_layer_name::Name;
 
@@ -25,7 +25,7 @@ pub fn has_segments(state: &State, layer: &proto::StoredLayerName) -> bool {
 pub fn point_known(state: &State, point: &str) -> bool {
     let point = String::from(point);
     state.table::<Points>().get(&point).is_some()
-        || state.table::<Taken>().get(&point).is_some()
+        || state.table::<PointsTaken>().get(&point).is_some()
         || state.carried.values().any(|hidden| *hidden == point)
 }
 
@@ -39,7 +39,7 @@ fn referenced(state: &State, layer: &proto::StoredLayerName) -> bool {
                 || state.table::<Images>().names(name)
         }
         Some(Name::Memory(name)) => {
-            state.table::<Taken>().in_order().any(|taken| {
+            state.table::<PointsTaken>().in_order().any(|taken| {
                 taken.taken.as_ref().is_some_and(|made| {
                     made.memory
                         .iter()
@@ -118,7 +118,7 @@ struct Referenced<'a> {
 struct Referrers<'a> {
     volumes: &'a [proto::Volume],
     images: &'a Table<Images>,
-    taken: &'a Table<Taken>,
+    taken: &'a Table<PointsTaken>,
     regions: &'a [proto::MachineRegion],
     points: &'a Table<Points>,
     carried: &'a HashMap<String, String>,
@@ -207,7 +207,7 @@ pub(crate) fn replace_all(
 pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> super::Applied {
     let (points, taken) = (
         state.table::<Points>().clone(),
-        state.table::<Taken>().clone(),
+        state.table::<PointsTaken>().clone(),
     );
     let images = state.table::<Images>().clone();
     local_agreed(state.agreed_mut(), (&points, &taken), &images, by, local)
@@ -215,7 +215,7 @@ pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> sup
 
 fn local_agreed(
     state: &mut proto::State,
-    (points, taken): (&Table<Points>, &Table<Taken>),
+    (points, taken): (&Table<Points>, &Table<PointsTaken>),
     images: &Table<Images>,
     by: &str,
     local: &proto::reported::Local,
@@ -254,7 +254,7 @@ fn local_agreed(
 /// layer is asked once whether something refers to it.
 pub fn collect(state: &mut State) -> Collected {
     let sizes = (
-        state.table::<Taken>().len(),
+        state.table::<PointsTaken>().len(),
         state.point_on.len(),
         state.image_names,
         state.table::<Images>().len(),
@@ -266,7 +266,7 @@ pub fn collect(state: &mut State) -> Collected {
     super::images::forget_unmade(state);
     let (points, taken) = (
         state.table::<Points>().clone(),
-        state.table::<Taken>().clone(),
+        state.table::<PointsTaken>().clone(),
     );
     let images = state.table::<Images>().clone();
     let members = state.table::<crate::state::Members>().clone();
@@ -283,7 +283,7 @@ pub fn collect(state: &mut State) -> Collected {
 /// settled: `sizes` is what the state's sizes were before.
 fn collect_agreed(
     state: &mut proto::State,
-    (points, taken): (&Table<Points>, &Table<Taken>),
+    (points, taken): (&Table<Points>, &Table<PointsTaken>),
     images: &Table<Images>,
     members: &crate::state::Table<crate::state::Members>,
     sizes: (usize, usize, u64, usize, usize),
@@ -398,7 +398,7 @@ pub(super) fn forget_taken(state: &mut State) {
         .iter()
         .any(|machine| machine.moving.is_some());
     let gone: Vec<String> = state
-        .table::<Taken>()
+        .table::<PointsTaken>()
         .in_order_of(&alone)
         .filter(|taken| {
             !(carried.contains(taken.point.as_str())
@@ -409,7 +409,7 @@ pub(super) fn forget_taken(state: &mut State) {
         .map(|taken| taken.point.clone())
         .collect();
     for point in gone {
-        state.delete::<Taken>(&point);
+        state.delete::<PointsTaken>(&point);
     }
 }
 

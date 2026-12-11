@@ -8,8 +8,9 @@ use super::State;
 use super::derived::Derived;
 use super::images::{Images, Makings, ReportedUpTo};
 use super::members::Members;
-use super::points::{Points, Taken};
+use super::points::{Points, PointsTaken};
 use super::table::{Field, Kind, NoIndexes, Table, Untaken, untallied};
+use super::taken::{Counters, Taken, Taking};
 use super::touched::{Rows, Touched};
 use crate::proto;
 
@@ -60,6 +61,14 @@ macro_rules! held {
                 kinds.into_iter()
             }
 
+            /// What `later` touched laid over this, kind by kind: see
+            /// [`Touched::then`].
+            pub(super) fn then(&mut self, later: Self) {
+                $(super::touched::then(&mut self.$field, later.$field);)+
+                $($(#[cfg(test)]
+                super::touched::then(&mut self.$test, later.$test);)+)?
+            }
+
             /// Whether no kind was touched.
             pub(super) fn is_empty(&self) -> bool {
                 let empty = true $(&& self.$field.is_none())+;
@@ -80,6 +89,11 @@ macro_rules! held {
             /// The fields of the kinds held, in the order of the list: the
             /// protocol's `HELD_FIELDS`, which a test holds it to.
             pub const FIELDS: &'static [&'static str] = &[$(<$kind as Field>::FIELD,)+];
+
+            /// The fields of the test kinds, in the order of the list.
+            #[cfg(test)]
+            pub(super) const TEST_FIELDS: &'static [&'static str] =
+                &[$($(<$test_kind as Field>::FIELD,)+)?];
 
             /// Each line of the list: the name it gives the field, and its
             /// kind's field.
@@ -105,11 +119,13 @@ macro_rules! held {
                 Self::default()
             }
 
-            /// The fields held as tables, each with its rows as the agreed
-            /// state writes them, by field number.
-            fn fields(&self) -> Vec<(u32, Vec<u8>)> {
+            /// The fields held as tables but those in `but`, each with its
+            /// rows as the agreed state writes them, by field number.
+            fn fields(&self, but: &[&str]) -> Vec<(u32, Vec<u8>)> {
                 let mut fields = Vec::new();
-                $(fields.push(written(&self.$field));)+
+                $(if !but.contains(&<$kind as Field>::FIELD) {
+                    fields.push(written(&self.$field));
+                })+
                 fields.retain(|(_, bytes)| !bytes.is_empty());
                 fields.sort_by_key(|(number, _)| *number);
                 fields
@@ -141,6 +157,18 @@ macro_rules! held {
                     differing.push(<$kind as Field>::FIELD);
                 })+
                 differing
+            }
+
+            /// Every holding in the order of its keys from now on, but the
+            /// kinds `waits` names, which keep the order they were put in.
+            pub(super) fn stand_by_key(&mut self, waits: impl Fn(&str) -> bool) {
+                $(if !waits(<$kind as Field>::FIELD) {
+                    <$holding<$kind> as Holding>::stand_by_key(&mut self.$field);
+                })+
+                $($(#[cfg(test)]
+                if !waits(<$test_kind as Field>::FIELD) {
+                    <$test_holding<$test_kind> as Holding>::stand_by_key(&mut self.$test);
+                })+)?
             }
 
             /// How many rows the kind held under `field` has; `None` when no
@@ -191,10 +219,12 @@ held!(
     members: Table<Members>,
     points: Table<Points>,
     accounts: Table<Accounts>,
-    taken: Table<Taken>,
+    taken: Table<PointsTaken>,
     making: Table<Makings>,
     images: Table<Images>,
-    reported: Table<ReportedUpTo>;
+    reported: Table<ReportedUpTo>,
+    members_taken: Table<Taken<Members>>,
+    counted: Table<Counters>;
     #[cfg(test)] tests:
     clashing: Table<Clashing>,
     numbered: Positions<Numbered>,
@@ -211,6 +241,14 @@ pub trait Feeds: Field {
     /// taken in. A kind that refers to nothing derived feeds nothing.
     fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
         let _ = (derived, before, after);
+    }
+
+    /// Numbers a thing of the kind beside it, from the fifth rules: what
+    /// [`ordered!`](crate::ordered) makes of an ordered kind's writes. Called
+    /// by [`State::put`] of a key the kind did not hold and by
+    /// [`State::delete`]; a kind that is not ordered numbers nothing.
+    fn taken(state: &mut State, key: &Self::Key, taking: Taking) {
+        let _ = (state, key, taking);
     }
 }
 
@@ -276,6 +314,10 @@ pub trait Holding: Default + PartialEq + Clone {
         self.len() == 0
     }
 
+    /// Its rows from now on in the order of their keys, for good: what the
+    /// raise to the fifth rules does to every holding.
+    fn stand_by_key(&mut self);
+
     /// Its rows put again by their own writes, in the order `order` gives by
     /// their places in the blob, for the tools that show an order decides
     /// nothing; whether it did, as a holding whose writes do not decide its
@@ -311,6 +353,10 @@ impl<K: Kind + Feeds> Holding for Table<K> {
 
     fn alike_but_at(&self, other: &Self, key: &K::Key) -> bool {
         Table::alike_but_at(self, other, key)
+    }
+
+    fn stand_by_key(&mut self) {
+        Table::stand_by_key(self);
     }
 
     fn put_again(state: &mut State, order: &[usize]) -> bool
@@ -481,8 +527,14 @@ impl Tables {
     /// kinds held as tables) as prost writes it, with each kind's rows put
     /// at its place by field number, where prost would have written them.
     pub(super) fn encoded(&self, rest: &proto::State) -> Vec<u8> {
+        self.encoded_but(rest, &[])
+    }
+
+    /// [`Tables::encoded`] without the rows of the kinds held under the
+    /// fields in `but`: as if those kinds had none.
+    pub(super) fn encoded_but(&self, rest: &proto::State, but: &[&str]) -> Vec<u8> {
         let rest = rest.encode_to_vec();
-        let mut fields = self.fields().into_iter().peekable();
+        let mut fields = self.fields(but).into_iter().peekable();
         if fields.peek().is_none() {
             return rest;
         }

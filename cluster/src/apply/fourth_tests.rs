@@ -583,7 +583,7 @@ fn a_taken_point_the_leader_let_through_is_refused_under_the_fourth_rules_when_i
     assert_eq!(refusal.detail_type, "virtax.machine.PointFailed");
     assert!(
         third
-            .table::<Taken>()
+            .table::<PointsTaken>()
             .in_order()
             .any(|known| known.point == "p1"),
         "the third rules record a failed point as taken, as every build before did"

@@ -169,7 +169,7 @@ fn a_layer_its_worker_still_keeps_stays_held() {
 #[test]
 fn a_layer_a_taken_entry_a_region_or_a_point_names_is_never_let_go() {
     let mut taken = state();
-    let Ok(_) = taken.put::<Taken>(proto::PointTaken {
+    let Ok(_) = taken.put::<PointsTaken>(proto::PointTaken {
         point: String::from("p-other"),
         taken: Some(proto::Taken {
             memory: vec![proto::MemoryRegion {

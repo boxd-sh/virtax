@@ -247,7 +247,7 @@ fn a_point_carried_on_a_hibernation_keeps_all_it_needs_whatever_its_machine_does
     );
     assert!(
         state
-            .table::<Taken>()
+            .table::<PointsTaken>()
             .in_order()
             .any(|taken| taken.point == "m1.h1"),
         "the taking the point rides on is kept"
@@ -325,7 +325,7 @@ fn a_machine_waiting_to_start_from_a_point_that_is_gone_rests_stopped_and_says_w
     };
     assert_eq!(m2(&state).wanted(), Phase::Running);
     state.carried.clear();
-    state.delete::<Taken>(&String::from("m1.h1"));
+    state.delete::<PointsTaken>(&String::from("m1.h1"));
     state.machines.retain(|machine| machine.id != "m1");
     done::<proto::Noted>(apply(
         &mut state,
@@ -350,7 +350,7 @@ fn the_taking_a_removed_point_rode_on_is_given_back_once_nothing_else_needs_it()
     woken(&mut state);
     assert!(
         state
-            .table::<Taken>()
+            .table::<PointsTaken>()
             .in_order()
             .any(|taken| taken.point == "m1.h1")
     );
@@ -363,7 +363,7 @@ fn the_taking_a_removed_point_rode_on_is_given_back_once_nothing_else_needs_it()
     assert!(state.carried.is_empty());
     assert!(
         state
-            .table::<Taken>()
+            .table::<PointsTaken>()
             .in_order()
             .all(|taken| taken.point != "m1.h1"),
         "no point rides on it and its machine runs on without it"
@@ -382,7 +382,7 @@ fn the_taking_a_hibernated_machine_wakes_from_stays_when_a_point_on_it_is_remove
     );
     assert!(
         state
-            .table::<Taken>()
+            .table::<PointsTaken>()
             .in_order()
             .any(|taken| taken.point == "m1.h1"),
         "the machine still wakes from it"

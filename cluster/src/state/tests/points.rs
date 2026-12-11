@@ -6,8 +6,8 @@ use super::derived::fed_is_built_again;
 use crate::proto;
 use crate::state::table::{Kind, Table};
 use crate::state::{
-    ByDisk, ByMachine, ByOf, Derived, Held, LayerRef, Placed, Points, Rows, State, Taken, Touched,
-    Unready, Wrote,
+    ByDisk, ByMachine, ByOf, Derived, Held, LayerRef, Placed, Points, PointsTaken, Rows, State,
+    Touched, Unready, Wrote,
 };
 
 /// Dice for a random run.
@@ -177,9 +177,9 @@ fn what_points_feed_is_their_state_layers_after_every_write() {
 
 #[test]
 fn what_taken_feeds_is_its_state_and_memory_layers_after_every_write() {
-    fed_is_built_again::<Taken>(2_000, taken, |state| {
+    fed_is_built_again::<PointsTaken>(2_000, taken, |state| {
         let mut wanted = Derived::default();
-        for row in state.table::<Taken>().in_order() {
+        for row in state.table::<PointsTaken>().in_order() {
             wanted.layers.add(LayerRef::State(row.point.clone()));
             wanted.unpointed.taken(None, Some(&row.point));
             for layer in row
@@ -211,18 +211,18 @@ fn what_was_taken_of_points_with_no_row_is_what_a_walk_finds_after_every_write_o
             }
             2 => {
                 let row = taken(&mut dice);
-                state.delete::<Taken>(&row.point);
+                state.delete::<PointsTaken>(&row.point);
             }
             _ => {
                 let mut row = taken(&mut dice);
                 if dice.roll(2) == 0 {
                     row.point = format!("pnt_{}", dice.roll(40));
                 }
-                let _ = state.put::<Taken>(row);
+                let _ = state.put::<PointsTaken>(row);
             }
         }
         let walked: Vec<&String> = state
-            .table::<Taken>()
+            .table::<PointsTaken>()
             .in_order()
             .map(|taken| &taken.point)
             .filter(|point| state.table::<Points>().get(point).is_none())
@@ -292,8 +292,8 @@ fn points_by_their_machine_are_what_a_walk_finds_and_writes_are_touched() {
 
 #[test]
 fn taken_by_machine_is_what_a_walk_finds_and_writes_are_touched() {
-    writes_are_touched_and_copies_kept::<Taken>(taken, |state| {
-        let table = state.table::<Taken>();
+    writes_are_touched_and_copies_kept::<PointsTaken>(taken, |state| {
+        let table = state.table::<PointsTaken>();
         let machine = |taken: &proto::PointTaken| {
             Some(taken.machine.clone())
                 .filter(|machine| !machine.is_empty())
@@ -336,7 +336,7 @@ fn a_copy_of_a_state_with_points_and_taken_allocates_nothing() {
     let mut dice = Dice(7);
     for _ in 0..500 {
         let Ok(_) = state.put::<Points>(point(&mut dice));
-        let Ok(_) = state.put::<Taken>(taken(&mut dice));
+        let Ok(_) = state.put::<PointsTaken>(taken(&mut dice));
     }
     let copied = super::allocations::counted(|| {
         let copy = state.clone();
@@ -345,13 +345,13 @@ fn a_copy_of_a_state_with_points_and_taken_allocates_nothing() {
     assert_eq!(copied, 0, "a copy shares the tables");
     let tables = super::allocations::counted(|| {
         let points = state.table::<Points>().clone();
-        let taken = state.table::<Taken>().clone();
+        let taken = state.table::<PointsTaken>().clone();
         assert!(!points.is_empty() && !taken.is_empty());
     });
     assert_eq!(tables, 0, "a copy of a table shares its rows");
     let read = crate::state::cost_of(|| {
         let _ = state.table::<Points>().clone();
-        let _ = state.table::<Taken>().clone();
+        let _ = state.table::<PointsTaken>().clone();
     });
     assert_eq!(read, crate::state::Cost::default(), "and reads nothing");
 }

@@ -6,7 +6,7 @@ use virtax_machine::proto as model;
 
 use crate::proto;
 use crate::state::{
-    ByDisk, ByMachine, Members, Points, State, Taken, Unready, is_worker, member_name,
+    ByDisk, ByMachine, Members, Points, PointsTaken, State, Unready, is_worker, member_name,
 };
 use model::{Kind, Phase};
 use proto::chain_layer::Is;
@@ -1596,10 +1596,14 @@ mod disk_waiting_tests;
 fn empty(state: &mut State, layer: &str) -> Applied {
     given(layer, "the empty layer")?;
     let name = disk_layer(layer);
-    let named = state
+    let mut named: Vec<&proto::Volume> = state
         .volumes
         .iter()
-        .filter(|volume| volume.chain.iter().any(|known| known.layer == layer));
+        .filter(|volume| volume.chain.iter().any(|known| known.layer == layer))
+        .collect();
+    if crate::rules::fifth(state) {
+        named.sort_by(|one, other| one.name.cmp(&other.name));
+    }
     let mut frozen = false;
     for volume in named {
         if volume.open.is_some() {
@@ -1665,7 +1669,7 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
             "rules every control node and every member can apply, as the state says",
         ));
     }
-    state.rules = raise.to;
+    crate::rules::fifth::raised_to(state, raise.to);
     noted()
 }
 
@@ -2510,6 +2514,9 @@ fn lines_up(point: &model::Point, ours: &[model::device::Kind]) -> Result<(), Re
 #[cfg(test)]
 mod placement_tests;
 
+#[cfg(test)]
+mod fifth_tests;
+
 fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
@@ -2918,7 +2925,7 @@ fn moved(state: &mut State, moved: proto::reported::Moved) -> Applied {
             "a move to the worker the machine is being moved to",
         ));
     }
-    if state.table::<Taken>().get(&moved.from).is_none() {
+    if state.table::<PointsTaken>().get(&moved.from).is_none() {
         return Err(model::NoSuchPoint { point: moved.from }.into());
     }
     let machine = &mut state.machines[at];
@@ -2940,7 +2947,7 @@ fn moved(state: &mut State, moved: proto::reported::Moved) -> Applied {
     if let Some(left) = left.filter(|left| *left != moved.to) {
         state.hand_over(&left, &moved.to, &layers);
     }
-    state.update::<Taken, _>(&moved.from, |taken| {
+    state.update::<PointsTaken, _>(&moved.from, |taken| {
         taken.machine.clone_from(&moved.machine);
     });
     state
@@ -2977,7 +2984,7 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed) -> Applied {
                 .iter()
                 .any(|machine| machine.from.as_deref() == Some(point.as_str()));
         if !named {
-            state.delete::<Taken>(&point);
+            state.delete::<PointsTaken>(&point);
             pool::free(
                 state,
                 &proto::StoredLayerName {
@@ -3252,7 +3259,7 @@ fn capture(state: &mut State, change: proto::CaptureMachine) -> Applied {
         .filter(|_| machine.wanted() == Phase::Hibernated && machine.phase() == Phase::Hibernated)
         .filter(|from| {
             state
-                .table::<Taken>()
+                .table::<PointsTaken>()
                 .get(from)
                 .is_some_and(|taken| taken.kept)
         });
@@ -3335,7 +3342,7 @@ fn remove_point(state: &mut State, change: proto::RemovePoint) -> Applied {
     let mut layers = vec![proto::StoredLayerName {
         name: Some(proto::stored_layer_name::Name::State(point.id.clone())),
     }];
-    if let Some(taken) = state.table::<Taken>().get(&point.id) {
+    if let Some(taken) = state.table::<PointsTaken>().get(&point.id) {
         for region in taken.taken.iter().flat_map(|made| &made.memory) {
             layers.extend(region.layers.iter().map(|layer| memory_layer(layer)));
         }
@@ -3357,7 +3364,7 @@ fn remove_point(state: &mut State, change: proto::RemovePoint) -> Applied {
     state
         .volumes
         .retain(|volume| !frozen.contains(volume.name.as_str()));
-    state.delete::<Taken>(&point.id);
+    state.delete::<PointsTaken>(&point.id);
     if let Some(hidden) = state.carried.remove(&point.id)
         && !state.carried.values().any(|other| *other == hidden)
         && !state
@@ -3365,7 +3372,7 @@ fn remove_point(state: &mut State, change: proto::RemovePoint) -> Applied {
             .iter()
             .any(|machine| machine.from.as_deref() == Some(hidden.as_str()))
     {
-        state.delete::<Taken>(&hidden);
+        state.delete::<PointsTaken>(&hidden);
     }
     state.point_on.remove(&point.id);
     pool::release(state, &layers, pool::Release::Sealed);
@@ -3774,9 +3781,9 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             let tied = owner
                 .filter(|_| hidden)
                 .map(|at| state.machines[at].id.clone());
-            match state.table::<Taken>().get(&taken.point) {
+            match state.table::<PointsTaken>().get(&taken.point) {
                 Some(_) => {
-                    state.update::<Taken, _>(&taken.point, |known| {
+                    state.update::<PointsTaken, _>(&taken.point, |known| {
                         known.taken = Some(of);
                         if let Some(owner) = &tied {
                             known.machine.clone_from(owner);
@@ -3784,7 +3791,7 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                     });
                 }
                 None => {
-                    let Ok(_) = state.put::<Taken>(proto::PointTaken {
+                    let Ok(_) = state.put::<PointsTaken>(proto::PointTaken {
                         point: taken.point.clone(),
                         taken: Some(of),
                         kept: false,
@@ -3883,7 +3890,7 @@ fn kept(state: &mut State, point: String, by: &str, of: Option<&proto::Places>) 
 /// A known point's state kept, its places sealed already.
 fn kept_sealed(state: &mut State, point: String) -> Applied {
     let judged = state
-        .update::<Taken, _>(&point, |taken| taken.kept = true)
+        .update::<PointsTaken, _>(&point, |taken| taken.kept = true)
         .is_some();
     let fourth = crate::rules::fourth(state);
     if !judged {
@@ -3919,7 +3926,7 @@ fn fail_points(state: &mut State) {
         .by_in_order::<Unready>(false..=false)
     {
         let kept = state
-            .table::<Taken>()
+            .table::<PointsTaken>()
             .get(&point.id)
             .is_some_and(|taken| taken.kept);
         let machine = state.machines.iter().find(|machine| machine.id == point.of);
@@ -3955,7 +3962,7 @@ fn fail_points(state: &mut State) {
     for (id, why) in failed {
         state.update::<Points, _>(&id, |point| point.failed = Some(why));
         state.carried.remove(&id);
-        state.delete::<Taken>(&id);
+        state.delete::<PointsTaken>(&id);
         state.point_on.remove(&id);
         pool::free(
             state,
@@ -4063,7 +4070,7 @@ fn settle_points(state: &mut State) {
         .by::<Unready>(judged)
         .filter(|point| {
             state
-                .table::<Taken>()
+                .table::<PointsTaken>()
                 .get(&point.id)
                 .is_some_and(|taken| taken.kept && memory(taken) && disks_whole(state, point))
         })
@@ -4074,7 +4081,7 @@ fn settle_points(state: &mut State) {
     }
     let (points, taken) = (
         state.table::<Points>().clone(),
-        state.table::<Taken>().clone(),
+        state.table::<PointsTaken>().clone(),
     );
     let held_ready = |disk: &String| {
         points.on::<ByDisk>(disk).any(|point| {
@@ -4113,13 +4120,13 @@ mod hibernation_called_off_tests;
 /// rows `kept` keeps.
 fn drop_taken_of(state: &mut State, machine: &str, kept: impl Fn(&proto::PointTaken) -> bool) {
     let gone: Vec<String> = state
-        .table::<Taken>()
+        .table::<PointsTaken>()
         .on::<ByMachine>(&String::from(machine))
         .filter(|known| !kept(known))
         .map(|known| known.point.clone())
         .collect();
     for point in gone {
-        state.delete::<Taken>(&point);
+        state.delete::<PointsTaken>(&point);
     }
 }
 
@@ -4127,11 +4134,11 @@ fn drop_taken_of(state: &mut State, machine: &str, kept: impl Fn(&proto::PointTa
 pub(super) fn drop_taken_tied(state: &mut State, point: &str, machine: &str) {
     let point = String::from(point);
     if state
-        .table::<Taken>()
+        .table::<PointsTaken>()
         .get(&point)
         .is_some_and(|known| known.machine == machine)
     {
-        state.delete::<Taken>(&point);
+        state.delete::<PointsTaken>(&point);
     }
 }
 
@@ -4141,7 +4148,7 @@ fn drop_hibernation(state: &mut State, at: usize) {
     let machine = state.machines[at].id.clone();
     let carried: HashSet<String> = state.carried.values().cloned().collect();
     let dropped: HashSet<String> = state
-        .table::<Taken>()
+        .table::<PointsTaken>()
         .on::<ByMachine>(&machine)
         .filter(|known| {
             state.table::<Points>().get(&known.point).is_none() && !carried.contains(&known.point)
@@ -4149,7 +4156,7 @@ fn drop_hibernation(state: &mut State, at: usize) {
         .map(|known| known.point.clone())
         .collect();
     for point in &dropped {
-        state.delete::<Taken>(point);
+        state.delete::<PointsTaken>(point);
     }
     if state.machines[at]
         .from
@@ -5221,7 +5228,7 @@ mod tests {
         transition(&mut state, "m2", Phase::Hibernated);
         assert_eq!(
             state
-                .table::<Taken>()
+                .table::<PointsTaken>()
                 .in_order()
                 .filter(|known| known.machine == "m2")
                 .count(),
@@ -5245,7 +5252,7 @@ mod tests {
         }
         assert!(
             state
-                .table::<Taken>()
+                .table::<PointsTaken>()
                 .in_order()
                 .all(|known| known.point == "p1")
         );
@@ -5270,7 +5277,7 @@ mod tests {
         }
         assert_eq!(held(&state), Vec::<String>::new());
         assert!(images(&state).is_empty());
-        assert!(state.table::<Taken>().is_empty());
+        assert!(state.table::<PointsTaken>().is_empty());
         assert!(state.layers.iter().all(|layer| !layer.here.is_empty()));
         from_image(&mut state, "d7");
         let made_again: model::Disk = done(resolve(&mut state, "d7", ALPINE));
@@ -5520,7 +5527,7 @@ mod tests {
         );
         assert!(
             state
-                .table::<Taken>()
+                .table::<PointsTaken>()
                 .in_order()
                 .any(|known| known.point == "m1.move.1" && known.machine == "m1")
         );
@@ -5544,7 +5551,7 @@ mod tests {
         assert!(state.called_off.is_empty());
         assert!(
             state
-                .table::<Taken>()
+                .table::<PointsTaken>()
                 .in_order()
                 .all(|known| known.point != "m1.move.1")
         );

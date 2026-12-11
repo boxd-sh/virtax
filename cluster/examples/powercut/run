@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# run SCRATCH [--fault nosync] [--ops N] [--rules N]
+#     [--cuts N] [--seed N] [--data-mib N] [--log-mib N] [--fsck]
+#     [--idle] [--minutes N] [--keep-logs] [--lying N [--lying-in SUFFIX]]
+#
+# The keeper's power cuts: a loop file, an ext4 file system on a dm-log-writes
+# device over it, the keeper keeping a same_state log and marking every keep
+# acknowledged in the device's write log; then the write log replayed to many
+# cut points (prefixes, and pages left out inside a flush group), and at each
+# the store opened and checked against every keep acknowledged before the
+# cut. --fault nosync acknowledges a keep before it is synced: the run must
+# fail. The tool is built first:
+#   cargo build --release -p virtax-cluster --features keeper-rig --example powercut
+# and found in POWERCUT, else in the workspace's target directory. --lying N adds N cuts that only a disk losing a page it said
+# was flushed can leave (#358's shape); they are counted apart and never make
+# a store fail. Everything lives in SCRATCH; devices are removed and the
+# module unloaded (if this script loaded it) on any exit. Run as root.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+tool=${POWERCUT:-$here/../../../target/release/examples/powercut}
+stores=keeper
+rules=4
+fault=none
+ops=1500
+cuts=600
+seed=1
+data_mib=768
+log_mib=6144
+fsck=
+idle=
+minutes=0
+keep_logs=
+lying=0
+lying_in=
+
+usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# -ge 1 ] || usage
+scratch=$1
+shift
+while [ $# -gt 0 ]; do
+  case $1 in
+    --rules) rules=$2; shift 2 ;;
+    --fault) fault=$2; shift 2 ;;
+    --ops) ops=$2; shift 2 ;;
+    --cuts) cuts=$2; shift 2 ;;
+    --seed) seed=$2; shift 2 ;;
+    --data-mib) data_mib=$2; shift 2 ;;
+    --log-mib) log_mib=$2; shift 2 ;;
+    --fsck) fsck=--fsck; shift ;;
+    --idle) idle=1; shift ;;
+    --minutes) minutes=$2; shift 2 ;;
+    --keep-logs) keep_logs=1; shift ;;
+    --lying) lying=$2; shift 2 ;;
+    --lying-in) lying_in=$2; shift 2 ;;
+    *) usage ;;
+  esac
+done
+
+say() { echo "powercut-run: $*" >&2; }
+die() { say "$*"; exit 2; }
+
+[ "$(id -u)" = 0 ] || die "run as root (it makes loop and device-mapper devices)"
+case $scratch in /*) ;; *) die "SCRATCH must be an absolute path" ;; esac
+scratch=${scratch%/}
+case $scratch in
+  /|/var/tmp/virtax*|/var/lib/virtax*|/run/virtax*|/etc*|/usr*|/boot*) die "refusing $scratch" ;;
+esac
+if [ -e "$scratch" ] && [ -n "$(ls -A "$scratch")" ]; then
+  die "$scratch is not empty: give a new or empty directory"
+fi
+for need in dmsetup losetup mkfs.ext4 mount umount findmnt blockdev modprobe e2fsck debugfs cp ionice; do
+  command -v "$need" >/dev/null || die "needs $need"
+done
+[ -x "$tool" ] || die "needs the powercut example built ($tool; or set POWERCUT)"
+mkdir -p "$scratch"
+free_mib=$(df -Pm "$scratch" | awk 'NR==2 {print $4}')
+need_mib=$(( data_mib * 3 + log_mib / 2 + 1024 ))
+[ "$free_mib" -ge "$need_mib" ] || die "$scratch has $free_mib MiB free, needs about $need_mib"
+
+tag=powercut-$$
+loaded=
+child=
+cleanup() {
+  local status=$?
+  trap - EXIT INT TERM
+  set +e +o pipefail
+  if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi
+  findmnt -rn -o TARGET | grep -F "$scratch/" | sort -r | while read -r target; do
+    umount "$target" 2>/dev/null || umount -l "$target" 2>/dev/null || say "could not unmount $target"
+  done
+  dmsetup ls 2>/dev/null | awk -v tag="$tag-" 'index($1, tag) == 1 {print $1}' | while read -r name; do
+    dmsetup remove "$name" 2>/dev/null || dmsetup remove --force "$name" 2>/dev/null || say "could not remove $name"
+  done
+  find "$scratch" -name '*.img' -print 2>/dev/null | while read -r image; do
+    losetup -j "$image" -O NAME -n 2>/dev/null | while read -r device; do
+      losetup -d "$device" 2>/dev/null || say "could not detach $device"
+    done
+  done
+  if [ -n "$loaded" ]; then
+    if modprobe -r dm-log-writes 2>/dev/null; then
+      say "unloaded: modprobe -r dm-log-writes"
+    else
+      say "left loaded: dm_log_writes (modprobe -r dm-log-writes failed)"
+    fi
+  fi
+  exit $status
+}
+trap cleanup EXIT
+trap 'say "stopped"; exit 130' INT TERM
+
+if [ "$minutes" -gt 0 ]; then
+  ( sleep $(( minutes * 60 )) && say "the run took longer than $minutes minutes" && kill -TERM $$ ) &
+fi
+
+if ! grep -q '^dm_log_writes ' /proc/modules; then
+  say "loading: modprobe dm-log-writes"
+  modprobe dm-log-writes
+  loaded=1
+else
+  say "dm_log_writes was loaded already"
+fi
+grep -E '^(dm_mod|dm_log_writes) ' /proc/modules | awk '{print "powercut-run: module " $1 " is loaded"}' >&2
+
+if [ -n "$idle" ]; then nicely=(ionice -c3 nice -n19); else nicely=(ionice -c2 -n7 nice -n19); fi
+
+plan=(--seed "$seed" --rules "$rules" --ops "$ops")
+[ "$fault" = none ] || plan+=(--fault "$fault")
+overall=0
+for store in $stores; do
+  dir=$scratch/$store
+  mkdir -p "$dir/mnt" "$dir/check"
+  truncate -s "${data_mib}M" "$dir/data.img"
+  truncate -s "${log_mib}M" "$dir/log.img"
+  data=$(losetup --find --show "$dir/data.img")
+  logdev=$(losetup --find --show "$dir/log.img")
+  name=$tag-$store
+  dmsetup create "$name" --table "0 $(blockdev --getsz "$data") log-writes $data $logdev"
+  mkfs.ext4 -q -F -E nodiscard,lazy_itable_init=0,lazy_journal_init=0 "/dev/mapper/$name"
+  mount -o noatime "/dev/mapper/$name" "$dir/mnt"
+  say "$store: writing $ops commits (seed $seed, fault $fault)"
+  started=$(date +%s)
+  "${nicely[@]}" "$tool" write --dir "$dir/mnt/store" --mark "$name" --acks "$dir/acks" "${plan[@]}" &
+  child=$!
+  wait "$child"
+  child=
+  umount "$dir/mnt"
+  dmsetup remove "$name"
+  losetup -d "$data" "$logdev"
+  say "$store: written in $(( $(date +%s) - started )) s; log $(du -m "$dir/log.img" | cut -f1) MiB on disk"
+  rm -f "$dir/data.img"
+  started=$(date +%s)
+  set +e
+  "${nicely[@]}" "$tool" check --log "$dir/log.img" --data-size $(( data_mib << 20 )) \
+    --work "$dir/check" --results "$dir/results.tsv" --cuts "$cuts" --lying "$lying" ${lying_in:+--lying-in "$lying_in"} $fsck "${plan[@]}" 2> >(tee "$dir/check.log" >&2) &
+  child=$!
+  wait "$child"
+  status=$?
+  child=
+  set -e
+  say "$store: checked in $(( $(date +%s) - started )) s, exit $status; results in $dir/results.tsv"
+  if [ "$status" = 0 ] || [ -z "$keep_logs" ]; then rm -f "$dir/log.img"; fi
+  rm -rf "$dir/check"
+  [ "$status" -le "$overall" ] || overall=$status
+done
+exit "$overall"

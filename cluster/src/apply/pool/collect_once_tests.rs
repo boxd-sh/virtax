@@ -30,7 +30,7 @@ fn collect_at_f18a98c6(state: &mut State, members: &HashSet<String>) {
         .iter()
         .any(|machine| machine.moving.is_some());
     let gone: Vec<String> = state
-        .table::<Taken>()
+        .table::<PointsTaken>()
         .in_order()
         .filter(|taken| {
             !(points.contains(taken.point.as_str())
@@ -41,7 +41,7 @@ fn collect_at_f18a98c6(state: &mut State, members: &HashSet<String>) {
         .map(|taken| taken.point.clone())
         .collect();
     for point in gone {
-        state.delete::<Taken>(&point);
+        state.delete::<PointsTaken>(&point);
     }
     let unready: HashSet<&str, Quickly> = held
         .in_order()
@@ -55,7 +55,7 @@ fn collect_at_f18a98c6(state: &mut State, members: &HashSet<String>) {
     crate::apply::images::forget_unmade(state);
     let (points, taken) = (
         state.table::<Points>().clone(),
-        state.table::<Taken>().clone(),
+        state.table::<PointsTaken>().clone(),
     );
     let images = state.table::<crate::state::Images>().clone();
     let state = state.agreed_mut();
@@ -186,12 +186,12 @@ fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
         "{case}: the collection leaves the state as before"
     );
     seen.changes += 1;
-    seen.taken_empty += u64::from(start.table::<Taken>().is_empty());
-    seen.taken_kept += u64::from(!now.table::<Taken>().is_empty());
+    seen.taken_empty += u64::from(start.table::<PointsTaken>().is_empty());
+    seen.taken_kept += u64::from(!now.table::<PointsTaken>().is_empty());
     let referenced = Referenced::of(Referrers {
         volumes: &start.volumes,
         images: start.table::<crate::state::Images>(),
-        taken: start.table::<Taken>(),
+        taken: start.table::<PointsTaken>(),
         regions: &start.regions,
         points: start.table::<Points>(),
         carried: &start.carried,
@@ -431,7 +431,7 @@ fn a_state_with_nothing_taken_and_every_layer_referenced_is_collected_as_before(
             "granted",
         );
     }
-    assert!(state.table::<Taken>().is_empty() && state.point_on.is_empty());
+    assert!(state.table::<PointsTaken>().is_empty() && state.point_on.is_empty());
     assert_eq!(seen.unreferenced_layer, 0, "every layer is referenced");
     assert_eq!(state.layers.len(), 40, "both layers of every disk are kept");
 }

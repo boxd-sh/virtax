@@ -1,0 +1,440 @@
+use std::path::Path;
+
+use super::*;
+use crate::apply::{Outcome, apply_to};
+use crate::proto::{self, change::Change};
+use crate::state::members::with_members;
+
+fn raise(to: u32) -> proto::Change {
+    proto::Change {
+        change: Some(Change::RaiseRules(proto::RaiseRules { to })),
+    }
+}
+
+fn worker(name: &str, applies: proto::Applies) -> proto::Member {
+    let mut member = proto::Member {
+        node: Some(proto::Learner {
+            kind: Some(proto::learner::Kind::Worker(proto::Worker {
+                name: String::from(name),
+                ..Default::default()
+            })),
+        }),
+        applies: Some(applies),
+        ..Default::default()
+    };
+    member.set_health(proto::Health::Alive);
+    member
+}
+
+/// A cluster at `rules` of one control node and two workers, every one of
+/// which has said its build applies `applies`.
+fn cluster(rules: u32, applies: proto::Applies) -> State {
+    let mut state = with_members(
+        proto::State {
+            rules,
+            ..Default::default()
+        },
+        [worker("w1", applies), worker("w2", applies)],
+    );
+    state
+        .control_builds
+        .insert(String::from("ctl-0"), String::from("b"));
+    state.control_applies.insert(String::from("ctl-0"), applies);
+    state
+}
+
+const FIFTH: proto::Applies = proto::Applies { from: 1, to: 5 };
+
+#[test]
+fn the_fifth_rules_are_asked_by_one_predicate() {
+    for (rules, fifth) in [(0, false), (1, false), (4, false), (5, true), (6, true)] {
+        let state = proto::State {
+            rules,
+            ..Default::default()
+        };
+        assert_eq!(super::super::fifth(&state), fifth, "rules {rules}");
+    }
+}
+
+/// The test that holds every build made from this tree off the fifth
+/// rules until the one line that offers them: with every node of this
+/// build, the leader proposes no raise past the fourth rules, a raise to
+/// the fifth is refused at its change, and a node of this build that is
+/// sent one is held ([`crate::raft`]'s `a_build_of_the_fourth_rules_is_held_at_the_raise_to_the_fifth`).
+#[test]
+fn this_build_never_raises_to_the_fifth_rules() {
+    const {
+        assert!(
+            crate::APPLIES.to < RULES,
+            "this build offers the fifth rules"
+        );
+        assert!(
+            !WAITING.is_empty(),
+            "no order is left without a carrier: the fifth rules can be offered"
+        );
+    }
+    let controls = [String::from("ctl-0")];
+    for rules in 1..RULES {
+        let mut state = cluster(rules, crate::APPLIES);
+        assert_eq!(
+            crate::rules::raisable(&state, &controls).filter(|to| *to >= RULES),
+            None
+        );
+        assert_eq!(crate::rules::raise(&state, &controls), None);
+        let before = state.clone();
+        let outcome = apply_to(&mut state, raise(RULES));
+        assert!(
+            matches!(outcome, Outcome::Refused(_)),
+            "a raise from {rules} to the fifth rules: {outcome:?}"
+        );
+        assert!(state == before, "and nothing changed");
+        assert!(!crate::rules::fifth(&state));
+    }
+}
+
+#[test]
+fn the_raise_to_the_fifth_rules_by_its_change_does_what_the_tests_raise_does() {
+    let controls = [String::from("ctl-0")];
+    for rules in 1..RULES {
+        let mut by_change = cluster(rules, FIFTH);
+        assert_eq!(
+            crate::rules::raisable(&by_change, &controls),
+            Some(RULES),
+            "a cluster whose nodes all apply the fifth rules is raised to them"
+        );
+        let mut by_test = by_change.clone();
+        let outcome = apply_to(&mut by_change, raise(RULES));
+        assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+        raised(&mut by_test);
+        assert!(crate::rules::fifth(&by_change));
+        assert!(by_change == by_test, "from rules {rules}");
+    }
+}
+
+#[test]
+fn the_tests_raise_never_lowers_the_rules() {
+    let mut state = cluster(7, FIFTH);
+    raised(&mut state);
+    assert_eq!(state.rules, 7);
+}
+
+const COMPARED: [&str; 12] = [
+    ">=5", ">4", "==5", "!=5", "<5", "<=4", "5<=", "4<", "5==", "5!=", "5>", "4>=",
+];
+
+const OPERATORS: [&str; 6] = [">=", "<=", "==", "!=", ">", "<"];
+
+/// The constants that are compared on lines that name rules and that stand
+/// for no number of the fifth rules: the compact rules, what this build
+/// applies, and the most rules of a machine's network.
+const OTHER_RULES: [&str; 3] = ["COMPACT_RULES", "APPLIES", "MOST_RULES"];
+
+/// Whether `line` compares
+/// something with a constant (an upper-case name, a path's last part) that
+/// is none of [`OTHER_RULES`]: a number of rules hidden behind a name.
+fn compared_with_a_constant(line: &str) -> bool {
+    let named = |side: &str, after: bool| -> bool {
+        let name: String = match after {
+            true => side
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == ':')
+                .collect(),
+            false => side
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == ':')
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect(),
+        };
+        let last = name.rsplit("::").next().unwrap_or_default();
+        last.len() > 1
+            && last.starts_with(|c: char| c.is_ascii_uppercase())
+            && last
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            && !OTHER_RULES.contains(&last)
+    };
+    OPERATORS.iter().any(|operator| {
+        line.match_indices(operator).any(|(at, _)| {
+            let before = line[..at].trim_end();
+            let after = line[at + operator.len()..].trim_start();
+            let joined = line[..at].ends_with(['<', '>', '=', '!', '-'])
+                || line[at + operator.len()..].starts_with(['<', '>', '='])
+                || operator.len() == 1 && after.starts_with('=');
+            !joined && (named(after, true) || named(before, false))
+        })
+    })
+}
+
+/// The lines of `text` that compare rules with the fifth: whitespace taken
+/// out, a line naming rules beside one of [`COMPARED`], or beside a
+/// comparison with a constant ([`compared_with_a_constant`]), or naming the
+/// fifth rules' own number, `fifth::RULES`. Comment lines are not read.
+fn compared_with_the_fifth(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .filter(|line| {
+            let squeezed: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+            let lower = squeezed.to_lowercase();
+            let by_number = COMPARED.iter().any(|compared| {
+                lower.match_indices(compared).any(|(at, _)| {
+                    let after = lower[at + compared.len()..].chars().next();
+                    let before = lower[..at].chars().next_back();
+                    !after.is_some_and(|c| c.is_ascii_digit())
+                        && !before.is_some_and(|c| c.is_ascii_digit())
+                })
+            });
+            squeezed.contains("fifth::RULES")
+                || lower.contains("rules") && (by_number || compared_with_a_constant(line))
+        })
+        .map(|line| line.trim().to_owned())
+        .collect()
+}
+
+/// Product code and tests ask whether the fifth rules are agreed through
+/// [`super::super::fifth`] alone; the rules module and this test are the
+/// only places that compare rules with the fifth by number.
+#[test]
+fn no_code_but_the_predicate_compares_rules_with_the_fifth() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the workspace");
+    let own = [
+        Path::new("cluster/src/rules.rs"),
+        Path::new("cluster/src/rules/fifth.rs"),
+        Path::new("cluster/src/rules/fifth/tests.rs"),
+    ];
+    let found: Vec<String> = crate::state::tests::sources(workspace)
+        .iter()
+        .filter_map(|file| {
+            let relative = file.strip_prefix(workspace).expect("under it");
+            if own.contains(&relative) {
+                return None;
+            }
+            let text = std::fs::read_to_string(file).expect("read");
+            let lines = compared_with_the_fifth(&text);
+            (!lines.is_empty()).then(|| format!("{}: {lines:?}", relative.display()))
+        })
+        .collect();
+    assert!(
+        found.is_empty(),
+        "ask crate::rules::fifth(state) instead: {found:#?}"
+    );
+}
+
+#[test]
+fn a_comparison_of_rules_with_the_fifth_is_found_however_it_is_written() {
+    for line in [
+        "if crate::rules_of(state) >= 5 {",
+        "if state.rules > 4 {",
+        "let five = rules == 5;",
+        "    5 <= virtax_cluster::rules_of(&state)",
+        "match RULES_AGREED < 5 {",
+        "if crate::rules_of(state) >= FIVE {",
+        "let raised = state.rules >= crate::rules::fifth::RULES;",
+        "if NEWEST_RULES <= rules_of(&state) {",
+        "use crate::rules::fifth::RULES;",
+    ] {
+        assert_eq!(compared_with_the_fifth(line).len(), 1, "not found: {line}");
+    }
+    for line in [
+        "if crate::rules_of(state) >= 4 {",
+        "// rules >= 5",
+        "let rules = 15;",
+        "rules >= 50",
+        "rules > 45",
+        "let at = changes.len() > 4;",
+        "let compact = self.rules.load(Ordering::Acquire) >= super::entry::COMPACT_RULES;",
+        "fn rules(state: &State) -> Vec<Rule> {",
+        "let rules: Vec<u32> = RULES.to_vec();",
+    ] {
+        assert_eq!(
+            compared_with_the_fifth(line),
+            Vec::<String>::new(),
+            "{line}"
+        );
+    }
+}
+
+/// The lists and maps of the agreed state that are not held as tables:
+/// each still stands in the rest in the order it was first put, and a
+/// raise to the fifth rules would leave it there.
+fn lists_in_the_rest() -> Vec<String> {
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let files = protox::compile(
+        ["virtax/cluster/cluster.proto"],
+        [here.join("proto"), here.join("../machine/proto")],
+    )
+    .expect("the protocol compiles");
+    let pool = prost_reflect::DescriptorPool::from_file_descriptor_set(files)
+        .expect("the protocol's descriptors");
+    let state = pool
+        .get_message_by_name("virtax.cluster.State")
+        .expect("the agreed state");
+    state
+        .fields()
+        .filter(|field| field.is_list() || field.is_map())
+        .map(|field| field.name().to_owned())
+        .filter(|name| !crate::state::Tables::FIELDS.contains(&name.as_str()))
+        .collect()
+}
+
+/// The fifth rules are offered only once every list and map of the agreed
+/// state is held as a table, so that the raise puts every one in the order
+/// of its keys; until then this names what is left.
+#[test]
+fn the_fifth_rules_are_offered_only_once_every_list_of_the_state_is_held() {
+    let left = lists_in_the_rest();
+    assert!(
+        crate::APPLIES.to < RULES || left.is_empty(),
+        "a build offers the fifth rules while these stand in the rest: {left:?}"
+    );
+    assert!(left.contains(&String::from("machines")), "{left:?}");
+    assert!(!left.contains(&String::from("members")), "{left:?}");
+}
+
+/// A node whose build applies up to the fourth rules asks to join a
+/// cluster at the fifth: it is not let in, and the refusal names what it
+/// applies and the rules agreed.
+#[test]
+fn a_node_of_the_fourth_rules_cannot_join_a_cluster_at_the_fifth() {
+    let mut state = cluster(4, FIFTH);
+    raised(&mut state);
+    let join = |applies: proto::Applies| proto::Change {
+        change: Some(Change::Join(proto::JoinNode {
+            name: String::from("w3"),
+            at: String::from("10.0.0.3"),
+            kind: proto::NodeKind::Worker as i32,
+            applies: Some(applies),
+        })),
+    };
+    let before = state.clone();
+    let outcome = apply_to(&mut state, join(crate::APPLIES));
+    let Outcome::Refused(refusal) = outcome else {
+        panic!("refused: {outcome:?}");
+    };
+    assert_eq!(refusal.detail_type, "virtax.cluster.CannotFollow");
+    let detail = <proto::CannotFollow as prost::Message>::decode(refusal.detail.as_slice())
+        .expect("a CannotFollow");
+    assert_eq!(detail.agreed, RULES);
+    assert_eq!(detail.applies, Some(crate::APPLIES));
+    assert!(state == before, "and nothing changed");
+    assert!(matches!(
+        apply_to(&mut state, join(FIFTH)),
+        Outcome::Done(_)
+    ));
+}
+
+fn making(disk: &str, digest: &str) -> proto::Making {
+    proto::Making {
+        disk: String::from(disk),
+        digest: String::from(digest),
+        ..Default::default()
+    }
+}
+
+/// A cluster at the fourth rules whose members joined w2 then w1, whose
+/// makings were made d-z then d-a (one digest) and whose accounts were
+/// put b then a.
+fn put_out_of_key_order() -> State {
+    let mut state = cluster(4, FIFTH);
+    for key in ["d-z", "d-a"] {
+        let Ok(_) = state.put::<crate::state::Makings>(making(key, "sha256:aa"));
+    }
+    for issuer in ["https://b", "https://a"] {
+        let Ok(_) = state.put::<crate::state::Accounts>(proto::AcmeAccount {
+            issuer: String::from(issuer),
+            ..Default::default()
+        });
+    }
+    let Ok(_) = state.put::<crate::state::Members>(worker("w0", FIFTH));
+    let _ = state.take_touched();
+    state
+}
+
+fn keys_of<K: crate::state::Held>(state: &State) -> Vec<K::Key> {
+    state.table::<K>().in_order().map(K::key).collect()
+}
+
+#[test]
+fn the_raise_puts_every_table_in_key_order_but_those_whose_order_waits_for_a_carrier() {
+    use crate::state::{Accounts, Makings, Members, Order};
+    let mut state = put_out_of_key_order();
+    let members = keys_of::<Members>(&state);
+    assert_eq!(keys_of::<Makings>(&state), ["d-z", "d-a"]);
+    raised(&mut state);
+    assert_eq!(keys_of::<Makings>(&state), ["d-a", "d-z"]);
+    assert_eq!(keys_of::<Accounts>(&state), ["https://a", "https://b"]);
+    assert_eq!(state.table::<Makings>().stands(), Order::Keys);
+    assert_eq!(members, ["w1", "w2", "w0"]);
+    assert!(!waits("members"));
+    assert_eq!(state.table::<Members>().stands(), Order::Keys);
+    assert_eq!(keys_of::<Members>(&state), ["w0", "w1", "w2"]);
+    let taken: Vec<String> = state
+        .taken_order::<Members>()
+        .map(<Members as crate::state::Kind>::key)
+        .collect();
+    assert_eq!(
+        taken, members,
+        "the members keep the order they joined in beside them"
+    );
+    assert!(waits("images"));
+    assert_eq!(state.table::<crate::state::Images>().stands(), Order::Put);
+    let Ok(_) = state.put::<Makings>(making("d-0", "sha256:aa"));
+    let Ok(_) = state.put::<Makings>(making("d-m", "sha256:bb"));
+    assert_eq!(
+        keys_of::<Makings>(&state),
+        ["d-0", "d-a", "d-m", "d-z"],
+        "a row put after the raise stands at its key"
+    );
+    let _ = state.delete::<Makings>(&String::from("d-a"));
+    assert_eq!(keys_of::<Makings>(&state), ["d-0", "d-m", "d-z"]);
+}
+
+#[test]
+fn a_state_at_the_fifth_rules_is_taken_in_and_written_in_key_order() {
+    use crate::state::{Makings, Order};
+    let mut state = put_out_of_key_order();
+    raised(&mut state);
+    let again = State::decode(&state.encode()).expect("it reads back");
+    assert!(again == state, "read back as it was, order and all");
+    assert_eq!(again.table::<Makings>().stands(), Order::Keys);
+    let below = put_out_of_key_order();
+    let again = State::decode(&below.encode()).expect("it reads back");
+    assert_eq!(again.table::<Makings>().stands(), Order::Put);
+    assert_eq!(keys_of::<Makings>(&again), ["d-z", "d-a"]);
+}
+
+/// Which making of one image makes it once its maker's disk goes: the
+/// first made below the fifth rules, the first by disk from them. A line of
+/// the two runs' differences (`raise_five`'s DIFFERING).
+#[test]
+fn the_next_maker_of_an_image_is_the_first_disk_by_key_from_the_fifth_rules() {
+    use crate::state::Makings;
+    let next = |state: &State| -> Vec<String> {
+        state
+            .table::<Makings>()
+            .of_digest("sha256:aa")
+            .map(|making| making.disk.clone())
+            .collect()
+    };
+    let mut state = put_out_of_key_order();
+    assert_eq!(next(&state), ["d-z", "d-a"]);
+    raised(&mut state);
+    assert_eq!(next(&state), ["d-a", "d-z"]);
+}
+
+/// The raise's steps and its key order happen once: a state already at the
+/// fifth rules raised again is left as it is.
+#[test]
+fn a_raise_past_the_fifth_rules_changes_no_order() {
+    use crate::state::Makings;
+    let mut state = put_out_of_key_order();
+    raised(&mut state);
+    let raised_once = state.clone();
+    super::raised_to(&mut state, RULES + 1);
+    assert_eq!(state.rules, RULES + 1);
+    assert_eq!(keys_of::<Makings>(&state), keys_of::<Makings>(&raised_once));
+}
