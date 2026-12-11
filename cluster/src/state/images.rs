@@ -1,6 +1,8 @@
 //! The images' layers, the disks being made and the workers' last told
 //! reports, held as tables.
 
+use super::derived::{Derived, LayerRef};
+use super::kinds::Feeds;
 use super::table::{Kind, NoIndexes, Table};
 use crate::proto;
 
@@ -27,6 +29,16 @@ impl Kind for Images {
 
     fn key(row: &proto::ImageLayer) -> String {
         row.digest.clone()
+    }
+}
+
+/// An image refers to its layer, a disk layer, for as long as it is listed.
+impl Feeds for Images {
+    fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
+        derived.layers.moved(
+            before.map(|image| LayerRef::Disk(image.layer.clone())),
+            after.map(|image| LayerRef::Disk(image.layer.clone())),
+        );
     }
 }
 
@@ -70,6 +82,8 @@ impl Kind for Makings {
     }
 }
 
+impl Feeds for Makings {}
+
 impl Table<Makings> {
     /// The makings resolved to `digest`, in blob order.
     pub fn of_digest<'a>(&'a self, digest: &str) -> impl Iterator<Item = &'a proto::Making> {
@@ -98,6 +112,8 @@ impl Kind for ReportedUpTo {
         row.node.clone()
     }
 }
+
+impl Feeds for ReportedUpTo {}
 
 impl Table<ReportedUpTo> {
     /// The incarnation and sequence of `node`'s last report applied.

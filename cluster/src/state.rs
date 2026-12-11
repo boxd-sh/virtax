@@ -23,15 +23,24 @@
 //! 1. its field's name goes into `HELD` in `cluster/protocol/build.rs`: the
 //!    field leaves the generated state, and every use of it stops compiling;
 //! 2. in [`kinds`]: the [`Kind`] (field, key, row, indexes, and `keyed` when
-//!    a row can lack its key), its field in `Tables` and `Touched`, its
-//!    [`Held`] impl, and its line in `Tables::read`, `Tables::none`,
-//!    `Tables::fields` and `Tables::encoded_len`;
-//! 3. every reader and writer goes through [`State::table`], [`State::put`]
+//!    a row can lack its key), its field in `Touched`, its [`Held`] and
+//!    [`Feeds`] impls, and its line in the `held!` list, the one list of held
+//!    kinds that `Tables` and its reading, writing, measuring and
+//!    `Tables::derived` are made from, so a kind held is never left out of
+//!    one of them. A holding that is not a [`Table`] joins the same list
+//!    through [`Holding`];
+//! 3. what it feeds: a kind whose rows refer to something worked out from
+//!    several kinds ([`Derived`]) feeds it in [`Feeds::feed`], from the row
+//!    before and after each write, and its test runs
+//!    `tests::derived::fed_is_built_again` for it, so that after every write
+//!    of a random run what the writes fed is what the state's bytes build
+//!    again;
+//! 4. every reader and writer goes through [`State::table`], [`State::put`]
 //!    and [`State::delete`]. Where today's code walks the list and its order
 //!    reaches an outcome, the agreed bytes or an answer (the kind's identity
 //!    sheet says where), it walks [`Table::in_order`] or
 //!    [`Table::by_in_order`]; elsewhere a key or an index;
-//! 4. its proofs: same_state on every seed and rules against fixtures the
+//! 5. its proofs: same_state on every seed and rules against fixtures the
 //!    base wrote, an index against a scan after every write, and its seeded
 //!    faults in `cluster/tests/same-state/faults.d/<kind>.list`, each caught.
 //!
@@ -84,15 +93,17 @@ use std::ops::{Deref, DerefMut};
 use crate::proto;
 
 pub mod declare;
+pub mod derived;
 pub mod images;
 pub mod kinds;
 pub mod table;
 pub mod touched;
 
+pub use derived::{Counted, Derived, LayerRef};
 pub use images::{
     ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
 };
-pub use kinds::{Accounts, Held, Tables, Unreadable};
+pub use kinds::{Accounts, Feeds, Held, Holding, Tables, Unreadable};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{
@@ -114,6 +125,8 @@ pub struct State {
     /// The agreed state without the kinds held as tables.
     agreed: proto::State,
     tables: Tables,
+    /// Worked out from the tables, and kept with them.
+    derived: Derived,
     touched: Touched,
 }
 
@@ -124,6 +137,7 @@ impl Clone for State {
         Self {
             agreed: self.agreed.clone(),
             tables: self.tables.clone(),
+            derived: self.derived.clone(),
             touched: Touched::default(),
         }
     }
@@ -140,6 +154,7 @@ impl State {
         let tables = Tables::read(whole, &mut touched)?;
         Ok(Self {
             agreed,
+            derived: tables.derived(),
             tables,
             touched,
         })
@@ -241,12 +256,30 @@ impl State {
         K::table(&self.tables)
     }
 
+    /// What is worked out from the rows of several kinds.
+    pub fn derived(&self) -> &Derived {
+        &self.derived
+    }
+
+    /// What is derived once a write of `K` replaces `before` with `after`,
+    /// worked out on a copy before the write is made, as a table works out a
+    /// put before it changes anything: should feeding fail (a count taken
+    /// from a value no row stood for panics), the rows, what is derived and
+    /// what is touched are all left as they were.
+    fn fed<K: Held>(&self, before: Option<&K::Row>, after: Option<&K::Row>) -> Derived {
+        let mut derived = self.derived.clone();
+        K::feed(&mut derived, before, after);
+        derived
+    }
+
     /// Puts `row` under its key, as [`Table`] says, and notes it touched.
     /// A kind with a unique index can be refused, and its change's code then
     /// refuses the change in its own words; a kind without one cannot.
     pub fn put<K: Held>(&mut self, row: K::Row) -> Result<Option<K::Row>, ClashOf<K>> {
         let key = K::key(&row);
+        let derived = self.fed::<K>(K::table(&self.tables).held(&key), Some(&row));
         let (at, before) = K::table_mut(&mut self.tables).put(row.clone())?;
+        self.derived = derived;
         self.touched.wrote::<K>(
             key,
             before.clone().map(|row| Placed { at, row }),
@@ -257,7 +290,12 @@ impl State {
 
     /// Takes the row of `key` out, as [`Table`] says, and notes it touched.
     pub fn delete<K: Held>(&mut self, key: &K::Key) -> Option<K::Row> {
+        let derived = match K::table(&self.tables).held(key) {
+            Some(held) => self.fed::<K>(Some(held), None),
+            None => self.derived.clone(),
+        };
         let (at, before) = K::table_mut(&mut self.tables).delete(key)?;
+        self.derived = derived;
         self.touched.wrote::<K>(
             key.clone(),
             Some(Placed {
@@ -307,6 +345,7 @@ impl From<proto::State> for State {
         let tables = Tables::none(&mut touched);
         Self {
             agreed,
+            derived: tables.derived(),
             tables,
             touched,
         }

@@ -4,22 +4,125 @@
 use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
+use super::derived::Derived;
 use super::images::{Images, Makings, ReportedUpTo};
-use super::table::{Kind, NoIndexes, Table, Untaken};
+use super::table::{Kind, NoIndexes, Table, Untaken, untallied};
 use super::touched::{Rows, Touched};
 use crate::proto;
 
-/// Every kind held as a table.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Tables {
+/// The one list of the kinds held in [`Tables`], each by its field and its
+/// holding. Taking a state in, writing it out, measuring it and working out
+/// what is derived from its rows all go through this list, so a kind listed
+/// is read, written and fed alike, and none can be held and left out of one.
+macro_rules! held {
+    ($($field:ident: $holding:ty),+ $(,)?) => {
+        /// Every kind held as a table.
+        #[derive(Debug, Clone, Default, PartialEq)]
+        pub struct Tables {
+            $($field: $holding,)+
+        }
+
+        impl Tables {
+            /// Every kind held as a table, read from a whole agreed state
+            /// written out, in the order it lists them.
+            pub(super) fn read(whole: &[u8], touched: &mut Touched) -> Result<Self, Unreadable> {
+                $(<$holding as Holding>::whole(touched);)+
+                untallied(|| -> Result<Self, Unreadable> {
+                    Ok(Self {
+                        $($field: <$holding as Holding>::of(read::<<$holding as Holding>::Kind>(whole)?)?,)+
+                    })
+                })
+            }
+
+            /// Every kind taken in whole with none of its rows: the tables
+            /// of an agreed state given without them.
+            pub(super) fn none(touched: &mut Touched) -> Self {
+                $(<$holding as Holding>::whole(touched);)+
+                Self::default()
+            }
+
+            /// The fields held as tables, each with its rows as the agreed
+            /// state writes them, by field number.
+            fn fields(&self) -> Vec<(u32, Vec<u8>)> {
+                let mut fields = Vec::new();
+                $(fields.push(written(&self.$field));)+
+                fields.retain(|(_, bytes)| !bytes.is_empty());
+                fields.sort_by_key(|(number, _)| *number);
+                fields
+            }
+
+            /// How long the fields held as tables are, written.
+            pub(super) fn encoded_len(&self) -> usize {
+                0 $(+ length(&self.$field))+
+            }
+
+            /// What every kind's rows feed, worked out from all of them: a
+            /// walk of every holding, made whenever a state is taken in and
+            /// counted as none of the change it is taken in for.
+            pub(super) fn derived(&self) -> Derived {
+                untallied(|| {
+                    let mut derived = Derived::default();
+                    $(fed_by(&self.$field, &mut derived);)+
+                    derived
+                })
+            }
+        }
+    };
+}
+
+held!(
     accounts: Table<Accounts>,
     making: Table<Makings>,
     images: Table<Images>,
     reported: Table<ReportedUpTo>,
+);
+
+/// A kind whose writes feed what is derived from several kinds.
+pub trait Feeds: Kind {
+    /// Feeds what is derived from several kinds with one write of a row:
+    /// its row before and after (`None` where there was none). Called by
+    /// every write of the kind's holding, and with every row when a state is
+    /// taken in. A kind that refers to nothing derived feeds nothing.
+    fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
+        let _ = (derived, before, after);
+    }
 }
 
-/// A kind held in [`Tables`].
-pub trait Held: Kind {
+/// What holds a kind's rows in [`Tables`]. A [`Table`] is one; any other
+/// holding that is made from the rows a whole agreed state lists and gives
+/// them back in the order they are written joins [`held!`]'s list the same
+/// way, and is read, written and fed with every other.
+pub trait Holding: Default {
+    type Kind: Feeds;
+
+    /// The holding of `rows`, as a whole agreed state lists them.
+    fn of(rows: Vec<<Self::Kind as Kind>::Row>) -> Result<Self, Untaken>;
+
+    /// Every row, in the order the agreed state writes them.
+    fn rows(&self) -> impl Iterator<Item = &<Self::Kind as Kind>::Row>;
+
+    /// Notes the kind taken in whole.
+    fn whole(touched: &mut Touched);
+}
+
+impl<K: Held> Holding for Table<K> {
+    type Kind = K;
+
+    fn of(rows: Vec<K::Row>) -> Result<Self, Untaken> {
+        Table::of(rows)
+    }
+
+    fn rows(&self) -> impl Iterator<Item = &K::Row> {
+        self.ordered_rows()
+    }
+
+    fn whole(touched: &mut Touched) {
+        touched.whole::<K>();
+    }
+}
+
+/// A kind held in a [`Table`] in [`Tables`].
+pub trait Held: Feeds {
     fn table(tables: &Tables) -> &Table<Self>;
     fn table_mut(tables: &mut Tables) -> &mut Table<Self>;
     fn touched(touched: &Touched) -> &Option<Rows<Self>>;
@@ -56,6 +159,16 @@ impl Held for Accounts {
 
     fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
         touched.accounts_mut()
+    }
+}
+
+impl Feeds for Accounts {
+    #[cfg(test)]
+    fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
+        derived.directories.moved(
+            before.map(|row| row.directory.clone()),
+            after.map(|row| row.directory.clone()),
+        );
     }
 }
 
@@ -123,22 +236,32 @@ fn number(field: &str) -> u32 {
         .unwrap_or_else(|| panic!("the agreed state has no field {field}"))
 }
 
-/// A kind's rows as the agreed state writes them: each a field `number`.
-fn written<K: Kind>(table: &Table<K>, into: &mut Vec<u8>) {
-    let number = number(K::FIELD);
-    for row in table.ordered_rows() {
-        prost::encoding::message::encode(number, row, into);
+/// A kind's rows as the agreed state writes them, each a record of its
+/// field number, with that number.
+fn written<H: Holding>(holding: &H) -> (u32, Vec<u8>) {
+    let number = number(H::Kind::FIELD);
+    let mut bytes = Vec::new();
+    for row in holding.rows() {
+        prost::encoding::message::encode(number, row, &mut bytes);
     }
+    (number, bytes)
 }
 
-fn length<K: Kind>(table: &Table<K>) -> usize {
-    let number = number(K::FIELD);
-    table
-        .ordered_rows()
+fn length<H: Holding>(holding: &H) -> usize {
+    let number = number(H::Kind::FIELD);
+    holding
+        .rows()
         .map(|row| {
             key_len(number) + encoded_len_varint(row.encoded_len() as u64) + row.encoded_len()
         })
         .sum()
+}
+
+/// Feeds `derived` with every row of `holding`, as a state taken in does.
+fn fed_by<H: Holding>(holding: &H, derived: &mut Derived) {
+    for row in holding.rows() {
+        H::Kind::feed(derived, None, Some(row));
+    }
 }
 
 /// Why a whole agreed state written out cannot be taken in.
@@ -177,61 +300,6 @@ fn read<K: Kind>(whole: &[u8]) -> Result<Vec<K::Row>, Unreadable> {
 }
 
 impl Tables {
-    /// Every kind held as a table, read from a whole agreed state written
-    /// out, in the order it lists them.
-    pub(super) fn read(whole: &[u8], touched: &mut Touched) -> Result<Self, Unreadable> {
-        touched.whole::<Accounts>();
-        touched.whole::<Makings>();
-        touched.whole::<Images>();
-        touched.whole::<ReportedUpTo>();
-        Ok(Self {
-            accounts: Table::of(read::<Accounts>(whole)?)?,
-            making: Table::of(read::<Makings>(whole)?)?,
-            images: Table::of(read::<Images>(whole)?)?,
-            reported: Table::of(read::<ReportedUpTo>(whole)?)?,
-        })
-    }
-
-    /// Every kind taken in whole with none of its rows: the tables of an
-    /// agreed state given without them.
-    pub(super) fn none(touched: &mut Touched) -> Self {
-        touched.whole::<Accounts>();
-        touched.whole::<Makings>();
-        touched.whole::<Images>();
-        touched.whole::<ReportedUpTo>();
-        Self::default()
-    }
-
-    /// The fields held as tables, each with its rows as the agreed state
-    /// writes them, by field number.
-    fn fields(&self) -> Vec<(u32, Vec<u8>)> {
-        let mut accounts = Vec::new();
-        written(&self.accounts, &mut accounts);
-        let mut making = Vec::new();
-        written(&self.making, &mut making);
-        let mut images = Vec::new();
-        written(&self.images, &mut images);
-        let mut reported = Vec::new();
-        written(&self.reported, &mut reported);
-        let mut fields = vec![
-            (number(Accounts::FIELD), accounts),
-            (number(Makings::FIELD), making),
-            (number(Images::FIELD), images),
-            (number(ReportedUpTo::FIELD), reported),
-        ];
-        fields.retain(|(_, bytes)| !bytes.is_empty());
-        fields.sort_by_key(|(number, _)| *number);
-        fields
-    }
-
-    /// How long the fields held as tables are, written.
-    pub(super) fn encoded_len(&self) -> usize {
-        length(&self.accounts)
-            + length(&self.making)
-            + length(&self.images)
-            + length(&self.reported)
-    }
-
     /// The agreed state written whole: `rest` (the agreed state without the
     /// kinds held as tables) as prost writes it, with each kind's rows put
     /// at its place by field number, where prost would have written them.
