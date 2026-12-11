@@ -473,7 +473,10 @@ fn public_ports_that_say_nothing_are_handled_as_by_the_build_before() {
     let before: Vec<&str> = BEFORE.lines().collect();
     let changed: Vec<&str> = CHANGED.lines().collect();
     assert_eq!(now.len(), before.len(), "as many cases as recorded");
-    let name = |line: &str| line.split(" action=").next().unwrap_or(line).to_owned();
+    let name = |line: &str| {
+        let line = line.split(" action=").next().unwrap_or(line);
+        line.split(": [").next().unwrap_or(line).to_owned()
+    };
     for (now, before) in now.iter().zip(before) {
         match changed.iter().find(|line| name(line) == name(before)) {
             Some(changed) => {

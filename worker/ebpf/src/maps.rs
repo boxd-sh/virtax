@@ -1,6 +1,6 @@
 use core::intrinsics::{AtomicOrdering, atomic_xadd};
 
-use aya_ebpf::bindings::{BPF_ANY, BPF_F_NO_PREALLOC, BPF_NOEXIST};
+use aya_ebpf::bindings::{BPF_ANY, BPF_F_NO_PREALLOC, BPF_NOEXIST, TC_ACT_SHOT};
 use aya_ebpf::helpers::bpf_ktime_get_ns;
 use aya_ebpf::macros::map;
 use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray};
@@ -296,18 +296,22 @@ pub fn seen(address: Address) {
     }
 }
 
-/// Counts a packet the program dropped under `slot`: its reason, or the
-/// program's own slot where the decision's reason is not at hand (counting by
-/// reason inside the decisions changes the code the verifier is given for the
-/// machine's program).
-pub fn dropped(slot: u32) {
-    if let Some(count) = DROPS.get_ptr_mut(slot) {
-        // SAFETY: the pointer is this processor's count for the slot, valid for the program's run.
+/// Counts a packet under `reason`.
+#[inline(always)]
+pub fn dropped(reason: u32) {
+    if let Some(count) = DROPS.get_ptr_mut(reason) {
+        // SAFETY: the pointer is this processor's count for the reason, valid for the program's run.
         unsafe { *count += 1 };
     }
 }
 
+/// Counts what `trace` says was dropped under its reason, and keeps the
+/// trace when tracing is on.
+#[inline(always)]
 pub fn trace(config: &Config, trace: Trace) {
+    if trace.action == TC_ACT_SHOT as u32 {
+        dropped(reason::counted(trace.reason));
+    }
     if config.flags & flags::TRACE == 0 {
         return;
     }

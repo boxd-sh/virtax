@@ -16,12 +16,13 @@ mod wrap;
 use aya_ebpf::bindings::TC_ACT_SHOT;
 use aya_ebpf::macros::classifier;
 use aya_ebpf::programs::TcContext;
+use virtax_network_maps::reason;
 
 #[classifier]
 pub fn at_the_edge(ctx: TcContext) -> i32 {
     match maps::config() {
         Some(config) => edge::at_the_edge(&ctx, config),
-        None => TC_ACT_SHOT,
+        None => not_configured(),
     }
 }
 
@@ -29,8 +30,13 @@ pub fn at_the_edge(ctx: TcContext) -> i32 {
 pub fn back_out(ctx: TcContext) -> i32 {
     match maps::config() {
         Some(config) => back::back_out(&ctx, config),
-        None => TC_ACT_SHOT,
+        None => not_configured(),
     }
+}
+
+fn not_configured() -> i32 {
+    maps::dropped(reason::NO_CONFIG);
+    TC_ACT_SHOT
 }
 
 #[panic_handler]

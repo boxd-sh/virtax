@@ -325,12 +325,23 @@ pub mod reason {
     /// The reasons that count packets carried back through the ingress node
     /// rather than dropped.
     pub const CARRIED_BACK: [u32; 2] = [ANSWER_NOT_OURS, ANSWER_NO_ROUTE];
-    /// The slots the worker's programs count their drops under, by program.
-    pub const AT_THE_MACHINE: u32 = 29;
-    pub const FROM_OTHER_HOSTS: u32 = 30;
-    pub const FROM_THIS_HOST: u32 = 31;
+    /// A program ran before its settings were written, and dropped what it
+    /// was given.
+    pub const NO_CONFIG: u32 = 22;
+    /// A packet was to be sent on to a device and the kernel refused it.
+    pub const NOT_REDIRECTED: u32 = 23;
     /// How many reasons the drops' counts have room for.
     pub const MOST: u32 = 32;
+
+    /// The reason a dropped packet is counted under: its own, or
+    /// [`NOT_REDIRECTED`] for a packet the kernel refused to send on, which
+    /// was given none.
+    pub const fn counted(reason: u32) -> u32 {
+        match reason {
+            NONE => NOT_REDIRECTED,
+            reason => reason,
+        }
+    }
 
     /// A reason's name, as the nodes say it.
     pub const fn name(reason: u32) -> &'static str {
@@ -357,9 +368,8 @@ pub mod reason {
             NODE => "node",
             UNLOOKED => "route-not-looked-up",
             EVICTED => "opened-by-a-node-evicted",
-            AT_THE_MACHINE => "at-the-machine",
-            FROM_OTHER_HOSTS => "from-other-hosts",
-            FROM_THIS_HOST => "from-this-host",
+            NO_CONFIG => "no-config",
+            NOT_REDIRECTED => "not-redirected",
             _ => "other",
         }
     }

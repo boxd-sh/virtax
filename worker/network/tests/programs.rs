@@ -319,6 +319,10 @@ impl Kernel {
         counts.get(&why, 0).expect("the count").iter().sum()
     }
 
+    fn counts(&mut self) -> Vec<u64> {
+        (0..reason::MOST).map(|why| self.counted(why)).collect()
+    }
+
     fn seen(&mut self, address: Address) -> Option<u64> {
         self.hash::<Address, u64>(names::SEEN).get(&address, 0).ok()
     }
@@ -2213,4 +2217,89 @@ fn what_may_answer_asks_the_map_and_never_the_hosts_routes() {
             reason::NODE,
         );
     }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn every_dropped_packet_is_counted_under_its_reason_and_nothing_else_is() {
+    let mut kernel = Kernel::new();
+    let before = kernel.counts();
+    let mut expected = vec![0_u64; before.len()];
+    let mut sent = |run: Run, why: u32| {
+        dropped(&run, why);
+        expected[usize::try_from(why).expect("a slot")] += 1;
+    };
+    sent(
+        kernel.sent_by_the_machine(&frame(
+            hardware(GATEWAY),
+            hardware(SENDER),
+            ETHERNET_IPV4,
+            &ipv4(NEIGHBOUR, OUTSIDE, protocol::TCP, &tcp(40000, 443)),
+        )),
+        reason::SPOOFED,
+    );
+    sent(
+        kernel.sent_by_the_machine(&frame(
+            hardware(GATEWAY),
+            hardware(SENDER),
+            ETHERNET_IPV6,
+            &[0x60; 40],
+        )),
+        reason::NOT_IPV4,
+    );
+    sent(
+        kernel.sent_by_the_machine(&arp_request(hardware(SENDER), SENDER, SENDER)),
+        reason::ARP,
+    );
+    sent(
+        kernel.sent_by_the_machine(&frame(
+            hardware(GATEWAY),
+            hardware(SENDER),
+            ETHERNET_IPV4,
+            &[0x45; 4],
+        )),
+        reason::SHORT,
+    );
+    for _ in 0..2 {
+        sent(
+            kernel.sent_by_the_machine(&from_machine(
+                SENDER,
+                [224, 0, 0, 251],
+                protocol::UDP,
+                &udp(5353, 5353, &[0; 8]),
+            )),
+            reason::NODE,
+        );
+    }
+    sent(
+        kernel.sent_by_the_machine(&tcp_from_sender(CARD_ADDRESS, 22)),
+        reason::NODE,
+    );
+    sent(
+        kernel.sent_by_this_host(&wrapped_packet(THIS_HOST, OUTSIDE)),
+        reason::NO_ROUTE,
+    );
+    sent(
+        kernel.sent_by_another_host(
+            &wrapped_packet(INGRESS, FAR_OUTSIDE),
+            INGRESS,
+            wrapped::NORMAL,
+        ),
+        reason::NO_ROUTE,
+    );
+    kernel.enter_by(4242);
+    sent(
+        kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)),
+        reason::UNLOOKED,
+    );
+    kernel.enter_by(DEVICE);
+    into_the_host(&kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)));
+    let after = kernel.counts();
+    let counted: Vec<u64> = after
+        .iter()
+        .zip(&before)
+        .map(|(after, before)| after - before)
+        .collect();
+    assert_eq!(counted, expected);
+    assert_eq!(counted.iter().sum::<u64>(), 10);
 }

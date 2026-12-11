@@ -125,12 +125,17 @@ pub fn seen(address: Address) {
     }
 }
 
-pub fn trace(config: &Config, trace: Trace) {
-    if trace.action == TC_ACT_SHOT as u32
-        && let Some(count) = DROPS.get_ptr_mut(trace.reason)
-    {
+/// Counts a packet under `reason`.
+pub fn dropped(reason: u32) {
+    if let Some(count) = DROPS.get_ptr_mut(reason) {
         // SAFETY: the pointer is this processor's count for the reason, valid for the program's run.
         unsafe { *count += 1 };
+    }
+}
+
+pub fn trace(config: &Config, trace: Trace) {
+    if trace.action == TC_ACT_SHOT as u32 {
+        dropped(reason::counted(trace.reason));
     }
     if config.flags & flags::TRACE == 0 {
         return;

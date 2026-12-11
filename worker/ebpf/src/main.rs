@@ -32,40 +32,30 @@ use virtax_network_maps::reason;
 #[classifier]
 pub fn at_the_machine(ctx: TcContext) -> i32 {
     match maps::config() {
-        Some(config) => counted(machine::at_the_machine(ctx, config), reason::AT_THE_MACHINE),
-        None => TC_ACT_SHOT,
+        Some(config) => machine::at_the_machine(ctx, config),
+        None => not_configured(),
     }
 }
 
 #[classifier]
 pub fn from_other_hosts(ctx: TcContext) -> i32 {
     match maps::config() {
-        Some(config) => counted(
-            from_other_hosts::from_other_hosts(&ctx, config),
-            reason::FROM_OTHER_HOSTS,
-        ),
-        None => TC_ACT_SHOT,
+        Some(config) => from_other_hosts::from_other_hosts(&ctx, config),
+        None => not_configured(),
     }
 }
 
 #[classifier]
 pub fn from_this_host(ctx: TcContext) -> i32 {
     match maps::config() {
-        Some(config) => counted(
-            from_this_host::from_this_host(&ctx, config),
-            reason::FROM_THIS_HOST,
-        ),
-        None => TC_ACT_SHOT,
+        Some(config) => from_this_host::from_this_host(&ctx, config),
+        None => not_configured(),
     }
 }
 
-/// `action`, with the packet counted under the program's `slot` when it is
-/// dropped.
-fn counted(action: i32, slot: u32) -> i32 {
-    if action == TC_ACT_SHOT {
-        maps::dropped(slot);
-    }
-    action
+fn not_configured() -> i32 {
+    maps::dropped(reason::NO_CONFIG);
+    TC_ACT_SHOT
 }
 
 #[panic_handler]

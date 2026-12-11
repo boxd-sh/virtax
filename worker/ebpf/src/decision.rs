@@ -33,6 +33,8 @@ pub enum Decision {
 }
 
 impl Decision {
+    // Out of line, its frame on top of the machine program's passes the verifier's 512-byte stack.
+    #[inline(always)]
     pub fn conclude(self, ctx: &TcContext, config: &Config) -> i32 {
         let (action, trace) = match self {
             Self::Host => (
