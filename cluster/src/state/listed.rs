@@ -249,12 +249,10 @@ impl<L: Listing> FromIterator<L::Row> for Listed<L> {
     fn from_iter<I: IntoIterator<Item = L::Row>>(rows: I) -> Self {
         let mut chunks = VectorSync::new_sync();
         let mut gathering = <L::Beside as Beside<L::Row>>::Gathering::default();
-        let mut indexes = L::Indexes::default();
         let mut len = 0;
         let mut chunk = Vec::with_capacity(CHUNK);
         for row in rows {
             L::Beside::gather(&mut gathering, &row, len);
-            indexes.write(&len, None, Some(&row));
             chunk.push(row);
             len += 1;
             if chunk.len() == CHUNK {
@@ -265,6 +263,7 @@ impl<L: Listing> FromIterator<L::Row> for Listed<L> {
         if !chunk.is_empty() {
             chunks.push_back_mut(Arc::new(chunk));
         }
+        let indexes = L::Indexes::of(|| (0..).zip(chunks.iter().flat_map(|chunk| chunk.iter())));
         Self {
             chunks,
             len,

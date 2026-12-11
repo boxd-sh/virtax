@@ -85,6 +85,20 @@ pub trait Indexes<K: Field>: Default + Clone + PartialEq + Debug + Send + Sync {
     /// index: each index's values of both rows are worked out before any
     /// entry changes, so a declaration that panics changes nothing.
     fn write(&mut self, key: &K::Key, before: Option<&K::Row>, after: Option<&K::Row>);
+
+    /// The indexes of every row `rows` gives with its key, as a whole kind
+    /// is taken in: each index gathered whole and made once, so that the
+    /// same entries as row by row writes cost no copy of what is shared.
+    fn of<'r, I: Iterator<Item = (K::Key, &'r K::Row)>>(rows: impl Fn() -> I) -> Self
+    where
+        K::Row: 'r,
+    {
+        let mut indexes = Self::default();
+        for (key, row) in rows() {
+            indexes.write(&key, None, Some(row));
+        }
+        indexes
+    }
 }
 
 /// What a put of a row of kind `K` is refused with.
@@ -159,6 +173,29 @@ impl<K: Field, I: Index<K>> Entries<K, I> {
             keys.insert_mut(key.clone());
             self.by.insert_mut(value, keys);
         }
+    }
+
+    /// The entries of every row `rows` gives with its key, gathered whole
+    /// and made once.
+    pub fn of<'r>(rows: impl Iterator<Item = (K::Key, &'r K::Row)>) -> Self
+    where
+        K::Row: 'r,
+    {
+        let mut gathered: std::collections::BTreeMap<I::Value, Vec<K::Key>> = Default::default();
+        for (key, row) in rows {
+            for value in I::values(row) {
+                gathered.entry(value).or_default().push(key.clone());
+            }
+        }
+        let mut by = RedBlackTreeMapSync::new_sync();
+        for (value, keys) in gathered {
+            let mut set = RedBlackTreeSetSync::new_sync();
+            for key in keys {
+                set.insert_mut(key);
+            }
+            by.insert_mut(value, set);
+        }
+        Self { by }
     }
 
     /// The keys holding the values in `values`, in value-then-key order.

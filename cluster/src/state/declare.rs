@@ -99,6 +99,18 @@ macro_rules! indexes {
                 ::core::result::Result::Ok(())
             }
 
+            fn of<'r, R: ::core::iter::Iterator<Item = (<$kind as $crate::state::Field>::Key, &'r <$kind as $crate::state::Field>::Row)>>(
+                rows: impl Fn() -> R,
+            ) -> Self
+            where
+                <$kind as $crate::state::Field>::Row: 'r,
+            {
+                Self {
+                    $($index: $crate::state::Entries::<$kind, $index>::of(rows()),)*
+                    $($unique: $crate::state::Entries::<$kind, $unique>::of(rows()),)*
+                }
+            }
+
             fn write(
                 &mut self,
                 key: &<$kind as $crate::state::Field>::Key,
