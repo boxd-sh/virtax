@@ -401,3 +401,71 @@ fn what_the_images_feed_is_what_their_rows_make_after_every_write() {
         },
     );
 }
+
+#[test]
+fn a_new_making_or_image_goes_last_and_every_later_write_leaves_it_where_it_stands() {
+    let mut state = State::default();
+    for disk in ["dz", "da", "dm"] {
+        applied(&mut state, from_image(disk), disk);
+    }
+    applied(&mut state, report("", 0, resolved("da", &digest(2))), "da");
+    applied(&mut state, report("", 0, resolved("dz", &digest(1))), "dz");
+    let makings = |state: &State| -> Vec<(String, String)> {
+        state
+            .table::<Makings>()
+            .in_order()
+            .map(|making| (making.disk.clone(), making.digest.clone()))
+            .collect()
+    };
+    let images = |state: &State| -> Vec<(String, String, bool)> {
+        state
+            .table::<Images>()
+            .in_order()
+            .map(|image| (image.digest.clone(), image.maker.clone(), image.made))
+            .collect()
+    };
+    assert_eq!(
+        makings(&state),
+        [
+            (String::from("dz"), digest(1)),
+            (String::from("da"), digest(2)),
+            (String::from("dm"), String::new()),
+        ],
+        "made in that order, resolved where they stand"
+    );
+    assert_eq!(
+        images(&state),
+        [
+            (digest(2), String::from("da"), false),
+            (digest(1), String::from("dz"), false),
+        ],
+        "each image last when it was first resolved, though not in key order"
+    );
+    applied(&mut state, report("", 0, resolved("dm", &digest(2))), "dm");
+    applied(
+        &mut state,
+        report(
+            "",
+            0,
+            Reported::Ready(proto::ReadyDisk {
+                disk: String::from("da"),
+                size: 4096,
+                says: None,
+            }),
+        ),
+        "da made",
+    );
+    assert_eq!(
+        images(&state),
+        [
+            (digest(2), String::new(), true),
+            (digest(1), String::from("dz"), false),
+        ],
+        "the image made in place"
+    );
+    assert_eq!(
+        makings(&state),
+        [(String::from("dz"), digest(1))],
+        "da and the disk waiting on its image are made"
+    );
+}
