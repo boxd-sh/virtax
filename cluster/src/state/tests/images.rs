@@ -341,22 +341,32 @@ fn settling_mints_names_in_blob_order_not_in_key_order() {
 
 #[test]
 fn a_refused_report_still_advances_its_worker_s_stamp() {
-    let mut state = State::default();
+    let mut state = State::from(proto::State {
+        machines: vec![proto::Placed {
+            id: String::from("m1"),
+            on: Some(String::from("w1")),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
     let outcome = applied(
         &mut state,
         report(
-            "w1",
+            "w2",
             7,
             Reported::Transition(proto::Transition {
-                machine: String::from("nowhere"),
+                machine: String::from("m1"),
                 to: virtax_machine::proto::Phase::Running as i32,
-                on: String::from("w1"),
+                on: String::from("w2"),
             }),
         ),
         "refused",
     );
-    assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");
-    assert_eq!(state.table::<ReportedUpTo>().told("w1"), Some((1, 7)));
+    let Outcome::Refused(refusal) = outcome else {
+        panic!("another worker's report of the machine is refused: {outcome:?}");
+    };
+    assert_eq!(refusal.detail_type, "virtax.cluster.NotItsWorker");
+    assert_eq!(state.table::<ReportedUpTo>().told("w2"), Some((1, 7)));
 }
 
 #[test]
