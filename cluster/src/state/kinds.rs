@@ -9,6 +9,7 @@ use super::derived::Derived;
 use super::images::{Images, Makings, ReportedUpTo};
 use super::members::Members;
 use super::table::{Field, Kind, NoIndexes, Table, Untaken, untallied};
+use super::taken::{Counters, Taken, Taking};
 use super::touched::{Rows, Touched};
 use crate::proto;
 
@@ -208,7 +209,9 @@ held!(
     accounts: Table<Accounts>,
     making: Table<Makings>,
     images: Table<Images>,
-    reported: Table<ReportedUpTo>;
+    reported: Table<ReportedUpTo>,
+    members_taken: Table<Taken<Members>>,
+    counted: Table<Counters>;
     #[cfg(test)] tests:
     clashing: Table<Clashing>,
     numbered: Positions<Numbered>,
@@ -225,6 +228,14 @@ pub trait Feeds: Field {
     /// taken in. A kind that refers to nothing derived feeds nothing.
     fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
         let _ = (derived, before, after);
+    }
+
+    /// Numbers a thing of the kind beside it, from the fifth rules: what
+    /// [`ordered!`](crate::ordered) makes of an ordered kind's writes. Called
+    /// by [`State::put`] of a key the kind did not hold and by
+    /// [`State::delete`]; a kind that is not ordered numbers nothing.
+    fn taken(state: &mut State, key: &Self::Key, taking: Taking) {
+        let _ = (state, key, taking);
     }
 }
 

@@ -5,8 +5,8 @@
 use std::ops::{Deref, DerefMut};
 
 use super::{
-    ClashOf, Derived, Feeds, Held, Holding, Placed, Registered, Table, Tables, Touched, Unreadable,
-    kinds,
+    ClashOf, Derived, Feeds, Held, Holding, Placed, Registered, Table, Tables, Taking, Touched,
+    Unreadable, kinds,
 };
 use crate::proto;
 
@@ -203,10 +203,13 @@ impl State {
         let (at, before) = K::table_mut(&mut self.tables).put(row.clone())?;
         self.derived = derived;
         self.touched.wrote::<K>(
-            key,
+            key.clone(),
             before.clone().map(|row| Placed { at, row }),
             Some(Placed { at, row }),
         );
+        if before.is_none() && crate::rules::fifth(self) {
+            K::taken(self, &key, Taking::In);
+        }
         Ok(before)
     }
 
@@ -253,6 +256,9 @@ impl State {
             }),
             None,
         );
+        if crate::rules::fifth(self) {
+            K::taken(self, key, Taking::Out);
+        }
         Some(before)
     }
 

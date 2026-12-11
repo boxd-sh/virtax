@@ -1640,6 +1640,7 @@ mod indexes;
 mod keys;
 mod members;
 mod paired;
+mod taken;
 mod walk;
 mod writes;
 

@@ -22,7 +22,11 @@ pub struct Step {
 /// the rows in the order they stand at the raise ([`crate::state::Table::in_order`],
 /// by rank, never a table's numbers) and writes through [`State::put`] and
 /// [`State::delete`], so the raise is the same on every node.
-pub const AT_THE_RAISE: &[Step] = &[];
+pub const AT_THE_RAISE: &[Step] = &[Step {
+    name: "the members numbered in the order they joined in",
+    owner: "stage 3, the raise's frame",
+    run: crate::state::taken::numbered::<crate::state::Members>,
+}];
 
 /// An order that decides an outcome below the fifth rules, by where a row
 /// stands, and that no carrier holds yet: the kind, what will carry it,
@@ -37,11 +41,6 @@ pub struct Waiting {
 /// that gives its rows their carrier; the fifth rules are offered only once
 /// none is left.
 pub const WAITING: &[Waiting] = &[
-    Waiting {
-        kind: "members",
-        carrier: "a kind beside it: the number of its joining, counted in the cluster and never given twice; breaks a tie in placement and orders the nodes list",
-        owner: "stage 3, the raise's frame",
-    },
     Waiting {
         kind: "machines",
         carrier: "a kind beside it: the number of its making, counted the same way; of the machines waiting for a place the one made first is placed first, and the machines list",

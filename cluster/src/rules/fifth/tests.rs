@@ -349,6 +349,7 @@ fn put_out_of_key_order() -> State {
             ..Default::default()
         });
     }
+    let Ok(_) = state.put::<crate::state::Members>(worker("w0", FIFTH));
     let _ = state.take_touched();
     state
 }
@@ -367,13 +368,20 @@ fn the_raise_puts_every_table_in_key_order_but_those_whose_order_waits_for_a_car
     assert_eq!(keys_of::<Makings>(&state), ["d-a", "d-z"]);
     assert_eq!(keys_of::<Accounts>(&state), ["https://a", "https://b"]);
     assert_eq!(state.table::<Makings>().stands(), Order::Keys);
-    assert!(waits("members"));
-    assert_eq!(state.table::<Members>().stands(), Order::Put);
+    assert_eq!(members, ["w1", "w2", "w0"]);
+    assert!(!waits("members"));
+    assert_eq!(state.table::<Members>().stands(), Order::Keys);
+    assert_eq!(keys_of::<Members>(&state), ["w0", "w1", "w2"]);
+    let taken: Vec<String> = state
+        .taken_order::<Members>()
+        .map(<Members as crate::state::Kind>::key)
+        .collect();
     assert_eq!(
-        keys_of::<Members>(&state),
-        members,
-        "members wait for their carrier"
+        taken, members,
+        "the members keep the order they joined in beside them"
     );
+    assert!(waits("images"));
+    assert_eq!(state.table::<crate::state::Images>().stands(), Order::Put);
     let Ok(_) = state.put::<Makings>(making("d-0", "sha256:aa"));
     let Ok(_) = state.put::<Makings>(making("d-m", "sha256:bb"));
     assert_eq!(
