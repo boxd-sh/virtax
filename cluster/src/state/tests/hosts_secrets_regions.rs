@@ -96,6 +96,7 @@ fn hold(before: &State, after: &State, touched: &Touched, what: &str) {
     follows::<Stores>(before, after, touched, what);
     follows::<Keys>(before, after, touched, what);
     follows::<Credentials>(before, after, touched, what);
+    follows::<Regions>(before, after, touched, what);
 }
 
 /// `change` applied as a node applies it, held to [`hold`], with a copy
