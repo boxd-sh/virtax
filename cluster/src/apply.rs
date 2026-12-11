@@ -1587,10 +1587,14 @@ mod disk_waiting_tests;
 fn empty(state: &mut State, layer: &str) -> Applied {
     given(layer, "the empty layer")?;
     let name = disk_layer(layer);
-    let named = state
+    let mut named: Vec<&proto::Volume> = state
         .volumes
         .iter()
-        .filter(|volume| volume.chain.iter().any(|known| known.layer == layer));
+        .filter(|volume| volume.chain.iter().any(|known| known.layer == layer))
+        .collect();
+    if crate::rules::fifth(state) {
+        named.sort_by(|one, other| one.name.cmp(&other.name));
+    }
     let mut frozen = false;
     for volume in named {
         if volume.open.is_some() {
@@ -2500,6 +2504,9 @@ fn lines_up(point: &model::Point, ours: &[model::device::Kind]) -> Result<(), Re
 
 #[cfg(test)]
 mod placement_tests;
+
+#[cfg(test)]
+mod fifth_tests;
 
 fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
     let by = change.described.unwrap_or_default();

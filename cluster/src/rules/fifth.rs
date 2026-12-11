@@ -134,14 +134,23 @@ const _: () = assert!(
     "a build offers the fifth rules while an order still has no carrier"
 );
 
+/// Whether the kind held under `field` still waits for its order's
+/// carrier: it keeps the order its rows were put in across the raise until
+/// its line of [`WAITING`] goes.
+pub(crate) fn waits(field: &str) -> bool {
+    WAITING.iter().any(|waiting| waiting.kind == field)
+}
+
 /// The raise of `state`'s rules to `to`, as its change does once it is
 /// taken: when it crosses into the fifth rules, every step of
-/// [`AT_THE_RAISE`] in order, then the rules.
+/// [`AT_THE_RAISE`] in order, then every table in the order of its keys,
+/// then the rules.
 pub(crate) fn raised_to(state: &mut State, to: u32) {
     if !super::fifth(state) && to >= RULES {
         for step in AT_THE_RAISE {
             (step.run)(state);
         }
+        state.to_key_order();
     }
     state.rules = to;
 }

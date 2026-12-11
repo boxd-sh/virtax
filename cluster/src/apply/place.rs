@@ -130,15 +130,30 @@ pub fn check(state: &State, worker: &str, need: Need) -> Result<(), Refusal> {
     }
 }
 
+/// The volumes of `disks`, a machine's disks in the order it has its
+/// blocks, its boot disk first: from the fifth rules in that order, each
+/// found by its disk; below them in the order the state lists the volumes.
+fn volumes_of<'s>(state: &'s proto::State, disks: &[&str]) -> Vec<&'s proto::Volume> {
+    match crate::rules::fifth(state) {
+        true => disks
+            .iter()
+            .filter_map(|disk| state.volumes.iter().find(|volume| volume.name == *disk))
+            .collect(),
+        false => state
+            .volumes
+            .iter()
+            .filter(|volume| disks.contains(&volume.name.as_str()))
+            .collect(),
+    }
+}
+
 pub fn where_open<'a>(
     state: &proto::State,
     disks: impl IntoIterator<Item = &'a str>,
 ) -> Option<String> {
     let disks: Vec<&str> = disks.into_iter().collect();
-    state
-        .volumes
-        .iter()
-        .filter(|volume| disks.contains(&volume.name.as_str()))
+    volumes_of(state, &disks)
+        .into_iter()
         .find_map(|volume| volume.open.clone())
 }
 
@@ -147,10 +162,8 @@ pub fn where_held<'a>(
     disks: impl IntoIterator<Item = &'a str>,
 ) -> Option<(String, String)> {
     let disks: Vec<&str> = disks.into_iter().collect();
-    state
-        .volumes
-        .iter()
-        .filter(|volume| disks.contains(&volume.name.as_str()))
+    volumes_of(state, &disks)
+        .into_iter()
         .find_map(|volume| Some((volume.name.clone(), volume.held.clone()?)))
 }
 

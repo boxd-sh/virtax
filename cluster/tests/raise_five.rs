@@ -49,28 +49,62 @@ fn steps(seed: u64) -> usize {
 /// How a held kind's rows are compared between the two runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Order {
-    /// In the order they stand: the kind's order decides an outcome, and
-    /// the raise keeps it.
+    /// In the order they stand: the kind's order decides an outcome and
+    /// still waits for its carrier (`rules::fifth::WAITING`), so the raise
+    /// leaves it as it was put.
     Standing,
-    /// As a set: the kind's order decides nothing.
+    /// As a set: the raise puts the kind in key order, and its order
+    /// decides nothing but what [`DIFFERING`] lists.
     Free,
 }
 
 /// Every kind held as a table, by field, with how its rows are compared.
-const ORDERS: &[(&str, Order)] = &[("members", Order::Standing), ("accounts", Order::Free)];
+const ORDERS: &[(&str, Order)] = &[
+    ("members", Order::Standing),
+    ("accounts", Order::Free),
+    ("making", Order::Free),
+    ("images", Order::Standing),
+    ("reported", Order::Free),
+];
 
 /// A difference between the two runs that a part of the fifth rules makes
 /// on purpose: the kind of change whose outcome or state differs from the
-/// raise on, what differs in the spec's words, and the pull request that
-/// makes it. Once a run differs where a line allows, it is compared no
-/// further.
+/// raise on, what differs in the spec's words, the pull request that makes
+/// it, and the test that shows it where the generated logs never make it.
+/// Once a run differs where a line allows, it is compared no further.
 struct Differing {
     change: &'static str,
     what: &'static str,
     by: &'static str,
+    shown_by: Option<&'static str>,
 }
 
-const DIFFERING: &[Differing] = &[];
+const DIFFERING: &[Differing] = &[
+    Differing {
+        change: "RemoveDisk",
+        what: "which of several disks waiting for one image makes it once its maker goes: the first by key",
+        by: "raise-key-order",
+        shown_by: Some(
+            "rules::fifth::tests::the_next_maker_of_an_image_is_the_first_disk_by_key_from_the_fifth_rules",
+        ),
+    },
+    Differing {
+        change: "CreateMachine",
+        what: "where a machine's disks are open on, or held by, more than one worker, the first of them in the order the machine has its blocks, its boot disk before the others, says which worker the machine goes to and which disk a waiting machine names",
+        by: "raise-key-order",
+        shown_by: Some(
+            "apply::fifth_tests::where_a_machine_goes_is_said_by_its_boot_disk_first_from_the_fifth_rules",
+        ),
+    },
+    Differing {
+        change: "Reported::Empty",
+        what: "which refusal a report that a layer is empty gets, where several disks stand on it: the first of them by key",
+        by: "raise-key-order",
+        shown_by: Some(
+            "apply::fifth_tests::an_empty_layer_is_refused_for_the_first_of_its_disks_by_key_from_the_fifth_rules",
+        ),
+    },
+];
 
 /// A whole agreed state's bytes, as a message the canonical form reads.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -320,6 +354,16 @@ fn parted(below: &(Marks, Vec<u8>), raised: &(Marks, Vec<u8>)) -> Parted {
 fn every_held_kind_has_its_line_of_how_its_rows_are_compared() {
     let named: Vec<&str> = ORDERS.iter().map(|(name, _)| *name).collect();
     assert_eq!(named, Tables::FIELDS);
+    for (name, order) in ORDERS {
+        let waits = virtax_cluster::rules::fifth::WAITING
+            .iter()
+            .any(|waiting| waiting.kind == *name);
+        assert_eq!(
+            *order == Order::Standing,
+            waits,
+            "{name}: a kind stands as it was put across the raise exactly while its order waits for a carrier"
+        );
+    }
 }
 
 #[test]
@@ -388,11 +432,11 @@ fn a_log_raised_to_the_fifth_rules_at_any_step_gives_what_it_gives_at_the_fourth
     let unseen: Vec<&str> = DIFFERING
         .iter()
         .zip(&allowed)
-        .filter(|(_, times)| **times == 0)
+        .filter(|(line, times)| **times == 0 && line.shown_by.is_none())
         .map(|(line, _)| line.change)
         .collect();
     assert!(
         unseen.is_empty(),
-        "listed as differing, never seen to: {unseen:?}"
+        "listed as differing, never seen to and shown by no test: {unseen:?}"
     );
 }

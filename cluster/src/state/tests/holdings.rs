@@ -111,6 +111,8 @@ impl Holding for Positions<Numbered> {
         but(&self.rows) == but(&other.rows)
     }
 
+    fn to_key_order(&mut self) {}
+
     fn put_again(_: &mut State, _: &[usize]) -> bool {
         false
     }

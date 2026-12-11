@@ -326,3 +326,107 @@ fn a_node_of_the_fourth_rules_cannot_join_a_cluster_at_the_fifth() {
         Outcome::Done(_)
     ));
 }
+
+fn making(disk: &str, digest: &str) -> proto::Making {
+    proto::Making {
+        disk: String::from(disk),
+        digest: String::from(digest),
+        ..Default::default()
+    }
+}
+
+/// A cluster at the fourth rules whose members joined w2 then w1, whose
+/// makings were made d-z then d-a (one digest) and whose accounts were
+/// put b then a.
+fn put_out_of_key_order() -> State {
+    let mut state = cluster(4, FIFTH);
+    for key in ["d-z", "d-a"] {
+        let Ok(_) = state.put::<crate::state::Makings>(making(key, "sha256:aa"));
+    }
+    for issuer in ["https://b", "https://a"] {
+        let Ok(_) = state.put::<crate::state::Accounts>(proto::AcmeAccount {
+            issuer: String::from(issuer),
+            ..Default::default()
+        });
+    }
+    let _ = state.take_touched();
+    state
+}
+
+fn keys_of<K: crate::state::Held>(state: &State) -> Vec<K::Key> {
+    state.table::<K>().in_order().map(K::key).collect()
+}
+
+#[test]
+fn the_raise_puts_every_table_in_key_order_but_those_whose_order_waits_for_a_carrier() {
+    use crate::state::{Accounts, Makings, Members, Order};
+    let mut state = put_out_of_key_order();
+    let members = keys_of::<Members>(&state);
+    assert_eq!(keys_of::<Makings>(&state), ["d-z", "d-a"]);
+    raised(&mut state);
+    assert_eq!(keys_of::<Makings>(&state), ["d-a", "d-z"]);
+    assert_eq!(keys_of::<Accounts>(&state), ["https://a", "https://b"]);
+    assert_eq!(state.table::<Makings>().stands(), Order::Keys);
+    assert!(waits("members"));
+    assert_eq!(state.table::<Members>().stands(), Order::Put);
+    assert_eq!(
+        keys_of::<Members>(&state),
+        members,
+        "members wait for their carrier"
+    );
+    let Ok(_) = state.put::<Makings>(making("d-0", "sha256:aa"));
+    let Ok(_) = state.put::<Makings>(making("d-m", "sha256:bb"));
+    assert_eq!(
+        keys_of::<Makings>(&state),
+        ["d-0", "d-a", "d-m", "d-z"],
+        "a row put after the raise stands at its key"
+    );
+    let _ = state.delete::<Makings>(&String::from("d-a"));
+    assert_eq!(keys_of::<Makings>(&state), ["d-0", "d-m", "d-z"]);
+}
+
+#[test]
+fn a_state_at_the_fifth_rules_is_taken_in_and_written_in_key_order() {
+    use crate::state::{Makings, Order};
+    let mut state = put_out_of_key_order();
+    raised(&mut state);
+    let again = State::decode(&state.encode()).expect("it reads back");
+    assert!(again == state, "read back as it was, order and all");
+    assert_eq!(again.table::<Makings>().stands(), Order::Keys);
+    let below = put_out_of_key_order();
+    let again = State::decode(&below.encode()).expect("it reads back");
+    assert_eq!(again.table::<Makings>().stands(), Order::Put);
+    assert_eq!(keys_of::<Makings>(&again), ["d-z", "d-a"]);
+}
+
+/// Which making of one image makes it once its maker's disk goes: the
+/// first made below the fifth rules, the first by disk from them. A line of
+/// the two runs' differences (`raise_five`'s DIFFERING).
+#[test]
+fn the_next_maker_of_an_image_is_the_first_disk_by_key_from_the_fifth_rules() {
+    use crate::state::Makings;
+    let next = |state: &State| -> Vec<String> {
+        state
+            .table::<Makings>()
+            .of_digest("sha256:aa")
+            .map(|making| making.disk.clone())
+            .collect()
+    };
+    let mut state = put_out_of_key_order();
+    assert_eq!(next(&state), ["d-z", "d-a"]);
+    raised(&mut state);
+    assert_eq!(next(&state), ["d-a", "d-z"]);
+}
+
+/// The raise's steps and its key order happen once: a state already at the
+/// fifth rules raised again is left as it is.
+#[test]
+fn a_raise_past_the_fifth_rules_changes_no_order() {
+    use crate::state::Makings;
+    let mut state = put_out_of_key_order();
+    raised(&mut state);
+    let raised_once = state.clone();
+    super::raised_to(&mut state, RULES + 1);
+    assert_eq!(state.rules, RULES + 1);
+    assert_eq!(keys_of::<Makings>(&state), keys_of::<Makings>(&raised_once));
+}

@@ -10,7 +10,13 @@
 //! A kind held as a table is put in another order the way its own writes
 //! would: every row taken out, then put back in the other order.
 //!
-//! cargo run --release -p virtax-cluster --example order [STEPS]
+//! cargo run --release -p virtax-cluster --example order [STEPS [RULES...]]
+//!
+//! RULES are the rules the runs start at (1 and 4 when not given); a run at
+//! the fifth rules or later is sent its log as a build of those rules sends
+//! it (`lifted`), and its tables stand in key order from the start, so a
+//! kind put in another order by its own writes stands where it stood: only
+//! the kinds whose order waits for a carrier can show.
 //!
 //! It prints, for each kind of change and each list, how many of the changes
 //! tried came out otherwise, with the first such change, and the lists that
@@ -32,6 +38,8 @@ mod adapter;
 mod canonical;
 #[path = "../tests/same_state/generator.rs"]
 mod generator;
+#[path = "../tests/same_state/lifted.rs"]
+mod lifted;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,6 +51,8 @@ use virtax_machine::proto as model;
 
 const SEEDS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 const RULES: [u32; 2] = [1, 4];
+/// The newest rules the generated logs' nodes say they apply.
+const GENERATED: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum How {
@@ -237,7 +247,15 @@ fn run(
     let mut tally = Tally::new();
     let mut state = adapter::hold_whole(&generator::start(rules, seed));
     let mut dice = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    for (at, change) in generator::generated(seed, steps).into_iter().enumerate() {
+    let pool = canonical::descriptors();
+    let generated =
+        generator::generated(seed, steps)
+            .into_iter()
+            .map(|change| match rules > GENERATED {
+                true => lifted::lifted(&pool, &change, GENERATED),
+                false => change,
+            });
+    for (at, change) in generated.enumerate() {
         let mut after = state.clone();
         let outcome = apply_to(&mut after, change.clone());
         let want = (
@@ -314,7 +332,15 @@ fn main() {
         .nth(1)
         .and_then(|steps| steps.parse().ok())
         .unwrap_or(1_500);
-    let all = tallied(&SEEDS, &RULES, steps);
+    let rules: Vec<u32> = std::env::args()
+        .skip(2)
+        .map(|rules| rules.parse().expect("a number of rules"))
+        .collect();
+    let rules = match rules.is_empty() {
+        true => RULES.to_vec(),
+        false => rules,
+    };
+    let all = tallied(&SEEDS, &rules, steps);
     let mut deciding: BTreeSet<&'static str> = BTreeSet::new();
     let mut tried_lists: BTreeSet<&'static str> = BTreeSet::new();
     println!("change kind | list | how | tried | outcome otherwise | state otherwise | first");
@@ -353,6 +379,30 @@ mod tests {
                 "{held} is held but never reordered: give this test a seed or a length that holds two of its rows"
             );
         }
+    }
+
+    /// At the fifth rules a kind held as a table stands in key order, so
+    /// its own writes in another order leave it where it stood: no held
+    /// kind decides anything but those whose order waits for a carrier.
+    #[test]
+    fn at_the_fifth_rules_no_held_kind_decides_but_those_that_wait() {
+        let all = super::tallied(&[7], &[5], 120);
+        let deciding: Vec<&str> = all
+            .iter()
+            .filter(|(_, (_, told, state, _))| told + state > 0)
+            .map(|((_, list, _), _)| *list)
+            .filter(|list| Tables::FIELDS.contains(list))
+            .filter(|list| {
+                !virtax_cluster::rules::fifth::WAITING
+                    .iter()
+                    .any(|waiting| waiting.kind == *list)
+            })
+            .collect();
+        assert!(deciding.is_empty(), "{deciding:?}");
+        assert!(
+            all.keys().any(|(_, list, _)| *list == "making"),
+            "making was reordered"
+        );
     }
 
     #[test]

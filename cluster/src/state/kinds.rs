@@ -142,6 +142,18 @@ macro_rules! held {
                 differing
             }
 
+            /// Every holding in the order of its keys from now on, but the
+            /// kinds `waits` names, which keep the order they were put in.
+            pub(super) fn to_key_order(&mut self, waits: impl Fn(&str) -> bool) {
+                $(if !waits(<$kind as Field>::FIELD) {
+                    <$holding<$kind> as Holding>::to_key_order(&mut self.$field);
+                })+
+                $($(#[cfg(test)]
+                if !waits(<$test_kind as Field>::FIELD) {
+                    <$test_holding<$test_kind> as Holding>::to_key_order(&mut self.$test);
+                })+)?
+            }
+
             /// How many rows the kind held under `field` has; `None` when no
             /// kind is held under it.
             pub(super) fn rows_of(&self, field: &str) -> Option<usize> {
@@ -273,6 +285,10 @@ pub trait Holding: Default + PartialEq + Clone {
         self.len() == 0
     }
 
+    /// Its rows from now on in the order of their keys, for good: what the
+    /// raise to the fifth rules does to every holding.
+    fn to_key_order(&mut self);
+
     /// Its rows put again by their own writes, in the order `order` gives by
     /// their places in the blob, for the tools that show an order decides
     /// nothing; whether it did, as a holding whose writes do not decide its
@@ -308,6 +324,10 @@ impl<K: Kind + Feeds> Holding for Table<K> {
 
     fn alike_but_at(&self, other: &Self, key: &K::Key) -> bool {
         Table::alike_but_at(self, other, key)
+    }
+
+    fn to_key_order(&mut self) {
+        Table::to_key_order(self);
     }
 
     fn put_again(state: &mut State, order: &[usize]) -> bool

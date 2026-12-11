@@ -133,7 +133,7 @@ pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_
 pub use table::cost_of;
 pub use table::{
     Changed, Clash, ClashOf, Cost, Cursor, Entries, Field, Has, Index, Indexes, Kind, NoIndexes,
-    Paged, Pairs, Table, Untaken, Values,
+    Order, Paged, Pairs, Table, Untaken, Values,
 };
 pub use touched::{Placed, Rows, Touched, Written, Wrote};
 
