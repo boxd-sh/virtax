@@ -33,6 +33,14 @@ pub trait Kind: Sized + 'static {
         let _ = row;
         true
     }
+
+    /// The rows a whole agreed state lists, as the kind takes them in when
+    /// a state is loaded or installed: as they are, unless the kind's rows
+    /// are worked out from the list (a protobuf map's entries, the last of a
+    /// key kept; rows numbered by their place in a group).
+    fn taken_in(rows: Vec<Self::Row>) -> Vec<Self::Row> {
+        rows
+    }
 }
 
 /// One index a kind declares: the values a row is found under. Derived and

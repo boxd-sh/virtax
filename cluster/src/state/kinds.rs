@@ -112,7 +112,7 @@ impl<K: Held> Holding for Table<K> {
     type Kind = K;
 
     fn of(rows: Vec<K::Row>) -> Result<Self, Untaken> {
-        Table::of(rows)
+        Table::of(K::taken_in(rows))
     }
 
     fn rows(&self) -> impl Iterator<Item = &K::Row> {
