@@ -685,10 +685,7 @@ fn no_such_zone(id: &str) -> Refusal {
 }
 
 fn zone_of<'a>(state: &'a State, name: &str) -> Option<&'a proto::Zone> {
-    state
-        .table::<Zones>()
-        .in_order()
-        .find(|zone| under(name, &zone.domain))
+    state.table::<Zones>().over(name).next()
 }
 
 /// Changes each zone as `rewrite` says, where it stands.
@@ -753,11 +750,7 @@ pub(super) fn create_zone(state: &mut State, change: proto::CreateZone) -> Appli
     if domain.starts_with("*.") {
         return Err(malformed("a name in DNS without a wildcard"));
     }
-    if let Some(other) = state
-        .table::<Zones>()
-        .in_order()
-        .find(|zone| under(&domain, &zone.domain) || under(&zone.domain, &domain))
-    {
+    if let Some(other) = state.table::<Zones>().overlapping(&domain).next() {
         return Err(proto::ZoneTaken {
             zone: other.id.clone(),
         }

@@ -93,12 +93,6 @@ async fn record(api: &Api, id: &str, change: Change) {
     }
 }
 
-fn under(name: &str, domain: &str) -> bool {
-    let name = name.trim_end_matches('.').to_lowercase();
-    let domain = domain.trim_end_matches('.').to_lowercase();
-    name == domain || name.ends_with(&format!(".{domain}"))
-}
-
 fn ingress_alive(state: &State) -> HashSet<&str> {
     state
         .table::<virtax_cluster::state::Members>()
@@ -123,8 +117,9 @@ fn provable(state: &State, hostnames: &[String], challenge: configuration::Chall
                 && hostnames.iter().all(|name| {
                     state
                         .table::<Zones>()
-                        .in_order()
-                        .any(|zone| under(name, &zone.domain))
+                        .over(&virtax_cluster::apply::dns_name(name))
+                        .next()
+                        .is_some()
                 })
         }
         configuration::Challenge::Http01 => {
@@ -156,8 +151,8 @@ fn grounds(state: &State, hostnames: &[String], challenge: configuration::Challe
                 .chain(hostnames.iter().map(|name| {
                     state
                         .table::<Zones>()
-                        .in_order()
-                        .any(|zone| zone.delegated && under(name, &zone.domain))
+                        .over(&virtax_cluster::apply::dns_name(name))
+                        .any(|zone| zone.delegated)
                 }))
                 .collect()
         }
@@ -195,8 +190,8 @@ fn way(
     let handed = hostnames.iter().all(|name| {
         state
             .table::<Zones>()
-            .in_order()
-            .any(|zone| zone.delegated && under(name, &zone.domain))
+            .over(&virtax_cluster::apply::dns_name(name))
+            .any(|zone| zone.delegated)
     });
     let wildcard = hostnames.iter().any(|name| name.starts_with("*."));
     if handed || wildcard { Dns01 } else { Http01 }
