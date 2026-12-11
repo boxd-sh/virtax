@@ -4,6 +4,7 @@
 use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
+use super::images::{Images, Makings, ReportedUpTo};
 use super::table::{Kind, NoIndexes, Table, Untaken};
 use super::touched::{Rows, Touched};
 use crate::proto;
@@ -12,6 +13,9 @@ use crate::proto;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Tables {
     accounts: Table<Accounts>,
+    making: Table<Makings>,
+    images: Table<Images>,
+    reported: Table<ReportedUpTo>,
 }
 
 /// A kind held in [`Tables`].
@@ -52,6 +56,60 @@ impl Held for Accounts {
 
     fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
         touched.accounts_mut()
+    }
+}
+
+impl Held for Makings {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.making
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.making
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.making()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.making_mut()
+    }
+}
+
+impl Held for Images {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.images
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.images
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.images()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.images_mut()
+    }
+}
+
+impl Held for ReportedUpTo {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.reported
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.reported
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.reported()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.reported_mut()
     }
 }
 
@@ -123,8 +181,14 @@ impl Tables {
     /// out, in the order it lists them.
     pub(super) fn read(whole: &[u8], touched: &mut Touched) -> Result<Self, Unreadable> {
         touched.whole::<Accounts>();
+        touched.whole::<Makings>();
+        touched.whole::<Images>();
+        touched.whole::<ReportedUpTo>();
         Ok(Self {
             accounts: Table::of(read::<Accounts>(whole)?)?,
+            making: Table::of(read::<Makings>(whole)?)?,
+            images: Table::of(read::<Images>(whole)?)?,
+            reported: Table::of(read::<ReportedUpTo>(whole)?)?,
         })
     }
 
@@ -132,6 +196,9 @@ impl Tables {
     /// agreed state given without them.
     pub(super) fn none(touched: &mut Touched) -> Self {
         touched.whole::<Accounts>();
+        touched.whole::<Makings>();
+        touched.whole::<Images>();
+        touched.whole::<ReportedUpTo>();
         Self::default()
     }
 
@@ -140,7 +207,18 @@ impl Tables {
     fn fields(&self) -> Vec<(u32, Vec<u8>)> {
         let mut accounts = Vec::new();
         written(&self.accounts, &mut accounts);
-        let mut fields = vec![(number(Accounts::FIELD), accounts)];
+        let mut making = Vec::new();
+        written(&self.making, &mut making);
+        let mut images = Vec::new();
+        written(&self.images, &mut images);
+        let mut reported = Vec::new();
+        written(&self.reported, &mut reported);
+        let mut fields = vec![
+            (number(Accounts::FIELD), accounts),
+            (number(Makings::FIELD), making),
+            (number(Images::FIELD), images),
+            (number(ReportedUpTo::FIELD), reported),
+        ];
         fields.retain(|(_, bytes)| !bytes.is_empty());
         fields.sort_by_key(|(number, _)| *number);
         fields
@@ -149,6 +227,9 @@ impl Tables {
     /// How long the fields held as tables are, written.
     pub(super) fn encoded_len(&self) -> usize {
         length(&self.accounts)
+            + length(&self.making)
+            + length(&self.images)
+            + length(&self.reported)
     }
 
     /// The agreed state written whole: `rest` (the agreed state without the

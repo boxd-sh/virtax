@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use super::images::{Images, Makings, ReportedUpTo};
 use super::kinds::{Accounts, Held};
 use super::table::Kind;
 
@@ -75,6 +76,9 @@ impl<K: Kind> std::fmt::Debug for Rows<K> {
 #[derive(Default)]
 pub struct Touched {
     accounts: Option<Rows<Accounts>>,
+    making: Option<Rows<Makings>>,
+    images: Option<Rows<Images>>,
+    reported: Option<Rows<ReportedUpTo>>,
 }
 
 impl Touched {
@@ -85,9 +89,14 @@ impl Touched {
 
     /// The kinds touched, by field, in order.
     pub fn kinds(&self) -> impl Iterator<Item = &'static str> + '_ {
-        [self.accounts.is_some().then_some(Accounts::FIELD)]
-            .into_iter()
-            .flatten()
+        [
+            self.accounts.is_some().then_some(Accounts::FIELD),
+            self.making.is_some().then_some(Makings::FIELD),
+            self.images.is_some().then_some(Images::FIELD),
+            self.reported.is_some().then_some(ReportedUpTo::FIELD),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -127,6 +136,30 @@ impl Touched {
 
     pub(super) fn accounts_mut(&mut self) -> &mut Option<Rows<Accounts>> {
         &mut self.accounts
+    }
+
+    pub(super) fn making(&self) -> &Option<Rows<Makings>> {
+        &self.making
+    }
+
+    pub(super) fn making_mut(&mut self) -> &mut Option<Rows<Makings>> {
+        &mut self.making
+    }
+
+    pub(super) fn images(&self) -> &Option<Rows<Images>> {
+        &self.images
+    }
+
+    pub(super) fn images_mut(&mut self) -> &mut Option<Rows<Images>> {
+        &mut self.images
+    }
+
+    pub(super) fn reported(&self) -> &Option<Rows<ReportedUpTo>> {
+        &self.reported
+    }
+
+    pub(super) fn reported_mut(&mut self) -> &mut Option<Rows<ReportedUpTo>> {
+        &mut self.reported
     }
 }
 
