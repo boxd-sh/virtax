@@ -110,7 +110,6 @@ fn listed(a: &State, b: &State) -> Vec<&'static str> {
         segments,
         layers,
         taken,
-        regions,
         sessions,
         attempts,
         pairings,

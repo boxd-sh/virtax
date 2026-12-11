@@ -45,9 +45,9 @@ fn referenced(state: &State, layer: &proto::StoredLayerName) -> bool {
                         .any(|region| region.layers.contains(name))
                 })
             }) || state
-                .regions
-                .iter()
-                .any(|region| region.layers.contains(name))
+                .table::<crate::state::Regions>()
+                .in_order()
+                .any(|row| row.region.layers.contains(name))
         }
         Some(Name::State(point)) => point_known(state, point),
         None => true,
@@ -118,7 +118,7 @@ struct Referrers<'a> {
     volumes: &'a [proto::Volume],
     images: &'a Table<Images>,
     taken: &'a [proto::PointTaken],
-    regions: &'a [proto::MachineRegion],
+    regions: &'a crate::state::Table<crate::state::Regions>,
     points: &'a [super::model::Point],
     carried: &'a HashMap<String, String>,
 }
@@ -138,8 +138,8 @@ impl<'a> Referenced<'a> {
             .flat_map(|region| region.layers.iter().map(String::as_str))
             .chain(
                 by.regions
-                    .iter()
-                    .flat_map(|region| region.layers.iter().map(String::as_str)),
+                    .in_order()
+                    .flat_map(|row| row.region.layers.iter().map(String::as_str)),
             )
             .collect();
         let states = by
@@ -205,12 +205,14 @@ pub(crate) fn replace_all(
 /// storage began after it told.
 pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> super::Applied {
     let images = state.table::<Images>().clone();
-    local_agreed(state.agreed_mut(), &images, by, local)
+    let regions = state.table::<crate::state::Regions>().clone();
+    local_agreed(state.agreed_mut(), &images, &regions, by, local)
 }
 
 fn local_agreed(
     state: &mut proto::State,
     images: &Table<Images>,
+    regions: &crate::state::Table<crate::state::Regions>,
     by: &str,
     local: &proto::reported::Local,
 ) -> super::Applied {
@@ -223,7 +225,7 @@ fn local_agreed(
         volumes: &state.volumes,
         images,
         taken: &state.taken,
-        regions: &state.regions,
+        regions,
         points: &state.points,
         carried: &state.carried,
     });
@@ -273,7 +275,8 @@ pub fn collect(state: &mut State) -> Collected {
     super::images::forget_unmade(state);
     let images = state.table::<Images>().clone();
     let members = state.table::<crate::state::Members>().clone();
-    collect_agreed(state.agreed_mut(), &images, &members, sizes)
+    let regions = state.table::<crate::state::Regions>().clone();
+    collect_agreed(state.agreed_mut(), &images, &members, &regions, sizes)
 }
 
 /// The collection of what nothing keeps, once the points and images are
@@ -282,6 +285,7 @@ fn collect_agreed(
     state: &mut proto::State,
     images: &Table<Images>,
     members: &crate::state::Table<crate::state::Members>,
+    regions: &crate::state::Table<crate::state::Regions>,
     sizes: (usize, usize, u64, usize, usize),
 ) -> Collected {
     let mut changed = false;
@@ -289,7 +293,7 @@ fn collect_agreed(
         volumes: &state.volumes,
         images,
         taken: &state.taken,
-        regions: &state.regions,
+        regions,
         points: &state.points,
         carried: &state.carried,
     });

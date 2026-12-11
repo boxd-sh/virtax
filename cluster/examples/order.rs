@@ -120,7 +120,6 @@ lists!(
     segments,
     layers,
     taken,
-    regions,
     sessions,
     attempts,
     pairings,

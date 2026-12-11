@@ -63,7 +63,7 @@ fn applied(log: &[u8], rules: u32) -> std::io::Result<(State, String, [u8; 32])>
         let mut next = Sha256::new();
         next.update(chain);
         next.update(line.as_bytes());
-        next.update(without_maps(&state).encode_to_vec());
+        next.update(without_maps(&state));
         chain = next.finalize().into();
         outcomes.push_str(&line);
         outcomes.push('\n');
@@ -72,15 +72,24 @@ fn applied(log: &[u8], rules: u32) -> std::io::Result<(State, String, [u8; 32])>
 }
 
 /// The parts of `state` that hold no map, as a state of their own.
-fn without_maps(state: &State) -> proto::State {
-    proto::State {
+fn without_maps(state: &virtax_cluster::state::State) -> Vec<u8> {
+    let mut whole = proto::State {
         segments: state.segments.clone(),
         layers: state.layers.clone(),
         volumes: state.volumes.clone(),
         taken: state.taken.clone(),
-        regions: state.regions.clone(),
         ..Default::default()
     }
+    .encode_to_vec();
+    let regions = proto::STATE_FIELDS
+        .iter()
+        .find(|(name, _)| *name == "regions")
+        .map(|(_, number)| *number)
+        .expect("the agreed state has its regions");
+    for row in state.table::<virtax_cluster::state::Regions>().in_order() {
+        prost::encoding::message::encode(regions, &row.region, &mut whole);
+    }
+    whole
 }
 
 #[cfg(test)]

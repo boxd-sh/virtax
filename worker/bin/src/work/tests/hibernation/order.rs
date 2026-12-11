@@ -169,9 +169,8 @@ async fn a_layer_saved_for_a_hibernation_called_off_stays_named_by_the_machine_a
     for layer in &saved {
         assert!(
             state
-                .regions
-                .iter()
-                .filter(|region| region.machine == "mch-saved-off")
+                .table::<virtax_cluster::state::Regions>()
+                .of_machine("mch-saved-off")
                 .any(|region| region.layers.contains(layer)),
             "{layer} lies under the machine that runs on"
         );

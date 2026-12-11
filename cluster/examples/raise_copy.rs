@@ -67,7 +67,6 @@ fn main() -> std::io::Result<()> {
         segments,
         layers,
         taken,
-        regions,
         sessions,
         attempts,
         pairings,

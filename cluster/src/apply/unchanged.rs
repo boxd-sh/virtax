@@ -124,7 +124,7 @@ fn gone(state: &proto::State, gone: &proto::reported::Gone) -> Option<Answer> {
         .then(|| Answer::of(&proto::Noted {}))
 }
 
-fn regions(state: &proto::State, regions: &proto::Regions) -> Option<Answer> {
+fn regions(state: &crate::state::State, regions: &proto::Regions) -> Option<Answer> {
     if !state
         .machines
         .iter()
@@ -132,18 +132,17 @@ fn regions(state: &proto::State, regions: &proto::Regions) -> Option<Answer> {
     {
         return None;
     }
+    let table = state.table::<crate::state::Regions>();
     let told = regions.are.len();
-    let mine = state
-        .regions
-        .iter()
-        .filter(|region| region.machine == regions.machine)
-        .count();
-    let start = state.regions.len().checked_sub(told)?;
-    let last = state.regions[start..]
-        .iter()
-        .zip(&regions.are)
+    let mine = table.of_machine(&regions.machine).count();
+    table.len().checked_sub(told)?;
+    let last = table
+        .in_order()
+        .rev()
+        .take(told)
+        .zip(regions.are.iter().rev())
         .all(|(known, region)| {
-            *known
+            known.region
                 == proto::MachineRegion {
                     machine: regions.machine.clone(),
                     at: region.at,

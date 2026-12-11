@@ -182,10 +182,13 @@ fn a_layer_a_taken_entry_a_region_or_a_point_names_is_never_let_go() {
         machine: String::new(),
     });
     let mut region = state();
-    region.regions.push(proto::MachineRegion {
-        machine: String::from("x"),
-        layers: vec![String::from("m-half")],
-        ..Default::default()
+    let Ok(_) = region.put::<crate::state::Regions>(crate::state::Region {
+        ordinal: 0,
+        region: proto::MachineRegion {
+            machine: String::from("x"),
+            layers: vec![String::from("m-half")],
+            ..Default::default()
+        },
     });
     let mut point = state();
     point.points.push(virtax_machine::proto::Point {
