@@ -84,10 +84,14 @@ use std::ops::{Deref, DerefMut};
 use crate::proto;
 
 pub mod declare;
+pub mod images;
 pub mod kinds;
 pub mod table;
 pub mod touched;
 
+pub use images::{
+    ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
+};
 pub use kinds::{Accounts, Held, Tables, Unreadable};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
