@@ -1,5 +1,5 @@
 use super::*;
-use crate::apply::apply;
+use crate::apply::apply_to as apply;
 use crate::proto::{self, change, reported};
 
 fn waiting(sequence: u64, why: &str) -> Change {
@@ -19,14 +19,14 @@ fn waiting(sequence: u64, why: &str) -> Change {
 
 #[test]
 fn the_same_reason_said_a_hundred_times_is_one_entry_in_the_log() {
-    let mut state = proto::State {
+    let mut state = crate::state::State::from(proto::State {
         machines: vec![proto::Placed {
             id: String::from("mch_1"),
             on: Some(String::from("worker-0")),
             ..Default::default()
         }],
         ..Default::default()
-    };
+    });
     let mut entries = 0;
     let mut changed = 0;
     for sequence in 1..=100 {
@@ -49,14 +49,12 @@ fn the_same_reason_said_a_hundred_times_is_one_entry_in_the_log() {
 #[test]
 fn a_report_says_its_kind_and_whether_it_is_newer_than_what_was_applied() {
     assert_eq!(report_kind(&waiting(1, "x")), Some("Waiting"));
-    let state = proto::State {
-        reported: vec![proto::ReportsUpTo {
-            node: String::from("worker-0"),
-            incarnation: 1,
-            sequence: 5,
-        }],
-        ..Default::default()
-    };
+    let mut state = crate::state::State::default();
+    let Ok(_) = state.put::<crate::state::ReportedUpTo>(proto::ReportsUpTo {
+        node: String::from("worker-0"),
+        incarnation: 1,
+        sequence: 5,
+    });
     assert_eq!(crate::told::repeats(&state, &waiting(5, "x")), vec![true]);
     assert_eq!(crate::told::repeats(&state, &waiting(6, "x")), vec![false]);
 }

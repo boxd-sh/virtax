@@ -106,3 +106,20 @@ impl Table<ReportedUpTo> {
             .map(|known| (known.incarnation, known.sequence))
     }
 }
+
+/// Lists in `state` the reported stamps `like` lists, in its order: for the
+/// tests that compare two states but for the stamps a report wrote.
+#[cfg(test)]
+pub(crate) fn reported_as(state: &mut super::State, like: &super::State) {
+    let nodes: Vec<String> = state
+        .table::<ReportedUpTo>()
+        .in_order()
+        .map(|known| known.node.clone())
+        .collect();
+    for node in nodes {
+        state.delete::<ReportedUpTo>(&node);
+    }
+    for known in like.table::<ReportedUpTo>().in_order() {
+        let Ok(_) = state.put::<ReportedUpTo>(known.clone());
+    }
+}

@@ -8,6 +8,10 @@
 
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -45,16 +49,15 @@ fn by(by: &str, sequence: u64, reported: Reported) -> proto::Change {
     }))
 }
 
-fn at(rules: u32, state: &proto::State) -> proto::State {
-    proto::State {
-        rules,
-        ..state.clone()
-    }
+fn at(rules: u32, state: &State) -> State {
+    let mut state = state.clone();
+    state.rules = rules;
+    state
 }
 
 /// Raises `state` to the fourth rules by the change that does it, every node
 /// it knows having said its build applies them.
-fn raised(state: &mut proto::State) {
+fn raised(state: &mut State) {
     state
         .control_builds
         .insert(String::from("ctl-0"), String::from("b"));
@@ -76,10 +79,10 @@ fn raised(state: &mut proto::State) {
 /// answers what each came to: the fourth must refuse it as `door` would have
 /// refused it, had the door looked at that state, and change nothing.
 fn third_and_fourth(
-    state: &proto::State,
+    state: &State,
     last: &proto::Change,
     door: impl Fn(&proto::State) -> Option<Refusal>,
-) -> (proto::State, Refusal) {
+) -> (State, Refusal) {
     let mut third = at(3, state);
     done(apply(&mut third, last.clone()));
     let mut fourth = at(4, state);
@@ -102,8 +105,8 @@ fn place(at: u64) -> proto::Segment {
 
 /// A machine m1 running on w1 with its disk d1, two places granted to the
 /// disk's live layer by w1, moving to w2.
-fn moving() -> proto::State {
-    let mut state = proto::State::default();
+fn moving() -> State {
+    let mut state = State::default();
     for (name, at) in [("w1", "10.0.0.1"), ("w2", "10.0.0.2")] {
         done(apply(
             &mut state,
@@ -240,7 +243,7 @@ fn copy(disk: &str) -> proto::Change {
     }))
 }
 
-fn capture(state: &proto::State, machine: &str, point: &str) -> proto::Change {
+fn capture(state: &State, machine: &str, point: &str) -> proto::Change {
     let placed = &state.machines[machine_at(state, machine).expect("the machine")];
     change(Change::CaptureMachine(proto::CaptureMachine {
         machine: String::from(machine),
@@ -359,7 +362,7 @@ fn held(by: &str, layer: &str, at: u64) -> proto::Segment {
 /// Disk d1 held by w1 and open nowhere: w1 froze its layer l0, whose places
 /// it still holds, and stopped before l0 was told whole; its live layer l1
 /// has nothing in the pool. Its machine, when it has one, is hibernated.
-fn frozen_unfinished(machine: bool) -> proto::State {
+fn frozen_unfinished(machine: bool) -> State {
     let shape = model::Shape {
         devices: vec![model::Device {
             kind: Some(model::device::Kind::Block(model::BlockDevice {
@@ -378,7 +381,7 @@ fn frozen_unfinished(machine: bool) -> proto::State {
     };
     placed.set_phase(Phase::Hibernated);
     placed.set_wanted(Phase::Hibernated);
-    proto::State {
+    State::from(proto::State {
         rules: 3,
         disks: vec![model::Disk {
             id: String::from("d1"),
@@ -407,7 +410,7 @@ fn frozen_unfinished(machine: bool) -> proto::State {
         segments: vec![held("w1", "l0", 0), held("w1", "l0", 1)],
         machines: if machine { vec![placed] } else { Vec::new() },
         ..Default::default()
-    }
+    })
 }
 
 fn let_go_unwhole() -> proto::Change {
@@ -433,7 +436,7 @@ fn not_whole_by(refusal: &Refusal) {
 }
 
 /// Whether some disk records `layer` as frozen in its chain other than d1.
-fn shared_elsewhere(state: &proto::State, layer: &str) -> bool {
+fn shared_elsewhere(state: &State, layer: &str) -> bool {
     state.volumes.iter().any(|volume| {
         volume.name != "d1"
             && volume
@@ -509,13 +512,13 @@ fn the_door_and_the_change_answer_a_capture_of_an_arriving_machine_alike() {
     );
 }
 
-fn running() -> proto::State {
+fn running() -> State {
     let mut state = moving();
     state.machines[0].moving = None;
     state
 }
 
-fn point<'a>(state: &'a proto::State, id: &str) -> &'a model::Point {
+fn point<'a>(state: &'a State, id: &str) -> &'a model::Point {
     state
         .points
         .iter()
@@ -531,7 +534,7 @@ fn taken(point: &str) -> proto::Change {
     }))
 }
 
-fn stopped(state: &mut proto::State) {
+fn stopped(state: &mut State) {
     done(apply(
         state,
         change(Change::StopMachine(proto::StopMachine {
@@ -550,7 +553,7 @@ fn stopped(state: &mut proto::State) {
     ));
 }
 
-fn kept_state(state: &mut proto::State, point: &str) {
+fn kept_state(state: &mut State, point: &str) {
     done(apply(
         state,
         reported(Reported::Granted(proto::reported::Granted {
@@ -567,7 +570,7 @@ fn kept_state(state: &mut proto::State, point: &str) {
 
 /// m1's point p1, captured while it ran, failed as m1 stopped before its
 /// state was kept.
-fn failed_point() -> proto::State {
+fn failed_point() -> State {
     let mut state = running();
     let captured = capture(&state, "m1", "p1");
     done(apply(&mut state, captured));

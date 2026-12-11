@@ -15,8 +15,8 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
-    apply(
+fn report(state: &mut State, reported: Reported) -> Outcome {
+    apply_to(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -25,7 +25,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -36,9 +36,9 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
-    done::<proto::Member>(apply(
+fn cluster() -> State {
+    let mut state = State::default();
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -47,7 +47,7 @@ fn cluster() -> proto::State {
             applies: None,
         })),
     ));
-    done::<model::Network>(apply(
+    done::<model::Network>(apply_to(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -88,8 +88,8 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
-    done::<model::Disk>(apply(
+fn disk(state: &mut State, id: &str) {
+    done::<model::Disk>(apply_to(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from(id),
@@ -120,19 +120,19 @@ fn stamped(sequence: u64, reported: Reported) -> proto::Reported {
     }
 }
 
-fn batch(state: &mut proto::State, reports: Vec<proto::Reported>) -> proto::ReportOutcomes {
-    done(apply(
+fn batch(state: &mut State, reports: Vec<proto::Reported>) -> proto::ReportOutcomes {
+    done(apply_to(
         state,
         change(Change::ReportedMany(proto::ReportedMany { reports })),
     ))
 }
 
-fn hibernating() -> proto::State {
+fn hibernating() -> State {
     let mut state = cluster();
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
-    done::<proto::Wanted>(apply(
+    done::<proto::Wanted>(apply_to(
         &mut state,
         change(Change::HibernateMachine(proto::HibernateMachine {
             machine: String::from("m1"),
@@ -209,7 +209,13 @@ fn a_worker_s_reports_in_one_change_are_applied_in_their_order_each_as_if_alone(
             .any(|taken| taken.point == "m1.h1" && taken.kept)
     );
     assert_eq!(
-        state.reported[0].sequence, 4,
+        state
+            .table::<crate::state::ReportedUpTo>()
+            .in_order()
+            .next()
+            .unwrap()
+            .sequence,
+        4,
         "the last report counts as told"
     );
 }

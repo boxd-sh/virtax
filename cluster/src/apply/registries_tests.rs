@@ -1,8 +1,8 @@
 use super::*;
 use prost::Message;
 
-fn run(state: &mut proto::State, change: Change) -> Outcome {
-    apply(
+fn run(state: &mut State, change: Change) -> Outcome {
+    apply_to(
         state,
         proto::Change {
             change: Some(change),
@@ -24,7 +24,7 @@ fn refused(outcome: Outcome) -> String {
     }
 }
 
-fn store(state: &mut proto::State) -> model::SecretRef {
+fn store(state: &mut State) -> model::SecretRef {
     done::<model::SecretStore>(run(
         state,
         Change::CreateStore(proto::CreateStore {
@@ -69,7 +69,7 @@ fn from_image(id: &str, image: &str, credential: &str) -> Change {
 
 #[test]
 fn a_credential_is_made_read_changed_and_removed_and_never_shows_its_password() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     let made: model::RegistryCredential = done(run(&mut state, create("crd_1", "GHCR.io", None)));
     assert_eq!(made.registry, "ghcr.io");
     assert_eq!(made.name, "work");
@@ -121,7 +121,7 @@ fn a_credential_is_made_read_changed_and_removed_and_never_shows_its_password() 
 
 #[test]
 fn a_credential_signs_in_only_to_its_own_registry() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     done::<model::RegistryCredential>(run(&mut state, create("crd_gh", "ghcr.io", None)));
     done::<model::RegistryCredential>(run(&mut state, create("crd_hub", "index.docker.io", None)));
     assert_eq!(
@@ -145,9 +145,8 @@ fn a_credential_signs_in_only_to_its_own_registry() {
         from_image("dsk_4", "docker.io/library/alpine", "crd_hub"),
     ));
     let making = state
-        .making
-        .iter()
-        .find(|making| making.disk == "dsk_2")
+        .table::<crate::state::Makings>()
+        .get(&String::from("dsk_2"))
         .unwrap();
     let credentials = making.credentials.as_ref().unwrap();
     assert_eq!(credentials.username, "laur");
@@ -183,7 +182,7 @@ fn an_image_s_registry_is_read_from_its_name() {
 
 #[test]
 fn the_secret_a_credential_reads_its_password_from_is_not_removed() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     let secret = store(&mut state);
     let made: model::RegistryCredential = done(run(
         &mut state,
@@ -201,7 +200,15 @@ fn the_secret_a_credential_reads_its_password_from_is_not_removed() {
     );
     done::<model::Disk>(run(&mut state, from_image("dsk_1", "ghcr.io/a/b", "crd_1")));
     assert_eq!(
-        state.making[0].credentials.as_ref().unwrap().password,
+        state
+            .table::<crate::state::Makings>()
+            .in_order()
+            .next()
+            .unwrap()
+            .credentials
+            .as_ref()
+            .unwrap()
+            .password,
         Some(proto::image_credentials::Password::Secret(secret.clone())),
         "read from the secret when the image is fetched"
     );

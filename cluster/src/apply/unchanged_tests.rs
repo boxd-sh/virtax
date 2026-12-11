@@ -1,4 +1,9 @@
 use super::*;
+use crate::state::{ReportedUpTo, State};
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
 
 const PHASES: [Phase; 4] = [
     Phase::Stopped,
@@ -17,7 +22,7 @@ fn ok(outcome: Outcome) {
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
 }
 
-fn settled(mut state: proto::State) -> proto::State {
+fn settled(mut state: State) -> State {
     ok(apply(
         &mut state,
         change(Change::LeaderElected(proto::LeaderElected {
@@ -54,8 +59,8 @@ fn machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn base() -> proto::State {
-    let mut state = proto::State::default();
+fn base() -> State {
+    let mut state = State::default();
     for (name, at) in [("w1", "10.0.0.1"), ("w2", "10.0.0.2")] {
         ok(apply(
             &mut state,
@@ -117,11 +122,11 @@ fn report(by: &str, reported: Reported) -> proto::Reported {
 
 /// Whether the cheap test skips the report; whenever it does, applying the
 /// report answers the same and leaves the state as it was.
-fn agrees(state: &proto::State, reported: &proto::Reported) -> bool {
+fn agrees(state: &State, reported: &proto::Reported) -> bool {
     let cheap = unchanged::by(state, reported);
     let mut after = state.clone();
     let full = apply(&mut after, change(Change::Reported(reported.clone())));
-    after.reported.clone_from(&state.reported);
+    crate::state::images::reported_as(&mut after, state);
     if let Some(cheap) = &cheap {
         assert_eq!(*cheap, full, "{reported:?} on {state:?}");
         assert!(after == *state, "{reported:?} changed {state:?}");
@@ -248,7 +253,7 @@ fn a_report_from_a_worker_the_machine_is_not_on_is_refused_without_the_log() {
 #[test]
 fn a_report_not_newer_than_the_last_applied_is_noted() {
     let mut state = base();
-    state.reported.push(proto::ReportsUpTo {
+    let Ok(_) = state.put::<ReportedUpTo>(proto::ReportsUpTo {
         node: String::from("w1"),
         incarnation: 1,
         sequence: 1,
