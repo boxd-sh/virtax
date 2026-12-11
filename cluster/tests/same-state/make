@@ -32,6 +32,13 @@ for file in "$root"/cluster/tests/same_state/*.rs; do
     fi
     cp "$file" "$tree/cluster/tests/same_state/"
 done
+# A commit before that the test of today does not fit as it is (no adapter
+# of the shape today's test asks, or types the generator names that it does
+# not have) is fitted by its own patch, kept here by its full hash.
+fit="$here/before/$base.patch"
+if [ -f "$fit" ]; then
+    git -C "$tree" apply "$fit"
+fi
 # A start is handed over whole, as bytes, since the agreed state's Rust type
 # may hold no field for some of what it lists; an adapter of before that has
 # no way to take one in is given the one every adapter since P0 can have.
