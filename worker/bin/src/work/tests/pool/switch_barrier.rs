@@ -59,7 +59,7 @@ async fn a_switch_waits_for_every_report_before_it_and_is_not_proposed_when_they
     );
     let placed = writer.grant(&layer).await.expect("a place is granted");
     pool.until("a report after the switch is proposed and agreed", |pool| {
-        pool.agreed().segments.iter().any(|segment| {
+        pool.agreed().segments().iter().any(|segment| {
             segment.on == placed.on.0
                 && segment.at == placed.at
                 && matches!(segment.r#use, Some(cluster::segment::Use::Held(_)))

@@ -132,7 +132,7 @@ fn grant(state: &mut State, at: u64, layer: &str, by: &str) {
 
 fn holder(state: &State, at: u64) -> Option<String> {
     state
-        .segments
+        .segments()
         .iter()
         .find(|segment| segment.at == at)
         .and_then(|segment| match &segment.r#use {
@@ -207,7 +207,7 @@ fn the_segments_the_old_worker_holds_for_a_moved_machines_disks_go_to_the_worker
     assert!(
         matches!(
             state
-                .segments
+                .segments()
                 .iter()
                 .find(|segment| segment.at == 0)
                 .and_then(|segment| segment.r#use.as_ref()),

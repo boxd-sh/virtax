@@ -17,11 +17,11 @@ c2-regions-too-many|cluster/src/apply.rs|new regions drop other machines' first 
 c3-machines-reordered|cluster/src/apply.rs|a new machine reverses the list|s/state\.machines\.push\(machine\.clone\(\)\);/state.machines.push(machine.clone()); state.machines.reverse();/
 c4-images-reordered|cluster/src/apply/images.rs|an image resolved reverses the images|s/(pub fn resolved\(state: &mut proto::State, resolved: proto::reported::Resolved\) -> Applied \{)/$1 state.images.reverse();/
 c4-making-inverted|cluster/src/apply/images.rs|a disk made keeps its making and drops the others|0,s/state\.making\.retain\(\|making\| making\.disk != disk\);/state.making.retain(|making| making.disk == disk);/
-grant-appends-again|cluster/src/apply/pool/segments.rs|a grant of a listed place appends it again|s/\.find\(\|known\| known\.on == on && known\.at == at\)/.find(|_| false)/
-whole-seals-only-unlisted|cluster/src/apply/pool/segments.rs|a whole seals a named free place only when it is unlisted|s/Some\(known\) => known\.r#use = sealed\(layer\),/Some(_) => {}/
-move-hands-nothing|cluster/src/apply/pool/segments.rs|a move hands no place over|s/held\.by = String::from\(to\);/let _ = to;/
-whole-frees-other-holders|cluster/src/apply/pool/segments.rs|a whole naming its places frees every other holder's too|s/\} else if held\.by == by \{/} else {/
-give-back-frees-nothing|cluster/src/apply/pool/segments.rs|a give-back frees nothing|s/if theirs \{/if theirs \&\& by.is_empty() {/
+grant-appends-again|cluster/src/apply/pool/segments.rs|a grant of a listed place appends it again|0,s/        match self\.segments\(\)\.at\(on, at\) \{/        match None::<(u64, \&proto::Segment)> {/
+whole-seals-only-unlisted|cluster/src/apply/pool/segments.rs|a whole seals a named free place only when it is unlisted|s/            Some\(\(position, _\)\) => self\.use_place\(position, sealed\(layer\)\),/            Some(_) => {}/
+move-hands-nothing|cluster/src/apply/pool/segments.rs|a move hands no place over|s/                            by: String::from\(to\),/                            by: held.by.clone(),/
+whole-frees-other-holders|cluster/src/apply/pool/segments.rs|a whole naming its places frees every other holder's too|s/\} else if held\.by == by \{/} else if held.by == by || held.by != by {/
+give-back-frees-nothing|cluster/src/apply/pool/segments.rs|a give-back frees nothing|s/Some\(Use::Held\(held\)\) if held\.by == by && held\.layer\.as_ref\(\) == layer\n/Some(Use::Held(held)) if held.by == by \&\& held.layer.as_ref() == layer \&\& by.is_empty()\n/
 no-layer-held|cluster/src/apply/pool/segments.rs|no layer is ever held|s/(pub\(crate\) fn hold\(&mut self, on: &str, at: u64, held: &Use\) \{)/$1 let held = \&Use::Free(proto::segment::Free {});/
 is-held-never|cluster/src/apply/pool/segments.rs|no layer is ever said held (the read not_let_go asks)|s/self\.held_for\(layer\)\.next\(\)\.is_some\(\)/false/
 collect-skips-non-members|cluster/src/apply/pool.rs|the collection keeps places held by a node that is no member|s/!holds\(layer\) && \(!members\.contains\(held\.by\.as_str\(\)\) \|\| named_first\(layer\)\)/!holds(layer) \&\& named_first(layer)/

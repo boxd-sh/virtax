@@ -186,7 +186,7 @@ async fn a_layer_saved_for_a_hibernation_called_off_stays_named_by_the_machine_a
             "{layer} is still whole in the pool"
         );
         assert!(
-            state.segments.iter().any(|segment| matches!(
+            state.segments().iter().any(|segment| matches!(
                 &segment.r#use,
                 Some(cluster::segment::Use::Sealed(sealed)) if sealed.layer.as_ref() == Some(&name)
             )),

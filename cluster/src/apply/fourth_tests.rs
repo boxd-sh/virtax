@@ -372,36 +372,38 @@ fn frozen_unfinished(machine: bool) -> State {
     };
     placed.set_phase(Phase::Hibernated);
     placed.set_wanted(Phase::Hibernated);
-    State::from(proto::State {
-        rules: 3,
-        disks: vec![model::Disk {
-            id: String::from("d1"),
-            size: 1 << 30,
-            ready: true,
+    State::from_ordered(
+        proto::State {
+            rules: 3,
+            disks: vec![model::Disk {
+                id: String::from("d1"),
+                size: 1 << 30,
+                ready: true,
+                ..Default::default()
+            }],
+            volumes: vec![proto::Volume {
+                name: String::from("d1"),
+                size: 1 << 30,
+                chain: vec![chain_layer("l0", Is::Frozen), chain_layer("l1", Is::Live)],
+                open: None,
+                held: Some(String::from("w1")),
+                left: None,
+            }],
+            layers: vec![
+                proto::StoredLayer {
+                    layer: Some(disk_layer("l0")),
+                    ..Default::default()
+                },
+                proto::StoredLayer {
+                    layer: Some(disk_layer("l1")),
+                    ..Default::default()
+                },
+            ],
+            machines: if machine { vec![placed] } else { Vec::new() },
             ..Default::default()
-        }],
-        volumes: vec![proto::Volume {
-            name: String::from("d1"),
-            size: 1 << 30,
-            chain: vec![chain_layer("l0", Is::Frozen), chain_layer("l1", Is::Live)],
-            open: None,
-            held: Some(String::from("w1")),
-            left: None,
-        }],
-        layers: vec![
-            proto::StoredLayer {
-                layer: Some(disk_layer("l0")),
-                ..Default::default()
-            },
-            proto::StoredLayer {
-                layer: Some(disk_layer("l1")),
-                ..Default::default()
-            },
-        ],
-        segments: vec![held("w1", "l0", 0), held("w1", "l0", 1)],
-        machines: if machine { vec![placed] } else { Vec::new() },
-        ..Default::default()
-    })
+        },
+        vec![held("w1", "l0", 0), held("w1", "l0", 1)],
+    )
 }
 
 fn let_go_unwhole() -> proto::Change {

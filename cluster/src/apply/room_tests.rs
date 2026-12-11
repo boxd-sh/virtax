@@ -109,7 +109,7 @@ fn a_piece_given_back_is_handed_to_the_other_and_one_in_use_is_not_taken_back() 
     let mut state = cluster(128);
     assert_eq!(piece(&mut state, "w1"), (0, 64));
     assert_eq!(piece(&mut state, "w1"), (64, 128));
-    state.segments.push(proto::Segment {
+    state.list_place(proto::Segment {
         on: String::from("pool-a"),
         at: GIB,
         r#use: Some(proto::segment::Use::Sealed(Default::default())),

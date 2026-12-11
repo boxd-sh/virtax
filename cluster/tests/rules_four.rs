@@ -410,7 +410,10 @@ fn under_the_third_rules_the_log_ends_where_the_build_before_the_fourth_ended() 
 /// What each change of `changes` came to at `rules`, with whether it was a
 /// copy or a capture that went through for a disk not let go or not whole
 /// in the state it landed on.
-fn marked_unready(rules: u32, changes: &[Change]) -> (proto::State, Vec<String>, usize) {
+fn marked_unready(
+    rules: u32,
+    changes: &[Change],
+) -> (virtax_cluster::state::State, Vec<String>, usize) {
     let mut state = virtax_cluster::state::State::from(proto::State {
         rules,
         ..Default::default()
@@ -434,7 +437,7 @@ fn marked_unready(rules: u32, changes: &[Change]) -> (proto::State, Vec<String>,
         }
         outcomes.push(outcome);
     }
-    (state.into_rest(), outcomes, marked)
+    (state, outcomes, marked)
 }
 
 #[test]
@@ -461,9 +464,9 @@ fn under_the_fourth_rules_the_same_log_marks_no_disk_not_let_go_or_whole_readies
             .iter()
             .all(|point| point.failed.is_none() || !point.ready)
     );
-    let free = |state: &proto::State| {
+    let free = |state: &virtax_cluster::state::State| {
         state
-            .segments
+            .segments()
             .iter()
             .filter(|segment| matches!(segment.r#use, Some(proto::segment::Use::Free(_))))
             .count()

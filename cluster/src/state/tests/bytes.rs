@@ -3,6 +3,44 @@ use prost::Message;
 use super::{Accounts, State, account, around, issuers, prost_whole, written};
 use crate::proto;
 
+/// `whole` with `places` as its pool's places, as prost writes the agreed
+/// state with every field, through the protocol's own descriptors.
+fn with_places(whole: Vec<u8>, places: &[proto::Segment]) -> Vec<u8> {
+    use prost_reflect::{DescriptorPool, DynamicMessage, Value};
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let files = protox::compile(
+        ["virtax/cluster/cluster.proto"],
+        [here.join("proto"), here.join("../machine/proto")],
+    )
+    .expect("the protocol compiles");
+    let pool = DescriptorPool::from_file_descriptor_set(files).expect("its descriptors");
+    let state = pool
+        .get_message_by_name("virtax.cluster.State")
+        .expect("the state");
+    let segment = pool
+        .get_message_by_name("virtax.cluster.Segment")
+        .expect("a place");
+    let mut message = DynamicMessage::decode(state.clone(), whole.as_slice()).expect("read");
+    let field = state
+        .get_field_by_name("segments")
+        .expect("the places' field");
+    message.set_field(
+        &field,
+        Value::List(
+            places
+                .iter()
+                .map(|row| {
+                    Value::Message(
+                        DynamicMessage::decode(segment.clone(), row.encode_to_vec().as_slice())
+                            .expect("read"),
+                    )
+                })
+                .collect(),
+        ),
+    );
+    message.encode_to_vec()
+}
+
 fn read(rest: proto::State, accounts: Vec<proto::AcmeAccount>) -> State {
     State::decode(&written(rest, accounts)).expect("read")
 }
@@ -90,7 +128,6 @@ fn every_shape_of_rows_is_written_as_prost_writes_it() {
 /// empty message value where prost leaves it out, both of which read the
 /// same.
 #[test]
-#[allow(deprecated, reason = "every field is filled, the pool's places too")]
 fn with_every_field_filled_each_is_written_once_in_number_order() {
     fn one<T: Default>() -> Vec<T> {
         vec![T::default()]
@@ -112,7 +149,6 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         keys: one(),
         challenges: one(),
         volumes: one(),
-        segments: one(),
         layers: one(),
         taken: one(),
         regions: one(),
@@ -153,7 +189,7 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         account("a", "x", 2),
         account("c", "x", 3),
     ];
-    let reference = prost_whole(&rest, &accounts);
+    let reference = with_places(prost_whole(&rest, &accounts), &one());
     let state = State::decode(&reference).expect("read");
     let bytes = state.encode();
     assert_eq!(bytes, reference, "exactly prost's bytes");
@@ -181,7 +217,7 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
     assert_eq!(
         <proto::State as Message>::decode(bytes.as_slice()).expect("prost reads it"),
         rest,
-        "prost's own type reads the rest and skips the accounts"
+        "prost's own type reads the rest and skips the accounts and the places"
     );
 }
 

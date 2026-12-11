@@ -28,8 +28,8 @@ fn reported(reported: cluster::reported::Reported) -> cluster::Change {
 /// Two pools of 65,536 segments; 400 live layers, each holding its share of
 /// them by worker-1; `pending` of worker-1's own pool reports on their way,
 /// grants and give-backs of other layers by turns.
-fn staging(pending: usize) -> (cluster::State, Vec<cluster::Change>) {
-    let mut state = cluster::State::default();
+fn staging(pending: usize) -> (virtax_cluster::state::State, Vec<cluster::Change>) {
+    let mut places = Vec::new();
     for pool in ["storage-1", "storage-2"] {
         for index in 0..SEGMENTS {
             let at = index * (64 << 20);
@@ -42,7 +42,7 @@ fn staging(pending: usize) -> (cluster::State, Vec<cluster::Change>) {
                     ..Default::default()
                 }),
             };
-            state.segments.push(cluster::Segment {
+            places.push(cluster::Segment {
                 on: pool.into(),
                 at,
                 r#use: Some(r#use),
@@ -77,7 +77,10 @@ fn staging(pending: usize) -> (cluster::State, Vec<cluster::Change>) {
             )),
         })
         .collect();
-    (state, own)
+    (
+        virtax_cluster::state::State::from_ordered(cluster::State::default(), places),
+        own,
+    )
 }
 
 /// Run with `cargo test --release -p virtax-worker --bin virtax-worker
@@ -90,10 +93,10 @@ fn unnamed_cost() {
     let node = NodeName::from("worker-1");
     for pending in [0, 8, 64, 500] {
         let (state, own) = staging(pending);
-        let agreed = Arc::new(virtax_cluster::state::State::from(state));
+        let agreed = Arc::new(state);
         let layer = stored("lyr_7");
         let named: Vec<(PoolVolumeName, u64)> = agreed
-            .segments
+            .segments()
             .iter()
             .filter(|segment| {
                 matches!(&segment.r#use, Some(cluster::segment::Use::Held(held))
@@ -114,7 +117,7 @@ fn unnamed_cost() {
         assert_eq!(found.len(), 1, "the one place not named is found");
         println!(
             "unnamed: {} segments, {VOLUMES} live layers, {} named, {pending} own reports on their way: {:.2} ms",
-            agreed.segments.len(),
+            agreed.segments().len(),
             named.len(),
             took[took.len() / 2].as_secs_f64() * 1000.0
         );

@@ -39,21 +39,23 @@ fn with(
     holder: Option<&str>,
     segments: Vec<proto::Segment>,
 ) -> State {
-    State::from(proto::State {
-        volumes: vec![proto::Volume {
-            name: String::from("d"),
-            size: 1 << 30,
-            chain: chain
-                .iter()
-                .map(|(layer, is)| chain_layer(layer, *is))
-                .collect(),
-            open: open.map(String::from),
-            held: holder.map(String::from),
-            left: None,
-        }],
+    State::from_ordered(
+        proto::State {
+            volumes: vec![proto::Volume {
+                name: String::from("d"),
+                size: 1 << 30,
+                chain: chain
+                    .iter()
+                    .map(|(layer, is)| chain_layer(layer, *is))
+                    .collect(),
+                open: open.map(String::from),
+                held: holder.map(String::from),
+                left: None,
+            }],
+            ..Default::default()
+        },
         segments,
-        ..Default::default()
-    })
+    )
 }
 
 #[test]
@@ -171,12 +173,12 @@ fn a_layer_reported_whole_seals_every_place_held_for_it_whoever_holds_it() {
         "whole is taken: {outcome:?}"
     );
     assert!(
-        state.segments.iter().all(|segment| matches!(
+        state.segments().iter().all(|segment| matches!(
             &segment.r#use,
             Some(proto::segment::Use::Sealed(sealed)) if sealed.layer == Some(disk_layer("l0"))
         )),
         "every place sealed: {:?}",
-        state.segments
+        state.segments().iter().collect::<Vec<_>>()
     );
 }
 

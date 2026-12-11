@@ -174,7 +174,7 @@ fn switch(held: &[u64]) -> proto::Switch {
 
 fn holders(state: &State) -> Vec<(u64, String)> {
     state
-        .segments
+        .segments()
         .iter()
         .filter_map(|segment| match &segment.r#use {
             Some(proto::segment::Use::Held(held)) => Some((segment.at, held.by.clone())),

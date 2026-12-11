@@ -423,7 +423,7 @@ async fn what_readers_have_is_the_state_as_applied_after_every_batch_of_a_long_r
             for (seen, there) in reached.iter_mut().zip([
                 !state.points.is_empty(),
                 !state.carried.is_empty(),
-                !state.segments.is_empty(),
+                !state.segments().is_empty(),
                 !state.volumes.is_empty(),
             ]) {
                 *seen |= there;
@@ -999,7 +999,7 @@ async fn a_copy_brought_up_runs_only_the_collections_that_changed_something() {
         reference
             .0
             .state
-            .segments
+            .segments()
             .iter()
             .all(|segment| matches!(segment.r#use, Some(proto::segment::Use::Free(_)))),
         "mem-a's place is free again in the state as applied"

@@ -201,7 +201,13 @@ fn a_point_whose_machine_stops_before_its_state_is_kept_fails_says_why_and_start
     );
     assert!(state.taken.iter().all(|taken| taken.point != "p1"));
     assert!(
-        matches!(state.segments[0].r#use, Some(proto::segment::Use::Free(_))),
+        matches!(
+            state
+                .segments()
+                .get(0)
+                .and_then(|segment| segment.r#use.clone()),
+            Some(proto::segment::Use::Free(_))
+        ),
         "what was taken for it is given back"
     );
     disk(&mut state, "p1-copy");

@@ -179,7 +179,7 @@ fn called_off(state: &mut State) {
 
 fn free_at(state: &State, at: u64) -> bool {
     state
-        .segments
+        .segments()
         .iter()
         .find(|segment| segment.at == at)
         .is_none_or(|segment| matches!(segment.r#use, None | Some(proto::segment::Use::Free(_))))

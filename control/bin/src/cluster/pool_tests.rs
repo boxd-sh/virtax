@@ -56,7 +56,7 @@ fn each_volume_says_its_size_what_is_used_and_handed_and_to_which_worker() {
         })
     };
     let sealed = || segment::Use::Sealed(segment::Sealed { layer: None });
-    state.segments = vec![
+    let places = vec![
         segment("storage-2", 0, held()),
         segment("storage-2", SEGMENT, sealed()),
         segment(
@@ -67,7 +67,10 @@ fn each_volume_says_its_size_what_is_used_and_handed_and_to_which_worker() {
         segment("storage-2", 128 * GIB, sealed()),
         segment("storage-1", 0, sealed()),
     ];
-    let answer = seen(&state.clone().into());
+    let answer = seen(&virtax_cluster::state::State::from_ordered(
+        state.clone(),
+        places,
+    ));
     let names: Vec<&str> = answer
         .volumes
         .iter()
@@ -133,7 +136,7 @@ fn a_worker_whose_record_does_not_say_its_segment_size_is_counted_in_the_engine_
             segment: 0,
         },
     );
-    state.segments = vec![
+    let places = vec![
         segment(
             "storage-1",
             0,
@@ -145,11 +148,12 @@ fn a_worker_whose_record_does_not_say_its_segment_size_is_counted_in_the_engine_
             segment::Use::Sealed(segment::Sealed { layer: None }),
         ),
     ];
-    let answer = seen(&state.clone().into());
+    let held = virtax_cluster::state::State::from_ordered(state, places);
+    let answer = seen(&held);
     assert_eq!(answer.volumes[0].used, 2 * SEGMENT, "not 0 B");
     assert_eq!(answer.volumes[0].by[0].used, 2 * SEGMENT);
     assert_eq!(
-        virtax_cluster::apply::pool_of(&state.clone().into(), "worker-0"),
+        virtax_cluster::apply::pool_of(&held, "worker-0"),
         Some((64 * GIB, 64 * GIB - 2 * SEGMENT)),
         "the node's pool free counts the same"
     );

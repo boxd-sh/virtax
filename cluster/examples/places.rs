@@ -11,11 +11,6 @@
 //!
 //! cargo run --release -p virtax-cluster --example places -- STATE.sqlite
 
-#![allow(
-    deprecated,
-    reason = "a tool that reads an agreed state's places from a keep, whole"
-)]
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OpenFlags};
@@ -39,7 +34,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("places STATE.sqlite: the keep's state.sqlite, or a copy of it")?;
     let keep = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let bytes: Vec<u8> = keep.query_row("SELECT state FROM kept", [], |row| row.get(0))?;
-    let state: State = virtax_cluster::state::State::decode(&bytes)?.into_rest();
+    let held = virtax_cluster::state::State::decode(&bytes)?;
+    let state: State = held.rest();
     let sizes: BTreeMap<&str, u64> = state
         .pools
         .iter()
@@ -53,7 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let smallest = sizes.values().copied().filter(|size| *size != 0).min();
     let mut seen = BTreeSet::new();
     let mut volumes: BTreeMap<&str, Counted> = BTreeMap::new();
-    for segment in &state.segments {
+    for segment in held.segments().iter() {
         let counted = volumes.entry(segment.on.as_str()).or_default();
         counted.places += 1;
         if !seen.insert((segment.on.as_str(), segment.at)) {
@@ -78,7 +74,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "rules {}, {} places, workers' segment sizes {:?} (smallest {smallest:?})",
         state.rules,
-        state.segments.len(),
+        held.segments().len(),
         sizes.values().collect::<BTreeSet<_>>()
     );
     println!(
@@ -97,7 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             counted.off_smallest
         );
     }
-    print_runs(&state, smallest.unwrap_or(64 << 20));
+    print_runs(&held, smallest.unwrap_or(64 << 20));
     Ok(())
 }
 
@@ -131,14 +127,14 @@ fn buckets(lengths: &[u64]) -> String {
     )
 }
 
-fn print_runs(state: &State, step: u64) {
+fn print_runs(state: &virtax_cluster::state::State, step: u64) {
     println!(
         "runs, per pool volume and kind: how many, their lengths in places (1, 2, 3-4, 5-8, 9-16, 17-64, 65-256, 257+), the longest; then the kinds (a layer sealed, a layer held by a worker) by how many runs their places make (same buckets)"
     );
-    let volumes: BTreeSet<&str> = state.segments.iter().map(|s| s.on.as_str()).collect();
+    let volumes: BTreeSet<&str> = state.segments().iter().map(|s| s.on.as_str()).collect();
     for on in volumes {
         let mut used: Vec<(u64, &Use)> = state
-            .segments
+            .segments()
             .iter()
             .filter(|s| s.on == on)
             .filter_map(|s| match &s.r#use {

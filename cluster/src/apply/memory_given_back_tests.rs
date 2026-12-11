@@ -150,7 +150,7 @@ fn regions(state: &mut State, machine: &str, layers: &[&str]) {
 
 fn use_at(state: &State, at: u64) -> &'static str {
     match state
-        .segments
+        .segments()
         .iter()
         .find(|segment| segment.at == at)
         .and_then(|segment| segment.r#use.as_ref())

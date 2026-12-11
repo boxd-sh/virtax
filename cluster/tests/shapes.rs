@@ -161,5 +161,8 @@ fn the_staging_shape_has_its_machines() {
     let (_, machines, listed) = SHAPES[0];
     let state = shaped(machines, listed);
     assert_eq!(state.machines.len(), machines);
-    assert_eq!(state.segments().len(), listed + 4 * machines);
+    assert_eq!(
+        state.segments().len(),
+        u64::try_from(listed + 4 * machines).expect("a count")
+    );
 }

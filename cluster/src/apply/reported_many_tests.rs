@@ -231,8 +231,8 @@ fn a_report_in_a_batch_not_newer_than_one_applied_is_passed_over() {
     );
     assert_eq!(told.outcomes.len(), 2);
     assert!(
-        state.segments.iter().all(|segment| segment.at != 0),
+        state.segments().iter().all(|segment| segment.at != 0),
         "a report older than the last applied is not applied again"
     );
-    assert!(state.segments.iter().any(|segment| segment.at == 1 << 26));
+    assert!(state.segments().iter().any(|segment| segment.at == 1 << 26));
 }

@@ -6,6 +6,8 @@ use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
 use super::State;
 use super::derived::Derived;
+use super::listed::Listed;
+use super::places::PoolPlaces;
 use super::table::{Field, Kind, NoIndexes, Table, Untaken, untallied};
 use super::touched::{Rows, Touched};
 use crate::proto;
@@ -185,7 +187,8 @@ macro_rules! held {
 }
 
 held!(
-    accounts: Table<Accounts>;
+    accounts: Table<Accounts>,
+    segments: Listed<PoolPlaces>;
     #[cfg(test)] tests:
     clashing: Table<Clashing>,
     numbered: Positions<Numbered>,
@@ -357,7 +360,7 @@ fn number(field: &str) -> u32 {
 
 /// A kind's rows as the agreed state writes them, each a record of its
 /// field number, with that number.
-fn written<H: Holding>(holding: &H) -> (u32, Vec<u8>) {
+pub(super) fn written<H: Holding>(holding: &H) -> (u32, Vec<u8>) {
     let number = number(H::Kind::FIELD);
     let mut bytes = Vec::new();
     for row in holding.rows() {

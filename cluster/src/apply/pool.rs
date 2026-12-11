@@ -1,7 +1,3 @@
-#![allow(
-    deprecated,
-    reason = "the pool module is the one place that reads and writes the state's segments"
-)]
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -122,6 +118,19 @@ struct Referrers<'a> {
     carried: &'a HashMap<String, String>,
 }
 
+impl<'a> Referrers<'a> {
+    fn of(state: &'a proto::State) -> Self {
+        Self {
+            volumes: &state.volumes,
+            images: &state.images,
+            taken: &state.taken,
+            regions: &state.regions,
+            points: &state.points,
+            carried: &state.carried,
+        }
+    }
+}
+
 impl<'a> Referenced<'a> {
     fn of(by: Referrers<'a>) -> Self {
         let disks = by
@@ -187,15 +196,6 @@ mod segments;
 
 pub use segments::{Counts, Segments};
 
-/// Lists `segments`, in their order, as every place of `state`.
-#[cfg(any(test, feature = "from-rest"))]
-pub(crate) fn replace_all(
-    state: &mut proto::State,
-    segments: impl IntoIterator<Item = proto::Segment>,
-) {
-    state.segments = segments.into_iter().collect();
-}
-
 /// What a worker's storage keeps after it started: a memory or state layer
 /// the worker holds places for, that nothing refers to and that its storage
 /// no longer keeps, will never be finished, and its places are free again.
@@ -203,39 +203,35 @@ pub(crate) fn replace_all(
 /// when its storage told it are judged: a later grant may be of a layer the
 /// storage began after it told.
 pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> super::Applied {
-    local_agreed(state.agreed_mut(), by, local)
-}
-
-fn local_agreed(
-    state: &mut proto::State,
-    by: &str,
-    local: &proto::reported::Local,
-) -> super::Applied {
     if by.is_empty() {
         return Err(super::malformed(
             "the worker whose storage tells what it keeps",
         ));
     }
-    let referenced = Referenced::of(Referrers {
-        volumes: &state.volumes,
-        images: &state.images,
-        taken: &state.taken,
-        regions: &state.regions,
-        points: &state.points,
-        carried: &state.carried,
-    });
-    let kept: HashSet<&proto::StoredLayerName> = local.layers.iter().collect();
-    for segment in &mut state.segments {
-        if let Some(Use::Held(held)) = &segment.r#use
-            && held.by == by
-            && (held.incarnation, held.sequence) <= (local.incarnation, local.sequence)
-            && let Some(layer) = held.layer.as_ref()
-            && matches!(layer.name, Some(Name::Memory(_) | Name::State(_)))
-            && !referenced.holds(layer)
-            && !kept.contains(layer)
-        {
-            segment.r#use = Some(Use::Free(proto::segment::Free {}));
-        }
+    let freed: Vec<u64> = {
+        let referenced = Referenced::of(Referrers::of(state));
+        let kept: HashSet<&proto::StoredLayerName> = local.layers.iter().collect();
+        state
+            .segments()
+            .positioned()
+            .filter(|(_, segment)| {
+                if let Some(Use::Held(held)) = &segment.r#use
+                    && held.by == by
+                    && (held.incarnation, held.sequence) <= (local.incarnation, local.sequence)
+                    && let Some(layer) = held.layer.as_ref()
+                    && matches!(layer.name, Some(Name::Memory(_) | Name::State(_)))
+                    && !referenced.holds(layer)
+                    && !kept.contains(layer)
+                {
+                    return true;
+                }
+                false
+            })
+            .map(|(position, _)| position)
+            .collect()
+    };
+    for position in freed {
+        state.use_place(position, segments::free());
     }
     Ok(super::Answer::of(&proto::Noted {}))
 }
@@ -268,61 +264,61 @@ pub fn collect(state: &mut State) -> Collected {
     }
     super::images::settle(state);
     super::images::forget_unmade(state);
-    collect_agreed(state.agreed_mut(), sizes)
+    collect_agreed(state, sizes)
 }
 
 /// The collection of what nothing keeps, once the points and images are
 /// settled: `sizes` is what the state's sizes were before.
-fn collect_agreed(state: &mut proto::State, sizes: (usize, usize, u64, usize, usize)) -> Collected {
-    let mut changed = false;
-    let referenced = Referenced::of(Referrers {
-        volumes: &state.volumes,
-        images: &state.images,
-        taken: &state.taken,
-        regions: &state.regions,
-        points: &state.points,
-        carried: &state.carried,
-    });
-    let members: HashSet<&str, Quickly> = state
-        .members
-        .iter()
-        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
-            proto::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
-            proto::learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
-        })
-        .collect();
-    let mut last: Option<(proto::StoredLayerName, bool)> = None;
-    let mut holds = |layer: &proto::StoredLayerName| match &last {
-        Some((seen, held)) if seen == layer => *held,
-        _ => {
-            let held = referenced.holds(layer);
-            last = Some((layer.clone(), held));
-            held
-        }
-    };
-    for segment in &mut state.segments {
-        let free = match &segment.r#use {
-            Some(Use::Sealed(sealed)) => sealed.layer.as_ref().is_some_and(|layer| !holds(layer)),
-            Some(Use::Held(held)) => held.layer.as_ref().is_some_and(|layer| {
-                !holds(layer) && (!members.contains(held.by.as_str()) || named_first(layer))
-            }),
-            Some(Use::Free(_)) | None => false,
+fn collect_agreed(state: &mut State, sizes: (usize, usize, u64, usize, usize)) -> Collected {
+    let (freed, held) = {
+        let referenced = Referenced::of(Referrers::of(state));
+        let members: HashSet<&str, Quickly> = state
+            .members
+            .iter()
+            .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
+                proto::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
+                proto::learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
+            })
+            .collect();
+        let mut last: Option<(proto::StoredLayerName, bool)> = None;
+        let mut holds = |layer: &proto::StoredLayerName| match &last {
+            Some((seen, held)) if seen == layer => *held,
+            _ => {
+                let held = referenced.holds(layer);
+                last = Some((layer.clone(), held));
+                held
+            }
         };
-        if free {
-            segment.r#use = Some(Use::Free(proto::segment::Free {}));
-            changed = true;
-        }
+        let freed: Vec<u64> = state
+            .segments()
+            .positioned()
+            .filter(|(_, segment)| match &segment.r#use {
+                Some(Use::Sealed(sealed)) => {
+                    sealed.layer.as_ref().is_some_and(|layer| !holds(layer))
+                }
+                Some(Use::Held(held)) => held.layer.as_ref().is_some_and(|layer| {
+                    !holds(layer) && (!members.contains(held.by.as_str()) || named_first(layer))
+                }),
+                Some(Use::Free(_)) | None => false,
+            })
+            .map(|(position, _)| position)
+            .collect();
+        let held: Vec<bool> = state
+            .layers
+            .iter()
+            .map(|known| {
+                known
+                    .layer
+                    .as_ref()
+                    .is_some_and(|layer| referenced.holds(layer))
+            })
+            .collect();
+        (freed, held)
+    };
+    let mut changed = !freed.is_empty();
+    for position in freed {
+        state.use_place(position, segments::free());
     }
-    let held: Vec<bool> = state
-        .layers
-        .iter()
-        .map(|known| {
-            known
-                .layer
-                .as_ref()
-                .is_some_and(|layer| referenced.holds(layer))
-        })
-        .collect();
     let used = used(state, &held);
     let mut at = 0;
     state.layers.retain_mut(|known| {
@@ -396,7 +392,7 @@ fn forget_taken(state: &mut proto::State) {
 /// For each of the state's layers, whether it is named, not `held` by a
 /// reference, and still has a segment held or sealed for it; the segments
 /// are looked through only when some named layer is not referenced.
-fn used(state: &proto::State, held: &[bool]) -> Vec<bool> {
+fn used(state: &State, held: &[bool]) -> Vec<bool> {
     let mut asked: HashMap<&proto::StoredLayerName, bool, Quickly> = state
         .layers
         .iter()
@@ -408,7 +404,7 @@ fn used(state: &proto::State, held: &[bool]) -> Vec<bool> {
     if asked.is_empty() {
         return vec![false; state.layers.len()];
     }
-    for layer in state.segments.iter().filter_map(layer_of) {
+    for layer in state.segments().iter().filter_map(layer_of) {
         if let Some(found) = asked.get_mut(layer) {
             *found = true;
         }

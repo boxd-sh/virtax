@@ -5,8 +5,8 @@
 
 use super::*;
 
-fn held_for(agreed: &cluster::State, on: &str, at: u64, layer: &str) -> bool {
-    agreed.segments.iter().any(|segment| {
+fn held_for(agreed: &virtax_cluster::state::State, on: &str, at: u64, layer: &str) -> bool {
+    agreed.segments().iter().any(|segment| {
         segment.on == on
             && segment.at == at
             && matches!(&segment.r#use, Some(cluster::segment::Use::Held(held))

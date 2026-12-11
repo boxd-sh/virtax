@@ -172,7 +172,7 @@ fn hibernate(state: &mut State, machine: &str) {
 
 fn segment_of(state: &State, at: u64) -> Option<&proto::segment::Use> {
     state
-        .segments
+        .segments()
         .iter()
         .find(|segment| segment.at == at)
         .and_then(|segment| segment.r#use.as_ref())

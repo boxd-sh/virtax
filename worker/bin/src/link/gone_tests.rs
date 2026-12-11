@@ -272,8 +272,11 @@ async fn a_disk_layer_with_only_a_place_in_the_cluster_is_in_the_view_and_its_wh
             name: Some(stored_layer_name::Name::Disk(name.into())),
         })
     };
-    let agreed = cluster_proto::State {
-        segments: vec![
+    let agreed = virtax_cluster::state::State::from_ordered(
+        cluster_proto::State {
+            ..Default::default()
+        },
+        vec![
             cluster_proto::Segment {
                 on: "storage-1".into(),
                 at: 0,
@@ -302,10 +305,9 @@ async fn a_disk_layer_with_only_a_place_in_the_cluster_is_in_the_view_and_its_wh
                 })),
             },
         ],
-        ..Default::default()
-    };
+    );
     let view = crate::real::from_cluster(
-        &virtax_cluster::state::State::from(agreed.clone()),
+        &agreed,
         &crate::real::Fitted {
             kernel: "/kernel".into(),
             command_line: String::new(),
@@ -370,8 +372,11 @@ async fn a_kept_of_a_point_gone_is_reported_while_a_place_is_still_held_for_its_
         inside: None,
         kek: None,
     };
-    let held_for_the_state = cluster_proto::State {
-        segments: vec![cluster_proto::Segment {
+    let held_for_the_state = virtax_cluster::state::State::from_ordered(
+        cluster_proto::State {
+            ..Default::default()
+        },
+        vec![cluster_proto::Segment {
             on: "storage-1".into(),
             at: 65536,
             r#use: Some(segment::Use::Held(segment::Held {
@@ -382,14 +387,12 @@ async fn a_kept_of_a_point_gone_is_reported_while_a_place_is_still_held_for_its_
                 ..Default::default()
             })),
         }],
-        ..Default::default()
-    };
+    );
     for (agreed, reported) in [
         (held_for_the_state, true),
-        (cluster_proto::State::default(), false),
+        (virtax_cluster::state::State::default(), false),
     ] {
-        let view =
-            crate::real::from_cluster(&virtax_cluster::state::State::from(agreed.clone()), &fitted);
+        let view = crate::real::from_cluster(&agreed, &fitted);
         assert!(!view.points.contains_key(&PointId::from("pnt_left")));
         let directory = tempfile::tempdir().unwrap();
         let heard = Arc::new(Hearing::default());

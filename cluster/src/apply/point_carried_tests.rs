@@ -181,7 +181,7 @@ fn woken(state: &mut State) {
 
 fn state_at(state: &State, at: u64) -> &'static str {
     match state
-        .segments
+        .segments()
         .iter()
         .find(|segment| segment.at == at)
         .and_then(|segment| segment.r#use.as_ref())

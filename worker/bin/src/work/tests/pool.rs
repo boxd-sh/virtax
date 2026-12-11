@@ -392,8 +392,8 @@ impl Pool {
         .expect("the change is agreed in time")
     }
 
-    fn agreed(&self) -> cluster::State {
-        cluster::State::clone(&self.control.repository().agreed().1)
+    fn agreed(&self) -> virtax_cluster::state::State {
+        virtax_cluster::state::State::clone(&self.control.repository().agreed().1)
     }
 
     /// The pieces each worker holds, as control has agreed them; checks that
@@ -414,6 +414,7 @@ impl Pool {
             }
         }
         agreed
+            .into_rest()
             .pools
             .into_iter()
             .map(|(node, pool)| (node, pool.stretches))
@@ -508,7 +509,7 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
     let agreed = pool.agreed();
     let worker_0 = pool.pieces()["worker-0"].clone();
     let disk_segments: Vec<&cluster::Segment> = agreed
-        .segments
+        .segments()
         .iter()
         .filter(|segment| {
             matches!(

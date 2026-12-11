@@ -695,7 +695,7 @@ fn chained(rules: u32, changes: &[Change]) -> (String, usize) {
             Outcome::Refused(refusal) => refusal.detail_type,
         };
         let now: Vec<(String, u64)> = state
-            .segments
+            .segments()
             .iter()
             .map(|segment| (segment.on.clone(), segment.at))
             .collect();
@@ -707,7 +707,7 @@ fn chained(rules: u32, changes: &[Change]) -> (String, usize) {
         let mut next = Sha256::new();
         next.update(chain);
         next.update(line.as_bytes());
-        next.update(without_maps(&state).encode_to_vec());
+        next.update(without_maps(&state).encode());
         chain = next.finalize().into();
     }
     (
@@ -718,15 +718,17 @@ fn chained(rules: u32, changes: &[Change]) -> (String, usize) {
 
 /// The parts of `state` that hold no map, as a state of their own, as
 /// `apply_log` digests them: a map is encoded in no set order.
-fn without_maps(state: &proto::State) -> proto::State {
-    proto::State {
-        segments: state.segments.clone(),
-        layers: state.layers.clone(),
-        volumes: state.volumes.clone(),
-        taken: state.taken.clone(),
-        regions: state.regions.clone(),
-        ..Default::default()
-    }
+fn without_maps(state: &virtax_cluster::state::State) -> virtax_cluster::state::State {
+    virtax_cluster::state::State::from_ordered(
+        proto::State {
+            layers: state.layers.clone(),
+            volumes: state.volumes.clone(),
+            taken: state.taken.clone(),
+            regions: state.regions.clone(),
+            ..Default::default()
+        },
+        state.segments().iter().cloned(),
+    )
 }
 
 const STEPS: usize = 1_200;

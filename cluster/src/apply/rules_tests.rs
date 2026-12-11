@@ -216,6 +216,6 @@ fn a_run_of_changes_ends_in_the_same_state_under_rules_two_and_three() {
             refused < 400,
             "seed {seed}: the run mostly applies ({refused} refused)"
         );
-        assert!(!second.points.is_empty() && !second.segments.is_empty());
+        assert!(!second.points.is_empty() && !second.segments().is_empty());
     }
 }

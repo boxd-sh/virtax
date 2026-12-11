@@ -79,19 +79,19 @@ fn state() -> State {
         }],
         ..Default::default()
     });
-    state.segments = vec![
+    state.list_places_anew(vec![
         held(1, "w1", memory("m-half")),
         held(2, "w1", memory("m-half")),
         held(3, "w1", point_state("p-half")),
         held(4, "w1", disk("d-live")),
         held(5, "w2", memory("m-half")),
-    ];
+    ]);
     state
 }
 
 fn holders(state: &State) -> Vec<u64> {
     state
-        .segments
+        .segments()
         .iter()
         .filter(|segment| matches!(segment.r#use, Some(Use::Held(_))))
         .map(|segment| segment.at)
@@ -255,7 +255,7 @@ fn a_grant_keeps_where_it_stands_among_its_worker_s_reports() {
     let outcome = apply(&mut state, granted("w1", 20, 6, memory("m-new")));
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     let held = state
-        .segments
+        .segments()
         .iter()
         .find_map(|segment| match &segment.r#use {
             Some(Use::Held(held)) if segment.at == 6 => Some(held.clone()),

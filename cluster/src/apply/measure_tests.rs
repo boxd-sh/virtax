@@ -63,7 +63,7 @@ fn block(name: &str, disk: &str) -> model::Device {
 
 /// A state shaped like staging's during the walk, `history` times what
 /// history leaves and `pool` times the segments.
-fn generated(history: usize, pool: usize) -> proto::State {
+fn generated(history: usize, pool: usize) -> State {
     let mut state = proto::State {
         members: WORKERS
             .iter()
@@ -241,6 +241,7 @@ fn generated(history: usize, pool: usize) -> proto::State {
             .iter()
             .map(|point| named(Name::State(point.id.clone()))),
     );
+    let mut places = Vec::new();
     let segments = (SEGMENTS * pool).max(sealed.len());
     let mut sealed = sealed.into_iter();
     for at in 0..segments {
@@ -249,13 +250,13 @@ fn generated(history: usize, pool: usize) -> proto::State {
             Some(layer) => Use::Sealed(proto::segment::Sealed { layer }),
             None => Use::Free(proto::segment::Free {}),
         };
-        state.segments.push(proto::Segment {
+        places.push(proto::Segment {
             on: String::from(on),
             at: (at / POOLS.len()) as u64 * SEGMENT,
             r#use: Some(r#use),
         });
     }
-    state
+    State::from_ordered(state, places)
 }
 
 /// The fastest and the median of `work` over enough runs to fill `budget`,
@@ -303,7 +304,7 @@ fn measure_apply_against_the_state_s_size() {
         "shape (history x pool): encoded bytes, volumes, layers over all chains, layers, points, taken, segments; then microseconds, fastest and median"
     );
     for (history, pool) in shapes() {
-        let mut state = State::from(generated(history, pool));
+        let mut state = generated(history, pool);
         assert!(matches!(apply_to(&mut state, noop()), Outcome::Done(_)));
         let encoded = state.encode_to_vec();
         let chains: usize = state.volumes.iter().map(|volume| volume.chain.len()).sum();
@@ -314,7 +315,7 @@ fn measure_apply_against_the_state_s_size() {
             state.layers.len(),
             state.points.len(),
             state.taken.len(),
-            state.segments.len(),
+            state.segments().len(),
         );
         let mut rows: Vec<(String, (Duration, Duration))> = vec![(
             String::from("apply, a change that does nothing (all passes)"),

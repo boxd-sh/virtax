@@ -505,7 +505,7 @@ mod merged_tests {
     }
 
     fn holds(state: &State, at: u64) -> bool {
-        state.segments.iter().any(|segment| {
+        state.segments().iter().any(|segment| {
             segment.on == "pool"
                 && segment.at == at
                 && matches!(segment.r#use, Some(proto::segment::Use::Held(_)))
@@ -547,8 +547,8 @@ mod merged_tests {
         assert!(
             holds(&state, 7),
             "the place is held, in one or the other: {:?} after {:?}",
-            state.segments,
-            after.segments
+            state.segments().iter().collect::<Vec<_>>(),
+            after.segments().iter().collect::<Vec<_>>()
         );
     }
 }
@@ -616,25 +616,23 @@ mod light_tests {
 
     /// A cluster's state with `segments` places of the pool held.
     fn holding(segments: u64) -> Repository {
-        let state = crate::proto::State {
-            segments: (0..segments)
-                .map(|index| proto::Segment {
-                    on: "pool".into(),
-                    at: index * SEGMENT,
-                    r#use: Some(proto::segment::Use::Held(proto::segment::Held {
-                        by: "worker-0".into(),
-                        layer: Some(proto::StoredLayerName {
-                            name: Some(proto::stored_layer_name::Name::Disk(format!(
-                                "lyr_{}",
-                                index % 500
-                            ))),
-                        }),
-                        ..Default::default()
-                    })),
-                })
-                .collect(),
-            ..Default::default()
-        };
+        let state = State::from_ordered(
+            crate::proto::State::default(),
+            (0..segments).map(|index| proto::Segment {
+                on: "pool".into(),
+                at: index * SEGMENT,
+                r#use: Some(proto::segment::Use::Held(proto::segment::Held {
+                    by: "worker-0".into(),
+                    layer: Some(proto::StoredLayerName {
+                        name: Some(proto::stored_layer_name::Name::Disk(format!(
+                            "lyr_{}",
+                            index % 500
+                        ))),
+                    }),
+                    ..Default::default()
+                })),
+            }),
+        );
         Repository::new(Some(Arc::new(Shared::holding(state))), "worker-0")
     }
 
@@ -651,7 +649,7 @@ mod light_tests {
         );
         let merged = repository.merged();
         let held = |state: &State, at: u64| {
-            state.segments.iter().any(|segment| {
+            state.segments().iter().any(|segment| {
                 segment.at == at && matches!(segment.r#use, Some(proto::segment::Use::Held(_)))
             })
         };

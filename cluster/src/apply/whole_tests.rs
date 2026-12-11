@@ -54,22 +54,24 @@ fn free() -> Option<Use> {
 /// Disk d1 whose frozen layer l0 has the places `segments`, and its live
 /// layer l1, open on `open`.
 fn with(open: &str, segments: Vec<proto::Segment>) -> State {
-    State::from(proto::State {
-        volumes: vec![proto::Volume {
-            name: String::from("d1"),
-            size: 1 << 30,
-            chain: vec![chain_layer(LAYER, Is::Frozen), chain_layer("l1", Is::Live)],
-            open: Some(String::from(open)),
-            held: Some(String::from(open)),
-            left: None,
-        }],
-        layers: vec![proto::StoredLayer {
-            layer: Some(disk_layer(LAYER)),
+    State::from_ordered(
+        proto::State {
+            volumes: vec![proto::Volume {
+                name: String::from("d1"),
+                size: 1 << 30,
+                chain: vec![chain_layer(LAYER, Is::Frozen), chain_layer("l1", Is::Live)],
+                open: Some(String::from(open)),
+                held: Some(String::from(open)),
+                left: None,
+            }],
+            layers: vec![proto::StoredLayer {
+                layer: Some(disk_layer(LAYER)),
+                ..Default::default()
+            }],
             ..Default::default()
-        }],
+        },
         segments,
-        ..Default::default()
-    })
+    )
 }
 
 fn whole(by: &str, of: Option<&[u64]>) -> proto::Change {
@@ -92,7 +94,7 @@ fn whole(by: &str, of: Option<&[u64]>) -> proto::Change {
 
 fn uses(state: &State) -> Vec<(u64, Option<Use>)> {
     let mut uses: Vec<_> = state
-        .segments
+        .segments()
         .iter()
         .map(|segment| (segment.at, segment.r#use.clone()))
         .collect();
@@ -272,7 +274,7 @@ fn a_whole_told_twice_frees_only_what_was_granted_since_and_unnamed() {
     );
     let mut fourth = ruled(4, state);
     apply(&mut fourth, whole("w1", Some(&[1, 2])));
-    fourth.segments.push(place(3, held("w1", LAYER)));
+    fourth.list_place(place(3, held("w1", LAYER)));
     let again = change(Change::Reported(proto::Reported {
         sequence: 2,
         ..match whole("w1", Some(&[1, 2])).change {
@@ -290,29 +292,31 @@ fn a_whole_told_twice_frees_only_what_was_granted_since_and_unnamed() {
 
 #[test]
 fn a_live_layer_written_by_two_workers_in_turn_is_sealed_whole_when_the_second_names_every_place() {
-    let mut state = State::from(proto::State {
-        rules: 4,
-        volumes: vec![proto::Volume {
-            name: String::from("d1"),
-            size: 1 << 30,
-            chain: vec![chain_layer(LAYER, Is::Live)],
-            open: Some(String::from("w1")),
-            held: Some(String::from("w1")),
-            left: None,
-        }],
-        layers: vec![proto::StoredLayer {
-            layer: Some(disk_layer(LAYER)),
+    let mut state = State::from_ordered(
+        proto::State {
+            rules: 4,
+            volumes: vec![proto::Volume {
+                name: String::from("d1"),
+                size: 1 << 30,
+                chain: vec![chain_layer(LAYER, Is::Live)],
+                open: Some(String::from("w1")),
+                held: Some(String::from("w1")),
+                left: None,
+            }],
+            layers: vec![proto::StoredLayer {
+                layer: Some(disk_layer(LAYER)),
+                ..Default::default()
+            }],
             ..Default::default()
-        }],
-        segments: vec![place(1, held("w1", LAYER)), place(2, held("w1", LAYER))],
-        ..Default::default()
-    });
+        },
+        vec![place(1, held("w1", LAYER)), place(2, held("w1", LAYER))],
+    );
     state.volumes[0].open = Some(String::from("w2"));
     state.volumes[0].held = Some(String::from("w2"));
-    for segment in &mut state.segments {
-        segment.r#use = held("w2", LAYER);
+    for position in 0..state.segments().len() {
+        state.use_place(position, held("w2", LAYER));
     }
-    state.segments.push(place(3, held("w2", LAYER)));
+    state.list_place(place(3, held("w2", LAYER)));
     done_whole(&mut state, "w2", "d1-next");
     assert!(matches!(
         apply(&mut state, whole("w2", Some(&[1, 2, 3]))),
@@ -341,18 +345,21 @@ fn done_whole(state: &mut State, by: &str, live: &str) {
 #[test]
 fn a_memory_layer_told_whole_with_its_places_frees_the_reporters_unwritten_ones() {
     let layer = memory_layer("m1.0");
-    let mut state = State::from(proto::State {
-        rules: 4,
-        layers: vec![proto::StoredLayer {
-            layer: Some(layer.clone()),
+    let mut state = State::from_ordered(
+        proto::State {
+            rules: 4,
+            layers: vec![proto::StoredLayer {
+                layer: Some(layer.clone()),
+                ..Default::default()
+            }],
+            regions: vec![proto::MachineRegion {
+                machine: String::from("m1"),
+                layers: vec![String::from("m1.0")],
+                ..Default::default()
+            }],
             ..Default::default()
-        }],
-        regions: vec![proto::MachineRegion {
-            machine: String::from("m1"),
-            layers: vec![String::from("m1.0")],
-            ..Default::default()
-        }],
-        segments: vec![
+        },
+        vec![
             proto::Segment {
                 on: String::from("pool"),
                 at: 1,
@@ -372,8 +379,7 @@ fn a_memory_layer_told_whole_with_its_places_frees_the_reporters_unwritten_ones(
                 })),
             },
         ],
-        ..Default::default()
-    });
+    );
     let report = change(Change::Reported(proto::Reported {
         reported: Some(Reported::Whole(layer.clone())),
         by: String::from("w1"),
@@ -442,22 +448,24 @@ fn sealed_state() -> Option<Use> {
 
 /// Point p1 whose state has the places `segments`.
 fn point_with(segments: Vec<proto::Segment>) -> State {
-    State::from(proto::State {
-        points: vec![model::Point {
-            id: String::from("p1"),
+    State::from_ordered(
+        proto::State {
+            points: vec![model::Point {
+                id: String::from("p1"),
+                ..Default::default()
+            }],
+            volumes: vec![proto::Volume {
+                name: String::from("d2"),
+                size: 1 << 30,
+                chain: vec![chain_layer("other", Is::Live)],
+                open: Some(String::from("w1")),
+                held: Some(String::from("w1")),
+                left: None,
+            }],
             ..Default::default()
-        }],
-        volumes: vec![proto::Volume {
-            name: String::from("d2"),
-            size: 1 << 30,
-            chain: vec![chain_layer("other", Is::Live)],
-            open: Some(String::from("w1")),
-            held: Some(String::from("w1")),
-            left: None,
-        }],
+        },
         segments,
-        ..Default::default()
-    })
+    )
 }
 
 fn kept_both(state: &State, report: &proto::Change) -> (State, State) {
@@ -557,14 +565,12 @@ fn a_whole_naming_hundreds_of_places_among_thousands_of_segments_seals_as_a_smal
     const SEGMENTS: u64 = 6000;
     const WRITTEN: u64 = 400;
     let segments = |state: &mut State| {
-        state.segments = (0..SEGMENTS)
-            .map(|at| match at {
-                at if at < WRITTEN => place(at, held("w1", LAYER)),
-                at if at < WRITTEN + 20 => place(at, held("w1", LAYER)),
-                at if at.is_multiple_of(2) => place(at, sealed("other")),
-                at => place(at, free()),
-            })
-            .collect();
+        state.list_places_anew((0..SEGMENTS).map(|at| match at {
+            at if at < WRITTEN => place(at, held("w1", LAYER)),
+            at if at < WRITTEN + 20 => place(at, held("w1", LAYER)),
+            at if at.is_multiple_of(2) => place(at, sealed("other")),
+            at => place(at, free()),
+        }));
     };
     let mut state = with("w1", Vec::new());
     state.volumes.push(proto::Volume {
@@ -604,5 +610,5 @@ fn a_whole_naming_hundreds_of_places_among_thousands_of_segments_seals_as_a_smal
             }),
         "free places named are sealed for the layer, the unknown one added, and nothing is freed"
     );
-    assert_eq!(misfit.segments.len() as u64, SEGMENTS + 1);
+    assert_eq!(misfit.segments().len(), SEGMENTS + 1);
 }

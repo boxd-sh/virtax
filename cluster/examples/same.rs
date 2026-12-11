@@ -113,7 +113,6 @@ fn listed(a: &State, b: &State) -> Vec<&'static str> {
         keys,
         challenges,
         volumes,
-        segments,
         layers,
         taken,
         regions,

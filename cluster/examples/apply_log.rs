@@ -63,7 +63,7 @@ fn applied(log: &[u8], rules: u32) -> std::io::Result<(State, String, [u8; 32])>
         let mut next = Sha256::new();
         next.update(chain);
         next.update(line.as_bytes());
-        next.update(without_maps(&state).encode_to_vec());
+        next.update(without_maps(&state).encode());
         chain = next.finalize().into();
         outcomes.push_str(&line);
         outcomes.push('\n');
@@ -72,15 +72,17 @@ fn applied(log: &[u8], rules: u32) -> std::io::Result<(State, String, [u8; 32])>
 }
 
 /// The parts of `state` that hold no map, as a state of their own.
-fn without_maps(state: &State) -> proto::State {
-    proto::State {
-        segments: state.segments.clone(),
-        layers: state.layers.clone(),
-        volumes: state.volumes.clone(),
-        taken: state.taken.clone(),
-        regions: state.regions.clone(),
-        ..Default::default()
-    }
+fn without_maps(state: &State) -> State {
+    State::from_ordered(
+        proto::State {
+            layers: state.layers.clone(),
+            volumes: state.volumes.clone(),
+            taken: state.taken.clone(),
+            regions: state.regions.clone(),
+            ..Default::default()
+        },
+        state.segments().iter().cloned(),
+    )
 }
 
 #[cfg(test)]

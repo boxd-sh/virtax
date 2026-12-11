@@ -119,7 +119,7 @@ fn a_single_grant_is_what_it_was() {
     let outcome = apply(&mut state, granted("live", &[3]));
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     let held: Vec<u64> = state
-        .segments
+        .segments()
         .iter()
         .filter(|segment| matches!(&segment.r#use, Some(proto::segment::Use::Held(held)) if held.by == "w1"))
         .map(|segment| segment.at)

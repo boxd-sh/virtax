@@ -43,7 +43,7 @@ async fn while_reports_pile_up_a_disk_s_writes_wait_and_a_machine_s_memory_does_
         .expect("a place for a machine's memory");
     assert!(
         pool.agreed()
-            .segments
+            .segments()
             .iter()
             .any(|segment| segment.on == placed.on.0
                 && segment.at == placed.at

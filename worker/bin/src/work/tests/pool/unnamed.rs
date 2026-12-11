@@ -14,8 +14,8 @@ fn live() -> AnyLayer {
     AnyLayer::Disk(LayerName::from(LIVE))
 }
 
-fn held_for(agreed: &cluster::State, place: &(PoolVolumeName, u64)) -> bool {
-    agreed.segments.iter().any(|segment| {
+fn held_for(agreed: &virtax_cluster::state::State, place: &(PoolVolumeName, u64)) -> bool {
+    agreed.segments().iter().any(|segment| {
         segment.on == place.0.0
             && segment.at == place.1
             && matches!(&segment.r#use, Some(cluster::segment::Use::Held(held))
@@ -170,7 +170,7 @@ async fn a_place_whose_grant_is_being_made_is_never_found() {
         tokio::spawn(async move { writer.grant(&live()).await })
     };
     pool.until("the grant is agreed", |pool| {
-        pool.agreed().segments.iter().any(|segment| {
+        pool.agreed().segments().iter().any(|segment| {
             matches!(&segment.r#use, Some(cluster::segment::Use::Held(held))
                 if held.by == "worker-1"
                     && matches!(held.layer.as_ref().and_then(|name| name.name.as_ref()),
