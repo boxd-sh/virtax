@@ -11,6 +11,7 @@ zig fmt --check worker/kernel guest/kernel
 test -z "$(gofmt -l worker/images)"
 worker/try/rollout-module-test
 worker/try/leftover-layers-test
+worker/try/rollout-record-test
 (cd worker/ebpf && cargo fmt --check && cargo clippy --release)
 (cd ingress/ebpf && cargo fmt --check && cargo clippy --release)
 (cd console/spa && bun install --frozen-lockfile && bun run check)
