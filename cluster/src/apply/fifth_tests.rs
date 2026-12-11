@@ -93,3 +93,101 @@ fn an_empty_layer_is_refused_for_the_first_of_its_disks_by_key_from_the_fifth_ru
     );
 }
 
+/// A disk whose frozen layer `f-1` nothing was written to, held by w1 and
+/// open nowhere, under its live layer: w1 lets it go.
+fn let_go(rules: u32) -> State {
+    let mut state = at(
+        rules,
+        vec![proto::Volume {
+            name: String::from("d-a"),
+            chain: vec![
+                proto::ChainLayer {
+                    layer: String::from("f-1"),
+                    is: Is::Frozen as i32,
+                },
+                proto::ChainLayer {
+                    layer: String::from("d-a-live"),
+                    is: Is::Live as i32,
+                },
+            ],
+            held: Some(String::from("w1")),
+            ..Default::default()
+        }],
+    );
+    let outcome = apply_to(
+        &mut state,
+        proto::Change {
+            change: Some(Change::Reported(proto::Reported {
+                reported: Some(proto::reported::Reported::Dropped(
+                    proto::reported::Dropped {
+                        node: String::from("w1"),
+                        volumes: vec![String::from("d-a")],
+                    },
+                )),
+                ..Default::default()
+            })),
+        },
+    );
+    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    state
+}
+
+/// From the fifth rules a frozen layer nothing was written to is recorded
+/// empty and whole when its disk is let go; below them it waits for a
+/// worker's report of it empty.
+#[test]
+fn a_frozen_layer_never_written_is_recorded_empty_and_whole_when_its_disk_is_let_go() {
+    let whole = |state: &State| whole_layer(state, &disk_layer("f-1"));
+    assert!(
+        !whole(&let_go(4)),
+        "below the fifth rules nothing is recorded"
+    );
+    let fifth = let_go(5);
+    assert!(whole(&fifth), "from them the layer is whole");
+    assert!(
+        !whole_layer(&fifth, &disk_layer("d-a-live")),
+        "the live layer is not frozen and is left as it is"
+    );
+}
+
+/// A frozen layer another disk still has open is not recorded when one of
+/// the disks standing on it is let go.
+#[test]
+fn a_frozen_layer_another_disk_has_open_is_not_recorded_when_one_is_let_go() {
+    let mut state = let_go(5);
+    let Ok(_) = state.put::<Volumes>(proto::Volume {
+        name: String::from("d-b"),
+        chain: vec![proto::ChainLayer {
+            layer: String::from("f-2"),
+            is: Is::Frozen as i32,
+        }],
+        open: Some(String::from("w2")),
+        ..Default::default()
+    });
+    edit_volume(&mut state, "d-a", |volume| {
+        volume.chain.insert(
+            0,
+            proto::ChainLayer {
+                layer: String::from("f-2"),
+                is: Is::Frozen as i32,
+            },
+        );
+        volume.held = Some(String::from("w1"));
+    });
+    let outcome = apply_to(
+        &mut state,
+        proto::Change {
+            change: Some(Change::Reported(proto::Reported {
+                reported: Some(proto::reported::Reported::Dropped(
+                    proto::reported::Dropped {
+                        node: String::from("w1"),
+                        volumes: vec![String::from("d-a")],
+                    },
+                )),
+                ..Default::default()
+            })),
+        },
+    );
+    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    assert!(!whole_layer(&state, &disk_layer("f-2")), "d-b has it open");
+}
