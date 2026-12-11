@@ -5,3 +5,4 @@ walk-in-key-order@state::tests|cluster/src/state/table.rs|the walk in blob order
 in-order-of-twice@state::tests|cluster/src/state/table.rs|the rows of keys given twice come twice|s/        found\.dedup_by_key\(\|\(number, _\)\| \*number\);\n//
 update-unchanged-put@state::tests|cluster/src/state.rs|an update that changed nothing puts the row back|s/        if row == \*held \{\n            return Some\(Ok\(made\)\);\n        \}\n//
 update-not-noted@state::tests|cluster/src/state.rs|an update writes the table without noting it touched|s/Some\(self\.put::<K>\(row\)\.map\(\|_\| made\)\)/Some(K::table_mut(\&mut self.tables).put(row).map(|_| made))/
+in-order-of-in-key-order@state::tests|cluster/src/state/table.rs|the rows of some keys come in key order|s/        found\.sort_by_key\(\|\(number, _\)\| \*number\);\n/        found.sort_by(|(_, one), (_, other)| K::key(one).cmp(\&K::key(other)));\n/

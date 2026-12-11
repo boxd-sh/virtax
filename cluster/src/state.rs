@@ -107,8 +107,8 @@ pub use kinds::{Accounts, Feeds, Held, Holding, Tables, Unreadable};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{
-    Clash, ClashOf, Cost, Cursor, Entries, Has, Index, Indexes, Kind, NoIndexes, Paged, Table,
-    Untaken, Values,
+    Changed, Clash, ClashOf, Cost, Cursor, Entries, Has, Index, Indexes, Kind, NoIndexes, Paged,
+    Pairs, Table, Untaken, Values,
 };
 pub use touched::{Placed, Rows, Touched, Written, Wrote};
 
@@ -294,7 +294,9 @@ impl State {
     /// or the put's refusal, with nothing changed; `None` when there is no
     /// row of `key`. `change` cannot reach the state, so nothing reads it
     /// while the row is half written. A `change` that alters the row's key
-    /// panics, before anything is written.
+    /// panics, before anything is written. A row that is not equal to
+    /// itself (a NaN in a double, as a usage or an overcommit can hold) is
+    /// put back even when nothing changed.
     pub fn update<K: Held, T>(
         &mut self,
         key: &K::Key,

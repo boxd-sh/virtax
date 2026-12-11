@@ -1326,5 +1326,6 @@ mod bytes;
 mod derived;
 mod images;
 mod indexes;
+mod paired;
 mod walk;
 mod writes;

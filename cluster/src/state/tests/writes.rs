@@ -362,3 +362,19 @@ fn an_update_that_changes_the_row_s_key_panics_and_changes_nothing() {
     assert_eq!(state, before);
     assert!(state.take_touched().is_empty());
 }
+
+#[test]
+fn an_update_whose_change_panics_leaves_the_state_as_it_was() {
+    let mut state = read(vec![account("a", "x", 1), account("b", "x", 2)]);
+    drop(state.take_touched());
+    let before = state.clone();
+    let midway = catch_unwind(AssertUnwindSafe(|| {
+        state.update::<Accounts, ()>(&"a".into(), |row| {
+            row.credentials = vec![9];
+            panic!("the change stops midway");
+        })
+    }));
+    assert!(midway.is_err());
+    assert_eq!(state, before, "the rows and their places");
+    assert!(state.take_touched().is_empty(), "and nothing noted");
+}

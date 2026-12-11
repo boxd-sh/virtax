@@ -368,6 +368,22 @@ impl Cost {
     }
 }
 
+/// A row new or not the same, with the row of its key before if there was
+/// one.
+pub type Changed<'a, K> = (
+    &'a <K as Kind>::Key,
+    Option<&'a <K as Kind>::Row>,
+    &'a <K as Kind>::Row,
+);
+
+/// What differs between two tables of a kind, as [`Table::paired`] finds it.
+pub struct Pairs<'a, K: Kind> {
+    /// Each row new or not the same, in key order.
+    pub changed: Vec<Changed<'a, K>>,
+    /// Each row whose key is gone, in key order.
+    pub gone: Vec<(&'a K::Key, &'a K::Row)>,
+}
+
 /// A kind's rows by key, in blob order, with the indexes it declares. Each
 /// row is held once and shared by both maps, so that a walk in blob order
 /// reads the rows where they lie, without looking each key up again.
@@ -646,6 +662,58 @@ impl<K: Kind> Table<K> {
         self.ordered()
     }
 
+    /// What differs from `before` to `after`: both walked side by side in
+    /// key order, a row that is the very row in both (a version shares every
+    /// row it did not write) passed over unread, and any other row of a key
+    /// in both compared whole. Two versions of one table compare only the
+    /// rows written between them; two unrelated tables compare every row of
+    /// a key they share.
+    pub fn paired<'a>(before: &'a Self, after: &'a Self) -> Pairs<'a, K> {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        before.tallied(0, 0, 1);
+        after.tallied(0, 0, 1);
+        let mut pairs = Pairs {
+            changed: Vec::new(),
+            gone: Vec::new(),
+        };
+        let mut was = before.rows.iter().peekable();
+        let mut now = after.rows.iter().peekable();
+        loop {
+            match (was.peek().copied(), now.peek().copied()) {
+                (None, None) => break,
+                (Some((key, (_, row))), None) => {
+                    pairs.gone.push((key, row.as_ref()));
+                    was.next();
+                }
+                (None, Some((key, (_, row)))) => {
+                    pairs.changed.push((key, None, row.as_ref()));
+                    now.next();
+                }
+                (Some((old_key, (_, old))), Some((key, (_, new)))) => match old_key.cmp(key) {
+                    Less => {
+                        pairs.gone.push((old_key, old.as_ref()));
+                        was.next();
+                    }
+                    Greater => {
+                        pairs.changed.push((key, None, new.as_ref()));
+                        now.next();
+                    }
+                    Equal => {
+                        was.next();
+                        now.next();
+                        if !Arc::ptr_eq(old, new) {
+                            before.tallied(1, 0, 0);
+                            if old != new {
+                                pairs.changed.push((key, Some(old.as_ref()), new.as_ref()));
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        pairs
+    }
+
     /// Puts `row` under its key: one already held keeps its place in blob
     /// order, a new one goes last. Answers the row's place and the row it
     /// replaced; refused, with nothing changed, when another row holds one
@@ -689,6 +757,27 @@ impl<K: Kind> Table<K> {
         self.rows.remove_mut(key);
         self.order.remove_mut(&number);
         Some((number, Arc::unwrap_or_clone(row)))
+    }
+
+    /// The same rows in maps made anew: every entry rebuilt, each row's
+    /// allocation shared, for the test that holds [`Table::paired`] to the
+    /// row's allocation rather than to where a map keeps it.
+    #[cfg(test)]
+    pub(crate) fn rebuilt(&self) -> Self {
+        let mut rows = RedBlackTreeMapSync::new_sync();
+        for (key, (number, row)) in self.rows.iter() {
+            rows.insert_mut(key.clone(), (*number, Arc::clone(row)));
+        }
+        let mut order = RedBlackTreeMapSync::new_sync();
+        for (number, row) in self.order.iter() {
+            order.insert_mut(*number, Arc::clone(row));
+        }
+        Self {
+            rows,
+            order,
+            next: self.next,
+            indexes: self.indexes.clone(),
+        }
     }
 
     /// The rows in blob order with the number of each one's place, for the

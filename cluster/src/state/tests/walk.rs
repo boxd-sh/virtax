@@ -41,22 +41,26 @@ fn the_rows_of_some_keys_come_in_blob_order_each_once() {
     let mut table = table_of(&["z", "m", "a", "q", "b"]);
     table.delete(&"z".into());
     table.put(account("z", "x", 1)).expect("put");
-    let keys: Vec<String> = ["z", "a", "nobody", "q", "a"]
+    let keys: Vec<String> = ["z", "a", "nobody", "q", "a", "m"]
         .into_iter()
         .map(String::from)
         .collect();
     assert_eq!(
         issuers_of(table.in_order_of(&keys)),
-        ["a", "q", "z"],
-        "blob order, a key given twice once, a key without a row none"
+        ["m", "a", "q", "z"],
+        "blob order, not key order: a key given twice once, a key without a row none"
     );
-    assert_eq!(issuers_of(table.in_order_of(&keys).rev()), ["z", "q", "a"]);
+    assert_eq!(
+        issuers_of(table.in_order_of(&keys).rev()),
+        ["z", "q", "a", "m"],
+        "from the end too"
+    );
     let cost = cost_of(|| {
         let _ = table.in_order_of(&keys).count();
     });
     assert_eq!(
         (cost.read, cost.walks),
-        (5, 0),
+        (6, 0),
         "a read for each key given, and no walk"
     );
     assert_eq!(table.in_order_of(&[]).count(), 0);
