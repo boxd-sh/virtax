@@ -2,7 +2,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use russh::client::{self, Handle};
@@ -30,7 +30,17 @@ fn public(key: &PrivateKey) -> String {
     key.public_key().to_openssh().unwrap()
 }
 
+/// Held while a port is picked and while the ingress is started: a process
+/// being started holds a copy of every socket the tests have open until it
+/// runs the ingress, and a picked port's copy would keep it from the ingress.
+static PICKING: Mutex<()> = Mutex::new(());
+
+fn picking() -> MutexGuard<'static, ()> {
+    PICKING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn free_port(address: IpAddr) -> u16 {
+    let _picking = picking();
     std::net::TcpListener::bind(SocketAddr::new(address, 0))
         .unwrap()
         .local_addr()
@@ -144,17 +154,20 @@ impl Gateways {
             ),
         )
         .unwrap();
-        let running = Running::start(
-            env!("CARGO_BIN_EXE_virtax-ingress"),
-            &[
-                "--config",
-                config.to_str().unwrap(),
-                "--state",
-                state.to_str().unwrap(),
-                "--fake-init",
-                root.to_str().unwrap(),
-            ],
-        );
+        let running = {
+            let _picking = picking();
+            Running::start(
+                env!("CARGO_BIN_EXE_virtax-ingress"),
+                &[
+                    "--config",
+                    config.to_str().unwrap(),
+                    "--state",
+                    state.to_str().unwrap(),
+                    "--fake-init",
+                    root.to_str().unwrap(),
+                ],
+            )
+        };
         let gateways = Self {
             running,
             _directory: directory,
