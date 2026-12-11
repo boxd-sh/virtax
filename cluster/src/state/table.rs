@@ -85,6 +85,29 @@ pub trait Indexes<K: Kind>: Default + Clone + PartialEq + Debug + Send + Sync {
     /// index: each index's values of both rows are worked out before any
     /// entry changes, so a declaration that panics changes nothing.
     fn write(&mut self, key: &K::Key, before: Option<&K::Row>, after: Option<&K::Row>);
+
+    /// The indexes of every row `rows` gives with its key, in blob order, as
+    /// a whole kind is taken in: the same entries as a put of each row in
+    /// that order makes, each index gathered whole and made once. Refused,
+    /// with the key of the row refused, where that put would be: at the
+    /// first row in blob order that holds a value of a unique index an
+    /// earlier row holds.
+    fn of<'r, I: Iterator<Item = (&'r K::Key, &'r K::Row)>>(
+        rows: impl Fn() -> I,
+    ) -> Result<Self, (K::Key, Self::Clash)>
+    where
+        K::Key: 'r,
+        K::Row: 'r,
+    {
+        let mut indexes = Self::default();
+        for (key, row) in rows() {
+            indexes
+                .clash(key, row)
+                .map_err(|clash| (key.clone(), clash))?;
+            indexes.write(key, None, Some(row));
+        }
+        Ok(indexes)
+    }
 }
 
 /// What a put of a row of kind `K` is refused with.
@@ -180,6 +203,66 @@ impl<K: Kind, I: Index<K>> Entries<K, I> {
         I::values(row)
             .into_iter()
             .find_map(|value| self.holding(&value).find(|held| *held != key))
+    }
+
+    /// The entries of every row `rows` gives with its key, gathered whole in
+    /// a plain map and made shared once: the same entries as a write of
+    /// each row.
+    pub fn of<'r>(rows: impl Iterator<Item = (&'r K::Key, &'r K::Row)>) -> Self
+    where
+        K::Key: 'r,
+        K::Row: 'r,
+    {
+        let mut gathered: std::collections::BTreeMap<I::Value, Vec<K::Key>> =
+            std::collections::BTreeMap::new();
+        for (key, row) in rows {
+            for value in I::values(row) {
+                gathered.entry(value).or_default().push(key.clone());
+            }
+        }
+        let mut by = RedBlackTreeMapSync::new_sync();
+        for (value, keys) in gathered {
+            let mut held = RedBlackTreeSetSync::new_sync();
+            for key in keys {
+                held.insert_mut(key);
+            }
+            by.insert_mut(value, held);
+        }
+        Self { by }
+    }
+
+    /// For a unique index: the first of `rows`, in their order, whose put
+    /// one after another would clash, with its place among them, its key and
+    /// the clash; none when no put would.
+    pub fn first_clash<'r>(
+        rows: impl Iterator<Item = (&'r K::Key, &'r K::Row)>,
+    ) -> Option<(usize, K::Key, Clash<K::Key>)>
+    where
+        K::Key: 'r,
+        K::Row: 'r,
+    {
+        if !I::UNIQUE {
+            return None;
+        }
+        let mut held: std::collections::BTreeMap<I::Value, &K::Key> =
+            std::collections::BTreeMap::new();
+        for (at, (key, row)) in rows.enumerate() {
+            let values: Values<I::Value> = I::values(row).into_iter().collect();
+            let holder = values
+                .iter()
+                .find_map(|value| held.get(value).filter(|holder| **holder != key));
+            if let Some(holder) = holder {
+                let clash = Clash {
+                    index: I::NAME,
+                    holder: (*holder).clone(),
+                };
+                return Some((at, key.clone(), clash));
+            }
+            for value in values {
+                held.entry(value).or_insert(key);
+            }
+        }
+        None
     }
 
     /// For a unique index: the clash `row` under `key` would make.
@@ -468,31 +551,57 @@ pub enum Untaken {
 }
 
 impl<K: Kind> Table<K> {
-    /// The table of `rows`, in their order.
+    /// The table of `rows`, in their order, refused at the first row whose
+    /// put one after another would be: one without its key, one of a key
+    /// listed before, or one that clashes under a unique index. The rows
+    /// are put first and every index is then made in one go, so that taking
+    /// a kind in costs no copy of what is shared, row by row.
     pub(crate) fn of(rows: Vec<K::Row>) -> Result<Self, Untaken> {
         let mut table = Self::default();
+        let mut stopped = None;
+        let mut keys = Vec::with_capacity(rows.len());
         for row in rows {
             if !K::keyed(&row) {
-                return Err(Untaken::NoKey { field: K::FIELD });
+                stopped = Some(Untaken::NoKey { field: K::FIELD });
+                break;
             }
             let key = K::key(&row);
             if table.rows.contains_key(&key) {
-                return Err(Untaken::SameKey {
+                stopped = Some(Untaken::SameKey {
                     field: K::FIELD,
                     key: format!("{key:?}"),
                 });
+                break;
             }
-            if let Err(clash) = table.put(row) {
+            let number = table.next;
+            table.next += 1;
+            let row = Arc::new(row);
+            table.order.insert_mut(number, Arc::clone(&row));
+            table.rows.insert_mut(key.clone(), (number, row));
+            keys.push(key);
+        }
+        let rows = || {
+            keys.iter()
+                .filter_map(|key| table.rows.get(key).map(|(_, row)| (key, &**row)))
+        };
+        match K::Indexes::of(rows) {
+            Err((key, clash)) => {
                 let Clash { index, holder } = clash.into();
-                return Err(Untaken::Clash {
+                Err(Untaken::Clash {
                     field: K::FIELD,
                     key: format!("{key:?}"),
                     index,
                     holder: format!("{holder:?}"),
-                });
+                })
             }
+            Ok(indexes) => match stopped {
+                Some(untaken) => Err(untaken),
+                None => {
+                    table.indexes = indexes;
+                    Ok(table)
+                }
+            },
         }
-        Ok(table)
     }
 
     /// The rows in blob order, given out whole.

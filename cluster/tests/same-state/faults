@@ -2,9 +2,10 @@
 # Seeds each fault listed, one at a time, into a checkout of this tree, runs
 # the same_state test against the fixtures, and says whether it was caught
 # and at which change of which run first. A fault it does not catch is a gap
-# in the harness. A fault whose name ends in @FILTER (a filter of the crate's
-# own tests) is run against those tests instead, and is caught when one of
-# them fails.
+# in the harness. A fault whose name ends in @FILTER (a filter of the cluster
+# crate's own tests) is run against those tests instead, and one whose name
+# ends in @CRATE=FILTER (virtax-control=drain::tests) against that crate's
+# tests; either is caught only when a test that fails is named.
 #
 #   cluster/tests/same-state/faults [NAME...]
 set -euo pipefail
@@ -28,9 +29,14 @@ missed=0
 for fault in "${faults[@]}"; do
     IFS='|' read -r name file what substitution <<<"$fault"
     tests=
+    crate=virtax-cluster
     if [[ "$name" == *@* ]]; then
         tests=${name#*@}
         name=${name%%@*}
+        if [[ "$tests" == *=* ]]; then
+            crate=${tests%%=*}
+            tests=${tests#*=}
+        fi
     fi
     if [ "$#" -gt 0 ]; then
         asked=
@@ -53,16 +59,25 @@ for fault in "${faults[@]}"; do
         continue
     fi
     if [ -n "${tests:-}" ]; then
+        targets=(--lib)
+        if [ "$crate" != virtax-cluster ]; then
+            targets=()
+        fi
         if said=$(CARGO_TARGET_DIR="${SAME_STATE_TARGET:-$root/target/same-state-faults}" \
-            cargo test --quiet --manifest-path "$tree/Cargo.toml" -p virtax-cluster --lib "$tests" 2>&1); then
+            cargo test --quiet --manifest-path "$tree/Cargo.toml" -p "$crate" "${targets[@]}" "$tests" 2>&1); then
             echo "$name: NOT CAUGHT by the tests $tests: $what"
             missed=$((missed + 1))
-        elif grep -q 'error\[\|error: could not compile' <<<"$said"; then
+        elif grep -q 'error\[E[0-9]*\]\|error: could not compile' <<<"$said"; then
             echo "$name: DID NOT BUILD: $what"
             missed=$((missed + 1))
         else
             failed=$( (grep -o '[^ ]* --- FAILED' <<<"$said" || true) | awk '{print $1}' | paste -sd, -)
-            echo "$name: caught by ${failed:-a failing test}: $what"
+            if [ -n "$failed" ]; then
+                echo "$name: caught by $failed: $what"
+            else
+                echo "$name: NOT CAUGHT: the tests $tests of $crate failed, but no test that fails is named: $what"
+                missed=$((missed + 1))
+            fi
         fi
         continue
     fi
@@ -72,11 +87,14 @@ for fault in "${faults[@]}"; do
     first=$( (printf '%s\n' "$said" | grep -o 'first differs at change [0-9]*' || true) | awk '{print $5}' | sort -n | head -1)
     runs=$(printf '%s\n' "$said" | grep -c 'DIFFERS seed.*first differs' || true)
     last=$(printf '%s\n' "$said" | grep -c 'DIFFERS seed.*the last state differs' || true)
-    if [ -n "$first" ] || [ "$last" -gt 0 ]; then
-        echo "$name: caught in $runs of 32 runs (and $last of 2 last states), first at change ${first:-none}: $what"
-    elif printf '%s\n' "$said" | grep -q 'error\[\|error:'; then
+    panicked=$( (printf '%s\n' "$said" | grep -A1 "panicked at" || true) | (grep -v "panicked at\|^--" || true) | head -1)
+    if printf '%s\n' "$said" | grep -q 'error\[E[0-9]*\]\|error: could not compile'; then
         echo "$name: DID NOT BUILD: $what"
         missed=$((missed + 1))
+    elif [ -n "$first" ] || [ "$last" -gt 0 ]; then
+        echo "$name: caught in $runs of 36 runs (and $last of 2 last states), first at change ${first:-none}: $what"
+    elif [ -n "$panicked" ]; then
+        echo "$name: caught before any change was compared, the run stopping on: $panicked: $what"
     else
         echo "$name: NOT CAUGHT: $what"
         missed=$((missed + 1))

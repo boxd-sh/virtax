@@ -13,11 +13,18 @@ use crate::proto;
 /// deleted, whose copies share every part they did not change.
 pub struct Counted<V: Ord + Clone> {
     counts: RedBlackTreeMapSync<V, u64>,
+    /// While a whole state is taken in: the counts gathered in a plain map,
+    /// made shared once by [`Counted::gathered`].
+    gathering: Option<std::collections::BTreeMap<V, u64>>,
 }
 
 impl<V: Ord + Clone> Counted<V> {
     /// One more row stands for `value`.
     pub fn add(&mut self, value: V) {
+        if let Some(gathering) = &mut self.gathering {
+            *gathering.entry(value).or_default() += 1;
+            return;
+        }
         let count = self.counts.get(&value).copied().unwrap_or(0);
         self.counts.insert_mut(value, count + 1);
     }
@@ -38,6 +45,16 @@ impl<V: Ord + Clone> Counted<V> {
     /// same on all of them. The count's own tests and every feeder's are what
     /// keep it from happening.
     pub fn take(&mut self, value: &V) {
+        if let Some(gathering) = &mut self.gathering {
+            match gathering.get_mut(value) {
+                Some(1) => {
+                    gathering.remove(value);
+                }
+                Some(count) => *count -= 1,
+                None => panic!("a count taken from a value no row stood for"),
+            }
+            return;
+        }
         match self.counts.get(value).copied() {
             Some(1) => {
                 self.counts.remove_mut(value);
@@ -47,6 +64,26 @@ impl<V: Ord + Clone> Counted<V> {
             }
             None => panic!("a count taken from a value no row stood for"),
         }
+    }
+
+    /// An empty count that gathers in a plain map, for a whole state taken
+    /// in: read nothing of it before [`Counted::gathered`] makes it.
+    pub(super) fn gathering() -> Self {
+        Self {
+            counts: RedBlackTreeMapSync::new_sync(),
+            gathering: Some(std::collections::BTreeMap::new()),
+        }
+    }
+
+    /// What was gathered, made shared once: the same counts as each value
+    /// added one at a time.
+    pub(super) fn gathered(mut self) -> Self {
+        if let Some(gathering) = self.gathering.take() {
+            for (value, count) in gathering {
+                self.counts.insert_mut(value, count);
+            }
+        }
+        self
     }
 
     /// How many rows stand for `value`.
@@ -91,6 +128,7 @@ impl<V: Ord + Clone> Default for Counted<V> {
     fn default() -> Self {
         Self {
             counts: RedBlackTreeMapSync::new_sync(),
+            gathering: None,
         }
     }
 }
@@ -99,13 +137,14 @@ impl<V: Ord + Clone> Clone for Counted<V> {
     fn clone(&self) -> Self {
         Self {
             counts: self.counts.clone(),
+            gathering: self.gathering.clone(),
         }
     }
 }
 
 impl<V: Ord + Clone> PartialEq for Counted<V> {
     fn eq(&self, other: &Self) -> bool {
-        self.counts == other.counts
+        self.counts == other.counts && self.gathering == other.gathering
     }
 }
 
@@ -149,6 +188,27 @@ pub struct Derived {
     /// proof until a real feeder is converted.
     #[cfg(test)]
     pub(super) directories: Counted<String>,
+}
+
+impl Derived {
+    /// Everything derived, empty and gathering, for a whole state taken in:
+    /// read nothing of it before [`Derived::gathered`] makes it.
+    pub(super) fn gathering() -> Self {
+        Self {
+            layers: Counted::gathering(),
+            #[cfg(test)]
+            directories: Counted::gathering(),
+        }
+    }
+
+    /// What was gathered, made shared once.
+    pub(super) fn gathered(self) -> Self {
+        Self {
+            layers: self.layers.gathered(),
+            #[cfg(test)]
+            directories: self.directories.gathered(),
+        }
+    }
 }
 
 /// Asked only by the state's own tests until every kind that refers to a

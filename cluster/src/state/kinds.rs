@@ -123,11 +123,11 @@ macro_rules! held {
             /// counted as none of the change it is taken in for.
             pub(super) fn derived(&self) -> Derived {
                 untallied(|| {
-                    let mut derived = Derived::default();
+                    let mut derived = Derived::gathering();
                     $(fed_by(&self.$field, &mut derived);)+
                     $($(#[cfg(test)]
                     fed_by(&self.$test, &mut derived);)+)?
-                    derived
+                    derived.gathered()
                 })
             }
 

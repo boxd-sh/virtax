@@ -10,6 +10,18 @@ where
     values(row)
 }
 
+/// The first refusal of a kind's indexes taken in at once, if any: kept
+/// apart so that a kind with no unique index, whose refusal cannot be,
+/// still reads the same.
+pub fn refused_first<Key, Refused>(
+    first: Option<(usize, Key, Refused)>,
+) -> Result<(), (Key, Refused)> {
+    match first {
+        Some((_, key, refused)) => Err((key, refused)),
+        None => Ok(()),
+    }
+}
+
 /// Declares one index of a kind: its name, the kind, the type of its values,
 /// and a closure from a row to the values it is found under (an `Option` for
 /// none or one, an iterator for several). `unique` before the name makes it
@@ -97,6 +109,30 @@ macro_rules! indexes {
                 let _ = (key, row);
                 $(self.$unique.clash(key, row)?;)*
                 ::core::result::Result::Ok(())
+            }
+
+            fn of<'r, R: ::core::iter::Iterator<Item = (&'r <$kind as $crate::state::Field>::Key, &'r <$kind as $crate::state::Field>::Row)>>(
+                rows: impl Fn() -> R,
+            ) -> ::core::result::Result<Self, (<$kind as $crate::state::Field>::Key, $clash)>
+            where
+                <$kind as $crate::state::Field>::Key: 'r,
+                <$kind as $crate::state::Field>::Row: 'r,
+            {
+                #[allow(unused_mut, reason = "a kind without a unique index never sets it")]
+                let mut first: ::core::option::Option<(usize, <$kind as $crate::state::Field>::Key, $clash)> = None;
+                $(
+                    if let ::core::option::Option::Some((at, key, clash)) =
+                        $crate::state::Entries::<$kind, $unique>::first_clash(rows())
+                        && first.as_ref().is_none_or(|(before, _, _)| at < *before)
+                    {
+                        first = ::core::option::Option::Some((at, key, clash));
+                    }
+                )*
+                $crate::state::declare::refused_first(first)?;
+                ::core::result::Result::Ok(Self {
+                    $($index: $crate::state::Entries::<$kind, $index>::of(rows()),)*
+                    $($unique: $crate::state::Entries::<$kind, $unique>::of(rows()),)*
+                })
             }
 
             fn write(
