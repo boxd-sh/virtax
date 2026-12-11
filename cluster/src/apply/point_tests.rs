@@ -1,4 +1,8 @@
 use super::*;
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
 use prost::Message;
 
 fn change(change: Change) -> proto::Change {
@@ -14,7 +18,7 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
+fn report(state: &mut State, reported: Reported) -> Outcome {
     apply(
         state,
         change(Change::Reported(proto::Reported {
@@ -24,7 +28,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -37,7 +41,7 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
 
 /// The worker lets the machine's disk go after its hibernation, as it does
 /// once it dropped the volume.
-fn lets_go(state: &mut proto::State, disk: &str) {
+fn lets_go(state: &mut State, disk: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Dropped(proto::reported::Dropped {
@@ -47,8 +51,8 @@ fn lets_go(state: &mut proto::State, disk: &str) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
+fn cluster() -> State {
+    let mut state = State::default();
     done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
@@ -99,7 +103,7 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
+fn disk(state: &mut State, id: &str) {
     done::<model::Disk>(apply(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
@@ -121,7 +125,7 @@ fn disk(state: &mut proto::State, id: &str) {
     ));
 }
 
-fn grant(state: &mut proto::State, at: u64, name: proto::stored_layer_name::Name) {
+fn grant(state: &mut State, at: u64, name: proto::stored_layer_name::Name) {
     done::<proto::Noted>(report(
         state,
         Reported::Granted(proto::reported::Granted {
@@ -137,14 +141,14 @@ fn grant(state: &mut proto::State, at: u64, name: proto::stored_layer_name::Name
     ));
 }
 
-fn whole(state: &mut proto::State, name: proto::stored_layer_name::Name) {
+fn whole(state: &mut State, name: proto::stored_layer_name::Name) {
     done::<proto::Noted>(report(
         state,
         Reported::Whole(proto::StoredLayerName { name: Some(name) }),
     ));
 }
 
-fn taken(state: &mut proto::State, point: &str, machine: &str, memory: &str) {
+fn taken(state: &mut State, point: &str, machine: &str, memory: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Taken(proto::TakenHere {
@@ -162,7 +166,7 @@ fn taken(state: &mut proto::State, point: &str, machine: &str, memory: &str) {
     ));
 }
 
-fn capture(state: &mut proto::State, point: &str) -> model::Point {
+fn capture(state: &mut State, point: &str) -> model::Point {
     done(apply(
         state,
         change(Change::CaptureMachine(proto::CaptureMachine {
@@ -201,7 +205,7 @@ fn point_machine(id: &str, point: &str, disk: &str) -> proto::Change {
     }))
 }
 
-fn disk_of(state: &proto::State, id: &str) -> model::Disk {
+fn disk_of(state: &State, id: &str) -> model::Disk {
     state
         .disks
         .iter()

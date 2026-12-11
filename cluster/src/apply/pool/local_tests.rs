@@ -1,6 +1,10 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
-use super::super::{Outcome, apply};
+use super::super::{Outcome, apply_to};
 use super::*;
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
 use proto::change::Change;
 use proto::reported::Reported;
 
@@ -53,8 +57,8 @@ fn held(at: u64, by: &str, layer: proto::StoredLayerName) -> proto::Segment {
 /// Two workers; w1 holds places of a half-saved memory layer, of a half-saved
 /// point's state, and of a volume's disk layer; w2 holds one of the same
 /// memory layer.
-fn state() -> proto::State {
-    let mut state = proto::State::default();
+fn state() -> State {
+    let mut state = State::default();
     for (name, at) in [("w1", "10.0.0.1"), ("w2", "10.0.0.2")] {
         let joined = apply(
             &mut state,
@@ -85,7 +89,7 @@ fn state() -> proto::State {
     state
 }
 
-fn holders(state: &proto::State) -> Vec<u64> {
+fn holders(state: &State) -> Vec<u64> {
     state
         .segments
         .iter()
@@ -94,7 +98,7 @@ fn holders(state: &proto::State) -> Vec<u64> {
         .collect()
 }
 
-fn local(state: &mut proto::State, kept: &[proto::StoredLayerName]) -> Outcome {
+fn local(state: &mut State, kept: &[proto::StoredLayerName]) -> Outcome {
     apply(
         state,
         report(

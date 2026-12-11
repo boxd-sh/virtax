@@ -1,4 +1,8 @@
 use super::*;
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
 use prost::Message;
 
 fn change(change: Change) -> proto::Change {
@@ -14,7 +18,7 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
+fn report(state: &mut State, reported: Reported) -> Outcome {
     apply(
         state,
         change(Change::Reported(proto::Reported {
@@ -24,7 +28,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -35,8 +39,8 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
+fn cluster() -> State {
+    let mut state = State::default();
     done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
@@ -87,7 +91,7 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
+fn disk(state: &mut State, id: &str) {
     done::<model::Disk>(apply(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
@@ -159,7 +163,7 @@ const fn on_its_way_to(phase: Phase, wanted: Phase) -> Shape {
     }
 }
 
-fn machine_in(shape: Shape) -> proto::State {
+fn machine_in(shape: Shape) -> State {
     let mut state = cluster();
     done::<proto::Member>(apply(
         &mut state,
@@ -184,7 +188,7 @@ fn machine_in(shape: Shape) -> proto::State {
     state
 }
 
-fn ask(state: &mut proto::State, op: Op) -> Outcome {
+fn ask(state: &mut State, op: Op) -> Outcome {
     let machine = String::from("m1");
     let asked = match op {
         Op::Start => Change::StartMachine(proto::StartMachine {

@@ -1,5 +1,9 @@
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 const BLOCK: &str = "10.1.0.0/16";
 
 fn change(change: Change) -> proto::Change {
@@ -8,7 +12,7 @@ fn change(change: Change) -> proto::Change {
     }
 }
 
-fn network(state: &mut proto::State, id: &str, range: Option<&str>) -> Outcome {
+fn network(state: &mut State, id: &str, range: Option<&str>) -> Outcome {
     apply(
         state,
         change(Change::CreateNetwork(proto::CreateNetwork {
@@ -21,7 +25,7 @@ fn network(state: &mut proto::State, id: &str, range: Option<&str>) -> Outcome {
 }
 
 /// A machine with one net on `network`, at `address` or at one picked.
-fn machine(state: &mut proto::State, id: &str, network: &str, address: &str) -> Outcome {
+fn machine(state: &mut State, id: &str, network: &str, address: &str) -> Outcome {
     let disk = format!("{id}-disk");
     let made = apply(
         state,
@@ -94,8 +98,8 @@ fn refused(outcome: &Outcome) -> String {
     }
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
+fn cluster() -> State {
+    let mut state = State::default();
     for done in [
         apply(
             &mut state,

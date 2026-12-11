@@ -1,4 +1,8 @@
 use super::*;
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
 use prost::Message;
 
 fn change(change: Change) -> proto::Change {
@@ -14,7 +18,7 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
+fn report(state: &mut State, reported: Reported) -> Outcome {
     apply(
         state,
         change(Change::Reported(proto::Reported {
@@ -24,7 +28,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, on: &str, to: Phase) {
+fn transition(state: &mut State, on: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -35,7 +39,7 @@ fn transition(state: &mut proto::State, on: &str, to: Phase) {
     ));
 }
 
-fn join(state: &mut proto::State, name: &str, at: &str) {
+fn join(state: &mut State, name: &str, at: &str) {
     done::<proto::Member>(apply(
         state,
         change(Change::Join(proto::JoinNode {
@@ -47,8 +51,8 @@ fn join(state: &mut proto::State, name: &str, at: &str) {
     ));
 }
 
-fn moving() -> proto::State {
-    let mut state = proto::State::default();
+fn moving() -> State {
+    let mut state = State::default();
     join(&mut state, "w1", "10.0.0.1");
     join(&mut state, "w2", "10.0.0.2");
     done::<model::Disk>(apply(
@@ -102,7 +106,7 @@ fn moving() -> proto::State {
     state
 }
 
-fn moved() -> proto::State {
+fn moved() -> State {
     let mut state = moving();
     done::<proto::Noted>(report(
         &mut state,

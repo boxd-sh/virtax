@@ -1,4 +1,8 @@
 use super::*;
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
 use prost::Message;
 
 fn change(change: Change) -> proto::Change {
@@ -14,7 +18,7 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
+fn report(state: &mut State, reported: Reported) -> Outcome {
     apply(
         state,
         change(Change::Reported(proto::Reported {
@@ -24,7 +28,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -35,8 +39,8 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
+fn cluster() -> State {
+    let mut state = State::default();
     done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
@@ -87,7 +91,7 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
+fn disk(state: &mut State, id: &str) {
     done::<model::Disk>(apply(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
@@ -109,7 +113,7 @@ fn disk(state: &mut proto::State, id: &str) {
     ));
 }
 
-fn join(state: &mut proto::State, name: &str, at: &str) {
+fn join(state: &mut State, name: &str, at: &str) {
     done::<proto::Member>(apply(
         state,
         change(Change::Join(proto::JoinNode {
@@ -121,7 +125,7 @@ fn join(state: &mut proto::State, name: &str, at: &str) {
     ));
 }
 
-fn dropped(state: &mut proto::State, node: &str, volume: &str) {
+fn dropped(state: &mut State, node: &str, volume: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Dropped(proto::reported::Dropped {
@@ -131,7 +135,7 @@ fn dropped(state: &mut proto::State, node: &str, volume: &str) {
     ));
 }
 
-fn start(state: &mut proto::State, machine: &str, on: &str) {
+fn start(state: &mut State, machine: &str, on: &str) {
     done::<proto::Wanted>(apply(
         state,
         change(Change::StartMachine(proto::StartMachine {
@@ -141,7 +145,7 @@ fn start(state: &mut proto::State, machine: &str, on: &str) {
     ));
 }
 
-fn stop(state: &mut proto::State, machine: &str) {
+fn stop(state: &mut State, machine: &str) {
     done::<proto::Wanted>(apply(
         state,
         change(Change::StopMachine(proto::StopMachine {
@@ -151,7 +155,7 @@ fn stop(state: &mut proto::State, machine: &str) {
     ));
 }
 
-fn held(state: &proto::State, volume: &str) -> Option<String> {
+fn held(state: &State, volume: &str) -> Option<String> {
     state
         .volumes
         .iter()
@@ -159,7 +163,7 @@ fn held(state: &proto::State, volume: &str) -> Option<String> {
         .and_then(|known| known.held.clone())
 }
 
-fn stopped_on_w1_with_w2_idle() -> proto::State {
+fn stopped_on_w1_with_w2_idle() -> State {
     let mut state = cluster();
     join(&mut state, "w2", "10.0.0.2");
     disk(&mut state, "d1");

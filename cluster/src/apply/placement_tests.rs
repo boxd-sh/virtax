@@ -1,4 +1,8 @@
 use super::*;
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
 use prost::Message;
 
 fn change(change: Change) -> proto::Change {
@@ -14,7 +18,7 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
+fn report(state: &mut State, reported: Reported) -> Outcome {
     apply(
         state,
         change(Change::Reported(proto::Reported {
@@ -24,7 +28,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -35,8 +39,8 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
+fn cluster() -> State {
+    let mut state = State::default();
     done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
@@ -87,7 +91,7 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
+fn disk(state: &mut State, id: &str) {
     done::<model::Disk>(apply(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
@@ -128,7 +132,7 @@ fn a_machine_is_made_only_on_a_worker_that_takes_machines() {
     }
 }
 
-fn worker(state: &mut proto::State, name: &str, cpus: u32, memory_total: u64) {
+fn worker(state: &mut State, name: &str, cpus: u32, memory_total: u64) {
     done::<proto::Member>(apply(
         state,
         change(Change::Join(proto::JoinNode {
@@ -176,7 +180,7 @@ fn no_room(outcome: Outcome) {
     }
 }
 
-fn overcommit(state: &mut proto::State, name: &str, most: proto::overcommit::Most) {
+fn overcommit(state: &mut State, name: &str, most: proto::overcommit::Most) {
     let member = state
         .members
         .iter()
@@ -195,7 +199,7 @@ fn overcommit(state: &mut proto::State, name: &str, most: proto::overcommit::Mos
     ));
 }
 
-fn strict(state: &mut proto::State) {
+fn strict(state: &mut State) {
     let sized: Vec<String> = state
         .members
         .iter()
@@ -207,8 +211,8 @@ fn strict(state: &mut proto::State) {
     }
 }
 
-fn two_workers() -> proto::State {
-    let mut state = proto::State::default();
+fn two_workers() -> State {
+    let mut state = State::default();
     worker(&mut state, "big", 16, 20 << 30);
     worker(&mut state, "small", 8, 10 << 30);
     strict(&mut state);
@@ -318,7 +322,7 @@ fn a_running_machine_grows_only_into_the_room_its_worker_has_left() {
 
 #[test]
 fn a_worker_that_has_not_said_its_size_is_picked_only_when_no_other_has_room() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
@@ -340,7 +344,7 @@ fn a_worker_that_has_not_said_its_size_is_picked_only_when_no_other_has_room() {
     assert_eq!(second.on.as_deref(), Some("unsaid"));
 }
 
-fn in_use(state: &mut proto::State, name: &str, cpus: u32, memory_total: u64, in_use: u64) {
+fn in_use(state: &mut State, name: &str, cpus: u32, memory_total: u64, in_use: u64) {
     done::<proto::Member>(apply(
         state,
         change(Change::Capacity(proto::Capacity {
@@ -353,7 +357,7 @@ fn in_use(state: &mut proto::State, name: &str, cpus: u32, memory_total: u64, in
     ));
 }
 
-fn make(state: &mut proto::State, count: usize) -> Vec<Outcome> {
+fn make(state: &mut State, count: usize) -> Vec<Outcome> {
     let start = state.machines.len();
     (start..start + count)
         .map(|at| {
@@ -366,8 +370,8 @@ fn make(state: &mut proto::State, count: usize) -> Vec<Outcome> {
         .collect()
 }
 
-fn one_worker(most: Option<proto::overcommit::Most>) -> proto::State {
-    let mut state = proto::State::default();
+fn one_worker(most: Option<proto::overcommit::Most>) -> State {
+    let mut state = State::default();
     worker(&mut state, "w", 64, 10 << 30);
     if let Some(most) = most {
         overcommit(&mut state, "w", most);
@@ -414,7 +418,7 @@ fn memory_in_use_that_leaves_no_room_refuses_though_little_is_given() {
 
 #[test]
 fn creates_at_once_spread_by_what_each_worker_was_given_for_its_size() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     worker(&mut state, "big", 64, 40 << 30);
     worker(&mut state, "small", 64, 20 << 30);
     let mut on = Vec::new();
@@ -444,7 +448,7 @@ fn a_changed_ratio_moves_and_stops_nothing() {
 
 #[test]
 fn each_worker_takes_what_its_own_ratio_allows() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     worker(&mut state, "four", 64, 10 << 30);
     worker(&mut state, "one", 64, 10 << 30);
     overcommit(&mut state, "four", proto::overcommit::Most::Times(4.0));
@@ -463,7 +467,7 @@ fn each_worker_takes_what_its_own_ratio_allows() {
 
 #[test]
 fn a_worker_with_the_ratio_disabled_beside_one_held_to_its_size() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     worker(&mut state, "free", 64, 10 << 30);
     worker(&mut state, "held", 64, 10 << 30);
     overcommit(&mut state, "free", proto::overcommit::Most::Disabled(true));
@@ -491,7 +495,7 @@ fn a_worker_that_has_not_said_a_ratio_counts_as_two() {
 
 #[test]
 fn a_start_goes_to_the_worker_that_still_has_a_disk_of_the_machine_open() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     worker(&mut state, "roomy", 64, 100 << 30);
     worker(&mut state, "near", 64, 10 << 30);
     disk(&mut state, "d0");
@@ -538,7 +542,7 @@ fn a_start_goes_to_the_worker_that_still_has_a_disk_of_the_machine_open() {
 
 #[test]
 fn a_member_keeps_its_memory_put_away_and_the_room_for_more() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     worker(&mut state, "w", 64, 10 << 30);
     done::<proto::Member>(apply(
         &mut state,

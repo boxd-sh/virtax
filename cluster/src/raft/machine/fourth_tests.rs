@@ -11,7 +11,7 @@ use openraft::type_config::alias::CommittedLeaderIdOf;
 use openraft::vote::RaftLeaderId;
 
 use super::*;
-use crate::apply::apply;
+use crate::apply::apply_to as apply;
 use crate::proto::{self, change::Change as Kind};
 use crate::raft::Proposal;
 

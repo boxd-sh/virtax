@@ -1,5 +1,9 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
 use prost::Message;
 
 fn change(change: Change) -> proto::Change {
@@ -15,7 +19,7 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
+fn report(state: &mut State, reported: Reported) -> Outcome {
     apply(
         state,
         change(Change::Reported(proto::Reported {
@@ -25,7 +29,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -36,8 +40,8 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
+fn cluster() -> State {
+    let mut state = State::default();
     done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
@@ -88,7 +92,7 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
+fn disk(state: &mut State, id: &str) {
     done::<model::Disk>(apply(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
@@ -110,7 +114,7 @@ fn disk(state: &mut proto::State, id: &str) {
     ));
 }
 
-fn capture(state: &mut proto::State, machine: &str, point: &str) {
+fn capture(state: &mut State, machine: &str, point: &str) {
     let disks = blocks(state.machines[0].shape.as_ref())
         .map(|block| proto::CapturedDisk {
             name: block.name.clone(),
@@ -129,7 +133,7 @@ fn capture(state: &mut proto::State, machine: &str, point: &str) {
     ));
 }
 
-fn taken(state: &mut proto::State, point: &str, kept: bool) {
+fn taken(state: &mut State, point: &str, kept: bool) {
     done::<proto::Noted>(report(
         state,
         Reported::Taken(proto::TakenHere {
@@ -158,7 +162,7 @@ fn taken(state: &mut proto::State, point: &str, kept: bool) {
     }
 }
 
-fn stop(state: &mut proto::State, machine: &str) {
+fn stop(state: &mut State, machine: &str) {
     done::<proto::Wanted>(apply(
         state,
         change(Change::StopMachine(proto::StopMachine {
@@ -170,11 +174,11 @@ fn stop(state: &mut proto::State, machine: &str) {
     transition(state, machine, Phase::Stopped);
 }
 
-fn point<'a>(state: &'a proto::State, id: &str) -> &'a model::Point {
+fn point<'a>(state: &'a State, id: &str) -> &'a model::Point {
     state.points.iter().find(|point| point.id == id).unwrap()
 }
 
-fn running() -> proto::State {
+fn running() -> State {
     let mut state = cluster();
     disk(&mut state, "d1");
     done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));

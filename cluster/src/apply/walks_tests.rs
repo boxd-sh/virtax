@@ -4,8 +4,12 @@
 
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 /// Settles drains as the build before did.
-fn settle_drains_before(state: &mut proto::State) {
+fn settle_drains_before(state: &mut State) {
     let busy: HashSet<String> = state
         .machines
         .iter()
@@ -22,7 +26,7 @@ fn settle_drains_before(state: &mut proto::State) {
 
 /// Picks a free address of a network's range as the build before did.
 fn free_in_range_before(
-    state: &proto::State,
+    state: &State,
     range: &str,
     claimed: &HashSet<String>,
     kept: &[String],
@@ -52,7 +56,7 @@ fn free_in_range_before(
 
 /// Picks a free address of a block as the build before did.
 fn free_address_before(
-    state: &proto::State,
+    state: &State,
     block: &str,
     claimed: &HashSet<String>,
     kept: &[String],
@@ -147,8 +151,8 @@ fn member(name: &str, membership: proto::Membership) -> proto::Member {
 
 /// A random state: networks with ranges or none, machines on workers or none
 /// with nets in and out of those blocks, members serving, draining or drained.
-fn state(dice: &mut Dice) -> proto::State {
-    let mut state = proto::State::default();
+fn state(dice: &mut Dice) -> State {
+    let mut state = State::default();
     for (n, range) in ["10.0.1.0/28", "10.0.2.0/29", "10.0.3.0/30"]
         .iter()
         .enumerate()
@@ -255,7 +259,7 @@ fn a_free_address_is_the_one_picked_before_over_random_states() {
     );
 }
 
-fn applied(state: &mut proto::State, change: Change) -> Outcome {
+fn applied(state: &mut State, change: Change) -> Outcome {
     apply(
         state,
         proto::Change {
@@ -264,7 +268,7 @@ fn applied(state: &mut proto::State, change: Change) -> Outcome {
     )
 }
 
-fn reported(state: &mut proto::State, reported: Reported) -> Outcome {
+fn reported(state: &mut State, reported: Reported) -> Outcome {
     applied(
         state,
         Change::Reported(proto::Reported {
@@ -276,7 +280,7 @@ fn reported(state: &mut proto::State, reported: Reported) -> Outcome {
 
 /// Makes machine `n` with a disk of its own and a net on `network`; what the
 /// cluster answers, a refusal for an exhausted range among them.
-fn made(state: &mut proto::State, n: u64, network: &str) -> Outcome {
+fn made(state: &mut State, n: u64, network: &str) -> Outcome {
     let disk = format!("d{n}");
     applied(
         state,
@@ -328,7 +332,7 @@ fn made(state: &mut proto::State, n: u64, network: &str) -> Outcome {
 
 /// After every change of the run, drains settle and free addresses are picked
 /// as the build before did.
-fn as_before(state: &proto::State, dice: &mut Dice, case: &str) {
+fn as_before(state: &State, dice: &mut Dice, case: &str) {
     let mut before = state.clone();
     let mut now = state.clone();
     settle_drains_before(&mut before);
@@ -352,7 +356,7 @@ fn as_before(state: &proto::State, dice: &mut Dice, case: &str) {
 fn over_a_random_run_of_changes_drains_and_free_addresses_are_as_before_after_every_change() {
     for seed in 1..=2 {
         let mut dice = Dice(seed);
-        let mut state = proto::State::default();
+        let mut state = State::default();
         for name in ["w1", "w2"] {
             applied(
                 &mut state,

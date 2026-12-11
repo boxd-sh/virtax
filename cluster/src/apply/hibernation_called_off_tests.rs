@@ -1,5 +1,9 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
 use prost::Message;
 use proto::stored_layer_name::Name;
 
@@ -16,7 +20,7 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
+fn report(state: &mut State, reported: Reported) -> Outcome {
     apply(
         state,
         change(Change::Reported(proto::Reported {
@@ -26,7 +30,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -39,7 +43,7 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
 
 /// The worker lets the machine's disk go after its hibernation, as it does
 /// once it dropped the volume.
-fn lets_go(state: &mut proto::State, disk: &str) {
+fn lets_go(state: &mut State, disk: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Dropped(proto::reported::Dropped {
@@ -49,8 +53,8 @@ fn lets_go(state: &mut proto::State, disk: &str) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
+fn cluster() -> State {
+    let mut state = State::default();
     done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
@@ -101,7 +105,7 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
+fn disk(state: &mut State, id: &str) {
     done::<model::Disk>(apply(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
@@ -123,7 +127,7 @@ fn disk(state: &mut proto::State, id: &str) {
     ));
 }
 
-fn grant(state: &mut proto::State, at: u64, name: proto::stored_layer_name::Name) {
+fn grant(state: &mut State, at: u64, name: proto::stored_layer_name::Name) {
     done::<proto::Noted>(report(
         state,
         Reported::Granted(proto::reported::Granted {
@@ -139,7 +143,7 @@ fn grant(state: &mut proto::State, at: u64, name: proto::stored_layer_name::Name
     ));
 }
 
-fn taken(state: &mut proto::State, point: &str, machine: &str, memory: &str) {
+fn taken(state: &mut State, point: &str, machine: &str, memory: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Taken(proto::TakenHere {
@@ -157,7 +161,7 @@ fn taken(state: &mut proto::State, point: &str, machine: &str, memory: &str) {
     ));
 }
 
-fn hibernate(state: &mut proto::State, machine: &str) {
+fn hibernate(state: &mut State, machine: &str) {
     done::<proto::Wanted>(apply(
         state,
         change(Change::HibernateMachine(proto::HibernateMachine {
@@ -166,7 +170,7 @@ fn hibernate(state: &mut proto::State, machine: &str) {
     ));
 }
 
-fn segment_of(state: &proto::State, at: u64) -> Option<&proto::segment::Use> {
+fn segment_of(state: &State, at: u64) -> Option<&proto::segment::Use> {
     state
         .segments
         .iter()
@@ -174,7 +178,7 @@ fn segment_of(state: &proto::State, at: u64) -> Option<&proto::segment::Use> {
         .and_then(|segment| segment.r#use.as_ref())
 }
 
-fn stayed(state: &mut proto::State, machine: &str, point: &str, why: &str) {
+fn stayed(state: &mut State, machine: &str, point: &str, why: &str) {
     done::<proto::Placed>(report(
         state,
         Reported::Stayed(proto::reported::Stayed {
@@ -517,7 +521,7 @@ fn a_late_report_of_a_call_off_never_undoes_the_hibernation_asked_for_after_it()
     assert_eq!(machine.from.as_deref(), Some("m1.hibernate.2"));
 }
 
-fn hibernated(state: &mut proto::State, point: &str, layer: &str, at: u64) {
+fn hibernated(state: &mut State, point: &str, layer: &str, at: u64) {
     hibernate(state, "m1");
     taken(state, point, "m1", layer);
     grant(state, at, Name::State(String::from(point)));
@@ -526,7 +530,7 @@ fn hibernated(state: &mut proto::State, point: &str, layer: &str, at: u64) {
     lets_go(state, "d1");
 }
 
-fn wake(state: &mut proto::State) {
+fn wake(state: &mut State) {
     done::<proto::Wanted>(apply(
         state,
         change(Change::WakeMachine(proto::WakeMachine {

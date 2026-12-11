@@ -1,4 +1,8 @@
 use super::*;
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
 use prost::Message;
 
 fn change(change: Change) -> proto::Change {
@@ -14,7 +18,7 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
+fn report(state: &mut State, reported: Reported) -> Outcome {
     apply(
         state,
         change(Change::Reported(proto::Reported {
@@ -24,7 +28,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -35,8 +39,8 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
+fn cluster() -> State {
+    let mut state = State::default();
     done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
@@ -87,7 +91,7 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
+fn disk(state: &mut State, id: &str) {
     done::<model::Disk>(apply(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
@@ -109,7 +113,7 @@ fn disk(state: &mut proto::State, id: &str) {
     ));
 }
 
-fn capture(state: &mut proto::State, point: &str) -> model::Point {
+fn capture(state: &mut State, point: &str) -> model::Point {
     done(apply(
         state,
         change(Change::CaptureMachine(proto::CaptureMachine {
@@ -158,7 +162,7 @@ fn ran() -> model::Inside {
     }
 }
 
-fn remove(state: &mut proto::State, machine: &str) {
+fn remove(state: &mut State, machine: &str) {
     done::<proto::Wanted>(apply(
         state,
         change(Change::StopMachine(proto::StopMachine {
@@ -176,7 +180,7 @@ fn remove(state: &mut proto::State, machine: &str) {
     ));
 }
 
-fn template() -> proto::State {
+fn template() -> State {
     let mut state = cluster();
     disk(&mut state, "d1");
     done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));

@@ -1,5 +1,9 @@
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -23,7 +27,7 @@ fn frozen(by: &str, incarnation: u64, sequence: u64, volume: &str, live: &str) -
     }))
 }
 
-fn chain(state: &proto::State, volume: &str) -> Vec<(String, bool)> {
+fn chain(state: &State, volume: &str) -> Vec<(String, bool)> {
     state.volumes[volume_at(state, volume).unwrap()]
         .chain
         .iter()
@@ -33,8 +37,8 @@ fn chain(state: &proto::State, volume: &str) -> Vec<(String, bool)> {
 
 /// Workers w0 and w1, machine m1 running on w0 with its disk d1 open there,
 /// and disk d2 that no worker has.
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
+fn cluster() -> State {
+    let mut state = State::default();
     for (name, at) in [("w0", "10.0.0.1"), ("w1", "10.0.0.2")] {
         done(apply(
             &mut state,

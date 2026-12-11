@@ -1,5 +1,9 @@
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -21,8 +25,8 @@ fn refused(outcome: Outcome) -> String {
 }
 
 /// Two workers alive, and machine m1 with a net, running on w1.
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
+fn cluster() -> State {
+    let mut state = State::default();
     for (name, at) in [("w1", "10.0.0.1"), ("w2", "10.0.0.2")] {
         done(apply(
             &mut state,
@@ -109,7 +113,7 @@ fn cluster() -> proto::State {
     state
 }
 
-fn host(state: &mut proto::State, id: &str, machine: &str, wakes: Option<bool>) -> proto::Host {
+fn host(state: &mut State, id: &str, machine: &str, wakes: Option<bool>) -> proto::Host {
     let mut create = proto::CreateHost {
         id: String::from(id),
         hostname: format!("{id}.example.com"),
@@ -127,7 +131,7 @@ fn host(state: &mut proto::State, id: &str, machine: &str, wakes: Option<bool>) 
 }
 
 /// m1 hibernated: its phase and what is wanted of it, and no worker.
-fn hibernated(mut state: proto::State) -> proto::State {
+fn hibernated(mut state: State) -> State {
     let machine = &mut state.machines[0];
     machine.set_phase(Phase::Hibernated);
     machine.set_wanted(Phase::Hibernated);

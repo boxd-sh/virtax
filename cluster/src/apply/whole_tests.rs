@@ -6,6 +6,15 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 
 use super::*;
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
+fn ruled(rules: u32, mut state: State) -> State {
+    state.rules = rules;
+    state
+}
 use proto::segment::Use;
 
 const LAYER: &str = "l0";
@@ -44,8 +53,8 @@ fn free() -> Option<Use> {
 
 /// Disk d1 whose frozen layer l0 has the places `segments`, and its live
 /// layer l1, open on `open`.
-fn with(open: &str, segments: Vec<proto::Segment>) -> proto::State {
-    proto::State {
+fn with(open: &str, segments: Vec<proto::Segment>) -> State {
+    State::from(proto::State {
         volumes: vec![proto::Volume {
             name: String::from("d1"),
             size: 1 << 30,
@@ -60,7 +69,7 @@ fn with(open: &str, segments: Vec<proto::Segment>) -> proto::State {
         }],
         segments,
         ..Default::default()
-    }
+    })
 }
 
 fn whole(by: &str, of: Option<&[u64]>) -> proto::Change {
@@ -81,7 +90,7 @@ fn whole(by: &str, of: Option<&[u64]>) -> proto::Change {
     }))
 }
 
-fn uses(state: &proto::State) -> Vec<(u64, Option<Use>)> {
+fn uses(state: &State) -> Vec<(u64, Option<Use>)> {
     let mut uses: Vec<_> = state
         .segments
         .iter()
@@ -91,7 +100,7 @@ fn uses(state: &proto::State) -> Vec<(u64, Option<Use>)> {
     uses
 }
 
-fn is_whole(state: &proto::State) -> bool {
+fn is_whole(state: &State) -> bool {
     state
         .layers
         .iter()
@@ -100,19 +109,13 @@ fn is_whole(state: &proto::State) -> bool {
 
 /// Applies `report` at the third rules and at the fourth, both done and the
 /// layer whole by both, and answers the two states.
-fn third_and_fourth(state: &proto::State, report: &proto::Change) -> (proto::State, proto::State) {
-    let mut third = proto::State {
-        rules: 3,
-        ..state.clone()
-    };
+fn third_and_fourth(state: &State, report: &proto::Change) -> (State, State) {
+    let mut third = ruled(3, state.clone());
     assert!(matches!(
         apply(&mut third, report.clone()),
         Outcome::Done(_)
     ));
-    let mut fourth = proto::State {
-        rules: 4,
-        ..state.clone()
-    };
+    let mut fourth = ruled(4, state.clone());
     let outcome = apply(&mut fourth, report.clone());
     assert!(
         matches!(outcome, Outcome::Done(_)),
@@ -128,10 +131,7 @@ fn under_the_third_rules_the_places_change_nothing() {
         "w1",
         vec![place(1, held("w1", LAYER)), place(2, held("w1", LAYER))],
     );
-    let mut named = proto::State {
-        rules: 3,
-        ..state.clone()
-    };
+    let mut named = ruled(3, state.clone());
     let mut plain = named.clone();
     apply(&mut named, whole("w1", Some(&[1])));
     apply(&mut plain, whole("w1", None));
@@ -236,13 +236,7 @@ fn a_named_place_of_another_layer_stays_that_layers_and_the_report_frees_nothing
         left: None,
     });
     let (third, fourth) = third_and_fourth(&state, &whole("w1", Some(&[1, 2, 3])));
-    assert!(
-        third
-            == proto::State {
-                rules: 3,
-                ..fourth.clone()
-            }
-    );
+    assert!(third == ruled(3, fourth.clone()));
     assert_eq!(
         uses(&fourth),
         [
@@ -266,7 +260,7 @@ fn no_places_named_or_none_said_or_no_reporter_seal_as_before() {
         whole("", Some(&[1])),
     ] {
         let (third, fourth) = third_and_fourth(&state, &report);
-        assert!(third == proto::State { rules: 3, ..fourth });
+        assert!(third == ruled(3, fourth));
     }
 }
 
@@ -276,7 +270,7 @@ fn a_whole_told_twice_frees_only_what_was_granted_since_and_unnamed() {
         "w1",
         vec![place(1, held("w1", LAYER)), place(2, held("w1", LAYER))],
     );
-    let mut fourth = proto::State { rules: 4, ..state };
+    let mut fourth = ruled(4, state);
     apply(&mut fourth, whole("w1", Some(&[1, 2])));
     fourth.segments.push(place(3, held("w1", LAYER)));
     let again = change(Change::Reported(proto::Reported {
@@ -296,7 +290,7 @@ fn a_whole_told_twice_frees_only_what_was_granted_since_and_unnamed() {
 
 #[test]
 fn a_live_layer_written_by_two_workers_in_turn_is_sealed_whole_when_the_second_names_every_place() {
-    let mut state = proto::State {
+    let mut state = State::from(proto::State {
         rules: 4,
         volumes: vec![proto::Volume {
             name: String::from("d1"),
@@ -312,7 +306,7 @@ fn a_live_layer_written_by_two_workers_in_turn_is_sealed_whole_when_the_second_n
         }],
         segments: vec![place(1, held("w1", LAYER)), place(2, held("w1", LAYER))],
         ..Default::default()
-    };
+    });
     state.volumes[0].open = Some(String::from("w2"));
     state.volumes[0].held = Some(String::from("w2"));
     for segment in &mut state.segments {
@@ -330,7 +324,7 @@ fn a_live_layer_written_by_two_workers_in_turn_is_sealed_whole_when_the_second_n
     );
 }
 
-fn done_whole(state: &mut proto::State, by: &str, live: &str) {
+fn done_whole(state: &mut State, by: &str, live: &str) {
     let frozen = change(Change::Reported(proto::Reported {
         reported: Some(Reported::Frozen(proto::reported::Frozen {
             frozen: String::from("d1"),
@@ -347,7 +341,7 @@ fn done_whole(state: &mut proto::State, by: &str, live: &str) {
 #[test]
 fn a_memory_layer_told_whole_with_its_places_frees_the_reporters_unwritten_ones() {
     let layer = memory_layer("m1.0");
-    let mut state = proto::State {
+    let mut state = State::from(proto::State {
         rules: 4,
         layers: vec![proto::StoredLayer {
             layer: Some(layer.clone()),
@@ -379,7 +373,7 @@ fn a_memory_layer_told_whole_with_its_places_frees_the_reporters_unwritten_ones(
             },
         ],
         ..Default::default()
-    };
+    });
     let report = change(Change::Reported(proto::Reported {
         reported: Some(Reported::Whole(layer.clone())),
         by: String::from("w1"),
@@ -447,8 +441,8 @@ fn sealed_state() -> Option<Use> {
 }
 
 /// Point p1 whose state has the places `segments`.
-fn point_with(segments: Vec<proto::Segment>) -> proto::State {
-    proto::State {
+fn point_with(segments: Vec<proto::Segment>) -> State {
+    State::from(proto::State {
         points: vec![model::Point {
             id: String::from("p1"),
             ..Default::default()
@@ -463,22 +457,16 @@ fn point_with(segments: Vec<proto::Segment>) -> proto::State {
         }],
         segments,
         ..Default::default()
-    }
+    })
 }
 
-fn kept_both(state: &proto::State, report: &proto::Change) -> (proto::State, proto::State) {
-    let mut third = proto::State {
-        rules: 3,
-        ..state.clone()
-    };
+fn kept_both(state: &State, report: &proto::Change) -> (State, State) {
+    let mut third = ruled(3, state.clone());
     assert!(matches!(
         apply(&mut third, report.clone()),
         Outcome::Done(_)
     ));
-    let mut fourth = proto::State {
-        rules: 4,
-        ..state.clone()
-    };
+    let mut fourth = ruled(4, state.clone());
     let outcome = apply(&mut fourth, report.clone());
     assert!(
         matches!(outcome, Outcome::Done(_)),
@@ -496,11 +484,7 @@ fn a_points_kept_state_names_its_places_as_a_whole_layer_does() {
     let agree = point_with(vec![of_state("w1", held(), 1), of_state("w1", held(), 2)]);
     let (third, fourth) = kept_both(&agree, &kept_state(Some(&[1, 2])));
     assert!(
-        third
-            == proto::State {
-                rules: 3,
-                ..fourth.clone()
-            },
+        third == ruled(3, fourth.clone()),
         "agreeing places: the same as before"
     );
     assert_eq!(uses(&fourth), [(1, sealed_state()), (2, sealed_state())]);
@@ -547,13 +531,7 @@ fn a_points_kept_state_names_its_places_as_a_whole_layer_does() {
         of_state("w1", held(), 3),
     ]);
     let (third, fourth) = kept_both(&others, &kept_state(Some(&[1, 2])));
-    assert!(
-        third
-            == proto::State {
-                rules: 3,
-                ..fourth.clone()
-            }
-    );
+    assert!(third == ruled(3, fourth.clone()));
     assert_eq!(
         uses(&fourth),
         [
@@ -566,7 +544,7 @@ fn a_points_kept_state_names_its_places_as_a_whole_layer_does() {
 
     let (third, fourth) = kept_both(&unwritten, &kept_state(None));
     assert!(
-        third == proto::State { rules: 3, ..fourth },
+        third == ruled(3, fourth),
         "none named, as after a restart: sealed as before"
     );
 }
@@ -578,7 +556,7 @@ fn a_points_kept_state_names_its_places_as_a_whole_layer_does() {
 fn a_whole_naming_hundreds_of_places_among_thousands_of_segments_seals_as_a_small_one_does() {
     const SEGMENTS: u64 = 6000;
     const WRITTEN: u64 = 400;
-    let segments = |state: &mut proto::State| {
+    let segments = |state: &mut State| {
         state.segments = (0..SEGMENTS)
             .map(|at| match at {
                 at if at < WRITTEN => place(at, held("w1", LAYER)),
