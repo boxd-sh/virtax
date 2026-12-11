@@ -261,9 +261,18 @@ impl State {
     /// answers it wrote takes the holding's place, with what it fed and its
     /// note in what is touched, as [`State::put`] notes a table's: a `write`
     /// that answers `None`, or panics, leaves the state as it was, whatever
-    /// it did to its copy. Nothing checks that `write` wrote at `key`: a
-    /// row written elsewhere would be fed and noted under `key`, so a
-    /// holding's writes give `write` the key they write at.
+    /// it did to its copy. A write that wrote elsewhere than at `key`
+    /// panics before the state changes, so nothing is fed or noted under a
+    /// key not written, as far as these checks reach. In every build: the
+    /// row it answers it replaced is the row the holding had under `key`,
+    /// and its copy holds `row` there. Only in a build with debug
+    /// assertions, so in every test: its copy holds what the holding held
+    /// under every other key, at the same places
+    /// ([`Holding::alike_but_at`]), and the place it answers is where `row`
+    /// stands in its copy, or where the row taken out stood
+    /// ([`Holding::place`]). A release build lets through a write that also
+    /// changes another key's row, or answers another place, and notes it
+    /// under `key` alone.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "the pool's places are its first holding")
@@ -278,11 +287,20 @@ impl State {
         let derived = self.fed::<K>(held.held(&key), row.as_ref());
         let mut holding = held.clone();
         let (at, before) = write(&mut holding, row.clone())?;
-        #[cfg(debug_assertions)]
         assert!(
-            before.as_ref() == K::holding(&self.tables).held(&key),
-            "a write replaces the row its holding had under its key, which it fed"
+            before.as_ref() == held.held(&key) && holding.held(&key) == row.as_ref(),
+            "a write replaces the row its holding had under its key with the row it was given there"
         );
+        if cfg!(debug_assertions) {
+            let place = match &row {
+                Some(_) => holding.place(&key),
+                None => held.place(&key),
+            };
+            assert!(
+                place == Some(at) && holding.alike_but_at(held, &key),
+                "a write changes its holding at its key alone and answers the place of its row"
+            );
+        }
         *K::holding_mut(&mut self.tables) = holding;
         self.derived = derived;
         self.touched.wrote::<K>(
@@ -310,6 +328,10 @@ impl State {
     }
 }
 
+/// Made from a rest, for tests and tools only (the crate's `from-rest`
+/// feature, which only their dev-dependencies turn on): a program takes a
+/// state in by [`State::decode`] alone.
+#[cfg(any(test, feature = "from-rest"))]
 impl State {
     /// The state `rest` with the pool's places `segments`, in their order:
     /// what `rest` lists of them itself is replaced.
@@ -324,7 +346,13 @@ impl State {
 }
 
 /// An agreed state given without its kinds held as tables (its Rust type
-/// has no field for them): those tables are empty.
+/// has no field for them): those tables are empty. For tests and tools
+/// only (the crate's `from-rest` feature): a program takes a state in by
+/// [`State::decode`], so it never makes one from another's rest. In a
+/// test of another crate, turn `from-rest` on through that crate's
+/// dev-dependency on this one (`features = ["from-rest"]`), as control,
+/// the worker, ingress and the command line do.
+#[cfg(any(test, feature = "from-rest"))]
 impl From<proto::State> for State {
     fn from(agreed: proto::State) -> Self {
         let mut touched = Touched::default();
@@ -371,11 +399,11 @@ impl DerefMut for State {
 /// Reached by the state's own tests alone.
 #[cfg(test)]
 impl State {
-    pub(super) fn test_tables(&self) -> &Tables {
+    pub(super) fn test_tables(&self, _: &super::tests::Only) -> &Tables {
         &self.tables
     }
 
-    pub(super) fn test_derived_mut(&mut self) -> &mut Derived {
+    pub(super) fn test_derived_mut(&mut self, _: &super::tests::Only) -> &mut Derived {
         &mut self.derived
     }
 }

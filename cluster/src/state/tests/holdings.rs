@@ -96,6 +96,21 @@ impl Holding for Positions<Numbered> {
         self.rows.get(usize::try_from(*key).ok()?)
     }
 
+    fn place(&self, key: &u64) -> Option<u64> {
+        self.held(key).map(|_| *key)
+    }
+
+    fn alike_but_at(&self, other: &Self, key: &u64) -> bool {
+        let but = |rows: &[proto::Segment]| {
+            rows.iter()
+                .enumerate()
+                .filter(|(at, _)| u64::try_from(*at).ok() != Some(*key))
+                .map(|(_, row)| row.clone())
+                .collect::<Vec<_>>()
+        };
+        but(&self.rows) == but(&other.rows)
+    }
+
     fn put_again(_: &mut State, _: &[usize]) -> bool {
         false
     }
@@ -111,7 +126,7 @@ fn place(at: u64, on: &str) -> proto::Segment {
 
 /// A row put on at the end, through the state's write.
 fn append(state: &mut State, on: &str) {
-    let at = Numbered::holding(state.test_tables()).len() as u64;
+    let at = Numbered::holding(state.test_tables(&super::ONLY)).len() as u64;
     state.write::<Numbered>(at, Some(place(at, on)), |holding, row| {
         holding.rows.push(row?);
         Some((at, None))
@@ -162,7 +177,7 @@ fn a_list_keyed_by_place_joins_the_state_and_feeds_from_its_own_writes() {
         append(&mut state, on);
         assert_eq!(
             *state.derived(),
-            state.test_tables().derived(),
+            state.test_tables(&super::ONLY).derived(),
             "fed as built again"
         );
     }
@@ -174,7 +189,7 @@ fn a_list_keyed_by_place_joins_the_state_and_feeds_from_its_own_writes() {
     assert_eq!(set(&mut state, 1, "z"), Some(place(1, "y")));
     assert_eq!(
         *state.derived(),
-        state.test_tables().derived(),
+        state.test_tables(&super::ONLY).derived(),
         "fed as built again"
     );
     assert_eq!(
@@ -201,7 +216,7 @@ fn a_list_keyed_by_place_joins_the_state_and_feeds_from_its_own_writes() {
         "a test kind has no field of the state"
     );
     let before = state.clone();
-    state.test_derived_mut().directories = Counted::default();
+    state.test_derived_mut(&super::ONLY).directories = Counted::default();
     let emptied = state.derived().clone();
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         set(&mut state, 0, "v");
@@ -211,7 +226,8 @@ fn a_list_keyed_by_place_joins_the_state_and_feeds_from_its_own_writes() {
         "feeding takes from a value it never added"
     );
     assert!(
-        Numbered::holding(state.test_tables()) == Numbered::holding(before.test_tables()),
+        Numbered::holding(state.test_tables(&super::ONLY))
+            == Numbered::holding(before.test_tables(&super::ONLY)),
         "the rows"
     );
     assert_eq!(*state.derived(), emptied, "what is derived");
@@ -230,7 +246,8 @@ fn a_write_that_says_it_wrote_nothing_or_panics_changes_nothing() {
     let derived = state.derived().clone();
     let unchanged = |state: &mut State, what: &str| {
         assert!(
-            Numbered::holding(state.test_tables()) == Numbered::holding(before.test_tables()),
+            Numbered::holding(state.test_tables(&super::ONLY))
+                == Numbered::holding(before.test_tables(&super::ONLY)),
             "{what}: the rows"
         );
         assert_eq!(*state.derived(), derived, "{what}: what is derived");
@@ -290,5 +307,162 @@ fn the_test_kinds_are_no_part_of_a_state_s_equality_its_differences_or_its_takin
         taken_in.take_touched().kinds().collect::<Vec<_>>(),
         crate::state::Tables::FIELDS,
         "taking a state in marks the kinds of the list whole, no test kind"
+    );
+}
+
+#[test]
+fn a_write_that_wrote_elsewhere_than_at_its_key_changes_nothing_whatever_it_answers() {
+    let mut state = State::from(proto::State::default());
+    append(&mut state, "x");
+    let _ = state.take_touched();
+    let before = state.clone();
+    let derived = state.derived().clone();
+    for answers_what_it_replaced in [true, false] {
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state.write::<Numbered>(5, Some(place(5, "w")), |holding, row| {
+                let replaced = std::mem::replace(&mut holding.rows[0], row?);
+                Some((0, answers_what_it_replaced.then_some(replaced)))
+            });
+        }));
+        assert!(
+            panicked.is_err(),
+            "a write at place 0 for key 5, answering what it replaced: {answers_what_it_replaced}"
+        );
+        assert!(
+            Numbered::holding(state.test_tables(&super::ONLY))
+                == Numbered::holding(before.test_tables(&super::ONLY)),
+            "the rows"
+        );
+        assert_eq!(*state.derived(), derived, "what is derived");
+        assert!(state.take_touched().is_empty(), "nothing touched");
+    }
+}
+
+/// A write through `write` on a state holding the places "x" and "y":
+/// whether it panicked, and whether the state, what is derived and what is
+/// touched are as they were.
+fn refused(
+    key: u64,
+    write: impl FnOnce(
+        &mut Positions<Numbered>,
+        Option<proto::Segment>,
+    ) -> Option<(u64, Option<proto::Segment>)>,
+) -> (bool, bool) {
+    let mut state = State::from(proto::State::default());
+    append(&mut state, "x");
+    append(&mut state, "y");
+    let _ = state.take_touched();
+    let before = state.clone();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.write::<Numbered>(key, Some(place(key, "z")), write);
+    }))
+    .is_err();
+    let unchanged = Numbered::holding(state.test_tables(&super::ONLY))
+        == Numbered::holding(before.test_tables(&super::ONLY))
+        && state.derived() == before.derived()
+        && state.take_touched().is_empty();
+    (panicked, unchanged)
+}
+
+#[test]
+fn a_write_at_its_key_that_also_writes_another_place_is_refused_in_a_build_with_debug_assertions() {
+    let found = refused(2, |holding, row| {
+        holding.rows.push(row?);
+        holding.rows[0].on = String::from("elsewhere");
+        Some((2, None))
+    });
+    assert_eq!(
+        found,
+        (cfg!(debug_assertions), cfg!(debug_assertions)),
+        "(panicked, left as it was)"
+    );
+}
+
+#[test]
+fn a_write_at_its_key_that_answers_another_place_is_refused_in_a_build_with_debug_assertions() {
+    let found = refused(2, |holding, row| {
+        holding.rows.push(row?);
+        Some((99, None))
+    });
+    assert_eq!(
+        found,
+        (cfg!(debug_assertions), cfg!(debug_assertions)),
+        "(panicked, left as it was)"
+    );
+    assert_eq!(
+        refused(2, |holding, row| {
+            holding.rows.push(row?);
+            Some((2, None))
+        }),
+        (false, false),
+        "the same write answering its place is made"
+    );
+}
+
+#[test]
+fn a_write_that_leaves_another_row_at_its_key_than_the_one_given_is_refused_in_every_build() {
+    let found = refused(0, |holding, _| {
+        let before = std::mem::replace(&mut holding.rows[0], place(0, "other"));
+        Some((0, Some(before)))
+    });
+    assert_eq!(found, (true, true), "(panicked, left as it was)");
+}
+
+#[test]
+fn a_table_is_alike_but_at_a_key_only_with_the_same_rows_at_the_same_places_elsewhere() {
+    let mut table = crate::state::Table::<Clashing>::default();
+    for n in 0..5 {
+        assert!(
+            table
+                .put(account(&format!("i{n}"), &format!("d{n}"), 1))
+                .is_ok()
+        );
+    }
+    let key = String::from("i2");
+    let mut written = table.clone();
+    assert!(written.put(account("i2", "d-new", 1)).is_ok());
+    assert!(written.alike_but_at(&table, &key), "the key's row alone");
+    assert!(
+        !written.alike_but_at(&table, &String::from("i3")),
+        "another key's row changed"
+    );
+    let mut moved = written.clone();
+    let _ = moved.delete(&String::from("i0"));
+    assert!(moved.put(account("i0", "d0", 1)).is_ok());
+    assert!(
+        !moved.alike_but_at(&table, &key),
+        "a row of another key taken out and put back stands at another place"
+    );
+    let mut grown = table.clone();
+    assert!(grown.put(account("i9", "d9", 1)).is_ok());
+    assert!(grown.alike_but_at(&table, &String::from("i9")));
+    assert!(
+        !grown.alike_but_at(&table, &key),
+        "a row added at another key"
+    );
+}
+
+#[test]
+fn a_write_through_a_table_allocates_a_bounded_number_of_nodes_whatever_its_size() {
+    let mut allocated = Vec::new();
+    for rows in [10u32, 10_000] {
+        let mut state = State::from(proto::State::default());
+        for n in 0..rows {
+            assert!(
+                state
+                    .put::<Clashing>(account(&format!("i{n}"), &format!("d{n}"), 1))
+                    .is_ok()
+            );
+        }
+        let row = account("new", "d-new", 1);
+        allocated.push(super::allocations::counted(|| {
+            state.write::<Clashing>(String::from("new"), Some(row.clone()), |table, row| {
+                table.put(row?).ok()
+            });
+        }));
+    }
+    assert!(
+        allocated[1] <= allocated[0] * 3 && allocated[1] < 300,
+        "allocations at 10 and 10,000 rows: {allocated:?}"
     );
 }

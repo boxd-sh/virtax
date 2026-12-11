@@ -16,6 +16,9 @@ worker/try/leftover-layers-test
 (cd console/spa && bun install --frozen-lockfile && bun run check)
 (cd sdk/typescript && bun install --frozen-lockfile && bun run check && bun test --timeout 120000 && bun run build && node test/node.mjs)
 
+# The plain build comes before any build of all targets: it is the one that
+# builds the programs without virtax-cluster's from-rest feature, which only
+# dev-dependencies turn on, and so proves no program makes a state from a rest.
 cargo build --workspace
 cargo clippy --workspace --all-targets
 cargo clippy --package virtax-cluster --features counted --all-targets

@@ -872,6 +872,46 @@ impl<K: Kind> Table<K> {
         self.rows.get(key).map(|(_, row)| &**row)
     }
 
+    /// The number of the place in blob order of `key`'s row, uncounted.
+    pub(super) fn place(&self, key: &K::Key) -> Option<u64> {
+        self.rows.get(key).map(|(number, _)| *number)
+    }
+
+    /// Whether `self` holds `other`'s rows under every key but `key`, at
+    /// the same places, both walked side by side and a row that is the very
+    /// row in both passed over unread; uncounted.
+    pub(super) fn alike_but_at(&self, other: &Self, key: &K::Key) -> bool {
+        let numbers = [self.place(key), other.place(key)];
+        let same = |one: &Arc<K::Row>, two: &Arc<K::Row>| Arc::ptr_eq(one, two) || one == two;
+        alike(self.keyed_but(key), other.keyed_but(key), |one, two| {
+            one.0 == two.0 && one.1 == two.1 && same(one.2, two.2)
+        }) && alike(
+            self.ordered_but(numbers),
+            other.ordered_but(numbers),
+            |one, two| one.0 == two.0 && same(one.1, two.1),
+        )
+    }
+
+    fn keyed_but<'t>(
+        &'t self,
+        key: &'t K::Key,
+    ) -> impl Iterator<Item = (&'t K::Key, u64, &'t Arc<K::Row>)> + 't {
+        self.rows
+            .iter()
+            .filter(move |(held, _)| *held != key)
+            .map(|(held, (number, row))| (held, *number, row))
+    }
+
+    fn ordered_but(
+        &self,
+        numbers: [Option<u64>; 2],
+    ) -> impl Iterator<Item = (u64, &Arc<K::Row>)> + '_ {
+        self.order
+            .iter()
+            .filter(move |(number, _)| !numbers.contains(&Some(**number)))
+            .map(|(number, row)| (*number, row))
+    }
+
     /// Takes the row of `key` out, with its place in blob order, and answers
     /// both.
     pub(crate) fn delete(&mut self, key: &K::Key) -> Option<(u64, K::Row)> {
@@ -909,5 +949,20 @@ impl<K: Kind> Table<K> {
     #[cfg(test)]
     pub(crate) fn placed(&self) -> impl Iterator<Item = (u64, &K::Row)> {
         self.order.iter().map(|(number, row)| (*number, &**row))
+    }
+}
+
+/// Whether two walks give items alike, one by one, and end together.
+fn alike<T>(
+    mut one: impl Iterator<Item = T>,
+    mut two: impl Iterator<Item = T>,
+    same: impl Fn(&T, &T) -> bool,
+) -> bool {
+    loop {
+        match (one.next(), two.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if same(&a, &b) => {}
+            _ => return false,
+        }
     }
 }

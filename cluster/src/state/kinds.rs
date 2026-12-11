@@ -228,8 +228,10 @@ pub trait Registered: Feeds {
 /// What holds a kind's rows in [`Tables`]. A [`Table`] is one; any other
 /// holding that is made from the rows a whole agreed state lists and gives
 /// them back in the order they are written joins [`held!`]'s list the same
-/// way. A holding copies in O(1) (its parts shared, as a table's are):
-/// [`State::write`] writes a copy and keeps it only once the write is made.
+/// way. [`State::write`] writes a copy of the holding and keeps it only
+/// once the write is made, so the copy is the holding's to make O(1), its
+/// parts shared as a table's are: `Clone` alone does not promise it, and a
+/// holding shows its own figure (a table's is held by a test).
 /// A holding that is not a table has no [`Kind::taken_in`]: what it works
 /// out from the rows as a whole state lists them, it works out in
 /// [`Holding::of`]. The test holding (`Positions`) shows such a holding
@@ -254,6 +256,16 @@ pub trait Holding: Default + PartialEq + Clone {
     /// The row of `key`, uncounted: for the state's write of it, which
     /// works out what that write feeds before it is made.
     fn held(&self, key: &<Self::Kind as Field>::Key) -> Option<&<Self::Kind as Field>::Row>;
+
+    /// Where the row of `key` stands, as [`Placed::at`](super::Placed)
+    /// names it; uncounted.
+    fn place(&self, key: &<Self::Kind as Field>::Key) -> Option<u64>;
+
+    /// Whether `self` holds what `other` holds under every key but `key`, at
+    /// the same places; what the two share is passed over unread. Uncounted:
+    /// [`State::write`]'s check, in a build with debug assertions, that a
+    /// write changed its holding at its key alone.
+    fn alike_but_at(&self, other: &Self, key: &<Self::Kind as Field>::Key) -> bool;
 
     fn is_empty(&self) -> bool {
         self.len() == 0
@@ -286,6 +298,14 @@ impl<K: Kind + Feeds> Holding for Table<K> {
 
     fn held(&self, key: &K::Key) -> Option<&K::Row> {
         Table::held(self, key)
+    }
+
+    fn place(&self, key: &K::Key) -> Option<u64> {
+        Table::place(self, key)
+    }
+
+    fn alike_but_at(&self, other: &Self, key: &K::Key) -> bool {
+        Table::alike_but_at(self, other, key)
     }
 
     fn put_again(state: &mut State, order: &[usize]) -> bool
