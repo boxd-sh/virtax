@@ -5,6 +5,10 @@
 
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn held(by: &str, layer: &str) -> proto::Segment {
     proto::Segment {
         on: String::from("pool-a"),
@@ -34,8 +38,8 @@ fn with(
     open: Option<&str>,
     holder: Option<&str>,
     segments: Vec<proto::Segment>,
-) -> proto::State {
-    proto::State {
+) -> State {
+    State::from(proto::State {
         volumes: vec![proto::Volume {
             name: String::from("d"),
             size: 1 << 30,
@@ -49,7 +53,7 @@ fn with(
         }],
         segments,
         ..Default::default()
-    }
+    })
 }
 
 #[test]
@@ -61,7 +65,7 @@ fn a_disk_let_go_unfrozen_with_places_held_by_another_worker_is_not_whole() {
         vec![held("w1", "l0"), held("w1", "l0")],
     );
     assert_eq!(
-        not_whole(&crate::state::State::from(let_go.clone()), "d"),
+        not_whole(&let_go.clone(), "d"),
         Some(model::DiskNotWhole {
             disk: String::from("d"),
             worker: None,
@@ -75,7 +79,7 @@ fn a_disk_let_go_unfrozen_with_places_held_by_another_worker_is_not_whole() {
         vec![held("w1", "l0")],
     );
     assert!(
-        not_whole(&crate::state::State::from(held_elsewhere.clone()), "d").is_some(),
+        not_whole(&held_elsewhere.clone(), "d").is_some(),
         "open on w2, its places held by w1, which has it no more"
     );
 }
@@ -133,17 +137,10 @@ fn healthy_disks_are_never_refused() {
         ),
     ];
     for (case, state) in cases {
-        assert_eq!(
-            not_whole(&crate::state::State::from(state.clone()), "d"),
-            None,
-            "{case}"
-        );
+        assert_eq!(not_whole(&state.clone(), "d"), None, "{case}");
     }
     assert_eq!(
-        not_whole(
-            &crate::state::State::from((proto::State::default()).clone()),
-            "d"
-        ),
+        not_whole(&(State::default()).clone(), "d"),
         None,
         "no such disk"
     );
@@ -192,7 +189,7 @@ fn a_frozen_layer_never_sealed_anywhere_in_the_chain_is_not_whole() {
         vec![sealed("l0"), held("w1", "l1")],
     );
     assert_eq!(
-        not_whole(&crate::state::State::from(middle.clone()), "d"),
+        not_whole(&middle.clone(), "d"),
         Some(model::DiskNotWhole {
             disk: String::from("d"),
             worker: Some(String::from("w1")),
@@ -218,7 +215,7 @@ fn a_frozen_layer_being_sealed_by_the_writer_of_a_volume_sharing_it_is_not_refus
         left: None,
     });
     assert_eq!(
-        not_whole(&crate::state::State::from(state.clone()), "d"),
+        not_whole(&state.clone(), "d"),
         None,
         "w1 froze l0 for the source it has open and is sealing it"
     );
@@ -254,7 +251,7 @@ fn a_disk_whose_machine_is_arriving_or_whose_let_go_is_under_way_is_not_let_go()
     );
     arriving.machines.push(arriving_machine("d", "w1"));
     assert_eq!(
-        not_let_go(&crate::state::State::from(arriving.clone()), "d"),
+        not_let_go(&arriving.clone(), "d"),
         Some(model::DiskNotLetGo {
             disk: String::from("d"),
             worker: String::from("w1"),
@@ -268,7 +265,7 @@ fn a_disk_whose_machine_is_arriving_or_whose_let_go_is_under_way_is_not_let_go()
         vec![held("w1", "l0")],
     );
     assert_eq!(
-        not_let_go(&crate::state::State::from(letting_go.clone()), "d"),
+        not_let_go(&letting_go.clone(), "d"),
         Some(model::DiskNotLetGo {
             disk: String::from("d"),
             worker: String::from("w1"),
@@ -304,11 +301,7 @@ fn a_disk_whose_machine_is_arriving_or_whose_let_go_is_under_way_is_not_let_go()
         ),
     ];
     for (case, state) in cases {
-        assert_eq!(
-            not_let_go(&crate::state::State::from(state.clone()), "d"),
-            None,
-            "{case}"
-        );
+        assert_eq!(not_let_go(&state.clone(), "d"), None, "{case}");
     }
 }
 
@@ -339,9 +332,7 @@ fn a_disk_whose_machine_is_being_stopped_or_hibernated_is_not_let_go_yet() {
     });
     assert_eq!(
         not_let_go(
-            &crate::state::State::from(
-                (stopping(Phase::Running, Phase::Stopped, Some("w1"))).clone()
-            ),
+            &(stopping(Phase::Running, Phase::Stopped, Some("w1"))).clone(),
             "d"
         ),
         refused,
@@ -349,9 +340,7 @@ fn a_disk_whose_machine_is_being_stopped_or_hibernated_is_not_let_go_yet() {
     );
     assert_eq!(
         not_let_go(
-            &crate::state::State::from(
-                (stopping(Phase::Running, Phase::Hibernated, Some("w1"))).clone()
-            ),
+            &(stopping(Phase::Running, Phase::Hibernated, Some("w1"))).clone(),
             "d"
         ),
         refused,
@@ -359,9 +348,7 @@ fn a_disk_whose_machine_is_being_stopped_or_hibernated_is_not_let_go_yet() {
     );
     assert_eq!(
         not_let_go(
-            &crate::state::State::from(
-                (stopping(Phase::Stopped, Phase::Stopped, Some("w1"))).clone()
-            ),
+            &(stopping(Phase::Stopped, Phase::Stopped, Some("w1"))).clone(),
             "d"
         ),
         refused,
@@ -369,7 +356,7 @@ fn a_disk_whose_machine_is_being_stopped_or_hibernated_is_not_let_go_yet() {
     );
     assert_eq!(
         not_let_go(
-            &crate::state::State::from((stopping(Phase::Stopped, Phase::Stopped, None)).clone()),
+            &(stopping(Phase::Stopped, Phase::Stopped, None)).clone(),
             "d"
         ),
         None,
@@ -377,9 +364,7 @@ fn a_disk_whose_machine_is_being_stopped_or_hibernated_is_not_let_go_yet() {
     );
     assert_eq!(
         not_let_go(
-            &crate::state::State::from(
-                (stopping(Phase::Running, Phase::Running, Some("w1"))).clone()
-            ),
+            &(stopping(Phase::Running, Phase::Running, Some("w1"))).clone(),
             "d"
         ),
         None,
@@ -387,9 +372,7 @@ fn a_disk_whose_machine_is_being_stopped_or_hibernated_is_not_let_go_yet() {
     );
     assert_eq!(
         not_let_go(
-            &crate::state::State::from(
-                (stopping(Phase::Hibernated, Phase::Hibernated, None)).clone()
-            ),
+            &(stopping(Phase::Hibernated, Phase::Hibernated, None)).clone(),
             "d"
         ),
         None,

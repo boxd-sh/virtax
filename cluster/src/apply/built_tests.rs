@@ -1,5 +1,9 @@
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn built(node: &str, build: &str) -> proto::Change {
     proto::Change {
         change: Some(Change::Built(proto::Built {
@@ -12,7 +16,7 @@ fn built(node: &str, build: &str) -> proto::Change {
 
 #[test]
 fn a_node_s_build_is_kept_on_its_member_or_with_the_control_nodes() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     apply(
         &mut state,
         proto::Change {
@@ -47,7 +51,7 @@ fn telling(node: &str, from: u32, to: u32) -> proto::Change {
 
 #[test]
 fn what_a_node_s_build_applies_is_kept_beside_its_build() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     apply(
         &mut state,
         proto::Change {
@@ -78,7 +82,7 @@ fn what_a_node_s_build_applies_is_kept_beside_its_build() {
 
 #[test]
 fn a_node_given_another_build_that_says_nothing_of_rules_applies_nothing_known() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     apply(
         &mut state,
         proto::Change {

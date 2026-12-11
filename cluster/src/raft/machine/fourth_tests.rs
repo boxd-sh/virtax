@@ -11,9 +11,13 @@ use openraft::type_config::alias::CommittedLeaderIdOf;
 use openraft::vote::RaftLeaderId;
 
 use super::*;
-use crate::apply::apply_to as apply;
+use crate::apply::{Outcome, apply_to};
 use crate::proto::{self, change::Change as Kind};
 use crate::raft::Proposal;
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
 
 const THIRD: proto::Applies = proto::Applies { from: 1, to: 3 };
 

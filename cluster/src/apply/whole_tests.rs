@@ -6,6 +6,7 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 
 use super::*;
+use proto::segment::Use;
 
 fn apply(state: &mut State, change: proto::Change) -> Outcome {
     apply_to(state, change)
@@ -15,7 +16,6 @@ fn ruled(rules: u32, mut state: State) -> State {
     state.rules = rules;
     state
 }
-use proto::segment::Use;
 
 const LAYER: &str = "l0";
 

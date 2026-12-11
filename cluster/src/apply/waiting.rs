@@ -111,15 +111,20 @@ pub fn take_pairing(state: &mut proto::State, change: proto::TakePairing) -> App
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Outcome, apply};
+    use super::super::{Outcome, apply_to};
     use super::*;
+    use crate::state::State;
     use proto::change::Change;
+
+    fn apply(state: &mut State, change: proto::Change) -> Outcome {
+        apply_to(state, change)
+    }
 
     fn at(seconds: i64) -> Option<prost_types::Timestamp> {
         Some(prost_types::Timestamp { seconds, nanos: 0 })
     }
 
-    fn run(state: &mut proto::State, change: Change) -> Outcome {
+    fn run(state: &mut State, change: Change) -> Outcome {
         apply(
             state,
             proto::Change {
@@ -144,7 +149,7 @@ mod tests {
 
     #[test]
     fn a_sign_in_is_taken_once_and_forgotten_when_its_time_is_up() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         let begin = |id: &str, until| {
             Change::BeginSignIn(proto::BeginSignIn {
                 attempt: Some(proto::SignInAttempt {
@@ -178,7 +183,7 @@ mod tests {
 
     #[test]
     fn a_pairing_is_approved_with_a_session_and_taken_once() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         done::<proto::WaitingPairing>(run(
             &mut state,
             Change::Pair(proto::Pair {

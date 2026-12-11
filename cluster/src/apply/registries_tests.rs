@@ -1,8 +1,12 @@
 use super::*;
 use prost::Message;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn run(state: &mut State, change: Change) -> Outcome {
-    apply_to(
+    apply(
         state,
         proto::Change {
             change: Some(change),

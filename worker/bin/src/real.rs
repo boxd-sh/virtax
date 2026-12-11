@@ -3364,7 +3364,7 @@ mod tests {
             Box::new(|| {
                 let mut state = agreed.clone();
                 for change in &pending {
-                    let _ = virtax_cluster::apply::apply(&mut state, change.clone());
+                    let _ = virtax_cluster::apply::apply_to(&mut state, change.clone());
                 }
                 drop(std::hint::black_box(state));
             }),

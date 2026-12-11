@@ -1,9 +1,14 @@
-use super::super::{Outcome, apply};
+use super::super::{Outcome, apply_to};
 use super::*;
+use crate::state::State;
 use proto::change::Change;
 use proto::own_name::Program;
 
-fn run(state: &mut proto::State, change: Change) {
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
+fn run(state: &mut State, change: Change) {
     let outcome = apply(
         state,
         proto::Change {
@@ -15,8 +20,8 @@ fn run(state: &mut proto::State, change: Change) {
     }
 }
 
-fn cluster() -> proto::State {
-    proto::State {
+fn cluster() -> State {
+    State::from(proto::State {
         machines: vec![proto::Placed {
             id: String::from("m-1"),
             shape: Some(model::Shape {
@@ -42,7 +47,7 @@ fn cluster() -> proto::State {
             only: Vec::new(),
         }],
         ..Default::default()
-    }
+    })
 }
 
 fn own(program: Program, hostname: &str, certificate: &str) -> proto::set_own_names::Named {
@@ -62,7 +67,7 @@ fn own(program: Program, hostname: &str, certificate: &str) -> proto::set_own_na
     }
 }
 
-fn own_names(state: &mut proto::State, api: &str, console: &str) {
+fn own_names(state: &mut State, api: &str, console: &str) {
     run(
         state,
         Change::SetOwnNames(proto::SetOwnNames {
@@ -75,7 +80,7 @@ fn own_names(state: &mut proto::State, api: &str, console: &str) {
     );
 }
 
-fn host(state: &mut proto::State, id: &str, hostname: &str) {
+fn host(state: &mut State, id: &str, hostname: &str) {
     run(
         state,
         Change::CreateHost(proto::CreateHost {
@@ -91,7 +96,7 @@ fn host(state: &mut proto::State, id: &str, hostname: &str) {
     );
 }
 
-fn zone(state: &mut proto::State) {
+fn zone(state: &mut State) {
     run(
         state,
         Change::CreateZone(proto::CreateZone {
@@ -102,7 +107,7 @@ fn zone(state: &mut proto::State) {
     );
 }
 
-fn delegated(state: &mut proto::State) {
+fn delegated(state: &mut State) {
     run(
         state,
         Change::ZoneDelegated(proto::ZoneDelegated {
@@ -112,7 +117,7 @@ fn delegated(state: &mut proto::State) {
     );
 }
 
-fn records<'a>(state: &'a proto::State, name: &str) -> Vec<&'a proto::DnsRecord> {
+fn records<'a>(state: &'a State, name: &str) -> Vec<&'a proto::DnsRecord> {
     state
         .zones
         .iter()
@@ -121,7 +126,7 @@ fn records<'a>(state: &'a proto::State, name: &str) -> Vec<&'a proto::DnsRecord>
         .collect()
 }
 
-fn pointed(state: &proto::State, name: &str) {
+fn pointed(state: &State, name: &str) {
     let records = records(state, name);
     assert_eq!(records.len(), 1, "one record for {name}: {records:?}");
     assert_eq!(records[0].kind(), proto::RecordKind::A);

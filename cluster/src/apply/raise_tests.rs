@@ -1,5 +1,9 @@
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn raise(to: u32) -> proto::Change {
     proto::Change {
         change: Some(Change::RaiseRules(proto::RaiseRules { to })),
@@ -8,7 +12,7 @@ fn raise(to: u32) -> proto::Change {
 
 #[test]
 fn the_rules_are_raised_from_the_change_on_and_never_lowered_or_raised_to_what_is_agreed() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     state
         .control_builds
         .insert(String::from("ctl-0"), String::from("b"));
@@ -16,7 +20,7 @@ fn the_rules_are_raised_from_the_change_on_and_never_lowered_or_raised_to_what_i
         .control_applies
         .insert(String::from("ctl-0"), proto::Applies { from: 1, to: 9 });
     assert_eq!(crate::rules_of(&state), 1);
-    let refused = |state: &mut proto::State, to: u32| {
+    let refused = |state: &mut State, to: u32| {
         let before = state.clone();
         let outcome = apply(state, raise(to));
         assert!(
@@ -37,7 +41,7 @@ fn the_rules_are_raised_from_the_change_on_and_never_lowered_or_raised_to_what_i
 
 #[test]
 fn a_raise_past_a_node_the_state_knows_cannot_follow_is_refused_as_it_is_applied() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     state
         .control_builds
         .insert(String::from("ctl-0"), String::from("b"));

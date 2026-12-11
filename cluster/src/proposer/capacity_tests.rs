@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::State;
 
 const GIB: u64 = 1 << 30;
 
@@ -246,8 +247,8 @@ fn a_worker_s_own_disk_is_recorded_when_first_said_and_when_it_moves_by_more_tha
             Some(25 * GIB)
         )
     );
-    let mut state = crate::proto::State::default();
-    let joined = crate::apply::apply(
+    let mut state = State::default();
+    let joined = crate::apply::apply_to(
         &mut state,
         crate::proto::Change {
             change: Some(crate::proto::change::Change::Join(crate::proto::JoinNode {
@@ -259,7 +260,7 @@ fn a_worker_s_own_disk_is_recorded_when_first_said_and_when_it_moves_by_more_tha
         },
     );
     assert!(matches!(joined, crate::apply::Outcome::Done(_)));
-    let applied = crate::apply::apply(
+    let applied = crate::apply::apply_to(
         &mut state,
         crate::proto::Change {
             change: Some(crate::proto::change::Change::Capacity(first)),
@@ -280,9 +281,9 @@ fn a_worker_s_own_disk_is_recorded_when_first_said_and_when_it_moves_by_more_tha
     );
 }
 
-fn joined_worker() -> crate::proto::State {
-    let mut state = crate::proto::State::default();
-    let joined = crate::apply::apply(
+fn joined_worker() -> State {
+    let mut state = State::default();
+    let joined = crate::apply::apply_to(
         &mut state,
         crate::proto::Change {
             change: Some(crate::proto::change::Change::Join(crate::proto::JoinNode {
@@ -297,12 +298,12 @@ fn joined_worker() -> crate::proto::State {
     state
 }
 
-fn record(state: &mut crate::proto::State, usage: &crate::proto::Usage) -> bool {
+fn record(state: &mut State, usage: &crate::proto::Usage) -> bool {
     let member = state.members[0].clone();
     let Some(capacity) = capacity_told(&member, None, &Default::default(), "w", usage) else {
         return false;
     };
-    let applied = crate::apply::apply(
+    let applied = crate::apply::apply_to(
         state,
         crate::proto::Change {
             change: Some(crate::proto::change::Change::Capacity(capacity)),

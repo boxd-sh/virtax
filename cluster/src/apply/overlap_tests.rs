@@ -1,9 +1,13 @@
 use super::*;
 use prost::Message;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 const GIB: u64 = 1 << 30;
 
-fn run(state: &mut proto::State, change: Change) -> Outcome {
+fn run(state: &mut State, change: Change) -> Outcome {
     apply(
         state,
         proto::Change {
@@ -19,8 +23,8 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
+fn cluster() -> State {
+    let mut state = State::default();
     for name in ["w1", "w2"] {
         done::<proto::Member>(run(
             &mut state,
@@ -36,7 +40,7 @@ fn cluster() -> proto::State {
     state
 }
 
-fn tells(state: &mut proto::State, node: &str, from: u64, to: u64) {
+fn tells(state: &mut State, node: &str, from: u64, to: u64) {
     done::<proto::Member>(run(
         state,
         Change::Capacity(proto::Capacity {
@@ -52,7 +56,7 @@ fn tells(state: &mut proto::State, node: &str, from: u64, to: u64) {
     ));
 }
 
-fn held(state: &proto::State, node: &str) -> Vec<(u64, u64)> {
+fn held(state: &State, node: &str) -> Vec<(u64, u64)> {
     state.pools[node]
         .stretches
         .iter()
@@ -60,7 +64,7 @@ fn held(state: &proto::State, node: &str) -> Vec<(u64, u64)> {
         .collect()
 }
 
-fn no_place_has_two_holders(state: &proto::State) {
+fn no_place_has_two_holders(state: &State) {
     let all: Vec<&proto::PoolStretch> = state
         .pools
         .values()

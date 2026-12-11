@@ -1747,11 +1747,16 @@ pub(super) fn forget_machine(state: &mut proto::State, machine: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Outcome, apply};
+    use super::super::{Outcome, apply_to};
     use super::*;
+    use crate::state::State;
     use proto::change::Change;
 
-    fn run(state: &mut proto::State, change: Change) -> Outcome {
+    fn apply(state: &mut State, change: proto::Change) -> Outcome {
+        apply_to(state, change)
+    }
+
+    fn run(state: &mut State, change: Change) -> Outcome {
         apply(
             state,
             proto::Change {
@@ -1800,8 +1805,8 @@ mod tests {
         }
     }
 
-    fn cluster() -> proto::State {
-        let mut state = proto::State::default();
+    fn cluster() -> State {
+        let mut state = State::default();
         state.machines.push(machine("m-1", model::Kind::Oci));
         state.machines.push(machine("m-efi", model::Kind::Efi));
         state.ranges.push(proto::Range {
@@ -2290,7 +2295,7 @@ mod tests {
 
     #[test]
     fn an_acme_proof_is_kept_in_the_zone_and_the_challenges_until_the_certificate_is_proved() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         done::<proto::Zone>(run(
             &mut state,
             Change::CreateZone(proto::CreateZone {
@@ -2358,7 +2363,7 @@ mod tests {
         ));
         assert!(state.zones[0].records.is_empty());
         assert!(state.challenges.is_empty());
-        let mut held = crate::state::State::from(state.clone());
+        let mut held = state.clone();
         done::<proto::Noted>(run_held(
             &mut held,
             Change::AcmeAccount(proto::AcmeAccount {
@@ -2389,13 +2394,15 @@ mod tests {
     #[should_panic(expected = "the change writes a table")]
     fn an_account_is_never_applied_to_the_rest_of_a_state_alone() {
         let mut rest = proto::State::default();
-        let _ = run(
+        let _ = super::super::apply(
             &mut rest,
-            Change::AcmeAccount(proto::AcmeAccount {
-                issuer: String::from("le"),
-                directory: String::from("https://x.example/dir"),
-                credentials: vec![1],
-            }),
+            proto::Change {
+                change: Some(Change::AcmeAccount(proto::AcmeAccount {
+                    issuer: String::from("le"),
+                    directory: String::from("https://x.example/dir"),
+                    credentials: vec![1],
+                })),
+            },
         );
     }
 
@@ -2465,7 +2472,7 @@ mod tests {
             .map(|known| known.id.as_str())
             .collect();
         assert_eq!(pending, ["c-api", "c-app"]);
-        let records = |state: &proto::State, name: &str| {
+        let records = |state: &State, name: &str| {
             state.zones[0]
                 .records
                 .iter()
