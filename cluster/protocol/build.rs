@@ -74,7 +74,15 @@ fn held(files: &protox::prost_reflect::prost_types::FileDescriptorSet) -> std::i
     }
     let list: String = HELD.iter().map(|held| format!("{held:?}, ")).collect();
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
-    std::fs::write(out.join("held.rs"), format!("&[{list}]"))
+    std::fs::write(out.join("held.rs"), format!("&[{list}]"))?;
+    let repeated = protox::prost_reflect::prost_types::field_descriptor_proto::Label::Repeated;
+    let rest: String = state
+        .field
+        .iter()
+        .filter(|field| field.label() == repeated && !HELD.contains(&field.name()))
+        .map(|field| format!("{:?}, ", field.name()))
+        .collect();
+    std::fs::write(out.join("lists_in_the_rest.rs"), format!("&[{rest}]"))
 }
 
 fn held_out(files: &mut protox::prost_reflect::prost_types::FileDescriptorSet) {
