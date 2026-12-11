@@ -57,6 +57,11 @@ fn cluster() -> State {
 /// Machine `id` of 256 MiB with its own disk, and a net at `address` when
 /// one is given.
 fn machine(state: &mut State, id: &str, address: Option<&str>) -> Outcome {
+    made_on(state, id, address, "")
+}
+
+/// [`machine`] on `worker`, or wherever there is room when it is empty.
+fn made_on(state: &mut State, id: &str, address: Option<&str>, worker: &str) -> Outcome {
     let disk = format!("{id}-disk");
     done(apply_to(
         state,
@@ -108,7 +113,7 @@ fn machine(state: &mut State, id: &str, address: Option<&str>) -> Outcome {
                 })
                 .into_iter()
                 .collect(),
-            on: String::new(),
+            on: String::from(worker),
         })),
     )
 }
@@ -278,4 +283,88 @@ fn a_change_notes_the_machines_it_wrote_and_none_it_left_as_they_were() {
         wrote.after.as_ref().map(|placed| placed.at),
         "where it stands"
     );
+}
+
+/// What `worker` reports, as its `sequence`th report.
+fn by(state: &mut State, worker: &str, sequence: u64, reported: Reported) {
+    done(apply_to(
+        state,
+        change(Change::Reported(proto::Reported {
+            reported: Some(reported),
+            by: String::from(worker),
+            incarnation: 1,
+            sequence,
+            made_of: None,
+        })),
+    ));
+}
+
+#[test]
+fn a_pass_that_stops_a_hibernated_machine_and_has_one_waiting_settles_both_as_before() {
+    let mut state = cluster();
+    done(apply_to(
+        &mut state,
+        change(Change::Join(proto::JoinNode {
+            name: String::from("w2"),
+            at: String::from("10.0.0.2"),
+            kind: proto::NodeKind::Worker as i32,
+            applies: None,
+        })),
+    ));
+    done(apply_to(
+        &mut state,
+        change(Change::Health(proto::FoundHealth {
+            node: String::from("w2"),
+            found: proto::Found::Alive as i32,
+        })),
+    ));
+    done(made_on(&mut state, "mch_z", None, "w1"));
+    by_w1(&mut state, 1, transition("mch_z", model::Phase::Running));
+    stop(&mut state, "mch_z");
+    by_w1(&mut state, 2, transition("mch_z", model::Phase::Stopped));
+    for id in ["mch_f", "mch_g"] {
+        done(made_on(&mut state, id, None, "w1"));
+    }
+    start(&mut state, "mch_z");
+    assert_eq!(on(&state, "mch_z"), None, "it waits for room on w1");
+    done(made_on(&mut state, "mch_h", None, "w2"));
+    by(
+        &mut state,
+        "w2",
+        1,
+        transition_on("mch_h", model::Phase::Running, "w2"),
+    );
+    stop(&mut state, "mch_h");
+    by(
+        &mut state,
+        "w2",
+        2,
+        transition_on("mch_h", model::Phase::Hibernated, "w2"),
+    );
+    let stopped = machine_of(&state, "mch_h").expect("h").clone();
+    assert_eq!(
+        (stopped.phase(), stopped.wanted(), stopped.on, stopped.from),
+        (model::Phase::Stopped, model::Phase::Stopped, None, None),
+        "the late hibernation is stopped by the pass"
+    );
+    let waiting = machine_of(&state, "mch_z").expect("z").clone();
+    assert_eq!(
+        (waiting.on, waiting.waiting.is_some()),
+        (None, true),
+        "and the machine waiting for room on w1 still waits, with its reason"
+    );
+    stop(&mut state, "mch_f");
+    assert_eq!(
+        on(&state, "mch_z").as_deref(),
+        Some("w1"),
+        "until room is freed"
+    );
+}
+
+fn transition_on(machine: &str, to: model::Phase, worker: &str) -> Reported {
+    Reported::Transition(proto::Transition {
+        machine: String::from(machine),
+        to: to as i32,
+        on: String::from(worker),
+    })
 }

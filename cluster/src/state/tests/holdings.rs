@@ -156,6 +156,29 @@ fn a_put_the_table_refuses_leaves_the_rows_what_is_derived_and_touched_as_they_w
 }
 
 #[test]
+fn an_update_the_table_refuses_leaves_the_rows_what_is_derived_and_touched_as_they_were() {
+    let mut state = State::from(proto::State::default());
+    assert!(state.put::<Clashing>(account("a", "d", 1)).is_ok());
+    assert!(state.put::<Clashing>(account("b", "e", 2)).is_ok());
+    let _ = state.take_touched();
+    let before = state.clone();
+    let derived = state.derived().clone();
+    let refused = state.update::<Clashing, _>(&String::from("b"), |row| {
+        row.directory = String::from("d");
+    });
+    assert!(
+        matches!(refused, Some(Err(_))),
+        "b changed to a directory a holds"
+    );
+    assert!(
+        state.table::<Clashing>() == before.table::<Clashing>(),
+        "the rows"
+    );
+    assert_eq!(*state.derived(), derived, "what is derived");
+    assert!(state.take_touched().is_empty(), "nothing touched");
+}
+
+#[test]
 fn a_list_keyed_by_place_joins_the_state_and_feeds_from_its_own_writes() {
     let mut state = State::from(proto::State::default());
     for on in ["x", "y", "x"] {

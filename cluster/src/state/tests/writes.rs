@@ -381,9 +381,3 @@ fn an_update_whose_change_panics_leaves_the_state_as_it_was() {
     assert_eq!(state, before, "the rows and their places");
     assert!(state.take_touched().is_empty(), "and nothing noted");
 }
-
-#[test]
-#[ignore = "comes with tables-registration's test-only kind with a unique index: no held kind has one yet"]
-fn an_update_whose_put_is_refused_leaves_everything_as_it_was() {
-    unimplemented!("an update of a row into a value another row holds under a unique index");
-}

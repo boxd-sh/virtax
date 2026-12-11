@@ -23,7 +23,6 @@ mod generator;
 use sha2::{Digest, Sha256};
 use virtax_cluster::apply::Outcome;
 use virtax_cluster::proto;
-use virtax_cluster::state::{Machines, State};
 use virtax_machine::proto as model;
 
 const STEPS: usize = 1_500;
@@ -205,26 +204,29 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
 #[test]
 fn the_canonical_form_is_the_same_however_the_maps_were_filled() {
     let shape = canonical::Shape::of(&canonical::descriptors());
-    let mut one = State::default();
-    let mut two = State::default();
-    for at in 0..50 {
-        one.carried.insert(format!("m{at}"), format!("p{at}"));
-        two.carried
-            .insert(format!("m{}", 49 - at), format!("p{}", 49 - at));
-    }
-    let Ok(_) = one.put::<Machines>(proto::Placed {
-        labels: (0..20)
-            .map(|at| (format!("k{at}"), format!("v{at}")))
-            .collect(),
-        ..Default::default()
-    });
-    let Ok(_) = two.put::<Machines>(proto::Placed {
-        labels: (0..20)
-            .rev()
-            .map(|at| (format!("k{at}"), format!("v{at}")))
-            .collect(),
-        ..Default::default()
-    });
+    let held = |carried: Vec<usize>, labels: Vec<usize>| {
+        let mut rest = proto::State::default();
+        for at in carried {
+            rest.carried.insert(format!("m{at}"), format!("p{at}"));
+        }
+        let machine = proto::Placed {
+            labels: labels
+                .into_iter()
+                .map(|at| (format!("k{at}"), format!("v{at}")))
+                .collect(),
+            ..Default::default()
+        };
+        let mut whole = prost::Message::encode_to_vec(&rest);
+        let machines = proto::STATE_FIELDS
+            .iter()
+            .find(|(name, _)| *name == "machines")
+            .map(|(_, number)| *number)
+            .expect("the machines' field");
+        prost::encoding::message::encode(machines, &machine, &mut whole);
+        adapter::hold_whole(&whole)
+    };
+    let one = held((0..50).collect(), (0..20).collect());
+    let mut two = held((0..50).rev().collect(), (0..20).rev().collect());
     assert_eq!(
         canonical::canonical(&shape, &adapter::whole(&one)),
         canonical::canonical(&shape, &adapter::whole(&two))
