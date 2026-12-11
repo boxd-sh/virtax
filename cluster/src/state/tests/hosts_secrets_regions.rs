@@ -14,8 +14,8 @@ use crate::proto::host_certificate::Choice;
 use crate::state::table::{Has, Index};
 use crate::state::{
     CertificateByAlone, Certificates, Credentials, Held, HostByHostname, HostByMachine, Hosts,
-    KeyByHash, KeyByOf, Keys, Kind, Rows, State, Stores, Table, Touched, Unreadable, Untaken,
-    Zones,
+    KeyByHash, KeyByOf, Keys, Kind, Region, Regions, Rows, State, Stores, Table, Touched,
+    Unreadable, Untaken, Zones,
 };
 use virtax_machine::proto as model;
 
@@ -992,5 +992,254 @@ fn a_name_is_in_the_first_zone_in_the_agreed_bytes_that_holds_it() {
         Some(proto::host::Dns::Cluster(proto::host::ByCluster {
             zone: String::from("z-2")
         }))
+    );
+}
+
+struct Rolls(u64);
+
+impl Rolls {
+    fn roll(&mut self, sides: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % sides
+    }
+}
+
+fn machine_region(machine: &str, at: u64, layers: &[&str]) -> proto::MachineRegion {
+    proto::MachineRegion {
+        machine: String::from(machine),
+        at,
+        size: 4096,
+        layers: layers.iter().map(|layer| String::from(*layer)).collect(),
+    }
+}
+
+fn regions_in_order(state: &State) -> Vec<(String, u64, u64)> {
+    state
+        .table::<Regions>()
+        .in_order()
+        .map(|row| (row.region.machine.clone(), row.region.at, row.ordinal))
+        .collect()
+}
+
+fn machines(ids: &[&str]) -> State {
+    State::from(proto::State {
+        machines: ids
+            .iter()
+            .map(|id| proto::Placed {
+                id: String::from(*id),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    })
+}
+
+fn report_regions(machine: &str, ats: &[u64]) -> Change {
+    Change::Reported(proto::Reported {
+        reported: Some(proto::reported::Reported::Regions(proto::Regions {
+            machine: String::from(machine),
+            are: ats
+                .iter()
+                .map(|at| proto::MemoryRegion {
+                    at: *at,
+                    size: 4096,
+                    layers: vec![format!("{machine}.{at}")],
+                })
+                .collect(),
+        })),
+        by: String::from("w1"),
+        incarnation: 1,
+        sequence: SEQUENCE.with(|sequence| {
+            sequence.set(sequence.get() + 1);
+            sequence.get()
+        }),
+        ..Default::default()
+    })
+}
+
+thread_local! {
+    /// The sequence of the reports a test's worker makes, each after the last.
+    static SEQUENCE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn regions_feed_the_memory_layers_they_name() {
+    super::derived::fed_is_built_again::<Regions>(
+        1_000,
+        |dice| Region {
+            ordinal: dice.roll(3),
+            region: proto::MachineRegion {
+                machine: format!("m{}", dice.roll(3)),
+                layers: (0..dice.roll(3))
+                    .map(|_| format!("mem{}", dice.roll(4)))
+                    .collect(),
+                ..Default::default()
+            },
+        },
+        |_, _| {},
+    );
+}
+
+/// A machine's report takes out its regions and puts the reported ones last,
+/// in their order, numbered from 0; the other machines' keep their places.
+#[test]
+fn a_region_report_puts_the_machine_s_regions_last_in_its_order() {
+    let mut state = machines(&["m1", "m2"]);
+    done(&mut state, report_regions("m1", &[7, 8]));
+    done(&mut state, report_regions("m2", &[1]));
+    assert_eq!(
+        regions_in_order(&state),
+        [
+            (String::from("m1"), 7, 0),
+            (String::from("m1"), 8, 1),
+            (String::from("m2"), 1, 0)
+        ]
+    );
+    done(&mut state, report_regions("m1", &[9, 3, 9]));
+    assert_eq!(
+        regions_in_order(&state),
+        [
+            (String::from("m2"), 1, 0),
+            (String::from("m1"), 9, 0),
+            (String::from("m1"), 3, 1),
+            (String::from("m1"), 9, 2)
+        ],
+        "two regions at one place are both kept, as the list kept them"
+    );
+    done(&mut state, report_regions("m1", &[]));
+    assert_eq!(regions_in_order(&state), [(String::from("m2"), 1, 0)]);
+}
+
+/// A state whose machines' regions lie apart (only tests make one) is taken
+/// in in its own order, each machine's numbered in it, and written back to
+/// the very bytes it was read from.
+#[test]
+fn regions_lying_apart_are_taken_in_in_their_order_and_written_as_they_were() {
+    use prost::Message;
+    let rows = [
+        machine_region("m1", 1, &["a"]),
+        machine_region("m2", 1, &["b"]),
+        machine_region("m1", 2, &["c"]),
+    ];
+    let whole = whole_with("regions", &rows.map(|row| row.encode_to_vec()));
+    let state = State::decode(&whole).expect("taken in");
+    assert_eq!(
+        regions_in_order(&state),
+        [
+            (String::from("m1"), 1, 0),
+            (String::from("m2"), 1, 0),
+            (String::from("m1"), 2, 1)
+        ]
+    );
+    assert!(state.encode() == whole, "the same bytes");
+}
+
+/// After every write of a random run of reports and forgettings, and after
+/// taking the state in again, a machine's rows in key order are its rows in
+/// blob order, and its ordinals run from 0 with no gap.
+#[test]
+fn a_machine_s_regions_by_key_are_its_regions_by_place_after_every_write() {
+    let ids = ["m0", "m1", "m2"];
+    let mut state = machines(&ids);
+    let mut dice = Rolls(0x9e37_79b9_7f4a_7c15);
+    for step in 0..2_000u32 {
+        let machine = ids[usize::try_from(dice.roll(3)).expect("small")];
+        match dice.roll(5) {
+            0 => crate::apply::forget_regions(&mut state, machine),
+            1 => state = State::decode(&state.encode()).expect("taken in"),
+            _ => {
+                let ats: Vec<u64> = (0..dice.roll(4)).map(|_| dice.roll(3)).collect();
+                done(&mut state, report_regions(machine, &ats));
+            }
+        }
+        for id in ids {
+            let by_key: Vec<&proto::MachineRegion> =
+                state.table::<Regions>().of_machine(id).collect();
+            let by_place: Vec<&proto::MachineRegion> = state
+                .table::<Regions>()
+                .in_order()
+                .map(|row| &row.region)
+                .filter(|region| region.machine == id)
+                .collect();
+            assert!(
+                by_key == by_place,
+                "step {step}: {id}'s rows by key and by place"
+            );
+            let ordinals: Vec<u64> = state
+                .table::<Regions>()
+                .scan((id.to_owned(), 0)..=(id.to_owned(), u64::MAX))
+                .map(|row| row.ordinal)
+                .collect();
+            assert!(
+                ordinals.iter().copied().eq(0..ordinals.len() as u64),
+                "step {step}: {id}'s ordinals run from 0 with no gap"
+            );
+        }
+    }
+}
+
+/// Whether a report of regions changes nothing, as unchanged.rs decided it
+/// on the list before regions were a table: the machine's regions are the
+/// last `told` of the list, equal to the report's.
+fn skipped_by_the_list(list: &[proto::MachineRegion], regions: &proto::Regions) -> bool {
+    let told = regions.are.len();
+    let mine = list
+        .iter()
+        .filter(|region| region.machine == regions.machine)
+        .count();
+    let Some(start) = list.len().checked_sub(told) else {
+        return false;
+    };
+    let last = list[start..]
+        .iter()
+        .zip(&regions.are)
+        .all(|(known, region)| {
+            *known
+                == proto::MachineRegion {
+                    machine: regions.machine.clone(),
+                    at: region.at,
+                    size: region.size,
+                    layers: region.layers.clone(),
+                }
+        });
+    mine == told && last
+}
+
+/// The cheap check of a region report decides, for every list of regions
+/// (their groups together or apart) and every report, what the check on
+/// the list decided.
+#[test]
+fn a_region_report_is_skipped_exactly_when_the_list_skipped_it() {
+    let mut dice = Rolls(0x2545_f491_4f6c_dd1d);
+    let (mut skipped, mut proposed) = (0, 0);
+    for _ in 0..20_000 {
+        let list: Vec<proto::MachineRegion> = (0..dice.roll(5))
+            .map(|_| {
+                let machine = ["m1", "m2"][usize::try_from(dice.roll(2)).expect("small")];
+                let at = dice.roll(3);
+                machine_region(machine, at, &[&format!("{machine}.{at}")])
+            })
+            .collect();
+        let mut state = machines(&["m1", "m2"]);
+        state.put_regions(list.clone());
+        let machine = ["m1", "m2", "nobody"][usize::try_from(dice.roll(3)).expect("small")];
+        let ats: Vec<u64> = (0..dice.roll(4)).map(|_| dice.roll(3)).collect();
+        let Change::Reported(reported) = report_regions(machine, &ats) else {
+            unreachable!("a report");
+        };
+        let Some(proto::reported::Reported::Regions(regions)) = &reported.reported else {
+            unreachable!("a report of regions");
+        };
+        let listed = machine != "nobody" && skipped_by_the_list(&list, regions);
+        let cheap = crate::apply::unchanged::by(&state, &reported).is_some();
+        assert_eq!(cheap, listed, "{list:?} told {regions:?}");
+        skipped += usize::from(cheap);
+        proposed += usize::from(!cheap);
+    }
+    assert!(
+        skipped > 100 && proposed > 100,
+        "{skipped} skipped, {proposed} proposed"
     );
 }
