@@ -1,5 +1,5 @@
 use super::{Answer, Applied, Refusal, proto};
-use crate::state::State;
+use crate::state::{ReportedUpTo, State};
 use proto::reported::Reported;
 
 pub fn reported(state: &mut State, reported: proto::Reported) -> Applied {
@@ -7,21 +7,18 @@ pub fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         return super::reported(state, reported);
     }
     let told = (reported.incarnation, reported.sequence);
-    match state
-        .reported
-        .iter_mut()
-        .find(|known| known.node == reported.by)
+    if state
+        .table::<ReportedUpTo>()
+        .told(&reported.by)
+        .is_some_and(|known| known >= told)
     {
-        Some(known) if (known.incarnation, known.sequence) >= told => {
-            return Ok(Answer::of(&proto::Noted {}));
-        }
-        Some(known) => (known.incarnation, known.sequence) = told,
-        None => state.reported.push(proto::ReportsUpTo {
-            node: reported.by.clone(),
-            incarnation: reported.incarnation,
-            sequence: reported.sequence,
-        }),
+        return Ok(Answer::of(&proto::Noted {}));
     }
+    let Ok(_) = state.put::<ReportedUpTo>(proto::ReportsUpTo {
+        node: reported.by.clone(),
+        incarnation: reported.incarnation,
+        sequence: reported.sequence,
+    });
     its_worker(state, &reported)?;
     its_volume(state, &reported)?;
     super::reported(state, reported)

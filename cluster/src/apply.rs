@@ -1002,7 +1002,7 @@ fn placement(state: &mut proto::State, node: &str, to: proto::Placement) -> Appl
     Ok(Answer::of(&state.members[at]))
 }
 
-fn leave(state: &mut proto::State, change: proto::LeaveNode) -> Applied {
+fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
     let at = member_at(state, &change.node)?;
     let member = &state.members[at];
     if is_worker(member) && member.membership() != proto::Membership::Drained {
@@ -1015,7 +1015,7 @@ fn leave(state: &mut proto::State, change: proto::LeaveNode) -> Applied {
             volume.held = None;
         }
     }
-    state.reported.retain(|known| known.node != change.node);
+    state.delete::<crate::state::ReportedUpTo>(&change.node);
     if state
         .listeners
         .iter()
@@ -1217,7 +1217,7 @@ fn new_disk(
     answer
 }
 
-fn create_disk(state: &mut proto::State, change: proto::CreateDisk) -> Applied {
+fn create_disk(state: &mut State, change: proto::CreateDisk) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -1229,7 +1229,7 @@ fn create_disk(state: &mut proto::State, change: proto::CreateDisk) -> Applied {
         made: change.made,
         ..Default::default()
     };
-    state.making.push(proto::Making {
+    let Ok(_) = state.put::<crate::state::Makings>(proto::Making {
         disk: disk.id.clone(),
         from: Some(proto::making::From::Empty(change.size)),
         credentials: None,
@@ -1246,7 +1246,7 @@ fn create_disk(state: &mut proto::State, change: proto::CreateDisk) -> Applied {
     ))
 }
 
-fn disk_from_image(state: &mut proto::State, change: proto::DiskFromImage) -> Applied {
+fn disk_from_image(state: &mut State, change: proto::DiskFromImage) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -1267,7 +1267,7 @@ fn disk_from_image(state: &mut proto::State, change: proto::DiskFromImage) -> Ap
         }
         credential => Some(registries::signs_in(state, credential, &change.image)?),
     };
-    state.making.push(proto::Making {
+    let Ok(_) = state.put::<crate::state::Makings>(proto::Making {
         disk: change.id.clone(),
         from: Some(proto::making::From::Image(change.image)),
         credentials,
@@ -1286,13 +1286,13 @@ fn disk_from_image(state: &mut proto::State, change: proto::DiskFromImage) -> Ap
     ))
 }
 
-fn disk_from_url(state: &mut proto::State, change: proto::DiskFromUrl) -> Applied {
+fn disk_from_url(state: &mut State, change: proto::DiskFromUrl) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
     given(&change.base, "the disk's base layer")?;
     given(&change.live, "the disk's live layer")?;
-    state.making.push(proto::Making {
+    let Ok(_) = state.put::<crate::state::Makings>(proto::Making {
         disk: change.id.clone(),
         from: Some(proto::making::From::Url(change.url)),
         credentials: None,
@@ -1821,19 +1821,13 @@ fn never_ready(disk: &model::Disk) -> Result<(), Refusal> {
     }
 }
 
-fn settle_copies(state: &mut proto::State) {
-    let making: HashSet<&str> = state
-        .making
-        .iter()
-        .map(|making| making.disk.as_str())
-        .collect();
+fn settle_copies(state: &mut State) {
+    let making = state.table::<crate::state::Makings>();
     let waiting: Vec<usize> = state
         .disks
         .iter()
         .enumerate()
-        .filter(|(_, disk)| {
-            !disk.ready && disk.failed.is_none() && !making.contains(disk.id.as_str())
-        })
+        .filter(|(_, disk)| !disk.ready && disk.failed.is_none() && making.get(&disk.id).is_none())
         .map(|(at, _)| at)
         .collect();
     if waiting.is_empty() {
@@ -1953,7 +1947,11 @@ fn remove_disk(state: &mut State, change: proto::RemoveDisk) -> Applied {
         .into());
     }
     images::removed_disk(state, &change.disk);
-    let release = match state.making.iter().any(|making| making.disk == change.disk) {
+    let release = match state
+        .table::<crate::state::Makings>()
+        .get(&change.disk)
+        .is_some()
+    {
         true => pool::Release::Sealed,
         false => pool::Release::HeldToo,
     };
@@ -1968,7 +1966,7 @@ fn remove_disk(state: &mut State, change: proto::RemoveDisk) -> Applied {
         .unwrap_or_default();
     state.disks.remove(at);
     state.volumes.retain(|volume| volume.name != change.disk);
-    state.making.retain(|making| making.disk != change.disk);
+    state.delete::<crate::state::Makings>(&change.disk);
     pool::release(state, &layers, release);
     Ok(removed(change.disk))
 }

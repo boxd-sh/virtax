@@ -47,7 +47,7 @@ fn stamps(change: &proto::Change) -> Option<Vec<Option<(&str, Stamp)>>> {
 /// Which reports of `change` the cluster has applied before, as `state`
 /// holds them before `change` is applied: their stamp is not newer than the
 /// last applied of their node, as apply judges it.
-pub fn repeats(state: &proto::State, change: &proto::Change) -> Vec<bool> {
+pub fn repeats(state: &crate::state::State, change: &proto::Change) -> Vec<bool> {
     let Some(stamps) = stamps(change) else {
         return Vec::new();
     };
@@ -58,13 +58,10 @@ pub fn repeats(state: &proto::State, change: &proto::Change) -> Vec<bool> {
             let Some((by, stamp)) = stamp else {
                 return false;
             };
-            let known = up_to.get(by).copied().or_else(|| {
-                state
-                    .reported
-                    .iter()
-                    .find(|known| known.node == by)
-                    .map(|known| (known.incarnation, known.sequence))
-            });
+            let known = up_to
+                .get(by)
+                .copied()
+                .or_else(|| state.table::<crate::state::ReportedUpTo>().told(by));
             match known {
                 Some(known) if known >= stamp => true,
                 _ => {
@@ -195,7 +192,7 @@ impl Told {
     /// applied before as `state` holds it: each says what it came to the
     /// first time, or [`repeated`]. None when any of it is new, or it is not
     /// a report.
-    pub fn known(&self, state: &proto::State, change: &proto::Change) -> Option<Outcome> {
+    pub fn known(&self, state: &crate::state::State, change: &proto::Change) -> Option<Outcome> {
         let stamps = stamps(change)?;
         if stamps.is_empty()
             || stamps.iter().any(Option::is_none)

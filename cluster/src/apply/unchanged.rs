@@ -6,13 +6,13 @@ use proto::reported::Reported;
 /// What applying a report answers, when it is certain that applying it
 /// changes nothing but the reporter's last told sequence; `None` whenever it
 /// might change anything else.
-pub(crate) fn by(state: &proto::State, reported: &proto::Reported) -> Option<Outcome> {
+pub(crate) fn by(state: &crate::state::State, reported: &proto::Reported) -> Option<Outcome> {
     if !reported.by.is_empty() {
         let told = (reported.incarnation, reported.sequence);
         if state
-            .reported
-            .iter()
-            .any(|known| known.node == reported.by && (known.incarnation, known.sequence) >= told)
+            .table::<crate::state::ReportedUpTo>()
+            .told(&reported.by)
+            .is_some_and(|known| known >= told)
         {
             return Some(Outcome::Done(Answer::of(&proto::Noted {})));
         }

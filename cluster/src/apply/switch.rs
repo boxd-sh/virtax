@@ -41,10 +41,8 @@ fn expected(state: &State, switch: &proto::Switch) -> Result<(), &'static str> {
     }
     let told = (switch.incarnation, switch.sequence);
     let applied = state
-        .reported
-        .iter()
-        .find(|known| known.node == switch.from)
-        .map(|known| (known.incarnation, known.sequence));
+        .table::<crate::state::ReportedUpTo>()
+        .told(&switch.from);
     if told != (0, 0) && applied.is_none_or(|applied| applied < told) {
         return Err("a report the worker made before the switch is not applied yet");
     }
