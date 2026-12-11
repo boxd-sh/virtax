@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use super::{
@@ -1319,6 +1319,9 @@ mod ordered_tests;
 #[cfg(test)]
 mod zone_later_tests;
 
+#[cfg(test)]
+mod refresh_tests;
+
 pub(super) fn host_resolved(state: &mut State, change: proto::HostResolved) -> Applied {
     host_at(state, &change.host)?;
     change_host(state, &change.host, |host| host.resolves = change.resolves);
@@ -1397,43 +1400,43 @@ fn address_records(name: &str, addresses: &[IpAddr]) -> Vec<proto::DnsRecord> {
         .collect()
 }
 
+/// Writes each zone's records of its hosts again, and each other host's
+/// addresses: a zone once, its hosts' records taken out and put last in the
+/// hosts' order, which is what taking out and putting them host by host
+/// leaves, hostnames being unique.
 pub(super) fn refresh_hosts(state: &mut State) {
     refresh_own_names(state, &[]);
     let addresses = host_addresses(state);
-    let hosts: Vec<(String, Option<String>)> = state
-        .table::<Hosts>()
-        .in_order()
-        .map(|host| {
-            let zone = match &host.dns {
-                Some(Dns::Cluster(by)) => Some(by.zone.clone()),
-                _ => None,
-            };
-            (host.hostname.clone(), zone)
-        })
-        .collect();
-    for (hostname, zone) in hosts {
-        match zone {
-            Some(zone) => {
-                change_zone(state, &zone, |zone| {
-                    zone.records
-                        .retain(|record| record.name != hostname || record.by() != By::Cluster);
-                    zone.records.extend(address_records(&hostname, &addresses));
-                });
-            }
-            None => {
-                if let Some(id) = state
-                    .table::<Hosts>()
-                    .named(&hostname)
-                    .map(|host| host.id.clone())
-                {
-                    change_host(state, &id, |host| {
-                        host.dns = Some(Dns::Owner(proto::host::ByOwner {
-                            addresses: addresses.iter().map(ToString::to_string).collect(),
-                        }));
-                    });
-                }
-            }
+    let mut zones: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut owned: Vec<String> = Vec::new();
+    for host in state.table::<Hosts>().in_order() {
+        match &host.dns {
+            Some(Dns::Cluster(by)) => zones
+                .entry(by.zone.clone())
+                .or_default()
+                .push(host.hostname.clone()),
+            _ => owned.push(host.id.clone()),
         }
+    }
+    for (zone, hostnames) in zones {
+        let names: HashSet<&str> = hostnames.iter().map(String::as_str).collect();
+        change_zone(state, &zone, |zone| {
+            zone.records.retain(|record| {
+                !names.contains(record.name.as_str()) || record.by() != By::Cluster
+            });
+            zone.records.extend(
+                hostnames
+                    .iter()
+                    .flat_map(|hostname| address_records(hostname, &addresses)),
+            );
+        });
+    }
+    for id in owned {
+        change_host(state, &id, |host| {
+            host.dns = Some(Dns::Owner(proto::host::ByOwner {
+                addresses: addresses.iter().map(ToString::to_string).collect(),
+            }));
+        });
     }
 }
 
