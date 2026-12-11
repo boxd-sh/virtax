@@ -32,6 +32,19 @@ for file in "$root"/cluster/tests/same_state/*.rs; do
     fi
     cp "$file" "$tree/cluster/tests/same_state/"
 done
+# A start is handed over whole, as bytes, since the agreed state's Rust type
+# may hold no field for some of what it lists; an adapter of before that has
+# no way to take one in is given the one every adapter since P0 can have.
+adapter="$tree/cluster/tests/same_state/adapter.rs"
+if [ -f "$adapter" ] && ! grep -q 'pub fn hold_whole' "$adapter"; then
+    cat >> "$adapter" <<'RUST'
+
+/// The state a node holds, taken in from the agreed state written whole.
+pub fn hold_whole(whole: &[u8]) -> Held {
+    State::decode(whole).expect("a start the harness wrote reads")
+}
+RUST
+fi
 for crate in prost-reflect protox; do
     if ! grep -q "^$crate" "$tree/cluster/Cargo.toml"; then
         sed -i "/^\[dev-dependencies\]/a $crate.workspace = true" "$tree/cluster/Cargo.toml"

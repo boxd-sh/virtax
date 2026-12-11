@@ -1206,6 +1206,13 @@ pub(crate) mod allocations {
     thread_local! {
         static COUNTING: Cell<bool> = const { Cell::new(false) };
         static COUNTED: Cell<u64> = const { Cell::new(0) };
+        static HELD: Cell<i64> = const { Cell::new(0) };
+    }
+
+    fn held(by: i64) {
+        if COUNTING.try_with(Cell::get).unwrap_or(false) {
+            let _ = HELD.try_with(|held| held.set(held.get() + by));
+        }
     }
 
     struct Counting;
@@ -1218,11 +1225,13 @@ pub(crate) mod allocations {
             if COUNTING.with(Cell::get) {
                 COUNTED.with(|counted| counted.set(counted.get() + 1));
             }
+            held(layout.size() as i64);
             // SAFETY: as the caller asked of this allocator.
             unsafe { System.alloc(layout) }
         }
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            held(-(layout.size() as i64));
             // SAFETY: as the caller asked of this allocator.
             unsafe { System.dealloc(ptr, layout) }
         }
@@ -1231,6 +1240,7 @@ pub(crate) mod allocations {
             if COUNTING.with(Cell::get) {
                 COUNTED.with(|counted| counted.set(counted.get() + 1));
             }
+            held(size as i64 - layout.size() as i64);
             // SAFETY: as the caller asked of this allocator.
             unsafe { System.realloc(ptr, layout, size) }
         }
@@ -1238,6 +1248,16 @@ pub(crate) mod allocations {
 
     #[global_allocator]
     static ALLOCATOR: Counting = Counting;
+
+    /// How many bytes what `call` gives back holds, as this thread allocated
+    /// and freed them meanwhile.
+    pub(crate) fn holding<T>(call: impl FnOnce() -> T) -> (T, i64) {
+        HELD.with(|held| held.set(0));
+        COUNTING.with(|counting| counting.set(true));
+        let made = call();
+        COUNTING.with(|counting| counting.set(false));
+        (made, HELD.with(Cell::get))
+    }
 
     /// How many allocations `call` made on this thread.
     pub(crate) fn counted(call: impl FnOnce()) -> u64 {
@@ -1306,4 +1326,5 @@ mod bytes;
 mod derived;
 mod images;
 mod indexes;
+mod walk;
 mod writes;

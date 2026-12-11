@@ -356,6 +356,9 @@ pub fn exec_start(start: Option<&inside::ExecStart>) -> Result<(), Status> {
     if exec.command.is_empty() {
         return Err(not_given(&at.then("command")));
     }
+    if exec.env.contains_key("") {
+        return Err(not_given(&at.then("env").key("")));
+    }
     some_filled(exec.user.as_ref(), &at.then("user"))
 }
 

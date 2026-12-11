@@ -604,6 +604,16 @@ async fn inside_and_file_requests_name_what_they_leave_out() {
             exec: Some(command(vec![s("ls")], Some(""))),
         })))
     );
+    case!(
+        r#"start.exec.env[""]"#,
+        i.exec(exec(Some(inside::ExecStart {
+            machine: s("mch_x"),
+            exec: Some(inside::Exec {
+                env: [(s(""), s("1")), (s("A"), s("2"))].into(),
+                ..command(vec![s("ls")], None)
+            }),
+        })))
+    );
 
     let tunnel = |start: Option<inside::TunnelStart>| {
         tokio_stream::iter(vec![inside::TunnelRequest {
@@ -1543,6 +1553,7 @@ async fn a_lawful_request_that_leaves_out_only_what_it_may_gets_past_what_must_b
     use certificate::certificate_client::CertificateClient;
     use cluster::cluster_client::ClusterClient;
     use disk::disk_client::DiskClient;
+    use fs::fs_client::FsClient;
     use gateway::gateway_client::GatewayClient;
     use host::host_client::HostClient;
     use inside::inside_client::InsideClient;
@@ -1569,6 +1580,7 @@ async fn a_lawful_request_that_leaves_out_only_what_it_may_gets_past_what_must_b
     let mut rc = RegistryCredentialClient::with_interceptor(api.clone(), proof.clone());
     let mut a = AccessClient::with_interceptor(api.clone(), proof.clone());
     let mut cs = ClusterClient::with_interceptor(api.clone(), proof.clone());
+    let mut f = FsClient::with_interceptor(api.clone(), proof.clone());
 
     let mut refused = Vec::new();
     let unnamed = || {
@@ -1908,6 +1920,129 @@ async fn a_lawful_request_that_leaves_out_only_what_it_may_gets_past_what_must_b
                 })),
             }),
             applies: None,
+        })
+    );
+    lawful!(
+        refused,
+        "Inside.Exec",
+        i.exec(tokio_stream::iter(vec![inside::ExecRequest {
+            request: Some(inside::exec_request::Request::Start(inside::ExecStart {
+                machine: s("mch_x"),
+                exec: Some(inside::Exec {
+                    command: vec![s("ls")],
+                    env: [(s("A"), s(""))].into(),
+                    ..Default::default()
+                }),
+            })),
+        }]))
+    );
+    lawful!(
+        refused,
+        "Inside.Environment with a secret file",
+        i.environment(inside::EnvironmentRequest {
+            machine: s("mch_x"),
+            environment: Some(model::Environment {
+                files: vec![file("/run/key", secret_ref("sto_x", "N"), None)],
+                ..Default::default()
+            }),
+        })
+    );
+    lawful!(
+        refused,
+        "Fs.Read",
+        f.read(fs::ReadRequest {
+            machine: s("mch_x"),
+            path: b"/etc/hostname".to_vec(),
+            ..Default::default()
+        })
+    );
+    lawful!(
+        refused,
+        "Fs.Stat",
+        f.stat(fs::StatRequest {
+            machine: s("mch_x"),
+            path: b"/etc".to_vec(),
+            user: None,
+        })
+    );
+    lawful!(
+        refused,
+        "Fs.List",
+        f.list(fs::ListRequest {
+            machine: s("mch_x"),
+            path: b"/etc".to_vec(),
+            user: None,
+        })
+    );
+    lawful!(
+        refused,
+        "Fs.Mkdir",
+        f.mkdir(fs::MkdirRequest {
+            machine: s("mch_x"),
+            path: b"/srv/new".to_vec(),
+            ..Default::default()
+        })
+    );
+    lawful!(
+        refused,
+        "Fs.Remove",
+        f.remove(fs::RemoveRequest {
+            machine: s("mch_x"),
+            path: b"/srv/old".to_vec(),
+            ..Default::default()
+        })
+    );
+    lawful!(
+        refused,
+        "Fs.Realpath",
+        f.realpath(fs::RealpathRequest {
+            machine: s("mch_x"),
+            path: b"/etc/../etc".to_vec(),
+            user: None,
+        })
+    );
+    lawful!(
+        refused,
+        "Fs.Rename",
+        f.rename(fs::RenameRequest {
+            machine: s("mch_x"),
+            from: b"/srv/a".to_vec(),
+            to: b"/srv/b".to_vec(),
+            ..Default::default()
+        })
+    );
+    lawful!(
+        refused,
+        "Point.List",
+        pt.list(point::ListRequest {
+            of: None,
+            matching: None,
+        })
+    );
+    lawful!(
+        refused,
+        "Registry.List",
+        rc.list(registry::ListRequest {
+            matching: None,
+            registry: None,
+        })
+    );
+    lawful!(
+        refused,
+        "Gateway.List",
+        g.list(gateway::ListRequest {
+            range: None,
+            machine: None,
+            matching: None,
+        })
+    );
+    lawful!(
+        refused,
+        "Port.List",
+        p.list(port::ListRequest {
+            range: None,
+            machine: None,
+            matching: None,
         })
     );
     assert!(

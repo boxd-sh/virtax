@@ -279,7 +279,12 @@ export interface Machines {
   back(machine: Ref<Machine>, options?: { silent?: boolean } & Cancel): Promise<Machine>;
   moving(machine: Ref<Machine>, options?: Cancel): AsyncIterable<MoveProgress>;
 
-  /** Gives the machine one more block or net, under the name it has: one call. */
+  /**
+   * Gives the machine one more block or net, under the name it has: one call. A device without a name gets the next
+   * free name of its kind, `block0` or `net0` and so on: reads the machine, then adds the device. Two unnamed devices
+   * added at once can pick the same name, and the second is refused with `name-in-use`; where that matters, give each
+   * a name of your own.
+   */
   addDevice(machine: Ref<Machine>, device: Device): Promise<Machine>;
   /**
    * Gives the machine the disk as one more block under the next free name, `block0`, `block1` and so on: reads the

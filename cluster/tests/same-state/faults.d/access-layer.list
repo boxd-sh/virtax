@@ -1,5 +1,5 @@
 # The access layer's (P0's) seeded faults: name[@tests it must fail]|file|what it does|perl substitution (no @: the same_state run)
-put-moves-last@state::tests|cluster/src/state/table.rs|a put of a key held moves its row last|s/Some\(\(number, _\)\) => \*number,/Some((number, _)) => { self.order.remove_mut(number); let number = self.next; self.next += 1; self.order.insert_mut(number, key.clone()); number }/
+put-moves-last@state::tests|cluster/src/state/table.rs|a put of a key held moves its row last|s/Some\(\(number, _\)\) => \*number,/Some((number, _)) => { self.order.remove_mut(number); let number = self.next; self.next += 1; number }/
 index-delete-lost@state::tests|cluster/src/state/table.rs|a row deleted stays in its index|s/for value in gone\.iter\(\)\.filter\(\|value\| !made\.contains\(value\)\) \{/for value in gone.iter().filter(|_| false) {/
 encoder-at-end@state::tests|cluster/src/state/kinds.rs|a kind's rows are written after every other field|s/fields\.next_if\(\|\(held, _\)\| \*held < number\)/fields.next_if(|_| false)/
 length-without-tables|cluster/src/state.rs|the state's length leaves out its tables|s/prost::Message::encoded_len\(&self\.agreed\) \+ self\.tables\.encoded_len\(\)/prost::Message::encoded_len(\&self.agreed)/

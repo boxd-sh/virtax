@@ -3,6 +3,7 @@
 
 use std::fmt::Debug;
 use std::ops::RangeBounds;
+use std::sync::Arc;
 
 use rpds::{RedBlackTreeMapSync, RedBlackTreeSetSync};
 
@@ -367,10 +368,12 @@ impl Cost {
     }
 }
 
-/// A kind's rows by key, in blob order, with the indexes it declares.
+/// A kind's rows by key, in blob order, with the indexes it declares. Each
+/// row is held once and shared by both maps, so that a walk in blob order
+/// reads the rows where they lie, without looking each key up again.
 pub struct Table<K: Kind> {
-    rows: RedBlackTreeMapSync<K::Key, (u64, K::Row)>,
-    order: RedBlackTreeMapSync<u64, K::Key>,
+    rows: RedBlackTreeMapSync<K::Key, (u64, Arc<K::Row>)>,
+    order: RedBlackTreeMapSync<u64, Arc<K::Row>>,
     next: u64,
     indexes: K::Indexes,
 }
@@ -473,10 +476,10 @@ impl<K: Kind> Table<K> {
         self.ordered()
     }
 
-    fn ordered(&self) -> impl Iterator<Item = &K::Row> {
-        self.order
-            .iter()
-            .filter_map(|(_, key)| self.rows.get(key).map(|(_, row)| row))
+    /// The one walk of the rows in blob order, which every other walk of
+    /// the whole kind (in_order, the encoder, equality, Debug) goes through.
+    fn ordered(&self) -> impl DoubleEndedIterator<Item = &K::Row> {
+        self.order.values().map(|row| &**row)
     }
 
     fn tallied(&self, read: u64, written: u64, walks: u64) {
@@ -485,7 +488,7 @@ impl<K: Kind> Table<K> {
 
     pub fn get(&self, key: &K::Key) -> Option<&K::Row> {
         self.tallied(1, 0, 0);
-        self.rows.get(key).map(|(_, row)| row)
+        self.rows.get(key).map(|(_, row)| &**row)
     }
 
     pub fn len(&self) -> usize {
@@ -501,7 +504,7 @@ impl<K: Kind> Table<K> {
     pub fn scan(&self, keys: impl RangeBounds<K::Key>) -> impl Iterator<Item = &K::Row> {
         self.rows.range(keys).map(|(_, (_, row))| {
             self.tallied(1, 0, 0);
-            row
+            &**row
         })
     }
 
@@ -535,17 +538,34 @@ impl<K: Kind> Table<K> {
     pub fn by_in_order<I: Index<K>>(
         &self,
         values: impl RangeBounds<I::Value>,
-    ) -> impl Iterator<Item = &K::Row>
+    ) -> impl DoubleEndedIterator<Item = &K::Row>
     where
         K::Indexes: Has<K, I>,
     {
-        let mut found: Vec<(u64, &K::Row)> = self
-            .indexes
-            .entries()
-            .keys(values)
+        self.by_place(self.indexes.entries().keys(values))
+    }
+
+    /// The rows of `keys` in blob order, each once: a key with no row gives
+    /// none. Reads those rows alone, one read each key, for a reader that
+    /// walks a few rows in the order a walk of the list would have.
+    pub fn in_order_of<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k K::Key>,
+    ) -> impl DoubleEndedIterator<Item = &K::Row> {
+        self.by_place(keys)
+    }
+
+    /// The rows of `keys` sorted by their places in blob order, each once:
+    /// the one order [`Table::in_order_of`] and [`Table::by_in_order`] give.
+    fn by_place<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k K::Key>,
+    ) -> impl DoubleEndedIterator<Item = &K::Row> {
+        let mut found: Vec<(u64, &K::Row)> = keys
+            .into_iter()
             .filter_map(|key| {
                 self.tallied(1, 0, 0);
-                self.rows.get(key).map(|(number, row)| (*number, row))
+                self.rows.get(key).map(|(number, row)| (*number, &**row))
             })
             .collect();
         found.sort_by_key(|(number, _)| *number);
@@ -618,9 +638,10 @@ impl<K: Kind> Table<K> {
         self.get(holder)
     }
 
-    /// Every row in blob order: a walk of the whole kind, which a change is
-    /// never to need once its reads go through keys and indexes.
-    pub fn in_order(&self) -> impl Iterator<Item = &K::Row> {
+    /// Every row in blob order, from either end: a walk of the whole kind,
+    /// which a change is never to need once its reads go through keys and
+    /// indexes.
+    pub fn in_order(&self) -> impl DoubleEndedIterator<Item = &K::Row> {
         self.tallied(0, 0, 1);
         self.ordered()
     }
@@ -637,25 +658,26 @@ impl<K: Kind> Table<K> {
         self.indexes.clash(&key, &row)?;
         let held = self.rows.get(&key).cloned();
         self.indexes
-            .write(&key, held.as_ref().map(|(_, before)| before), Some(&row));
+            .write(&key, held.as_ref().map(|(_, before)| &**before), Some(&row));
         let number = match &held {
             Some((number, _)) => *number,
             None => {
                 let number = self.next;
                 self.next += 1;
-                self.order.insert_mut(number, key.clone());
                 number
             }
         };
+        let row = Arc::new(row);
+        self.order.insert_mut(number, Arc::clone(&row));
         self.rows.insert_mut(key, (number, row));
-        Ok((number, held.map(|(_, before)| before)))
+        Ok((number, held.map(|(_, before)| Arc::unwrap_or_clone(before))))
     }
 
     /// The row of `key`, uncounted: for the state's write of it, which
     /// works out what that write feeds before it is made and is counted
     /// itself.
     pub(super) fn held(&self, key: &K::Key) -> Option<&K::Row> {
-        self.rows.get(key).map(|(_, row)| row)
+        self.rows.get(key).map(|(_, row)| &**row)
     }
 
     /// Takes the row of `key` out, with its place in blob order, and answers
@@ -663,18 +685,16 @@ impl<K: Kind> Table<K> {
     pub(crate) fn delete(&mut self, key: &K::Key) -> Option<(u64, K::Row)> {
         self.tallied(0, 1, 0);
         let (number, row) = self.rows.get(key).cloned()?;
-        self.indexes.write(key, Some(&row), None);
+        self.indexes.write(key, Some(&*row), None);
         self.rows.remove_mut(key);
         self.order.remove_mut(&number);
-        Some((number, row))
+        Some((number, Arc::unwrap_or_clone(row)))
     }
 
     /// The rows in blob order with the number of each one's place, for the
     /// tests that follow a table by what its writes touched.
     #[cfg(test)]
     pub(crate) fn placed(&self) -> impl Iterator<Item = (u64, &K::Row)> {
-        self.order
-            .iter()
-            .filter_map(|(number, key)| self.rows.get(key).map(|(_, row)| (*number, row)))
+        self.order.iter().map(|(number, row)| (*number, &**row))
     }
 }

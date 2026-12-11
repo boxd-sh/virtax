@@ -288,6 +288,31 @@ impl State {
         Ok(before)
     }
 
+    /// Changes the row of `key` where it stands: `change` is run on a copy,
+    /// and the copy is put back ([`State::put`]) only if it differs, so a
+    /// row left as it was is not noted touched. Gives what `change` gave,
+    /// or the put's refusal, with nothing changed; `None` when there is no
+    /// row of `key`. `change` cannot reach the state, so nothing reads it
+    /// while the row is half written. A `change` that alters the row's key
+    /// panics, before anything is written.
+    pub fn update<K: Held, T>(
+        &mut self,
+        key: &K::Key,
+        change: impl FnOnce(&mut K::Row) -> T,
+    ) -> Option<Result<T, ClashOf<K>>> {
+        let held = self.table::<K>().get(key)?;
+        let mut row = held.clone();
+        let made = change(&mut row);
+        if row == *held {
+            return Some(Ok(made));
+        }
+        assert!(
+            K::key(&row) == *key,
+            "a row changed where it stands keeps its key"
+        );
+        Some(self.put::<K>(row).map(|_| made))
+    }
+
     /// Takes the row of `key` out, as [`Table`] says, and notes it touched.
     pub fn delete<K: Held>(&mut self, key: &K::Key) -> Option<K::Row> {
         let derived = match K::table(&self.tables).held(key) {

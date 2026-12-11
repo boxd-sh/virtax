@@ -272,3 +272,93 @@ fn comparing_writing_or_showing_a_table_costs_a_walk_of_it() {
         assert!(!cost.fits(100, 0), "{what} walks the kind: {cost:?}");
     }
 }
+
+#[test]
+fn an_update_that_leaves_the_row_as_it_was_writes_nothing_and_notes_nothing() {
+    let mut state = read(vec![account("a", "x", 1), account("b", "x", 2)]);
+    drop(state.take_touched());
+    let before = state.clone();
+    let mut given = None;
+    let cost = cost_of(|| {
+        given = state.update::<Accounts, _>(&"a".into(), |row| row.credentials.len());
+    });
+    assert_eq!(given, Some(Ok(1)), "what the change gave");
+    assert_eq!((cost.read, cost.written), (1, 0), "a get, and no put");
+    assert!(state.take_touched().is_empty());
+    assert_eq!(state, before);
+    let reset = state.update::<Accounts, _>(&"b".into(), |row| {
+        row.credentials = vec![9];
+        row.credentials = vec![2];
+    });
+    assert_eq!(reset, Some(Ok(())));
+    assert!(
+        state.take_touched().is_empty(),
+        "changed and changed back within the change: as it was"
+    );
+}
+
+#[test]
+fn an_update_is_noted_once_and_keeps_the_row_s_place() {
+    let mut state = read(vec![
+        account("a", "x", 1),
+        account("b", "x", 2),
+        account("c", "x", 3),
+    ]);
+    drop(state.take_touched());
+    let before = state.clone();
+    let places = placed(&state);
+    for credential in [5, 6] {
+        let done =
+            state.update::<Accounts, _>(&"b".into(), |row| row.credentials = vec![credential]);
+        assert_eq!(done, Some(Ok(())));
+    }
+    let after: Vec<u64> = placed(&state).into_iter().map(|(at, _)| at).collect();
+    assert_eq!(
+        after,
+        places.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
+        "every row where it stood"
+    );
+    let touched = state.take_touched();
+    let changed = changed(&touched);
+    assert_eq!(changed.len(), 1, "one key noted: {changed:?}");
+    let wrote = &changed["b"];
+    assert_eq!(
+        (
+            wrote
+                .before
+                .as_ref()
+                .map(|placed| (placed.at, placed.row.credentials.clone())),
+            wrote
+                .after
+                .as_ref()
+                .map(|placed| (placed.at, placed.row.credentials.clone())),
+        ),
+        (Some((places[1].0, vec![2])), Some((places[1].0, vec![6]))),
+        "from the row before the first update to the row after the last, at one place"
+    );
+    assert_eq!(followed(&before, &touched), placed(&state));
+}
+
+#[test]
+fn an_update_of_a_key_without_a_row_runs_nothing() {
+    let mut state = read(vec![account("a", "x", 1)]);
+    drop(state.take_touched());
+    let ran = Cell::new(false);
+    let given = state.update::<Accounts, _>(&"nobody".into(), |_| ran.set(true));
+    assert_eq!(given, None);
+    assert!(!ran.get());
+    assert!(state.take_touched().is_empty());
+}
+
+#[test]
+fn an_update_that_changes_the_row_s_key_panics_and_changes_nothing() {
+    let mut state = read(vec![account("a", "x", 1)]);
+    drop(state.take_touched());
+    let before = state.clone();
+    let renamed = catch_unwind(AssertUnwindSafe(|| {
+        state.update::<Accounts, _>(&"a".into(), |row| row.issuer = String::from("z"))
+    }));
+    assert!(renamed.is_err());
+    assert_eq!(state, before);
+    assert!(state.take_touched().is_empty());
+}

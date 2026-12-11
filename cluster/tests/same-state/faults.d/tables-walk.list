@@ -1,0 +1,7 @@
+# tables-walk's seeded faults: name[@tests it must fail]|file|what it does|perl substitution (no @: the same_state run)
+row-in-one-map@state::tests|cluster/src/state/table.rs|a put of a key held replaces its row in the key map only|s/        self\.order\.insert_mut\(number, Arc::clone\(&row\)\);\n/        if held.is_none() { self.order.insert_mut(number, Arc::clone(\&row)); }\n/
+index-from-old-row@state::tests|cluster/src/state/table.rs|a put files its row under the values of the row it replaces|s/held\.as_ref\(\)\.map\(\|\(_, before\)\| &\*\*before\), Some\(&row\)\)/held.as_ref().map(|(_, before)| \&**before), Some(held.as_ref().map_or(\&row, |(_, before)| \&**before)))/
+walk-in-key-order@state::tests|cluster/src/state/table.rs|the walk in blob order walks the rows in key order|s/self\.order\.values\(\)\.map\(\|row\| &\*\*row\)/self.rows.values().map(|(_, row)| \&**row)/
+in-order-of-twice@state::tests|cluster/src/state/table.rs|the rows of keys given twice come twice|s/        found\.dedup_by_key\(\|\(number, _\)\| \*number\);\n//
+update-unchanged-put@state::tests|cluster/src/state.rs|an update that changed nothing puts the row back|s/        if row == \*held \{\n            return Some\(Ok\(made\)\);\n        \}\n//
+update-not-noted@state::tests|cluster/src/state.rs|an update writes the table without noting it touched|s/Some\(self\.put::<K>\(row\)\.map\(\|_\| made\)\)/Some(K::table_mut(\&mut self.tables).put(row).map(|_| made))/
