@@ -334,6 +334,25 @@ message State {
   uint32 rules = 39;
   // What each control node's build applies, by name, as it said.
   map<string, Applies> control_applies = 40;
+  // From rules 5, the number each member was taken in under: the order the
+  // nodes joined in, kept beside the members and never in them.
+  repeated TakenIn members_taken = 41;
+  // From rules 5, the last number given for each kind taken in under one,
+  // by the kind's field.
+  repeated Counter counted = 42;
+}
+
+// A thing of an ordered kind and the number it was taken in under, counted
+// for its kind and never given twice.
+message TakenIn {
+  uint64 number = 1;
+  string thing = 2;
+}
+
+// The last number given for one ordered kind.
+message Counter {
+  string kind = 1;
+  uint64 given = 2;
 }
 
 message Listener {

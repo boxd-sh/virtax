@@ -3,6 +3,7 @@
 //! has none of their rows. One is a table with a unique index that feeds;
 //! the other a list keyed by place, which is not a table and not a kind.
 
+use super::super::keys::{KeptRows, NotHeld};
 use super::{State, account};
 use crate::proto;
 use crate::state::{Counted, Derived, Feeds, Field, Holding, Kind, Registered, Unreadable};
@@ -111,8 +112,27 @@ impl Holding for Positions<Numbered> {
         but(&self.rows) == but(&other.rows)
     }
 
+    fn stand_by_key(&mut self) {}
+
     fn put_again(_: &mut State, _: &[usize]) -> bool {
         false
+    }
+}
+
+impl KeptRows for Positions<Numbered> {
+    fn keyed(&self) -> impl Iterator<Item = (u64, &proto::Segment)> {
+        (0..).zip(self.rows.iter())
+    }
+
+    fn from_keyed(rows: Vec<(u64, proto::Segment)>) -> Result<Self, NotHeld> {
+        let mut held = Vec::with_capacity(rows.len());
+        for (at, (key, row)) in (0..).zip(rows) {
+            if key != at {
+                return Err(NotHeld::Hole { at });
+            }
+            held.push(row);
+        }
+        Ok(Self { rows: held })
     }
 }
 
@@ -125,7 +145,7 @@ fn place(at: u64, on: &str) -> proto::Segment {
 }
 
 /// A row put on at the end, through the state's write.
-fn append(state: &mut State, on: &str) {
+pub(in crate::state) fn append(state: &mut State, on: &str) {
     let at = Numbered::holding(state.test_tables(&super::ONLY)).len() as u64;
     state.write::<Numbered>(at, Some(place(at, on)), |holding, row| {
         holding.rows.push(row?);
@@ -134,7 +154,7 @@ fn append(state: &mut State, on: &str) {
 }
 
 /// The row at `at` set anew, through the state's write.
-fn set(state: &mut State, at: u64, on: &str) -> Option<proto::Segment> {
+pub(in crate::state) fn set(state: &mut State, at: u64, on: &str) -> Option<proto::Segment> {
     state.write::<Numbered>(at, Some(place(at, on)), |holding, row| {
         let held = holding.rows.get_mut(usize::try_from(at).ok()?)?;
         Some((at, Some(std::mem::replace(held, row?))))

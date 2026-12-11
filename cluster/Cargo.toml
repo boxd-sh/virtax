@@ -33,7 +33,7 @@ opentelemetry = { workspace = true, optional = true }
 virtax-program = { workspace = true, features = ["config"] }
 
 [dev-dependencies]
-virtax-cluster = { path = ".", features = ["from-rest"] }
+virtax-cluster = { path = ".", features = ["from-rest", "rules-five"] }
 opentelemetry_sdk.workspace = true
 prost-reflect.workspace = true
 protox.workspace = true
@@ -48,6 +48,8 @@ sha2.workspace = true
 telemetry = ["dep:opentelemetry", "virtax-program/otel"]
 counted = []
 from-rest = []
+keeper-rig = []
+rules-five = []
 
 [lints]
 workspace = true
@@ -63,3 +65,8 @@ test = true
 [[example]]
 name = "order"
 test = true
+
+[[example]]
+name = "powercut"
+path = "examples/powercut/main.rs"
+required-features = ["keeper-rig"]

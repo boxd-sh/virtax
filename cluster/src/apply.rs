@@ -1249,13 +1249,19 @@ pub(crate) fn listed_layers(state: &State) -> Vec<&proto::StoredLayer> {
     state.table::<Layers>().in_order().collect()
 }
 
-/// The volumes of `disks`, in the order the state lists them.
+/// The volumes of `disks`: from the fifth rules in the order of `disks`, a
+/// machine's disks in the order it has its blocks, its boot disk first;
+/// below them in the order the state lists the volumes.
 fn volumes_of<'a, 'd>(
     state: &'a State,
     disks: impl IntoIterator<Item = &'d str>,
 ) -> Vec<&'a proto::Volume> {
     let disks: Vec<String> = disks.into_iter().map(String::from).collect();
-    state.table::<Volumes>().in_order_of(&disks).collect()
+    let volumes = state.table::<Volumes>();
+    match crate::rules::fifth(state) {
+        true => disks.iter().filter_map(|disk| volumes.get(disk)).collect(),
+        false => volumes.in_order_of(&disks).collect(),
+    }
 }
 
 /// The volumes whose chain has the disk layer `layer`, by name: no order.
@@ -1681,9 +1687,15 @@ mod disk_waiting_tests;
 fn empty(state: &mut State, layer: &str) -> Applied {
     given(layer, "the empty layer")?;
     let name = disk_layer(layer);
-    let named = state
-        .table::<Volumes>()
-        .by_in_order::<VolumeByLayer>(String::from(layer)..=String::from(layer));
+    let volumes = state.table::<Volumes>();
+    let named: Vec<&proto::Volume> = match crate::rules::fifth(state) {
+        true => volumes
+            .by::<VolumeByLayer>(String::from(layer)..=String::from(layer))
+            .collect(),
+        false => volumes
+            .by_in_order::<VolumeByLayer>(String::from(layer)..=String::from(layer))
+            .collect(),
+    };
     let mut frozen = false;
     for volume in named {
         if volume.open.is_some() {
@@ -1749,7 +1761,7 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
             "rules every control node and every member can apply, as the state says",
         ));
     }
-    state.rules = raise.to;
+    crate::rules::fifth::raised_to(state, raise.to);
     noted()
 }
 
@@ -2583,6 +2595,9 @@ fn lines_up(point: &model::Point, ours: &[model::device::Kind]) -> Result<(), Re
 
 #[cfg(test)]
 mod placement_tests;
+
+#[cfg(test)]
+mod fifth_tests;
 
 fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
     let by = change.described.unwrap_or_default();

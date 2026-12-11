@@ -5,7 +5,9 @@
 # in the harness. A fault whose name ends in @FILTER (a filter of the cluster
 # crate's own tests) is run against those tests instead, and one whose name
 # ends in @CRATE=FILTER (virtax-control=drain::tests) against that crate's
-# tests; either is caught only when a test that fails is named.
+# tests, and one whose name ends in @CRATE/TEST=FILTER
+# (virtax-cluster/raise_five=raised) against that crate's integration test
+# TEST; each is caught only when a test that fails is named.
 #
 #   cluster/tests/same-state/faults [NAME...]
 set -euo pipefail
@@ -30,12 +32,18 @@ for fault in "${faults[@]}"; do
     IFS='|' read -r name file what substitution <<<"$fault"
     tests=
     crate=virtax-cluster
+    tested=()
     if [[ "$name" == *@* ]]; then
         tests=${name#*@}
         name=${name%%@*}
         if [[ "$tests" == *=* ]]; then
             crate=${tests%%=*}
             tests=${tests#*=}
+            if [[ "$crate" == */* ]]; then
+                targets=(--test "${crate#*/}")
+                crate=${crate%%/*}
+                tested=("${targets[@]}")
+            fi
         fi
     fi
     if [ "$#" -gt 0 ]; then
@@ -63,6 +71,7 @@ for fault in "${faults[@]}"; do
         if [ "$crate" != virtax-cluster ]; then
             targets=()
         fi
+        [ "${#tested[@]}" -eq 0 ] || targets=("${tested[@]}")
         if said=$(CARGO_TARGET_DIR="${SAME_STATE_TARGET:-$root/target/same-state-faults}" \
             cargo test --quiet --manifest-path "$tree/Cargo.toml" -p "$crate" "${targets[@]}" "$tests" 2>&1); then
             echo "$name: NOT CAUGHT by the tests $tests: $what"

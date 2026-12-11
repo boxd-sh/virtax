@@ -25,7 +25,7 @@ fn id(index: u64) -> LogIdOf<Types> {
     LogIdOf::<Types>::new(CommittedLeaderIdOf::<Types>::new(1, 7), index)
 }
 
-fn generated() -> Vec<proto::Change> {
+pub(super) fn generated() -> Vec<proto::Change> {
     let bytes = std::fs::read(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/rules-four/log"),
     )
@@ -38,7 +38,7 @@ fn generated() -> Vec<proto::Change> {
     changes
 }
 
-fn raise(to: u32) -> proto::Change {
+pub(super) fn raise(to: u32) -> proto::Change {
     proto::Change {
         change: Some(Kind::RaiseRules(proto::RaiseRules { to })),
     }
@@ -68,7 +68,7 @@ fn changes() -> (Vec<proto::Change>, usize) {
     (changes, raised)
 }
 
-fn entries(changes: &[proto::Change]) -> Vec<EntryOf<Types>> {
+pub(super) fn entries(changes: &[proto::Change]) -> Vec<EntryOf<Types>> {
     changes
         .iter()
         .enumerate()
@@ -85,7 +85,7 @@ fn entries(changes: &[proto::Change]) -> Vec<EntryOf<Types>> {
         .collect()
 }
 
-fn applied(changes: &[proto::Change]) -> State {
+pub(super) fn applied(changes: &[proto::Change]) -> State {
     let mut state = State::default();
     for change in changes {
         apply(&mut state, change.clone());
@@ -93,7 +93,10 @@ fn applied(changes: &[proto::Change]) -> State {
     state
 }
 
-async fn fed(applies: proto::Applies, changes: &[proto::Change]) -> (State, Option<String>) {
+pub(super) async fn fed(
+    applies: proto::Applies,
+    changes: &[proto::Change],
+) -> (State, Option<String>) {
     let directory = tempfile::tempdir().expect("a directory");
     let mut log = Log::open(&directory.path().join("log")).expect("the log opens");
     let mut machine =

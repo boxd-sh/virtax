@@ -112,8 +112,7 @@ pub fn grows(state: &State, worker: &str, cpus: u32, more: u64) -> Result<(), Re
 
 pub fn pick(state: &State, need: Need, not: Option<&str>) -> Result<String, Refusal> {
     state
-        .table::<Members>()
-        .in_order()
+        .taken_order::<Members>()
         .enumerate()
         .filter(|(_, member)| super::is_worker(member) && member_name(member) != not)
         .filter_map(|(at, member)| Some((at, member, room(state, member, need)?)))

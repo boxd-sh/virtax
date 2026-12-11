@@ -1,0 +1,15 @@
+# The raise to rules 5's frame: its seeded faults: name[@tests it must fail]|file|what it does|perl substitution
+fifth-asked-as-fourth@rules::fifth|cluster/src/rules.rs|the fifth rules are taken to be agreed at the fourth|s/crate::rules_of\(state\) >= fifth::RULES/crate::rules_of(state) >= 4/
+raise-past-every-node@rules::fifth|cluster/src/apply.rs|a raise is taken though some node cannot apply its rules|s/    if !crate::rules::all_can\(state, raise\.to\) \{/    if false \&\& !crate::rules::all_can(state, raise.to) {/
+raise-to-fifth-not-held@raft::machine::fifth_tests|cluster/src/raft/machine.rs|a node goes on past a raise to rules its build does not apply|s/            can_follow\(applies, raise\.to\)\.err\(\)/            None/
+tests-raise-lowers@rules::fifth|cluster/src/rules/fifth.rs|the tests' raise lowers rules newer than the fifth|s/raised_to\(state, RULES\.max\(crate::rules_of\(state\)\)\);/raised_to(state, RULES);/
+scan-blind-to-constants@rules::fifth|cluster/src/rules/fifth/tests.rs|a comparison of rules with a constant goes unseen|s/\(by_number \|\| compared_with_a_constant\(line\)\)/by_number/
+scan-blind-to-at-least-five@rules::fifth|cluster/src/rules/fifth/tests.rs|a comparison of rules at least 5 goes unseen|s/">=5", ">4",/">=4", ">4",/
+raise-does-not-raise@virtax-cluster/raise_five=a_log_raised_to_the_fifth_rules|cluster/src/rules/fifth.rs|the raise leaves the rules where they were|s/    state\.rules = to;/    state.rules = to.min(4);/
+raise-leaves-put-order@fifth|cluster/src/rules/fifth.rs|the raise leaves every table in the order its rows were put|s/        state\.stand_by_key\(\);\n//
+table-not-switched@fifth|cluster/src/state/table.rs|a table told to stand in key order keeps standing by place|s/        self\.stands = Order::Keys;\n//
+waiting-kind-switched@fifth|cluster/src/state/kinds.rs|a kind whose order waits for its carrier is put in key order at the raise|s/                \$\(if !waits\(<\$kind as Field>::FIELD\) \{/                \$(if true {/
+decode-at-five-by-place@fifth|cluster/src/state/layer.rs|a state at the fifth rules is taken in with its tables by place|s/        if crate::rules::fifth\(&agreed\) \{\n            tables\.stand_by_key/        if false {\n            tables.stand_by_key/
+by-in-order-by-place-at-keys@fifth|cluster/src/state/table.rs|rows found by key are walked by place at the fifth rules|s/Order::Keys => found\.sort_by_key\(\x7c\(_, key, _\)\x7c \*key\)/Order::Keys => found.sort_by_key(\x7c(number, _, _)\x7c *number)/
+volumes-by-state-order-at-five@fifth|cluster/src/apply/place.rs|a machine's volumes are read in the order the state lists them at the fifth rules|s/    match crate::rules::fifth\(state\) \{/    match false {/
+empty-layer-not-by-key@fifth|cluster/src/apply.rs|an empty layer's disks are read in the order they stand at the fifth rules|s/        named\.sort_by\(\x7cone, other\x7c one\.name\.cmp\(&other\.name\)\);\n//
