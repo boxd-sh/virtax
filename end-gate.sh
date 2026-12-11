@@ -280,19 +280,13 @@ fi
 # ---------------------------------------------------------------------- G6
 if wanted G6; then
 # The head takes in the keeps the released build's node wrote (fixtures of
-# cluster/tests/takes-in, the takes_in test). Until #1103 is merged its files
-# are taken from its branch onto the gate's clone.
+# cluster/tests/takes-in, the takes_in test and tool, in the tree since
+# #1103 went in).
 say "G6: the head takes in what the released build keeps"
 g6=$root/wt-g6
 git -C "$clone" worktree add -q --detach "$g6" "$head_sha" >"$logs/g6-setup.log" 2>&1
-if [ ! -f "$g6/cluster/tests/takes_in.rs" ]; then
-    {
-        git -C "$g6" fetch -q origin gate-takes-in &&
-            git -C "$g6" checkout FETCH_HEAD -- cluster/examples/takes_in.rs cluster/tests/takes_in.rs \
-                cluster/tests/takes-in cluster/tests/same-state/before &&
-            echo "G6: the tool's files are taken from gate-takes-in $(git -C "$g6" rev-parse --short FETCH_HEAD)"
-    } >>"$logs/g6-setup.log" 2>&1 || fail G6 "the takes_in files could not be taken from gate-takes-in"
-fi
+[ -f "$g6/cluster/tests/takes_in.rs" ] && [ -f "$g6/cluster/examples/takes_in.rs" ] ||
+    fail G6 "the head has no takes_in test or tool (#1103 is not in it)"
 (cd "$g6" && timeout $T cargo test -p virtax-cluster --test takes_in --target-dir "$root/target-head" -- --include-ignored) \
     >"$logs/g6-takes-in.log" 2>&1 || fail G6 "the takes_in test fails (see g6-takes-in.log)"
 grep -E '^test result' "$logs/g6-takes-in.log" | tee -a "$logs/gate.log"
