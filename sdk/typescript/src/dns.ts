@@ -18,12 +18,14 @@ export interface DnsRecord {
   readonly by: "cluster" | "caller";
 }
 
+export type RecordToSet = Omit<DnsRecord, "by" | "ttl"> & { readonly ttl?: number };
+
 export interface Zones {
   create(options: { domain: string } & Described): Promise<Zone>;
   get(zone: Ref<Zone>): Promise<Zone>;
   list(options?: Matching): Promise<Zone[]>;
   update: Update<Zone>;
-  set(zone: Ref<Zone>, record: Omit<DnsRecord, "by">): Promise<Zone>;
+  set(zone: Ref<Zone>, record: RecordToSet): Promise<Zone>;
   unset(zone: Ref<Zone>, name: string, kind: RecordKind): Promise<Zone>;
   remove(zone: Ref<Zone>): Promise<void>;
 }

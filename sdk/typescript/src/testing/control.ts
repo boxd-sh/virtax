@@ -1166,6 +1166,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Zone.Get": ({ request }) => get("zone", state.zones, request["zone"]),
     "Zone.List": ({ request }) => ({ zones: listOf(state.zones, request) }),
     "Zone.Set": ({ request }) => {
+      if (!Number(request["ttl"] ?? 0)) throw new Failed("invalid", "the request leaves out ttl", { field: "ttl" }, "virtax.NotGiven");
       const z = get("zone", state.zones, request["zone"]);
       z["records"] = z["records"].filter((r: W) => !(r["name"] === request["name"] && r["kind"] === request["kind"]));
       z["records"].push({ name: request["name"], kind: request["kind"], values: request["values"], ttl: request["ttl"], by: "BY_CALLER" });

@@ -44,6 +44,7 @@ pub struct State {
     pub disks: Mutex<HashMap<String, model::Disk>>,
     pub networks: Mutex<HashMap<String, model::Network>>,
     pub points: Mutex<HashMap<String, model::Point>>,
+    pub zones: Mutex<HashMap<String, cluster::Zone>>,
     at: AtomicU64,
     events: Mutex<Option<broadcast::Sender<c::Event>>>,
 }
@@ -183,6 +184,15 @@ impl Fake {
     /// Every call of this method from now on answers with this message.
     pub fn answer(&self, method: &str, message: &impl Message) {
         lock(&self.state.canned).insert(method.to_owned(), message.encode_to_vec());
+    }
+
+    fn answered<T: Message + Default>(
+        &self,
+        method: &str,
+        request: &Request<impl Message>,
+    ) -> Result<Response<T>, Status> {
+        self.state.asked(method, request.get_ref())?;
+        Ok(Response::new(self.canned(method)))
     }
 
     fn canned<T: Message + Default>(&self, method: &str) -> T {
@@ -985,15 +995,92 @@ canned!(api::host::host_server::Host, "Host" => {
     remove(api::host::RemoveRequest) -> api::host::RemoveAnswer, "Remove";
 });
 
-canned!(api::zone::zone_server::Zone, "Zone" => {
-    create(api::zone::CreateRequest) -> cluster::Zone, "Create";
-    get(api::zone::GetRequest) -> cluster::Zone, "Get";
-    list(api::zone::ListRequest) -> api::zone::ListAnswer, "List";
-    update(api::zone::UpdateRequest) -> cluster::Zone, "Update";
-    set(api::zone::SetRequest) -> cluster::Zone, "Set";
-    unset(api::zone::UnsetRequest) -> cluster::Zone, "Unset";
-    remove(api::zone::RemoveRequest) -> api::zone::RemoveAnswer, "Remove";
-});
+#[async_trait]
+impl api::zone::zone_server::Zone for Fake {
+    async fn create(
+        &self,
+        request: Request<api::zone::CreateRequest>,
+    ) -> Result<Response<cluster::Zone>, Status> {
+        self.answered("Zone.Create", &request)
+    }
+
+    async fn get(
+        &self,
+        request: Request<api::zone::GetRequest>,
+    ) -> Result<Response<cluster::Zone>, Status> {
+        self.state.asked("Zone.Get", request.get_ref())?;
+        let kept = lock(&self.state.zones)
+            .get(&request.get_ref().zone)
+            .cloned();
+        Ok(Response::new(
+            kept.unwrap_or_else(|| self.canned("Zone.Get")),
+        ))
+    }
+
+    async fn list(
+        &self,
+        request: Request<api::zone::ListRequest>,
+    ) -> Result<Response<api::zone::ListAnswer>, Status> {
+        self.answered("Zone.List", &request)
+    }
+
+    async fn update(
+        &self,
+        request: Request<api::zone::UpdateRequest>,
+    ) -> Result<Response<cluster::Zone>, Status> {
+        self.answered("Zone.Update", &request)
+    }
+
+    async fn set(
+        &self,
+        request: Request<api::zone::SetRequest>,
+    ) -> Result<Response<cluster::Zone>, Status> {
+        let set = request.into_inner();
+        self.state.asked("Zone.Set", &set)?;
+        if set.ttl == 0 {
+            return Err(failure(
+                Code::InvalidArgument,
+                "the request leaves out ttl",
+                "virtax.NotGiven",
+                virtax_machine::refused::NotGiven {
+                    field: "ttl".into(),
+                }
+                .encode_to_vec(),
+            ));
+        }
+        let fresh = cluster::Zone {
+            id: set.zone.clone(),
+            ..self.canned("Zone.Set")
+        };
+        let mut zones = lock(&self.state.zones);
+        let zone = zones.entry(set.zone.clone()).or_insert(fresh);
+        let kind = set.kind;
+        zone.records
+            .retain(|record| !(record.name == set.name && record.kind == kind));
+        zone.records.push(cluster::DnsRecord {
+            name: set.name,
+            kind,
+            values: set.values,
+            ttl: set.ttl,
+            by: cluster::dns_record::By::Caller.into(),
+        });
+        Ok(Response::new(zone.clone()))
+    }
+
+    async fn unset(
+        &self,
+        request: Request<api::zone::UnsetRequest>,
+    ) -> Result<Response<cluster::Zone>, Status> {
+        self.answered("Zone.Unset", &request)
+    }
+
+    async fn remove(
+        &self,
+        request: Request<api::zone::RemoveRequest>,
+    ) -> Result<Response<api::zone::RemoveAnswer>, Status> {
+        self.answered("Zone.Remove", &request)
+    }
+}
 
 canned!(api::issuer::issuer_server::Issuer, "Issuer" => {
     get(api::issuer::GetRequest) -> api::issuer::GetAnswer, "Get";

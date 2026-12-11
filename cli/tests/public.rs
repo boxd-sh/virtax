@@ -924,6 +924,28 @@ async fn a_secret_is_read_from_standard_input_or_files() {
 }
 
 #[tokio::test]
+async fn a_set_all_with_no_secret_is_refused_before_anything_is_called() {
+    let api = serve().await;
+    let comments = api.home.join("comments.env");
+    std::fs::write(&comments, "# none\n\n# here either\n").expect("an env file");
+    let comments = comments.to_string_lossy().into_owned();
+    for words in [
+        vec!["secret", "set-all", "s-1"],
+        vec!["secret", "set-all", "s-1", "--env-file", &comments],
+    ] {
+        let out = vx(&api, &words).await;
+        assert_eq!(out.status.code(), Some(2), "{words:?}");
+        assert_eq!(text(&out.stdout), "", "{words:?}");
+        assert_eq!(
+            text(&out.stderr),
+            "error: give at least one secret\n",
+            "{words:?}"
+        );
+    }
+    assert!(api.heard().is_empty(), "{:?}", api.heard());
+}
+
+#[tokio::test]
 async fn an_empty_list_says_so() {
     let api = serve().await;
     let out = vx(&api, &["guest-service", "list"]).await;
