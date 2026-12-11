@@ -1,17 +1,18 @@
-use virtax_cluster::apply::{Outcome, apply};
+use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto::{self, Applies, JoinNode, NodeKind, change::Change};
+use virtax_cluster::state::State;
 
 use super::cannot_follow;
 use crate::failure;
 
 #[test]
 fn a_node_refused_for_its_build_is_told_so_under_the_one_name_applying_its_join_gives() {
-    let mut state = proto::State {
+    let mut state = State::from(proto::State {
         rules: 2,
         ..Default::default()
-    };
+    });
     let applies = Applies { from: 1, to: 1 };
-    let Outcome::Refused(applied) = apply(
+    let Outcome::Refused(applied) = apply_to(
         &mut state,
         proto::Change {
             change: Some(Change::Join(JoinNode {

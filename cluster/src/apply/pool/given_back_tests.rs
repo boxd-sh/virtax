@@ -1,8 +1,12 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
-use super::super::{Outcome, apply};
+use super::super::{Outcome, apply_to};
 use super::*;
 use proto::change::Change;
 use proto::reported::Reported;
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
 
 fn layer(name: &str) -> proto::StoredLayerName {
     proto::StoredLayerName {
@@ -22,7 +26,7 @@ fn held(at: u64, by: &str, name: &str) -> proto::Segment {
     }
 }
 
-fn give_back(state: &mut proto::State, ats: &[u64]) {
+fn give_back(state: &mut State, ats: &[u64]) {
     let outcome = apply(
         state,
         proto::Change {
@@ -45,7 +49,7 @@ fn give_back(state: &mut proto::State, ats: &[u64]) {
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
 }
 
-fn free(state: &proto::State, at: u64) -> bool {
+fn free(state: &State, at: u64) -> bool {
     state
         .segments
         .iter()
@@ -55,7 +59,7 @@ fn free(state: &proto::State, at: u64) -> bool {
 
 #[test]
 fn a_live_layer_gives_back_single_segments_once_and_a_repeat_changes_nothing() {
-    let mut state = proto::State {
+    let mut state = State::from(proto::State {
         volumes: vec![proto::Volume {
             name: String::from("d1"),
             chain: vec![proto::ChainLayer {
@@ -70,7 +74,7 @@ fn a_live_layer_gives_back_single_segments_once_and_a_repeat_changes_nothing() {
             held(128, "w1", "live-1"),
         ],
         ..Default::default()
-    };
+    });
     give_back(&mut state, &[64]);
     assert!(!free(&state, 0) && free(&state, 64) && !free(&state, 128));
     let before = state.clone();
@@ -80,7 +84,7 @@ fn a_live_layer_gives_back_single_segments_once_and_a_repeat_changes_nothing() {
 
 #[test]
 fn a_segment_of_another_layer_or_node_or_a_sealed_one_is_left_alone() {
-    let mut state = proto::State {
+    let mut state = State::from(proto::State {
         volumes: ["live-1", "live-2"]
             .iter()
             .map(|live| proto::Volume {
@@ -104,7 +108,7 @@ fn a_segment_of_another_layer_or_node_or_a_sealed_one_is_left_alone() {
             },
         ],
         ..Default::default()
-    };
+    });
     let before = state.segments.clone();
     give_back(&mut state, &[0, 64, 128, 192]);
     assert_eq!(state.segments, before);

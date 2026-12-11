@@ -1,6 +1,10 @@
 use super::*;
 
-fn waiting(state: &mut proto::State, why: Option<&str>) -> Outcome {
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
+fn waiting(state: &mut State, why: Option<&str>) -> Outcome {
     apply(
         state,
         proto::Change {
@@ -17,13 +21,13 @@ fn waiting(state: &mut proto::State, why: Option<&str>) -> Outcome {
 
 #[test]
 fn a_disk_says_why_it_waits_until_the_reason_is_taken_away_or_it_is_ready() {
-    let mut state = proto::State {
+    let mut state = State::from(proto::State {
         disks: vec![model::Disk {
             id: String::from("dsk_1"),
             ..Default::default()
         }],
         ..Default::default()
-    };
+    });
     waiting(
         &mut state,
         Some("the pool has no room for its image's layer"),

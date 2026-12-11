@@ -69,9 +69,10 @@ fn a_repeated_move_arriving_on_its_destination_was_agreed() {
 
 #[test]
 fn a_repeated_move_whose_destination_already_reported_it_running_was_agreed() {
-    let mut agreed = with(vec![machine(Some(TO), Some(TO), Some("pnt_x"))]);
+    let mut agreed =
+        virtax_cluster::state::State::from(with(vec![machine(Some(TO), Some(TO), Some("pnt_x"))]));
     agreed.machines[0].set_phase(Phase::Stopped);
-    let ran = virtax_cluster::apply::apply(
+    let ran = virtax_cluster::apply::apply_to(
         &mut agreed,
         cluster::Change {
             change: Some(cluster::change::Change::Reported(cluster::Reported {

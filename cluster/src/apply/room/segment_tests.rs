@@ -1,12 +1,13 @@
-use super::super::{Outcome, apply};
+use super::super::{Outcome, apply_to};
 use super::proto;
+use crate::state::State;
 use proto::change::Change;
 use proto::reported::Reported;
 
 const SEGMENT: u64 = 64 << 20;
 
-fn run(state: &mut proto::State, change: Change) {
-    let outcome = apply(
+fn run(state: &mut State, change: Change) {
+    let outcome = apply_to(
         state,
         proto::Change {
             change: Some(change),
@@ -15,7 +16,7 @@ fn run(state: &mut proto::State, change: Change) {
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
 }
 
-fn join(state: &mut proto::State, name: &str) {
+fn join(state: &mut State, name: &str) {
     run(
         state,
         Change::Join(proto::JoinNode {
@@ -27,7 +28,7 @@ fn join(state: &mut proto::State, name: &str) {
     );
 }
 
-fn want(state: &mut proto::State, node: &str) {
+fn want(state: &mut State, node: &str) {
     run(
         state,
         Change::Reported(proto::Reported {
@@ -39,7 +40,7 @@ fn want(state: &mut proto::State, node: &str) {
     );
 }
 
-fn told(state: &mut proto::State, node: &str, segment: u64) {
+fn told(state: &mut State, node: &str, segment: u64) {
     run(
         state,
         Change::Capacity(proto::Capacity {
@@ -50,13 +51,13 @@ fn told(state: &mut proto::State, node: &str, segment: u64) {
     );
 }
 
-fn segment_of(state: &proto::State, node: &str) -> u64 {
+fn segment_of(state: &State, node: &str) -> u64 {
     state.pools[node].segment
 }
 
 #[test]
 fn a_worker_s_pool_record_says_its_segment_size_however_it_was_made() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     join(&mut state, "w1");
     join(&mut state, "w2");
     state.pool_sizes.insert(String::from("pool-a"), 1 << 40);

@@ -526,7 +526,7 @@ mod merged_tests {
         });
         let mut after = before.clone();
         let before = Arc::new(before);
-        let applied = apply::apply(&mut after, granted(7));
+        let applied = apply::apply_to(&mut after, granted(7));
         assert!(matches!(applied, apply::Outcome::Done(_)), "{applied:?}");
         let after = Arc::new(after);
         // The report is agreed and forgotten the moment the first of the two

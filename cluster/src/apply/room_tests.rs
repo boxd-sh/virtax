@@ -2,9 +2,13 @@
 use super::*;
 use prost::Message;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 const GIB: u64 = 1 << 30;
 
-fn run(state: &mut proto::State, change: Change) -> Outcome {
+fn run(state: &mut State, change: Change) -> Outcome {
     apply(
         state,
         proto::Change {
@@ -34,7 +38,7 @@ fn report(reported: Reported) -> Change {
     })
 }
 
-fn want(state: &mut proto::State, node: &str) -> Outcome {
+fn want(state: &mut State, node: &str) -> Outcome {
     run(
         state,
         report(Reported::RoomWanted(proto::reported::RoomWanted {
@@ -43,13 +47,13 @@ fn want(state: &mut proto::State, node: &str) -> Outcome {
     )
 }
 
-fn piece(state: &mut proto::State, node: &str) -> (u64, u64) {
+fn piece(state: &mut State, node: &str) -> (u64, u64) {
     let handed: proto::RoomHanded = done(want(state, node));
     let piece = handed.piece.unwrap();
     (piece.from / GIB, piece.to / GIB)
 }
 
-fn give(state: &mut proto::State, node: &str, from: u64, to: u64) -> Outcome {
+fn give(state: &mut State, node: &str, from: u64, to: u64) -> Outcome {
     run(
         state,
         report(Reported::RoomGiven(proto::reported::RoomGiven {
@@ -63,8 +67,8 @@ fn give(state: &mut proto::State, node: &str, from: u64, to: u64) -> Outcome {
     )
 }
 
-fn cluster(size: u64) -> proto::State {
-    let mut state = proto::State::default();
+fn cluster(size: u64) -> State {
+    let mut state = State::default();
     for name in ["w1", "w2"] {
         done::<proto::Member>(run(
             &mut state,

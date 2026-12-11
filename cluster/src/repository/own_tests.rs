@@ -53,7 +53,7 @@ fn chain(layers: &[(&str, proto::chain_layer::Is)]) -> Vec<proto::ChainLayer> {
 /// (written) and 2 (granted, never written); disk c1, copied from d1, waits
 /// for l0 to be whole. Point p1 of m1 is taken and not kept yet; its state
 /// is at places 3 (written) and 4 (granted, never written).
-fn agreed() -> crate::state::State {
+fn agreed() -> State {
     use proto::chain_layer::Is;
     let mut machine = proto::Placed {
         id: String::from("m1"),
@@ -62,7 +62,7 @@ fn agreed() -> crate::state::State {
     };
     machine.set_phase(model::Phase::Running);
     machine.set_wanted(model::Phase::Running);
-    let mut state = crate::state::State::from(proto::State {
+    State::from(proto::State {
         rules: 4,
         machines: vec![machine],
         disks: ["d1", "c1"]
@@ -114,13 +114,7 @@ fn agreed() -> crate::state::State {
             held(4, state_of("p1")),
         ],
         ..Default::default()
-    });
-    let Ok(_) = state.put::<crate::state::ReportedUpTo>(proto::ReportsUpTo {
-        node: String::from("w1"),
-        incarnation: 5,
-        sequence: 9,
-    });
-    state
+    })
 }
 
 /// The report naming the written place `at`: as w1 registers it, with no

@@ -1,10 +1,10 @@
 use super::*;
+use prost::Message;
+use proto::stored_layer_name::Name;
 
 fn apply(state: &mut State, change: proto::Change) -> Outcome {
     apply_to(state, change)
 }
-use prost::Message;
-use proto::stored_layer_name::Name;
 
 fn change(change: Change) -> proto::Change {
     proto::Change {

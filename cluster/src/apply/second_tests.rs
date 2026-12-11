@@ -4,6 +4,10 @@
 
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn reported(reported: Reported) -> proto::Change {
     proto::Change {
         change: Some(Change::Reported(proto::Reported {
@@ -13,8 +17,8 @@ fn reported(reported: Reported) -> proto::Change {
     }
 }
 
-fn held_volume(rules: u32) -> proto::State {
-    proto::State {
+fn held_volume(rules: u32) -> State {
+    State::from(proto::State {
         rules,
         volumes: vec![proto::Volume {
             name: String::from("d1"),
@@ -27,7 +31,7 @@ fn held_volume(rules: u32) -> proto::State {
             ..Default::default()
         }],
         ..Default::default()
-    }
+    })
 }
 
 #[test]
@@ -51,8 +55,8 @@ fn a_layer_of_a_volume_a_worker_still_holds_is_recorded_empty_under_the_first_ru
     assert!(second == before, "a refused empty changes nothing");
 }
 
-fn host_pointing(rules: u32) -> proto::State {
-    proto::State {
+fn host_pointing(rules: u32) -> State {
+    State::from(proto::State {
         rules,
         hosts: vec![proto::Host {
             id: String::from("hst_1"),
@@ -64,7 +68,7 @@ fn host_pointing(rules: u32) -> proto::State {
             ..Default::default()
         }],
         ..Default::default()
-    }
+    })
 }
 
 #[test]
@@ -97,15 +101,15 @@ fn a_node_whose_build_cannot_apply_the_agreed_rules_is_let_in_under_the_first_ru
             applies: applies.map(|(from, to)| proto::Applies { from, to }),
         })),
     };
-    let mut first = proto::State::default();
+    let mut first = State::default();
     assert!(matches!(
         apply(&mut first, join("w1", None)),
         Outcome::Done(_)
     ));
-    let mut second = proto::State {
+    let mut second = State::from(proto::State {
         rules: 2,
         ..Default::default()
-    };
+    });
     let before = second.clone();
     let outcome = apply(&mut second, join("w1", None));
     assert!(
@@ -122,10 +126,10 @@ fn a_node_whose_build_cannot_apply_the_agreed_rules_is_let_in_under_the_first_ru
 #[test]
 fn a_member_held_up_is_recorded_and_takes_no_machines_under_the_second_rules_only() {
     let joined = |rules: u32| {
-        let mut state = proto::State {
+        let mut state = State::from(proto::State {
             rules,
             ..Default::default()
-        };
+        });
         assert!(matches!(
             apply(
                 &mut state,

@@ -1,8 +1,13 @@
-use super::super::{Outcome, apply};
+use super::super::{Outcome, apply_to};
 use super::*;
+use crate::state::State;
 use proto::change::Change;
 
-fn run(state: &mut proto::State, change: Change) -> proto::Host {
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
+fn run(state: &mut State, change: Change) -> proto::Host {
     let outcome = apply(
         state,
         proto::Change {
@@ -15,8 +20,8 @@ fn run(state: &mut proto::State, change: Change) -> proto::Host {
     }
 }
 
-fn cluster() -> proto::State {
-    proto::State {
+fn cluster() -> State {
+    State::from(proto::State {
         machines: vec![proto::Placed {
             id: String::from("m-1"),
             shape: Some(model::Shape {
@@ -32,7 +37,7 @@ fn cluster() -> proto::State {
             ..Default::default()
         }],
         ..Default::default()
-    }
+    })
 }
 
 fn host(id: &str, hostname: &str) -> Change {

@@ -1,9 +1,13 @@
 use super::*;
 use model::port_or_range::PortOrRange;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 const SHARED: &str = "109.94.97.83";
 
-fn run(state: &mut proto::State, change: Change) -> Outcome {
+fn run(state: &mut State, change: Change) -> Outcome {
     apply(
         state,
         proto::Change {
@@ -44,8 +48,8 @@ fn held(range: &str, use_: proto::RangeUse, only: Vec<model::PortRange>) -> prot
     }
 }
 
-fn shared(dns: bool) -> proto::State {
-    let mut state = proto::State::default();
+fn shared(dns: bool) -> State {
+    let mut state = State::default();
     let held = run(
         &mut state,
         Change::HoldAddresses(proto::HoldAddresses {
@@ -74,7 +78,7 @@ fn range(blocks: &str, only: Vec<model::PortRange>) -> proto::RangeConfig {
 }
 
 fn allocate(
-    state: &mut proto::State,
+    state: &mut State,
     id: &str,
     range: proto::RangeConfig,
     protocol: proto::Protocol,

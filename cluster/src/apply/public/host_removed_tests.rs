@@ -1,6 +1,11 @@
-use super::super::{Outcome, apply};
+use super::super::{Outcome, apply_to};
 use super::*;
+use crate::state::State;
 use proto::change::Change;
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
 
 fn host(id: &str, hostname: &str, machine: &str) -> proto::Host {
     proto::Host {
@@ -19,7 +24,7 @@ fn host(id: &str, hostname: &str, machine: &str) -> proto::Host {
 
 #[test]
 fn a_host_whose_machine_is_removed_points_at_nothing_and_keeps_its_name_and_certificate() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     for machine in ["m-1", "m-2"] {
         state.machines.push(proto::Placed {
             id: String::from(machine),

@@ -1,5 +1,9 @@
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -28,7 +32,7 @@ fn refused(outcome: Outcome) -> String {
     }
 }
 
-fn store(state: &mut proto::State, names: &[&str], made: i64) {
+fn store(state: &mut State, names: &[&str], made: i64) {
     done(apply(
         state,
         change(Change::CreateStore(proto::CreateStore {
@@ -43,7 +47,7 @@ fn store(state: &mut proto::State, names: &[&str], made: i64) {
     ));
 }
 
-fn set_times(state: &proto::State) -> Vec<(String, i64)> {
+fn set_times(state: &State) -> Vec<(String, i64)> {
     let mut times: Vec<(String, i64)> = state.stores[0]
         .set
         .iter()
@@ -55,7 +59,7 @@ fn set_times(state: &proto::State) -> Vec<(String, i64)> {
 
 #[test]
 fn a_secret_says_when_its_value_was_last_set() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     store(&mut state, &["a", "b"], 100);
     assert_eq!(
         set_times(&state),
@@ -94,7 +98,7 @@ fn a_secret_says_when_its_value_was_last_set() {
 #[test]
 fn a_secret_a_certificate_names_cannot_be_removed() {
     for (certificate, key) in [("cert", "other"), ("other", "cert")] {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         store(&mut state, &["cert", "other"], 100);
         done(apply(
             &mut state,

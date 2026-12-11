@@ -1,5 +1,9 @@
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 /// The points in `points`, each carrying `hidden`, kept in two maps filled in
 /// opposite orders and seen to iterate from different points first.
 fn carried_two_ways(
@@ -23,7 +27,7 @@ fn carried_two_ways(
 
 /// A machine stopped and wanted running from the hidden point `h`, which
 /// failed, and `carried`: the points that carry it.
-fn waiting_on_a_failed_point(carried: HashMap<String, String>) -> proto::State {
+fn waiting_on_a_failed_point(carried: HashMap<String, String>) -> State {
     let mut machine = proto::Placed {
         id: String::from("m"),
         from: Some(String::from("h")),
@@ -44,12 +48,12 @@ fn waiting_on_a_failed_point(carried: HashMap<String, String>) -> proto::State {
         ready: false,
         ..point("h")
     });
-    proto::State {
+    State::from(proto::State {
         machines: vec![machine],
         points,
         carried,
         ..Default::default()
-    }
+    })
 }
 
 fn leader_elected() -> proto::Change {
