@@ -2662,7 +2662,7 @@ fn placed_at(state: &Agreed, node: &NodeName, address: &str) -> Option<cluster::
     let wanted: std::net::IpAddr = address.parse().ok()?;
     state
         .table::<virtax_cluster::state::Machines>()
-        .in_order()
+        .by_in_order::<virtax_cluster::state::MachineOn>(node.0.clone()..=node.0.clone())
         .find(|placed| {
             placed.on.as_deref() == Some(node.0.as_str())
                 && placed
@@ -2936,8 +2936,10 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         }
         let tied = agreed
             .table::<virtax_cluster::state::Machines>()
-            .in_order()
-            .find(|placed| placed.from.as_deref() == Some(found.point.as_str()));
+            .by_in_order::<virtax_cluster::state::MachineFrom>(
+                found.point.clone()..=found.point.clone(),
+            )
+            .next();
         let taken_of = match found.machine.as_str() {
             "" => found
                 .point

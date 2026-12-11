@@ -706,9 +706,18 @@ pub fn held_still(span: Option<i64>) -> Result<Option<u64>, Status> {
 
 /// The machines `request` asks for, in the order they were made.
 fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<Placed> {
-    state
-        .table::<virtax_cluster::state::Machines>()
-            .in_order().filter(|&machine| request.on.as_ref().is_none_or(|on| machine.on.as_ref() == Some(on))).filter(|&machine| request.phase.is_none_or(|phase| machine.phase == phase))
+    let machines = state.table::<virtax_cluster::state::Machines>();
+    let found: Box<dyn Iterator<Item = &Placed>> = match (&request.on, &request.disk) {
+        (Some(on), _) => Box::new(
+            machines.by_in_order::<virtax_cluster::state::MachineOn>(on.clone()..=on.clone()),
+        ),
+        (None, Some(disk)) => Box::new(
+            machines.by_in_order::<virtax_cluster::state::MachineDisk>(disk.clone()..=disk.clone()),
+        ),
+        (None, None) => Box::new(machines.in_order()),
+    };
+    found
+            .filter(|&machine| request.on.as_ref().is_none_or(|on| machine.on.as_ref() == Some(on))).filter(|&machine| request.phase.is_none_or(|phase| machine.phase == phase))
             .filter(|machine| {
                 request.kind.is_none_or(|kind| machine.shape.as_ref().is_some_and(|shape| shape.kind == kind))
             })

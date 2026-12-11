@@ -215,14 +215,8 @@ pub(crate) async fn copied(agrees: &impl Agrees, request: CopyRequest) -> Result
 fn in_use(state: &virtax_cluster::state::State, disk: &str) -> bool {
     state
         .table::<virtax_cluster::state::Machines>()
-        .in_order()
-        .any(|machine| {
-            machine.shape.as_ref().is_some_and(|shape| {
-                shape.devices.iter().any(|device| {
-                    matches!(&device.kind, Some(virtax_machine::proto::device::Kind::Block(block)) if block.disk == disk)
-                })
-            })
-        })
+        .count::<virtax_cluster::state::MachineDisk>(&String::from(disk))
+        > 0
 }
 
 #[cfg(test)]

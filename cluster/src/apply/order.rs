@@ -45,10 +45,10 @@ fn its_volume(state: &State, reported: &proto::Reported) -> Result<(), Refusal> 
         return Ok(());
     };
     let by = reported.by.as_str();
-    let moving_here = machines(state).any(|machine| {
-        machine.moving.as_deref() == Some(by)
-            && super::blocks(machine.shape.as_ref()).any(|block| block.disk == volume.name)
-    });
+    let moving_here = state
+        .table::<crate::state::Machines>()
+        .on::<crate::state::MachineMoving>(&String::from(by))
+        .any(|machine| super::blocks(machine.shape.as_ref()).any(|block| block.disk == volume.name));
     if holder == by || volume.open.as_deref() == Some(by) || moving_here {
         return Ok(());
     }

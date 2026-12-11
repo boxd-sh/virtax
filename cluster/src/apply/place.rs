@@ -1,7 +1,7 @@
 use super::{
     Answer, Applied, Phase, Refusal, given, machines, member_name, model, proto, worker_at,
 };
-use crate::state::State;
+use crate::state::{MachineMoving, MachineOn, Machines, State};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Need {
@@ -28,12 +28,16 @@ pub fn takes_machines(member: &proto::Member) -> bool {
 }
 
 pub fn given_to(state: &State, worker: &str) -> u64 {
-    machines(state)
-        .filter(|machine| {
-            let here = machine.on.as_deref() == Some(worker)
-                && matches!(machine.wanted(), Phase::Running | Phase::Paused);
-            here || machine.moving.as_deref() == Some(worker)
-        })
+    let machines = state.table::<Machines>();
+    let named = String::from(worker);
+    let on = machines.on::<MachineOn>(&named).filter(|machine| {
+        matches!(machine.wanted(), Phase::Running | Phase::Paused)
+            || machine.moving.as_deref() == Some(worker)
+    });
+    let moving = machines
+        .on::<MachineMoving>(&named)
+        .filter(|machine| machine.on.as_deref() != Some(worker));
+    on.chain(moving)
         .filter_map(|machine| machine.shape.as_ref())
         .map(|shape| shape.memory)
         .fold(0, u64::saturating_add)

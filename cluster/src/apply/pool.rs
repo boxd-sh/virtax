@@ -373,18 +373,15 @@ fn forget_taken(state: &mut State) {
         .map(|point| point.id.as_str())
         .chain(state.carried.values().map(String::as_str))
         .collect();
-    let machines: HashSet<&str, Quickly> =
-        made.in_order().map(|machine| machine.id.as_str()).collect();
-    let carried_on: HashSet<&str, Quickly> = made
-        .in_order()
-        .filter_map(|machine| machine.from.as_deref())
-        .collect();
-    let moving = made.in_order().any(|machine| machine.moving.is_some());
+    let moving = made
+        .by::<crate::state::MachineMoving>(..)
+        .next()
+        .is_some();
     state.taken.retain(|taken| {
         points.contains(taken.point.as_str())
             || (moving && taken.machine.is_empty())
-            || (!taken.machine.is_empty() && machines.contains(taken.machine.as_str()))
-            || carried_on.contains(taken.point.as_str())
+            || (!taken.machine.is_empty() && made.get(&taken.machine).is_some())
+            || made.count::<crate::state::MachineFrom>(&taken.point) > 0
     });
 }
 

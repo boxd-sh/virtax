@@ -46,8 +46,9 @@ fn draining(state: &virtax_cluster::state::State) -> Vec<Draining<'_>> {
             let on = || {
                 state
                     .table::<virtax_cluster::state::Machines>()
-                    .in_order()
-                    .filter(move |machine| machine.on.as_deref() == Some(worker))
+                    .by_in_order::<virtax_cluster::state::MachineOn>(
+                        String::from(worker)..=String::from(worker),
+                    )
             };
             let moving = on().filter(|machine| under_way(machine, worker)).count();
             Draining {
