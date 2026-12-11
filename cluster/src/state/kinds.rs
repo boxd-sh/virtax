@@ -80,6 +80,11 @@ macro_rules! held {
             /// protocol's `HELD_FIELDS`, which a test holds it to.
             pub const FIELDS: &'static [&'static str] = &[$(<$kind as Field>::FIELD,)+];
 
+            /// The fields of the test kinds, in the order of the list.
+            #[cfg(test)]
+            pub(super) const TEST_FIELDS: &'static [&'static str] =
+                &[$($(<$test_kind as Field>::FIELD,)+)?];
+
             /// Each line of the list: the name it gives the field, and its
             /// kind's field.
             #[cfg(test)]

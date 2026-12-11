@@ -116,6 +116,11 @@
 pub mod declare;
 pub mod derived;
 pub mod images;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the keeper, beside it, is its first user")
+)]
+mod keys;
 pub mod kinds;
 mod layer;
 pub mod members;

@@ -1637,6 +1637,7 @@ mod derived;
 pub(in crate::state) mod holdings;
 mod images;
 mod indexes;
+mod keys;
 mod members;
 mod paired;
 mod walk;
