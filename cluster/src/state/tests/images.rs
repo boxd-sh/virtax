@@ -310,6 +310,8 @@ fn settling_mints_names_in_blob_order_not_in_key_order() {
         });
         waits_for(&mut state, layer, &digest(of));
     }
+    let Ok(_) = state.put::<Images>(image(&digest(3), "unsettled"));
+    waits_for(&mut state, "unsettled", &digest(3));
     applied(
         &mut state,
         Change::LeaderElected(proto::LeaderElected {
@@ -330,7 +332,11 @@ fn settling_mints_names_in_blob_order_not_in_key_order() {
         .in_order()
         .map(|image| image.digest.clone())
         .collect();
-    assert_eq!(order, [digest(2), digest(1)], "renamed in place");
+    assert_eq!(
+        order,
+        [digest(2), digest(1), digest(3)],
+        "renamed in place, before the one left as it was"
+    );
 }
 
 #[test]

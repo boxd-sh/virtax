@@ -86,19 +86,20 @@ pub fn settle(state: &mut State) {
             continue;
         };
         let stem = parsed.stem();
-        let Some(mut image) = state.table::<Images>().get(&digest).cloned() else {
+        let fresh = mint(&mut state.image_names, &stem);
+        let Some(Ok(old)) = state.update::<Images, _>(&digest, |image| {
+            let old = std::mem::replace(&mut image.layer, fresh.clone());
+            image.generation += 1;
+            if idle_reset {
+                image.made = false;
+                image.size = 0;
+                image.says = None;
+                image.maker.clear();
+            }
+            old
+        }) else {
             continue;
         };
-        let fresh = mint(&mut state.image_names, &stem);
-        let old = std::mem::replace(&mut image.layer, fresh.clone());
-        image.generation += 1;
-        if idle_reset {
-            image.made = false;
-            image.size = 0;
-            image.says = None;
-            image.maker.clear();
-        }
-        let Ok(_) = state.put::<Images>(image);
         if idle_reset {
             continue;
         }
@@ -143,7 +144,7 @@ fn frozen_first<'a>(state: &'a proto::State, disk: &str) -> Option<&'a str> {
 pub fn resolved(state: &mut State, resolved: proto::reported::Resolved) -> Applied {
     let at = disk_at(state, &resolved.disk)?;
     let digest = Digest::parse(&resolved.digest)?;
-    let Some(mut making) = state.table::<Makings>().get(&resolved.disk).cloned() else {
+    let Some(making) = state.table::<Makings>().get(&resolved.disk) else {
         let named = state.table::<Images>().get(&resolved.digest).is_some()
             && frozen_first(state, &resolved.disk)
                 .is_some_and(|layer| layer.starts_with(&digest.stem()));
@@ -160,7 +161,7 @@ pub fn resolved(state: &mut State, resolved: proto::reported::Resolved) -> Appli
         earlier if earlier == resolved.digest => return Ok(Answer::of(&state.disks[at])),
         _ => return Err(malformed("the digest the disk was resolved to before")),
     }
-    let mut image = match state.table::<Images>().get(&resolved.digest).cloned() {
+    let image = match state.table::<Images>().get(&resolved.digest).cloned() {
         Some(image) => image,
         None => {
             let image = proto::ImageLayer {
@@ -174,8 +175,9 @@ pub fn resolved(state: &mut State, resolved: proto::reported::Resolved) -> Appli
         }
     };
     let layer = image.layer.clone();
-    making.digest.clone_from(&resolved.digest);
-    let Ok(_) = state.put::<Makings>(making);
+    state.update::<Makings, _>(&resolved.disk, |making| {
+        making.digest.clone_from(&resolved.digest);
+    });
     if let Some(volume) = volume_at(state, &resolved.disk) {
         state.volumes[volume]
             .chain
@@ -187,8 +189,9 @@ pub fn resolved(state: &mut State, resolved: proto::reported::Resolved) -> Appli
         return ready(state, &resolved.disk, size, says);
     }
     if image.maker.is_empty() {
-        image.maker.clone_from(&resolved.disk);
-        let Ok(_) = state.put::<Images>(image);
+        state.update::<Images, _>(&resolved.digest, |image| {
+            image.maker.clone_from(&resolved.disk);
+        });
     }
     Ok(Answer::of(&state.disks[at]))
 }
@@ -244,17 +247,18 @@ pub fn disk_ready(state: &mut State, made: proto::ReadyDisk) -> Applied {
     let Some(digest) = digest else {
         return Ok(answer);
     };
-    let Some(mut image) = state.table::<Images>().get(&digest).cloned() else {
+    let Some(Ok(true)) = state.update::<Images, _>(&digest, |image| {
+        if image.maker != made.disk {
+            return false;
+        }
+        image.made = true;
+        image.size = made.size;
+        image.says = made.says.clone();
+        image.maker.clear();
+        true
+    }) else {
         return Ok(answer);
     };
-    if image.maker != made.disk {
-        return Ok(answer);
-    }
-    image.made = true;
-    image.size = made.size;
-    image.says = made.says.clone();
-    image.maker.clear();
-    let Ok(_) = state.put::<Images>(image);
     for disk in waiting(state, &digest) {
         ready(state, &disk, made.size, made.says.clone())?;
     }
@@ -312,16 +316,16 @@ pub fn unreadable(state: &mut State, report: proto::reported::Unreadable) -> App
 
 fn give_up(state: &mut State, digest: &str, why: &str) -> Result<(), Refusal> {
     let next = mint(&mut state.image_names, &Digest::parse(digest)?.stem());
-    let Some(mut known) = state.table::<Images>().get(&digest.to_owned()).cloned() else {
+    let Some(Ok(())) = state.update::<Images, _>(&digest.to_owned(), |known| {
+        known.generation += 1;
+        known.layer = next;
+        known.made = false;
+        known.size = 0;
+        known.says = None;
+        known.maker.clear();
+    }) else {
         return Ok(());
     };
-    known.generation += 1;
-    known.layer = next;
-    known.made = false;
-    known.size = 0;
-    known.says = None;
-    known.maker.clear();
-    let Ok(_) = state.put::<Images>(known);
     for disk in waiting(state, digest) {
         failed(state, &disk, String::from(why))?;
     }
@@ -332,17 +336,18 @@ pub fn removed_disk(state: &mut State, disk: &str) {
     let Some(digest) = digest_of(state, disk) else {
         return;
     };
-    let Some(mut image) = state.table::<Images>().get(&digest).cloned() else {
-        return;
-    };
-    if image.maker != disk {
+    if state
+        .table::<Images>()
+        .get(&digest)
+        .is_none_or(|image| image.maker != disk)
+    {
         return;
     }
-    image.maker = state
+    let next = state
         .table::<Makings>()
         .of_digest(&digest)
         .find(|making| making.disk != disk)
         .map(|making| making.disk.clone())
         .unwrap_or_default();
-    let Ok(_) = state.put::<Images>(image);
+    state.update::<Images, _>(&digest, |image| image.maker = next);
 }
