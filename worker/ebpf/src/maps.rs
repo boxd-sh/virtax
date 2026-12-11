@@ -24,6 +24,9 @@ static UNDERLAYS: HashMap<Address, Host> = HashMap::pinned(most::HOSTS, 0);
 #[map(name = "VIRTAX_SERVICES")]
 static SERVICES: HashMap<Address, u8> = HashMap::pinned(most::SERVICES, 0);
 
+#[map(name = "VIRTAX_NODES")]
+static NODES: HashMap<Address, u8> = HashMap::pinned(most::HOSTS, 0);
+
 #[map(name = "VIRTAX_FLOWS")]
 static FLOWS: LruHashMap<FlowKey, Through> = LruHashMap::pinned(most::FLOWS, 0);
 
@@ -171,6 +174,16 @@ pub fn underlay_is(address: Address, kind: u8) -> bool {
             .get(&address)
             .is_some_and(|found| found.kind == kind)
     }
+}
+
+/// Whether `address` is a node's own address in the network between the
+/// hosts.
+pub fn is_node(address: Address) -> bool {
+    NODES.get_ptr(&address).is_some()
+}
+
+pub fn is_service(address: Address) -> bool {
+    SERVICES.get_ptr(&address).is_some()
 }
 
 pub fn is_this_host(address: Address) -> bool {

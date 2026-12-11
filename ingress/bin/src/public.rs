@@ -186,6 +186,7 @@ pub fn routes(view: &View, node: &NodeName, dns: Option<IpAddr>) -> Routes {
         nets,
         hosts,
         services: Vec::new(),
+        nodes: Vec::new(),
         replies: Vec::new(),
         public,
     }

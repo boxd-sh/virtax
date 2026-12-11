@@ -1,4 +1,4 @@
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use virtax_cluster::proto as cluster;
 use virtax_machine::proto as model;
@@ -8,6 +8,7 @@ use virtax_network::{
 };
 
 use crate::names::NodeName;
+use crate::resolved::{At, Resolved};
 
 pub const MTU: u16 = virtax_network::MTU;
 
@@ -134,6 +135,40 @@ fn members(state: &cluster::State) -> impl Iterator<Item = (&str, Ipv4Addr, Host
         })
 }
 
+/// The addresses of the cluster's nodes besides its members' IPv4 ones
+/// (which [`routes`] gives): the controls' given as IPv4 addresses, and, for
+/// every member and control whose address is a host name, the IPv4
+/// addresses `resolved` last had for it.
+pub fn other_nodes<'a>(
+    state: &'a cluster::State,
+    controls: impl IntoIterator<Item = &'a str>,
+    resolved: &Resolved,
+) -> Vec<Ipv4Addr> {
+    let members =
+        state
+            .members
+            .iter()
+            .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
+                cluster::learner::Kind::Worker(worker) => Some(worker.at.as_str()),
+                cluster::learner::Kind::Ingress(ingress) => Some(ingress.at.as_str()),
+            });
+    let mut names = Vec::new();
+    let mut nodes = Vec::new();
+    for (at, member) in controls
+        .into_iter()
+        .map(|at| (at, false))
+        .chain(members.map(|at| (at, true)))
+    {
+        match At::of(at) {
+            At::Name(name) => names.push(name),
+            At::Address(IpAddr::V4(address)) if !member => nodes.push(address),
+            At::Address(_) => {}
+        }
+    }
+    nodes.extend(resolved.addresses(names));
+    nodes
+}
+
 pub fn routes(
     state: &cluster::State,
     at: u64,
@@ -192,6 +227,7 @@ pub fn routes(
             })
             .collect(),
         services: Vec::new(),
+        nodes: workers.iter().map(|(_, at, _)| *at).collect(),
         replies: replies(state, &workers),
         public: Vec::new(),
     }
@@ -245,6 +281,40 @@ fn replies(state: &cluster::State, hosts: &[(&str, Ipv4Addr, HostKind)]) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_node_by_name_is_kept_from_the_machines_as_one_by_address() {
+        let control = Ipv4Addr::new(192, 168, 0, 30);
+        let learner = Ipv4Addr::new(192, 168, 0, 40);
+        let state = cluster::State {
+            members: vec![
+                worker("worker-0", "10.1.0.1"),
+                worker("worker-1", "worker-1.example"),
+            ],
+            ..Default::default()
+        };
+        let by_address = other_nodes(&state, ["192.168.0.30"], &Resolved::default());
+        assert_eq!(by_address, [control]);
+        let resolved = Resolved::knowing("ctl-0.example", &[control]);
+        let by_name = other_nodes(&state, ["ctl-0.example"], &resolved);
+        assert_eq!(by_name, [control]);
+        let resolved = Resolved::knowing("worker-1.example", &[learner]);
+        assert_eq!(
+            other_nodes(&state, ["192.168.0.30"], &resolved),
+            [control, learner]
+        );
+        let routes = routes(&state, 1, &"worker-0".into(), &|_, _| "tap".into());
+        assert_eq!(routes.nodes, [Ipv4Addr::new(10, 1, 0, 1)]);
+    }
+
+    #[test]
+    fn a_name_not_resolved_yet_keeps_nothing_and_an_ip_address_is_never_resolved() {
+        let state = cluster::State {
+            members: vec![worker("worker-0", "10.1.0.1")],
+            ..Default::default()
+        };
+        assert!(other_nodes(&state, ["ctl-0.example", "fd00::1"], &Resolved::default()).is_empty());
+    }
 
     fn worker(name: &str, at: &str) -> cluster::Member {
         cluster::Member {

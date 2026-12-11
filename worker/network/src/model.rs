@@ -124,6 +124,9 @@ pub struct Routes {
     pub nets: Vec<NetRoute>,
     pub hosts: Vec<HostRoute>,
     pub services: Vec<Ipv4Addr>,
+    /// The addresses of the cluster's nodes in the network between the
+    /// hosts, besides the hosts': a machine opens nothing to them.
+    pub nodes: Vec<Ipv4Addr>,
     pub replies: Vec<ReplyRoute>,
     pub public: Vec<PublicRoute>,
 }

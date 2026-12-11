@@ -5,7 +5,7 @@ use crate::decision::{self, Decision, Reason};
 use crate::egress::{self, Leaving};
 use crate::packet::{self, End, Frame, IPV4, Packet, same};
 use crate::wrap::{self, NO_INGRESS, NO_PUBLIC, Wrapping};
-use crate::{deliver, maps};
+use crate::{deliver, maps, nodes};
 
 /// What this program does with a packet: what any program decides, or send
 /// it on naming the ingress node it came through.
@@ -50,14 +50,19 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 5]) -> Outcome {
         return Decision::Drop(Reason::Short).into();
     };
     let destination = packet.ip.destination;
+    if nodes::reaches_many(destination, config) {
+        return Decision::Drop(Reason::Node).into();
+    }
     if wrapping.wrapped == wrapped::LEFT {
         return left_here(frame, &packet, config, wrapping.source).into();
     }
     let Some(net) = maps::net(destination) else {
-        return if maps::is_this_host(destination) {
-            deliver::to_the_host(frame, config)
-        } else {
+        return if !maps::is_this_host(destination) {
             Decision::Drop(Reason::NoRoute)
+        } else if maps::net(packet.ip.source).is_some() && nodes::opens(&packet) {
+            Decision::Drop(Reason::Node)
+        } else {
+            deliver::to_the_host(frame, config)
         }
         .into();
     };

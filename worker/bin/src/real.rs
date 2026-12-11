@@ -127,6 +127,8 @@ pub struct Real {
     overcommit: std::sync::OnceLock<virtax_cluster::Overcommit>,
     flag_ignored: std::sync::atomic::AtomicBool,
     triggers: Option<crate::triggers::Triggers>,
+    /// The addresses of the nodes whose address is a host name.
+    resolved: Arc<crate::resolved::Resolved>,
     sizes: Mutex<BTreeMap<String, u64>>,
     views: Views,
     agreed_views: Views,
@@ -463,7 +465,17 @@ impl Real {
             unsure_once: std::sync::atomic::AtomicBool::new(false),
             proof: proof.clone(),
             triggers,
+            resolved: Arc::default(),
         });
+        {
+            let changed = real.changed.clone();
+            tokio::spawn(Arc::clone(&real.resolved).keep(
+                crate::resolved::resolve,
+                crate::resolved::EVERY,
+                crate::resolved::AT_MOST,
+                move || changed.send_modify(|generation| *generation += 1),
+            ));
+        }
         if let Some(mut moves) = real.cluster.repository().moves() {
             let changed = real.changed.clone();
             tokio::spawn(async move {
@@ -2348,13 +2360,17 @@ impl Cluster for Real {
         let _ = agreed;
         let state = self.cluster.repository().state();
         let mut routes = crate::net::routes(&state, at.0, &self.node, tap);
-        routes.services = self
-            .cluster
-            .common()
+        let common = self.cluster.common();
+        routes.services = common
             .host_services
             .iter()
             .filter_map(|service| service.at.as_str().parse().ok())
             .collect();
+        routes.nodes.extend(crate::net::other_nodes(
+            &state,
+            common.controls.iter().map(|control| control.at.as_str()),
+            &self.resolved,
+        ));
         Some(routes)
     }
 

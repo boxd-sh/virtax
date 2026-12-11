@@ -15,6 +15,7 @@ mod from_other_hosts;
 mod from_this_host;
 mod machine;
 mod maps;
+mod nodes;
 mod packet;
 mod wrap;
 

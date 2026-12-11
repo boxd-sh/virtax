@@ -26,12 +26,13 @@ use crate::{
 pub const TUNNEL: &str = "virtax-net-tun";
 pub const DEVICE: &str = "virtax-net0";
 
-const MAPS: [&str; 18] = [
+const MAPS: [&str; 19] = [
     names::NETS,
     names::TAPS,
     names::HOSTS,
     names::UNDERLAYS,
     names::SERVICES,
+    names::NODES,
     names::FLOWS,
     names::PUBLIC,
     names::ENTERED,
@@ -508,6 +509,14 @@ impl Network {
             entries::always,
         )?;
         bring(&mut self.ebpf, names::SERVICES, &services, entries::always)?;
+        let nodes: HashMap<Address, u8> = routes
+            .nodes
+            .iter()
+            .map(Ipv4Addr::octets)
+            .chain(hosts.keys().copied())
+            .map(|address| (address, 1))
+            .collect();
+        bring(&mut self.ebpf, names::NODES, &nodes, entries::always)?;
         if let Some(edge) = &mut self.edge {
             let from_worker = entries::from_worker(&routes.public, &self.settings.answered_from);
             bring(edge, names::FROM_WORKER, &from_worker, entries::always)?;

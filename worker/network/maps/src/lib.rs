@@ -228,6 +228,10 @@ pub mod names {
     pub const HOSTS: &str = "VIRTAX_HOSTS";
     pub const UNDERLAYS: &str = "VIRTAX_UNDER";
     pub const SERVICES: &str = "VIRTAX_SERVICES";
+    /// The addresses of the cluster's nodes, each the address its programs
+    /// listen on in the network between the hosts: a machine opens nothing
+    /// to them.
+    pub const NODES: &str = "VIRTAX_NODES";
     pub const FLOWS: &str = "VIRTAX_FLOWS";
     pub const PUBLIC: &str = "VIRTAX_PUBLIC";
     pub const ENTERED: &str = "VIRTAX_ENTERED";
@@ -288,6 +292,14 @@ pub mod reason {
     /// found no resolved route out of its card, and went back through the
     /// ingress node.
     pub const ANSWER_NO_ROUTE: u32 = 18;
+    /// A machine opened something to a node of the cluster at the node's own
+    /// address, to an address of the host it is on, or to the gateway for
+    /// anything but the names the worker answers there.
+    pub const NODE: u32 = 19;
+    /// A machine opened something whose destination the host's routes could
+    /// not be looked up for, so it could not be told from an address of the
+    /// host's own.
+    pub const UNLOOKED: u32 = 20;
     /// The reasons that count packets carried back through the ingress node
     /// rather than dropped.
     pub const CARRIED_BACK: [u32; 2] = [ANSWER_NOT_OURS, ANSWER_NO_ROUTE];
@@ -320,6 +332,8 @@ pub mod reason {
             NOT_LEFT_HERE => "not-left-here",
             ANSWER_NOT_OURS => "public-port-not-ours",
             ANSWER_NO_ROUTE => "no-route-out-of-the-worker",
+            NODE => "node",
+            UNLOOKED => "route-not-looked-up",
             AT_THE_MACHINE => "at-the-machine",
             FROM_OTHER_HOSTS => "from-other-hosts",
             FROM_THIS_HOST => "from-this-host",

@@ -18,6 +18,7 @@ mod progress;
 mod reach;
 mod real;
 mod reported;
+mod resolved;
 mod room;
 mod services;
 mod state;
