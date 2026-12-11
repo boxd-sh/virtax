@@ -1,4 +1,4 @@
-use super::{Answer, Applied, Refusal, given, malformed, proto, worker_at};
+use super::{Answer, Applied, Refusal, State, given, malformed, proto, worker_at};
 
 pub const PIECE: u64 = 64 << 30;
 
@@ -67,7 +67,7 @@ fn free_pieces(state: &proto::State, pool: &str, size: u64) -> Vec<proto::PoolSt
         .collect()
 }
 
-pub fn wanted(state: &mut proto::State, report: proto::reported::RoomWanted) -> Applied {
+pub fn wanted(state: &mut State, report: proto::reported::RoomWanted) -> Applied {
     given(&report.node, "the worker that wants room")?;
     worker_at(state, &report.node)?;
     let mut volumes: Vec<(&String, &u64)> = state.pool_sizes.iter().collect();

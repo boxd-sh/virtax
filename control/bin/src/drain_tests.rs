@@ -1,6 +1,17 @@
 use super::*;
 use virtax_cluster::proto::Worker;
 
+/// A state of `rest` with `members` put in their order.
+fn with_members(
+    mut state: virtax_cluster::state::State,
+    members: impl IntoIterator<Item = virtax_cluster::proto::Member>,
+) -> virtax_cluster::state::State {
+    for member in members {
+        let Ok(_) = state.put::<virtax_cluster::state::Members>(member);
+    }
+    state
+}
+
 fn worker(name: &str, membership: Membership) -> Member {
     let mut member = Member {
         node: Some(virtax_cluster::proto::Learner {
@@ -36,14 +47,16 @@ fn stuck(id: &str) -> Placed {
 }
 
 fn cluster(machines: Vec<Placed>) -> State {
-    State {
-        members: vec![
+    with_members(
+        virtax_cluster::state::State::from(virtax_cluster::proto::State {
+            machines,
+            ..Default::default()
+        }),
+        vec![
             worker("w1", Membership::Draining),
             worker("w2", Membership::Serving),
         ],
-        machines,
-        ..Default::default()
-    }
+    )
 }
 
 async fn moving(state: &mut State, refused: &[&str]) -> Vec<String> {
@@ -119,4 +132,27 @@ async fn a_machine_still_starting_is_not_asked_to_move() {
         settled("m2", "w1", Phase::Running),
     ]);
     assert_eq!(moving(&mut state, &[]).await, ["m2"]);
+}
+
+#[tokio::test]
+async fn draining_workers_have_their_machines_moved_in_the_order_they_joined_not_by_name() {
+    let mut state = with_members(
+        virtax_cluster::state::State::from(virtax_cluster::proto::State {
+            machines: vec![
+                settled("a1", "w1", Phase::Running),
+                settled("b1", "w0", Phase::Running),
+            ],
+            ..Default::default()
+        }),
+        vec![
+            worker("w1", Membership::Draining),
+            worker("w2", Membership::Serving),
+            worker("w0", Membership::Draining),
+        ],
+    );
+    assert_eq!(
+        moving(&mut state, &[]).await,
+        ["a1", "b1"],
+        "w1 joined before w0"
+    );
 }

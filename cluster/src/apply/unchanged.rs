@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 
-use super::{Answer, Outcome, Phase, blocks, member_name, memory_layer, proto};
+use super::{Answer, Outcome, Phase, State, blocks, member_name, memory_layer, proto};
+use crate::state::{MemberByMembership, Members};
 use proto::reported::Reported;
 
 /// What applying a report answers, when it is certain that applying it
 /// changes nothing but the reporter's last told sequence; `None` whenever it
 /// might change anything else.
-pub(crate) fn by(state: &crate::state::State, reported: &proto::Reported) -> Option<Outcome> {
+pub(crate) fn by(state: &State, reported: &proto::Reported) -> Option<Outcome> {
     if !reported.by.is_empty() {
         let told = (reported.incarnation, reported.sequence);
         if state
@@ -32,7 +33,7 @@ pub(crate) fn by(state: &crate::state::State, reported: &proto::Reported) -> Opt
     Some(Outcome::Done(answer))
 }
 
-fn transition(state: &proto::State, transition: &proto::Transition) -> Option<Answer> {
+fn transition(state: &State, transition: &proto::Transition) -> Option<Answer> {
     let to = transition.to();
     if !matches!(to, Phase::Running | Phase::Paused) || transition.to != to as i32 {
         return None;
@@ -67,11 +68,10 @@ fn transition(state: &proto::State, transition: &proto::Transition) -> Option<An
     (opened && !drains_settle(state)).then(|| Answer::of(machine))
 }
 
-fn drains_settle(state: &proto::State) -> bool {
+fn drains_settle(state: &State) -> bool {
     let draining: Vec<&str> = state
-        .members
-        .iter()
-        .filter(|member| member.membership() == proto::Membership::Draining)
+        .table::<Members>()
+        .on::<MemberByMembership>(&proto::Membership::Draining)
         .filter_map(member_name)
         .collect();
     if draining.is_empty() {

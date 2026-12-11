@@ -365,6 +365,23 @@ fn resolved(disk: &str) -> Change {
     }
 }
 
+/// A node of `name` joins: a worker, or an ingress node for a name that
+/// starts with "ingress".
+fn joined(name: &str) -> Change {
+    let kind = match name.starts_with("ingress") {
+        true => virtax_cluster::proto::NodeKind::Ingress,
+        false => virtax_cluster::proto::NodeKind::Worker,
+    };
+    Change {
+        change: Some(change::Change::Join(virtax_cluster::proto::JoinNode {
+            name: name.to_owned(),
+            at: String::from("10.0.0.9"),
+            kind: kind as i32,
+            applies: None,
+        })),
+    }
+}
+
 fn account(issuer: &str, credential: u8) -> Change {
     Change {
         change: Some(change::Change::AcmeAccount(
@@ -388,6 +405,9 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         let worker = learner(&common, at, keep.path()).await;
         propose(&control.cluster, account("le", 1)).await;
         propose(&control.cluster, account("zs", 2)).await;
+        for name in ["worker-9", "ingress-9"] {
+            propose(&control.cluster, joined(name)).await;
+        }
         for disk in ["dsk-a", "dsk-b"] {
             propose(&control.cluster, from_image(disk)).await;
         }
@@ -445,6 +465,19 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
             issuers(&learned),
             issuers(&leader),
             "the snapshot carried every account"
+        );
+        let members = |state: &virtax_cluster::state::State| -> Vec<virtax_cluster::proto::Member> {
+            state
+                .table::<virtax_cluster::state::Members>()
+                .in_order()
+                .cloned()
+                .collect()
+        };
+        assert_eq!(members(&leader).len(), 2);
+        assert_eq!(
+            members(&learned),
+            members(&leader),
+            "the snapshot carried every member, in join order"
         );
         assert!(
             *learned == *leader,

@@ -44,8 +44,8 @@ async fn applied(log: &mut Log, machine: &mut Machine, from: u64, to: u64) {
 
 fn names(state: &State) -> Vec<String> {
     let mut names: Vec<String> = state
-        .members
-        .iter()
+        .table::<crate::state::Members>()
+        .in_order()
         .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
             proto::learner::Kind::Worker(worker) => Some(worker.name.clone()),
             proto::learner::Kind::Ingress(_) => None,

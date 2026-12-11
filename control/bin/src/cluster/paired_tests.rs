@@ -5,6 +5,22 @@ use virtax_cluster::proto::{
     CalledOff, Certificate, Gateway, Host, KeptCertificate, KeptGateway, Member, Placed,
     PublicPort, Zone,
 };
+use virtax_cluster::state::{Members, State};
+
+/// The members of `state` in blob order, as the list was.
+fn members_of(state: &State) -> Vec<Member> {
+    state.table::<Members>().in_order().cloned().collect()
+}
+
+/// `state` with its members replaced by `members`, in their order.
+fn set_members(state: &mut State, members: Vec<Member>) {
+    for member in members_of(state) {
+        state.delete::<Members>(&String::from(member_name(&member)));
+    }
+    for member in members {
+        let Ok(_) = state.put::<Members>(member);
+    }
+}
 
 // The pairing as it was at d6666079, by ordered maps of every thing: the
 // reference the side-by-side walk is compared against.
@@ -199,9 +215,10 @@ fn differences_at_d6666079(before: &State, after: &State) -> Vec<event::What> {
         }));
     }
 
+    let (before_members, after_members) = (members_of(before), members_of(after));
     let (old, new) = (
-        by_id_at_d6666079(&before.members, member_name),
-        by_id_at_d6666079(&after.members, member_name),
+        by_id_at_d6666079(&before_members, member_name),
+        by_id_at_d6666079(&after_members, member_name),
     );
     for (name, member) in &new {
         match old.get(name) {
@@ -439,7 +456,7 @@ fn state(dice: &mut Dice) -> State {
     }
     for _ in 0..count(dice) {
         let name = fresh(dice, "w");
-        state.members.push(member(dice, name));
+        let Ok(_) = state.put::<Members>(member(dice, name));
     }
     for _ in 0..count(dice) {
         let id = fresh(dice, "prt");
@@ -585,9 +602,10 @@ fn changed(dice: &mut Dice, before: &State) -> State {
             network.range = Some(String::from("other"));
         },
     );
+    let mut members = members_of(&after);
     shake(
         dice,
-        &mut after.members,
+        &mut members,
         |dice| {
             let name = fresh("w")(dice);
             member(dice, name)
@@ -599,6 +617,7 @@ fn changed(dice: &mut Dice, before: &State) -> State {
             _ => member.cpus = Some(7),
         },
     );
+    set_members(&mut after, members);
     shake(
         dice,
         &mut after.ports,

@@ -54,7 +54,6 @@ fn main() -> std::io::Result<()> {
     }
     part!(
         rules,
-        members,
         machines,
         networks,
         disks,

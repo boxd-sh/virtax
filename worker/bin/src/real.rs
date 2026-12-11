@@ -609,7 +609,9 @@ impl Real {
                 "the cluster records this worker's pieces of the pool; the stretches it was started with are not used"
             );
         }
-        match maker(&agreed.members) == Some(self.node.0.as_str()) {
+        match maker(agreed.table::<virtax_cluster::state::Members>().in_order())
+            == Some(self.node.0.as_str())
+        {
             true => state
                 .making
                 .values_mut()
@@ -1322,9 +1324,9 @@ fn coalesce(
 /// their health. A worker called dead keeps making what it began; the making
 /// passes to another worker only once it has left the cluster, so that no
 /// two workers ever make the same disk.
-fn maker(members: &[cluster::Member]) -> Option<&str> {
+fn maker<'a>(members: impl IntoIterator<Item = &'a cluster::Member>) -> Option<&'a str> {
     members
-        .iter()
+        .into_iter()
         .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
             cluster::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
             cluster::learner::Kind::Ingress(_) => None,
@@ -2253,14 +2255,12 @@ impl Cluster for Real {
     fn worker_at(&self, worker: &NodeName) -> Option<std::net::Ipv4Addr> {
         self.cluster
             .repository()
-            .state()
-            .members
-            .iter()
-            .find_map(|member| match member.node.as_ref()?.kind.as_ref()? {
-                cluster::learner::Kind::Worker(found) if found.name == worker.0 => {
-                    found.at.parse().ok()
-                }
-                _ => None,
+            .merged()
+            .table::<virtax_cluster::state::Members>()
+            .get(&worker.0)
+            .and_then(|member| match member.node.as_ref()?.kind.as_ref()? {
+                cluster::learner::Kind::Worker(found) => found.at.parse().ok(),
+                cluster::learner::Kind::Ingress(_) => None,
             })
     }
 
@@ -2367,7 +2367,7 @@ impl Cluster for Real {
     fn routes(&self, tap: &dyn Fn(&str, &str) -> String) -> Option<virtax_network::Routes> {
         let (at, agreed) = self.cluster.repository().agreed();
         let _ = agreed;
-        let state = self.cluster.repository().state();
+        let state = self.cluster.repository().merged();
         let mut routes = crate::net::routes(&state, at.0, &self.node, tap);
         routes.services = self
             .cluster

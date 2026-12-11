@@ -36,7 +36,7 @@ fn expected(state: &State, switch: &proto::Switch) -> Result<(), &'static str> {
         return Err("the machine neither runs nor is paused");
     }
     let to = worker_at(state, &switch.to).map_err(|_| "the worker it moves to is not a member")?;
-    if !super::place::takes_machines(&state.members[to]) {
+    if !super::place::takes_machines(to) {
         return Err("the worker it moves to takes no machines");
     }
     let told = (switch.incarnation, switch.sequence);

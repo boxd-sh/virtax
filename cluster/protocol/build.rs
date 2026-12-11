@@ -45,6 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// a line of its own, in the order the agreed state declares its fields.
 #[rustfmt::skip]
 const HELD: &[&str] = &[
+    "members",
     "accounts",
     "making",
     "images",

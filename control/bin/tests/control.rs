@@ -1461,3 +1461,86 @@ async fn a_most_that_gives_one_half_lets_that_half_grow_and_keeps_the_other_at_i
     .await
     .expect("the test ends in time");
 }
+
+/// The name of a member, worker or ingress.
+fn member_named(member: &virtax_cluster::proto::Member) -> String {
+    match member.node.as_ref().and_then(|node| node.kind.as_ref()) {
+        Some(learner::Kind::Worker(worker)) => worker.name.clone(),
+        Some(learner::Kind::Ingress(ingress)) => ingress.name.clone(),
+        None => String::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_service_answers_for_the_members_it_holds_in_the_order_they_joined() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let directory = tempfile::tempdir().unwrap();
+        let address = loopback();
+        let config = configure(directory.path(), address);
+        let mut running = start(&config);
+        let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+        let proof = common::operator(&config).await;
+        led(&api, &proof).await;
+        let mut cluster = ClusterClient::with_interceptor(api.clone(), proof.clone());
+        for (name, at) in [("wb", "127.0.0.2"), ("wa", "127.0.0.3")] {
+            cluster
+                .join(cluster::JoinRequest {
+                    node: Some(Learner {
+                        kind: Some(learner::Kind::Worker(Worker {
+                            name: name.to_owned(),
+                            at: at.to_owned(),
+                        })),
+                    }),
+                    applies: None,
+                })
+                .await
+                .unwrap();
+        }
+        let listed: Vec<String> = cluster
+            .nodes(cluster::NodesRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .members
+            .iter()
+            .map(member_named)
+            .collect();
+        assert_eq!(listed, ["wb", "wa"], "the members in the order they joined");
+        let found = cluster
+            .node(cluster::NodeRequest {
+                node: "wa".to_owned(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            matches!(
+                &found.node,
+                Some(cluster::node_answer::Node::Member(member)) if member_named(member) == "wa"
+            ),
+            "{found:?}"
+        );
+        let drained = cluster
+            .drain(cluster::DrainRequest {
+                node: "wb".to_owned(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(member_named(&drained), "wb");
+        assert_eq!(
+            drained.membership(),
+            virtax_cluster::proto::Membership::Drained,
+            "a worker with nothing on it drains at once"
+        );
+        let missing = cluster
+            .node(cluster::NodeRequest {
+                node: "nobody".to_owned(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code(), Code::NotFound);
+    })
+    .await
+    .expect("the test finishes within two minutes");
+}

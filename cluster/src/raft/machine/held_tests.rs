@@ -71,8 +71,8 @@ fn unknown(index: u64) -> EntryOf<Types> {
 
 fn names(state: &State) -> Vec<String> {
     state
-        .members
-        .iter()
+        .table::<crate::state::Members>()
+        .in_order()
         .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
             proto::learner::Kind::Worker(worker) => Some(worker.name.clone()),
             proto::learner::Kind::Ingress(_) => None,
@@ -222,11 +222,11 @@ async fn a_control_node_whose_build_cannot_apply_the_agreed_rules_takes_no_part(
 }
 
 fn snapshot_at(index: u64, rules: u32) -> (SnapshotMetaOf<Types>, Vec<u8>) {
-    let mut state = proto::State {
+    let mut state = crate::state::State::from(proto::State {
         rules,
         ..Default::default()
-    };
-    state.members.push(proto::Member {
+    });
+    let Ok(_) = state.put::<crate::state::Members>(proto::Member {
         node: Some(proto::Learner {
             kind: Some(proto::learner::Kind::Worker(proto::Worker {
                 name: String::from("w9"),

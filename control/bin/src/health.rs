@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 use virtax_cluster::proto::{Found, FoundHealth, Health, Member, change::Change, learner};
+use virtax_cluster::state::Members;
 
 use crate::api::Api;
 
@@ -45,7 +46,7 @@ pub async fn check(api: Api, stop: CancellationToken) {
             .lock()
             .map(|seen| seen.clone())
             .unwrap_or_default();
-        for member in api.state().members.iter() {
+        for member in api.state().table::<Members>().in_order() {
             let Some(node) = name(member) else { continue };
             let found = found(seen.get(node).copied(), since, allowed, Instant::now());
             let now = match member.health() {

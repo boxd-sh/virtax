@@ -706,16 +706,8 @@ impl Nodes {
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
         let state = self.repository.agreed().1;
         let recorded = state
-            .members
-            .iter()
-            .find(|member| {
-                let name = match member.node.as_ref().and_then(|node| node.kind.as_ref()) {
-                    Some(crate::proto::learner::Kind::Worker(worker)) => &worker.name,
-                    Some(crate::proto::learner::Kind::Ingress(ingress)) => &ingress.name,
-                    None => return false,
-                };
-                name == from
-            })
+            .table::<crate::state::Members>()
+            .get(&from.to_owned())
             .map(|member| (member.build.as_deref(), member.applies));
         let Some((recorded, recorded_applies)) = recorded else {
             return;
@@ -781,13 +773,10 @@ impl Nodes {
             return;
         }
         let told = held.filter(|held| !held.is_empty()).cloned();
-        let recorded = state.members.iter().find_map(|member| {
-            let name = match member.node.as_ref()?.kind.as_ref()? {
-                crate::proto::learner::Kind::Worker(worker) => &worker.name,
-                crate::proto::learner::Kind::Ingress(ingress) => &ingress.name,
-            };
-            (name == from).then(|| member.held.clone())
-        });
+        let recorded = state
+            .table::<crate::state::Members>()
+            .get(&from.to_owned())
+            .map(|member| member.held.clone());
         let Some(recorded) = recorded else {
             return;
         };
@@ -968,14 +957,9 @@ impl nodes_server::Nodes for Nodes {
         let kept = agreed.pools.get(&request.from).cloned();
         let sizes = agreed.pool_sizes.clone();
         let recorded = agreed
-            .members
-            .iter()
-            .find(|member| {
-                matches!(
-                    member.node.as_ref().and_then(|node| node.kind.as_ref()),
-                    Some(crate::proto::learner::Kind::Worker(worker)) if worker.name == request.from
-                )
-            })
+            .table::<crate::state::Members>()
+            .get(&request.from)
+            .filter(|member| crate::state::is_worker(member))
             .cloned();
         if leading
             && let Some(member) = recorded

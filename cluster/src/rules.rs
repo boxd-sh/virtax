@@ -2,6 +2,7 @@
 //! raised: the spec's upgrade.
 
 use crate::proto::{self, Applies};
+use crate::state::{Members, State, member_name};
 
 /// A node that holds a raise back, with what its build applies when it has
 /// said; one that is down has not.
@@ -43,12 +44,9 @@ fn can(applies: Option<Applies>, rules: u32) -> bool {
 /// holds a raise back while it is down as one that has said nothing does.
 /// The leader judges a raise by it, and every node judges the raise again by
 /// it as it applies it, so that the two can never disagree.
-fn said(state: &proto::State) -> Vec<(String, Option<Applies>)> {
-    let members = state.members.iter().filter_map(|member| {
-        let name = match member.node.as_ref()?.kind.as_ref()? {
-            proto::learner::Kind::Worker(worker) => worker.name.clone(),
-            proto::learner::Kind::Ingress(ingress) => ingress.name.clone(),
-        };
+fn said(state: &State) -> Vec<(String, Option<Applies>)> {
+    let members = state.table::<Members>().in_order().filter_map(|member| {
+        let name = String::from(member_name(member)?);
         let alive = member.health() == proto::Health::Alive;
         Some((name, member.applies.filter(|_| alive)))
     });
@@ -62,7 +60,7 @@ fn said(state: &proto::State) -> Vec<(String, Option<Applies>)> {
 
 /// What every node has said, with each configured control node that has not
 /// said its build yet, as one that has said nothing.
-fn said_by_all(state: &proto::State, controls: &[String]) -> Vec<(String, Option<Applies>)> {
+fn said_by_all(state: &State, controls: &[String]) -> Vec<(String, Option<Applies>)> {
     let mut nodes = said(state);
     for name in controls {
         if !nodes.iter().any(|(known, _)| known == name) {
@@ -76,7 +74,7 @@ fn said_by_all(state: &proto::State, controls: &[String]) -> Vec<(String, Option
 /// agreed ones and some node holds a raise to them back: none when no node
 /// applies newer rules, or every node can follow. `controls` are the control
 /// nodes the configuration names.
-pub fn raise(state: &proto::State, controls: &[String]) -> Option<Raise> {
+pub fn raise(state: &State, controls: &[String]) -> Option<Raise> {
     let nodes = said_by_all(state, controls);
     let to = nodes
         .iter()
@@ -99,7 +97,7 @@ pub fn raise(state: &proto::State, controls: &[String]) -> Option<Raise> {
 /// more: every control node the configuration names must have said it, so
 /// that the leader never proposes a raise the apply would refuse, nor one
 /// past a control node that has not said its build yet.
-pub fn raisable(state: &proto::State, controls: &[String]) -> Option<u32> {
+pub fn raisable(state: &State, controls: &[String]) -> Option<u32> {
     let agreed = crate::rules_of(state);
     let nodes = said_by_all(state, controls);
     let newest = nodes
@@ -116,10 +114,10 @@ pub fn raisable(state: &proto::State, controls: &[String]) -> Option<u32> {
 /// alive, has said it runs `build`. Only then may a change carry what only
 /// this build knows: a node of another build would apply it without that
 /// part, and its copy of the state would differ from the others for good.
-pub fn all_run(state: &proto::State, build: &str) -> bool {
+pub fn all_run(state: &State, build: &str) -> bool {
     state
-        .members
-        .iter()
+        .table::<Members>()
+        .in_order()
         .filter(|member| member.health() == proto::Health::Alive)
         .all(|member| member.build.as_deref() == Some(build))
         && state.control_builds.values().all(|theirs| theirs == build)
@@ -128,7 +126,7 @@ pub fn all_run(state: &proto::State, build: &str) -> bool {
 /// Whether every node the state knows can apply `rules`, judged from the
 /// state alone, as each node does when it applies a raise and as the leader
 /// does before it proposes one.
-pub fn all_can(state: &proto::State, rules: u32) -> bool {
+pub fn all_can(state: &State, rules: u32) -> bool {
     said(state).iter().all(|(_, applies)| can(*applies, rules))
 }
 

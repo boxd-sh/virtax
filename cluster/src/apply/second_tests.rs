@@ -160,11 +160,13 @@ fn a_member_held_up_is_recorded_and_takes_no_machines_under_the_second_rules_onl
     );
     assert!(first == before);
     let mut second = joined(2);
-    assert!(place::takes_machines(&second.members[0]));
+    assert!(place::takes_machines(crate::state::members::member_at(
+        &second, 0
+    )));
     assert!(matches!(apply(&mut second, held()), Outcome::Done(_)));
-    assert!(second.members[0].held.is_some());
+    assert!(crate::state::members::member_at(&second, 0).held.is_some());
     assert!(
-        !place::takes_machines(&second.members[0]),
+        !place::takes_machines(crate::state::members::member_at(&second, 0)),
         "nothing is placed on a member held up"
     );
 }

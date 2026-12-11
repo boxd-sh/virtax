@@ -1,9 +1,9 @@
 use super::*;
-use prost::Message;
 
 fn apply(state: &mut State, change: proto::Change) -> Outcome {
     apply_to(state, change)
 }
+use prost::Message;
 
 fn change(change: Change) -> proto::Change {
     proto::Change {
@@ -182,9 +182,8 @@ fn no_room(outcome: Outcome) {
 
 fn overcommit(state: &mut State, name: &str, most: proto::overcommit::Most) {
     let member = state
-        .members
-        .iter()
-        .find(|member| member_name(member) == Some(name))
+        .table::<Members>()
+        .get(&String::from(name))
         .cloned()
         .unwrap_or_default();
     done::<proto::Member>(apply(
@@ -201,8 +200,8 @@ fn overcommit(state: &mut State, name: &str, most: proto::overcommit::Most) {
 
 fn strict(state: &mut State) {
     let sized: Vec<String> = state
-        .members
-        .iter()
+        .table::<Members>()
+        .in_order()
         .filter(|member| member.memory_total.is_some())
         .filter_map(|member| member_name(member).map(String::from))
         .collect();
@@ -334,8 +333,11 @@ fn a_worker_that_has_not_said_its_size_is_picked_only_when_no_other_has_room() {
     ));
     worker(&mut state, "said", 4, 1 << 30);
     strict(&mut state);
-    assert_eq!(state.members[0].cpus, None);
-    assert_eq!(state.members[0].memory_total, None);
+    assert_eq!(crate::state::members::member_at(&state, 0).cpus, None);
+    assert_eq!(
+        crate::state::members::member_at(&state, 0).memory_total,
+        None
+    );
     disk(&mut state, "d0");
     disk(&mut state, "d1");
     let first: proto::Placed = done(apply(&mut state, bare_machine("m0", "d0", "")));
@@ -484,7 +486,7 @@ fn a_worker_with_the_ratio_disabled_beside_one_held_to_its_size() {
 #[test]
 fn a_worker_that_has_not_said_a_ratio_counts_as_two() {
     let mut state = one_worker(None);
-    assert_eq!(state.members[0].overcommit, None);
+    assert_eq!(crate::state::members::member_at(&state, 0).overcommit, None);
     let made = make(&mut state, 20);
     assert!(
         made.iter()
@@ -555,9 +557,52 @@ fn a_member_keeps_its_memory_put_away_and_the_room_for_more() {
             ..Default::default()
         })),
     ));
-    let member = &state.members[0];
+    let member = crate::state::members::member_at(&state, 0);
     assert_eq!(
         (member.memory_put_away, member.put_away_room),
         (Some(3 << 30), Some(50 << 30))
     );
+}
+
+#[test]
+fn of_workers_with_the_same_room_the_pick_is_the_one_that_joined_first_and_a_rejoin_goes_last() {
+    let mut state = State::default();
+    for name in ["wb", "wc", "wa"] {
+        worker(&mut state, name, 8, 16 << 30);
+    }
+    let need = place::Need {
+        cpus: 1,
+        memory: 1 << 30,
+    };
+    assert_eq!(
+        place::pick(&state, need, None).ok().as_deref(),
+        Some("wb"),
+        "the first joined, not the lowest name"
+    );
+    assert_eq!(
+        place::pick(&state, need, Some("wb")).ok().as_deref(),
+        Some("wc")
+    );
+    for left in [
+        Change::Drain(proto::DrainNode {
+            node: String::from("wb"),
+        }),
+        Change::Leave(proto::LeaveNode {
+            node: String::from("wb"),
+        }),
+    ] {
+        assert!(matches!(apply(&mut state, change(left)), Outcome::Done(_)));
+    }
+    worker(&mut state, "wb", 8, 16 << 30);
+    assert_eq!(
+        place::pick(&state, need, None).ok().as_deref(),
+        Some("wc"),
+        "wb left and joined again: it is now the last"
+    );
+    let order: Vec<&str> = state
+        .table::<Members>()
+        .in_order()
+        .filter_map(member_name)
+        .collect();
+    assert_eq!(order, ["wc", "wa", "wb"]);
 }

@@ -115,8 +115,8 @@ fn kept_state_of(path: &std::path::Path, table: &str) -> Option<u64> {
         .expect("read")?;
     let state = crate::state::State::decode(&state).expect("a state");
     state
-        .members
-        .iter()
+        .table::<crate::state::Members>()
+        .in_order()
         .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
             proto::learner::Kind::Worker(worker) => worker.name.strip_prefix('w')?.parse().ok(),
             proto::learner::Kind::Ingress(_) => None,

@@ -227,7 +227,7 @@ impl Api {
     /// The answer to an operation whose change only the rules `needs` know,
     /// while the cluster applies older ones: the nodes that hold the raise
     /// back.
-    pub fn rules_not_agreed(&self, state: &virtax_cluster::proto::State, needs: u32) -> Status {
+    pub fn rules_not_agreed(&self, state: &virtax_cluster::state::State, needs: u32) -> Status {
         let controls: Vec<String> = self
             .cluster
             .controls()

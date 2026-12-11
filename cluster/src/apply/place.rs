@@ -1,4 +1,5 @@
-use super::{Answer, Applied, Phase, Refusal, given, member_name, model, proto, worker_at};
+use super::{Answer, Applied, Phase, Refusal, State, given, member_name, model, proto, worker_at};
+use crate::state::Members;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Need {
@@ -101,29 +102,29 @@ fn before(one: Room, other: Room) -> std::cmp::Ordering {
     }
 }
 
-pub fn grows(state: &proto::State, worker: &str, cpus: u32, more: u64) -> Result<(), Refusal> {
-    let at = worker_at(state, worker)?;
-    match takes(state, worker, &state.members[at], cpus, more) {
+pub fn grows(state: &State, worker: &str, cpus: u32, more: u64) -> Result<(), Refusal> {
+    let member = worker_at(state, worker)?;
+    match takes(state, worker, member, cpus, more) {
         true => Ok(()),
         false => Err(model::NoRoom {}.into()),
     }
 }
 
-pub fn pick(state: &proto::State, need: Need, not: Option<&str>) -> Result<String, Refusal> {
+pub fn pick(state: &State, need: Need, not: Option<&str>) -> Result<String, Refusal> {
     state
-        .members
-        .iter()
+        .table::<Members>()
+        .in_order()
         .enumerate()
         .filter(|(_, member)| super::is_worker(member) && member_name(member) != not)
-        .filter_map(|(at, member)| Some((at, room(state, member, need)?)))
-        .min_by(|(a, one), (b, other)| before(*one, *other).then(a.cmp(b)))
-        .and_then(|(at, _)| member_name(&state.members[at]).map(String::from))
+        .filter_map(|(at, member)| Some((at, member, room(state, member, need)?)))
+        .min_by(|(a, _, one), (b, _, other)| before(*one, *other).then(a.cmp(b)))
+        .and_then(|(_, member, _)| member_name(member).map(String::from))
         .ok_or_else(|| model::NoRoom {}.into())
 }
 
-pub fn check(state: &proto::State, worker: &str, need: Need) -> Result<(), Refusal> {
-    let at = worker_at(state, worker)?;
-    match room(state, &state.members[at], need) {
+pub fn check(state: &State, worker: &str, need: Need) -> Result<(), Refusal> {
+    let member = worker_at(state, worker)?;
+    match room(state, member, need) {
         Some(_) => Ok(()),
         None => Err(model::NoRoom {}.into()),
     }
@@ -160,7 +161,7 @@ pub enum Placing {
 }
 
 pub fn to_start(
-    state: &proto::State,
+    state: &State,
     given: &str,
     need: Need,
     disks: &[String],
@@ -181,7 +182,7 @@ pub fn to_start(
 }
 
 pub fn near(
-    state: &proto::State,
+    state: &State,
     given: &str,
     need: Need,
     open: Option<String>,
@@ -192,12 +193,7 @@ pub fn near(
     }
 }
 
-pub fn on(
-    state: &proto::State,
-    given: &str,
-    need: Need,
-    not: Option<&str>,
-) -> Result<String, Refusal> {
+pub fn on(state: &State, given: &str, need: Need, not: Option<&str>) -> Result<String, Refusal> {
     if given.is_empty() {
         return pick(state, need, not);
     }
@@ -205,32 +201,36 @@ pub fn on(
     Ok(String::from(given))
 }
 
-pub fn capacity(state: &mut proto::State, change: proto::Capacity) -> Applied {
+pub fn capacity(state: &mut State, change: proto::Capacity) -> Applied {
     given(&change.node, "the worker whose room is told")?;
-    let at = worker_at(state, &change.node)?;
-    let member = &mut state.members[at];
-    member.cpus = (change.cpus != 0).then_some(change.cpus);
-    member.memory_total = (change.memory_total != 0).then_some(change.memory_total);
-    if change.memory_in_use.is_some() {
-        member.memory_in_use = change.memory_in_use;
-    }
-    if change.overcommit.is_some() {
-        member.overcommit = change.overcommit;
-    }
-    if change.memory_reclaimable.is_some() {
-        member.memory_reclaimable = change.memory_reclaimable;
-    }
-    if change.put_away_told || change.memory_put_away.is_some() || change.put_away_room.is_some() {
-        member.memory_put_away = change.memory_put_away;
-        member.put_away_room = change.put_away_room;
-    }
-    if change.disk_told || change.disk.is_some() {
-        member.disk = change.disk;
-        member.disk_used = change.disk_used;
-        member.disk_unpushed = change.disk_unpushed;
-        member.disk_cached = change.disk_cached;
-    }
-    let answer = Answer::of(&*member);
+    worker_at(state, &change.node)?;
+    let _ = state.update::<Members, ()>(&change.node, |member| {
+        member.cpus = (change.cpus != 0).then_some(change.cpus);
+        member.memory_total = (change.memory_total != 0).then_some(change.memory_total);
+        if change.memory_in_use.is_some() {
+            member.memory_in_use = change.memory_in_use;
+        }
+        if change.overcommit.is_some() {
+            member.overcommit = change.overcommit;
+        }
+        if change.memory_reclaimable.is_some() {
+            member.memory_reclaimable = change.memory_reclaimable;
+        }
+        if change.put_away_told
+            || change.memory_put_away.is_some()
+            || change.put_away_room.is_some()
+        {
+            member.memory_put_away = change.memory_put_away;
+            member.put_away_room = change.put_away_room;
+        }
+        if change.disk_told || change.disk.is_some() {
+            member.disk = change.disk;
+            member.disk_used = change.disk_used;
+            member.disk_unpushed = change.disk_unpushed;
+            member.disk_cached = change.disk_cached;
+        }
+    });
+    let answer = Answer::of(worker_at(state, &change.node)?);
     super::room::seen(state, &change.volumes);
     if change.segment != 0
         && let Some(pool) = state.pools.get_mut(&change.node)

@@ -272,7 +272,8 @@ pub fn collect(state: &mut State) -> Collected {
     super::images::settle(state);
     super::images::forget_unmade(state);
     let images = state.table::<Images>().clone();
-    collect_agreed(state.agreed_mut(), &images, sizes)
+    let members = state.table::<crate::state::Members>().clone();
+    collect_agreed(state.agreed_mut(), &images, &members, sizes)
 }
 
 /// The collection of what nothing keeps, once the points and images are
@@ -280,6 +281,7 @@ pub fn collect(state: &mut State) -> Collected {
 fn collect_agreed(
     state: &mut proto::State,
     images: &Table<Images>,
+    members: &crate::state::Table<crate::state::Members>,
     sizes: (usize, usize, u64, usize, usize),
 ) -> Collected {
     let mut changed = false;
@@ -291,14 +293,6 @@ fn collect_agreed(
         points: &state.points,
         carried: &state.carried,
     });
-    let members: HashSet<&str, Quickly> = state
-        .members
-        .iter()
-        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
-            proto::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
-            proto::learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
-        })
-        .collect();
     let mut last: Option<(proto::StoredLayerName, bool)> = None;
     let mut holds = |layer: &proto::StoredLayerName| match &last {
         Some((seen, held)) if seen == layer => *held,
@@ -312,7 +306,7 @@ fn collect_agreed(
         let free = match &segment.r#use {
             Some(Use::Sealed(sealed)) => sealed.layer.as_ref().is_some_and(|layer| !holds(layer)),
             Some(Use::Held(held)) => held.layer.as_ref().is_some_and(|layer| {
-                !holds(layer) && (!members.contains(held.by.as_str()) || named_first(layer))
+                !holds(layer) && (members.get(&held.by).is_none() || named_first(layer))
             }),
             Some(Use::Free(_)) | None => false,
         };

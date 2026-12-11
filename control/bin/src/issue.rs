@@ -6,9 +6,10 @@ use rcgen::{CertificateParams, Issuer, KeyPair};
 use tokio_util::sync::CancellationToken;
 use virtax_cluster::configuration::{self, Ca};
 use virtax_cluster::proto::{
-    Certificate, CertificateFailed, CertificateIssued, Health, KeptCertificate, RangeUse, State,
+    Certificate, CertificateFailed, CertificateIssued, Health, KeptCertificate, RangeUse,
     certificate, change::Change, learner,
 };
+use virtax_cluster::state::State;
 use x509_parser::pem::parse_x509_pem;
 
 use crate::acme;
@@ -100,8 +101,8 @@ fn under(name: &str, domain: &str) -> bool {
 
 fn ingress_alive(state: &State) -> HashSet<&str> {
     state
-        .members
-        .iter()
+        .table::<virtax_cluster::state::Members>()
+        .in_order()
         .filter(|member| member.health() == Health::Alive)
         .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
             learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),

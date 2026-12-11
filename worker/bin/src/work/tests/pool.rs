@@ -610,11 +610,14 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
     }))
     .await;
     pool.until("worker-1 is drained", |pool| {
-        pool.agreed().members.iter().any(|member| {
-            member.node.as_ref().and_then(|node| node.kind.as_ref()).is_some_and(|kind| {
+        pool.agreed()
+            .table::<virtax_cluster::state::Members>()
+            .in_order()
+            .any(|member| {
+                member.node.as_ref().and_then(|node| node.kind.as_ref()).is_some_and(|kind| {
                 matches!(kind, cluster::learner::Kind::Worker(worker) if worker.name == "worker-1")
             }) && member.membership() == cluster::Membership::Drained
-        })
+            })
     })
     .await;
     pool.propose(cluster::change::Change::Leave(cluster::LeaveNode {

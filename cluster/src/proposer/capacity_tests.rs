@@ -267,7 +267,7 @@ fn a_worker_s_own_disk_is_recorded_when_first_said_and_when_it_moves_by_more_tha
         },
     );
     assert!(matches!(applied, crate::apply::Outcome::Done(_)));
-    let recorded = state.members[0].clone();
+    let recorded = crate::state::members::member_at(&state, 0).clone();
     assert_eq!(recorded.disk_used, Some(100 * GIB));
     assert_eq!(recorded.disk_cached, Some(25 * GIB));
     assert!(
@@ -299,7 +299,7 @@ fn joined_worker() -> State {
 }
 
 fn record(state: &mut State, usage: &crate::proto::Usage) -> bool {
-    let member = state.members[0].clone();
+    let member = crate::state::members::member_at(state, 0).clone();
     let Some(capacity) = capacity_told(&member, None, &Default::default(), "w", usage) else {
         return false;
     };
@@ -332,7 +332,10 @@ fn memory_put_away_is_recorded_on_its_own_scale_and_cleared_when_no_longer_told(
         ),
         "6.53 GiB put away on a 755 GiB worker is told: from nothing it always is"
     );
-    assert_eq!(state.members[0].memory_put_away, Some(6687 * mib));
+    assert_eq!(
+        crate::state::members::member_at(&state, 0).memory_put_away,
+        Some(6687 * mib)
+    );
     assert!(
         !record(
             &mut state,
@@ -350,8 +353,8 @@ fn memory_put_away_is_recorded_on_its_own_scale_and_cleared_when_no_longer_told(
     assert!(record(&mut state, &large(None, None)));
     assert_eq!(
         (
-            state.members[0].memory_put_away,
-            state.members[0].put_away_room
+            crate::state::members::member_at(&state, 0).memory_put_away,
+            crate::state::members::member_at(&state, 0).put_away_room
         ),
         (None, None),
         "a worker that no longer tells it has it cleared"
@@ -376,9 +379,15 @@ fn a_small_figure_of_a_large_disk_is_recorded_on_its_own_scale_and_cleared_when_
         record(&mut state, &disk(3 * GIB)),
         "a GiB more not in the pool yet is told on a 7 TiB disk"
     );
-    assert_eq!(state.members[0].disk_unpushed, Some(3 * GIB));
+    assert_eq!(
+        crate::state::members::member_at(&state, 0).disk_unpushed,
+        Some(3 * GIB)
+    );
     assert!(record(&mut state, &disk(0)), "down to nothing always is");
-    assert_eq!(state.members[0].disk_unpushed, Some(0));
+    assert_eq!(
+        crate::state::members::member_at(&state, 0).disk_unpushed,
+        Some(0)
+    );
     assert!(record(
         &mut state,
         &crate::proto::Usage {
@@ -387,7 +396,7 @@ fn a_small_figure_of_a_large_disk_is_recorded_on_its_own_scale_and_cleared_when_
             ..Default::default()
         }
     ));
-    let member = &state.members[0];
+    let member = crate::state::members::member_at(&state, 0);
     assert_eq!(
         (
             member.disk,

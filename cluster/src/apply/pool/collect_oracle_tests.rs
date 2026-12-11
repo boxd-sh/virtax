@@ -5,7 +5,7 @@ use super::*;
 /// lists of their own beside the rest.
 #[derive(Debug, Clone, PartialEq)]
 struct Old {
-    rest: proto::State,
+    rest: State,
     images: Vec<proto::ImageLayer>,
     making: Vec<proto::Making>,
 }
@@ -13,7 +13,7 @@ struct Old {
 impl Old {
     /// The state a node holds with the same rows, in the same order.
     fn held(&self) -> State {
-        let mut held = State::from(self.rest.clone());
+        let mut held = self.rest.clone();
         for making in &self.making {
             let Ok(_) = held.put::<crate::state::Makings>(making.clone());
         }
@@ -28,7 +28,8 @@ impl Old {
 /// functions and the references of 0d586ddf: the oracle every state is
 /// compared against.
 fn before(old: &mut Old) {
-    let state = &mut old.rest;
+    let members: HashSet<String> = members(&old.rest).into_iter().map(String::from).collect();
+    let state: &mut proto::State = &mut old.rest;
     let points: HashSet<String> = state
         .points
         .iter()
@@ -62,7 +63,6 @@ fn before(old: &mut Old) {
     state.point_on.retain(|point, _| unready.contains(point));
     old_images::settle(state, &mut old.images, &old.making);
     old_images::forget_unmade(state, &mut old.images, &old.making);
-    let members: HashSet<String> = members(state).into_iter().map(String::from).collect();
     let referenced = OldReferenced::of(state, &old.images);
     for segment in &mut state.segments {
         let free = match &segment.r#use {
@@ -97,14 +97,11 @@ fn before(old: &mut Old) {
     });
 }
 
-fn members(state: &proto::State) -> HashSet<&str> {
+fn members(state: &State) -> HashSet<&str> {
     state
-        .members
-        .iter()
-        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
-            proto::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
-            proto::learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
-        })
+        .table::<crate::state::Members>()
+        .in_order()
+        .filter_map(crate::state::member_name)
         .collect()
 }
 
@@ -342,10 +339,8 @@ fn settled_before(old: &mut Old) {
 }
 
 /// Runs a pass that takes the node's [`State`] on a bare agreed state.
-fn on_state(state: &mut proto::State, pass: impl FnOnce(&mut State)) {
-    let mut held = State::from(std::mem::take(state));
-    pass(&mut held);
-    *state = held.into_rest();
+fn on_state(state: &mut State, pass: impl FnOnce(&mut State)) {
+    pass(state);
 }
 
 struct Dice(u64);
@@ -415,10 +410,8 @@ fn worker(name: &str) -> proto::Member {
 fn state(dice: &mut Dice) -> Old {
     let mut images: Vec<proto::ImageLayer> = Vec::new();
     let mut making: Vec<proto::Making> = Vec::new();
-    let mut state = proto::State {
-        members: vec![worker("w1"), worker("w2")],
-        ..Default::default()
-    };
+    let mut state =
+        crate::state::members::with_members(proto::State::default(), [worker("w1"), worker("w2")]);
     for at in 0..dice.roll(40) {
         let r#use = match dice.roll(4) {
             0 => None,

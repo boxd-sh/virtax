@@ -15,13 +15,15 @@ fn settle_drains_before(state: &mut State) {
         .iter()
         .filter_map(|machine| machine.on.clone())
         .collect();
-    for member in &mut state.members {
+    let mut members: Vec<proto::Member> = state.table::<Members>().in_order().cloned().collect();
+    for member in &mut members {
         if member.membership() == proto::Membership::Draining
             && member_name(member).is_some_and(|name| !busy.contains(name))
         {
             member.set_membership(proto::Membership::Drained);
         }
     }
+    *state = crate::state::members::with_members(state.rest(), members);
 }
 
 /// Picks a free address of a network's range as the build before did.
@@ -153,6 +155,7 @@ fn member(name: &str, membership: proto::Membership) -> proto::Member {
 /// with nets in and out of those blocks, members serving, draining or drained.
 fn state(dice: &mut Dice) -> State {
     let mut state = State::default();
+    let mut members = Vec::new();
     for (n, range) in ["10.0.1.0/28", "10.0.2.0/29", "10.0.3.0/30"]
         .iter()
         .enumerate()
@@ -182,9 +185,9 @@ fn state(dice: &mut Dice) -> State {
             1 => proto::Membership::Draining,
             _ => proto::Membership::Drained,
         };
-        state.members.push(member(&format!("w{n}"), membership));
+        members.push(member(&format!("w{n}"), membership));
     }
-    state
+    crate::state::members::with_members(state.into_rest(), members)
 }
 
 #[test]
@@ -194,8 +197,8 @@ fn drains_settle_as_they_did_before_over_random_states() {
     for _ in 0..20_000 {
         let mut before = state(&mut dice);
         if before
-            .members
-            .iter()
+            .table::<Members>()
+            .in_order()
             .any(|member| member.membership() == proto::Membership::Draining)
         {
             draining += 1;

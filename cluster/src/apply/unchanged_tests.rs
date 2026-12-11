@@ -179,8 +179,9 @@ fn a_transition_is_skipped_only_when_applying_it_changes_nothing() {
                     state.volumes[at].open = named(open);
                     state.volumes[at].held = named(held);
                     if draining {
-                        let at = worker_at(&state, "w2").unwrap();
-                        state.members[at].set_membership(proto::Membership::Draining);
+                        let mut member = worker_at(&state, "w2").unwrap().clone();
+                        member.set_membership(proto::Membership::Draining);
+                        let Ok(_) = state.put::<Members>(member);
                     }
                     let state = settled(state);
                     for to in PHASES {
@@ -227,8 +228,9 @@ fn a_machine_that_runs_where_it_says_is_skipped_and_one_that_arrives_is_not() {
         &transition("w1", "m1", Phase::Running, "w1")
     ));
     state.machines[at].moving = None;
-    let at = worker_at(&state, "w2").unwrap();
-    state.members[at].set_membership(proto::Membership::Draining);
+    let mut member = worker_at(&state, "w2").unwrap().clone();
+    member.set_membership(proto::Membership::Draining);
+    let Ok(_) = state.put::<Members>(member);
     assert!(
         !agrees(&state, &transition("w1", "m1", Phase::Running, "w1")),
         "a worker that drains with nothing on it is drained by the next transition"
