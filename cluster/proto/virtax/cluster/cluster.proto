@@ -414,7 +414,16 @@ message TakenHere {
 
 message Regions {
   string machine = 1;
+  // Every region of the machine, when `changed` is not set.
   repeated MemoryRegion are = 2;
+  // From rules 5, with `changed`: the regions new or altered since the
+  // regions the cluster has for the machine, each by its `at`.
+  repeated MemoryRegion put = 3;
+  // From rules 5, with `changed`: the `at` of each region that is gone.
+  repeated uint64 removed = 4;
+  // From rules 5: the report says what changed, in `put` and `removed`, and
+  // not every region in `are`. Left out, `are` is every region, as before.
+  bool changed = 5;
 }
 
 message Ended {
@@ -487,12 +496,20 @@ message Reported {
   // The layers the reporting worker's storage keeps, as it tells them after
   // it started.
   message Local {
+    // Every layer the storage keeps, when `changed` is not set.
     repeated StoredLayerName layers = 1;
     // The incarnation and sequence of the reporting worker's last report the
     // cluster had agreed when its storage told these layers: a place granted
     // by a later report is not judged by this Local.
     uint64 incarnation = 2;
     uint64 sequence = 3;
+    // From rules 5, with `changed`: the layers the cluster has held for the
+    // reporting worker that its storage does not keep.
+    repeated StoredLayerName not_kept = 4;
+    // From rules 5: the report names only what the storage no longer keeps,
+    // in `not_kept`, and not every layer it keeps in `layers`. Left out,
+    // `layers` is every layer it keeps, as before.
+    bool changed = 5;
   }
   message RoomWanted {
     string node = 1;

@@ -219,6 +219,11 @@ fn local_agreed(
             "the worker whose storage tells what it keeps",
         ));
     }
+    if local.changed && !crate::rules::fifth(state) {
+        return Err(super::malformed(
+            "what a worker's storage no longer keeps, said as what changed below rules 5",
+        ));
+    }
     let referenced = Referenced::of(Referrers {
         volumes: &state.volumes,
         images,
@@ -228,6 +233,11 @@ fn local_agreed(
         carried: &state.carried,
     });
     let kept: HashSet<&proto::StoredLayerName> = local.layers.iter().collect();
+    let not_kept: HashSet<&proto::StoredLayerName> = local.not_kept.iter().collect();
+    let let_go = |layer: &proto::StoredLayerName| match local.changed {
+        true => not_kept.contains(layer),
+        false => !kept.contains(layer),
+    };
     for segment in &mut state.segments {
         if let Some(Use::Held(held)) = &segment.r#use
             && held.by == by
@@ -235,7 +245,7 @@ fn local_agreed(
             && let Some(layer) = held.layer.as_ref()
             && matches!(layer.name, Some(Name::Memory(_) | Name::State(_)))
             && !referenced.holds(layer)
-            && !kept.contains(layer)
+            && let_go(layer)
         {
             segment.r#use = Some(Use::Free(proto::segment::Free {}));
         }

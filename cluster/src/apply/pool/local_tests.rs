@@ -108,6 +108,7 @@ fn local(state: &mut State, kept: &[proto::StoredLayerName]) -> Outcome {
                 layers: kept.to_vec(),
                 incarnation: 1,
                 sequence: 9,
+                ..Default::default()
             }),
         ),
     )
@@ -245,6 +246,7 @@ fn local_at(sequence: u64, agreed: u64, kept: &[proto::StoredLayerName]) -> prot
             layers: kept.to_vec(),
             incarnation: 1,
             sequence: agreed,
+            ..Default::default()
         }),
     )
 }

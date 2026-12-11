@@ -2397,6 +2397,7 @@ fn local_report(incarnation: u64) -> cluster::change::Change {
                 layers: Vec::new(),
                 incarnation: 0,
                 sequence: 0,
+                ..Default::default()
             },
         )),
     })

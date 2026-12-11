@@ -144,6 +144,7 @@ fn regions(state: &mut State, machine: &str, layers: &[&str]) {
                 size: 1 << 30,
                 layers: layers.iter().map(|layer| String::from(*layer)).collect(),
             }],
+            ..Default::default()
         }),
     ));
 }

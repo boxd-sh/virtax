@@ -2833,6 +2833,8 @@ mod phase_table_tests;
 
 #[cfg(test)]
 mod memory_given_back_tests;
+#[cfg(test)]
+mod reported_changed_tests;
 
 #[cfg(test)]
 mod held_tests;
@@ -3806,6 +3808,16 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             settle_points(state);
             noted()
         }
+        Some(Reported::Regions(regions)) if regions.changed => {
+            if !crate::rules::fifth(state) {
+                return Err(malformed(
+                    "a machine's regions said as what changed, below rules 5",
+                ));
+            }
+            machine_at(state, &regions.machine)?;
+            regions_changed(state, regions);
+            noted()
+        }
         Some(Reported::Regions(regions)) => {
             machine_at(state, &regions.machine)?;
             state
@@ -3836,6 +3848,26 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         }
         None => Err(malformed("what was reported")),
     }
+}
+
+/// Applies what a worker said changed of a machine's regions: each region
+/// it names gone is removed, and each it puts takes the place of the one at
+/// the same `at`, or is added.
+fn regions_changed(state: &mut State, regions: proto::Regions) {
+    let machine = regions.machine;
+    let put: HashSet<u64> = regions.put.iter().map(|region| region.at).collect();
+    let removed: HashSet<u64> = regions.removed.into_iter().collect();
+    state.regions.retain(|region| {
+        region.machine != machine || !(removed.contains(&region.at) || put.contains(&region.at))
+    });
+    state
+        .regions
+        .extend(regions.put.into_iter().map(|region| proto::MachineRegion {
+            machine: machine.clone(),
+            at: region.at,
+            size: region.size,
+            layers: region.layers,
+        }));
 }
 
 fn segment_taken(segment: &proto::Segment) -> Refusal {
@@ -6131,6 +6163,7 @@ mod tests {
                     size: 1 << 30,
                     layers: vec![String::from("mem-1")],
                 }],
+                ..Default::default()
             }),
         ));
         assert_eq!(state.regions.len(), 1);

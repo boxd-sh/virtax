@@ -911,6 +911,7 @@ fn regions(layer: &str) -> Kind {
             size: 1 << 20,
             layers: vec![String::from(layer)],
         }],
+        ..Default::default()
     }))
 }
 

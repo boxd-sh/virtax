@@ -541,6 +541,7 @@ impl Log {
                         layers,
                         incarnation: 1,
                         sequence: at,
+                        ..Default::default()
                     })),
                     by: String::from(by),
                     incarnation: 1,
@@ -560,6 +561,7 @@ impl Log {
                         size: 1 << 30,
                         layers,
                     }],
+                    ..Default::default()
                 }));
             }
             11 => {

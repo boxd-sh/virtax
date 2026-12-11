@@ -327,6 +327,7 @@ fn next(state: &State, dice: &mut Dice, made_so_far: &mut u64) -> Vec<Change> {
         (4, Some(machine)) => vec![reported(Reported::Regions(proto::Regions {
             machine,
             are: vec![region(vec![memory_name])],
+            ..Default::default()
         }))],
         (5, Some(machine)) => vec![
             Change::HibernateMachine(proto::HibernateMachine {

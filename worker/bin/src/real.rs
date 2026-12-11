@@ -372,6 +372,18 @@ type Nodes = virtax_cluster::proto::nodes_client::NodesClient<
 >;
 
 impl Real {
+    /// `reported` as the agreed rules have it said, from the agreed state and
+    /// this worker's own reports still on their way.
+    fn said(&self, reported: cluster::Reported) -> cluster::Reported {
+        let (agreed, own) = self.cluster.repository().agreed_and_own();
+        reported::said_as_changed(
+            &agreed,
+            &own,
+            &self.node.0,
+            reported::under(virtax_cluster::rules_of(&agreed), reported),
+        )
+    }
+
     /// How far this worker lets placement promise its memory, which it says
     /// with every usage report; set once, from its own configuration.
     pub fn overcommits(&self, overcommit: virtax_cluster::Overcommit) {
@@ -1721,8 +1733,7 @@ impl Cluster for Real {
         let Reporting::Reported(reported) = reported::reporting(&change) else {
             return Err(format!("the cluster has no change for {change:?}"));
         };
-        self.report_and_wait(reported::under(self.rules(), reported))
-            .await
+        self.report_and_wait(self.said(reported)).await
     }
 
     fn held(&self) -> Option<String> {
@@ -1747,9 +1758,7 @@ impl Cluster for Real {
                 None,
             );
         };
-        let (decided, outcome) = self
-            .report_and_wait_answered(reported::under(self.rules(), reported))
-            .await;
+        let (decided, outcome) = self.report_and_wait_answered(self.said(reported)).await;
         let decided = match decided {
             Err(why) if why.starts_with(AGREED_WHILE_HELD) => Ok(()),
             decided => decided,
@@ -2110,7 +2119,7 @@ impl Cluster for Real {
             granted.unsure.retain(|_, places| !places.is_empty());
         }
         match reported::reporting(&change) {
-            Reporting::Reported(reported) => self.propose(reported::under(self.rules(), reported)),
+            Reporting::Reported(reported) => self.propose(self.said(reported)),
             Reporting::Lacking(what) => {
                 tracing::warn!(
                     what,
@@ -4323,6 +4332,7 @@ mod tests {
                 size: 1 << 30,
                 layers: vec![layer.into()],
             }],
+            ..Default::default()
         }))
     }
 

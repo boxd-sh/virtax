@@ -98,6 +98,7 @@ pub fn reporting(change: &Change) -> Reporting {
             layers: kept.iter().filter_map(layer).collect(),
             incarnation: agreed.0,
             sequence: agreed.1,
+            ..Default::default()
         }),
         Change::DiskReady { disk, size, says } => R::Ready(cluster::ReadyDisk {
             disk: disk.0.clone(),
@@ -170,6 +171,7 @@ pub fn reporting(change: &Change) -> Reporting {
         Change::Regions { machine, regions } => R::Regions(cluster::Regions {
             machine: machine.0.clone(),
             are: regions.iter().map(memory_region).collect(),
+            ..Default::default()
         }),
         Change::GivenBack {
             layer: given,
@@ -221,6 +223,102 @@ pub fn under(rules: u32, mut reported: cluster::Reported) -> cluster::Reported {
         reported.made_of = None;
     }
     reported
+}
+
+/// `reported` as the agreed rules have it said: from rules 5 a machine's
+/// regions and what the storage keeps are said as what changed since the
+/// cluster's state, `agreed`, and not as all that is. A machine's regions are
+/// said whole while a report of them by `node` is still on its way (`own`):
+/// the agreed state is then not what the cluster will change by the new
+/// report.
+pub fn said_as_changed(
+    agreed: &virtax_cluster::state::State,
+    own: &[cluster::Change],
+    node: &str,
+    mut reported: cluster::Reported,
+) -> cluster::Reported {
+    use cluster::reported::Reported as R;
+    if virtax_cluster::rules_of(agreed) < virtax_cluster::rules::fifth::RULES {
+        return reported;
+    }
+    match reported.reported.as_mut() {
+        Some(R::Regions(regions)) if !regions_on_their_way(own, &regions.machine) => {
+            regions_changed(agreed, regions);
+        }
+        Some(R::Local(local)) => local_changed(agreed, node, local),
+        _ => {}
+    }
+    reported
+}
+
+fn regions_on_their_way(own: &[cluster::Change], machine: &str) -> bool {
+    use cluster::reported::Reported as R;
+    let names = |reported: &cluster::Reported| matches!(&reported.reported, Some(R::Regions(regions)) if regions.machine == machine);
+    own.iter().any(|change| match &change.change {
+        Some(cluster::change::Change::Reported(reported)) => names(reported),
+        Some(cluster::change::Change::ReportedMany(many)) => many.reports.iter().any(names),
+        _ => false,
+    })
+}
+
+/// Turns every region of a machine, `regions.are`, into what changed since
+/// the regions `agreed` has for it.
+fn regions_changed(agreed: &cluster::State, regions: &mut cluster::Regions) {
+    let had: std::collections::BTreeMap<u64, &cluster::MachineRegion> = agreed
+        .regions
+        .iter()
+        .filter(|region| region.machine == regions.machine)
+        .map(|region| (region.at, region))
+        .collect();
+    let are = std::mem::take(&mut regions.are);
+    regions.removed = had
+        .keys()
+        .filter(|at| !are.iter().any(|region| region.at == **at))
+        .copied()
+        .collect();
+    regions.put = are
+        .into_iter()
+        .filter(|region| {
+            had.get(&region.at)
+                .is_none_or(|known| known.size != region.size || known.layers != region.layers)
+        })
+        .collect();
+    regions.changed = true;
+}
+
+/// Turns every layer the storage keeps, `local.layers`, into the layers
+/// `agreed` holds places for by `node`, of memory or of a point's state,
+/// that the storage does not keep: the only ones the cluster could let go.
+fn local_changed(
+    agreed: &virtax_cluster::state::State,
+    node: &str,
+    local: &mut cluster::reported::Local,
+) {
+    use cluster::segment::Use;
+    use cluster::stored_layer_name::Name;
+    let named = |layer: &cluster::StoredLayerName| match &layer.name {
+        Some(Name::Memory(name)) => Some((1, name.clone())),
+        Some(Name::State(point)) => Some((2, point.clone())),
+        Some(Name::Disk(_)) | None => None,
+    };
+    let kept: std::collections::BTreeSet<(u8, String)> =
+        local.layers.iter().filter_map(named).collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut not_kept: Vec<cluster::StoredLayerName> = Vec::new();
+    for segment in agreed.segments().iter() {
+        if let Some(Use::Held(held)) = &segment.r#use
+            && held.by == node
+            && let Some(layer) = held.layer.as_ref()
+            && let Some(name) = named(layer)
+            && !kept.contains(&name)
+            && seen.insert(name)
+        {
+            not_kept.push(layer.clone());
+        }
+    }
+    local.layers = Vec::new();
+    local.not_kept = not_kept;
+    local.changed = true;
 }
 
 #[cfg(test)]
@@ -411,5 +509,156 @@ mod tests {
         };
         assert_eq!((local.incarnation, local.sequence), (3, 7));
         assert_eq!(local.layers.len(), 1);
+    }
+
+    fn region(at: u64, layer: &str) -> cluster::MemoryRegion {
+        cluster::MemoryRegion {
+            at,
+            size: 1 << 20,
+            layers: vec![layer.into()],
+        }
+    }
+
+    fn agreed_with(rules: u32, had: Vec<cluster::MemoryRegion>) -> virtax_cluster::state::State {
+        virtax_cluster::state::State::from(cluster::State {
+            rules,
+            regions: had
+                .into_iter()
+                .map(|region| cluster::MachineRegion {
+                    machine: "m".into(),
+                    at: region.at,
+                    size: region.size,
+                    layers: region.layers,
+                })
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    fn regions_now(are: Vec<cluster::MemoryRegion>) -> cluster::Reported {
+        cluster::Reported {
+            reported: Some(cluster::reported::Reported::Regions(cluster::Regions {
+                machine: "m".into(),
+                are,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn said_regions(reported: cluster::Reported) -> cluster::Regions {
+        match reported.reported {
+            Some(cluster::reported::Reported::Regions(regions)) => regions,
+            other => panic!("regions are reported: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_machines_regions_are_said_whole_below_the_fifth_rules() {
+        let now = vec![region(0, "a.2"), region(1 << 20, "b.1")];
+        let said = said_regions(said_as_changed(
+            &agreed_with(4, vec![region(0, "a.1")]),
+            &[],
+            "worker-0",
+            regions_now(now.clone()),
+        ));
+        assert!(!said.changed);
+        assert_eq!(said.are, now);
+        assert!(said.put.is_empty() && said.removed.is_empty());
+    }
+
+    #[test]
+    fn from_the_fifth_rules_a_machines_regions_are_said_as_what_changed() {
+        let said = said_regions(said_as_changed(
+            &agreed_with(
+                5,
+                vec![
+                    region(0, "a.1"),
+                    region(1 << 20, "b.1"),
+                    region(2 << 20, "c.1"),
+                ],
+            ),
+            &[],
+            "worker-0",
+            regions_now(vec![
+                region(0, "a.2"),
+                region(1 << 20, "b.1"),
+                region(3 << 20, "d.1"),
+            ]),
+        ));
+        assert!(said.changed);
+        assert!(said.are.is_empty(), "nothing is said whole");
+        assert_eq!(said.put, vec![region(0, "a.2"), region(3 << 20, "d.1")]);
+        assert_eq!(said.removed, vec![2 << 20]);
+    }
+
+    #[test]
+    fn a_machines_regions_are_said_whole_while_a_report_of_them_is_on_its_way() {
+        let on_its_way = cluster::Change {
+            change: Some(cluster::change::Change::Reported(regions_now(vec![
+                region(0, "a.2"),
+            ]))),
+        };
+        let now = vec![region(0, "a.3")];
+        let said = said_regions(said_as_changed(
+            &agreed_with(5, vec![region(0, "a.1")]),
+            &[on_its_way],
+            "worker-0",
+            regions_now(now.clone()),
+        ));
+        assert!(!said.changed);
+        assert_eq!(said.are, now);
+    }
+
+    #[test]
+    #[expect(deprecated, reason = "the test builds an agreed state's places whole")]
+    fn from_the_fifth_rules_the_storage_names_only_what_it_no_longer_keeps() {
+        use cluster::stored_layer_name::Name;
+        let memory = |name: &str| cluster::StoredLayerName {
+            name: Some(Name::Memory(name.into())),
+        };
+        let held = |at: u64, by: &str, layer: &str| cluster::Segment {
+            on: "storage-1".into(),
+            at,
+            r#use: Some(cluster::segment::Use::Held(cluster::segment::Held {
+                by: by.into(),
+                layer: Some(memory(layer)),
+                ..Default::default()
+            })),
+        };
+        let agreed = virtax_cluster::state::State::from(cluster::State {
+            rules: 5,
+            segments: vec![
+                held(0, "worker-0", "kept.1"),
+                held(1, "worker-0", "lost.1"),
+                held(2, "worker-0", "lost.1"),
+                held(3, "worker-1", "theirs.1"),
+            ],
+            ..Default::default()
+        });
+        let reported = cluster::Reported {
+            reported: Some(cluster::reported::Reported::Local(
+                cluster::reported::Local {
+                    layers: vec![memory("kept.1")],
+                    incarnation: 3,
+                    sequence: 7,
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let Some(cluster::reported::Reported::Local(local)) =
+            said_as_changed(&agreed, &[], "worker-0", reported).reported
+        else {
+            panic!("what the storage keeps is reported");
+        };
+        assert!(local.changed);
+        assert!(local.layers.is_empty(), "nothing is said whole");
+        assert_eq!(
+            local.not_kept,
+            vec![memory("lost.1")],
+            "once, and only this worker's"
+        );
+        assert_eq!((local.incarnation, local.sequence), (3, 7));
     }
 }

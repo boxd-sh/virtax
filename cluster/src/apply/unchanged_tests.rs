@@ -394,6 +394,7 @@ fn regions_are_skipped_only_when_they_are_already_the_last_kept() {
                             Reported::Regions(proto::Regions {
                                 machine: String::from(machine),
                                 are: are.clone(),
+                                ..Default::default()
                             }),
                         ),
                     ));
