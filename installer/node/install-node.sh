@@ -276,7 +276,8 @@ put_back_worker_programs() {
     while read -r file; do
         kept="$scratch/before/$(basename "$file")"
         if [ -f "$kept" ] && ! cmp -s "$kept" "$file"; then
-            cp -p "$kept" "$file.before" && mv -f "$file.before" "$file"
+            cp -p "$kept" "$file.before" && sync "$file.before" && mv -f "$file.before" "$file" &&
+                sync "$(dirname "$file")"
             case "$file" in
             *.service) daemon_reload=1 ;;
             esac
@@ -300,11 +301,12 @@ swap_put_back() {
         fi
         if ! grep -q '^virtax_host ' /proc/modules; then
             if [ -n "$swap_before" ]; then
-                install -m 0644 "$swap_before" "$swap_dest"
+                put_whole "$swap_before" "$swap_dest" 0644
             else
                 rm -f "$swap_dest"
             fi
             /sbin/depmod -a "$(uname -r)"
+            modules_whole "$swap_dest"
             if /sbin/modprobe virtax_host; then
                 said+=("the host module before is loaded again")
             else
@@ -379,14 +381,71 @@ fetch_verified() {
     echo "$expected  $dest" | sha256sum --check --quiet
 }
 
+# Puts SRC in place as DEST with MODE, whole on disk: written aside, synced, renamed over, and the directory's entry
+# synced, so that a host that loses power has the file as it was or as it was to be, never an empty or a cut one.
+put_whole() {
+    local src=$1 dest=$2 mode=$3
+    install -m "$mode" "$src" "$dest.new"
+    sync "$dest.new"
+    mv -f "$dest.new" "$dest"
+    sync "$(dirname "$dest")"
+}
+
+# Makes the module index depmod wrote for the kernel the module at DEST is installed for whole on disk.
+modules_whole() {
+    local index file
+    index=$(dirname "$(dirname "$1")")
+    for file in "$index"/modules.dep "$index"/modules.dep.bin "$index"/modules.alias.bin; do
+        [ ! -e "$file" ] || sync "$file"
+    done
+    sync "$index"
+}
+
+# Notes in LINES what the installed file DEST must be: the sha256 of the release's own SRC.
+note_installed() {
+    local lines=$1 src=$2 dest=$3 sum
+    sum=$(sha256sum <"$src" | awk '{print $1}')
+    printf '%s  %s\n' "$sum" "$dest" >>"$lines"
+}
+
+# Writes RECORD, the record of what is installed: VERSION on its first line, then what each installed file must be, as
+# LINES notes it. Written last and whole, once every file it names is on disk and is the release's own.
+write_record() {
+    local record=$1 version=$2 lines=$3 sum file
+    while read -r sum file; do
+        if [ "$(sha256sum 2>/dev/null <"$file" | awk '{print $1}')" != "$sum" ]; then
+            echo "$file is not the release's own after its install" >&2
+            exit 1
+        fi
+    done <"$lines"
+    mkdir -p "$(dirname "$record")"
+    { printf '%s\n' "$version"; cat "$lines"; } >"$record.new"
+    sync "$record.new"
+    mv -f "$record.new" "$record"
+    sync "$(dirname "$record")"
+}
+
+# Whether RECORD says VERSION is installed and every file it names is, by its sha256, what the record says. A record
+# that names no file (one an installer before this one wrote) does not hold.
+record_holds() {
+    local record=$1 version=$2 sum file named=0
+    [ -s "$record" ] || return 1
+    [ "$(head -n 1 "$record")" = "$version" ] || return 1
+    while read -r sum file; do
+        [ -n "$file" ] || continue
+        named=1
+        [ "$(sha256sum 2>/dev/null <"$file" | awk '{print $1}')" = "$sum" ] || return 1
+    done < <(sed -n '2,$p' "$record")
+    [ "$named" -eq 1 ]
+}
+
 install_binary() {
     local src=$1 name=$2
     local dest="/usr/local/bin/$name"
     if [ -x "$dest" ] && cmp -s "$src" "$dest"; then
         return 0
     fi
-    install -m 0755 "$src" "$dest.new"
-    mv -f "$dest.new" "$dest"
+    put_whole "$src" "$dest" 0755
     case "$name" in
     virtax-control)
         restart_control=1
@@ -414,14 +473,14 @@ install_unit() {
     if [ -f "$dest" ] && cmp -s "$src" "$dest"; then
         return 0
     fi
-    install -m 0644 "$src" "$dest"
+    put_whole "$src" "$dest" 0644
     daemon_reload=1
     mark_restart "$name"
 }
 
 install_server_bundle() {
     local stamp="/var/lib/virtax/installed-server-version-$role"
-    if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$version" ]; then
+    if record_holds "$stamp" "$version"; then
         case "$role" in
         control)
             if [ -x /usr/local/bin/virtax-control ] && [ -x /usr/local/bin/virtax-console ]; then
@@ -450,12 +509,18 @@ install_server_bundle() {
     fetch_verified "virtax-server-linux-x86_64.tar.gz" "$scratch/server.tar.gz"
     tar -xzf "$scratch/server.tar.gz" -C "$unpack"
 
+    local lines=$scratch/installed-server
+    : >"$lines"
     case "$role" in
     control)
         install_binary "$unpack/bin/virtax-control" virtax-control
         install_binary "$unpack/bin/virtax-console" virtax-console
         install_unit "$unpack/systemd/virtax-control.service" virtax-control.service
         install_unit "$unpack/systemd/virtax-console.service" virtax-console.service
+        note_installed "$lines" "$unpack/bin/virtax-control" /usr/local/bin/virtax-control
+        note_installed "$lines" "$unpack/bin/virtax-console" /usr/local/bin/virtax-console
+        note_installed "$lines" "$unpack/systemd/virtax-control.service" /etc/systemd/system/virtax-control.service
+        note_installed "$lines" "$unpack/systemd/virtax-console.service" /etc/systemd/system/virtax-console.service
         ;;
     worker)
         local module
@@ -469,14 +534,21 @@ install_server_bundle() {
         install_unit "$unpack/systemd/virtax-storage.service" virtax-storage.service
         install_unit "$unpack/systemd/virtax-worker.service" virtax-worker.service
         swap_armed=0
+        note_installed "$lines" "$module" "/lib/modules/$(uname -r)/extra/virtax_host.ko"
+        note_installed "$lines" "$unpack/bin/virtax-worker" /usr/local/bin/virtax-worker
+        note_installed "$lines" "$unpack/bin/virtax-vmm" /usr/local/bin/virtax-vmm
+        note_installed "$lines" "$unpack/systemd/virtax-storage.service" /etc/systemd/system/virtax-storage.service
+        note_installed "$lines" "$unpack/systemd/virtax-worker.service" /etc/systemd/system/virtax-worker.service
         ;;
     ingress)
         install_binary "$unpack/bin/virtax-ingress" virtax-ingress
         install_unit "$unpack/systemd/virtax-ingress.service" virtax-ingress.service
+        note_installed "$lines" "$unpack/bin/virtax-ingress" /usr/local/bin/virtax-ingress
+        note_installed "$lines" "$unpack/systemd/virtax-ingress.service" /etc/systemd/system/virtax-ingress.service
         ;;
     esac
 
-    printf '%s\n' "$version" >"$stamp"
+    write_record "$stamp" "$version" "$lines"
 }
 
 kernel_new_enough() {
@@ -587,8 +659,9 @@ install_host_module() {
             exit 1
         fi
     fi
-    install -m 0644 "$module" "$dest"
+    put_whole "$module" "$dest" 0644
     /sbin/depmod -a "$running"
+    modules_whole "$dest"
     if ! /sbin/modprobe virtax_host; then
         echo "the new host module does not load" >&2
         exit 1
@@ -600,7 +673,7 @@ install_host_module() {
 
 install_guest_bundle() {
     local stamp=/var/lib/virtax/installed-guest-version
-    if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$version" ] && [ -f /usr/share/virtax/guest/manifest ]; then
+    if record_holds "$stamp" "$version" && [ -f /usr/share/virtax/guest/manifest ]; then
         say "guest bundle $version is already installed"
         return 0
     fi
@@ -616,13 +689,22 @@ install_guest_bundle() {
         exit 1
     fi
 
+    local lines=$scratch/installed-guest rel
+    : >"$lines"
+    while read -r rel; do
+        note_installed "$lines" "$staging/$rel" "/usr/share/virtax/guest/$rel"
+    done < <(cd "$staging" && find . -type f -printf '%P\n' | sort)
+    find "$staging" -type f -exec sync {} +
+    find "$staging" -depth -type d -exec sync {} +
+
     rm -rf /usr/share/virtax/guest.old
     if [ -d /usr/share/virtax/guest ]; then
         mv /usr/share/virtax/guest /usr/share/virtax/guest.old
     fi
     mv "$staging" /usr/share/virtax/guest
+    sync /usr/share/virtax
     rm -rf /usr/share/virtax/guest.old
-    printf '%s\n' "$version" >"$stamp"
+    write_record "$stamp" "$version" "$lines"
     restart_worker=1
 }
 

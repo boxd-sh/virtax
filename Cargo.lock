@@ -5476,6 +5476,7 @@ dependencies = [
  "virtax-cluster",
  "virtax-control-api",
  "virtax-program",
+ "x509-parser",
 ]
 
 [[package]]

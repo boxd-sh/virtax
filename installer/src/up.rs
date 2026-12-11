@@ -238,7 +238,7 @@ pub async fn run(
         manifest.kernels().join(", ")
     );
 
-    preflight(&spec, &manifest).await?;
+    preflight(&spec, &manifest, &state).await?;
 
     install_controls(&spec, &rendered, base_url, &manifest.version).await?;
     ensure_operator_key(&spec, &mut state).await?;
@@ -369,16 +369,22 @@ pub(crate) fn strict_check(strict: &Strict, role: &str, version: &str) -> String
         key = strict.key,
     ));
     format!(
-        r#"installed=$(cat /var/lib/virtax/installed-server-version-{role} 2>/dev/null || echo none)
-case "$installed" in none|{wanted}) ;; *) echo "this node runs release $installed, "{refusal} >&2; exit 1 ;; esac
+        r#"installed=$(head -n 1 /var/lib/virtax/installed-server-version-{role} 2>/dev/null || true)
+case "$installed" in ''|none|{wanted}) ;; *) echo "this node runs release $installed, "{refusal} >&2; exit 1 ;; esac
 "#,
         wanted = shell_quote(version),
     )
 }
 
-async fn preflight(spec: &ClusterSpec, manifest: &ReleaseManifest) -> Result<()> {
+async fn preflight(
+    spec: &ClusterSpec,
+    manifest: &ReleaseManifest,
+    state: &ClusterState,
+) -> Result<()> {
     println!("virtax-install: running preflight checks over SSH...");
     let mut checks = tokio::task::JoinSet::new();
+    let salt = fresh_salt()?;
+    let authority = spec.cluster.issuers.is_empty();
     let strict = strict_keys(spec);
     let mut failed = Vec::new();
     for key in &strict {
@@ -397,29 +403,153 @@ async fn preflight(spec: &ClusterSpec, manifest: &ReleaseManifest) -> Result<()>
         let name = node.name.clone();
         let target = node.ssh.clone();
         let check = strict_checks("control");
-        checks.spawn(async move { preflight_host(&name, &target, None, &check).await });
+        let asked = identity_script("/etc/virtax/control.toml", &salt, authority);
+        checks.spawn(async move {
+            preflight_host(&name, &target, None, &check).await?;
+            looked_at(name, &target, &asked).await
+        });
     }
     for node in &spec.worker {
         let name = node.name.clone();
         let target = node.ssh.clone();
         let kernel = kernel_check(&manifest.version, &manifest.kernels());
         let check = strict_checks("worker");
-        checks.spawn(async move { preflight_host(&name, &target, Some(&kernel), &check).await });
+        let asked = identity_script("/etc/virtax/worker.toml", &salt, authority);
+        checks.spawn(async move {
+            preflight_host(&name, &target, Some(&kernel), &check).await?;
+            looked_at(name, &target, &asked).await
+        });
     }
     for node in &spec.ingress {
         let name = node.name.clone();
         let target = node.ssh.clone();
         let check = strict_checks("ingress");
-        checks.spawn(async move { preflight_host(&name, &target, None, &check).await });
+        let asked = identity_script("/etc/virtax/ingress.toml", &salt, authority);
+        checks.spawn(async move {
+            preflight_host(&name, &target, None, &check).await?;
+            looked_at(name, &target, &asked).await
+        });
     }
 
     // Every node is checked before any is changed, and every failure is named, not only the first.
+    let mut others = Vec::new();
     while let Some(joined) = checks.join_next().await {
-        if let Err(error) = joined.context("preflight task panicked")? {
-            failed.push(format!("{error:#}"));
+        match joined.context("preflight task panicked")? {
+            Ok((name, said)) => {
+                if judge(&said, &salt, state, authority) == Identity::Other {
+                    others.push(name);
+                }
+            }
+            Err(error) => failed.push(format!("{error:#}")),
         }
     }
-    preflight_refusal(failed)
+    preflight_refusal(failed)?;
+    not_this_cluster(others)
+}
+
+/// What a host says of the keys it runs with, through `asked`.
+async fn looked_at(name: String, target: &str, asked: &str) -> Result<(String, String)> {
+    let output = ssh::run_stdin(target, "sudo -n sh -s", asked.as_bytes())
+        .await
+        .with_context(|| {
+            format!("failed to look at the keys node '{name}' ({target}) runs with")
+        })?;
+    Ok((name, output.stdout))
+}
+
+/// The refusal that names every host running with other keys than the
+/// state's, or none.
+pub(crate) fn not_this_cluster(mut nodes: Vec<String>) -> Result<()> {
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    nodes.sort();
+    Err(crate::failure::Failure::NotThisCluster { nodes }.into())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Identity {
+    Fresh,
+    Same,
+    Other,
+}
+
+fn fresh_salt() -> Result<String> {
+    let mut random = [0u8; 32];
+    getrandom::fill(&mut random).map_err(|error| anyhow::anyhow!("randomness failed: {error}"))?;
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn salted(salt: &str, value: &str) -> String {
+    sha256_hex(&format!("{salt}:{value}"))
+}
+
+/// The base64 body of a PEM certificate, without its lines' ends: what a
+/// host's configuration holds of it whatever lines it is written on.
+pub(crate) fn certificate_body(pem: &str) -> String {
+    pem.lines()
+        .skip_while(|line| !line.contains("-----BEGIN CERTIFICATE-----"))
+        .skip(1)
+        .take_while(|line| !line.contains("-----END CERTIFICATE-----"))
+        .flat_map(|line| line.chars().filter(|c| !c.is_whitespace()))
+        .collect()
+}
+
+/// The host's look at the keys in `config`: each digested on the host with
+/// `salt`, so that no key, nor a bare digest of one, leaves it. A host
+/// without the file runs nothing of a cluster yet.
+pub(crate) fn identity_script(config: &str, salt: &str, authority: bool) -> String {
+    let mut script = format!(
+        r#"set -eu
+f={config}
+if [ ! -e "$f" ]; then echo fresh; exit 0; fi
+salt={salt}
+said() {{ printf '%s:%s' "$salt" "$2" | sha256sum | cut -d' ' -f1 | sed "s/^/$1 /"; }}
+value() {{ sed -n '/^\[common\]$/,/^\[/s/^'"$1"'[[:space:]]*=[[:space:]]*"\([^"]*\)"[[:space:]]*$/\1/p' "$f" | head -n 1; }}
+said sealing-key "$(value kek)"
+said node-key "$(value node_key)"
+"#,
+        config = shell_quote(config),
+        salt = shell_quote(salt),
+    );
+    if authority {
+        script.push_str(
+            r#"said authority "$(awk '/-----BEGIN CERTIFICATE-----/{on=1;next} /-----END CERTIFICATE-----/{if(on)exit} on' "$f" | tr -d ' 
+')"
+"#,
+        );
+    }
+    script
+}
+
+/// Whether what a host said is this state's keys.
+pub(crate) fn judge(said: &str, salt: &str, state: &ClusterState, authority: bool) -> Identity {
+    if said.lines().any(|line| line.trim() == "fresh") {
+        return Identity::Fresh;
+    }
+    let found: BTreeMap<&str, &str> = said
+        .lines()
+        .filter_map(|line| line.trim().split_once(' '))
+        .collect();
+    let mut wanted = vec![
+        ("sealing-key", salted(salt, &state.kek)),
+        ("node-key", salted(salt, &state.node_key)),
+    ];
+    if authority {
+        let body = state
+            .ca_cert_pem
+            .as_deref()
+            .map(certificate_body)
+            .unwrap_or_default();
+        wanted.push(("authority", salted(salt, &body)));
+    }
+    match wanted
+        .iter()
+        .all(|(name, digest)| found.get(name) == Some(&digest.as_str()))
+    {
+        true => Identity::Same,
+        false => Identity::Other,
+    }
 }
 
 /// One refusal naming every node the preflight found wrong, or none.
@@ -1038,18 +1168,27 @@ check_file() {
         echo "drain:$label changed"
     fi
 }
-check_stamp() {
-    stamp=$1
+check_record() {
+    record=$1
     want=$2
     label=$3
-    if [ ! -f "$stamp" ]; then
+    if [ ! -s "$record" ]; then
         echo "drain:$label not installed"
         return
     fi
-    cur=$(cat "$stamp" 2>/dev/null || echo "")
+    cur=$(head -n 1 "$record" 2>/dev/null || echo "")
     if [ "$cur" != "$want" ]; then
         echo "drain:$label $cur -> $want"
+        return
     fi
+    if [ "$(sed -n '2,$p' "$record" | grep -c .)" = 0 ]; then
+        echo "drain:an installed file that is not the release's own: none is recorded"
+        return
+    fi
+    sed -n '2,$p' "$record" | while read -r sum file; do
+        [ -z "$file" ] || [ "$(sha256sum 2>/dev/null <"$file" | cut -d' ' -f1)" = "$sum" ] ||
+            echo "drain:an installed file that is not the release's own: $file"
+    done
 }
 check_service() {
     unit=$1
@@ -1058,6 +1197,11 @@ check_service() {
     fi
 }
 "#;
+
+#[cfg(test)]
+pub(crate) fn probe_helpers() -> &'static str {
+    PROBE_HELPERS
+}
 
 pub(crate) fn control_probe_script(version: &str, files: &RenderedControl) -> String {
     let mut script = String::from(PROBE_HELPERS);
@@ -1074,7 +1218,7 @@ pub(crate) fn control_probe_script(version: &str, files: &RenderedControl) -> St
         "console.env",
     ));
     script.push_str(&format!(
-        "check_stamp /var/lib/virtax/installed-server-version-control {} 'server release'\n",
+        "check_record /var/lib/virtax/installed-server-version-control {} 'server release'\n",
         shell_quote(version)
     ));
     script.push_str(
@@ -1106,14 +1250,14 @@ pub(crate) fn worker_probe_script(version: &str, files: &RenderedWorker) -> Stri
         "worker.env",
     ));
     script.push_str(&format!(
-        "check_stamp /var/lib/virtax/installed-server-version-worker {} 'server release'\n",
+        "check_record /var/lib/virtax/installed-server-version-worker {} 'server release'\n",
         shell_quote(version)
     ));
     script.push_str(
         "[ -x /usr/local/bin/virtax-worker ] && [ -x /usr/local/bin/virtax-vmm ] && [ -f \"/lib/modules/$(uname -r)/extra/virtax_host.ko\" ] || echo 'drain:worker binaries or kmod missing'\n",
     );
     script.push_str(&format!(
-        "check_stamp /var/lib/virtax/installed-guest-version {} 'guest bundle'\n",
+        "check_record /var/lib/virtax/installed-guest-version {} 'guest bundle'\n",
         shell_quote(version)
     ));
     script.push_str(
@@ -1143,7 +1287,7 @@ pub(crate) fn ingress_probe_script(version: &str, files: &RenderedIngress) -> St
         "ingress.env",
     ));
     script.push_str(&format!(
-        "check_stamp /var/lib/virtax/installed-server-version-ingress {} 'server release'\n",
+        "check_record /var/lib/virtax/installed-server-version-ingress {} 'server release'\n",
         shell_quote(version)
     ));
     script

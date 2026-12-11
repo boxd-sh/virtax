@@ -980,9 +980,14 @@ fn module_swap(
     if depmod_fails_once {
         std::fs::write(dir.path().join("depmod-fails"), "").expect("depmod fails once");
     }
-    let put_back = install_node_function("swap_put_back")
-        .replace("/sbin/", "")
-        .replace("/proc/modules", &modules.display().to_string());
+    let put_back = format!(
+        "{}\n{}\n{}",
+        install_node_function("put_whole"),
+        install_node_function("modules_whole"),
+        install_node_function("swap_put_back")
+            .replace("/sbin/", "")
+            .replace("/proc/modules", &modules.display().to_string())
+    );
     let refused = format!(
         "{}\n{}",
         install_node_function("module_swap_holds"),

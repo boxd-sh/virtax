@@ -91,17 +91,24 @@ pub async fn write_root_file(
     contents: &str,
     mode: &str,
 ) -> Result<bool> {
-    let expected_mode = mode.trim_start_matches('0');
-    let cmd = format!(
-        "sudo sh -eu -c 'dest=$1; mode=$2; want_mode=$3; mkdir -p \"$(dirname \"$dest\")\"; tmp=$(mktemp \"$dest.XXXXXX\"); trap \"rm -f \\\"$tmp\\\"\" EXIT; cat >\"$tmp\"; if [ -f \"$dest\" ] && cmp -s \"$tmp\" \"$dest\"; then cur_mode=$(stat -c \"%a\" \"$dest\" 2>/dev/null || echo \"\"); if [ \"$cur_mode\" = \"$want_mode\" ]; then echo unchanged; exit 0; fi; fi; chmod \"$mode\" \"$tmp\"; mv -f \"$tmp\" \"$dest\"; trap - EXIT; echo changed' _ {} {} {}",
-        shell_quote(remote_path),
-        shell_quote(mode),
-        shell_quote(expected_mode),
-    );
+    let cmd = write_root_file_command(remote_path, mode);
     let output = run_stdin(target, &cmd, contents.as_bytes())
         .await
         .with_context(|| format!("failed to write {remote_path} on {target}"))?;
     Ok(output.stdout.trim() == "changed")
+}
+
+/// The node writer: what comes on its input is written aside, made whole on
+/// disk, put in place, and the directory's entry made whole; a file that is
+/// already so is left alone.
+pub(crate) fn write_root_file_command(remote_path: &str, mode: &str) -> String {
+    let expected_mode = mode.trim_start_matches('0');
+    format!(
+        "sudo sh -eu -c 'dest=$1; mode=$2; want_mode=$3; dir=$(dirname \"$dest\"); mkdir -p \"$dir\"; tmp=$(mktemp \"$dest.XXXXXX\"); trap \"rm -f \\\"$tmp\\\"\" EXIT; cat >\"$tmp\"; if [ -f \"$dest\" ] && cmp -s \"$tmp\" \"$dest\"; then cur_mode=$(stat -c \"%a\" \"$dest\" 2>/dev/null || echo \"\"); if [ \"$cur_mode\" = \"$want_mode\" ]; then echo unchanged; exit 0; fi; fi; chmod \"$mode\" \"$tmp\"; sync \"$tmp\"; mv -f \"$tmp\" \"$dest\"; trap - EXIT; sync \"$dir\"; echo changed' _ {} {} {}",
+        shell_quote(remote_path),
+        shell_quote(mode),
+        shell_quote(expected_mode),
+    )
 }
 
 pub struct Tunnel {

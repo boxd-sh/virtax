@@ -3,6 +3,7 @@ mod answers_tests;
 #[cfg(test)]
 mod boxd_kernel_tests;
 mod control_api;
+mod failure;
 #[cfg(test)]
 mod kernels_tests;
 #[cfg(test)]
@@ -16,6 +17,8 @@ mod stubs;
 #[cfg(test)]
 mod tests;
 mod up;
+#[cfg(test)]
+mod whole_tests;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -150,9 +153,15 @@ async fn main() -> ExitCode {
 
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            tracing::error!("{error:#}");
-            ExitCode::FAILURE
-        }
+        Err(error) => match error.downcast_ref::<failure::Failure>() {
+            Some(failure) => {
+                eprint!("{}", failure.problem(failure::styled()));
+                ExitCode::from(failure.exit())
+            }
+            None => {
+                tracing::error!("{error:#}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }

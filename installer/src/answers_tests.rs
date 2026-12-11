@@ -28,11 +28,11 @@ fn answers() -> Strict {
 
 /// What a node's answers check says when the release stamp of its role
 /// reads `installed`, or is missing when none. The stamp is read through a
-/// stand-in `cat`, so nothing on this host is read.
+/// stand-in `head`, so nothing on this host is read.
 fn checked(installed: Option<&str>) -> (bool, String) {
     let cat = match installed {
-        Some(release) => format!("cat() {{ echo {release}; }}"),
-        None => "cat() { return 1; }".to_owned(),
+        Some(release) => format!("head() {{ echo {release}; }}"),
+        None => "head() { return 1; }".to_owned(),
     };
     let output = Command::new("sh")
         .arg("-c")
@@ -154,7 +154,7 @@ fn a_cluster_file_that_caps_segments_needs_a_release_that_knows_the_key() {
     let output = Command::new("sh")
         .arg("-c")
         .arg(format!(
-            "cat() {{ echo r1; }}\n{}",
+            "head() {{ echo r1; }}\n{}",
             strict_check(&keys[1], "ingress", "r3")
         ))
         .output()
