@@ -10,20 +10,6 @@ struct Oracle {
     regions: Vec<proto::MachineRegion>,
 }
 
-impl std::ops::Deref for Oracle {
-    type Target = proto::State;
-
-    fn deref(&self) -> &proto::State {
-        &self.rest
-    }
-}
-
-impl std::ops::DerefMut for Oracle {
-    fn deref_mut(&mut self) -> &mut proto::State {
-        &mut self.rest
-    }
-}
-
 impl Oracle {
     /// The lists of the state a node holds.
     fn of(state: &State) -> Self {
@@ -363,14 +349,15 @@ impl OldReferenced {
 /// What followed every applied change at 0d586ddf, pass by pass; the passes
 /// that have not changed since are called as they are.
 fn settled_before(state: &mut Oracle) {
-    on_state(state, crate::apply::public::settle_hosts);
-    old_copies::settle_copies(state);
-    on_state(state, crate::apply::settle_unplaced);
-    on_state(state, crate::apply::fail_points);
-    crate::apply::stop_unstartable(state);
-    crate::apply::forget_asked_on(state);
-    crate::apply::forget_called_off(state);
-    crate::apply::forget_disks_waiting(state);
+    let rest = &mut state.rest;
+    on_state(rest, crate::apply::public::settle_hosts);
+    old_copies::settle_copies(rest);
+    on_state(rest, crate::apply::settle_unplaced);
+    on_state(rest, crate::apply::fail_points);
+    crate::apply::stop_unstartable(rest);
+    crate::apply::forget_asked_on(rest);
+    crate::apply::forget_called_off(rest);
+    crate::apply::forget_disks_waiting(rest);
     before(state);
 }
 
@@ -461,14 +448,14 @@ fn state(dice: &mut Dice) -> Oracle {
             })),
             _ => Some(Use::Sealed(proto::segment::Sealed { layer: layer(dice) })),
         };
-        state.segments.push(proto::Segment {
+        state.rest.segments.push(proto::Segment {
             on: String::from("pool"),
             at,
             r#use,
         });
     }
     for _ in 0..dice.roll(10) {
-        state.layers.push(proto::StoredLayer {
+        state.rest.layers.push(proto::StoredLayer {
             layer: layer(dice),
             whole: dice.chance(50),
             here: match dice.chance(50) {
@@ -478,7 +465,7 @@ fn state(dice: &mut Dice) -> Oracle {
         });
     }
     for _ in 0..dice.roll(3) {
-        state.volumes.push(proto::Volume {
+        state.rest.volumes.push(proto::Volume {
             name: String::from(dice.of(&VOLUMES)),
             chain: (0..dice.roll(4))
                 .map(|_| proto::ChainLayer {
@@ -494,14 +481,14 @@ fn state(dice: &mut Dice) -> Oracle {
             continue;
         }
         let phase = dice.roll(4);
-        state.disks.push(virtax_machine::proto::Disk {
+        state.rest.disks.push(virtax_machine::proto::Disk {
             id: String::from(disk),
             ready: phase == 0,
             failed: (phase == 1).then(|| String::from("failed")),
             ..Default::default()
         });
         if phase == 2 || dice.chance(40) {
-            state.making.push(proto::Making {
+            state.rest.making.push(proto::Making {
                 disk: String::from(disk),
                 digest: String::from(dice.of(&DIGESTS)),
                 ..Default::default()
@@ -509,7 +496,7 @@ fn state(dice: &mut Dice) -> Oracle {
         }
     }
     for _ in 0..dice.roll(3) {
-        state.images.push(proto::ImageLayer {
+        state.rest.images.push(proto::ImageLayer {
             digest: String::from(dice.of(&DIGESTS)),
             layer: String::from(dice.of(&DISKS)),
             made: dice.chance(50),
@@ -520,9 +507,9 @@ fn state(dice: &mut Dice) -> Oracle {
             ..Default::default()
         });
     }
-    state.image_names = dice.roll(5);
+    state.rest.image_names = dice.roll(5);
     for _ in 0..dice.roll(3) {
-        state.taken.push(proto::PointTaken {
+        state.rest.taken.push(proto::PointTaken {
             point: String::from(dice.of(&POINTS)),
             taken: dice.chance(70).then(|| proto::Taken {
                 memory: vec![proto::MemoryRegion {
@@ -543,7 +530,7 @@ fn state(dice: &mut Dice) -> Oracle {
         });
     }
     for _ in 0..dice.roll(3) {
-        state.points.push(virtax_machine::proto::Point {
+        state.rest.points.push(virtax_machine::proto::Point {
             id: String::from(dice.of(&POINTS)),
             ready: dice.chance(50),
             ..Default::default()
@@ -551,11 +538,12 @@ fn state(dice: &mut Dice) -> Oracle {
     }
     if dice.chance(30) {
         state
+            .rest
             .carried
             .insert(String::from("x0"), String::from(dice.of(&POINTS)));
     }
     if dice.chance(50) {
-        state.machines.push(proto::Placed {
+        state.rest.machines.push(proto::Placed {
             id: String::from("x0"),
             moving: dice.chance(30).then(|| String::from("w2")),
             from: dice.chance(30).then(|| String::from(dice.of(&POINTS))),
@@ -598,9 +586,11 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
         let new = Oracle::of(&new);
         assert!(new == old, "{start:?}\nold {old:?}\nnew {new:?}");
         changed += usize::from(old != start);
-        copies += usize::from(old.disks != start.disks);
-        images += usize::from(old.images != start.images || old.volumes != start.volumes);
-        renamed += usize::from(old.volumes != start.volumes);
+        copies += usize::from(old.rest.disks != start.rest.disks);
+        images += usize::from(
+            old.rest.images != start.rest.images || old.rest.volumes != start.rest.volumes,
+        );
+        renamed += usize::from(old.rest.volumes != start.rest.volumes);
     }
     assert!(changed > 1_000, "only {changed} states were changed at all");
     assert!(copies > 100, "only {copies} states had a copy made ready");
