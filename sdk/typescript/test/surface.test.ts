@@ -142,10 +142,10 @@ test("files: directories, stat, exists, rename, realpath, remove and reading in 
 
 test("gateways: made with keys, pointed, allowed, a key authorized and revoked", async () => {
   const machine = await aMachine();
-  const gateway = await client.gateway.create({ range: "public", port: 2222, to: machine, keys: [{ key: "ssh-ed25519 AAAA one", users: ["root"] }] });
+  const gateway = await client.gateway.create({ range: "public", port: 2222, to: machine, keys: [{ key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJdBL44CUm9300laeu1jmBa6W4p7RkF0Uh43utAqf6Hk", users: ["root"] }] });
   expect(gateway).toMatchObject({ address: "198.51.100.0", port: 2222, held: "ingress-1", to: machine.id, hostKey: { fingerprint: "SHA256:fake" } });
-  expect(gateway.keys[0]).toMatchObject({ key: "ssh-ed25519 AAAA one", users: ["root"] });
-  const key = await client.gateway.authorize(gateway, "ssh-ed25519 AAAA two", { name: "two" });
+  expect(gateway.keys[0]).toMatchObject({ key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJdBL44CUm9300laeu1jmBa6W4p7RkF0Uh43utAqf6Hk", users: ["root"] });
+  const key = await client.gateway.authorize(gateway, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIItzvmlY9NWBDhOylN/2CYJ2xtsX/BAlFi7eLQaXgMzf", { name: "two" });
   expect(key.id.startsWith("shk_")).toBe(true);
   await client.gateway.revoke(gateway, key.id);
   expect((await client.gateway.allow(gateway, ["192.0.2.0/24"])).from).toEqual(["192.0.2.0/24"]);
@@ -248,7 +248,7 @@ test("the fake refuses to remove a network a machine still has a net on, names a
   await aMachine("holds-the-network");
   expect(await code(client.network.remove(network))).toBe("network-in-use");
   expect((await client.range.get("public")).only).toEqual([
-    { from: 20000, to: 29999 },
+    { from: 2000, to: 39999 },
     { from: 61000, to: 65535 },
   ]);
   const machine = await aMachine("runs-a-command");
@@ -301,7 +301,7 @@ test("the fake refuses a host or a public port that points at a port that is not
         (caught: unknown) => caught,
       );
       expect(error).toBeInstanceOf(VirtaxError);
-      expect((error as VirtaxError).failure).toMatchObject({ class: "invalid", code: "malformed", what: "a port from 1 to 65535" });
+      expect((error as VirtaxError).failure).toMatchObject(port === 0 ? { class: "invalid", code: "not-given", field: "to.port" } : { class: "invalid", code: "malformed", what: "a port from 1 to 65535" });
     }
   }
   expect((await client.host.point(host, { machine, port: 65535 })).to).toEqual({ machine: machine.id, port: 65535 });

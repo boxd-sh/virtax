@@ -51,6 +51,7 @@ export type Failure = { readonly message: string } & (
   | { class: "invalid"; code: "not-a-worker"; node: NodeName }
   | { class: "invalid"; code: "not-in-range"; address: string }
   | { class: "invalid"; code: "not-for-ports"; range: string }
+  | { class: "invalid"; code: "port-not-given"; range: string; port: number }
   | { class: "invalid"; code: "not-in-zone"; name: string; zone: ZoneId }
   | { class: "invalid"; code: "no-issuer" }
   | { class: "invalid"; code: "not-covered"; certificate: CertificateId; hostname: string }

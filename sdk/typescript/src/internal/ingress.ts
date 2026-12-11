@@ -70,6 +70,7 @@ function portOut(wire: W): PublicPort {
     protocol: word(wire["protocol"], "protocol") as "tcp" | "udp",
     ...(present(wire, "to") ? { to: targetOut(wire["to"]) } : {}),
     ...fromOut(wire),
+    made: time(wire["made"]),
   };
 }
 

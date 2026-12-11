@@ -32,6 +32,7 @@ export interface PublicPort extends Described {
   readonly protocol: "tcp" | "udp";
   readonly to?: Target;
   readonly from?: readonly string[];
+  readonly made: Date;
 }
 
 export interface Ports {
