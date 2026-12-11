@@ -530,7 +530,7 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
     let kept = pool.held("worker-0");
     let agreed = pool.agreed();
     let worker_0 = pool.pieces()["worker-0"].clone();
-    let disk_segments: Vec<&cluster::Segment> = agreed
+    let disk_segments: Vec<std::borrow::Cow<'_, cluster::Segment>> = agreed
         .segments()
         .iter()
         .filter(|segment| {

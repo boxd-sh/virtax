@@ -70,7 +70,12 @@ fn before(old: &mut Old) {
         old.rest.delete::<PointsOn>(&point);
     }
     let members: HashSet<String> = members(&old.rest).into_iter().map(String::from).collect();
-    let mut places: Vec<proto::Segment> = old.rest.segments().iter().cloned().collect();
+    let mut places: Vec<proto::Segment> = old
+        .rest
+        .segments()
+        .iter()
+        .map(std::borrow::Cow::into_owned)
+        .collect();
     let state: &mut State = &mut old.rest;
     let volumes = &mut old.volumes;
     let layers = &mut old.layers;

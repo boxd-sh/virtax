@@ -129,6 +129,7 @@ pub mod members;
 pub mod networks;
 pub mod places;
 pub mod points;
+pub mod runs;
 pub mod table;
 pub mod touched;
 pub mod volumes;
@@ -165,6 +166,7 @@ pub use networks::{
 };
 pub use places::{Places, PoolPlaces, first_places_missed};
 pub use points::{ByDisk, ByMachine, Points, Taken};
+pub use runs::{PlaceRuns, RunByHolder, RunByLayer, Taking};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{

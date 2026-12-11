@@ -118,6 +118,7 @@ fn grant(state: &mut State, at: u64, name: proto::stored_layer_name::Name) {
     done::<proto::Noted>(report(
         state,
         Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
             granted: Some(proto::Segment {
                 on: String::from("pool-a"),
                 at,

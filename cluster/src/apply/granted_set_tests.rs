@@ -27,6 +27,7 @@ fn granted(to: &str, places: &[u64]) -> proto::Change {
     let mut places = places.iter().map(|at| place(*at));
     change(Change::Reported(proto::Reported {
         reported: Some(Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
             granted: places.next(),
             to: Some(layer(to)),
             by: String::from("w1"),

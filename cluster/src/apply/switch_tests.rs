@@ -136,6 +136,7 @@ fn moving() -> State {
                 "w1",
                 sequence,
                 Reported::Granted(proto::reported::Granted {
+                    runs: Vec::new(),
                     granted: Some(place(at)),
                     to: Some(disk_layer(LIVE)),
                     by: String::from("w1"),
@@ -1034,6 +1035,7 @@ fn a_second_copy_right_after_the_first_while_its_worker_still_holds_the_disk_wai
             "w1",
             3,
             Reported::Granted(proto::reported::Granted {
+                runs: Vec::new(),
                 granted: Some(place(11)),
                 to: Some(disk_layer("d2-live")),
                 by: String::from("w1"),

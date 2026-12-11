@@ -155,6 +155,7 @@ fn taken(point: &str) -> Reported {
 
 fn granted(point: &str, at: u64) -> Reported {
     Reported::Granted(proto::reported::Granted {
+        runs: Vec::new(),
         granted: Some(proto::Segment {
             on: String::from("pool-a"),
             at,

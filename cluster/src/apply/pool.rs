@@ -4,12 +4,14 @@ use std::hash::{BuildHasherDefault, Hasher};
 use super::proto;
 use crate::state::places::LayerKey as PlaceKey;
 use crate::state::{
-    ByHidden, Carried, Images, LayerKey, Layers, Machines, Points, PointsOn, State, Table, Taken,
-    Volumes,
+    ByHidden, Carried, Images, LayerKey, Layers, Machines, PlaceRuns, Points, PointsOn,
+    RunByHolder, RunByLayer, State, Table, Taken, Volumes,
 };
+use proto::place_run::Use as RunUse;
 use proto::segment::Use;
 use proto::stored_layer_name::Name;
 
+#[cfg(test)]
 pub fn layer_of(segment: &proto::Segment) -> Option<&proto::StoredLayerName> {
     match segment.r#use.as_ref()? {
         Use::Held(held) => held.layer.as_ref(),
@@ -205,7 +207,19 @@ fn named_first(layer: &proto::StoredLayerName) -> bool {
 }
 
 pub fn given_back(state: &mut State, report: &proto::reported::GivenBack) -> super::Applied {
-    state.give_back(&report.node, report.layer.as_ref(), &report.segments);
+    if !runs::by_runs(state) {
+        state.give_back(&report.node, report.layer.as_ref(), &report.segments);
+        return Ok(super::Answer::of(&proto::Noted {}));
+    }
+    let mut named = report.segments.clone();
+    for span in &report.runs {
+        named.extend(
+            runs::places_of_span(span)
+                .map_err(super::malformed)?
+                .map(|(on, at)| proto::SegmentAt { on, at }),
+        );
+    }
+    state.give_back(&report.node, report.layer.as_ref(), &named);
     Ok(super::Answer::of(&proto::Noted {}))
 }
 
@@ -221,8 +235,10 @@ mod indexed_tests;
 mod local_tests;
 #[cfg(test)]
 mod rules_tests;
+pub(crate) mod runs;
 mod segments;
 
+pub use runs::places_as_runs;
 pub use segments::{Counts, Segments};
 
 /// What a worker's storage keeps after it started: a memory or state layer
@@ -238,6 +254,30 @@ pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> sup
         ));
     }
     let carried = hidden_points(state);
+    if runs::by_runs(state) {
+        let referenced = Referenced::of(Referrers::of(state, &carried));
+        let kept: HashSet<&proto::StoredLayerName> = local.layers.iter().collect();
+        let freed: Vec<proto::PlaceRun> = state
+            .table::<PlaceRuns>()
+            .from::<RunByHolder>((String::from(by), None))
+            .take_while(|run| matches!(&run.r#use, Some(RunUse::Held(held)) if held.by == by))
+            .filter(|run| {
+                matches!(
+                    &run.r#use,
+                    Some(RunUse::Held(held))
+                        if (held.incarnation, held.sequence) <= (local.incarnation, local.sequence)
+                            && held.layer.as_ref().is_some_and(|layer| {
+                                matches!(layer.name, Some(Name::Memory(_) | Name::State(_)))
+                                    && !referenced.holds(layer)
+                                    && !kept.contains(layer)
+                            })
+                )
+            })
+            .cloned()
+            .collect();
+        state.free_where(freed, |_| true);
+        return Ok(super::Answer::of(&proto::Noted {}));
+    }
     let freed: Vec<u64> = {
         let referenced = Referenced::of(Referrers::of(state, &carried));
         let kept: HashSet<&proto::StoredLayerName> = local.layers.iter().collect();
@@ -316,6 +356,23 @@ fn collect_agreed(
         let referenced = Referenced::of(Referrers::of(state, carried));
         let members = state.table::<crate::state::Members>();
         let places = state.segments();
+        let freed_runs: Vec<proto::PlaceRun> = state
+            .table::<PlaceRuns>()
+            .by::<RunByLayer>(..)
+            .filter(|run| {
+                crate::state::runs::layer_of(run)
+                    .is_some_and(|layer| !referenced.holds_key(&PlaceKey::of(layer)))
+            })
+            .filter(|run| match &run.r#use {
+                Some(RunUse::Sealed(_)) => true,
+                Some(RunUse::Held(held)) => held
+                    .layer
+                    .as_ref()
+                    .is_some_and(|layer| members.get(&held.by).is_none() || named_first(layer)),
+                None => false,
+            })
+            .cloned()
+            .collect();
         let freed: Vec<u64> = places
             .layers()
             .filter(|layer| !referenced.holds_key(layer))
@@ -340,9 +397,11 @@ fn collect_agreed(
                     .is_some_and(|layer| referenced.holds(layer))
             })
             .collect();
-        (freed, held)
+        ((freed, freed_runs), held)
     };
-    let mut changed = !freed.is_empty();
+    let (freed, freed_runs) = freed;
+    let mut changed = !freed.is_empty() || !freed_runs.is_empty();
+    state.free_where(freed_runs, |_| true);
     state.use_places(
         freed
             .into_iter()

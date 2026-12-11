@@ -53,6 +53,7 @@ fn staging(pending: usize) -> (virtax_cluster::state::State, Vec<cluster::Change
         .map(|at| match at % 2 {
             0 => reported(cluster::reported::Reported::Granted(
                 cluster::reported::Granted {
+                    runs: Vec::new(),
                     granted: Some(cluster::Segment {
                         on: "storage-2".into(),
                         at: (at as u64) << 26,
@@ -65,6 +66,7 @@ fn staging(pending: usize) -> (virtax_cluster::state::State, Vec<cluster::Change
             )),
             _ => reported(cluster::reported::Reported::GivenBack(
                 cluster::reported::GivenBack {
+                    runs: Vec::new(),
                     layer: Some(stored(&format!("lyr_{}", at % VOLUMES))),
                     segments: (0..4)
                         .map(|n| cluster::SegmentAt {

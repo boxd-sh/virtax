@@ -113,6 +113,51 @@ impl<V: Ord + Clone> Counted<V> {
         self.counts.iter().map(|(value, count)| (value, *count))
     }
 
+    /// `by` more stand for `value`: a row that stands for it `by` times.
+    pub fn add_by(&mut self, value: V, by: u64) {
+        if by == 0 {
+            return;
+        }
+        if let Some(gathering) = &mut self.gathering {
+            *gathering.entry(value).or_default() += by;
+            return;
+        }
+        let count = self.counts.get(&value).copied().unwrap_or(0);
+        self.counts.insert_mut(value, count + by);
+    }
+
+    /// `by` fewer stand for `value`; a value none stands for is gone.
+    ///
+    /// # Panics
+    ///
+    /// When fewer than `by` stood for `value`, as [`Counted::take`].
+    pub fn take_by(&mut self, value: &V, by: u64) {
+        if by == 0 {
+            return;
+        }
+        let held = match &self.gathering {
+            Some(gathering) => gathering.get(value).copied(),
+            None => self.counts.get(value).copied(),
+        };
+        let left = held
+            .and_then(|held| held.checked_sub(by))
+            .expect("a count taken from a value fewer rows stood for");
+        match (&mut self.gathering, left) {
+            (Some(gathering), 0) => {
+                gathering.remove(value);
+            }
+            (Some(gathering), left) => {
+                gathering.insert(value.clone(), left);
+            }
+            (None, 0) => {
+                self.counts.remove_mut(value);
+            }
+            (None, left) => {
+                self.counts.insert_mut(value.clone(), left);
+            }
+        }
+    }
+
     /// Moves a row from the values `gone` to the values `made`.
     pub fn moved(&mut self, gone: impl IntoIterator<Item = V>, made: impl IntoIterator<Item = V>) {
         for value in made {
@@ -184,6 +229,10 @@ pub struct Derived {
     /// and images; memory layers by points taken and machines' regions;
     /// state layers by points, points taken and what is carried.
     pub(super) layers: Counted<LayerRef>,
+    /// From rules 5, the places taken on each pool volume, held and sealed
+    /// apart, fed by the runs of places: what is free on a volume is its
+    /// size less these, with no walk.
+    pub(super) places: Counted<(String, super::runs::Taking)>,
     /// Accounts by directory, fed by the accounts table: the hook's own
     /// proof until a real feeder is converted.
     #[cfg(test)]
@@ -196,6 +245,7 @@ impl Derived {
     pub(super) fn gathering() -> Self {
         Self {
             layers: Counted::gathering(),
+            places: Counted::gathering(),
             #[cfg(test)]
             directories: Counted::gathering(),
         }
@@ -205,6 +255,7 @@ impl Derived {
     pub(super) fn gathered(self) -> Self {
         Self {
             layers: self.layers.gathered(),
+            places: self.places.gathered(),
             #[cfg(test)]
             directories: self.directories.gathered(),
         }
@@ -216,6 +267,14 @@ impl Derived {
 /// by no row may still be referred to by a kind not yet a table. The pull
 /// request of P8 that converts the last such kind opens both to the crate,
 /// for the pool's collection.
+impl Derived {
+    /// From rules 5, how many places of pool volume `on` are taken as
+    /// `taking` says, counted as the runs are written.
+    pub fn places_taken(&self, on: &str, taking: super::runs::Taking) -> u64 {
+        self.places.count(&(String::from(on), taking))
+    }
+}
+
 impl Derived {
     /// Whether some row of a converted kind refers to `layer`.
     #[cfg(test)]

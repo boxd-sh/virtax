@@ -145,6 +145,7 @@ fn taken(state: &mut State, point: &str, kept: bool) {
     done::<proto::Noted>(report(
         state,
         Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
             granted: Some(proto::Segment {
                 on: String::from("pool-a"),
                 at: 0,

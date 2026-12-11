@@ -189,6 +189,7 @@ impl Log {
         }
         let stamped = self.dice.roll(3) != 0;
         let granted = proto::reported::Granted {
+            runs: Vec::new(),
             granted: Some(first.clone()),
             to: Some(layer),
             by: String::from(by),
@@ -335,6 +336,7 @@ impl Log {
         self.stamped(
             by,
             Reported::Granted(proto::reported::Granted {
+                runs: Vec::new(),
                 granted: Some(first.clone()),
                 to: Some(layer.clone()),
                 by: String::from(by),
@@ -362,6 +364,7 @@ impl Log {
             segments.push(Log::at(&stray));
         }
         self.report(Reported::GivenBack(proto::reported::GivenBack {
+            runs: Vec::new(),
             layer: Some(layer),
             segments,
             node,
@@ -537,6 +540,7 @@ impl Log {
                     })
                     .collect();
                 self.report(Reported::GivenBack(proto::reported::GivenBack {
+                    runs: Vec::new(),
                     layer: Some(layer),
                     segments,
                     node: String::from(node),
@@ -1800,6 +1804,7 @@ impl Log {
         let layer = memory_layer("room-mem");
         self.grant_these(layer.clone(), "w1", vec![place.clone()]);
         self.report(Reported::GivenBack(proto::reported::GivenBack {
+            runs: Vec::new(),
             layer: Some(layer),
             segments: vec![Log::at(&place)],
             node: String::from("w1"),

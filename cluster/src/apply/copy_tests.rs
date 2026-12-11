@@ -132,6 +132,7 @@ fn granted(state: &mut State, at: u64, layer: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
             granted: Some(proto::Segment {
                 on: String::from("pool-a"),
                 at,

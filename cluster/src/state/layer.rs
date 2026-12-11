@@ -325,8 +325,22 @@ impl State {
     }
 
     /// The pool's places as the state lists them, in the state's order.
+    /// The pool's places as the state holds them: listed below rules 5, as
+    /// runs from rules 5.
     pub fn segments(&self) -> crate::apply::Segments<'_> {
-        crate::apply::Segments::of(PoolPlaces::holding(&self.tables))
+        match crate::rules_of(&self.agreed) >= 5 {
+            true => crate::apply::Segments::by_runs(super::PlaceRuns::table(&self.tables)),
+            false => crate::apply::Segments::of(PoolPlaces::holding(&self.tables)),
+        }
+    }
+
+    /// Every place listed, taken out at once and given back: for the raise
+    /// to rules 5, from which the places are held as runs.
+    pub(crate) fn unlist_places(&mut self) -> super::Places {
+        let listed = std::mem::take(PoolPlaces::holding_mut(&mut self.tables));
+        self.touched.whole::<PoolPlaces>();
+        self.derived = self.tables.derived();
+        listed
     }
 
     /// Lists `segment` last and answers its position.

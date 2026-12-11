@@ -151,6 +151,7 @@ fn hibernated_again(state: &mut State, hidden: &str, at: u64) {
     done::<proto::Noted>(report(
         state,
         Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
             granted: Some(proto::Segment {
                 on: String::from("pool-a"),
                 at,
@@ -182,7 +183,8 @@ fn woken(state: &mut State) {
 fn state_at(state: &State, at: u64) -> &'static str {
     match state
         .segments()
-        .iter()
+        .held()
+        .rows()
         .find(|segment| segment.at == at)
         .and_then(|segment| segment.r#use.as_ref())
     {

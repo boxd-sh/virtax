@@ -109,6 +109,7 @@ fn before() -> Vec<Kind> {
         }),
         reported(
             Reported::Granted(proto::reported::Granted {
+                runs: Vec::new(),
                 granted: Some(proto::Segment {
                     on: String::from("pool"),
                     at: 7 << 26,

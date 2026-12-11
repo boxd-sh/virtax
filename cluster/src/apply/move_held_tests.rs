@@ -118,6 +118,7 @@ fn grant(state: &mut State, at: u64, layer: &str, by: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
             granted: Some(proto::Segment {
                 on: String::from("pool-a"),
                 at,
@@ -196,6 +197,7 @@ fn the_segments_the_old_worker_holds_for_a_moved_machines_disks_go_to_the_worker
     done::<proto::Noted>(report(
         &mut state,
         Reported::GivenBack(proto::reported::GivenBack {
+            runs: Vec::new(),
             layer: Some(disk_layer("d1-live")),
             segments: vec![proto::SegmentAt {
                 on: String::from("pool-a"),
@@ -208,7 +210,8 @@ fn the_segments_the_old_worker_holds_for_a_moved_machines_disks_go_to_the_worker
         matches!(
             state
                 .segments()
-                .iter()
+                .held()
+                .rows()
                 .find(|segment| segment.at == 0)
                 .and_then(|segment| segment.r#use.as_ref()),
             Some(proto::segment::Use::Free(_))

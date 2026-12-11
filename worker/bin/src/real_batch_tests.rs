@@ -8,6 +8,7 @@ fn given_back(layer: &str, segments: usize) -> Queued {
     let reported = cluster::Reported {
         reported: Some(cluster::reported::Reported::GivenBack(
             cluster::reported::GivenBack {
+                runs: Vec::new(),
                 layer: Some(cluster::StoredLayerName {
                     name: Some(cluster::stored_layer_name::Name::Disk(layer.to_owned())),
                 }),

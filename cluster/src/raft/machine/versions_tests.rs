@@ -51,6 +51,7 @@ fn change(n: u64) -> proto::Change {
                 let (segment, layer) = place(n);
                 reported(proto::reported::Reported::Granted(
                     proto::reported::Granted {
+                        runs: Vec::new(),
                         granted: Some(segment),
                         to: Some(layer),
                         by: String::from("w0"),
@@ -62,6 +63,7 @@ fn change(n: u64) -> proto::Change {
                 let (segment, layer) = place(n.saturating_sub(5));
                 reported(proto::reported::Reported::GivenBack(
                     proto::reported::GivenBack {
+                        runs: Vec::new(),
                         node: String::from("w0"),
                         layer: Some(layer),
                         segments: vec![proto::SegmentAt {

@@ -77,6 +77,7 @@ fn machine(n: usize) -> Vec<Change> {
     ];
     for s in 0..4u64 {
         changes.push(report(reported::Reported::Granted(reported::Granted {
+            runs: Vec::new(),
             granted: Some(proto::Segment {
                 on: String::from("pool-0"),
                 at: ((n as u64) * 4 + s) << 26,

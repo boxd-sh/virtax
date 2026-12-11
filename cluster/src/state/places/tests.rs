@@ -271,7 +271,7 @@ fn a_state_with_places_is_written_byte_for_byte_as_prost_writes_it_and_reads_bac
         assert_eq!(kept.len(), state.encoded_len());
         let again = State::decode(&kept).expect("read");
         assert!(again == state, "{count} places read back");
-        assert!(again.segments().iter().eq(rows.iter()));
+        assert!(again.segments().held().rows().eq(rows.iter()));
     }
 }
 
@@ -537,10 +537,7 @@ fn a_map_of_first_places_that_names_another_row_never_gives_that_row() {
     let _on_purpose = super::out_of_step_on_purpose();
     for (at, position) in [(2 * GRID, 0), (3 * GRID + 4096, 1)] {
         let state = misled(at, position);
-        let found = state
-            .segments()
-            .at("storage-1", at)
-            .map(|(position, _)| position);
+        let found = state.segments().position("storage-1", at);
         assert_eq!(
             found,
             Some(if at == 2 * GRID { 2 } else { 3 }),
@@ -595,6 +592,7 @@ fn a_grant_of_a_taken_place_is_refused_though_the_map_names_a_free_row() {
             change: Some(proto::change::Change::Reported(proto::Reported {
                 reported: Some(proto::reported::Reported::Granted(
                     proto::reported::Granted {
+                        runs: Vec::new(),
                         granted: Some(place("storage-1", 2 * GRID, None)),
                         to: Some(proto::StoredLayerName {
                             name: Some(proto::stored_layer_name::Name::Disk(String::from("d9"))),
@@ -648,7 +646,7 @@ fn a_map_put_off_by_one_is_counted_and_a_hold_lands_on_the_right_volume_s_place(
 fn a_map_out_of_step_stops_a_build_with_debug_assertions_unless_a_test_means_it() {
     let state = misled(2 * GRID, 1);
     let named = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        state.segments().at("storage-1", 2 * GRID).map(|(at, _)| at)
+        state.segments().position("storage-1", 2 * GRID)
     }));
     assert!(
         named.is_err(),
@@ -669,10 +667,7 @@ fn a_map_out_of_step_stops_a_build_with_debug_assertions_unless_a_test_means_it(
         "a listed place the map lacks fails: {forgot:?}"
     );
     let _on_purpose = super::out_of_step_on_purpose();
-    assert_eq!(
-        state.segments().at("storage-1", 2 * GRID).map(|(at, _)| at),
-        Some(2)
-    );
+    assert_eq!(state.segments().position("storage-1", 2 * GRID), Some(2));
     assert_eq!(lost.first("storage-1", GRID).map(|(at, _)| at), None);
 }
 

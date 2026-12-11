@@ -22,6 +22,7 @@ use super::members::Members;
 use super::networks::{Gateways, Listeners, Networks, Ports, Ranges};
 use super::places::PoolPlaces;
 use super::points::{Points, Taken};
+use super::runs::PlaceRuns;
 use super::table::{Field, Kind, NoIndexes, Table, Untaken, untallied};
 use super::touched::{Rows, Touched};
 use super::volumes::{Layers, Volumes};
@@ -221,6 +222,7 @@ held!(
     accounts: Table<Accounts>,
     volumes: Table<Volumes>,
     segments: Listed<PoolPlaces>,
+    place_runs: Table<PlaceRuns>,
     layers: Table<Layers>,
     taken: Table<Taken>,
     regions: Table<Regions>,

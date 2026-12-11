@@ -365,6 +365,7 @@ impl Bench {
         self.propose(Change::Reported(cluster::Reported {
             reported: Some(cluster::reported::Reported::Granted(
                 cluster::reported::Granted {
+                    runs: Vec::new(),
                     granted: Some(place(at)),
                     to: Some(layer("lyr_other")),
                     by: String::from("worker-1"),
@@ -380,6 +381,7 @@ impl Bench {
     /// one layer, as its grants are reported.
     fn grants(&self, places: &[u64]) {
         let one = |at: u64| cluster::reported::Granted {
+            runs: Vec::new(),
             granted: Some(place(at)),
             to: Some(layer("lyr_a")),
             by: String::from("worker-0"),

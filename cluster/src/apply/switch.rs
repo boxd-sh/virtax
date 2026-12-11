@@ -18,7 +18,7 @@ fn held_by<'a>(
     state: &'a State,
     by: &'a str,
     layer: &'a proto::StoredLayerName,
-) -> impl Iterator<Item = &'a proto::Segment> {
+) -> impl Iterator<Item = std::borrow::Cow<'a, proto::Segment>> {
     state.segments().held_by(by, layer)
 }
 
@@ -76,13 +76,13 @@ fn expected(state: &State, switch: &proto::Switch) -> Result<(), &'static str> {
             return Err("a volume's live layer is not the one the switch names");
         }
         let layer = disk_layer(&told.live);
-        let held: BTreeSet<(&str, u64)> = held_by(state, &switch.from, &layer)
-            .map(|segment| (segment.on.as_str(), segment.at))
+        let held: BTreeSet<(String, u64)> = held_by(state, &switch.from, &layer)
+            .map(|segment| (segment.on.clone(), segment.at))
             .collect();
-        let named: BTreeSet<(&str, u64)> = told
+        let named: BTreeSet<(String, u64)> = told
             .held
             .iter()
-            .map(|segment| (segment.on.as_str(), segment.at))
+            .map(|segment| (segment.on.clone(), segment.at))
             .collect();
         if held != named || named.len() != told.held.len() {
             return Err(

@@ -57,13 +57,7 @@ fn a_place_listed_twice_is_found_where_it_is_first_listed() {
             place("storage-1", 0, held("w1", "d1")),
         ],
     );
-    assert_eq!(
-        state
-            .segments()
-            .at("storage-1", 0)
-            .map(|(position, _)| position),
-        Some(0)
-    );
+    assert_eq!(state.segments().position("storage-1", 0), Some(0));
     let mut written = state.clone();
     written.hold("storage-1", 0, &held("w2", "d2").expect("held"));
     assert_eq!(
@@ -105,6 +99,7 @@ fn a_grant_of_a_listed_place_writes_it_where_it_stands_and_lists_nothing_again()
             change: Some(proto::change::Change::Reported(proto::Reported {
                 reported: Some(proto::reported::Reported::Granted(
                     proto::reported::Granted {
+                        runs: Vec::new(),
                         granted: Some(place("storage-1", 64 << 20, None)),
                         to: Some(disk("d9")),
                         by: String::from("w2"),

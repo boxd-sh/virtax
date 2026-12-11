@@ -40,6 +40,7 @@ pub fn granted(segment: &Placed, to: &AnyLayer) -> Reporting {
     Reporting::Reported(cluster::Reported {
         reported: Some(cluster::reported::Reported::Granted(
             cluster::reported::Granted {
+                runs: Vec::new(),
                 granted: Some(cluster::Segment {
                     on: segment.on.0.clone(),
                     at: segment.at,
@@ -176,6 +177,7 @@ pub fn reporting(change: &Change) -> Reporting {
             segments,
             by,
         } => R::GivenBack(cluster::reported::GivenBack {
+            runs: Vec::new(),
             layer: layer(given),
             segments: segments
                 .iter()

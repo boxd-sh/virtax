@@ -11,7 +11,11 @@ use virtax_machine::proto::Phase;
 /// The collection as it was at f18a98c6, before it skipped what is empty and
 /// asked each layer once: the reference the cheaper one is compared against.
 fn collected_at_f18a98c6(held: &mut State, members: &HashSet<String>) -> Vec<LayerWrite> {
-    let mut listed: Vec<proto::Segment> = held.segments().iter().cloned().collect();
+    let mut listed: Vec<proto::Segment> = held
+        .segments()
+        .iter()
+        .map(std::borrow::Cow::into_owned)
+        .collect();
     let places: &mut [proto::Segment] = &mut listed;
     let carried: Vec<String> = held
         .table::<Carried>()
@@ -267,6 +271,7 @@ fn disk_layer(name: String) -> proto::StoredLayerName {
 
 fn granted(at: u64, to: proto::StoredLayerName) -> Change {
     reported(Reported::Granted(proto::reported::Granted {
+        runs: Vec::new(),
         granted: Some(proto::Segment {
             on: String::from("pool-a"),
             at,

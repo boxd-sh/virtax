@@ -206,6 +206,7 @@ impl Story {
         self.place += 1;
         reported(proto::reported::Reported::Granted(
             proto::reported::Granted {
+                runs: Vec::new(),
                 granted: Some(proto::Segment {
                     on: String::from("pool-a"),
                     at: self.place << 26,

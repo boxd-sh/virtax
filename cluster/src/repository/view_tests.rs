@@ -21,6 +21,7 @@ fn granted(at: u64) -> Change {
         change: Some(proto::change::Change::Reported(proto::Reported {
             reported: Some(proto::reported::Reported::Granted(
                 proto::reported::Granted {
+                    runs: Vec::new(),
                     granted: Some(proto::Segment {
                         on: "pool".into(),
                         at,

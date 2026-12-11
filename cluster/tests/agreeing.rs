@@ -424,6 +424,7 @@ fn granted(at: u64) -> Change {
         change: Some(change::Change::Reported(virtax_cluster::proto::Reported {
             reported: Some(virtax_cluster::proto::reported::Reported::Granted(
                 virtax_cluster::proto::reported::Granted {
+                    runs: Vec::new(),
                     granted: Some(virtax_cluster::proto::Segment {
                         on: String::from("storage-1"),
                         at,
@@ -1003,7 +1004,7 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
             "the snapshot carried every account"
         );
         let places = |state: &virtax_cluster::state::State| -> Vec<virtax_cluster::proto::Segment> {
-            state.segments().iter().cloned().collect()
+            state.segments().iter().map(std::borrow::Cow::into_owned).collect()
         };
         assert_eq!(
             places(&learned),

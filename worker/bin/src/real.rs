@@ -1391,7 +1391,7 @@ fn refused_grant(agreed: &Agreed, granted: &cluster::reported::Granted, why: &st
     let holder = agreed
         .segments()
         .at(&place.on, place.at)
-        .and_then(|(_, segment)| segment.r#use.as_ref())
+        .and_then(|segment| segment.into_owned().r#use)
         .map(|held| match held {
             segment::Use::Held(held) => format!(
                 "held by {} for {:?}",
@@ -2820,7 +2820,8 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
     }
     let mut seen = BTreeSet::new();
     let mut states: Vec<(PointId, Placed)> = Vec::new();
-    for segment in agreed.segments().iter() {
+    let listed: Vec<std::borrow::Cow<'_, cluster::Segment>> = agreed.segments().iter().collect();
+    for segment in &listed {
         if !seen.insert((segment.on.as_str(), segment.at)) {
             continue;
         }
@@ -3327,7 +3328,11 @@ mod tests {
         let one_build = once.elapsed();
         let started = std::time::Instant::now();
         for change in 0..CHANGES {
-            let mut places: Vec<cluster::Segment> = agreed.segments().iter().cloned().collect();
+            let mut places: Vec<cluster::Segment> = agreed
+                .segments()
+                .iter()
+                .map(std::borrow::Cow::into_owned)
+                .collect();
             places[change].at += 1 << 40;
             agreed.list_places_anew(places);
             let state = Arc::new(agreed.clone());
@@ -3379,6 +3384,7 @@ mod tests {
             change: Some(cluster::change::Change::Reported(cluster::Reported {
                 reported: Some(cluster::reported::Reported::Granted(
                     cluster::reported::Granted {
+                        runs: Vec::new(),
                         granted: Some(cluster::Segment {
                             on: "storage-0".into(),
                             at,

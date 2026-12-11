@@ -147,6 +147,7 @@ fn moving() -> State {
     done::<proto::Noted>(report(
         &mut state,
         Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
             granted: Some(proto::Segment {
                 on: String::from("pool-a"),
                 at: 0,

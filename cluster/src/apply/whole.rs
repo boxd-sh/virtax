@@ -74,9 +74,8 @@ pub(super) fn sealing(
         if !named.insert((place.on.clone(), place.at)) {
             continue;
         }
-        let used = places
-            .at(&place.on, place.at)
-            .and_then(|(_, segment)| segment.r#use.as_ref());
+        let found = places.at(&place.on, place.at);
+        let used = found.as_ref().and_then(|segment| segment.r#use.as_ref());
         let other = match used {
             Some(Use::Held(held)) if held.layer.as_ref() == Some(layer) => continue,
             Some(Use::Sealed(sealed)) if sealed.layer.as_ref() == Some(layer) => continue,

@@ -49,7 +49,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let smallest = sizes.values().copied().filter(|size| *size != 0).min();
     let mut seen = BTreeSet::new();
     let mut volumes: BTreeMap<&str, Counted> = BTreeMap::new();
-    for segment in state.segments().iter() {
+    for segment in state
+        .segments()
+        .listed()
+        .expect("the places are listed")
+        .rows()
+    {
         let counted = volumes.entry(segment.on.as_str()).or_default();
         counted.places += 1;
         if !seen.insert((segment.on.as_str(), segment.at)) {
@@ -131,11 +136,19 @@ fn print_runs(state: &virtax_cluster::state::State, step: u64) {
     println!(
         "runs, per pool volume and kind: how many, their lengths in places (1, 2, 3-4, 5-8, 9-16, 17-64, 65-256, 257+), the longest; then the kinds (a layer sealed, a layer held by a worker) by how many runs their places make (same buckets)"
     );
-    let volumes: BTreeSet<&str> = state.segments().iter().map(|s| s.on.as_str()).collect();
+    let volumes: BTreeSet<&str> = state
+        .segments()
+        .listed()
+        .expect("the places are listed")
+        .rows()
+        .map(|s| s.on.as_str())
+        .collect();
     for on in volumes {
         let mut used: Vec<(u64, &Use)> = state
             .segments()
-            .iter()
+            .listed()
+            .expect("the places are listed")
+            .rows()
             .filter(|s| s.on == on)
             .filter_map(|s| match &s.r#use {
                 Some(Use::Free(_)) | None => None,

@@ -193,6 +193,7 @@ fn moving() -> State {
                 "w1",
                 sequence,
                 Reported::Granted(proto::reported::Granted {
+                    runs: Vec::new(),
                     granted: Some(place(at)),
                     to: Some(disk_layer(LIVE)),
                     by: String::from("w1"),
@@ -556,6 +557,7 @@ fn kept_state(state: &mut State, point: &str) {
     done(apply(
         state,
         reported(Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
             granted: Some(place(100)),
             to: Some(proto::StoredLayerName {
                 name: Some(proto::stored_layer_name::Name::State(String::from(point))),
@@ -605,6 +607,7 @@ fn a_failed_point_becomes_ready_under_the_third_rules_and_never_under_the_fourth
     done(apply(
         &mut third,
         reported(Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
             granted: Some(place(50)),
             to: Some(disk_layer("d1-base")),
             by: String::from("w1"),

@@ -87,6 +87,7 @@ fn step(step: u64, made: &mut Vec<u64>, dice: &mut Dice) -> Vec<Change> {
                 }),
                 transition(step, Phase::Running),
                 reported(Reported::Granted(proto::reported::Granted {
+                    runs: Vec::new(),
                     granted: Some(proto::Segment {
                         on: String::from("pool-a"),
                         at: step << 26,

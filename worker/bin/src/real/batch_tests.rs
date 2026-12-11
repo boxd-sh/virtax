@@ -50,6 +50,7 @@ fn grant_of(to: &str, at: u64) -> super::Queued {
     let reported = cluster::Reported {
         reported: Some(cluster::reported::Reported::Granted(
             cluster::reported::Granted {
+                runs: Vec::new(),
                 granted: Some(cluster::Segment {
                     on: String::from("pool"),
                     at,

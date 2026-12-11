@@ -53,6 +53,7 @@ fn granted(at: u64) -> Change {
         change: Some(proto::change::Change::Reported(proto::Reported {
             reported: Some(proto::reported::Reported::Granted(
                 proto::reported::Granted {
+                    runs: Vec::new(),
                     granted: Some(proto::Segment {
                         on: "pool".into(),
                         at,
@@ -151,8 +152,14 @@ fn differs(view: &State, want: &State, what: &str) {
         println!("rv: {what}: differs in reported");
     }
     let (have, must): (Vec<proto::Segment>, Vec<proto::Segment>) = (
-        view.segments().iter().cloned().collect(),
-        want.segments().iter().cloned().collect(),
+        view.segments()
+            .iter()
+            .map(std::borrow::Cow::into_owned)
+            .collect(),
+        want.segments()
+            .iter()
+            .map(std::borrow::Cow::into_owned)
+            .collect(),
     );
     if have != must {
         println!(

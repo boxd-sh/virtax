@@ -304,6 +304,8 @@ message State {
   repeated AcmeAccount accounts = 24;
   repeated Volume volumes = 15;
   repeated Segment segments = 16;
+  // From rules 5, the pool's places as runs, in place of segments.
+  repeated PlaceRun place_runs = 60;
   repeated StoredLayer layers = 17;
   repeated PointTaken taken = 18;
   repeated MachineRegion regions = 19;
@@ -414,6 +416,9 @@ message Reported {
     // More places granted to the same layer by the same worker, after
     // `granted`: all of them are agreed, or none.
     repeated Segment also = 4;
+    // From rules 5, more places granted with them, named by runs: read only
+    // once the cluster applies rules 5, as a build before drops them.
+    repeated PlaceSpan runs = 5;
   }
   message Frozen {
     string frozen = 1;
@@ -464,6 +469,9 @@ message Reported {
     StoredLayerName layer = 1;
     repeated SegmentAt segments = 2;
     string node = 3;
+    // From rules 5, more places given back with them, named by runs: read
+    // only once the cluster applies rules 5.
+    repeated PlaceSpan runs = 4;
   }
   // The layers the reporting worker's storage keeps, as it tells them after
   // it started.

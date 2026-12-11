@@ -71,6 +71,7 @@ impl Log {
     fn grant(&mut self, layer: proto::StoredLayerName, by: &str) -> proto::Segment {
         let granted = self.place();
         self.report(Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
             granted: Some(granted.clone()),
             to: Some(layer),
             by: String::from(by),

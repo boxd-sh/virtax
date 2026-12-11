@@ -73,7 +73,10 @@ fn applied(log: &[u8], rules: u32) -> std::io::Result<(State, String, [u8; 32])>
 
 /// The parts of `state` that hold no map, as a state of their own.
 fn without_maps(state: &State) -> State {
-    let mut parts = State::from_ordered(proto::State::default(), state.segments().iter().cloned());
+    let mut parts = State::from_ordered(
+        proto::State::default(),
+        state.segments().iter().map(std::borrow::Cow::into_owned),
+    );
     for taken in state.table::<Taken>().in_order() {
         let Ok(_) = parts.put::<Taken>(taken.clone());
     }

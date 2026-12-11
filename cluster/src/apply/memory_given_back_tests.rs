@@ -118,6 +118,7 @@ fn grant(state: &mut State, at: u64, layer: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Granted(proto::reported::Granted {
+            runs: Vec::new(),
             granted: Some(proto::Segment {
                 on: String::from("pool-a"),
                 at,
@@ -151,7 +152,8 @@ fn regions(state: &mut State, machine: &str, layers: &[&str]) {
 fn use_at(state: &State, at: u64) -> &'static str {
     match state
         .segments()
-        .iter()
+        .held()
+        .rows()
         .find(|segment| segment.at == at)
         .and_then(|segment| segment.r#use.as_ref())
     {
@@ -310,6 +312,7 @@ fn a_replaced_layer_still_being_written_stays_with_its_worker_until_it_gives_it_
     done::<proto::Noted>(report(
         &mut state,
         Reported::GivenBack(proto::reported::GivenBack {
+            runs: Vec::new(),
             layer: Some(memory_layer("m1.top")),
             segments: vec![proto::SegmentAt {
                 on: String::from("pool-a"),

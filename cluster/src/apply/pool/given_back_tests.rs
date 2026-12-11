@@ -32,6 +32,7 @@ fn give_back(state: &mut State, ats: &[u64]) {
         proto::Change {
             change: Some(Change::Reported(proto::Reported {
                 reported: Some(Reported::GivenBack(proto::reported::GivenBack {
+                    runs: Vec::new(),
                     layer: Some(layer("live-1")),
                     segments: ats
                         .iter()
@@ -119,7 +120,18 @@ fn a_segment_of_another_layer_or_node_or_a_sealed_one_is_left_alone() {
             .collect(),
         Vec::new(),
     );
-    let before: Vec<proto::Segment> = state.segments().iter().cloned().collect();
+    let before: Vec<proto::Segment> = state
+        .segments()
+        .iter()
+        .map(std::borrow::Cow::into_owned)
+        .collect();
     give_back(&mut state, &[0, 64, 128, 192]);
-    assert_eq!(state.segments().iter().cloned().collect::<Vec<_>>(), before);
+    assert_eq!(
+        state
+            .segments()
+            .iter()
+            .map(std::borrow::Cow::into_owned)
+            .collect::<Vec<_>>(),
+        before
+    );
 }

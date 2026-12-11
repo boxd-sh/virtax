@@ -798,7 +798,7 @@ impl<K: Kind> Table<K> {
 
     /// The rows whose keys are in `keys`, in key order: a start key and a
     /// limit (`take`) page through them.
-    pub fn scan(&self, keys: impl RangeBounds<K::Key>) -> impl Iterator<Item = &K::Row> {
+    pub fn scan(&self, keys: impl RangeBounds<K::Key>) -> impl DoubleEndedIterator<Item = &K::Row> {
         self.rows.range(keys).map(|(_, (_, row))| {
             self.tallied(1, 0, 0);
             &**row
