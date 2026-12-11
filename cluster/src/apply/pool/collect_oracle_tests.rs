@@ -163,8 +163,7 @@ mod old_images {
                     .map(|layer| (volume.name.clone(), layer.layer.clone()))
             })
             .collect();
-        for at in 0..images.len() {
-            let image = &images[at];
+        for image in images.iter_mut() {
             let named = chains.iter().any(|(_, layer)| *layer == image.layer);
             let idle_reset = !named && (image.made || !image.maker.is_empty());
             let segments = {
@@ -184,12 +183,11 @@ mod old_images {
             if !idle_reset && !stuck {
                 continue;
             }
-            let Ok(digest) = Digest::parse(&image.digest) else {
+            let Ok(stem) = Digest::parse(&image.digest).map(|digest| digest.stem()) else {
                 continue;
             };
             let old = image.layer.clone();
-            let fresh = mint(&mut state.image_names, &digest.stem());
-            let image = &mut images[at];
+            let fresh = mint(&mut state.image_names, &stem);
             image.layer.clone_from(&fresh);
             image.generation += 1;
             if idle_reset {

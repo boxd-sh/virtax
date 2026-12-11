@@ -175,7 +175,7 @@ fn images_and_makings_through_every_change_that_writes_them_keep_their_indexes_t
             0 => ("", 0),
             worker => {
                 let at = &mut sequence[usize::try_from(worker - 1).expect("small")];
-                *at += u64::from(roll / 36 % 5 != 0);
+                *at += u64::from(!(roll / 36).is_multiple_of(5));
                 (
                     ["w1", "w2"][usize::try_from(worker - 1).expect("small")],
                     *at,
