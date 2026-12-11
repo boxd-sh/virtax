@@ -57,7 +57,13 @@ enum Order {
 }
 
 /// Every kind held as a table, by field, with how its rows are compared.
-const ORDERS: &[(&str, Order)] = &[("members", Order::Standing), ("accounts", Order::Free)];
+const ORDERS: &[(&str, Order)] = &[
+    ("members", Order::Standing),
+    ("accounts", Order::Free),
+    ("making", Order::Free),
+    ("images", Order::Standing),
+    ("reported", Order::Free),
+];
 
 /// A difference between the two runs that a part of the fifth rules makes
 /// on purpose: the kind of change whose outcome or state differs from the
