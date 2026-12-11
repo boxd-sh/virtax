@@ -16,6 +16,10 @@ export function pairsReady(pairs: [string, string][]): true | string {
   return whole && new Set(names).size === names.length ? true : "Give every secret a name and a value";
 }
 
+export function replaceReady(pairs: [string, string][]): true | string {
+  return pairs.length === 0 ? "Add at least one secret" : pairsReady(pairs);
+}
+
 export function encoded(pairs: [string, string][]): Record<string, Uint8Array> {
   const encoder = new TextEncoder();
   return Object.fromEntries(pairs.map(([name, value]) => [name, encoder.encode(value)]));
@@ -32,7 +36,7 @@ export function ReplaceAll({ store, close }: { store: SecretStore; close: () => 
     <Sheet title={`Replace all secrets of ${name}`} breadth="narrow" unsaved={JSON.stringify(pairs) !== JSON.stringify(start)} close={close}>
       <Form
         submit="Replace all secrets"
-        ready={pairsReady(pairs)}
+        ready={replaceReady(pairs)}
         does={async () => {
           const answer = await api.secret.setAll({ store: store.id, secrets: encoded(pairs) });
           if (failed(answer)) {

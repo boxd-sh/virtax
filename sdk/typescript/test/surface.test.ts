@@ -301,7 +301,7 @@ test("the fake refuses a host or a public port that points at a port that is not
         (caught: unknown) => caught,
       );
       expect(error).toBeInstanceOf(VirtaxError);
-      expect((error as VirtaxError).failure).toMatchObject(port === 0 ? { class: "invalid", code: "not-given", field: "to.port" } : { class: "invalid", code: "malformed", what: "a port from 1 to 65535" });
+      expect((error as VirtaxError).failure).toMatchObject(port === 0 ? { class: "invalid", code: "not-given", field: "to.port" } : { class: "invalid", code: "not-a-port", port: 65536 });
     }
   }
   expect((await client.host.point(host, { machine, port: 65535 })).to).toEqual({ machine: machine.id, port: 65535 });

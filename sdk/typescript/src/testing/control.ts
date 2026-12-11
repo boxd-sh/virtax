@@ -112,6 +112,7 @@ export const givenOrder: Readonly<Record<string, readonly string[]>> = {
   "Gateway.Create": ["range", "address", "port.port_or_range", "port.port", "port.ports.from", "port.ports.to", "to", "keys[].key", "keys[].users[]"],
   "Gateway.List": ["range", "machine"],
   "Gateway.Authorize": ["gateway", "key", "users[]"],
+  "Zone.Set": ["zone", "name", "values", "ttl"],
 };
 
 function requestType(method: string): protobuf.Type {
@@ -140,7 +141,7 @@ function askedAt(type: protobuf.Type, message: W | null | undefined, path: strin
 }
 
 function filledIn(value: unknown): boolean {
-  if (value instanceof Uint8Array) return value.length > 0;
+  if (value instanceof Uint8Array || Array.isArray(value)) return value.length > 0;
   return value !== undefined && value !== null && value !== "" && value !== 0;
 }
 
@@ -408,6 +409,18 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
   const allGiven = (method: string, request: W) => {
     const missing = leftOutOf(method, request);
     if (missing !== undefined) throw new Failed("invalid", `the request leaves out ${missing}`, { field: missing }, "virtax.NotGiven");
+  };
+  const notAPort = (fields: W) => new Failed("invalid", "this is not a port, or not a span of ports", fields, "virtax.control.port.NotAPort");
+  const askedAPort = (request: W) => {
+    const asked: W | null = request["port"];
+    if (asked?.["port_or_range"] === "port" && asked["port"] > 65535) throw notAPort({ port: asked["port"] });
+    if (asked?.["port_or_range"] === "ports") {
+      const { from, to } = asked["ports"];
+      if (from > 65535 || to > 65535 || from > to) throw notAPort({ ports: { from, to } });
+    }
+  };
+  const pointedAPort = (to: W | null) => {
+    if (to && to["port"] > 65535) throw notAPort({ port: to["port"] });
   };
   const aBlock = (text: string): boolean => {
     const [address, length, ...more] = text.split("/");
@@ -1148,6 +1161,8 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
 
     "Port.Allocate": ({ request }) => {
       allGiven("Port.Allocate", request);
+      askedAPort(request);
+      pointedAPort(request["to"]);
       fromWithin(request);
       const protocol = request["protocol"];
       const range = rangeOf(request);
@@ -1165,6 +1180,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Port.Update": ({ request }) => redescribe(get("port", state.ports, request["port"]), request),
     "Port.Point": ({ request }) => {
       allGiven("Port.Point", request);
+      pointedAPort(request["to"]);
       const p = get("port", state.ports, request["port"]);
       p["to"] = target(request["to"]);
       return p;
@@ -1182,6 +1198,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
 
     "Gateway.Create": ({ request }) => {
       allGiven("Gateway.Create", request);
+      askedAPort(request);
       const range = rangeOf(request);
       if ((request["keys"] ?? []).some((key: W) => !aKey(key["key"]))) throw notAKey();
       if (request["to"]) oci(machine(request["to"]));
@@ -1243,6 +1260,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
 
     "Host.Create": ({ request }) => {
       allGiven("Host.Create", request);
+      pointedAPort(request["to"]);
       fromWithin(request);
       const mode = request["mode"] ?? "MODE_HTTP";
       const choice: W | null = request["certificate"];
@@ -1290,6 +1308,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Host.Ready": ({ request }) => get("host", state.hosts, request["host"]),
     "Host.Point": ({ request }) => {
       allGiven("Host.Point", request);
+      pointedAPort(request["to"]);
       const h = get("host", state.hosts, request["host"]);
       if (request["to"]) {
         machine(request["to"]["machine"]);
@@ -1333,6 +1352,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Zone.Get": ({ request }) => get("zone", state.zones, request["zone"]),
     "Zone.List": ({ request }) => ({ zones: listOf(state.zones, request) }),
     "Zone.Set": ({ request }) => {
+      allGiven("Zone.Set", request);
       const z = get("zone", state.zones, request["zone"]);
       z["records"] = z["records"].filter((r: W) => !(r["name"] === request["name"] && r["kind"] === request["kind"]));
       z["records"].push({ name: request["name"], kind: request["kind"], values: request["values"], ttl: request["ttl"], by: "BY_CALLER" });

@@ -61,3 +61,11 @@ message ReleaseRequest {
 message ReleaseAnswer {
   string released = 1;
 }
+
+// The answer to a number above 65535 where a port is asked for or pointed at,
+// and to a span one of whose ends is above 65535 or that ends before it
+// begins: the number or the span as it was asked.
+message NotAPort {
+  optional uint32 port = 1;
+  virtax.machine.PortRange ports = 2;
+}

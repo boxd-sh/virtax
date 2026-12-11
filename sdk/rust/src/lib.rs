@@ -35,8 +35,8 @@ pub use disk::{
     ListDisks, Password, ReadyDisk, UpdateDisk,
 };
 pub use error::{
-    Class, Conflict, Error, Exhausted, Forbidden, Invalid, Limited, Missing, RulePart, Transport,
-    Unavailable, Unready,
+    AskedPort, Class, Conflict, Error, Exhausted, Forbidden, Invalid, Limited, Missing, RulePart,
+    Transport, Unavailable, Unready,
 };
 pub use hosts::{
     CertificateChoice, CreateHost, Host, HostDns, HostHandle, HostMode, HostTarget, Hosts,

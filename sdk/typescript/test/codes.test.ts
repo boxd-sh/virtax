@@ -75,3 +75,26 @@ test("an operation the control node does not do yet says so in words", async () 
   clients.push(client);
   expect(await failure(client.cluster.pool())).toEqual({ class: "unavailable", code: "not-in-api", proposed: true, message: "the API does not do this yet" });
 });
+
+test("a key that is not one and rules the cluster has not agreed to are typed failures with exactly their fields", async () => {
+  const server = await fake({
+    "Gateway.Authorize": () => {
+      throw new Failed("invalid", "this is not a public key in OpenSSH's form", {}, "virtax.cluster.NotAKey");
+    },
+    "Host.Create": () => {
+      throw new Failed("unavailable", "the cluster's nodes do not all run a build that can do this yet", { needs: 2, agreed: 1, waits_for: ["worker-1"] }, "virtax.control.machine.RulesNotAgreed");
+    },
+  });
+  open.push(server);
+  const client = await connect({ endpoint: "api.virtax.example" });
+  clients.push(client);
+  expect(await failure(client.gateway.authorize("gtw_1", "not a key"))).toEqual({ class: "invalid", code: "not-a-key", message: "this is not a public key in OpenSSH's form" });
+  expect(await failure(client.host.create({ hostname: "a.example.com" }))).toEqual({
+    class: "unavailable",
+    code: "rules-not-agreed",
+    needs: 2,
+    agreed: 1,
+    waitsFor: ["worker-1"],
+    message: "the cluster's nodes do not all run a build that can do this yet",
+  });
+});

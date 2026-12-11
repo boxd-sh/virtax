@@ -1,5 +1,6 @@
 import type { Api } from "../api";
 import type { Gateway, GatewayId, NoSuchGateway, NotAKey, SshKey } from "../types/gateways";
+import type { NotAPort, NotGiven } from "../types/ingress";
 import type { NoFreePort, NoSuchPort, NoSuchRange, NotForPorts, NotInRange, OutsideAddress, PortId, PortNumber, Ports, PortTaken, Protocol, Range, RangeName, Target } from "../types/ingress";
 import type { MachineId, NoSuchDevice } from "../types/machine";
 import type { NoInit } from "../types/model";
@@ -12,6 +13,21 @@ const noSuchRange = (range: RangeName): NoSuchRange => ({ failure: "missing", re
 const noSuchPort = (port: PortId): NoSuchPort => ({ failure: "missing", reason: "no such public port", port });
 const noSuchGateway = (gateway: GatewayId): NoSuchGateway => ({ failure: "missing", reason: "no such gateway", gateway });
 const notAKey: NotAKey = { failure: "invalid", reason: "this is not a public key in OpenSSH's form" };
+
+const leftOut = (field: string): NotGiven => ({ failure: "invalid", reason: `the request leaves out ${field}`, field });
+const notAPort = (asked: { port: number } | { ports: { from: number; to: number } }): NotAPort => ({ failure: "invalid", reason: "this is not a port, or not a span of ports", ...asked });
+
+/** What control answers at its door for the ports of a request, before anything is looked up: a port of nothing is not given (the asked port, then where it points), then a number above 65535 or a span that ends before it begins is not a port. */
+export function door(asked: PortNumber | Ports | undefined, to: { port: number } | undefined): NotGiven | NotAPort | undefined {
+  if (typeof asked === "number" && asked === 0) return leftOut("port.port");
+  if (typeof asked === "object" && asked.from === 0) return leftOut("port.ports.from");
+  if (typeof asked === "object" && asked.to === 0) return leftOut("port.ports.to");
+  if (to && to.port === 0) return leftOut("to.port");
+  if (typeof asked === "number" && asked > 65535) return notAPort({ port: asked });
+  if (typeof asked === "object" && (asked.from > 65535 || asked.to > 65535 || asked.from > asked.to)) return notAPort({ ports: { from: asked.from, to: asked.to } });
+  if (to && to.port > 65535) return notAPort({ port: to.port });
+  return undefined;
+}
 
 function taken(world: World, address: OutsideAddress, port: PortNumber, protocol: Protocol): boolean {
   return (
@@ -87,6 +103,8 @@ export function portArea(ctx: Ctx): Api["port"] {
   return {
     allocate: (request) =>
       write(ctx, (world) => {
+        const refused = door(request.port, request.to);
+        if (refused) return refused;
         const range = world.ranges.find((each) => each.name === request.range);
         if (!range) return noSuchRange(request.range);
         const at = allocated(world, range, request);
@@ -114,6 +132,8 @@ export function portArea(ctx: Ctx): Api["port"] {
       }),
     point: (request) =>
       write(ctx, (world) => {
+        const refused = door(undefined, request.to);
+        if (refused) return refused;
         const port = world.ports.find((each) => each.id === request.port);
         if (!port) return noSuchPort(request.port);
         const trouble = target(world, request.to);
@@ -147,6 +167,8 @@ export function gatewayArea(ctx: Ctx): Api["gateway"] {
   return {
     create: (request) =>
       write(ctx, (world) => {
+        const refused = door(request.port, undefined);
+        if (refused) return refused;
         const range = world.ranges.find((each) => each.name === request.range);
         if (!range) return noSuchRange(request.range);
         const at = allocated(world, range, { protocol: "tcp", address: request.address, port: request.port });

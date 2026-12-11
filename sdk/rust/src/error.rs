@@ -326,6 +326,13 @@ pub enum Invalid {
         /// The port asked for.
         port: u16,
     },
+    /// This is not a public key in OpenSSH's form.
+    NotAKey,
+    /// This is not a port, or not a span of ports.
+    NotAPort {
+        /// The number or the span, as it was asked.
+        asked: AskedPort,
+    },
     /// A host that passes TLS through has no certificate.
     Unneeded {
         /// The host, when it exists already.
@@ -439,6 +446,8 @@ impl Invalid {
                 "the range's addresses are for hosts, and none of their ports is given out"
             }
             Self::PortNotGiven { .. } => "the range never gives out this port",
+            Self::NotAPort { .. } => "this is not a port, or not a span of ports",
+            Self::NotAKey => "this is not a public key in OpenSSH's form",
             Self::Unneeded { .. } => "a host that passes TLS through has no certificate",
             Self::NotInZone { .. } => "the name is not in the zone",
             Self::NoIssuer => {
@@ -465,6 +474,15 @@ impl Invalid {
             Self::Other { reason, .. } => reason,
         }
     }
+}
+
+/// What was asked for where a port goes, and is not one: [`Invalid::NotAPort`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskedPort {
+    /// A number above 65535.
+    Port(u32),
+    /// A span from the first to the last, one of which is above 65535, or that ends before it begins.
+    Ports(u32, u32),
 }
 
 impl fmt::Display for Invalid {
@@ -498,6 +516,13 @@ impl fmt::Display for Invalid {
             Self::PortNotGiven { range, port } => Said::new(self.reason())
                 .field("range", range)
                 .field("port", port),
+            Self::NotAKey => Said::new(self.reason()),
+            Self::NotAPort {
+                asked: AskedPort::Port(port),
+            } => Said::new(self.reason()).field("port", port),
+            Self::NotAPort {
+                asked: AskedPort::Ports(from, to),
+            } => Said::new(self.reason()).field("ports", format!("{from}-{to}")),
             Self::Unneeded { host } => Said::new(self.reason()).maybe("host", host.as_ref()),
             Self::NotInZone { name, zone } => Said::new(self.reason())
                 .field("name", name)
@@ -1138,6 +1163,16 @@ pub enum Unavailable {
         /// The worker it moved to.
         on: NodeName,
     },
+    /// The cluster's nodes do not all run a build that can do this yet: the change needs rules the cluster has not
+    /// agreed to.
+    RulesNotAgreed {
+        /// The rules the change needs.
+        needs: u32,
+        /// The rules the cluster has agreed to.
+        agreed: u32,
+        /// The nodes that hold the raise back.
+        waits_for: Vec<NodeName>,
+    },
     /// A machine was removed with its disks, and the control node did not say which disks it had: one of a build
     /// before it named them, or one that could not tell which disks the machine had at the change that removed it.
     /// None of them was removed; the machine is, and its disks are still there to be removed one by one.
@@ -1174,6 +1209,9 @@ impl Unavailable {
             Self::DisksNotSaid { .. } => {
                 "the control node did not say which disks the machine had, so none of them was removed"
             }
+            Self::RulesNotAgreed { .. } => {
+                "the cluster's nodes do not all run a build that can do this yet"
+            }
             Self::Other { reason, .. } => reason,
         }
     }
@@ -1191,6 +1229,21 @@ impl fmt::Display for Unavailable {
                 .field("machine", machine)
                 .field("on", on),
             Self::DisksNotSaid { machine } => Said::new(self.reason()).field("machine", machine),
+            Self::RulesNotAgreed {
+                needs,
+                agreed,
+                waits_for,
+            } => Said::new(self.reason())
+                .field("needs", needs)
+                .field("agreed", agreed)
+                .field(
+                    "waits for",
+                    waits_for
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -1543,6 +1596,15 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
             let it: cluster::OutcomeUnknown = decoded(bytes)?;
             Error::Unavailable(Unavailable::OutcomeUnknown { why: it.why })
         }
+        "virtax.control.machine.RulesNotAgreed" => {
+            let it: api::machine::RulesNotAgreed = decoded(bytes)?;
+            Error::Unavailable(Unavailable::RulesNotAgreed {
+                needs: it.needs,
+                agreed: it.agreed,
+                waits_for: it.waits_for.into_iter().map(NodeName::from).collect(),
+            })
+        }
+        "virtax.cluster.NotAKey" => Error::Invalid(Invalid::NotAKey),
         "virtax.control.machine.NotSettled" => {
             let it: api::machine::NotSettled = decoded(bytes)?;
             Error::Unavailable(Unavailable::NotSettled {
@@ -1603,6 +1665,16 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
             Error::Invalid(Invalid::PortNotGiven {
                 range: it.range.into(),
                 port: port(it.port),
+            })
+        }
+        "virtax.control.port.NotAPort" => {
+            let it: api::port::NotAPort = decoded(bytes)?;
+            Error::Invalid(Invalid::NotAPort {
+                asked: match (it.port, it.ports) {
+                    (Some(port), _) => AskedPort::Port(port),
+                    (None, Some(span)) => AskedPort::Ports(span.from, span.to),
+                    (None, None) => return None,
+                },
             })
         }
         "virtax.cluster.Unneeded" => {

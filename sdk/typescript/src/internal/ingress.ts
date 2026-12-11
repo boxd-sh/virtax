@@ -2,7 +2,7 @@ import type { Cancel, Described, Matching, Ref } from "../common.js";
 import type { SshGateway, SshKey, Gateways } from "../gateway.js";
 import type { Host, HostMode, Hosts, Ports, PublicPort, PublicRange, RangeName, Ranges, Target } from "../ingress.js";
 import type { Machine, OciMachine } from "../machine.js";
-import type { DnsRecord, RecordKind, Zone, Zones } from "../dns.js";
+import type { DnsRecord, RecordKind, RecordToSet, Zone, Zones } from "../dns.js";
 import type { Certificate, Certificates, Issuer, IssuerName, Issuers } from "../tls.js";
 import type { SecretRef } from "../secret.js";
 import { VirtaxError } from "../errors.js";
@@ -346,14 +346,14 @@ export class Zones$ implements Zones {
   update = async (zone: Ref<Zone>, as: Described): Promise<Zone> =>
     zoneOut(await this.wire.unary("Zone", "Update", { zone: inward("zone", ref(zone)), ...describing(as) }));
 
-  async set(zone: Ref<Zone>, record: Omit<DnsRecord, "by">): Promise<Zone> {
+  async set(zone: Ref<Zone>, record: RecordToSet): Promise<Zone> {
     return zoneOut(
       await this.wire.unary("Zone", "Set", {
         zone: inward("zone", ref(zone)),
         name: record.name,
         kind: enumValue(record.kind, "record_kind"),
         values: [...record.values],
-        ttl: record.ttl,
+        ttl: record.ttl ?? 300,
       }),
     );
   }

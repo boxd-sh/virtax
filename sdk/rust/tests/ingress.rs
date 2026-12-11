@@ -8,8 +8,9 @@ use fake::{Fake, failure};
 use prost::Message;
 use tonic::Code;
 use virtax::{
-    CertificateChoice, CertificateId, Class, Conflict, Error, Exhausted, HostMode, HostTarget,
-    Invalid, IssuerName, Missing, Password, PortProtocol, Ports, RecordKind, SecretRef, Target,
+    AskedPort, CertificateChoice, CertificateId, Class, Conflict, Error, Exhausted, HostMode,
+    HostTarget, Invalid, IssuerName, Missing, Password, PortProtocol, Ports, RecordKind, SecretRef,
+    Target, Unavailable,
 };
 use virtax_client::api;
 use virtax_cluster_proto as c;
@@ -382,6 +383,75 @@ fn table() -> Vec<Sent> {
             shown: &["range public", "port 22"],
             class: Class::Invalid,
             is: |e| matches!(e, Error::Invalid(Invalid::PortNotGiven { port: 22, .. })),
+        },
+        Sent {
+            code: Code::InvalidArgument,
+            sentence: "this is not a public key in OpenSSH's form",
+            name: "virtax.cluster.NotAKey",
+            detail: c::NotAKey {}.encode_to_vec(),
+            shown: &[],
+            class: Class::Invalid,
+            is: |e| matches!(e, Error::Invalid(Invalid::NotAKey)),
+        },
+        Sent {
+            code: Code::Unavailable,
+            sentence: "the cluster's nodes do not all run a build that can do this yet",
+            name: "virtax.control.machine.RulesNotAgreed",
+            detail: api::machine::RulesNotAgreed {
+                needs: 2,
+                agreed: 1,
+                waits_for: vec!["worker-1".into()],
+            }
+            .encode_to_vec(),
+            shown: &["needs 2", "agreed 1", "waits for worker-1"],
+            class: Class::Unavailable,
+            is: |e| {
+                matches!(
+                    e,
+                    Error::Unavailable(Unavailable::RulesNotAgreed { needs: 2, agreed: 1, waits_for })
+                        if waits_for.len() == 1
+                )
+            },
+        },
+        Sent {
+            code: Code::InvalidArgument,
+            sentence: "this is not a port, or not a span of ports",
+            name: "virtax.control.port.NotAPort",
+            detail: api::port::NotAPort {
+                port: Some(70000),
+                ports: None,
+            }
+            .encode_to_vec(),
+            shown: &["port 70000"],
+            class: Class::Invalid,
+            is: |e| {
+                matches!(
+                    e,
+                    Error::Invalid(Invalid::NotAPort {
+                        asked: AskedPort::Port(70000)
+                    })
+                )
+            },
+        },
+        Sent {
+            code: Code::InvalidArgument,
+            sentence: "this is not a port, or not a span of ports",
+            name: "virtax.control.port.NotAPort",
+            detail: api::port::NotAPort {
+                port: None,
+                ports: Some(model::PortRange { from: 100, to: 50 }),
+            }
+            .encode_to_vec(),
+            shown: &["ports 100-50"],
+            class: Class::Invalid,
+            is: |e| {
+                matches!(
+                    e,
+                    Error::Invalid(Invalid::NotAPort {
+                        asked: AskedPort::Ports(100, 50)
+                    })
+                )
+            },
         },
         Sent {
             code: Code::InvalidArgument,

@@ -2,9 +2,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use tonic::{Code, Status};
 use virtax_cluster::proto::{Malformed, RecordKind};
+use virtax_control_api::port::NotAPort;
 use virtax_machine::proto::{
-    AddressBlocks, Device, Egress, NotAName, OverLimit, PortOrRange, Rule, RuleNotRead, device,
-    egress, over_limit, port_or_range, rule, rule_not_read,
+    AddressBlocks, Device, Egress, NotAName, OverLimit, PortOrRange, PortRange, Rule, RuleNotRead,
+    device, egress, over_limit, port_or_range, rule, rule_not_read,
 };
 
 use crate::failure;
@@ -38,6 +39,51 @@ fn a_block(to: &str) -> bool {
 
 fn a_port(port: u32) -> bool {
     (1..=u32::from(u16::MAX)).contains(&port)
+}
+
+fn not_a_port(asked: NotAPort) -> Status {
+    failure::failure(
+        Code::InvalidArgument,
+        "this is not a port, or not a span of ports",
+        "virtax.control.port.NotAPort",
+        &asked,
+    )
+}
+
+/// The port a request points at, when it points at one.
+pub fn pointed(port: Option<u32>) -> Result<(), Status> {
+    port.map_or(Ok(()), self::port)
+}
+
+fn port(port: u32) -> Result<(), Status> {
+    match u16::try_from(port) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(not_a_port(NotAPort {
+            port: Some(port),
+            ports: None,
+        })),
+    }
+}
+
+/// A port or a span of ports asked for, refused when a number is above 65535
+/// or the span ends before it begins.
+pub fn asked(asked: Option<&PortOrRange>) -> Result<(), Status> {
+    match asked.and_then(|asked| asked.port_or_range.as_ref()) {
+        None => Ok(()),
+        Some(port_or_range::PortOrRange::Port(one)) => port(*one),
+        Some(port_or_range::PortOrRange::Ports(span)) => {
+            match (u16::try_from(span.from), u16::try_from(span.to)) {
+                (Ok(from), Ok(to)) if from <= to => Ok(()),
+                _ => Err(not_a_port(NotAPort {
+                    port: None,
+                    ports: Some(PortRange {
+                        from: span.from,
+                        to: span.to,
+                    }),
+                })),
+            }
+        }
+    }
 }
 
 /// Whether each port is one, from 1 to 65535, and each span goes from a

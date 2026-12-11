@@ -22,6 +22,8 @@ impl Service for Api {
     ) -> Result<Response<PublicPort>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
+        crate::limits::asked(request.port.as_ref())?;
+        crate::limits::pointed(request.to.as_ref().map(|to| to.port))?;
         crate::limits::from(request.from.as_ref())?;
         let range = config(self.range(&request.range)?);
         self.propose(Change::AllocatePort(AllocatePort {
@@ -96,6 +98,7 @@ impl Service for Api {
     async fn point(&self, request: Request<PointRequest>) -> Result<Response<PublicPort>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
+        crate::limits::pointed(request.to.as_ref().map(|to| to.port))?;
         self.propose(Change::PointPort(PointPort {
             port: request.port,
             to: request.to,

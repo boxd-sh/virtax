@@ -12,6 +12,8 @@ use crate::ids::ZoneId;
 use crate::wire::{self, Describing, Matching, describing, matching, sends};
 use crate::words::words;
 
+const KEPT: Duration = Duration::from_secs(5 * 60);
+
 words! {
     /// The kind of a record in DNS.
     RecordKind, "record kind" {
@@ -222,7 +224,8 @@ impl ZoneHandle {
         }
     }
 
-    /// Sets the record of this name and kind to these values, making it or replacing it.
+    /// Sets the record of this name and kind to these values, making it or replacing it; resolvers
+    /// may keep it for 5 minutes unless [`SetRecord::ttl`] says otherwise.
     pub fn set<V: Into<String>>(
         &self,
         name: impl Into<String>,
@@ -236,7 +239,7 @@ impl ZoneHandle {
                 name: name.into(),
                 kind: kind.wire().into(),
                 values: values.into_iter().map(Into::into).collect(),
-                ttl: 0,
+                ttl: KEPT.as_secs(),
             },
         }
     }
@@ -324,7 +327,7 @@ pub struct SetRecord {
 }
 
 impl SetRecord {
-    /// How long resolvers may keep it; the cluster's own choice unless given. Whole seconds count.
+    /// How long resolvers may keep it; 5 minutes unless given. Whole seconds count.
     pub fn ttl(mut self, ttl: Duration) -> Self {
         self.request.ttl = ttl.as_secs();
         self

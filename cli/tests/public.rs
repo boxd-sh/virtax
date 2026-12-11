@@ -132,6 +132,35 @@ use tokio_stream::StreamExt;
 
 #[tonic::async_trait]
 impl port::port_server::Port for Fake {
+    async fn allocate(
+        &self,
+        request: Request<port::AllocateRequest>,
+    ) -> Result<Response<cluster::PublicPort>, Status> {
+        let asked = match request
+            .into_inner()
+            .port
+            .and_then(|port| port.port_or_range)
+        {
+            Some(model::port_or_range::PortOrRange::Ports(span)) => port::NotAPort {
+                port: None,
+                ports: Some(model::PortRange {
+                    from: span.from,
+                    to: span.to + 1,
+                }),
+            },
+            _ => port::NotAPort {
+                port: Some(70000),
+                ports: None,
+            },
+        };
+        Err(virtax_program::failure(
+            tonic::Code::InvalidArgument,
+            "this is not a port, or not a span of ports",
+            "virtax.control.port.NotAPort",
+            &asked,
+        ))
+    }
+
     async fn get(
         &self,
         request: Request<port::GetRequest>,
@@ -224,6 +253,18 @@ impl host::host_server::Host for Fake {
                 &self.heard,
                 format!("host.create to={}:{}", to.machine, to.port),
             );
+        }
+        if request.hostname == "rules.example.com" {
+            return Err(virtax_program::failure(
+                tonic::Code::Unavailable,
+                "the cluster's nodes do not all run a build that can do this yet",
+                "virtax.control.machine.RulesNotAgreed",
+                &virtax_control_api::machine::RulesNotAgreed {
+                    needs: 2,
+                    agreed: 1,
+                    waits_for: vec!["worker-1".to_owned()],
+                },
+            ));
         }
         Ok(Response::new(a_host()))
     }
@@ -404,6 +445,14 @@ impl gateway::gateway_server::Gateway for Fake {
             &self.heard,
             format!("gateway.authorize {} {:?}", request.key, request.users),
         );
+        if request.key.contains("AAAAnot") {
+            return Err(virtax_program::failure(
+                tonic::Code::InvalidArgument,
+                "this is not a public key in OpenSSH's form",
+                "virtax.cluster.NotAKey",
+                &virtax_cluster::proto::NotAKey {},
+            ));
+        }
         Ok(Response::new(cluster::SshKey {
             id: "k-1".into(),
             key: request.key,
@@ -920,6 +969,133 @@ async fn a_secret_is_read_from_standard_input_or_files() {
             "secret.set_all [(\"A\", \"1\"), (\"B\", \"x=y\"), (\"C\", \"three\"), (\"D\", \"four\")]"
                 .to_owned(),
         ]
+    );
+}
+
+#[tokio::test]
+async fn a_set_all_with_no_secret_is_refused_before_anything_is_called() {
+    let api = serve().await;
+    let comments = api.home.join("comments.env");
+    std::fs::write(&comments, "# none\n\n# here either\n").expect("an env file");
+    let comments = comments.to_string_lossy().into_owned();
+    for words in [
+        vec!["secret", "set-all", "s-1"],
+        vec!["secret", "set-all", "s-1", "--env-file", &comments],
+    ] {
+        let out = vx(&api, &words).await;
+        assert_eq!(out.status.code(), Some(2), "{words:?}");
+        assert_eq!(text(&out.stdout), "", "{words:?}");
+        assert_eq!(
+            text(&out.stderr),
+            "error: give at least one secret\n",
+            "{words:?}"
+        );
+    }
+    assert!(api.heard().is_empty(), "{:?}", api.heard());
+}
+
+#[tokio::test]
+async fn a_secret_whose_value_is_empty_is_sent_as_a_secret() {
+    let api = serve().await;
+    let env = api.home.join("empty.env");
+    std::fs::write(&env, "TOKEN=\n").expect("an env file");
+    let empty = api.home.join("empty");
+    std::fs::write(&empty, "").expect("an empty file");
+    let env = env.to_string_lossy().into_owned();
+    let empty = format!("EMPTY={}", empty.to_string_lossy());
+    let out = vx(
+        &api,
+        &[
+            "secret",
+            "set-all",
+            "s-1",
+            "--env-file",
+            &env,
+            "--secret",
+            &empty,
+        ],
+    )
+    .await;
+    assert_eq!(text(&out.stderr), "");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        api.heard(),
+        vec!["secret.set_all [(\"EMPTY\", \"\"), (\"TOKEN\", \"\")]".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn a_number_that_is_not_a_port_is_an_invalid_failure_with_what_was_asked() {
+    let api = serve().await;
+    let out = vx(&api, &["port", "allocate", "edge", "tcp", "--port", "8080"]).await;
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(text(&out.stdout), "");
+    assert_eq!(
+        text(&out.stderr),
+        "error: this is not a port, or not a span of ports\n  port: 70000\n"
+    );
+    let out = vx(
+        &api,
+        &[
+            "port",
+            "allocate",
+            "edge",
+            "tcp",
+            "--port",
+            "65000-65535",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stderr).expect("JSON"),
+        serde_json::json!({
+            "failure": "invalid",
+            "reason": "this is not a port, or not a span of ports",
+            "ports": { "from": 65000, "to": 65536 },
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_key_that_is_not_one_and_rules_not_agreed_are_printed_as_their_classes() {
+    let api = serve().await;
+    let file = api.home.join("bad.pub");
+    std::fs::write(&file, "ssh-ed25519 AAAAnotakeyx\n").expect("a key file");
+    let file = file.to_string_lossy().into_owned();
+    let out = vx(&api, &["gateway", "authorize", "g-1", &file]).await;
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        text(&out.stderr),
+        "error: this is not a public key in OpenSSH's form\n"
+    );
+    let out = vx(&api, &["gateway", "authorize", "g-1", &file, "--json"]).await;
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stderr).expect("JSON"),
+        serde_json::json!({
+            "failure": "invalid",
+            "reason": "this is not a public key in OpenSSH's form",
+        })
+    );
+    let out = vx(&api, &["host", "create", "rules.example.com"]).await;
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(
+        text(&out.stderr),
+        "error: the cluster's nodes do not all run a build that can do this yet\n  agreed: 1\n  needs: 2\n  waitsFor: worker-1\n"
+    );
+    let out = vx(&api, &["host", "create", "rules.example.com", "--json"]).await;
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stderr).expect("JSON"),
+        serde_json::json!({
+            "failure": "unavailable",
+            "reason": "the cluster's nodes do not all run a build that can do this yet",
+            "needs": 2,
+            "agreed": 1,
+            "waitsFor": ["worker-1"],
+        })
     );
 }
 

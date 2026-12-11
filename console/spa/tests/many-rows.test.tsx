@@ -1,5 +1,4 @@
-import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
-import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import { beforeAll, describe, expect, spyOn, test } from "bun:test";
 import type { Disk } from "../src/api/types/model";
 import type { Column, Order } from "../src/ui/table";
 
@@ -18,8 +17,6 @@ type Kit = {
 let kit: Kit;
 
 beforeAll(async () => {
-  GlobalRegistrator.register({ width: 1440, height: 900 });
-  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   const React = await import("react");
   const { createRoot } = await import("react-dom/client");
   const { DataTable } = await import("../src/ui/table");
@@ -29,10 +26,6 @@ beforeAll(async () => {
   const world = seedRows();
   night(world, many);
   kit = { React, act: React.act, createRoot, DataTable, diskColumns, disks: world.disks.slice(-many) };
-});
-
-afterAll(async () => {
-  await GlobalRegistrator.unregister();
 });
 
 type Seen = { selected: Disk[]; opened: Disk[]; root: HTMLElement; unmount: () => void };

@@ -328,3 +328,80 @@ async fn a_failure_is_its_class_its_sentence_and_its_fields() {
         })
     );
 }
+
+#[tokio::test]
+async fn a_number_that_is_not_a_port_comes_back_as_it_was_asked() {
+    let (fake, client) = Fake::start().await;
+    let refused = |port: Option<u32>, ports: Option<model::PortRange>| {
+        fake::failure(
+            tonic::Code::InvalidArgument,
+            "this is not a port, or not a span of ports",
+            "virtax.control.port.NotAPort",
+            virtax_client::api::port::NotAPort { port, ports }.encode_to_vec(),
+        )
+    };
+    fake.fail("Network.Get", refused(Some(70000), None));
+    let error = client.networks().get("net_1").await.unwrap_err();
+    assert_eq!(
+        serde_json::to_value(&error).unwrap(),
+        serde_json::json!({
+            "failure": "invalid",
+            "reason": "this is not a port, or not a span of ports",
+            "port": 70000,
+        })
+    );
+    fake.fail(
+        "Network.Get",
+        refused(
+            None,
+            Some(model::PortRange {
+                from: 65000,
+                to: 65536,
+            }),
+        ),
+    );
+    let error = client.networks().get("net_1").await.unwrap_err();
+    assert_eq!(
+        serde_json::to_value(&error).unwrap(),
+        serde_json::json!({
+            "failure": "invalid",
+            "reason": "this is not a port, or not a span of ports",
+            "ports": { "from": 65000, "to": 65536 },
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_not_a_port_that_names_neither_a_port_nor_a_span_is_the_apis_own_failure_and_one_with_both_keeps_the_port()
+ {
+    let (fake, client) = Fake::start().await;
+    let refused = |port: Option<u32>, ports: Option<model::PortRange>| {
+        fake::failure(
+            tonic::Code::InvalidArgument,
+            "this is not a port, or not a span of ports",
+            "virtax.control.port.NotAPort",
+            virtax_client::api::port::NotAPort { port, ports }.encode_to_vec(),
+        )
+    };
+    fake.fail("Network.Get", refused(None, None));
+    let error = client.networks().get("net_1").await.unwrap_err();
+    assert!(
+        matches!(&error, virtax::Error::Invalid(virtax::Invalid::Other { name, reason })
+            if name == "virtax.control.port.NotAPort" && reason == "this is not a port, or not a span of ports"),
+        "{error:?}"
+    );
+    fake.fail(
+        "Network.Get",
+        refused(Some(70000), Some(model::PortRange { from: 1, to: 2 })),
+    );
+    let error = client.networks().get("net_1").await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            virtax::Error::Invalid(virtax::Invalid::NotAPort {
+                asked: virtax::AskedPort::Port(70000)
+            })
+        ),
+        "{error:?}"
+    );
+}

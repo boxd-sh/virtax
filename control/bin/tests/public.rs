@@ -22,6 +22,7 @@ use virtax_control_api::host::host_client::HostClient;
 use virtax_control_api::issuer::issuer_client::IssuerClient;
 use virtax_control_api::machine::machine_client::MachineClient;
 use virtax_control_api::network::network_client::NetworkClient;
+use virtax_control_api::port::NotAPort;
 use virtax_control_api::port::port_client::PortClient;
 use virtax_control_api::range::range_client::RangeClient;
 use virtax_control_api::zone::zone_client::ZoneClient;
@@ -30,9 +31,10 @@ use virtax_control_api::{
     range, zone,
 };
 use virtax_machine::proto::{
-    AddressBlocks, Described, Device, FromOci, Inside, NetDevice, PortOrRange, Run, Size, Start,
-    device, port_or_range, start,
+    AddressBlocks, Described, Device, FromOci, Inside, NetDevice, PortOrRange, PortRange, Run,
+    Size, Start, device, port_or_range, start,
 };
+use virtax_machine::refused::NotGiven;
 use virtax_program::testing::{Running, loopback, tcp};
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -477,4 +479,234 @@ async fn ports_gateways_zones_and_hosts_are_kept_by_the_cluster_and_refused_as_t
     })
     .await
     .expect("the test finishes within two minutes");
+}
+
+fn span(from: u32, to: u32) -> Option<PortOrRange> {
+    Some(PortOrRange {
+        port_or_range: Some(port_or_range::PortOrRange::Ports(PortRange { from, to })),
+    })
+}
+
+fn not_a_port<T: std::fmt::Debug>(answered: Result<tonic::Response<T>, tonic::Status>) -> NotAPort {
+    let refused = answered.expect_err("a number that is not a port is refused");
+    assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+    assert_eq!(
+        refused.message(),
+        "this is not a port, or not a span of ports"
+    );
+    virtax_program::failure_detail::<NotAPort>(&refused, "virtax.control.port.NotAPort")
+        .expect("the refusal carries what was asked")
+}
+
+fn not_given<T: std::fmt::Debug>(answered: Result<tonic::Response<T>, tonic::Status>) -> String {
+    let refused = answered.expect_err("a port of nothing is refused");
+    virtax_program::failure_detail::<NotGiven>(&refused, "virtax.NotGiven")
+        .expect("a port of nothing is not given")
+        .field
+}
+
+fn lone(port: u32) -> NotAPort {
+    NotAPort {
+        port: Some(port),
+        ports: None,
+    }
+}
+
+fn spanned(from: u32, to: u32) -> NotAPort {
+    NotAPort {
+        port: None,
+        ports: Some(PortRange { from, to }),
+    }
+}
+
+async fn agreed(api: &Channel, proof: &virtax_control_api::proof::Proof) -> u64 {
+    let made = NetworkClient::with_interceptor(api.clone(), proof.clone())
+        .create(network::CreateRequest {
+            described: None,
+            range: None,
+        })
+        .await
+        .expect("a network")
+        .into_inner();
+    let mut events = ClusterClient::with_interceptor(api.clone(), proof.clone())
+        .events(cluster::EventsRequest {
+            after: Some(0),
+            ..Default::default()
+        })
+        .await
+        .expect("the events")
+        .into_inner();
+    loop {
+        let event = events
+            .message()
+            .await
+            .expect("an event")
+            .expect("the events go on");
+        if let Some(cluster::event::What::NetworkCreated(created)) = &event.what
+            && created.network == made.id
+        {
+            return event.at;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_number_that_is_not_a_port_is_refused_where_it_arrives_and_nothing_is_proposed() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let directory = tempfile::tempdir().unwrap();
+        let address = loopback();
+        let config = configure(directory.path(), address);
+        let mut running = Running::start(
+            env!("CARGO_BIN_EXE_virtax-control"),
+            &["--config", config.to_str().unwrap()],
+        );
+        let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+        let proof = common::operator(&config).await;
+        led(&api, &proof).await;
+        let app = machine(&api, &proof, &mut running, address).await;
+        let mut ports = PortClient::with_interceptor(api.clone(), proof.clone());
+        let mut gateways = GatewayClient::with_interceptor(api.clone(), proof.clone());
+        let mut hosts = HostClient::with_interceptor(api.clone(), proof.clone());
+        let target = |port: u32| {
+            Some(Target {
+                machine: app.clone(),
+                net: "eth0".to_owned(),
+                port,
+            })
+        };
+        let host_target = |port: u32| {
+            Some(HostTarget {
+                machine: app.clone(),
+                port,
+            })
+        };
+        let allocating = |port: Option<PortOrRange>, to: Option<Target>| port::AllocateRequest {
+            range: "edge".to_owned(),
+            protocol: Protocol::Tcp as i32,
+            port,
+            to,
+            ..Default::default()
+        };
+        let creating = |port: Option<PortOrRange>| gateway::CreateRequest {
+            range: "edge".to_owned(),
+            port,
+            ..Default::default()
+        };
+        let hosting = |to: Option<HostTarget>| host::CreateRequest {
+            hostname: "app.example.com".to_owned(),
+            to,
+            ..Default::default()
+        };
+        let public = ports
+            .allocate(allocating(one(8080), target(80)))
+            .await
+            .unwrap()
+            .into_inner();
+        let host = hosts
+            .create(hosting(host_target(8080)))
+            .await
+            .unwrap()
+            .into_inner();
+        let pointing = |to: Option<Target>| port::PointRequest {
+            port: public.id.clone(),
+            to,
+        };
+        let repointing = |to: Option<HostTarget>| host::PointRequest {
+            host: host.id.clone(),
+            to,
+        };
+
+        let before = agreed(&api, &proof).await;
+        let asked = [
+            (one(65536), lone(65536)),
+            (one(70000), lone(70000)),
+            (span(100, 50), spanned(100, 50)),
+            (span(65000, 65536), spanned(65000, 65536)),
+        ];
+        for (port, refused) in asked {
+            assert_eq!(
+                not_a_port(ports.allocate(allocating(port, target(80))).await),
+                refused
+            );
+            assert_eq!(not_a_port(gateways.create(creating(port)).await), refused);
+        }
+        for number in [65536, 70000] {
+            assert_eq!(
+                not_a_port(ports.allocate(allocating(None, target(number))).await),
+                lone(number)
+            );
+            assert_eq!(
+                not_a_port(ports.point(pointing(target(number))).await),
+                lone(number)
+            );
+            assert_eq!(
+                not_a_port(hosts.create(hosting(host_target(number))).await),
+                lone(number)
+            );
+            assert_eq!(
+                not_a_port(hosts.point(repointing(host_target(number))).await),
+                lone(number)
+            );
+        }
+        assert_eq!(
+            not_a_port(
+                hosts
+                    .create(host::CreateRequest {
+                        mode: Some(Mode::Pass as i32),
+                        certificate: Some(host::CertificateChoice {
+                            choice: Some(host::certificate_choice::Choice::Issuer(
+                                "nobody".to_owned()
+                            )),
+                        }),
+                        to: Some(HostTarget {
+                            machine: "mch_none".to_owned(),
+                            port: 70000,
+                        }),
+                        ..hosting(None)
+                    })
+                    .await
+            ),
+            lone(70000)
+        );
+        assert_eq!(
+            not_given(ports.allocate(allocating(one(0), target(80))).await),
+            "port.port"
+        );
+        assert_eq!(
+            not_given(ports.allocate(allocating(one(70000), target(0))).await),
+            "to.port"
+        );
+        assert_eq!(
+            not_given(gateways.create(creating(span(0, 70000))).await),
+            "port.ports.from"
+        );
+        assert_eq!(not_given(ports.point(pointing(target(0))).await), "to.port");
+        assert_eq!(
+            not_given(hosts.create(hosting(host_target(0))).await),
+            "to.port"
+        );
+        assert_eq!(
+            not_given(hosts.point(repointing(host_target(0))).await),
+            "to.port"
+        );
+        let after = agreed(&api, &proof).await;
+        assert_eq!(after, before + 1, "nothing refused was proposed");
+
+        ports
+            .allocate(allocating(span(65000, 65535), target(65535)))
+            .await
+            .unwrap();
+        ports.point(pointing(target(65535))).await.unwrap();
+        gateways.create(creating(one(65535))).await.unwrap();
+        hosts
+            .create(host::CreateRequest {
+                hostname: "edge.example.com".to_owned(),
+                ..hosting(host_target(65535))
+            })
+            .await
+            .unwrap();
+        hosts.point(repointing(host_target(1))).await.unwrap();
+    })
+    .await
+    .expect("the test ends in time");
 }

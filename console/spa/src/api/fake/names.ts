@@ -3,6 +3,7 @@ import type { CertificateId, IssuerName, NoIssuer, NotCovered } from "../types/c
 import type { Host, HostId, NoSuchHost, NoSuchZone, Unneeded, Zone, ZoneId } from "../types/names";
 import { read, until, write, type Ctx } from "./answer";
 import { covers, issued, noSuchCertificate, provable, refreshHosts, zoneOf } from "./certificates";
+import { door } from "./ingress";
 import { noSuchMachine } from "./machine";
 import { changed, describe, described, id, later, matches, now, type World } from "./state";
 
@@ -74,6 +75,8 @@ export function hostArea(ctx: Ctx): Api["host"] {
   return {
     create: (request) =>
       write(ctx, (world) => {
+        const refused = door(undefined, request.to);
+        if (refused) return refused;
         if (world.hosts.some((each) => each.hostname === request.hostname)) return { failure: "conflict" as const, reason: "another host has this name in DNS" as const, hostname: request.hostname };
         if (!world.machines.some((each) => each.id === request.to.machine)) return noSuchMachine(request.to.machine);
         const mode = request.mode ?? "http";
@@ -124,6 +127,8 @@ export function hostArea(ctx: Ctx): Api["host"] {
       }),
     point: (request) =>
       write(ctx, (world) => {
+        const refused = door(undefined, request.to);
+        if (refused) return refused;
         const host = world.hosts.find((each) => each.id === request.host);
         if (!host) return noSuchHost(request.host);
         if (!world.machines.some((each) => each.id === request.to.machine)) return noSuchMachine(request.to.machine);
