@@ -1,0 +1,3 @@
+membership-index-alive-only-ss|cluster/src/state/members.rs|a member that is not alive is not found by its membership, so it never drains|s/(\|member: &proto::Member\| Some\(\n        member\.membership\(\)\n    \))/|member: \&proto::Member| Some(member.membership()).filter(|_| member.health() == proto::Health::Alive)/
+zz-build-script-fails|cluster/protocol/build.rs|a build script that fails|s/(const HELD: &\[&str\] = &\[\n)/$1    "no_such_field",\n/
+zz-build-script-fails-unit@state::tests|cluster/protocol/build.rs|a build script that fails|s/(const HELD: &\[&str\] = &\[\n)/$1    "no_such_field",\n/
