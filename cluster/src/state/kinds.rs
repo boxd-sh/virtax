@@ -224,8 +224,10 @@ pub trait Registered: Feeds {
 /// What holds a kind's rows in [`Tables`]. A [`Table`] is one; any other
 /// holding that is made from the rows a whole agreed state lists and gives
 /// them back in the order they are written joins [`held!`]'s list the same
-/// way. A holding copies in O(1) (its parts shared, as a table's are):
-/// [`State::write`] writes a copy and keeps it only once the write is made.
+/// way. [`State::write`] writes a copy of the holding and keeps it only
+/// once the write is made, so the copy is the holding's to make O(1), its
+/// parts shared as a table's are: `Clone` alone does not promise it, and a
+/// holding shows its own figure (a table's is held by a test).
 /// A holding that is not a table has no [`Kind::taken_in`]: what it works
 /// out from the rows as a whole state lists them, it works out in
 /// [`Holding::of`]. The test holding (`Positions`) shows such a holding

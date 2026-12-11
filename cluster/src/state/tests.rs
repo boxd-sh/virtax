@@ -717,6 +717,16 @@ fn only_the_protocol_crate_generates_the_agreed_state() {
         "the build scripts were scanned: {}",
         generations.scanned
     );
+    for (script, _) in COMPILING_NO_CLUSTER_PROTOS {
+        let text = std::fs::read_to_string(workspace.join(script))
+            .unwrap_or_else(|_| panic!("{script} is listed and is no build script"));
+        assert!(
+            ["prost_build", "tonic_build", "tonic_prost_build"]
+                .iter()
+                .any(|name| text.contains(name)),
+            "{script} is listed and configures neither prost nor tonic: take it out of the list"
+        );
+    }
     assert!(
         generations.found.is_empty(),
         "the protocol's package would be generated again, its agreed state with the kinds held as tables in it: {:#?}",
@@ -1584,6 +1594,13 @@ pub(crate) mod allocations {
     }
 }
 
+/// What the state's test-only calls are given, which only this module and
+/// those beneath it can make, so no other module under `state` reaches the
+/// state's parts.
+pub(in crate::state) struct Only(());
+
+const ONLY: Only = Only(());
+
 mod bytes;
 mod derived;
 pub(in crate::state) mod holdings;
@@ -1771,7 +1788,11 @@ fn a_state_made_from_anything_but_a_literal_is_found_however_it_is_spelled() {
 /// State from a rest at all: `From<proto::State>` and `State::from_ordered`
 /// exist only with the crate's `from-rest` feature, which only
 /// dev-dependencies turn on, and `./check`'s plain `cargo build --workspace`
-/// builds every program without it.
+/// builds every program without it ([`the_from_rest_feature_is_turned_on_by_dev_dependencies_alone`]).
+/// Two ways round it stay open to a program: decoding a rest's own bytes
+/// (`State::decode(&rest.encode_to_vec())`, which gives empty tables) and
+/// writing a rest over a state's through its dereference (`*state = rest`),
+/// which goes when the rest is reached by named calls instead.
 #[test]
 fn a_state_is_made_only_from_a_literal_but_where_listed() {
     let listed: &[(&str, &str)] = &[
@@ -1835,5 +1856,43 @@ fn a_state_is_made_only_from_a_literal_but_where_listed() {
     assert!(
         gone.is_empty(),
         "these no longer do: take them out of the list: {gone:#?}"
+    );
+}
+
+/// The cluster crate's `from-rest` feature, which lets a State be made from
+/// a rest, is turned on by dev-dependencies alone: named under any other
+/// table of any manifest it would be unified into every program's plain
+/// build, and the gate would stand open without a word.
+#[test]
+fn the_from_rest_feature_is_turned_on_by_dev_dependencies_alone() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the workspace");
+    let mut named = Vec::new();
+    for manifest in walked(workspace, "Cargo.toml") {
+        let relative = manifest.strip_prefix(workspace).expect("under it");
+        let text = std::fs::read_to_string(&manifest).expect("read");
+        let mut table = String::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                table = line.trim_matches(['[', ']']).to_owned();
+                continue;
+            }
+            if !line.contains("from-rest") || line.starts_with('#') {
+                continue;
+            }
+            let declared = relative == Path::new("cluster/Cargo.toml") && table == "features";
+            let dev = table == "dev-dependencies"
+                || table.starts_with("dev-dependencies.")
+                || table.ends_with(".dev-dependencies");
+            if !declared && !dev {
+                named.push(format!("{}: [{table}] {line}", relative.display()));
+            }
+        }
+    }
+    assert!(
+        named.is_empty(),
+        "from-rest is named outside the cluster crate's features and the dev-dependencies: {named:#?}"
     );
 }

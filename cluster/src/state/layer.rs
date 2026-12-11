@@ -261,9 +261,10 @@ impl State {
     /// answers it wrote takes the holding's place, with what it fed and its
     /// note in what is touched, as [`State::put`] notes a table's: a `write`
     /// that answers `None`, or panics, leaves the state as it was, whatever
-    /// it did to its copy. Nothing checks that `write` wrote at `key`: a
-    /// row written elsewhere would be fed and noted under `key`, so a
-    /// holding's writes give `write` the key they write at.
+    /// it did to its copy. So does one that wrote elsewhere than at `key`:
+    /// a write whose answer is not the row the holding had under `key`, or
+    /// whose copy holds another row there than `row`, panics before the
+    /// state changes, so nothing is fed or noted under a key not written.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "the pool's places are its first holding")
@@ -278,10 +279,10 @@ impl State {
         let derived = self.fed::<K>(held.held(&key), row.as_ref());
         let mut holding = held.clone();
         let (at, before) = write(&mut holding, row.clone())?;
-        #[cfg(debug_assertions)]
         assert!(
-            before.as_ref() == K::holding(&self.tables).held(&key),
-            "a write replaces the row its holding had under its key, which it fed"
+            before.as_ref() == K::holding(&self.tables).held(&key)
+                && holding.held(&key) == row.as_ref(),
+            "a write replaces the row its holding had under its key with the row it was given there"
         );
         *K::holding_mut(&mut self.tables) = holding;
         self.derived = derived;
@@ -378,11 +379,11 @@ impl DerefMut for State {
 /// Reached by the state's own tests alone.
 #[cfg(test)]
 impl State {
-    pub(super) fn test_tables(&self) -> &Tables {
+    pub(super) fn test_tables(&self, _: &super::tests::Only) -> &Tables {
         &self.tables
     }
 
-    pub(super) fn test_derived_mut(&mut self) -> &mut Derived {
+    pub(super) fn test_derived_mut(&mut self, _: &super::tests::Only) -> &mut Derived {
         &mut self.derived
     }
 }

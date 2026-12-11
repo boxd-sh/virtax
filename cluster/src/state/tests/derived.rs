@@ -185,7 +185,7 @@ fn a_write_whose_feeding_panics_leaves_the_state_as_it_was() {
     }
     let _ = state.take_touched();
     let before = state.clone();
-    state.test_derived_mut().directories = Counted::default();
+    state.test_derived_mut(&super::ONLY).directories = Counted::default();
     let emptied = state.derived().clone();
     for write in [
         (|state: &mut State| {

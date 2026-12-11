@@ -111,7 +111,7 @@ fn place(at: u64, on: &str) -> proto::Segment {
 
 /// A row put on at the end, through the state's write.
 fn append(state: &mut State, on: &str) {
-    let at = Numbered::holding(state.test_tables()).len() as u64;
+    let at = Numbered::holding(state.test_tables(&super::ONLY)).len() as u64;
     state.write::<Numbered>(at, Some(place(at, on)), |holding, row| {
         holding.rows.push(row?);
         Some((at, None))
@@ -162,7 +162,7 @@ fn a_list_keyed_by_place_joins_the_state_and_feeds_from_its_own_writes() {
         append(&mut state, on);
         assert_eq!(
             *state.derived(),
-            state.test_tables().derived(),
+            state.test_tables(&super::ONLY).derived(),
             "fed as built again"
         );
     }
@@ -174,7 +174,7 @@ fn a_list_keyed_by_place_joins_the_state_and_feeds_from_its_own_writes() {
     assert_eq!(set(&mut state, 1, "z"), Some(place(1, "y")));
     assert_eq!(
         *state.derived(),
-        state.test_tables().derived(),
+        state.test_tables(&super::ONLY).derived(),
         "fed as built again"
     );
     assert_eq!(
@@ -201,7 +201,7 @@ fn a_list_keyed_by_place_joins_the_state_and_feeds_from_its_own_writes() {
         "a test kind has no field of the state"
     );
     let before = state.clone();
-    state.test_derived_mut().directories = Counted::default();
+    state.test_derived_mut(&super::ONLY).directories = Counted::default();
     let emptied = state.derived().clone();
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         set(&mut state, 0, "v");
@@ -211,7 +211,8 @@ fn a_list_keyed_by_place_joins_the_state_and_feeds_from_its_own_writes() {
         "feeding takes from a value it never added"
     );
     assert!(
-        Numbered::holding(state.test_tables()) == Numbered::holding(before.test_tables()),
+        Numbered::holding(state.test_tables(&super::ONLY))
+            == Numbered::holding(before.test_tables(&super::ONLY)),
         "the rows"
     );
     assert_eq!(*state.derived(), emptied, "what is derived");
@@ -230,7 +231,8 @@ fn a_write_that_says_it_wrote_nothing_or_panics_changes_nothing() {
     let derived = state.derived().clone();
     let unchanged = |state: &mut State, what: &str| {
         assert!(
-            Numbered::holding(state.test_tables()) == Numbered::holding(before.test_tables()),
+            Numbered::holding(state.test_tables(&super::ONLY))
+                == Numbered::holding(before.test_tables(&super::ONLY)),
             "{what}: the rows"
         );
         assert_eq!(*state.derived(), derived, "{what}: what is derived");
@@ -290,5 +292,58 @@ fn the_test_kinds_are_no_part_of_a_state_s_equality_its_differences_or_its_takin
         taken_in.take_touched().kinds().collect::<Vec<_>>(),
         crate::state::Tables::FIELDS,
         "taking a state in marks the kinds of the list whole, no test kind"
+    );
+}
+
+#[test]
+fn a_write_that_wrote_elsewhere_than_at_its_key_changes_nothing_whatever_it_answers() {
+    let mut state = State::from(proto::State::default());
+    append(&mut state, "x");
+    let _ = state.take_touched();
+    let before = state.clone();
+    let derived = state.derived().clone();
+    for answers_what_it_replaced in [true, false] {
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state.write::<Numbered>(5, Some(place(5, "w")), |holding, row| {
+                let replaced = std::mem::replace(&mut holding.rows[0], row?);
+                Some((0, answers_what_it_replaced.then_some(replaced)))
+            });
+        }));
+        assert!(
+            panicked.is_err(),
+            "a write at place 0 for key 5, answering what it replaced: {answers_what_it_replaced}"
+        );
+        assert!(
+            Numbered::holding(state.test_tables(&super::ONLY))
+                == Numbered::holding(before.test_tables(&super::ONLY)),
+            "the rows"
+        );
+        assert_eq!(*state.derived(), derived, "what is derived");
+        assert!(state.take_touched().is_empty(), "nothing touched");
+    }
+}
+
+#[test]
+fn a_write_through_a_table_allocates_a_bounded_number_of_nodes_whatever_its_size() {
+    let mut allocated = Vec::new();
+    for rows in [10u32, 10_000] {
+        let mut state = State::from(proto::State::default());
+        for n in 0..rows {
+            assert!(
+                state
+                    .put::<Clashing>(account(&format!("i{n}"), &format!("d{n}"), 1))
+                    .is_ok()
+            );
+        }
+        let row = account("new", "d-new", 1);
+        allocated.push(super::allocations::counted(|| {
+            state.write::<Clashing>(String::from("new"), Some(row.clone()), |table, row| {
+                table.put(row?).ok()
+            });
+        }));
+    }
+    assert!(
+        allocated[1] <= allocated[0] * 3 && allocated[1] < 300,
+        "allocations at 10 and 10,000 rows: {allocated:?}"
     );
 }
