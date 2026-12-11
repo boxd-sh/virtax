@@ -64,6 +64,7 @@ fn block(name: &str, disk: &str) -> model::Device {
 /// A state shaped like staging's during the walk, `history` times what
 /// history leaves and `pool` times the segments.
 fn generated(history: usize, pool: usize) -> State {
+    let mut regions = Vec::new();
     let members: Vec<proto::Member> = WORKERS
         .iter()
         .map(|name| {
@@ -165,7 +166,7 @@ fn generated(history: usize, pool: usize) -> State {
             .map(|step| format!("mem_{at:012x}{step:08x}"))
             .collect();
         memory_layers.extend(layers.iter().cloned());
-        state.regions.push(proto::MachineRegion {
+        regions.push(proto::MachineRegion {
             machine: id,
             at: 0,
             size: 4 << 30,
@@ -258,6 +259,7 @@ fn generated(history: usize, pool: usize) -> State {
     for image in images {
         let Ok(_) = state.put::<crate::state::Images>(image);
     }
+    state.put_regions(regions);
     state
 }
 

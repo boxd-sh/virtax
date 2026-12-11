@@ -1606,9 +1606,8 @@ async fn a_merge_cut_short_by_a_restart_is_finished_and_leaves_nothing_in_the_po
             .repository()
             .agreed()
             .1
-            .regions
-            .iter()
-            .filter(|region| region.machine == "mch-cut")
+            .table::<virtax_cluster::state::Regions>()
+            .of_machine("mch-cut")
             .flat_map(|region| region.layers.clone())
             .collect()
     };

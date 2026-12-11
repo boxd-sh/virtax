@@ -123,8 +123,11 @@ fn differs(view: &State, want: &State, what: &str) {
     if view.table::<crate::state::Members>() != want.table::<crate::state::Members>() {
         println!("rv: {what}: differs in members");
     }
+    if view.table::<crate::state::Regions>() != want.table::<crate::state::Regions>() {
+        println!("rv: {what}: differs in regions");
+    }
     part!(
-        machines, networks, disks, points, volumes, segments, layers, taken, regions, carried,
+        machines, networks, disks, points, volumes, segments, layers, taken, carried,
         point_on, pools, pool_sizes
     );
     if view.table::<crate::state::ReportedUpTo>() != want.table::<crate::state::ReportedUpTo>() {

@@ -142,9 +142,7 @@ pub fn switch(state: &mut State, switch: proto::Switch) -> Applied {
             .taken
             .retain(|known| known.point != point || known.machine != switch.machine);
     }
-    state
-        .regions
-        .retain(|region| region.machine != switch.machine);
+    super::forget_regions(state, &switch.machine);
     settle_drains(state);
     Ok(answer)
 }

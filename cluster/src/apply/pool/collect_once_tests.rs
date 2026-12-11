@@ -48,12 +48,13 @@ fn collect_at_f18a98c6(held: &mut State, members: &HashSet<String>) {
     crate::apply::images::settle(held);
     crate::apply::images::forget_unmade(held);
     let images = held.table::<crate::state::Images>().clone();
+    let regions = held.table::<crate::state::Regions>().clone();
     let state: &mut proto::State = held;
     let referenced = Referenced::of(Referrers {
         volumes: &state.volumes,
         images: &images,
         taken: &state.taken,
-        regions: &state.regions,
+        regions: &regions,
         points: &state.points,
         carried: &state.carried,
     });
@@ -182,7 +183,7 @@ fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
         volumes: &start.volumes,
         images: start.table::<crate::state::Images>(),
         taken: &start.taken,
-        regions: &start.regions,
+        regions: start.table::<crate::state::Regions>(),
         points: &start.points,
         carried: &start.carried,
     });

@@ -6,7 +6,9 @@ use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
 use super::State;
 use super::derived::Derived;
-use super::hosts_secrets_regions::{Certificates, Credentials, Hosts, Keys, Stores, Zones};
+use super::hosts_secrets_regions::{
+    Certificates, Credentials, Hosts, Keys, Regions, Stores, Zones,
+};
 use super::images::{Images, Makings, ReportedUpTo};
 use super::members::Members;
 use super::table::{Field, Kind, NoIndexes, Table, Untaken, untallied};
@@ -195,6 +197,7 @@ held!(
     stores: Table<Stores>,
     keys: Table<Keys>,
     accounts: Table<Accounts>,
+    regions: Table<Regions>,
     making: Table<Makings>,
     images: Table<Images>,
     reported: Table<ReportedUpTo>,
