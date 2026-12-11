@@ -347,7 +347,7 @@ impl Firsts {
 
     /// Makes the place at `at` of `on` look listed nowhere: for the tests
     /// that hold [`Listed::first`] to its check of an empty answer.
-    #[cfg(test)]
+    #[cfg(all(test, debug_assertions))]
     pub(crate) fn forget(&mut self, on: &str, at: u64) {
         if let Some((chunk, within)) = slot(at)
             && let Some(slots) = self
