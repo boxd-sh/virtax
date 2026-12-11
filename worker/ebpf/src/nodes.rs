@@ -11,6 +11,7 @@ const AF_INET: u8 = 2;
 const NAMES: [u8; 2] = 53u16.to_be_bytes();
 const ACK: u8 = 0x10;
 const SYN: u8 = 0x02;
+const RST: u8 = 0x04;
 
 /// What a packet a machine sends to a node may be.
 pub enum Claim {
@@ -18,27 +19,45 @@ pub enum Claim {
     /// that acknowledges nothing, as the one asking for a connection does,
     /// and a later fragment, whose ports and flags cannot be read.
     Opens,
-    /// It may answer what the node opened: a TCP segment that acknowledges,
-    /// or a UDP datagram. It passes only for a flow the node opened.
+    /// It may answer what the node opened: a TCP segment that acknowledges
+    /// or resets, or a UDP datagram. It passes only for a flow the node
+    /// opened.
     MayAnswer,
 }
 
 pub fn claim(packet: &Packet) -> Claim {
     match packet.ip.protocol {
-        protocol::TCP if packet.tcp_flags() & ACK != 0 => Claim::MayAnswer,
+        protocol::TCP if packet.tcp_flags() & (ACK | RST) != 0 => Claim::MayAnswer,
         protocol::UDP if packet.ports().is_some() => Claim::MayAnswer,
         _ => Claim::Opens,
     }
 }
 
-/// Whether `packet`, sent by this host to a machine, opens a flow: a TCP
-/// segment that asks for a connection, or a UDP datagram.
-pub fn host_opens(packet: &Packet) -> bool {
-    match packet.ip.protocol {
+/// Whether `packet`, sent by this host to a machine, opens a flow whose
+/// answers only a record lets through: a TCP segment that asks for a
+/// connection, or a UDP datagram, from an address a machine opens nothing
+/// to. What comes from the gateway's names, a host service or the outside
+/// is answered by the machine through rules of its own, and recorded never.
+pub fn host_opens(packet: &Packet, config: &Config) -> bool {
+    let opens = match packet.ip.protocol {
         protocol::TCP => packet.tcp_flags() & (SYN | ACK) == SYN,
         protocol::UDP => true,
         _ => false,
+    };
+    opens && answered_only_by_a_record(packet, config)
+}
+
+fn answered_only_by_a_record(packet: &Packet, config: &Config) -> bool {
+    let source = packet.ip.source;
+    if same(&source, &config.gateway) {
+        return !packet
+            .ports()
+            .is_some_and(|ports| same(&ports.source, &NAMES));
     }
+    !maps::is_service(source)
+        && (maps::node_kind(source) != 0
+            || never_outside(source)
+            || maps::in_a_wide_range_here(source))
 }
 
 /// Whether `packet`, from a machine, answers a flow this node opened to it.

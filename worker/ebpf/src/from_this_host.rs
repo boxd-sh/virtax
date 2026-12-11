@@ -23,13 +23,13 @@ fn decide(ctx: &TcContext, config: &Config) -> Decision {
         return Decision::Drop(Reason::Short);
     };
     let destination = packet.ip.destination;
-    if nodes::host_opens(&packet)
+    let Some(net) = maps::net(destination) else {
+        return Decision::Drop(Reason::NoRoute);
+    };
+    if nodes::host_opens(&packet, config)
         && let Some(flow) = packet.flow(End::Destination)
     {
         maps::node_opened(&flow);
     }
-    match maps::net(destination) {
-        Some(net) => deliver::to_net(frame, config, &net, destination, wrapped::NORMAL),
-        None => Decision::Drop(Reason::NoRoute),
-    }
+    deliver::to_net(frame, config, &net, destination, wrapped::NORMAL)
 }

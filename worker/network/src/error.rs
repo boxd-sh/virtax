@@ -77,6 +77,13 @@ pub enum Error {
         #[source]
         source: aya::maps::MapError,
     },
+    #[error("{what} cannot be kept from the machines in {name}, so a machine could reach it")]
+    NotKept {
+        name: &'static str,
+        what: String,
+        #[source]
+        source: aya::maps::MapError,
+    },
     #[error("the link at {path}")]
     Link {
         path: PathBuf,

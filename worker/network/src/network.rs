@@ -28,7 +28,7 @@ use crate::{
 pub const TUNNEL: &str = "virtax-net-tun";
 pub const DEVICE: &str = "virtax-net0";
 
-const MAPS: [&str; 21] = [
+const MAPS: [&str; 23] = [
     names::NETS,
     names::TAPS,
     names::HOSTS,
@@ -37,6 +37,8 @@ const MAPS: [&str; 21] = [
     names::NODES,
     names::BY_NODES,
     names::BY_NODES_MADE,
+    names::WIDE,
+    names::WIDE_HELD,
     names::FLOWS,
     names::PUBLIC,
     names::ENTERED,
@@ -208,12 +210,10 @@ impl Network {
         let ebpf = load(&settings.pins, crate::programs(), &Program::WORKER)?;
         let changes = AddressChanges::subscribe()?;
         let here = netlink.every_address()?;
-        let nodes = Arc::new(Mutex::new(Nodes::open(
-            &settings.pins.join(names::NODES),
-            &here,
-        )?));
+        let nodes = Arc::new(Mutex::new(Nodes::open(&settings.pins, &here)?));
         info!(
-            addresses = here.len(),
+            addresses = here.addresses.len(),
+            ranges = here.ranges.len(),
             "the host's own addresses are kept from the machines before any program is attached"
         );
         let watch = Watch::start(Arc::clone(&nodes), changes);

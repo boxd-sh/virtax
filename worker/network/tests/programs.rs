@@ -2214,3 +2214,127 @@ fn what_may_answer_asks_the_map_and_never_the_hosts_routes() {
         );
     }
 }
+
+const RST: u8 = 0x04;
+
+fn entries_made(kernel: &mut Kernel) -> u64 {
+    kernel
+        .array::<u64>(names::BY_NODES_MADE)
+        .get(&0, 0)
+        .expect("made")
+}
+
+fn with_ports(mut packet: Vec<u8>, source: u16, destination: u16) -> Vec<u8> {
+    packet[34..36].copy_from_slice(&source.to_be_bytes());
+    packet[36..38].copy_from_slice(&destination.to_be_bytes());
+    packet
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn nothing_a_machine_sends_or_is_answered_writes_an_entry_and_an_idle_flow_stays() {
+    let mut kernel = Kernel::new();
+    delivered_to_tap(&kernel.sent_by_this_host(&from_this_host(
+        THIS_HOST,
+        SENDER,
+        protocol::TCP,
+        SYN,
+    )));
+    let made = entries_made(&mut kernel);
+    let question = |to: Address| from_machine(SENDER, to, protocol::UDP, &udp(0, 0, &[0; 8]));
+    let answer = |from: Address, machine: Address| {
+        frame(
+            hardware(machine),
+            hardware(GATEWAY),
+            ETHERNET_IPV4,
+            &ipv4(from, machine, protocol::UDP, &udp(0, 0, &[0; 8])),
+        )
+    };
+    let asked = [
+        (GATEWAY, None),
+        (SERVICE, Some(7000_u16)),
+        (OUTSIDE, Some(9000)),
+    ];
+    for exchange in 0..1_100_000_u32 {
+        let (to, first) = asked[usize::try_from(exchange % 3).expect("an index")];
+        let machine = if exchange % 2 == 0 { SENDER } else { NEIGHBOUR };
+        let machine_port = u16::try_from(1 + exchange / 6 % 60_000).expect("a port");
+        let asked_port = first.map_or(53, |first| first + machine_port % 64);
+        if machine == SENDER {
+            into_the_host(&kernel.sent_by_the_machine(&with_ports(
+                question(to),
+                machine_port,
+                asked_port,
+            )));
+        }
+        delivered_to_tap(&kernel.sent_by_this_host(&with_ports(
+            answer(to, machine),
+            asked_port,
+            machine_port,
+        )));
+    }
+    assert_eq!(entries_made(&mut kernel), made);
+    assert_eq!(
+        kernel.hash::<FlowKey, u64>(names::BY_NODES).keys().count(),
+        1
+    );
+    into_the_host(&kernel.sent_by_the_machine(&back_to(
+        SENDER,
+        THIS_HOST,
+        protocol::TCP,
+        ACK,
+        b"",
+    )));
+    delivered_to_tap(&kernel.sent_by_this_host(&from_this_host(
+        GATEWAY,
+        SENDER,
+        protocol::TCP,
+        SYN,
+    )));
+    assert_eq!(entries_made(&mut kernel), made + 1);
+    into_the_host(&kernel.sent_by_the_machine(&back_to(SENDER, GATEWAY, protocol::TCP, ACK, b"")));
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn a_bare_reset_answers_a_recorded_flow_and_nothing_else() {
+    let mut kernel = Kernel::new();
+    dropped(
+        &kernel.sent_by_the_machine(&back_to(SENDER, THIS_HOST, protocol::TCP, RST, b"")),
+        reason::NODE,
+    );
+    dropped(
+        &kernel.sent_by_another_host(
+            &wrapped_back_to(REMOTE, THIS_HOST, protocol::TCP, RST),
+            OTHER_WORKER,
+            wrapped::NORMAL,
+        ),
+        reason::NODE,
+    );
+    delivered_to_tap(&kernel.sent_by_this_host(&from_this_host(
+        THIS_HOST,
+        SENDER,
+        protocol::TCP,
+        SYN,
+    )));
+    wrapped_to(
+        &kernel.sent_by_this_host(&from_this_host(THIS_HOST, REMOTE, protocol::TCP, SYN)),
+        OTHER_WORKER,
+        wrapped::NORMAL,
+    );
+    into_the_host(&kernel.sent_by_the_machine(&back_to(
+        SENDER,
+        THIS_HOST,
+        protocol::TCP,
+        RST,
+        b"",
+    )));
+    into_the_host(&kernel.sent_by_another_host(
+        &wrapped_back_to(REMOTE, THIS_HOST, protocol::TCP, RST),
+        OTHER_WORKER,
+        wrapped::NORMAL,
+    ));
+    let mut unopened = back_to(SENDER, THIS_HOST, protocol::TCP, RST, b"");
+    unopened[36..38].copy_from_slice(&(NODE_PORT + 1).to_be_bytes());
+    dropped(&kernel.sent_by_the_machine(&unopened), reason::NODE);
+}

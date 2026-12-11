@@ -126,7 +126,9 @@ fn route(
     }
     let kind = maps::node_kind(destination);
     let claim = nodes::claim(packet);
-    let here = kind & node::HERE != 0 || nodes::never_outside(destination);
+    let here = kind & node::HERE != 0
+        || nodes::never_outside(destination)
+        || maps::in_a_wide_range_here(destination);
     if here || kind != 0 {
         return match claim {
             Claim::Opens => Decision::Drop(Reason::Node),
