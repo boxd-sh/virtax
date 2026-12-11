@@ -108,7 +108,7 @@ impl Machines {
             machine: id.into().into(),
         };
         let placed = self.client.services.machine.clone().get(request).await?;
-        Ok(Machine::from_wire(placed.into_inner()))
+        Machine::from_wire(placed.into_inner())
     }
 
     /// Every machine, or fewer when the list is narrowed.
@@ -261,7 +261,7 @@ impl MachineHandle {
             device: Some(device.into().wire()),
         };
         let placed = self.client.services.machine.clone().plug(request).await?;
-        Ok(Machine::from_wire(placed.into_inner()))
+        Machine::from_wire(placed.into_inner())
     }
 
     /// Takes the block or the net of this name away; a running machine sees it go. The disk stays.
@@ -276,7 +276,7 @@ impl MachineHandle {
             name: name.to_owned(),
         };
         let placed = self.client.services.machine.clone().unplug(request).await?;
-        Ok(Machine::from_wire(placed.into_inner()))
+        Machine::from_wire(placed.into_inner())
     }
 
     /// What the machine may send to the outside through the net of this name from now on.
@@ -291,7 +291,7 @@ impl MachineHandle {
             egress: Some(egress.wire()),
         };
         let placed = self.client.services.machine.clone().egress(request).await?;
-        Ok(Machine::from_wire(placed.into_inner()))
+        Machine::from_wire(placed.into_inner())
     }
 
     /// The names the net is found by on its network from now on, in place of the ones it had.
@@ -310,7 +310,7 @@ impl MachineHandle {
             names: names.into_iter().map(Into::into).collect(),
         };
         let placed = self.client.services.machine.clone().names(request).await?;
-        Ok(Machine::from_wire(placed.into_inner()))
+        Machine::from_wire(placed.into_inner())
     }
 
     /// What an oci machine's command is given from now on, in place of what it had.
@@ -330,7 +330,7 @@ impl MachineHandle {
             .clone()
             .environment(request)
             .await?;
-        Ok(Machine::from_wire(placed.into_inner()))
+        Machine::from_wire(placed.into_inner())
     }
 
     /// The guest services an oci machine uses from now on, in place of the ones it had.
@@ -353,7 +353,7 @@ impl MachineHandle {
             .clone()
             .services(request)
             .await?;
-        Ok(Machine::from_wire(placed.into_inner()))
+        Machine::from_wire(placed.into_inner())
     }
 
     /// The machine as it is now, then again each time something of it has changed, until it is removed.
@@ -576,7 +576,11 @@ sends!(ListMachines => Vec<Machine>, |this| {
     let mut request = this.request;
     request.matching = this.matching.wire();
     let list = this.client.services.machine.clone().list(request).await?;
-    Ok(list.into_inner().machines.into_iter().map(Machine::from_wire).collect())
+    list.into_inner()
+        .machines
+        .into_iter()
+        .map(Machine::from_wire)
+        .collect()
 });
 
 #[derive(Clone, Debug)]
@@ -823,7 +827,7 @@ macro_rules! created {
         sends!($builder => Machine, |this| {
             let (client, request) = this.into_request()?;
             let placed = client.services.machine.clone().create(request).await?;
-            Ok(Machine::from_wire(placed.into_inner()))
+            Machine::from_wire(placed.into_inner())
         });
     };
 }
@@ -852,7 +856,7 @@ sends!(UpdateMachine => Machine, |this| {
         described: this.described.wire(),
     };
     let placed = this.client.services.machine.clone().update(request).await?;
-    Ok(Machine::from_wire(placed.into_inner()))
+    Machine::from_wire(placed.into_inner())
 });
 
 #[derive(Clone, Copy, Debug)]
@@ -1048,7 +1052,7 @@ sends!(Capture => Point, |this| {
         described: this.described.wire(),
     };
     let point = this.client.services.machine.clone().capture(request).await?;
-    Ok(Point::from_wire(point.into_inner()))
+    Point::from_wire(point.into_inner())
 });
 
 /// Moves a machine to another worker: [`MachineHandle::move_`]. `.await` it for the answer, or
@@ -1113,7 +1117,7 @@ impl Move {
 sends!(Move => Machine, |this| {
     let request = this.request()?;
     let placed = this.client.services.machine.clone().r#move(request).await?;
-    Ok(Machine::from_wire(placed.into_inner()))
+    Machine::from_wire(placed.into_inner())
 });
 
 /// Brings back a machine moved to a worker which has not run it: [`MachineHandle::back`].
@@ -1139,7 +1143,7 @@ sends!(Back => Machine, |this| {
         silent: this.silent.then_some(true),
     };
     let placed = this.client.services.machine.clone().back(request).await?;
-    Ok(Machine::from_wire(placed.into_inner()))
+    Machine::from_wire(placed.into_inner())
 });
 
 /// Changes a running machine's processors and memory to the totals given: [`MachineHandle::resize`].
@@ -1173,7 +1177,7 @@ sends!(Resize => Machine, |this| {
         memory: this.memory.map(|memory| memory.sent("memory")).transpose()?,
     };
     let placed = this.client.services.machine.clone().resize(request).await?;
-    Ok(Machine::from_wire(placed.into_inner()))
+    Machine::from_wire(placed.into_inner())
 });
 
 /// Gives a machine a disk under the next free name: [`MachineHandle::add_block`].

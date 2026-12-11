@@ -212,7 +212,7 @@ words! {
         Tag => "tag",
         /// A net's egress rules: there are too many.
         Rules => "rules",
-        /// Where a public port is reached from.
+        /// The blocks of addresses a public port, an SSH gateway or a host lets in.
         From => "from",
         /// The names a net is found by.
         Names => "names",
@@ -1292,8 +1292,9 @@ pub enum Transport {
         /// What went wrong underneath.
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-    /// No control node answered, or the connection broke before the answer came. Whether a change was made is not
-    /// known: read the thing before asking for it again.
+    /// No control node answered, the connection broke before the answer came, or the answer held what the API
+    /// never sends, such as a port past 65535. Whether a change was made is not known: read the thing before asking
+    /// for it again.
     Broken {
         /// What went wrong underneath.
         source: Box<dyn std::error::Error + Send + Sync>,
@@ -1354,22 +1355,18 @@ fn secret(secret: Option<model::SecretRef>) -> SecretRef {
     SecretRef::new(secret.store, secret.name)
 }
 
-fn port(value: u32) -> u16 {
-    u16::try_from(value).unwrap_or(u16::MAX)
-}
-
-fn limited(value: i32) -> Limited {
-    match model::over_limit::What::try_from(value) {
-        Ok(model::over_limit::What::Name) | Err(_) => Limited::Name,
-        Ok(model::over_limit::What::Labels) => Limited::Labels,
-        Ok(model::over_limit::What::Key) => Limited::Key,
-        Ok(model::over_limit::What::Value) => Limited::Value,
-        Ok(model::over_limit::What::Tags) => Limited::Tags,
-        Ok(model::over_limit::What::Tag) => Limited::Tag,
-        Ok(model::over_limit::What::Rules) => Limited::Rules,
-        Ok(model::over_limit::What::From) => Limited::From,
-        Ok(model::over_limit::What::Names) => Limited::Names,
-    }
+fn limited(value: i32) -> Option<Limited> {
+    Some(match model::over_limit::What::try_from(value).ok()? {
+        model::over_limit::What::Name => Limited::Name,
+        model::over_limit::What::Labels => Limited::Labels,
+        model::over_limit::What::Key => Limited::Key,
+        model::over_limit::What::Value => Limited::Value,
+        model::over_limit::What::Tags => Limited::Tags,
+        model::over_limit::What::Tag => Limited::Tag,
+        model::over_limit::What::Rules => Limited::Rules,
+        model::over_limit::What::From => Limited::From,
+        model::over_limit::What::Names => Limited::Names,
+    })
 }
 
 fn known(name: &str, bytes: &[u8]) -> Option<Error> {
@@ -1397,7 +1394,7 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
         "virtax.machine.OverLimit" => {
             let it: model::OverLimit = decoded(bytes)?;
             Error::Invalid(Invalid::OverLimit {
-                what: limited(it.what),
+                what: limited(it.what)?,
             })
         }
         "virtax.machine.RuleNotRead" => {
@@ -1695,7 +1692,7 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
             let it: cluster::PortNotGiven = decoded(bytes)?;
             Error::Invalid(Invalid::PortNotGiven {
                 range: it.range.into(),
-                port: port(it.port),
+                port: u16::try_from(it.port).ok()?,
             })
         }
         "virtax.control.port.NotAPort" => {
@@ -1800,7 +1797,7 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
         "virtax.cluster.PortTaken" => {
             let it: cluster::PortTaken = decoded(bytes)?;
             Error::Conflict(Conflict::PortTaken {
-                port: port(it.port),
+                port: u16::try_from(it.port).ok()?,
                 address: it.address,
             })
         }

@@ -77,8 +77,8 @@ pub struct Range {
 }
 
 impl Range {
-    fn from_wire(range: cluster::Range) -> Self {
-        Self {
+    fn from_wire(range: cluster::Range) -> Result<Self, Error> {
+        Ok(Self {
             used_for: match range.r#use() {
                 cluster::RangeUse::Ports => RangeUse::Ports,
                 cluster::RangeUse::Hosts => RangeUse::Hosts,
@@ -96,14 +96,15 @@ impl Range {
             only: range
                 .only
                 .into_iter()
-                .map(|span| Ports::Span(port(span.from), port(span.to)))
-                .collect(),
-        }
+                .map(|span| {
+                    Ok(Ports::Span(
+                        wire::port("only.from", span.from)?,
+                        wire::port("only.to", span.to)?,
+                    ))
+                })
+                .collect::<Result<_, Error>>()?,
+        })
     }
-}
-
-fn port(value: u32) -> u16 {
-    u16::try_from(value).unwrap_or(u16::MAX)
 }
 
 /// A port of one of a machine's nets: where a public port sends what arrives at it.
@@ -167,24 +168,29 @@ pub struct PublicPort {
 }
 
 impl PublicPort {
-    fn from_wire(given: cluster::PublicPort) -> Self {
-        Self {
+    fn from_wire(given: cluster::PublicPort) -> Result<Self, Error> {
+        Ok(Self {
             protocol: PortProtocol::from_wire(given.protocol()),
             id: given.id.into(),
             range: given.range.into(),
             address: given.address,
-            port: port(given.port),
-            to: given.to.map(|to| Target {
-                machine: to.machine.into(),
-                net: to.net,
-                port: port(to.port),
-            }),
+            port: wire::port("port", given.port)?,
+            to: given
+                .to
+                .map(|to| {
+                    Ok::<_, Error>(Target {
+                        machine: to.machine.into(),
+                        net: to.net,
+                        port: wire::port("to.port", to.port)?,
+                    })
+                })
+                .transpose()?,
             from: given.from,
             name: given.name,
             labels: wire::labels(given.labels),
             tags: given.tags,
             made: wire::time(given.made.as_ref()),
-        }
+        })
     }
 }
 
@@ -238,7 +244,7 @@ impl Ranges {
             range: name.into().into(),
         };
         let range = self.client.services.range.clone().get(request).await?;
-        Ok(Range::from_wire(range.into_inner()))
+        Range::from_wire(range.into_inner())
     }
 
     /// Every range.
@@ -254,12 +260,11 @@ impl Ranges {
             .clone()
             .list(ranges_api::ListRequest {})
             .await?;
-        Ok(list
-            .into_inner()
+        list.into_inner()
             .ranges
             .into_iter()
             .map(Range::from_wire)
-            .collect())
+            .collect()
     }
 }
 
@@ -294,7 +299,7 @@ impl PublicPorts {
             port: id.into().into(),
         };
         let given = self.client.services.port.clone().get(request).await?;
-        Ok(PublicPort::from_wire(given.into_inner()))
+        PublicPort::from_wire(given.into_inner())
     }
 
     /// Every public port, or fewer when the list is narrowed.
@@ -350,7 +355,7 @@ impl PortHandle {
             to: to.map(Target::wire),
         };
         let given = self.client.services.port.clone().point(request).await?;
-        Ok(PublicPort::from_wire(given.into_inner()))
+        PublicPort::from_wire(given.into_inner())
     }
 
     /// Lets only these address blocks reach it from now on; everyone when there are none.
@@ -367,7 +372,7 @@ impl PortHandle {
             from: blocks(from),
         };
         let given = self.client.services.port.clone().allow(request).await?;
-        Ok(PublicPort::from_wire(given.into_inner()))
+        PublicPort::from_wire(given.into_inner())
     }
 
     /// Gives the port back: nothing arrives at it any more.
@@ -435,7 +440,7 @@ sends!(Allocate => PublicPort, |this| {
     let mut request = this.request;
     request.described = this.described.wire();
     let given = this.client.services.port.clone().allocate(request).await?;
-    Ok(PublicPort::from_wire(given.into_inner()))
+    PublicPort::from_wire(given.into_inner())
 });
 
 /// Changes a public port's name, labels or tags: [`PortHandle::update`].
@@ -457,7 +462,7 @@ sends!(UpdatePort => PublicPort, |this| {
         described: this.described.wire(),
     };
     let given = this.client.services.port.clone().update(request).await?;
-    Ok(PublicPort::from_wire(given.into_inner()))
+    PublicPort::from_wire(given.into_inner())
 });
 
 /// Lists public ports: narrow it with its methods, then `.await` it.
@@ -489,5 +494,9 @@ sends!(ListPorts => Vec<PublicPort>, |this| {
     let mut request = this.request;
     request.matching = this.matching.wire();
     let list = this.client.services.port.clone().list(request).await?;
-    Ok(list.into_inner().ports.into_iter().map(PublicPort::from_wire).collect())
+    list.into_inner()
+        .ports
+        .into_iter()
+        .map(PublicPort::from_wire)
+        .collect()
 });

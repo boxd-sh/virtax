@@ -386,6 +386,22 @@ fn table() -> Vec<Sent> {
         },
         Sent {
             code: Code::InvalidArgument,
+            sentence: "the range never gives out this port",
+            name: "virtax.cluster.PortNotGiven",
+            detail: c::PortNotGiven {
+                range: "public".into(),
+                port: 70000,
+            }
+            .encode_to_vec(),
+            shown: &[],
+            class: Class::Invalid,
+            is: |e| {
+                matches!(e, Error::Invalid(Invalid::Other { name, reason })
+                    if name == "virtax.cluster.PortNotGiven" && reason == "the range never gives out this port")
+            },
+        },
+        Sent {
+            code: Code::InvalidArgument,
             sentence: "this is not a public key in OpenSSH's form",
             name: "virtax.cluster.NotAKey",
             detail: c::NotAKey {}.encode_to_vec(),
@@ -660,6 +676,22 @@ fn table() -> Vec<Sent> {
             shown: &["port 443", "address 198.51.100.7"],
             class: Class::Conflict,
             is: |e| matches!(e, Error::Conflict(Conflict::PortTaken { port: 443, .. })),
+        },
+        Sent {
+            code: Code::FailedPrecondition,
+            sentence: "the port is taken",
+            name: "virtax.cluster.PortTaken",
+            detail: c::PortTaken {
+                port: 65536,
+                address: None,
+            }
+            .encode_to_vec(),
+            shown: &[],
+            class: Class::Conflict,
+            is: |e| {
+                matches!(e, Error::Conflict(Conflict::Other { name, reason })
+                    if name == "virtax.cluster.PortTaken" && reason == "the port is taken")
+            },
         },
         Sent {
             code: Code::FailedPrecondition,

@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime};
 
 use virtax_machine::proto as model;
 
-use crate::error::{Error, Given, Invalid};
+use crate::error::{Error, Given, Invalid, Transport};
 
 /// How a number a caller gave goes on the wire.
 #[derive(Clone, Copy, Debug)]
@@ -37,11 +37,47 @@ pub(crate) fn as_given<T: TryFrom<u128>>(field: &str, carried: Carried) -> Resul
     T::try_from(count).map_err(|_| refused())
 }
 
+/// A port the cluster answered: whole, or the call fails, since an answer past 65535 holds no port.
+pub(crate) fn port(field: &'static str, value: u32) -> Result<u16, Error> {
+    u16::try_from(value).map_err(|_| {
+        Error::Transport(Transport::Broken {
+            source: Box::new(NotAPort { field, value }),
+        })
+    })
+}
+
+#[derive(Debug)]
+struct NotAPort {
+    field: &'static str,
+    value: u32,
+}
+
+impl std::fmt::Display for NotAPort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the answer holds {} as {}, which is no port",
+            self.value, self.field
+        )
+    }
+}
+
+impl std::error::Error for NotAPort {}
+
+/// A time the cluster answered, before 1970 as after it: whole seconds from the epoch, then the nanoseconds within
+/// that second, which a timestamp keeps from 0 to 999 999 999.
 pub(crate) fn time(at: Option<&prost_types::Timestamp>) -> Option<SystemTime> {
     let at = at?;
-    let seconds = u64::try_from(at.seconds).ok()?;
-    let nanos = u32::try_from(at.nanos).ok()?;
-    SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, nanos))
+    let nanos = u32::try_from(at.nanos)
+        .ok()
+        .filter(|nanos| *nanos < 1_000_000_000)?;
+    let second = match u64::try_from(at.seconds) {
+        Ok(after) => SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(after))?,
+        Err(_) => {
+            SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(at.seconds.unsigned_abs()))?
+        }
+    };
+    second.checked_add(Duration::from_nanos(u64::from(nanos)))
 }
 
 pub(crate) fn labels(labels: HashMap<String, String>) -> BTreeMap<String, String> {

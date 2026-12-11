@@ -1,5 +1,6 @@
-import type { CertificateId, CredentialId, DiskId, HostId, MachineId, NetworkId, NodeName, PointId, PortId, StoreId, ZoneId } from "./common.js";
+import type { CertificateId, CredentialId, DiskId, GatewayId, HostId, MachineId, NetworkId, NodeName, PointId, PortId, StoreId, ZoneId } from "./common.js";
 import type { Phase } from "./machine.js";
+import type { SecretRef } from "./secret.js";
 
 export type FailureClass = "invalid" | "missing" | "conflict" | "exhausted" | "forbidden" | "unavailable";
 
@@ -29,7 +30,7 @@ export type Failure = { readonly message: string } & (
   | { class: "conflict"; code: "disk-not-let-go"; disk: DiskId; worker: NodeName }
   | { class: "conflict"; code: "not-ready"; disk?: DiskId; point?: PointId }
   | { class: "conflict"; code: "point-failed"; point: PointId; why: string }
-  | { class: "conflict"; code: "wrong-phase"; phase: Phase }
+  | { class: "conflict"; code: "wrong-phase"; phase: Phase; toward?: Phase }
   | { class: "conflict"; code: "devices-do-not-line-up"; device: string }
   | { class: "conflict"; code: "node-not-drained"; node: NodeName }
   | { class: "conflict"; code: "not-arriving"; machine: MachineId }
@@ -54,15 +55,17 @@ export type Failure = { readonly message: string } & (
   | { class: "invalid"; code: "port-not-given"; range: string; port: number }
   | { class: "invalid"; code: "not-a-port"; port?: number; ports?: { from: number; to: number } }
   | { class: "invalid"; code: "not-a-key" }
+  | { class: "invalid"; code: "over-limit"; what: "name" | "labels" | "key" | "value" | "tags" | "tag" | "rules" | "from" | "names" }
+  | { class: "missing"; code: "no-such-gateway"; gateway: GatewayId }
   | { class: "unavailable"; code: "rules-not-agreed"; needs: number; agreed: number; waitsFor: NodeName[] }
   | { class: "invalid"; code: "not-in-zone"; name: string; zone: ZoneId }
   | { class: "invalid"; code: "no-issuer" }
   | { class: "invalid"; code: "not-covered"; certificate: CertificateId; hostname: string }
   | { class: "invalid"; code: "cannot-prove-wildcard"; hostname: string }
   | { class: "invalid"; code: "outside-zones"; hostname: string }
-  | { class: "invalid"; code: "not-a-certificate" }
+  | { class: "invalid"; code: "not-a-certificate"; certificate: SecretRef; key: SecretRef }
   | { class: "invalid"; code: "not-issued"; certificate: CertificateId }
-  | { class: "invalid"; code: "unneeded-certificate" }
+  | { class: "invalid"; code: "unneeded-certificate"; host?: HostId }
   | { class: "invalid"; code: "over-most"; most: { cpus: number; memory: number } }
   | { class: "invalid"; code: "other-registry"; credential: CredentialId; registry: string; image: string }
   | { class: "invalid"; code: "not-a-span"; heldStillAtMost: number }

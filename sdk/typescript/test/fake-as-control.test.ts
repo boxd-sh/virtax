@@ -156,16 +156,25 @@ const notReachable: Record<string, string[]> = {
   "Host.Create": ["certificate.choice"],
 };
 
-const requests: Record<string, string> = {
-  "Port.Allocate": "port::AllocateRequest",
-  "Port.Point": "port::PointRequest",
-  "Gateway.Create": "gateway::CreateRequest",
-  "Gateway.List": "gateway::ListRequest",
-  "Gateway.Authorize": "gateway::AuthorizeRequest",
-  "Host.Create": "host::CreateRequest",
-  "Host.Point": "host::PointRequest",
-  "Zone.Set": "zone::SetRequest",
-};
+const givenSource = readFileSync(join(import.meta.dir, "../../../control/bin/src/given.rs"), "utf8");
+const operationOf = (module: string, request: string) => `${module.split("_").map((part) => part[0]!.toUpperCase() + part.slice(1)).join("")}.${request}`;
+
+/** Every request given.rs checks, by the operation that takes it: an impl of its own, or one of the ids! or fs_paths! lines. */
+const requests: Record<string, { impl: string } | { fields: string[] }> = Object.fromEntries([
+  ...[...givenSource.matchAll(/impl Given for (\w+)::(\w+)Request \{/g)].map((found) => [operationOf(found[1]!, found[2]!), { impl: `impl Given for ${found[1]}::${found[2]}Request {` }]),
+  ...[...givenSource.slice(givenSource.indexOf("ids! {")).split("\n}")[0]!.matchAll(/(\w+)::(\w+)Request => ([\w.]+);/g)].map((found) => [operationOf(found[1]!, found[2]!), { fields: [found[3]!] }]),
+  ...[...givenSource.slice(givenSource.indexOf("fs_paths!(")).split(");")[0]!.matchAll(/(\w+)::(\w+)Request/g)].map((found) => [operationOf(found[1]!, found[2]!), { fields: ["machine", "path", "user"] }]),
+]);
+
+/** What the fake serves and does not yet check field by field as control does: each is named here, so that a request given.rs starts to check is never left unseen. */
+const notModelled = new Set([
+  "Machine.Create", "Machine.List", "Machine.Move", "Machine.Resize", "Machine.Plug", "Machine.Unplug", "Machine.Names", "Machine.Egress",
+  "Inside.Environment", "Inside.Services", "Fs.Rename", "Host.List", "Host.Certify", "Port.List", "Zone.Unset",
+  "Certificate.Given", "Certificate.Issue", "Certificate.List", "Network.Create", "Point.List", "Disk.Create", "Disk.FromImage", "Disk.Grow",
+  "Secret.CreateStore", "Secret.Set", "Secret.SetAll", "Secret.Remove", "Secret.Get", "Cluster.Join", "Cluster.Events",
+]);
+
+const served = new Set([...readFileSync(join(import.meta.dir, "../src/testing/control.ts"), "utf8").matchAll(/^    "([A-Z]\w+\.[A-Z]\w+)": /gm)].map((found) => found[1]!));
 
 const leaves: Record<string, string> = { filled: "", some_filled: "", more_than_nothing: "", bytes_filled: "", given: "", not_given: "", each_filled: "[]" };
 const plumbing = new Set(["of", "Ok", "Some", "Err"]);
@@ -219,13 +228,19 @@ function namedByControl(): Record<string, string[]> {
     }
     return fields;
   };
-  return Object.fromEntries(Object.entries(requests).map(([method, request]) => [method, fieldsOf(block(`impl Given for ${request} {`), "", request)]));
+  return Object.fromEntries(
+    Object.entries(requests)
+      .filter(([method]) => givenOrder[method] !== undefined)
+      .map(([method, request]) => [method, "fields" in request ? request.fields : fieldsOf(block(request.impl), "", request.impl)]),
+  );
 }
 
-test("the fake's table of what each request must give is given.rs's, in given.rs's order", () => {
+test("the fake's table of what each request must give is given.rs's, in given.rs's order, for every request given.rs checks that the fake serves", () => {
   const control = namedByControl();
-  for (const method of Object.keys(requests)) expect([method, givenOrder[method]]).toEqual([method, control[method]]);
-  expect(Object.keys(givenOrder).sort()).toEqual(Object.keys(requests).sort());
+  for (const method of Object.keys(givenOrder)) expect([method, givenOrder[method]]).toEqual([method, control[method]]);
+  const unseen = Object.keys(requests).filter((method) => served.has(method) && givenOrder[method] === undefined && !notModelled.has(method));
+  expect(unseen).toEqual([]);
+  expect([...notModelled].filter((method) => givenOrder[method] !== undefined || !served.has(method) || requests[method] === undefined)).toEqual([]);
 });
 
 test("the fake names what a request leaves out field by field in control's order, before anything is looked up, and every field it checks is walked", async () => {
@@ -289,6 +304,35 @@ function leaveOut(type: protobuf.Type, message: Record<string, unknown>, path: s
   leaveOut(innerType, inner, rest);
 }
 
+/** A request with every field the table names given: a string, bytes, a number, the first member of a choice. */
+function filledFor(type: protobuf.Type, order: readonly string[]): Record<string, unknown> {
+  const request: Record<string, unknown> = {};
+  const fill = (at: protobuf.Type, message: Record<string, unknown>, path: string[]) => {
+    const [head, ...rest] = path as [string, ...string[]];
+    const name = head.replace("[]", "");
+    const choice = at.oneofs?.[name];
+    if (choice && !name.startsWith("_")) {
+      if (!choice.oneof.some((member) => message[member] !== undefined)) fill(at, message, [choice.oneof[0]!]);
+      return;
+    }
+    const field = at.fields[name]!;
+    const value = (inner: protobuf.Type | null) => {
+      if (inner) {
+        const made: Record<string, unknown> = {};
+        if (rest.length > 0) fill(inner, made, rest);
+        return made;
+      }
+      return field.type === "string" ? "x" : field.type === "bytes" ? new Uint8Array([47]) : 1;
+    };
+    const inner = field.resolvedType instanceof protobuf.Type ? field.resolvedType : null;
+    if (head.endsWith("[]")) message[name] ??= [value(inner)];
+    else if (inner && message[name] !== undefined && rest.length > 0) fill(inner, message[name] as Record<string, unknown>, rest);
+    else message[name] ??= value(inner);
+  };
+  for (const path of order) fill(type, request, path.split("."));
+  return request;
+}
+
 function sameChoice(type: protobuf.Type, one: string, other: string): boolean {
   const parts = (path: string) => path.split(".").map((part) => part.replace("[]", ""));
   const [a, b] = [parts(one), parts(other)];
@@ -311,11 +355,17 @@ test("with two fields that sit side by side in the fake's table both left out, t
       for (let at = 0; at + 1 < order.length; at++) {
         const [first, second] = [order[at]!, order[at + 1]!];
         if (sameChoice(type, first, second)) continue;
-        const request = structuredClone(bases[method]!);
+        const request = structuredClone(bases[method] ?? filledFor(type, order));
         leaveOut(type, request, second.split("."));
         leaveOut(type, request, first.split("."));
         const [service, name] = method.split(".") as [string, string];
-        const answer = await wire.unary(service, name, request).then(
+        const streams = protos().root.lookupService(`virtax.control.${service.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase()}.${service}`).methods[name]!.responseStream;
+        const answer = await (streams
+          ? (async () => {
+              for await (const _ of wire.stream(service, name, request)) break;
+            })()
+          : wire.unary(service, name, request)
+        ).then(
           () => undefined,
           (caught: unknown) => (caught as VirtaxError).failure,
         );
@@ -450,6 +500,8 @@ test("a key is judged as control reads it: one line, one space, strict padded ba
     ["base64 without its padding", unpadded, false],
     ["base64 with one = too many", `${EC}=`, false],
     ["an ecdsa blob naming another curve", otherCurve(EC), false],
+    ["a tab inside the comment", `${ED} person\tat laptop`, true],
+    ["a byte-order mark before the key", `\ufeff${ED}`, false],
   ];
   for (const [row, key, good] of rows) {
     const answer = await failure(client.gateway.create({ range: "public", to: "mch_none", keys: [{ key }] }));
@@ -471,3 +523,201 @@ test("more than 16 blocks in from is over the limit at the door, after what is n
   expect(await failure(client.port.allocate({ range: "", protocol: "tcp", from }))).toMatchObject({ code: "not-given", field: "range" });
   expect((await client.port.allocate({ range: "public", protocol: "tcp", from: from.slice(1) })).from).toHaveLength(16);
 });
+
+test("a net's rules and names are read before they are counted, net by net, as control's door reads them", async () => {
+  const machine = await aMachine();
+  const network = await client.network.create({});
+  const names = (count: number) => Array.from({ length: count }, (_, at) => `n${at}.internal`);
+  const rules = (count: number) => Array.from({ length: count }, (_, at) => ({ action: "allow" as const, to: "10.0.0.0/8", ports: [1000 + at] }));
+  const unreadable = [{ action: "allow" as const, to: "10.8.0.0/16" }, { action: "allow" as const, to: "nope" }];
+  const image = await client.image.oci("docker.io/library/alpine:3");
+  const create = (net: { names?: string[]; egress?: readonly { action: "allow"; to: string; ports?: number[] }[] }, name?: string) =>
+    client.machine.create({ cpus: 1, memory: GiB(1), from: image, devices: [client.machine.device.net({ network, ...net })], ...(name === undefined ? {} : { name }) });
+  const ruleNotRead = (rule: number, what: string) => ({ code: "rule-not-read", rule, what });
+  const badNames = [...names(15), "a_b"];
+  const pairs: [string, () => Promise<unknown>, Record<string, unknown>][] = [
+    ["create: a rule that is no rule × 17 names", () => create({ egress: unreadable, names: names(17) }), ruleNotRead(1, "to")],
+    ["plug: a rule that is no rule × 17 names", () => client.machine.addDevice(machine, client.machine.device.net({ network, name: "eth9", egress: unreadable, names: names(17) })), ruleNotRead(1, "to")],
+    ["plug on no machine: a rule that is no rule", () => client.machine.addDevice("mch_none", client.machine.device.net({ network, name: "eth9", egress: unreadable })), ruleNotRead(1, "to")],
+    ["create: a port past 65535 × 33 rules", () => create({ egress: [...rules(32), { action: "allow", to: "10.0.0.0/8", ports: [70000] }] }), ruleNotRead(32, "ports")],
+    ["create: 16 names with one that is no name × a 129-long machine name", () => create({ names: badNames }, "n".repeat(129)), { code: "not-a-name", name: "a_b" }],
+    ["create: 17 names with one that is no name", () => create({ names: [...badNames, "x.internal"] }), { code: "over-limit", what: "names" }],
+    ["names on no machine: one that is no name", () => client.machine.setNames("mch_none", "eth0", badNames), { code: "not-a-name", name: "a_b" }],
+    ["egress: 33 rules", () => client.machine.setEgress(machine, machine.devices.find((device) => device.kind === "net")!.name, rules(33)), { code: "over-limit", what: "rules" }],
+    ["egress on no machine: a rule that is no rule × 33 rules", () => client.machine.setEgress("mch_none", "eth0", [...unreadable, ...rules(33)]), ruleNotRead(1, "to")],
+  ];
+  for (const [pair, call, answer] of pairs) {
+    expect([pair, await failure(call())]).toMatchObject([pair, answer]);
+  }
+  const net = machine.devices.find((device) => device.kind === "net")!.name;
+  const set = await client.machine.setNames(machine, net, ["Web.Internal."]);
+  expect(set.devices.find((device) => device.kind === "net" && device.name === net)).toMatchObject({ names: ["web.internal"] });
+});
+
+const rule = (action: number, to: string, protocol: number | undefined, ports: string[]) => ({
+  action,
+  to,
+  ...(protocol === undefined ? {} : { protocol }),
+  ports: ports.map((port) => (port === "unset" ? {} : port.includes("-") ? { ports: { from: Number(port.split("-")[0]), to: Number(port.split("-")[1]) } } : { port: Number(port) })),
+});
+const good = (count: number) => Array.from({ length: count }, (_, at) => rule(0, "10.0.0.0/8", undefined, [String(1000 + at)]));
+const counted = (count: number, extra: string[]) => [...Array.from({ length: count }, (_, at) => `n${at}.internal`), ...extra];
+const names = (given: string[]) => given;
+const long = (length: number) => {
+  let name = "";
+  while (name.length < length) name += (name === "" ? "" : ".") + "a".repeat(Math.min(63, length - name.length - (name === "" ? 0 : 1)));
+  return name;
+};
+const label = (length: number) => `${"a".repeat(length)}.internal`;
+
+/** The pairs of a net's rules and names: the fake's answers here, control's in control/bin/tests/public.rs, one table in both, row for row in the same order. */
+const pairsOfNets: [string, string, [ReturnType<typeof rule>[], string[]][], number, string][] = [
+    ["create: rule 1 is no rule x 17 names", "create", [[[rule(0, "10.8.0.0/16", undefined, []), rule(0, "nope", undefined, [])], counted(17, [])]], 0, "rule-not-read:1:to"],
+    ["plug: rule 1 is no rule x 17 names", "plug", [[[rule(0, "10.8.0.0/16", undefined, []), rule(0, "nope", undefined, [])], counted(17, [])]], 0, "rule-not-read:1:to"],
+    ["plug on none: rule 1 is no rule x 17 names", "plug-none", [[[rule(0, "10.8.0.0/16", undefined, []), rule(0, "nope", undefined, [])], counted(17, [])]], 0, "rule-not-read:1:to"],
+    ["create: net 1 has 17 names, net 2 a rule that is no rule", "create", [[[], counted(17, [])], [[rule(0, "nope", undefined, [])], counted(0, [])]], 0, "over-limit:names"],
+    ["create: 16 names with a_b x a 129-long machine name", "create", [[[], counted(15, ["a_b"])]], 129, "not-a-name:a_b"],
+    ["egress: 33 rules", "egress", [[[...good(33)], []]], 0, "over-limit:rules"],
+    ["plug: action 7 x to nope", "plug", [[[rule(7, "nope", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:action"],
+    ["plug-none: action 7 x to nope", "plug-none", [[[rule(7, "nope", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:action"],
+    ["egress: action 7 x to nope", "egress", [[[rule(7, "nope", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:action"],
+    ["egress-none: action 7 x to nope", "egress-none", [[[rule(7, "nope", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:action"],
+    ["plug: to nope x protocol 9", "plug", [[[rule(0, "nope", 9, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["plug-none: to nope x protocol 9", "plug-none", [[[rule(0, "nope", 9, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["egress: to nope x protocol 9", "egress", [[[rule(0, "nope", 9, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["egress-none: to nope x protocol 9", "egress-none", [[[rule(0, "nope", 9, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["plug: protocol 9 x port 70000", "plug", [[[rule(0, "10.0.0.0/8", 9, ["70000"])], counted(0, [])]], 0, "rule-not-read:0:protocol"],
+    ["plug-none: protocol 9 x port 70000", "plug-none", [[[rule(0, "10.0.0.0/8", 9, ["70000"])], counted(0, [])]], 0, "rule-not-read:0:protocol"],
+    ["egress: protocol 9 x port 70000", "egress", [[[rule(0, "10.0.0.0/8", 9, ["70000"])], counted(0, [])]], 0, "rule-not-read:0:protocol"],
+    ["egress-none: protocol 9 x port 70000", "egress-none", [[[rule(0, "10.0.0.0/8", 9, ["70000"])], counted(0, [])]], 0, "rule-not-read:0:protocol"],
+    ["plug: port 0", "plug", [[[rule(0, "10.0.0.0/8", undefined, ["0"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["plug-none: port 0", "plug-none", [[[rule(0, "10.0.0.0/8", undefined, ["0"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["egress: port 0", "egress", [[[rule(0, "10.0.0.0/8", undefined, ["0"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["egress-none: port 0", "egress-none", [[[rule(0, "10.0.0.0/8", undefined, ["0"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["plug: span 9-3", "plug", [[[rule(0, "10.0.0.0/8", undefined, ["9-3"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["plug-none: span 9-3", "plug-none", [[[rule(0, "10.0.0.0/8", undefined, ["9-3"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["egress: span 9-3", "egress", [[[rule(0, "10.0.0.0/8", undefined, ["9-3"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["egress-none: span 9-3", "egress-none", [[[rule(0, "10.0.0.0/8", undefined, ["9-3"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["plug: a port that is neither", "plug", [[[rule(0, "10.0.0.0/8", undefined, ["unset"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["plug-none: a port that is neither", "plug-none", [[[rule(0, "10.0.0.0/8", undefined, ["unset"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["egress: a port that is neither", "egress", [[[rule(0, "10.0.0.0/8", undefined, ["unset"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["egress-none: a port that is neither", "egress-none", [[[rule(0, "10.0.0.0/8", undefined, ["unset"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["plug: 32 good and a 33rd that is no rule", "plug", [[[...good(32), rule(0, "nope", undefined, [])], counted(0, [])]], 0, "rule-not-read:32:to"],
+    ["plug-none: 32 good and a 33rd that is no rule", "plug-none", [[[...good(32), rule(0, "nope", undefined, [])], counted(0, [])]], 0, "rule-not-read:32:to"],
+    ["egress: 32 good and a 33rd that is no rule", "egress", [[[...good(32), rule(0, "nope", undefined, [])], counted(0, [])]], 0, "rule-not-read:32:to"],
+    ["egress-none: 32 good and a 33rd that is no rule", "egress-none", [[[...good(32), rule(0, "nope", undefined, [])], counted(0, [])]], 0, "rule-not-read:32:to"],
+    ["plug: 33 good x names with a_b", "plug", [[[...good(33)], counted(1, ["a_b"])]], 0, "over-limit:rules"],
+    ["plug-none: 33 good x names with a_b", "plug-none", [[[...good(33)], counted(1, ["a_b"])]], 0, "over-limit:rules"],
+    ["egress: 33 good x names with a_b", "egress", [[[...good(33)], counted(0, [])]], 0, "over-limit:rules"],
+    ["egress-none: 33 good x names with a_b", "egress-none", [[[...good(33)], counted(0, [])]], 0, "over-limit:rules"],
+    ["plug: an IPv6 zone", "plug", [[[rule(0, "fe80::1%eth0", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["plug-none: an IPv6 zone", "plug-none", [[[rule(0, "fe80::1%eth0", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["egress: an IPv6 zone", "egress", [[[rule(0, "fe80::1%eth0", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["egress-none: an IPv6 zone", "egress-none", [[[rule(0, "fe80::1%eth0", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["plug: a prefix of 33", "plug", [[[rule(0, "10.0.0.0/33", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["plug-none: a prefix of 33", "plug-none", [[[rule(0, "10.0.0.0/33", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["egress: a prefix of 33", "egress", [[[rule(0, "10.0.0.0/33", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["egress-none: a prefix of 33", "egress-none", [[[rule(0, "10.0.0.0/33", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["plug: a leading zero", "plug", [[[rule(0, "010.0.0.1", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["plug-none: a leading zero", "plug-none", [[[rule(0, "010.0.0.1", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["egress: a leading zero", "egress", [[[rule(0, "010.0.0.1", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["egress-none: a leading zero", "egress-none", [[[rule(0, "010.0.0.1", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["plug: a prefix with a plus", "plug", [[[rule(0, "10.0.0.0/+8", undefined, [])], counted(0, [])]], 0, "ok"],
+    ["plug-none: a prefix with a plus", "plug-none", [[[rule(0, "10.0.0.0/+8", undefined, [])], counted(0, [])]], 0, "no-such-machine"],
+    ["egress: a prefix with a plus", "egress", [[[rule(0, "10.0.0.0/+8", undefined, [])], counted(0, [])]], 0, "ok"],
+    ["egress-none: a prefix with a plus", "egress-none", [[[rule(0, "10.0.0.0/+8", undefined, [])], counted(0, [])]], 0, "no-such-machine"],
+    ["plug: 17 names with a_b", "plug", [[[], counted(16, ["a_b"])]], 0, "over-limit:names"],
+    ["plug-none: 17 names with a_b", "plug-none", [[[], counted(16, ["a_b"])]], 0, "over-limit:names"],
+    ["names: 17 names with a_b", "names", [[[], counted(16, ["a_b"])]], 0, "over-limit:names"],
+    ["names-none: 17 names with a_b", "names-none", [[[], counted(16, ["a_b"])]], 0, "over-limit:names"],
+    ["plug: a name of 253", "plug", [[[], [long(253)]]], 0, "ok"],
+    ["plug-none: a name of 253", "plug-none", [[[], [long(253)]]], 0, "no-such-machine"],
+    ["names: a name of 253", "names", [[[], [long(253)]]], 0, "ok"],
+    ["names-none: a name of 253", "names-none", [[[], [long(253)]]], 0, "no-such-machine"],
+    ["plug: a name of 254", "plug", [[[], [long(254)]]], 0, "not-a-name:254"],
+    ["plug-none: a name of 254", "plug-none", [[[], [long(254)]]], 0, "not-a-name:254"],
+    ["names: a name of 254", "names", [[[], [long(254)]]], 0, "not-a-name:254"],
+    ["names-none: a name of 254", "names-none", [[[], [long(254)]]], 0, "not-a-name:254"],
+    ["plug: a label of 63", "plug", [[[], [label(63)]]], 0, "ok"],
+    ["plug-none: a label of 63", "plug-none", [[[], [label(63)]]], 0, "no-such-machine"],
+    ["names: a label of 63", "names", [[[], [label(63)]]], 0, "ok"],
+    ["names-none: a label of 63", "names-none", [[[], [label(63)]]], 0, "no-such-machine"],
+    ["plug: a label of 64", "plug", [[[], [label(64)]]], 0, "not-a-name:73"],
+    ["plug-none: a label of 64", "plug-none", [[[], [label(64)]]], 0, "not-a-name:73"],
+    ["names: a label of 64", "names", [[[], [label(64)]]], 0, "not-a-name:73"],
+    ["names-none: a label of 64", "names-none", [[[], [label(64)]]], 0, "not-a-name:73"],
+    ["plug: x.internal..", "plug", [[[], names(["x.internal.."])]], 0, "not-a-name:x.internal.."],
+    ["plug-none: x.internal..", "plug-none", [[[], names(["x.internal.."])]], 0, "not-a-name:x.internal.."],
+    ["names: x.internal..", "names", [[[], names(["x.internal.."])]], 0, "not-a-name:x.internal.."],
+    ["names-none: x.internal..", "names-none", [[[], names(["x.internal.."])]], 0, "not-a-name:x.internal.."],
+    ["plug: -a.internal", "plug", [[[], names(["-a.internal"])]], 0, "ok"],
+    ["plug-none: -a.internal", "plug-none", [[[], names(["-a.internal"])]], 0, "no-such-machine"],
+    ["names: -a.internal", "names", [[[], names(["-a.internal"])]], 0, "ok"],
+    ["names-none: -a.internal", "names-none", [[[], names(["-a.internal"])]], 0, "no-such-machine"],
+    ["plug: é.internal", "plug", [[[], names(["é.internal"])]], 0, "not-a-name:é.internal"],
+    ["plug-none: é.internal", "plug-none", [[[], names(["é.internal"])]], 0, "not-a-name:é.internal"],
+    ["names: é.internal", "names", [[[], names(["é.internal"])]], 0, "not-a-name:é.internal"],
+    ["names-none: é.internal", "names-none", [[[], names(["é.internal"])]], 0, "not-a-name:é.internal"],
+    ["plug: an empty name", "plug", [[[], names(["x.internal", ""])]], 0, "not-given:device.net.names[1]"],
+    ["plug-none: an empty name", "plug-none", [[[], names(["x.internal", ""])]], 0, "not-given:device.net.names[1]"],
+    ["names: an empty name", "names", [[[], names(["x.internal", ""])]], 0, "not-given:names[1]"],
+    ["names-none: an empty name", "names-none", [[[], names(["x.internal", ""])]], 0, "not-given:names[1]"],
+    ["create: an empty name", "create", [[[], names(["x.internal", ""])]], 0, "not-given:devices[1].net.names[1]"],
+    ["create: names are kept lowered and without the dot", "create-kept", [[[], names(["Web.Internal.", "x.internal"])]], 0, "kept:web.internal,x.internal"],
+    ["plug: names are kept lowered and without the dot", "plug", [[[], names(["Web.Internal.", "x.internal"])]], 0, "kept:web.internal,x.internal"],
+    ["names: names are kept lowered and without the dot", "names", [[[], names(["Web.Internal.", "x.internal"])]], 0, "kept:web.internal,x.internal"],
+];
+
+test("a net's rules and names are answered as control answers them, row for row", async () => {
+  const wire = new Wire("api.virtax.example", "key-1");
+  await wire.open();
+  try {
+    const app = await aMachine();
+    const eth0 = app.devices.find((device) => device.kind === "net")!;
+    const network = (eth0 as { network: string }).network;
+    const net = (name: string, rules: ReturnType<typeof rule>[], given: string[]) => ({ net: { name, network, ...(rules.length > 0 ? { egress: { rules: { rules } } } : {}), names: given } });
+    const namesOf = (placed: Record<string, any>, name: string) => (placed["shape"]["devices"].find((device: Record<string, any>) => device["net"]?.["name"] === name)?.["net"]?.["names"] ?? []).join(",");
+    const shown = (name: string | undefined) => ([...(name ?? "")].length > 40 ? String([...(name ?? "")].length) : String(name));
+    const answered = (failure: Record<string, any>): string => {
+      if (failure["code"] === "rule-not-read") return `rule-not-read:${failure["rule"]}:${failure["what"]}`;
+      if (failure["code"] === "over-limit") return `over-limit:${failure["what"]}`;
+      if (failure["code"] === "not-a-name") return `not-a-name:${shown(failure["name"])}`;
+      if (failure["code"] === "not-given") return `not-given:${failure["field"]}`;
+      if (failure["code"] === "no-such-machine") return "no-such-machine";
+      return `${failure["class"]}: ${failure["message"]}`;
+    };
+    const answers: [string, string][] = [];
+    for (const [at, [label, call, nets, name, expect]] of pairsOfNets.entries()) {
+      const machine = call.endsWith("-none") ? "mch_none" : app.id;
+      const [rules, given] = nets[0]!;
+      let asked: Promise<Record<string, any>>;
+      let kept: (placed: Record<string, any>) => string;
+      if (call === "create" || call === "create-kept") {
+        const disk = call === "create-kept" ? (await client.disk.create({ size: GiB(1) })).id : "dsk_none";
+        asked = wire.unary("Machine", "Create", {
+          start: { oci: { disk, size: { cpus: 1, memory: 1 << 30 }, inside: { run: { command: ["sleep", "infinity"] } } } },
+          ...(name > 0 ? { described: { name: "n".repeat(name) } } : {}),
+          devices: [net("eth0", [], []), ...nets.map(([r, n], k) => net(`c${k}`, r, n))],
+        });
+        kept = (placed) => namesOf(placed, "c0");
+      } else if (call.startsWith("plug")) {
+        asked = wire.unary("Machine", "Plug", { machine, device: net(`p${at}`, rules, given) });
+        kept = (placed) => namesOf(placed, `p${at}`);
+      } else if (call.startsWith("names")) {
+        asked = wire.unary("Machine", "Names", { machine, net: eth0.name, names: given });
+        kept = (placed) => namesOf(placed, eth0.name);
+      } else {
+        asked = wire.unary("Machine", "Egress", { machine, net: eth0.name, egress: { rules: { rules } } });
+        kept = () => "";
+      }
+      const answer = await asked.then(
+        (placed) => (expect.startsWith("kept:") ? `kept:${kept(placed)}` : "ok"),
+        (caught: unknown) => answered((caught as VirtaxError).failure as Record<string, any>),
+      );
+      answers.push([label, answer]);
+    }
+    expect(answers).toEqual(pairsOfNets.map(([label, , , , expect]) => [label, expect]));
+  } finally {
+    wire.close();
+  }
+}, 60_000);

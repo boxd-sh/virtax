@@ -41,7 +41,8 @@ export function time(wire: unknown): Date {
 
 export function timestamp(date: Date): { seconds: number; nanos: number } {
   const ms = date.getTime();
-  return { seconds: Math.floor(ms / 1000), nanos: (ms % 1000) * 1e6 };
+  const seconds = Math.floor(ms / 1000);
+  return { seconds, nanos: (ms - seconds * 1000) * 1e6 };
 }
 
 export function word(value: unknown, prefix: string): string {

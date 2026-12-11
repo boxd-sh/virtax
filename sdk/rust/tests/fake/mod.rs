@@ -1,4 +1,4 @@
-//! A fixture of the SDK's own tests: it answers what a test puts in; it does not judge a request as control does.
+//! A fixture of the SDK's own tests: it answers what a test puts in, and judges nothing but Zone.Set's not-given.
 //! The model of control is the TypeScript SDK's testing fake.
 
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]

@@ -73,20 +73,20 @@ impl Point {
             .map(|disk| &disk.disk)
     }
 
-    pub(crate) fn from_wire(point: model::Point) -> Self {
+    pub(crate) fn from_wire(point: model::Point) -> Result<Self, Error> {
         let state = match (point.ready, point.failed.and_then(wire::some)) {
             (_, Some(why)) => PointState::Failed { why },
             (true, None) => PointState::Ready,
             (false, None) => PointState::Keeping,
         };
-        Self {
+        Ok(Self {
             id: point.id.into(),
             of: point.of.into(),
             name: point.name,
             labels: wire::labels(point.labels),
             tags: point.tags,
             made: wire::time(point.made.as_ref()),
-            shape: Shape::from_wire(point.shape.unwrap_or_default()),
+            shape: Shape::from_wire(point.shape.unwrap_or_default())?,
             disks: point
                 .disks
                 .into_iter()
@@ -97,7 +97,7 @@ impl Point {
                 .collect(),
             inside: point.inside.map(Inside::from_wire),
             state,
-        }
+        })
     }
 }
 
@@ -137,7 +137,7 @@ impl Points {
             point: id.into().into(),
         };
         let point = self.client.services.point.clone().get(request).await?;
-        Ok(Point::from_wire(point.into_inner()))
+        Point::from_wire(point.into_inner())
     }
 
     /// Every point, or fewer when the list is narrowed.
@@ -183,7 +183,7 @@ impl PointHandle {
             point: self.id.clone().into(),
         };
         let point = self.client.services.point.clone().ready(request).await?;
-        Ok(Point::from_wire(point.into_inner()))
+        Point::from_wire(point.into_inner())
     }
 
     /// A boot disk to carry on from the point with, made and waited for in one call: it waits until the point is
@@ -255,7 +255,7 @@ sends!(UpdatePoint => Point, |this| {
         described: this.described.wire(),
     };
     let point = this.client.services.point.clone().update(request).await?;
-    Ok(Point::from_wire(point.into_inner()))
+    Point::from_wire(point.into_inner())
 });
 
 /// Lists points: narrow it with its methods, then `.await` it.
@@ -283,7 +283,11 @@ sends!(ListPoints => Vec<Point>, |this| {
         matching: this.matching.wire(),
     };
     let list = this.client.services.point.clone().list(request).await?;
-    Ok(list.into_inner().points.into_iter().map(Point::from_wire).collect())
+    list.into_inner()
+        .points
+        .into_iter()
+        .map(Point::from_wire)
+        .collect()
 });
 
 /// A point being taken and waited for: [`Capture::wait`](crate::Capture::wait). `.await` it for the point once it is

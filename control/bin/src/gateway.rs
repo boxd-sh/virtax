@@ -74,6 +74,7 @@ impl Service for Api {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
         crate::limits::asked(request.port.as_ref())?;
+        crate::limits::from(request.from.as_ref())?;
         let range = config(self.range(&request.range)?);
         let keys = request
             .keys
@@ -180,6 +181,7 @@ impl Service for Api {
     async fn allow(&self, request: Request<AllowRequest>) -> Result<Response<Gateway>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
+        crate::limits::from(request.from.as_ref())?;
         self.propose(Change::AllowGateway(AllowGateway {
             gateway: request.gateway,
             from: request.from,

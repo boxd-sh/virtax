@@ -156,21 +156,22 @@ pub struct Host {
     pub made: Option<SystemTime>,
 }
 
-fn port(value: u32) -> u16 {
-    u16::try_from(value).unwrap_or(u16::MAX)
-}
-
 impl Host {
-    fn from_wire(host: cluster::Host) -> Self {
-        Self {
+    fn from_wire(host: cluster::Host) -> Result<Self, Error> {
+        Ok(Self {
             mode: HostMode::from_wire(host.mode()),
             id: host.id.into(),
             hostname: host.hostname,
             wakes: host.wakes,
-            to: host.to.map(|to| HostTarget {
-                machine: to.machine.into(),
-                port: port(to.port),
-            }),
+            to: host
+                .to
+                .map(|to| {
+                    Ok::<_, Error>(HostTarget {
+                        machine: to.machine.into(),
+                        port: wire::port("to.port", to.port)?,
+                    })
+                })
+                .transpose()?,
             certificate: host.certificate.map(CertificateId::from),
             from: host.from,
             proxy_protocol: host.proxy_protocol,
@@ -188,7 +189,7 @@ impl Host {
             labels: wire::labels(host.labels),
             tags: host.tags,
             made: wire::time(host.made.as_ref()),
-        }
+        })
     }
 }
 
@@ -254,7 +255,7 @@ impl Hosts {
             host: id.into().into(),
         };
         let host = self.client.services.host.clone().get(request).await?;
-        Ok(Host::from_wire(host.into_inner()))
+        Host::from_wire(host.into_inner())
     }
 
     /// Every host, or fewer when the list is narrowed.
@@ -285,7 +286,7 @@ impl HostHandle {
         &self,
         call: impl Future<Output = Result<tonic::Response<cluster::Host>, tonic::Status>>,
     ) -> Result<Host, Error> {
-        Ok(Host::from_wire(call.await?.into_inner()))
+        Host::from_wire(call.await?.into_inner())
     }
 
     /// The host as the cluster has it now.
@@ -444,7 +445,7 @@ sends!(CreateHost => Host, |this| {
     let mut request = this.request;
     request.described = this.described.wire();
     let host = this.client.services.host.clone().create(request).await?;
-    Ok(Host::from_wire(host.into_inner()))
+    Host::from_wire(host.into_inner())
 });
 
 /// Changes a host's name, labels or tags: [`HostHandle::update`].
@@ -466,7 +467,7 @@ sends!(UpdateHost => Host, |this| {
         described: this.described.wire(),
     };
     let host = this.client.services.host.clone().update(request).await?;
-    Ok(Host::from_wire(host.into_inner()))
+    Host::from_wire(host.into_inner())
 });
 
 /// Lists hosts: narrow it with its methods, then `.await` it.
@@ -498,5 +499,9 @@ sends!(ListHosts => Vec<Host>, |this| {
     let mut request = this.request;
     request.matching = this.matching.wire();
     let list = this.client.services.host.clone().list(request).await?;
-    Ok(list.into_inner().hosts.into_iter().map(Host::from_wire).collect())
+    list.into_inner()
+        .hosts
+        .into_iter()
+        .map(Host::from_wire)
+        .collect()
 });

@@ -22,8 +22,8 @@ use virtax_control_api::secret::secret_client::SecretClient;
 use virtax_control_api::{PORT, cluster, disk, machine, network, range, secret};
 use virtax_machine::proto::{
     BlockDevice, Described, Device, DiskInUse, Egress, FromOci, FromPoint, Inside, Matching,
-    NetDevice, OverLimit, Phase, PortOrRange, PortRange, Rule, RuleNotRead, Rules, Run, SecretRef,
-    Size, Start, device, egress, over_limit, port_or_range, rule, rule_not_read, start,
+    NetDevice, NotAName, OverLimit, Phase, PortOrRange, PortRange, Rule, RuleNotRead, Rules, Run,
+    SecretRef, Size, Start, device, egress, over_limit, port_or_range, rule, rule_not_read, start,
 };
 use virtax_program::testing::{Running, loopback, tcp};
 
@@ -903,8 +903,8 @@ fn over_the_rules(refused: &tonic::Status) {
 }
 
 #[tokio::test]
-async fn a_nets_rules_are_counted_by_their_ports_and_every_call_that_takes_them_refuses_what_is_over()
- {
+async fn a_nets_rules_counted_by_their_ports_and_its_names_are_limited_where_every_call_takes_them()
+{
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
         let directory = tempfile::tempdir().unwrap();
         let address = loopback();
@@ -1303,6 +1303,231 @@ async fn a_nets_rules_are_counted_by_their_ports_and_every_call_that_takes_them_
                 egress: Some(egress::Egress::Everything(true)),
             }),
             "a net plugged without its optional egress lets everything out"
+        );
+
+        let names = |count: usize| -> Vec<String> {
+            (0..count).map(|at| format!("n{at}.internal")).collect()
+        };
+        let over_the_names = |refused: tonic::Status| {
+            assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+            let detail: OverLimit =
+                virtax_program::failure_detail(&refused, "virtax.machine.OverLimit")
+                    .expect("the refusal says what is over");
+            assert_eq!(detail.what(), over_limit::What::Names);
+        };
+        let named_net = |name: &str, count: usize| Device {
+            kind: Some(device::Kind::Net(NetDevice {
+                name: name.to_owned(),
+                network: network.id.clone(),
+                address: None,
+                egress: None,
+                names: names(count),
+            })),
+        };
+        over_the_names(
+            machines
+                .create(machine::CreateRequest {
+                    devices: [oci(32).devices, vec![named_net("eth5", 17)]].concat(),
+                    ..oci(32)
+                })
+                .await
+                .unwrap_err(),
+        );
+        over_the_names(
+            machines
+                .plug(machine::PlugRequest {
+                    machine: placed.id.clone(),
+                    device: Some(named_net("eth5", 17)),
+                })
+                .await
+                .unwrap_err(),
+        );
+        for machine in [placed.id.clone(), "mch_none".to_owned()] {
+            over_the_names(
+                machines
+                    .names(machine::NamesRequest {
+                        machine,
+                        net: "eth0".to_owned(),
+                        names: names(17),
+                    })
+                    .await
+                    .unwrap_err(),
+            );
+        }
+        let names_of = |placed: &virtax_cluster::proto::Placed, name: &str| {
+            placed
+                .shape
+                .iter()
+                .flat_map(|shape| &shape.devices)
+                .find_map(|device| match &device.kind {
+                    Some(device::Kind::Net(net)) if net.name == name => Some(net.names.clone()),
+                    _ => None,
+                })
+        };
+        let plugged = machines
+            .plug(machine::PlugRequest {
+                machine: placed.id.clone(),
+                device: Some(named_net("eth5", 16)),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(names_of(&plugged, "eth5"), Some(names(16)));
+        let set = machines
+            .names(machine::NamesRequest {
+                machine: placed.id.clone(),
+                net: "eth0".to_owned(),
+                names: names(16),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(names_of(&set, "eth0"), Some(names(16)));
+
+        let ruled = |rules: Vec<Rule>| {
+            Some(Egress {
+                egress: Some(egress::Egress::Rules(Rules { rules })),
+            })
+        };
+        let to = |to: &str, ports: Vec<u32>| Rule {
+            to: to.to_owned(),
+            ports: ports
+                .into_iter()
+                .map(|port| PortOrRange {
+                    port_or_range: Some(port_or_range::PortOrRange::Port(port)),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let unreadable = || vec![to("10.8.0.0/16", Vec::new()), to("nope", Vec::new())];
+        let counted = |count: u32| {
+            (0..count)
+                .map(|at| to("10.0.0.0/8", vec![1000 + at]))
+                .collect::<Vec<_>>()
+        };
+        let netted = |egress: Option<Egress>, names: Vec<String>| Device {
+            kind: Some(device::Kind::Net(NetDevice {
+                name: "eth6".to_owned(),
+                network: network.id.clone(),
+                address: None,
+                egress,
+                names,
+            })),
+        };
+        let not_read = |refused: tonic::Status, rule: u32, what: rule_not_read::What| {
+            assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+            let detail: RuleNotRead =
+                virtax_program::failure_detail(&refused, "virtax.machine.RuleNotRead")
+                    .expect("the refusal says which rule");
+            assert_eq!((detail.rule, detail.what()), (rule, what));
+        };
+        let not_a_name = |refused: tonic::Status, name: &str| {
+            assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+            let detail: NotAName =
+                virtax_program::failure_detail(&refused, "virtax.machine.NotAName")
+                    .expect("the refusal names the name");
+            assert_eq!(detail.name, name);
+        };
+        let creating = |device: Device, name: &str| machine::CreateRequest {
+            devices: [oci(32).devices, vec![device]].concat(),
+            described: named(name),
+            ..oci(32)
+        };
+        not_read(
+            machines
+                .create(creating(netted(ruled(unreadable()), names(17)), "counted"))
+                .await
+                .unwrap_err(),
+            1,
+            rule_not_read::What::To,
+        );
+        for machine in [placed.id.clone(), "mch_none".to_owned()] {
+            not_read(
+                machines
+                    .plug(machine::PlugRequest {
+                        machine,
+                        device: Some(netted(ruled(unreadable()), names(17))),
+                    })
+                    .await
+                    .unwrap_err(),
+                1,
+                rule_not_read::What::To,
+            );
+        }
+        let past = [counted(32), vec![to("10.0.0.0/8", vec![70000])]].concat();
+        not_read(
+            machines
+                .create(creating(netted(ruled(past), Vec::new()), "counted"))
+                .await
+                .unwrap_err(),
+            32,
+            rule_not_read::What::Ports,
+        );
+        let bad_names = [names(15), vec!["a_b".to_owned()]].concat();
+        not_a_name(
+            machines
+                .create(creating(netted(None, bad_names.clone()), &"n".repeat(129)))
+                .await
+                .unwrap_err(),
+            "a_b",
+        );
+        over_the_names(
+            machines
+                .create(creating(
+                    netted(
+                        None,
+                        [bad_names.clone(), vec!["x.internal".to_owned()]].concat(),
+                    ),
+                    "counted",
+                ))
+                .await
+                .unwrap_err(),
+        );
+        not_a_name(
+            machines
+                .names(machine::NamesRequest {
+                    machine: "mch_none".to_owned(),
+                    net: "eth0".to_owned(),
+                    names: bad_names,
+                })
+                .await
+                .unwrap_err(),
+            "a_b",
+        );
+        over_the_rules(
+            &machines
+                .egress(machine::EgressRequest {
+                    machine: placed.id.clone(),
+                    net: "eth0".to_owned(),
+                    egress: ruled(counted(33)),
+                })
+                .await
+                .unwrap_err(),
+        );
+        not_read(
+            machines
+                .egress(machine::EgressRequest {
+                    machine: "mch_none".to_owned(),
+                    net: "eth0".to_owned(),
+                    egress: ruled([unreadable(), counted(33)].concat()),
+                })
+                .await
+                .unwrap_err(),
+            1,
+            rule_not_read::What::To,
+        );
+        let kept = machines
+            .names(machine::NamesRequest {
+                machine: placed.id.clone(),
+                net: "eth0".to_owned(),
+                names: vec!["Web.Internal.".to_owned()],
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            names_of(&kept, "eth0"),
+            Some(vec!["web.internal".to_owned()])
         );
     })
     .await

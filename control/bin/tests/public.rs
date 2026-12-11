@@ -710,3 +710,1666 @@ async fn a_number_that_is_not_a_port_is_refused_where_it_arrives_and_nothing_is_
     .await
     .expect("the test ends in time");
 }
+
+fn over(
+    answered: Result<impl std::fmt::Debug, tonic::Status>,
+    what: virtax_machine::proto::over_limit::What,
+    operation: &str,
+) {
+    let refused = answered.expect_err(operation);
+    let detail: virtax_machine::proto::OverLimit =
+        virtax_program::failure_detail(&refused, "virtax.machine.OverLimit")
+            .unwrap_or_else(|| panic!("{operation}: {refused:?}"));
+    assert_eq!(detail.what(), what, "{operation}");
+}
+
+#[tokio::test]
+async fn every_operation_that_takes_a_name_or_blocks_of_addresses_refuses_what_is_over_the_limit() {
+    use virtax_control_api::point::point_client::PointClient;
+    use virtax_control_api::registry::registry_credential_client::RegistryCredentialClient as RegistryClient;
+    use virtax_control_api::secret::secret_client::SecretClient;
+    use virtax_control_api::{point, registry, secret};
+    use virtax_machine::proto::over_limit::What;
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let directory = tempfile::tempdir().unwrap();
+        let address = loopback();
+        let config = configure(directory.path(), address);
+        let mut running = Running::start(
+            env!("CARGO_BIN_EXE_virtax-control"),
+            &["--config", config.to_str().unwrap()],
+        );
+        let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+        let proof = common::operator(&config).await;
+        led(&api, &proof).await;
+        let app = machine(&api, &proof, &mut running, address).await;
+        let long = || named(&"n".repeat(129));
+        let blocks = || {
+            Some(AddressBlocks {
+                blocks: (0..17).map(|at| format!("192.0.2.{at}")).collect(),
+            })
+        };
+
+        let mut networks = NetworkClient::with_interceptor(api.clone(), proof.clone());
+        let network = networks
+            .create(network::CreateRequest {
+                described: named("ok"),
+                range: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        over(
+            networks
+                .create(network::CreateRequest {
+                    described: long(),
+                    range: None,
+                })
+                .await,
+            What::Name,
+            "network.create",
+        );
+        over(
+            networks
+                .update(network::UpdateRequest {
+                    network: network.id.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "network.update",
+        );
+
+        let mut disks = DiskClient::with_interceptor(api.clone(), proof.clone());
+        let mut machines = MachineClient::with_interceptor(api.clone(), proof.clone());
+        let placed = machines
+            .get(machine::GetRequest {
+                machine: app.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let boot = placed
+            .shape
+            .unwrap()
+            .devices
+            .into_iter()
+            .find_map(|device| match device.kind {
+                Some(device::Kind::Block(block)) => Some(block.disk),
+                _ => None,
+            })
+            .unwrap();
+        over(
+            disks
+                .create(disk::CreateRequest {
+                    size: 1 << 30,
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "disk.create",
+        );
+        over(
+            disks
+                .from_image(disk::FromImageRequest {
+                    image: "docker.io/library/alpine:3".into(),
+                    described: long(),
+                    ..Default::default()
+                })
+                .await,
+            What::Name,
+            "disk.fromImage",
+        );
+        over(
+            disks
+                .from_url(disk::FromUrlRequest {
+                    url: "https://example.com/disk.raw".into(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "disk.fromUrl",
+        );
+        over(
+            disks
+                .copy(disk::CopyRequest {
+                    disk: boot.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "disk.copy",
+        );
+        over(
+            disks
+                .update(disk::UpdateRequest {
+                    disk: boot.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "disk.update",
+        );
+
+        over(
+            machines
+                .update(machine::UpdateRequest {
+                    machine: app.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "machine.update",
+        );
+        over(
+            machines
+                .capture(machine::CaptureRequest {
+                    machine: app.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "machine.capture",
+        );
+        let key: NodeKey = toml::Value::String("node-key".to_owned())
+            .try_into()
+            .unwrap();
+        let nodes_at = tcp(&mut running, SocketAddr::new(address.into(), ports::NODES)).await;
+        NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry())
+            .propose(ProposeRequest {
+                from: "worker-0".to_owned(),
+                change: Some(Change {
+                    change: Some(change::Change::Reported(Reported {
+                        reported: Some(reported::Reported::Transition(
+                            virtax_cluster::proto::Transition {
+                                machine: app.clone(),
+                                to: virtax_machine::proto::Phase::Running as i32,
+                                on: String::new(),
+                            },
+                        )),
+                        ..Default::default()
+                    })),
+                }),
+                trace: None,
+            })
+            .await
+            .unwrap();
+        let point = machines
+            .capture(machine::CaptureRequest {
+                machine: app.clone(),
+                described: named("ok"),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        over(
+            PointClient::with_interceptor(api.clone(), proof.clone())
+                .update(point::UpdateRequest {
+                    point: point.id.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "point.update",
+        );
+
+        let mut ports = PortClient::with_interceptor(api.clone(), proof.clone());
+        let asking =
+            |described: Option<Described>, from: Option<AddressBlocks>| port::AllocateRequest {
+                range: "edge".to_owned(),
+                protocol: Protocol::Tcp as i32,
+                described,
+                from,
+                ..Default::default()
+            };
+        over(
+            ports.allocate(asking(long(), None)).await,
+            What::Name,
+            "port.allocate",
+        );
+        over(
+            ports.allocate(asking(None, blocks())).await,
+            What::From,
+            "port.allocate",
+        );
+        let port = ports
+            .allocate(asking(named("ok"), None))
+            .await
+            .unwrap()
+            .into_inner();
+        over(
+            ports
+                .update(port::UpdateRequest {
+                    port: port.id.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "port.update",
+        );
+        over(
+            ports
+                .allow(port::AllowRequest {
+                    port: port.id.clone(),
+                    from: blocks(),
+                })
+                .await,
+            What::From,
+            "port.allow",
+        );
+
+        let mut gateways = GatewayClient::with_interceptor(api.clone(), proof.clone());
+        let opening =
+            |described: Option<Described>, from: Option<AddressBlocks>| gateway::CreateRequest {
+                range: "edge".to_owned(),
+                port: one(2222),
+                described,
+                from,
+                ..Default::default()
+            };
+        over(
+            gateways.create(opening(long(), None)).await,
+            What::Name,
+            "gateway.create",
+        );
+        over(
+            gateways.create(opening(None, blocks())).await,
+            What::From,
+            "gateway.create",
+        );
+        over(
+            gateways
+                .create(gateway::CreateRequest {
+                    keys: vec![gateway::GatewayKey {
+                        key: KEY.to_owned(),
+                        name: Some("n".repeat(129)),
+                        ..Default::default()
+                    }],
+                    ..opening(None, None)
+                })
+                .await,
+            What::Name,
+            "gateway.create keys",
+        );
+        let made = gateways
+            .create(opening(named("ok"), None))
+            .await
+            .unwrap()
+            .into_inner();
+        over(
+            gateways
+                .update(gateway::UpdateRequest {
+                    gateway: made.id.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "gateway.update",
+        );
+        over(
+            gateways
+                .allow(gateway::AllowRequest {
+                    gateway: made.id.clone(),
+                    from: blocks(),
+                })
+                .await,
+            What::From,
+            "gateway.allow",
+        );
+        over(
+            gateways
+                .authorize(gateway::AuthorizeRequest {
+                    gateway: made.id.clone(),
+                    key: KEY.to_owned(),
+                    users: Vec::new(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "gateway.authorize",
+        );
+
+        let mut zones = ZoneClient::with_interceptor(api.clone(), proof.clone());
+        over(
+            zones
+                .create(zone::CreateRequest {
+                    domain: "limits.example".into(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "zone.create",
+        );
+        let zone = zones
+            .create(zone::CreateRequest {
+                domain: "limits.example".into(),
+                described: named("ok"),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        over(
+            zones
+                .update(zone::UpdateRequest {
+                    zone: zone.id.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "zone.update",
+        );
+
+        let mut hosts = HostClient::with_interceptor(api.clone(), proof.clone());
+        let hosting =
+            |described: Option<Described>, from: Option<AddressBlocks>| host::CreateRequest {
+                hostname: "h.limits.example".to_owned(),
+                to: Some(HostTarget {
+                    machine: app.clone(),
+                    port: 80,
+                }),
+                described,
+                from,
+                ..Default::default()
+            };
+        over(
+            hosts.create(hosting(long(), None)).await,
+            What::Name,
+            "host.create",
+        );
+        over(
+            hosts.create(hosting(None, blocks())).await,
+            What::From,
+            "host.create",
+        );
+        let host = hosts
+            .create(hosting(named("ok"), None))
+            .await
+            .unwrap()
+            .into_inner();
+        over(
+            hosts
+                .update(host::UpdateRequest {
+                    host: host.id.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "host.update",
+        );
+        over(
+            hosts
+                .allow(host::AllowRequest {
+                    host: host.id.clone(),
+                    from: blocks(),
+                })
+                .await,
+            What::From,
+            "host.allow",
+        );
+
+        let mut certificates = CertificateClient::with_interceptor(api.clone(), proof.clone());
+        over(
+            certificates
+                .issue(certificate::IssueRequest {
+                    hostnames: vec!["c.limits.example".into()],
+                    issuer: "own".into(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "certificate.issue",
+        );
+        let issued = certificates
+            .issue(certificate::IssueRequest {
+                hostnames: vec!["c.limits.example".into()],
+                issuer: "own".into(),
+                described: named("ok"),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        over(
+            certificates
+                .update(certificate::UpdateRequest {
+                    certificate: issued.id.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "certificate.update",
+        );
+
+        let mut secrets = SecretClient::with_interceptor(api.clone(), proof.clone());
+        over(
+            secrets
+                .create_store(secret::CreateStoreRequest {
+                    secrets: Default::default(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "secret.createStore",
+        );
+        let store = secrets
+            .create_store(secret::CreateStoreRequest {
+                secrets: [
+                    (
+                        "cert".to_owned(),
+                        include_bytes!("fixtures/certificate.pem").to_vec(),
+                    ),
+                    (
+                        "key".to_owned(),
+                        include_bytes!("fixtures/key.pem").to_vec(),
+                    ),
+                    ("password".to_owned(), b"p".to_vec()),
+                ]
+                .into(),
+                described: named("ok"),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        over(
+            secrets
+                .update_store(secret::UpdateStoreRequest {
+                    store: store.id.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "secret.updateStore",
+        );
+        let reference = |name: &str| {
+            Some(virtax_machine::proto::SecretRef {
+                store: store.id.clone(),
+                name: name.to_owned(),
+            })
+        };
+        over(
+            certificates
+                .given(certificate::GivenRequest {
+                    certificate: reference("cert"),
+                    key: reference("key"),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "certificate.given",
+        );
+
+        let mut registries = RegistryClient::with_interceptor(api.clone(), proof.clone());
+        let crediting = |described: Option<Described>| registry::CreateRequest {
+            registry: "registry.example.com".into(),
+            username: "u".into(),
+            password: Some(registry::create_request::Password::Secret(
+                virtax_machine::proto::SecretRef {
+                    store: store.id.clone(),
+                    name: "password".into(),
+                },
+            )),
+            described,
+        };
+        over(
+            registries.create(crediting(long())).await,
+            What::Name,
+            "registryCredential.create",
+        );
+        let credential = registries
+            .create(crediting(named("ok")))
+            .await
+            .unwrap()
+            .into_inner();
+        over(
+            registries
+                .update(registry::UpdateRequest {
+                    credential: credential.id.clone(),
+                    described: long(),
+                    ..Default::default()
+                })
+                .await,
+            What::Name,
+            "registryCredential.update",
+        );
+    })
+    .await
+    .expect("the test ends in time");
+}
+
+fn rule(
+    action: i32,
+    to: &str,
+    protocol: Option<i32>,
+    ports: &[&str],
+) -> virtax_machine::proto::Rule {
+    virtax_machine::proto::Rule {
+        action,
+        to: to.to_owned(),
+        protocol,
+        ports: ports
+            .iter()
+            .map(|port| PortOrRange {
+                port_or_range: match port.split_once('-') {
+                    _ if *port == "unset" => None,
+                    Some((from, to)) => Some(port_or_range::PortOrRange::Ports(PortRange {
+                        from: from.parse().expect("a number"),
+                        to: to.parse().expect("a number"),
+                    })),
+                    None => Some(port_or_range::PortOrRange::Port(
+                        port.parse().expect("a number"),
+                    )),
+                },
+            })
+            .collect(),
+    }
+}
+
+fn good(count: u32) -> Vec<virtax_machine::proto::Rule> {
+    (0..count)
+        .map(|at| rule(0, "10.0.0.0/8", None, &[&(1000 + at).to_string()]))
+        .collect()
+}
+
+fn counted(count: usize, extra: &[&str]) -> Vec<String> {
+    (0..count)
+        .map(|at| format!("n{at}.internal"))
+        .chain(extra.iter().map(|name| (*name).to_owned()))
+        .collect()
+}
+
+fn long(length: usize) -> String {
+    let mut name = String::new();
+    while name.len() < length {
+        if !name.is_empty() {
+            name.push('.');
+        }
+        let left = (length - name.len()).min(63);
+        name.push_str(&"a".repeat(left));
+    }
+    name
+}
+
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+fn label(length: usize) -> String {
+    format!("{}.internal", "a".repeat(length))
+}
+
+/// What control answered, written as the fake's twin test writes it.
+fn answered(status: &tonic::Status) -> String {
+    use virtax_machine::proto::{NoSuchMachine, NotAName, OverLimit, RuleNotRead};
+    let shown = |name: &str| {
+        if name.chars().count() > 40 {
+            name.chars().count().to_string()
+        } else {
+            name.to_owned()
+        }
+    };
+    if let Some(it) =
+        virtax_program::failure_detail::<RuleNotRead>(status, "virtax.machine.RuleNotRead")
+    {
+        let what = it
+            .what()
+            .as_str_name()
+            .trim_start_matches("WHAT_")
+            .to_lowercase();
+        return format!("rule-not-read:{}:{what}", it.rule);
+    }
+    if let Some(it) =
+        virtax_program::failure_detail::<OverLimit>(status, "virtax.machine.OverLimit")
+    {
+        return format!(
+            "over-limit:{}",
+            it.what()
+                .as_str_name()
+                .trim_start_matches("WHAT_")
+                .to_lowercase()
+        );
+    }
+    if let Some(it) = virtax_program::failure_detail::<NotAName>(status, "virtax.machine.NotAName")
+    {
+        return format!("not-a-name:{}", shown(&it.name));
+    }
+    if let Some(it) = virtax_program::failure_detail::<NotGiven>(status, "virtax.NotGiven") {
+        return format!("not-given:{}", it.field);
+    }
+    if virtax_program::failure_detail::<NoSuchMachine>(status, "virtax.machine.NoSuchMachine")
+        .is_some()
+    {
+        return "no-such-machine".to_owned();
+    }
+    format!("{:?}: {}", status.code(), status.message())
+}
+
+/// The pairs of a net's rules and names: control's answers here, the TypeScript fake's in
+/// sdk/typescript/test/fake-as-control.test.ts, one table in both, row for row in the same order.
+#[allow(clippy::type_complexity)]
+fn pairs() -> Vec<(
+    &'static str,
+    &'static str,
+    Vec<(Vec<virtax_machine::proto::Rule>, Vec<String>)>,
+    usize,
+    &'static str,
+)> {
+    vec![
+        (
+            "create: rule 1 is no rule x 17 names",
+            "create",
+            vec![(
+                [
+                    vec![rule(0, "10.8.0.0/16", None, &[])],
+                    vec![rule(0, "nope", None, &[])],
+                ]
+                .concat(),
+                counted(17, &[]),
+            )],
+            0,
+            "rule-not-read:1:to",
+        ),
+        (
+            "plug: rule 1 is no rule x 17 names",
+            "plug",
+            vec![(
+                [
+                    vec![rule(0, "10.8.0.0/16", None, &[])],
+                    vec![rule(0, "nope", None, &[])],
+                ]
+                .concat(),
+                counted(17, &[]),
+            )],
+            0,
+            "rule-not-read:1:to",
+        ),
+        (
+            "plug on none: rule 1 is no rule x 17 names",
+            "plug-none",
+            vec![(
+                [
+                    vec![rule(0, "10.8.0.0/16", None, &[])],
+                    vec![rule(0, "nope", None, &[])],
+                ]
+                .concat(),
+                counted(17, &[]),
+            )],
+            0,
+            "rule-not-read:1:to",
+        ),
+        (
+            "create: net 1 has 17 names, net 2 a rule that is no rule",
+            "create",
+            vec![
+                (Vec::new(), counted(17, &[])),
+                ([vec![rule(0, "nope", None, &[])]].concat(), counted(0, &[])),
+            ],
+            0,
+            "over-limit:names",
+        ),
+        (
+            "create: 16 names with a_b x a 129-long machine name",
+            "create",
+            vec![(Vec::new(), counted(15, &["a_b"]))],
+            129,
+            "not-a-name:a_b",
+        ),
+        (
+            "egress: 33 rules",
+            "egress",
+            vec![([good(33)].concat(), Vec::new())],
+            0,
+            "over-limit:rules",
+        ),
+        (
+            "plug: action 7 x to nope",
+            "plug",
+            vec![([vec![rule(7, "nope", None, &[])]].concat(), counted(0, &[]))],
+            0,
+            "rule-not-read:0:action",
+        ),
+        (
+            "plug-none: action 7 x to nope",
+            "plug-none",
+            vec![([vec![rule(7, "nope", None, &[])]].concat(), counted(0, &[]))],
+            0,
+            "rule-not-read:0:action",
+        ),
+        (
+            "egress: action 7 x to nope",
+            "egress",
+            vec![([vec![rule(7, "nope", None, &[])]].concat(), counted(0, &[]))],
+            0,
+            "rule-not-read:0:action",
+        ),
+        (
+            "egress-none: action 7 x to nope",
+            "egress-none",
+            vec![([vec![rule(7, "nope", None, &[])]].concat(), counted(0, &[]))],
+            0,
+            "rule-not-read:0:action",
+        ),
+        (
+            "plug: to nope x protocol 9",
+            "plug",
+            vec![(
+                [vec![rule(0, "nope", Some(9), &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:to",
+        ),
+        (
+            "plug-none: to nope x protocol 9",
+            "plug-none",
+            vec![(
+                [vec![rule(0, "nope", Some(9), &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:to",
+        ),
+        (
+            "egress: to nope x protocol 9",
+            "egress",
+            vec![(
+                [vec![rule(0, "nope", Some(9), &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:to",
+        ),
+        (
+            "egress-none: to nope x protocol 9",
+            "egress-none",
+            vec![(
+                [vec![rule(0, "nope", Some(9), &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:to",
+        ),
+        (
+            "plug: protocol 9 x port 70000",
+            "plug",
+            vec![(
+                [vec![rule(0, "10.0.0.0/8", Some(9), &["70000"])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:protocol",
+        ),
+        (
+            "plug-none: protocol 9 x port 70000",
+            "plug-none",
+            vec![(
+                [vec![rule(0, "10.0.0.0/8", Some(9), &["70000"])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:protocol",
+        ),
+        (
+            "egress: protocol 9 x port 70000",
+            "egress",
+            vec![(
+                [vec![rule(0, "10.0.0.0/8", Some(9), &["70000"])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:protocol",
+        ),
+        (
+            "egress-none: protocol 9 x port 70000",
+            "egress-none",
+            vec![(
+                [vec![rule(0, "10.0.0.0/8", Some(9), &["70000"])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:protocol",
+        ),
+        (
+            "plug: port 0",
+            "plug",
+            vec![(
+                [vec![rule(0, "10.0.0.0/8", None, &["0"])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:ports",
+        ),
+        (
+            "plug-none: port 0",
+            "plug-none",
+            vec![(
+                [vec![rule(0, "10.0.0.0/8", None, &["0"])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:ports",
+        ),
+        (
+            "egress: port 0",
+            "egress",
+            vec![(
+                [vec![rule(0, "10.0.0.0/8", None, &["0"])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:ports",
+        ),
+        (
+            "egress-none: port 0",
+            "egress-none",
+            vec![(
+                [vec![rule(0, "10.0.0.0/8", None, &["0"])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:ports",
+        ),
+        (
+            "plug: span 9-3",
+            "plug",
+            vec![(
+                [vec![rule(0, "10.0.0.0/8", None, &["9-3"])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:ports",
+        ),
+        (
+            "plug-none: span 9-3",
+            "plug-none",
+            vec![(
+                [vec![rule(0, "10.0.0.0/8", None, &["9-3"])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:ports",
+        ),
+        (
+            "egress: span 9-3",
+            "egress",
+            vec![(
+                [vec![rule(0, "10.0.0.0/8", None, &["9-3"])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:ports",
+        ),
+        (
+            "egress-none: span 9-3",
+            "egress-none",
+            vec![(
+                [vec![rule(0, "10.0.0.0/8", None, &["9-3"])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:ports",
+        ),
+        (
+            "plug: a port that is neither",
+            "plug",
+            vec![(
+                [vec![rule(0, "10.0.0.0/8", None, &["unset"])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:ports",
+        ),
+        (
+            "plug-none: a port that is neither",
+            "plug-none",
+            vec![(
+                [vec![rule(0, "10.0.0.0/8", None, &["unset"])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:ports",
+        ),
+        (
+            "egress: a port that is neither",
+            "egress",
+            vec![(
+                [vec![rule(0, "10.0.0.0/8", None, &["unset"])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:ports",
+        ),
+        (
+            "egress-none: a port that is neither",
+            "egress-none",
+            vec![(
+                [vec![rule(0, "10.0.0.0/8", None, &["unset"])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:ports",
+        ),
+        (
+            "plug: 32 good and a 33rd that is no rule",
+            "plug",
+            vec![(
+                [good(32), vec![rule(0, "nope", None, &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:32:to",
+        ),
+        (
+            "plug-none: 32 good and a 33rd that is no rule",
+            "plug-none",
+            vec![(
+                [good(32), vec![rule(0, "nope", None, &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:32:to",
+        ),
+        (
+            "egress: 32 good and a 33rd that is no rule",
+            "egress",
+            vec![(
+                [good(32), vec![rule(0, "nope", None, &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:32:to",
+        ),
+        (
+            "egress-none: 32 good and a 33rd that is no rule",
+            "egress-none",
+            vec![(
+                [good(32), vec![rule(0, "nope", None, &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:32:to",
+        ),
+        (
+            "plug: 33 good x names with a_b",
+            "plug",
+            vec![([good(33)].concat(), counted(1, &["a_b"]))],
+            0,
+            "over-limit:rules",
+        ),
+        (
+            "plug-none: 33 good x names with a_b",
+            "plug-none",
+            vec![([good(33)].concat(), counted(1, &["a_b"]))],
+            0,
+            "over-limit:rules",
+        ),
+        (
+            "egress: 33 good x names with a_b",
+            "egress",
+            vec![([good(33)].concat(), counted(0, &[]))],
+            0,
+            "over-limit:rules",
+        ),
+        (
+            "egress-none: 33 good x names with a_b",
+            "egress-none",
+            vec![([good(33)].concat(), counted(0, &[]))],
+            0,
+            "over-limit:rules",
+        ),
+        (
+            "plug: an IPv6 zone",
+            "plug",
+            vec![(
+                [vec![rule(0, "fe80::1%eth0", None, &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:to",
+        ),
+        (
+            "plug-none: an IPv6 zone",
+            "plug-none",
+            vec![(
+                [vec![rule(0, "fe80::1%eth0", None, &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:to",
+        ),
+        (
+            "egress: an IPv6 zone",
+            "egress",
+            vec![(
+                [vec![rule(0, "fe80::1%eth0", None, &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:to",
+        ),
+        (
+            "egress-none: an IPv6 zone",
+            "egress-none",
+            vec![(
+                [vec![rule(0, "fe80::1%eth0", None, &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:to",
+        ),
+        (
+            "plug: a prefix of 33",
+            "plug",
+            vec![(
+                [vec![rule(0, "10.0.0.0/33", None, &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:to",
+        ),
+        (
+            "plug-none: a prefix of 33",
+            "plug-none",
+            vec![(
+                [vec![rule(0, "10.0.0.0/33", None, &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:to",
+        ),
+        (
+            "egress: a prefix of 33",
+            "egress",
+            vec![(
+                [vec![rule(0, "10.0.0.0/33", None, &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:to",
+        ),
+        (
+            "egress-none: a prefix of 33",
+            "egress-none",
+            vec![(
+                [vec![rule(0, "10.0.0.0/33", None, &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:to",
+        ),
+        (
+            "plug: a leading zero",
+            "plug",
+            vec![(
+                [vec![rule(0, "010.0.0.1", None, &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:to",
+        ),
+        (
+            "plug-none: a leading zero",
+            "plug-none",
+            vec![(
+                [vec![rule(0, "010.0.0.1", None, &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:to",
+        ),
+        (
+            "egress: a leading zero",
+            "egress",
+            vec![(
+                [vec![rule(0, "010.0.0.1", None, &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:to",
+        ),
+        (
+            "egress-none: a leading zero",
+            "egress-none",
+            vec![(
+                [vec![rule(0, "010.0.0.1", None, &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "rule-not-read:0:to",
+        ),
+        (
+            "plug: a prefix with a plus",
+            "plug",
+            vec![(
+                [vec![rule(0, "10.0.0.0/+8", None, &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "ok",
+        ),
+        (
+            "plug-none: a prefix with a plus",
+            "plug-none",
+            vec![(
+                [vec![rule(0, "10.0.0.0/+8", None, &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "no-such-machine",
+        ),
+        (
+            "egress: a prefix with a plus",
+            "egress",
+            vec![(
+                [vec![rule(0, "10.0.0.0/+8", None, &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "ok",
+        ),
+        (
+            "egress-none: a prefix with a plus",
+            "egress-none",
+            vec![(
+                [vec![rule(0, "10.0.0.0/+8", None, &[])]].concat(),
+                counted(0, &[]),
+            )],
+            0,
+            "no-such-machine",
+        ),
+        (
+            "plug: 17 names with a_b",
+            "plug",
+            vec![(Vec::new(), counted(16, &["a_b"]))],
+            0,
+            "over-limit:names",
+        ),
+        (
+            "plug-none: 17 names with a_b",
+            "plug-none",
+            vec![(Vec::new(), counted(16, &["a_b"]))],
+            0,
+            "over-limit:names",
+        ),
+        (
+            "names: 17 names with a_b",
+            "names",
+            vec![(Vec::new(), counted(16, &["a_b"]))],
+            0,
+            "over-limit:names",
+        ),
+        (
+            "names-none: 17 names with a_b",
+            "names-none",
+            vec![(Vec::new(), counted(16, &["a_b"]))],
+            0,
+            "over-limit:names",
+        ),
+        (
+            "plug: a name of 253",
+            "plug",
+            vec![(Vec::new(), vec![long(253)])],
+            0,
+            "ok",
+        ),
+        (
+            "plug-none: a name of 253",
+            "plug-none",
+            vec![(Vec::new(), vec![long(253)])],
+            0,
+            "no-such-machine",
+        ),
+        (
+            "names: a name of 253",
+            "names",
+            vec![(Vec::new(), vec![long(253)])],
+            0,
+            "ok",
+        ),
+        (
+            "names-none: a name of 253",
+            "names-none",
+            vec![(Vec::new(), vec![long(253)])],
+            0,
+            "no-such-machine",
+        ),
+        (
+            "plug: a name of 254",
+            "plug",
+            vec![(Vec::new(), vec![long(254)])],
+            0,
+            "not-a-name:254",
+        ),
+        (
+            "plug-none: a name of 254",
+            "plug-none",
+            vec![(Vec::new(), vec![long(254)])],
+            0,
+            "not-a-name:254",
+        ),
+        (
+            "names: a name of 254",
+            "names",
+            vec![(Vec::new(), vec![long(254)])],
+            0,
+            "not-a-name:254",
+        ),
+        (
+            "names-none: a name of 254",
+            "names-none",
+            vec![(Vec::new(), vec![long(254)])],
+            0,
+            "not-a-name:254",
+        ),
+        (
+            "plug: a label of 63",
+            "plug",
+            vec![(Vec::new(), vec![label(63)])],
+            0,
+            "ok",
+        ),
+        (
+            "plug-none: a label of 63",
+            "plug-none",
+            vec![(Vec::new(), vec![label(63)])],
+            0,
+            "no-such-machine",
+        ),
+        (
+            "names: a label of 63",
+            "names",
+            vec![(Vec::new(), vec![label(63)])],
+            0,
+            "ok",
+        ),
+        (
+            "names-none: a label of 63",
+            "names-none",
+            vec![(Vec::new(), vec![label(63)])],
+            0,
+            "no-such-machine",
+        ),
+        (
+            "plug: a label of 64",
+            "plug",
+            vec![(Vec::new(), vec![label(64)])],
+            0,
+            "not-a-name:73",
+        ),
+        (
+            "plug-none: a label of 64",
+            "plug-none",
+            vec![(Vec::new(), vec![label(64)])],
+            0,
+            "not-a-name:73",
+        ),
+        (
+            "names: a label of 64",
+            "names",
+            vec![(Vec::new(), vec![label(64)])],
+            0,
+            "not-a-name:73",
+        ),
+        (
+            "names-none: a label of 64",
+            "names-none",
+            vec![(Vec::new(), vec![label(64)])],
+            0,
+            "not-a-name:73",
+        ),
+        (
+            "plug: x.internal..",
+            "plug",
+            vec![(Vec::new(), names(&["x.internal.."]))],
+            0,
+            "not-a-name:x.internal..",
+        ),
+        (
+            "plug-none: x.internal..",
+            "plug-none",
+            vec![(Vec::new(), names(&["x.internal.."]))],
+            0,
+            "not-a-name:x.internal..",
+        ),
+        (
+            "names: x.internal..",
+            "names",
+            vec![(Vec::new(), names(&["x.internal.."]))],
+            0,
+            "not-a-name:x.internal..",
+        ),
+        (
+            "names-none: x.internal..",
+            "names-none",
+            vec![(Vec::new(), names(&["x.internal.."]))],
+            0,
+            "not-a-name:x.internal..",
+        ),
+        (
+            "plug: -a.internal",
+            "plug",
+            vec![(Vec::new(), names(&["-a.internal"]))],
+            0,
+            "ok",
+        ),
+        (
+            "plug-none: -a.internal",
+            "plug-none",
+            vec![(Vec::new(), names(&["-a.internal"]))],
+            0,
+            "no-such-machine",
+        ),
+        (
+            "names: -a.internal",
+            "names",
+            vec![(Vec::new(), names(&["-a.internal"]))],
+            0,
+            "ok",
+        ),
+        (
+            "names-none: -a.internal",
+            "names-none",
+            vec![(Vec::new(), names(&["-a.internal"]))],
+            0,
+            "no-such-machine",
+        ),
+        (
+            "plug: é.internal",
+            "plug",
+            vec![(Vec::new(), names(&["é.internal"]))],
+            0,
+            "not-a-name:é.internal",
+        ),
+        (
+            "plug-none: é.internal",
+            "plug-none",
+            vec![(Vec::new(), names(&["é.internal"]))],
+            0,
+            "not-a-name:é.internal",
+        ),
+        (
+            "names: é.internal",
+            "names",
+            vec![(Vec::new(), names(&["é.internal"]))],
+            0,
+            "not-a-name:é.internal",
+        ),
+        (
+            "names-none: é.internal",
+            "names-none",
+            vec![(Vec::new(), names(&["é.internal"]))],
+            0,
+            "not-a-name:é.internal",
+        ),
+        (
+            "plug: an empty name",
+            "plug",
+            vec![(Vec::new(), names(&["x.internal", ""]))],
+            0,
+            "not-given:device.net.names[1]",
+        ),
+        (
+            "plug-none: an empty name",
+            "plug-none",
+            vec![(Vec::new(), names(&["x.internal", ""]))],
+            0,
+            "not-given:device.net.names[1]",
+        ),
+        (
+            "names: an empty name",
+            "names",
+            vec![(Vec::new(), names(&["x.internal", ""]))],
+            0,
+            "not-given:names[1]",
+        ),
+        (
+            "names-none: an empty name",
+            "names-none",
+            vec![(Vec::new(), names(&["x.internal", ""]))],
+            0,
+            "not-given:names[1]",
+        ),
+        (
+            "create: an empty name",
+            "create",
+            vec![(Vec::new(), names(&["x.internal", ""]))],
+            0,
+            "not-given:devices[1].net.names[1]",
+        ),
+        (
+            "create: names are kept lowered and without the dot",
+            "create-kept",
+            vec![(Vec::new(), names(&["Web.Internal.", "x.internal"]))],
+            0,
+            "kept:web.internal,x.internal",
+        ),
+        (
+            "plug: names are kept lowered and without the dot",
+            "plug",
+            vec![(Vec::new(), names(&["Web.Internal.", "x.internal"]))],
+            0,
+            "kept:web.internal,x.internal",
+        ),
+        (
+            "names: names are kept lowered and without the dot",
+            "names",
+            vec![(Vec::new(), names(&["Web.Internal.", "x.internal"]))],
+            0,
+            "kept:web.internal,x.internal",
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn a_nets_rules_and_names_are_answered_as_the_typescript_fake_answers_them_row_for_row() {
+    use virtax_machine::proto::{Egress, Rules, egress};
+    tokio::time::timeout(std::time::Duration::from_secs(300), async {
+        let directory = tempfile::tempdir().unwrap();
+        let address = loopback();
+        let config = configure(directory.path(), address);
+        let mut running = Running::start(
+            env!("CARGO_BIN_EXE_virtax-control"),
+            &["--config", config.to_str().unwrap()],
+        );
+        let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+        let proof = common::operator(&config).await;
+        led(&api, &proof).await;
+        let app = machine(&api, &proof, &mut running, address).await;
+        let mut machines = MachineClient::with_interceptor(api.clone(), proof.clone());
+        let placed = machines
+            .get(machine::GetRequest {
+                machine: app.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let network = placed
+            .shape
+            .as_ref()
+            .unwrap()
+            .devices
+            .iter()
+            .find_map(|device| match &device.kind {
+                Some(device::Kind::Net(net)) => Some(net.network.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let net =
+            |name: String, rules: Vec<virtax_machine::proto::Rule>, names: Vec<String>| Device {
+                kind: Some(device::Kind::Net(NetDevice {
+                    name,
+                    network: network.clone(),
+                    address: None,
+                    egress: (!rules.is_empty()).then_some(Egress {
+                        egress: Some(egress::Egress::Rules(Rules { rules })),
+                    }),
+                    names,
+                })),
+            };
+        let start = |disk: String| {
+            Some(Start {
+                from: Some(start::From::Oci(Box::new(FromOci {
+                    disk,
+                    size: Some(Size {
+                        cpus: 1,
+                        memory: 1 << 30,
+                        most: None,
+                    }),
+                    inside: Some(Inside {
+                        run: Some(Run {
+                            command: vec!["sleep".to_owned(), "infinity".to_owned()],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                }))),
+            })
+        };
+        let names_of = |placed: &virtax_cluster::proto::Placed, name: &str| {
+            placed
+                .shape
+                .iter()
+                .flat_map(|shape| &shape.devices)
+                .find_map(|device| match &device.kind {
+                    Some(device::Kind::Net(net)) if net.name == name => Some(net.names.join(",")),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        };
+        let mut answers = Vec::new();
+        for (at, (label, call, nets, name, _)) in pairs().into_iter().enumerate() {
+            let plugged = format!("p{at}");
+            let machine_of = |call: &str| {
+                if call.ends_with("-none") {
+                    "mch_none".to_owned()
+                } else {
+                    app.clone()
+                }
+            };
+            let (rules, names) = nets[0].clone();
+            let answer = match call {
+                "create" | "create-kept" => {
+                    let disk = if call == "create-kept" {
+                        ready_disk(&api, &proof, &mut running, address).await
+                    } else {
+                        "dsk_none".to_owned()
+                    };
+                    let mut devices = vec![net("eth0".to_owned(), Vec::new(), Vec::new())];
+                    devices.extend(
+                        nets.into_iter()
+                            .enumerate()
+                            .map(|(k, (rules, names))| net(format!("c{k}"), rules, names)),
+                    );
+                    machines
+                        .create(machine::CreateRequest {
+                            start: start(disk),
+                            described: (name > 0).then(|| "n".repeat(name)).map(|name| Described {
+                                name: Some(name),
+                                labels: None,
+                                tags: None,
+                            }),
+                            devices,
+                            on: None,
+                        })
+                        .await
+                        .map(|made| format!("kept:{}", names_of(made.get_ref(), "c0")))
+                }
+                "plug" | "plug-none" => machines
+                    .plug(machine::PlugRequest {
+                        machine: machine_of(call),
+                        device: Some(net(plugged.clone(), rules, names)),
+                    })
+                    .await
+                    .map(|made| format!("kept:{}", names_of(made.get_ref(), &plugged))),
+                "names" | "names-none" => machines
+                    .names(machine::NamesRequest {
+                        machine: machine_of(call),
+                        net: "eth0".to_owned(),
+                        names,
+                    })
+                    .await
+                    .map(|made| format!("kept:{}", names_of(made.get_ref(), "eth0"))),
+                _ => machines
+                    .egress(machine::EgressRequest {
+                        machine: machine_of(call),
+                        net: "eth0".to_owned(),
+                        egress: Some(Egress {
+                            egress: Some(egress::Egress::Rules(Rules { rules })),
+                        }),
+                    })
+                    .await
+                    .map(|_| "ok".to_owned()),
+            };
+            answers.push((
+                label,
+                match answer {
+                    Ok(kept) => kept,
+                    Err(status) => answered(&status),
+                },
+            ));
+        }
+        let expected: Vec<(&str, String)> = pairs()
+            .into_iter()
+            .map(|(label, _, _, _, expect)| (label, expect.to_owned()))
+            .collect();
+        let answers: Vec<(&str, String)> = answers
+            .into_iter()
+            .zip(&expected)
+            .map(|((label, answer), (_, expect))| {
+                (
+                    label,
+                    if answer.starts_with("kept:") && !expect.starts_with("kept:") {
+                        "ok".to_owned()
+                    } else {
+                        answer
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(answers, expected);
+    })
+    .await
+    .expect("the test ends in time");
+}
+
+async fn ready_disk(
+    api: &Channel,
+    proof: &virtax_control_api::proof::Proof,
+    running: &mut Running,
+    address: Ipv4Addr,
+) -> String {
+    let key: NodeKey = toml::Value::String("node-key".to_owned())
+        .try_into()
+        .expect("the disk is made");
+    let nodes_at = tcp(running, SocketAddr::new(address.into(), ports::NODES)).await;
+    let mut up = NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry());
+    let mut disks = DiskClient::with_interceptor(api.clone(), proof.clone());
+    let made = disks
+        .create(disk::CreateRequest {
+            size: 1 << 30,
+            described: named("kept"),
+        })
+        .await
+        .expect("the disk is made")
+        .into_inner();
+    up.propose(ProposeRequest {
+        from: "worker-0".to_owned(),
+        change: Some(Change {
+            change: Some(change::Change::Reported(Reported {
+                reported: Some(reported::Reported::Ready(ReadyDisk {
+                    disk: made.id.clone(),
+                    size: 0,
+                    says: None,
+                })),
+                ..Default::default()
+            })),
+        }),
+        trace: None,
+    })
+    .await
+    .expect("the disk is made");
+    disks
+        .ready(disk::ReadyRequest {
+            disk: made.id.clone(),
+        })
+        .await
+        .expect("the disk is made");
+    made.id
+}

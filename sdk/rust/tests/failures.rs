@@ -93,6 +93,25 @@ fn table() -> Vec<Sent> {
         },
         Sent {
             code: Code::InvalidArgument,
+            sentence: "a name, a label or a tag is longer than it may be, or there are too many of something",
+            name: "virtax.machine.OverLimit",
+            detail: model::OverLimit {
+                what: model::over_limit::What::From.into(),
+            }
+            .encode_to_vec(),
+            shown: &["what from"],
+            class: Class::Invalid,
+            is: |e| {
+                matches!(
+                    e,
+                    Error::Invalid(Invalid::OverLimit {
+                        what: Limited::From
+                    })
+                )
+            },
+        },
+        Sent {
+            code: Code::InvalidArgument,
             sentence: "the request leaves out egress",
             name: "virtax.NotGiven",
             detail: virtax_machine::refused::NotGiven {

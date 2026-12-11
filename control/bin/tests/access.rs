@@ -266,6 +266,34 @@ async fn a_person_signs_in_makes_a_key_pairs_a_program_and_nothing_is_open_witho
             .unwrap()
             .into_inner();
         let key = made.key.unwrap();
+        let long = || {
+            Some(virtax_machine::proto::Described {
+                name: Some("n".repeat(129)),
+                labels: None,
+                tags: None,
+            })
+        };
+        for refused in [
+            signed_in
+                .create_key(access::CreateKeyRequest {
+                    expires: None,
+                    described: long(),
+                })
+                .await
+                .unwrap_err(),
+            signed_in
+                .update_key(access::UpdateKeyRequest {
+                    key: key.id.clone(),
+                    described: long(),
+                })
+                .await
+                .unwrap_err(),
+        ] {
+            let over: virtax_machine::proto::OverLimit =
+                virtax_program::failure_detail(&refused, "virtax.machine.OverLimit")
+                    .expect("a name over the limit is OverLimit");
+            assert_eq!(over.what(), virtax_machine::proto::over_limit::What::Name);
+        }
         let mut with_key = access(&api, &made.secret);
         let me = with_key
             .me(access::MeRequest {})
