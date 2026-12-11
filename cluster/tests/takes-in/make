@@ -52,11 +52,12 @@ CARGO_TARGET_DIR="${TAKES_IN_TARGET:-$root/target/takes-in-base}" \
 : > "$work/written-by"
 for fixture in "${fixtures[@]}"; do
     read -r name seed rules applied mode <<< "$fixture"
-    rm -rf "$work/keep"
+    rm -rf "$work/keep" "$work/end.state"
     "${TAKES_IN_TARGET:-$root/target/takes-in-base}/release/examples/keep_seed" \
         "$seed" "$rules" "$applied" "$mode" "$work/keep"
-    # The log's journal is a sparse file of 64 MiB: kept as a sparse tar.
-    tar -C "$work" --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cSzf "$here/$name.tar.gz" keep
+    # The log's journal is a sparse file of 64 MiB: kept as a sparse tar,
+    # with end.state beside the keep where the mode writes one.
+    tar -C "$work" --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cSzf "$here/$name.tar.gz" keep $([ -f "$work/end.state" ] && echo end.state)
     printf '%s %s seed %s rules %s applied %s mode %s\n' "$name" "$base" "$seed" "$rules" "$applied" "$mode" >> "$work/written-by"
 done
 cp "$work/written-by" "$here/written-by"

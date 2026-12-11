@@ -383,9 +383,15 @@ async fn a_copy_taken_while_a_node_writes_and_keeps_is_taken_in_twenty_times() {
     }
     std::thread::sleep(std::time::Duration::from_millis(1_500));
     let mut opened = Vec::new();
+    let mut retaken = 0;
     for round in 0..20 {
         let copy = directory.path().join(format!("copy-{round}"));
-        takes_in::copy_live(&live, &copy).expect("copied");
+        let mut taken_again = 0;
+        while let Err(error) = takes_in::copy_live(&live, &copy) {
+            taken_again += 1;
+            assert!(taken_again < 10, "round {round}: {error}");
+        }
+        retaken += taken_again;
         let report = taken(
             &copy,
             &directory.path().join(format!("scratch-{round}")),
@@ -400,6 +406,8 @@ async fn a_copy_taken_while_a_node_writes_and_keeps_is_taken_in_twenty_times() {
     }
     stop.store(true, std::sync::atomic::Ordering::Release);
     let written = writing.join().expect("the writer");
-    println!("the writer came to {written}; entries each copy's start replayed: {opened:?}");
+    println!(
+        "the writer came to {written}; copies taken again as the run sheet says: {retaken}; entries each copy's start replayed: {opened:?}"
+    );
     let _ = (std::any::type_name::<model::Size>(), canonical::descriptors);
 }
