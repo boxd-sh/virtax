@@ -102,14 +102,17 @@ pub fn raise(state: &State, controls: &[String]) -> Option<Raise> {
 /// every node applies as the raise's own apply judges it (`all_can`), and
 /// more: every control node the configuration names must have said it, so
 /// that the leader never proposes a raise the apply would refuse, nor one
-/// past a control node that has not said its build yet.
+/// past a control node that has not said its build yet. Never past what
+/// this build applies, whatever the nodes said: a leader does not propose
+/// rules it would be held at.
 pub fn raisable(state: &State, controls: &[String]) -> Option<u32> {
     let agreed = crate::rules_of(state);
     let nodes = said_by_all(state, controls);
     let newest = nodes
         .iter()
         .map(|(_, applies)| applies.map(|applies| applies.to))
-        .min()??;
+        .min()??
+        .min(crate::APPLIES.to);
     (newest > agreed
         && nodes.iter().all(|(_, applies)| can(*applies, newest))
         && all_can(state, newest))

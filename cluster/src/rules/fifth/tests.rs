@@ -94,20 +94,31 @@ fn this_build_never_raises_to_the_fifth_rules() {
 
 #[test]
 fn the_raise_to_the_fifth_rules_by_its_change_does_what_the_tests_raise_does() {
-    let controls = [String::from("ctl-0")];
     for rules in 1..RULES {
         let mut by_change = cluster(rules, FIFTH);
-        assert_eq!(
-            crate::rules::raisable(&by_change, &controls),
-            Some(RULES),
-            "a cluster whose nodes all apply the fifth rules is raised to them"
-        );
         let mut by_test = by_change.clone();
         let outcome = apply_to(&mut by_change, raise(RULES));
         assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
         raised(&mut by_test);
         assert!(crate::rules::fifth(&by_change));
         assert!(by_change == by_test, "from rules {rules}");
+    }
+}
+
+/// A record that every node applies the fifth rules (left, say, by builds
+/// rolled back since) does not make a leader of this build propose them:
+/// it proposes no rules past its own, and so is never held at its own
+/// proposal.
+#[test]
+fn a_leader_proposes_no_rules_its_own_build_does_not_apply() {
+    let controls = [String::from("ctl-0")];
+    for rules in 1..=crate::APPLIES.to {
+        let state = cluster(rules, FIFTH);
+        assert_eq!(
+            crate::rules::raisable(&state, &controls),
+            (rules < crate::APPLIES.to).then_some(crate::APPLIES.to),
+            "agreed {rules}, every node said it applies 1 to 5"
+        );
     }
 }
 
@@ -118,8 +129,9 @@ fn the_tests_raise_never_lowers_the_rules() {
     assert_eq!(state.rules, 7);
 }
 
-const COMPARED: [&str; 12] = [
-    ">=5", ">4", "==5", "!=5", "<5", "<=4", "5<=", "4<", "5==", "5!=", "5>", "4>=",
+const COMPARED: [&str; 16] = [
+    ">=5", ">4", "==5", "!=5", "<5", "<=4", "5<=", "4<", "5==", "5!=", "5>", "4>=", "5=>", "5..",
+    "..5", "..=4",
 ];
 
 const OPERATORS: [&str; 6] = [">=", "<=", "==", "!=", ">", "<"];
@@ -168,29 +180,86 @@ fn compared_with_a_constant(line: &str) -> bool {
     })
 }
 
-/// The lines of `text` that compare rules with the fifth: whitespace taken
-/// out, a line naming rules beside one of [`COMPARED`], or beside a
-/// comparison with a constant ([`compared_with_a_constant`]), or naming the
-/// fifth rules' own number, `fifth::RULES`. Comment lines are not read.
-fn compared_with_the_fifth(text: &str) -> Vec<String> {
-    text.lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .filter(|line| {
-            let squeezed: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-            let lower = squeezed.to_lowercase();
-            let by_number = COMPARED.iter().any(|compared| {
-                lower.match_indices(compared).any(|(at, _)| {
-                    let after = lower[at + compared.len()..].chars().next();
-                    let before = lower[..at].chars().next_back();
-                    !after.is_some_and(|c| c.is_ascii_digit())
-                        && !before.is_some_and(|c| c.is_ascii_digit())
-                })
-            });
-            squeezed.contains("fifth::RULES")
-                || lower.contains("rules") && (by_number || compared_with_a_constant(line))
+/// The name a `let` binds on `line`, if it binds one name.
+fn bound(line: &str) -> Option<String> {
+    let rest = line.trim_start().strip_prefix("let ")?;
+    let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    (!name.is_empty() && name != "_").then_some(name)
+}
+
+/// Whether `line` reads the agreed rules whole: `rules_of(..)`, or a
+/// `rules` field read as it is (not indexed, not walked).
+fn agreed_rules(line: &str) -> bool {
+    line.contains("rules_of(")
+        || line.match_indices(".rules").any(|(at, _)| {
+            !line[at + ".rules".len()..]
+                .starts_with(|c: char| c.is_ascii_alphanumeric() || "_[.(".contains(c))
         })
-        .map(|line| line.trim().to_owned())
-        .collect()
+}
+
+/// Whether `lower` holds `name` as a word of its own.
+fn word_in(lower: &str, name: &str) -> bool {
+    lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|word| word == name)
+}
+
+/// The lines of `text` that compare rules with the fifth: whitespace taken
+/// out, a line naming rules beside one of [`COMPARED`], beside a
+/// comparison with a constant ([`compared_with_a_constant`]) or beside the
+/// number after this build's (`APPLIES.to + 1`, `RULES + 1`), or naming
+/// the fifth rules' own number, `fifth::RULES`. A name a `let` binds from
+/// a line naming rules names rules on the lines after it, and an arm of a
+/// `match` on rules (`5 =>`, `5..`) is read as naming rules. Comment lines
+/// are not read.
+fn compared_with_the_fifth(text: &str) -> Vec<String> {
+    let mut bindings: Vec<String> = Vec::new();
+    let mut depth: i64 = 0;
+    let mut matched: Option<i64> = None;
+    let mut found = Vec::new();
+    for line in text.lines() {
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        let squeezed: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+        let lower = squeezed.to_lowercase();
+        let spaced = line.to_lowercase();
+        let names_rules =
+            lower.contains("rules") || bindings.iter().any(|name| word_in(&spaced, name));
+        let by_number = COMPARED.iter().any(|compared| {
+            lower.match_indices(compared).any(|(at, _)| {
+                let after = lower[at + compared.len()..].chars().next();
+                let before = lower[..at].chars().next_back();
+                !after.is_some_and(|c| c.is_ascii_digit())
+                    && !before.is_some_and(|c| c.is_ascii_digit())
+            })
+        });
+        let past_this_build = squeezed.contains("APPLIES.to+1") || squeezed.contains("RULES+1");
+        if squeezed.contains("fifth::RULES")
+            || (names_rules || matched.is_some())
+                && (by_number || past_this_build || compared_with_a_constant(line))
+        {
+            found.push(line.trim().to_owned());
+        }
+        if let Some(name) = bound(line)
+            && agreed_rules(line)
+        {
+            bindings.push(name.to_lowercase());
+        }
+        if names_rules && matched.is_none() && word_in(&spaced, "match") {
+            matched = Some(depth);
+        }
+        depth += i64::try_from(line.matches('{').count()).unwrap_or(0)
+            - i64::try_from(line.matches('}').count()).unwrap_or(0);
+        if matched.is_some_and(|at| depth <= at) {
+            matched = None;
+        }
+    }
+    found
 }
 
 /// Product code and tests ask whether the fifth rules are agreed through
@@ -236,8 +305,31 @@ fn a_comparison_of_rules_with_the_fifth_is_found_however_it_is_written() {
         "let raised = state.rules >= crate::rules::fifth::RULES;",
         "if NEWEST_RULES <= rules_of(&state) {",
         "use crate::rules::fifth::RULES;",
+        "if (5..).contains(&state.rules) {",
+        "if state.rules == crate::APPLIES.to + 1 {",
+        "let newer = rules_of(state) >= RULES + 1;",
     ] {
         assert_eq!(compared_with_the_fifth(line).len(), 1, "not found: {line}");
+    }
+    for (text, line) in [
+        (
+            "match crate::rules_of(state) {\n    5 => true,\n    _ => false,\n}",
+            "5 => true,",
+        ),
+        (
+            "match state.rules {\n    5.. => keyed(),\n    _ => placed(),\n}",
+            "5.. => keyed(),",
+        ),
+        (
+            "let agreed = crate::rules_of(state);\nlet keyed = agreed >= 5;",
+            "let keyed = agreed >= 5;",
+        ),
+    ] {
+        assert_eq!(
+            compared_with_the_fifth(text),
+            [line],
+            "not found in: {text}"
+        );
     }
     for line in [
         "if crate::rules_of(state) >= 4 {",
@@ -249,6 +341,10 @@ fn a_comparison_of_rules_with_the_fifth_is_found_however_it_is_written() {
         "let compact = self.rules.load(Ordering::Acquire) >= super::entry::COMPACT_RULES;",
         "fn rules(state: &State) -> Vec<Rule> {",
         "let rules: Vec<u32> = RULES.to_vec();",
+        "let agreed = crate::rules_of(state);\nlet keyed = agreed >= 4;",
+        "match kind {\n    5 => one(),\n    _ => other(),\n}\nlet older = rules_of(state) < 4;",
+        "let rule = &egress.rules[at];\nif rule.first == 0 && rule.last == u16::MAX {",
+        "match crate::rules_of(state) {\n    4 => old(),\n    _ => new(),\n}\nlet x = 5..9;",
     ] {
         assert_eq!(
             compared_with_the_fifth(line),
@@ -287,6 +383,14 @@ fn lists_in_the_rest() -> Vec<String> {
 #[test]
 fn the_fifth_rules_are_offered_only_once_every_list_of_the_state_is_held() {
     let left = lists_in_the_rest();
+    let mut listed: Vec<&str> = crate::proto::LISTS_IN_THE_REST.to_vec();
+    let mut described: Vec<&str> = left.iter().map(String::as_str).collect();
+    listed.sort_unstable();
+    described.sort_unstable();
+    assert_eq!(
+        described, listed,
+        "the protocol's list, which the flip's const assert reads, is the descriptor's"
+    );
     assert!(
         crate::APPLIES.to < RULES || left.is_empty(),
         "a build offers the fifth rules while these stand in the rest: {left:?}"

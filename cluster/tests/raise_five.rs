@@ -30,7 +30,7 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use virtax_cluster::apply::Outcome;
 use virtax_cluster::proto;
-use virtax_cluster::state::Tables;
+use virtax_cluster::state::{State, Tables};
 use virtax_machine::proto as model;
 
 const SEEDS: [u64; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
@@ -236,12 +236,14 @@ fn run(
     seed: u64,
     changes: &[proto::Change],
     raised: Option<usize>,
+    tamper: fn(&mut State),
 ) -> (Marks, Vec<u8>) {
     let mut state = adapter::hold_whole(&generator::start(BELOW, seed));
     let mut marks = Vec::with_capacity(changes.len());
     for (at, change) in changes.iter().enumerate() {
         if raised == Some(at) {
             virtax_cluster::rules::fifth::raised(&mut state);
+            tamper(&mut state);
         }
         let outcome = adapter::apply(&mut state, change.clone());
         let whole = adapter::whole(&state).encode_to_vec();
@@ -252,6 +254,7 @@ fn run(
     }
     if raised == Some(changes.len()) {
         virtax_cluster::rules::fifth::raised(&mut state);
+        tamper(&mut state);
     }
     assert_eq!(
         virtax_cluster::rules::fifth(&state),
@@ -304,6 +307,25 @@ enum Parted {
     Last,
 }
 
+/// `changes` run at the fourth rules throughout (run A) and raised to the
+/// fifth before each step of `at` (run B, `tamper` done to it right after
+/// the raise): where each run B first parts from run A.
+fn two_runs(
+    compared: &Compared,
+    seed: u64,
+    changes: &[proto::Change],
+    at: &[usize],
+    tamper: fn(&mut State),
+) -> Vec<(usize, Parted)> {
+    let below = run(compared, seed, changes, None, |_| {});
+    at.iter()
+        .map(|at| {
+            let raised = run(compared, seed, changes, Some(*at), tamper);
+            (*at, parted(&below, &raised))
+        })
+        .collect()
+}
+
 fn parted(below: &(Marks, Vec<u8>), raised: &(Marks, Vec<u8>)) -> Parted {
     for (at, (one, other)) in below.0.iter().zip(&raised.0).enumerate() {
         if one.0 != other.0 {
@@ -343,14 +365,16 @@ fn a_log_raised_to_the_fifth_rules_at_any_step_gives_what_it_gives_at_the_fourth
                         .iter()
                         .map(|change| lifted::lifted(&compared.pool, change, BELOW))
                         .collect();
-                    let below = run(compared, *seed, &changes, None);
-                    raised_at(*seed, changes.len())
-                        .into_iter()
-                        .map(|at| {
-                            let raised = run(compared, *seed, &changes, Some(at));
-                            (*seed, at, changes.clone(), parted(&below, &raised))
-                        })
-                        .collect::<Vec<_>>()
+                    two_runs(
+                        compared,
+                        *seed,
+                        &changes,
+                        &raised_at(*seed, changes.len()),
+                        |_| {},
+                    )
+                    .into_iter()
+                    .map(|(at, parted)| (*seed, at, changes.clone(), parted))
+                    .collect::<Vec<_>>()
                 })
             })
             .collect();
@@ -401,4 +425,40 @@ fn a_log_raised_to_the_fifth_rules_at_any_step_gives_what_it_gives_at_the_fourth
         unseen.is_empty(),
         "listed as differing, never seen to: {unseen:?}"
     );
+}
+
+/// The comparison is held to seeing a difference: a run B made to differ
+/// right after the raise (an account it alone holds) parts from run A at
+/// once, wherever it is raised, in the state; and a run B left alone parts
+/// nowhere.
+#[test]
+fn the_two_runs_part_where_the_raised_one_differs() {
+    let compared = Compared::new();
+    let seed = 1;
+    let changes: Vec<proto::Change> = generator::generated(seed, 40)
+        .iter()
+        .map(|change| lifted::lifted(&compared.pool, change, BELOW))
+        .collect();
+    let at = [0, 20, changes.len()];
+    let differing = two_runs(&compared, seed, &changes, &at, |state| {
+        let Ok(_) = state.put::<virtax_cluster::state::Accounts>(proto::AcmeAccount {
+            issuer: String::from("https://only.in.run.b"),
+            ..Default::default()
+        });
+    });
+    for (raised, parted) in &differing {
+        match parted {
+            Parted::At { at, what: "state" } if at == raised => {}
+            Parted::Last if *raised == changes.len() => {}
+            _ => panic!(
+                "raised before change {raised}: the comparison does not see run B's own account"
+            ),
+        }
+    }
+    for (raised, parted) in two_runs(&compared, seed, &changes, &at, |_| {}) {
+        assert!(
+            matches!(parted, Parted::Same),
+            "raised before change {raised}: run B parts from run A with nothing done to it"
+        );
+    }
 }
