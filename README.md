@@ -1,6 +1,7 @@
 # Virtax
 
-Virtax is an open source virtualization platform that gives every team the primitives to build its own compute platform, on infrastructure it owns. Fast microVMs and their orchestration are one system, built to run thousands of machines from one template.
+Virtax is an open source, fully integrated, and performance focused virtualization platform.
+Fast microVMs, orchestration across nodes, storage and network management, all under a unified, easy to use API.
 
 ## Why
 
