@@ -1186,10 +1186,23 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         let places = |state: &virtax_cluster::state::State| -> Vec<virtax_cluster::proto::Segment> {
             state.segments().iter().cloned().collect()
         };
+        let had = |state: &virtax_cluster::state::State| {
+            let mut places: Vec<_> = places(state)
+                .into_iter()
+                .filter(|place| {
+                    !matches!(
+                        place.r#use,
+                        Some(virtax_cluster::proto::segment::Use::Free(_)) | None
+                    )
+                })
+                .collect();
+            places.sort_by(|one, other| (&one.on, one.at).cmp(&(&other.on, other.at)));
+            places
+        };
         assert_eq!(
-            places(&learned),
-            places(&leader),
-            "the snapshot carried every place in its order"
+            had(&learned),
+            had(&leader),
+            "the snapshot carried every place someone has: from rules 5 the places are kept as runs, in the order of their keys, and a free one is in no run"
         );
         let granted: Vec<u64> = places(&leader)
             .iter()
@@ -1218,13 +1231,13 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
             .map(String::from)
             .collect();
         assert!(
-            names.ends_with(&[String::from("worker-9"), String::from("ingress-9")]),
+            names.contains(&String::from("worker-9")) && names.contains(&String::from("ingress-9")),
             "{names:?}"
         );
         assert_eq!(
             members(&learned),
             members(&leader),
-            "the snapshot carried every member, in join order"
+            "the snapshot carried every member, in the order of their keys"
         );
         let points = |state: &virtax_cluster::state::State| {
             (
@@ -1249,8 +1262,8 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         assert_eq!(ids(&learned), ids(&leader), "in blob order");
         let (made, taken) = ids(&leader);
         assert!(
-            made.ends_with(&[String::from("pnt-1")]) && taken.ends_with(&[String::from("pnt-1")]),
-            "the point captured here and what was taken of it come last: {made:?} {taken:?}"
+            made.contains(&String::from("pnt-1")) && taken.contains(&String::from("pnt-1")),
+            "the point captured here and what was taken of it are there: {made:?} {taken:?}"
         );
         assert_eq!(
             points(&learned),
@@ -1266,13 +1279,15 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         };
         let made = disks(&leader);
         assert!(
-            made.ends_with(&["dsk-a", "dsk-b", "dsk_b", "dsk_a", "dsk-r"].map(String::from)),
-            "the disks made here come last, in the order they were made: {made:?}"
+            ["dsk-a", "dsk-b", "dsk_b", "dsk_a", "dsk-r"]
+                .iter()
+                .all(|disk| made.contains(&String::from(*disk))),
+            "the disks made here are there: {made:?}"
         );
         assert_eq!(
             disks(&learned),
             disks(&leader),
-            "the snapshot carried every disk, in the order they were made"
+            "the snapshot carried every disk, in the order of their keys"
         );
         assert!(
             *learned == *leader,
