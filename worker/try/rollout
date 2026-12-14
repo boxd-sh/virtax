@@ -67,6 +67,10 @@
 #               puts memory away
 #   --reuse-file  with --put-away: a file already at put_away's path is the
 #               worker's own from before, and is used again
+#   --keep-replay  leave the replay gate's directory on ctl-0 (the copy of
+#               control's keep and what both replays said), to look into;
+#               without it the directory is removed, whether the gate passed
+#               or failed
 #   --unset=KEY take KEY out of [own] in each rolled worker's node.toml
 #   --own=KEY=VALUE  set KEY to the TOML VALUE under [own] in each rolled
 #               worker's node.toml (the file is kept and put back on a failure)
@@ -180,7 +184,7 @@ firmware_sha256=dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624
 releases_url=${VIRTAX_RELEASES_URL:-https://storage.googleapis.com/virtax-releases}
 programs=(virtax-worker virtax-vmm virtax-control virtax-console virtax-ingress vx)
 
-dry_run="" module="" beside="" one_by_one="" through_points="" put_away="" reuse_file="" cross_build=""
+dry_run="" module="" beside="" one_by_one="" through_points="" put_away="" reuse_file="" cross_build="" keep_replay=""
 own_keys=()
 given=()
 for argument in "$@"; do
@@ -193,6 +197,7 @@ for argument in "$@"; do
     --cross-build) cross_build=1 ;;
     --put-away) put_away=1 ;;
     --reuse-file) reuse_file=1 ;;
+    --keep-replay) keep_replay=1 ;;
     --unset=*) own_keys+=("${argument#--unset=}=") ;;
     --own=*) own_keys+=("${argument#--own=}") ;;
     --*) echo "rollout: no flag $argument" >&2; exit 2 ;;
@@ -1016,10 +1021,10 @@ control_record() {
     machines=$(vx_on_control "$sha" --json machine list) || return 1
     pool=$(vx_on_control "$sha" --json cluster pool) || return 1
     asked=$(ssh "$control_host" "python3 - $(printf '%q' "$worker")" <<<"$control_asked") || return 1
-    python3 -c '
+    printf '%s\0%s\0%s\0%s' "$nodes" "$machines" "$pool" "$asked" | python3 -c '
 import json, sys
 worker = sys.argv[1]
-nodes, machines, pool, asked = (json.loads(text) for text in sys.argv[2:6])
+nodes, machines, pool, asked = (json.loads(text) for text in sys.stdin.read().split("\0"))
 member = next((m for m in nodes.get("members", []) if m.get("name") == worker), None)
 out = {"asked": asked["asked"], "member": member is not None,
        "membership": None if member is None else member.get("membership", "serving"),
@@ -1032,7 +1037,7 @@ for machine in machines.get("machines", []):
 handed = sum(by.get("handed", 0) for volume in pool.get("volumes", []) for by in volume.get("by", []) if by.get("node") == worker)
 out["handed"] = handed
 out["segments"] = -(-handed // (64 << 20))
-print(json.dumps(out, sort_keys=True))' "$worker" "$nodes" "$machines" "$pool" "$asked"
+print(json.dumps(out, sort_keys=True))' "$worker"
 }
 
 # Looks at processes only by /proc/PID/comm and /proc/PID/exe of the units'
@@ -1192,7 +1197,7 @@ record_lines() {
     local worker=$1 holds=$2
     python3 -c '
 import sys
-worker, holds = sys.argv[1], sys.argv[2]
+worker, holds = sys.argv[1], sys.stdin.read()
 regions = layers = None
 kept, left, unread, unplaced, names, named_held = [], [], None, None, set(), None
 for line in holds.splitlines():
@@ -1231,7 +1236,7 @@ if layers and regions == 0:
         print("WARN\tnode: the host module holds %d layers with no region; the worker'"'"'s record names %d distinct layers, so at least %d have no keeper: name them with worker/try/leftover-layers %s (a module change refuses while any is held)" % (layers, len(names), layers - len(names), worker))
     else:
         print("WARN\tnode: the host module holds %d layers with no region, and the worker'"'"'s record names %d distinct layers: perhaps all are kept, but which it holds is told only by worker/try/leftover-layers %s (a module change refuses until none is held)" % (layers, len(names), worker))
-' "$worker" "$holds" || printf 'WARN\tnode: what the worker keeps cannot be told: its lines do not read\n'
+' "$worker" <<<"$holds" || printf 'WARN\tnode: what the worker keeps cannot be told: its lines do not read\n'
 }
 
 # Whether WORKER holds nothing a module swap or a stop could lose, from
@@ -1242,7 +1247,7 @@ drained() {
     case "$worker" in worker-0 | worker-1) ;; *) fail "no worker $worker (worker-0, worker-1)" ;; esac
     record=$(control_record "$worker") || fail "control could not be asked of $worker (vx on $control_host, and the control node running there)"
     holds=$(ssh "$worker" "sudo bash -s" <<<"$(declare -f pids_named node_holds); node_holds $worker") || fail "$worker could not be read"
-    say "is $worker drained? (read only: asked of the running cluster, vx and $(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["asked"])' "$record") on $control_host, and $worker itself)"
+    say "is $worker drained? (read only: asked of the running cluster, vx and $(python3 -c 'import json,sys; print(json.load(sys.stdin)["asked"])' <<<"$record") on $control_host, and $worker itself)"
     proof() {
         local holds_it=$1 what=$2
         if [ "$holds_it" = yes ]; then
@@ -1261,7 +1266,7 @@ drained() {
         proof "$verdict" "$what"
     done < <(python3 -c '
 import json, sys
-r = json.loads(sys.argv[1])
+r = json.load(sys.stdin)
 def listed(things):
     return "" if not things else ": " + " ".join(str(t) for t in things[:5]) + (" ..." if len(things) > 5 else "")
 print("%s\tcontrol: %s" % ("yes" if r["member"] else "NO", "a member" if r["member"] else "not a member"))
@@ -1269,7 +1274,7 @@ print("%s\tcontrol: membership %s" % ("yes" if r["membership"] == "drained" else
 for key, said in (("on", "machines placed on it"), ("moving", "machines moving to it"), ("volumes", "volumes it opened or still holds")):
     print("%s\tcontrol: %s: %d%s" % ("yes" if not r[key] else "NO", said, len(r[key]), listed(r[key])))
 print("%s\tcontrol: pool segments held by it (a sealed segment belongs to the pool and is not counted): %d (%d bytes handed to it)" % ("yes" if r["segments"] == 0 else "WARN", r["segments"], r["handed"]))
-' "$record")
+' <<<"$record")
     local name count some held_taps="" left
     while IFS=$'\t' read -r name count some; do
         case "$name" in
@@ -1425,9 +1430,9 @@ verify() {
         # what it has agreed by up to a keep).
         listed=$(machines "$sha" 2>/dev/null) || listed="?"
         holds=$(ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named node_holds); node_holds $host" 2>/dev/null) || holds=""
-        shown+=$'\n'$(python3 -c '
+        shown+=$'\n'$(printf '%s\0%s' "$listed" "$holds" | python3 -c '
 import sys
-listed, holds, host = sys.argv[1], sys.argv[2], sys.argv[3]
+(listed, holds), host = sys.stdin.read().split("\0"), sys.argv[1]
 placed = "?" if listed == "?" else str(sum(1 for line in listed.splitlines() if line.split("\t")[2:3] == [host]))
 counts = {}
 for line in holds.splitlines():
@@ -1436,7 +1441,7 @@ for line in holds.splitlines():
         counts[parts[0]] = parts[1]
 print("left: control places %s machines here (vx machine list); the node has %s vmm processes, %s regions, %s machines in held.json, %s taps" % (
     placed, counts.get("vmm", "?"), counts.get("regions", "?"), counts.get("held", "?"), counts.get("taps", "?")))
-' "$listed" "$holds" "$host")
+' "$host")
         shown+=$'\n'$(record_lines "$host" "$holds" | sed 's/^-\t/note: /; s/^WARN\t/WARN: /')
         printf '%s\n' "$shown" | grep . | sed 's/^/  /'
         grep -q '^DIFFERS' <<<"$shown" && differs=1
@@ -2179,25 +2184,95 @@ program_restore() {
     echo "$name runs the program from before ${sha:0:12} again (pid $new) as $user in $cwd; the one rolled in is kept at $exe.after-$sha"
 }
 
+# What a roll that stops at control leaves down, in words: the ingress node
+# when WITH_INGRESS, and each worker named after it.
+held_down() {
+    local with_ingress=$1 down=""
+    shift
+    [ -z "$with_ingress" ] || down="the ingress node"
+    [ $# -eq 0 ] || down="${down:+$down and }$*"
+    if [ -n "$down" ] && [ "$down" = "the ingress node" ]; then
+        echo "the ingress node stays down, as this roll took it down before control"
+    elif [ -n "$down" ]; then
+        echo "$down stay down, as this roll took them down before control"
+    else
+        echo "no other node was taken down: this roll was of control alone"
+    fi
+}
+
 # On ctl-0 as its user: every kind of the cluster's state as `vx --json
-# <kind> list` into DIR (mode 700), with the vx of SHA; with AGAINST, each
-# compared byte for byte with the same file there, and any difference fails
-# naming both files. The lists hold no secret values.
+# <kind> list` into DIR (mode 700), with the vx of SHA, and the instant the
+# lists began (ctl-0's clock) in DIR/taken. With AGAINST, each kind is
+# compared with the same file there, thing by thing (by id, or name): a thing
+# gone or changed fails, naming both files; a thing new since then is said,
+# not failed, when it was made at or after the instant AGAINST's lists began
+# (another caller made it while control rolled), and fails when it was made
+# before or says not when. The lists hold no secret values.
 state_lists() {
     local sha=$1 dir=$2 against=${3:-}
     set -uo pipefail
     # shellcheck disable=SC1090 # ctl-0's operator environment
     source ~/virtax-env >/dev/null 2>&1
-    local vx=/var/tmp/virtax-$sha/vx kind differ=""
+    local vx=/var/tmp/virtax-$sha/vx kind differ="" said new=0
+    local compare='
+import datetime, json, sys
+kind, before_file, after_file, taken = sys.argv[1:5]
+def things(path):
+    answer = json.load(open(path))
+    listed = next((value for value in answer.values() if isinstance(value, list)), []) if isinstance(answer, dict) else answer
+    return {str(thing.get("id") or thing.get("name") or json.dumps(thing, sort_keys=True)): thing for thing in listed}
+def instant(text):
+    if not text:
+        return None
+    text = text.strip().replace("Z", "+00:00")
+    whole, _, rest = text.partition(".")
+    if rest:
+        digits = rest[:len(rest) - len(rest.lstrip("0123456789"))]
+        text = whole + "." + digits[:6].ljust(6, "0") + rest[len(digits):]
+    return datetime.datetime.fromisoformat(text)
+before, after = things(before_file), things(after_file)
+since = instant(taken)
+failing = 0
+for key in sorted(set(before) - set(after)):
+    print("GONE %s %s" % (kind, key))
+    failing += 1
+for key in sorted(set(before) & set(after)):
+    if before[key] != after[key]:
+        print("CHANGED %s %s" % (kind, key))
+        failing += 1
+for key in sorted(set(after) - set(before)):
+    thing = after[key]
+    made = instant(thing.get("made"))
+    shown = "%s %s%s, made %s" % (kind, key, " (" + thing["name"] + ")" if thing.get("name") and thing.get("name") != key else "", thing.get("made") or "at no time it says")
+    if made is not None and since is not None and made >= since:
+        print("NEW %s: made after the lists before, by another caller while control rolled" % shown)
+    else:
+        print("NEW %s: not made after the lists before (they began %s)" % (shown, taken or "at no instant kept"))
+        failing += 1
+sys.exit(1 if failing else 0)
+'
     mkdir -p "$dir" && chmod 700 "$dir"
+    [ -n "$against" ] || date -u +%Y-%m-%dT%H:%M:%S.%NZ >"$dir/taken"
     for kind in machine disk point network port gateway host zone certificate issuer range key registry-credential host-service guest-service; do
         timeout 60 "$vx" --json "$kind" list >"$dir/$kind.json" 2>"$dir/$kind.err" || { echo "vx $kind list failed: $(head -c 300 "$dir/$kind.err")" >&2; return 1; }
-        if [ -n "$against" ] && ! cmp -s "$against/$kind.json" "$dir/$kind.json"; then
+        [ -n "$against" ] || continue
+        cmp -s "$against/$kind.json" "$dir/$kind.json" && continue
+        if said=$(python3 -c "$compare" "$kind" "$against/$kind.json" "$dir/$kind.json" "$(cat "$against/taken" 2>/dev/null)" 2>&1); then
+            printf '%s\n' "$said" | sed 's/^/  /'
+            new=$((new + $(grep -c '^NEW' <<<"$said")))
+        else
+            printf '%s\n' "$said" | sed 's/^/  /' >&2
             echo "the cluster's $kind list differs after the roll: $against/$kind.json and $dir/$kind.json" >&2
             differ=1
         fi
     done
-    [ -z "$against" ] || [ -n "$differ" ] || echo "the cluster's state lists are byte for byte the same after the roll (15 kinds, in $dir)"
+    if [ -n "$against" ] && [ -z "$differ" ]; then
+        if [ "$new" = 0 ]; then
+            echo "the cluster's state lists are byte for byte the same after the roll (15 kinds, in $dir)"
+        else
+            echo "the cluster's state lists hold everything they held before the roll, unchanged, and $new things another caller made while control rolled (said above; 15 kinds, in $dir)"
+        fi
+    fi
     [ -z "$differ" ]
 }
 
@@ -2763,12 +2838,12 @@ roll() {
                     vx_on_control "$sha" node list >/dev/null 2>&1 && { answered=1; break; }
                     sleep 2
                 done
-                [ -n "$answered" ] || fail "control does not answer after its roll; the ingress node and the workers stay down"
+                [ -n "$answered" ] || fail "control does not answer after its roll; $(held_down "$with_ingress" "${rolling[@]}")"
                 vx_on_control "$sha" node list | sed 's/^/  /'
                 ssh "$control_host" "bash -s" <<<"$(declare -f state_lists); state_lists $sha $lists/after $lists/before" ||
-                    fail "the cluster's state is not what it was before control's roll (files named above); the ingress node and the workers stay down"
+                    fail "the cluster's state is not what it was before control's roll (files named above); $(held_down "$with_ingress" "${rolling[@]}")"
             fi
-            [ -z "$dry_run" ] || printf '  on ctl-0 as its user: state_lists %s %s/after %s/before   (each file compared with cmp; a difference fails the roll)\n' "$sha" "$lists" "$lists"
+            [ -z "$dry_run" ] || printf '  on ctl-0 as its user: state_lists %s %s/after %s/before   (each kind thing by thing: anything gone or changed fails the roll; anything new made after the lists before is said)\n' "$sha" "$lists" "$lists"
         fi
         [ -z "$with_ingress" ] || on "$control_host" "program_up virtax-ingress $sha"
         [ -n "$dry_run" ] || { sleep 3; vx_on_control "$sha" node list | sed 's/^/  /'; }
@@ -2811,7 +2886,10 @@ cluster_now() {
     local sha=$1 nodes machines
     nodes=$(vx_on_control "$sha" --json node list) || return 1
     machines=$(vx_on_control "$sha" --json machine list) || return 1
-    python3 -c 'import json, sys; print(json.dumps({"nodes": json.loads(sys.argv[1]), "machines": json.loads(sys.argv[2]).get("machines", [])}))' "$nodes" "$machines"
+    printf '%s\0%s' "$nodes" "$machines" | python3 -c '
+import json, sys
+nodes, machines = sys.stdin.read().split("\0")
+print(json.dumps({"nodes": json.loads(nodes), "machines": json.loads(machines).get("machines", [])}))'
 }
 
 # Why a roll one by one onto SHA cannot start, one line each, from what
@@ -2827,9 +2905,10 @@ cluster_now() {
 one_by_one_refusals() {
     local cluster=$1 expected=$2 beside=$3 running_rules=$4
     shift 4
-    python3 - "$cluster" "$expected" "$beside" "$ours" "$running_rules" "$@" <<'PYTHON'
+    python3 /dev/fd/3 "$expected" "$beside" "$ours" "$running_rules" "$@" <<<"$cluster" 3<<'PYTHON'
 import json, sys
-cluster, expected, beside, ours, running_rules, rolling = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6:]
+cluster = json.load(sys.stdin)
+expected, beside, ours, running_rules, rolling = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:]
 # Nodes of two cluster builds apply the same changes when both apply the
 # agreed rules (rules_check) and the running build knows rules at all
 # (its manifest names them); a running build from before the rules does not.
@@ -2898,7 +2977,7 @@ drain_settled() {
     since=$began
     while :; do
         record=$(control_record "$worker") || record='{}'
-        read -r membership on < <(python3 -c 'import json, sys; r = json.loads(sys.argv[1]); print(r.get("membership"), len(r.get("on", [])))' "$record")
+        read -r membership on < <(python3 -c 'import json, sys; r = json.load(sys.stdin); print(r.get("membership"), len(r.get("on", [])))' <<<"$record")
         now=$(date +%s)
         if [ "$membership" = drained ] && [ "$on" = 0 ]; then
             say "control records $worker as drained ($((now - began)) s)"
@@ -2935,10 +3014,10 @@ for x in json.load(sys.stdin).get("machines", []):
 beside_on() {
     python3 -c '
 import json, sys
-c = json.loads(sys.argv[1])
+c = json.load(sys.stdin)
 for x in c["machines"]:
-    if x.get("on") == sys.argv[2] and (x.get("labels") or {}).get("virtax.beside") == "yes" and (x.get("wanted") in ("running", "paused") or x.get("phase") in ("running", "paused")):
-        print(x["id"], x.get("name") or x["id"])' "$1" "$2"
+    if x.get("on") == sys.argv[1] and (x.get("labels") or {}).get("virtax.beside") == "yes" and (x.get("wanted") in ("running", "paused") or x.get("phase") in ("running", "paused")):
+        print(x["id"], x.get("name") or x["id"])' "$2" <<<"$1"
 }
 
 # For each machine labelled virtax.beside=yes that ran on WORKER when its
@@ -3420,12 +3499,14 @@ replay_gate() {
         scp -q "$work/replay-old" "$work/replay-new" "$work/same-new" "$control_host:$dir/" ||
         { rm -rf "$work"; fail "the replay gate: its binaries do not reach $control_host:$dir"; }
     rm -rf "$work"
+    code=0
     # Expanded here on purpose: the directory and the keep's path; \$ is the control host's.
     # shellcheck disable=SC2087
     said=$(ssh "$control_host" "bash -s" <<REPLAY 2>&1
 set -u
 cd $dir
 keep=\$(dirname $state_db)
+told() { echo "\$1 said, its last lines:"; tail -n 15 "\$2" | sed 's/^/    /'; }
 listed() { [ -d "\$1" ] && find "\$1" -type f -printf '%P %s\\n' | sort; }
 copied=""
 for attempt in 1 2 3 4 5 6 7 8 9 10; do
@@ -3466,34 +3547,43 @@ case \$old in
     new=\$?
     said=\$(tail -n 1 b.said)
     echo "new \$said"
-    [ "\$new" = 0 ] || { echo "the new build does not replay control's keep to its end"; exit 3; }
+    [ "\$new" = 0 ] || { echo "the new build does not replay control's keep to its end"; told "the new build" b.said; exit 3; }
     ;;
 2)
     upto=\$(sed -n 's/^held at \\([0-9]*\\) .*/\\1/p' <<<"\$said")
-    [ -n "\$upto" ] || exit 3
+    [ -n "\$upto" ] || { echo "control's build is held, and does not say at which entry"; told "control's build" a.said; exit 3; }
     echo "control's build is held at the entry after \$upto: the two states are compared at \$upto"
     ./replay-new b b.state "\$upto" >b.said 2>&1
     new=\$?
     said=\$(tail -n 1 b.said)
     echo "new to \$upto: \$said"
-    [ "\$new" = 0 ] || { echo "the new build does not replay control's keep to \$upto"; exit 3; }
+    [ "\$new" = 0 ] || { echo "the new build does not replay control's keep to \$upto"; told "the new build" b.said; exit 3; }
     cp -a keep c
     ./replay-new c c.state >c.said 2>&1
     new=\$?
     said=\$(tail -n 1 c.said)
     echo "new to the end, alone: \$said"
-    [ "\$new" = 0 ] || { echo "the new build is held, or cannot replay, past \$upto"; exit 3; }
+    [ "\$new" = 0 ] || { echo "the new build is held, or cannot replay, past \$upto"; told "the new build" c.said; exit 3; }
     ;;
-*) exit 3 ;;
+*)
+    echo "control's build does not replay its own keep (exit \$old)"
+    told "control's build" a.said
+    exit 3
+    ;;
 esac
-[ -s a.state ] && [ -s b.state ] || exit 3
+[ -s a.state ] && [ -s b.state ] || { echo "a replay left no state to compare"; exit 3; }
 ./same-new a.state b.state
 REPLAY
-    )
-    code=$?
-    ssh "$control_host" "rm -rf $dir" && say "the replay gate's copies and binaries are removed: $control_host:$dir (made and removed now)"
-    printf '%s\n' "$said" | sed 's/^/  /'
-    [ "$code" = 0 ] || fail "the replay gate FAILED: ${running:0:12} and ${sha:0:12} do not give the same state from control's keep (above): nothing is rolled"
+    ) || code=$?
+    printf '%s\n' "${said:-(the control host said nothing)}" | sed 's/^/  /'
+    if [ -n "$keep_replay" ]; then
+        say "the replay gate's directory stays on $control_host, as --keep-replay asks: $dir (each build's words in a.said, b.said and c.said)"
+    elif ssh "$control_host" "rm -rf $dir"; then
+        say "the replay gate's copies and binaries are removed: $control_host:$dir (made and removed now)"
+    else
+        say "the replay gate's directory could not be removed: $control_host:$dir"
+    fi
+    [ "$code" = 0 ] || fail "the replay gate FAILED (exit $code on $control_host): ${running:0:12} and ${sha:0:12} do not give the same state from control's keep, or could not be compared (above): nothing is rolled"
     say "the replay gate: the two builds give the same state"
 }
 

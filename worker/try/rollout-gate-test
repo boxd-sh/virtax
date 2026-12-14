@@ -1,0 +1,91 @@
+#!/bin/bash
+# rollout's replay gate on this host (replay_gate), taken out of rollout and run under its own set -euo pipefail
+# with stand-ins for git, cargo, scp and ssh, so that nothing here reaches a host or builds anything: when the
+# control host's half fails (the replay of either build, the copy, or ssh itself), the gate prints what the control
+# host said and its own FAILED line, and exits 1 through fail, never silently at the ssh; its directory on the
+# control host is removed, failed or not, unless --keep-replay asks to keep it; a gate that passes says so.
+#
+# usage: rollout-gate-test [ROLLOUT]     prints one line per case, then PASS or FAIL
+#
+# shellcheck disable=SC2016,SC2034,SC2317 # the functions taken from rollout read these names and call these stand-ins
+set -uo pipefail
+tool=${1:-$(cd "$(dirname "$0")" && pwd)/rollout}
+here=$(mktemp -d)
+trap 'rm -rf "$here"' EXIT
+functions=$(sed -n '/^say() {/p;/^fail() {/p;/^replay_gate() {/,/^}/p' "$tool")
+grep -q '^replay_gate() {' <<<"$functions" || { echo "FAIL: no replay_gate in $tool"; exit 1; }
+failed=0
+
+# One run of the gate: the control host's half answers ANSWER (its words) and exits CODE. Prints the gate's output;
+# the commands the stand-in ssh was given are in $here/ssh.log.
+gate() {
+    local answer_code=$1 answer=$2 keep=$3
+    rm -f "$here/ssh.log"
+    (
+        set -euo pipefail
+        eval "$functions"
+        src=$here/src home=$here/home HOME=$here/home control_host=ctl-test control_vx=aaaaaaaaaaaa1111
+        state_db=/var/tmp/virtax-control/ctl-0/control/state.sqlite dry_run="" keep_replay=$keep
+        mkdir -p "$src" "$home"
+        manifest_value() { [ "$1" = "$control_vx" ] && echo cluster-old || echo cluster-new; }
+        git() {
+            case "$*" in
+            *"worktree add"*) mkdir -p "${@: -2:1}" ;;
+            *show*) echo "// a stand-in example" ;;
+            esac
+        }
+        cargo() { mkdir -p "$CARGO_TARGET_DIR/release/examples" && touch "$CARGO_TARGET_DIR/release/examples/replay" "$CARGO_TARGET_DIR/release/examples/same"; }
+        scp() { :; }
+        ssh() {
+            local host=$1
+            shift
+            echo "$*" >>"$here/ssh.log"
+            case "$*" in
+            "bash -s") cat >/dev/null; printf '%s\n' "$answer"; return "$answer_code" ;;
+            *) return 0 ;;
+            esac
+        }
+        replay_gate bbbbbbbbbbbb2222
+        echo "the gate returned"
+    ) 2>&1
+}
+result() {
+    if eval "$2"; then echo "ok: $1"; else
+        echo "FAILED: $1"
+        printf '%s\n' "$out" | sed 's/^/    /'
+        failed=1
+    fi
+}
+
+out=$(gate 3 "old held at 7 bytes 3: rules 5
+the new build does not replay control's keep to its end
+the new build said, its last lines:
+    Error: the row store cannot be read" "")
+status=$?
+result "a replay that fails on the control host stops the gate with exit 1, not silently" '[ "$status" = 1 ] && ! grep -q "the gate returned" <<<"$out"'
+result "what the control host said is printed" 'grep -q "^  the new build does not replay control.s keep to its end$" <<<"$out" && grep -q "Error: the row store cannot be read" <<<"$out"'
+result "the gate says it FAILED, with the exit" 'grep -q "^rollout: the replay gate FAILED (exit 3 on ctl-test)" <<<"$out"'
+result "its directory on the control host is removed" 'grep -q "^rm -rf /var/tmp/virtax-replay-bbbbbbbbbbbb-" "$here/ssh.log" && grep -q "copies and binaries are removed" <<<"$out"'
+
+out=$(gate 3 "the new build is held, or cannot replay, past 4" 1)
+status=$?
+result "with --keep-replay a failed gate leaves its directory, and says where" '[ "$status" = 1 ] && ! grep -q "^rm -rf" "$here/ssh.log" && grep -q "stays on ctl-test, as --keep-replay asks: /var/tmp/virtax-replay-bbbbbbbbbbbb-" <<<"$out" && grep -q "replay gate FAILED" <<<"$out"'
+
+out=$(gate 255 "ssh: connect to host ctl-test port 22: Connection refused" "")
+status=$?
+result "ssh that does not reach the control host is said, and the gate fails" '[ "$status" = 1 ] && grep -q "Connection refused" <<<"$out" && grep -q "replay gate FAILED (exit 255" <<<"$out"'
+
+out=$(gate 3 "" "")
+status=$?
+result "a control host that says nothing is said to have said nothing" '[ "$status" = 1 ] && grep -q "(the control host said nothing)" <<<"$out" && grep -q "replay gate FAILED" <<<"$out"'
+
+out=$(gate 0 "old from 1 at end bytes 3
+new from 1 at end bytes 3
+same" "")
+status=$?
+result "a gate that passes says the two builds give the same state, and removes its directory" '[ "$status" = 0 ] && grep -q "the gate returned" <<<"$out" && grep -q "the two builds give the same state" <<<"$out" && grep -q "^rm -rf" "$here/ssh.log"'
+
+if [ "$failed" = 0 ]; then echo PASS; else
+    echo FAIL
+    exit 1
+fi

@@ -1,0 +1,86 @@
+#!/bin/bash
+# rollout with a cluster as large as a busy staging: 2,000 machines, so that vx's machine list is far over the 128 KiB
+# the kernel lets one argument of a program be. rollout hands what vx says to python by its standard input, never as
+# an argument, so cluster_now, beside_on, one_by_one_refusals, control_record and record_lines answer as they do for
+# a small cluster, where a run that handed it as an argument was refused by the kernel ("Argument list too long") and
+# took that for control not answering. Stand-ins for vx and ssh: nothing here reaches a host.
+#
+# usage: rollout-large-test [ROLLOUT]     prints one line per case, then PASS or FAIL
+#
+# shellcheck disable=SC2016,SC2034,SC2317 # the functions taken from rollout read these names and call these stand-ins
+set -uo pipefail
+tool=${1:-$(cd "$(dirname "$0")" && pwd)/rollout}
+here=$(mktemp -d)
+trap 'rm -rf "$here"' EXIT
+eval "$(sed -n '/^say() {/p;/^fail() {/p;/^control_asked=\$(/,/^)$/p;/^control_record() {/,/^}/p;/^cluster_now() {/,/^}/p;/^one_by_one_refusals() {/,/^}$/p;/^beside_on() {/,/^}/p;/^record_lines() {/,/^}/p' "$tool")"
+for function in cluster_now beside_on one_by_one_refusals control_record record_lines; do
+    declare -f "$function" >/dev/null || { echo "FAIL: no $function in $tool"; exit 1; }
+done
+# 2,000 machines: 1,200 on worker-0 (ten of them beside the roll), 800 on worker-1; and the nodes.
+python3 - "$here" <<'PY'
+import json, sys
+here = sys.argv[1]
+machines = []
+for n in range(2000):
+    on = "worker-0" if n < 1200 else "worker-1"
+    machines.append({"id": "mch_%020d" % n, "name": "rollout-fc-machine-%04d-of-a-long-name" % n, "on": on,
+                     "phase": "running", "wanted": "running", "labels": {"virtax.beside": "yes" if n < 10 else "no",
+                     "team": "the-team-that-made-this-machine"}, "shape": {"cpus": 1, "memory": 1 << 28}})
+nodes = {"controls": [{"name": "ctl-0", "build": "c1"}],
+         "members": [{"name": w, "kind": "worker", "build": "c1", "health": "alive", "memoryTotal": 1 << 40,
+                      "memoryInUse": 1 << 33} for w in ("worker-0", "worker-1")]}
+open(here + "/machines.json", "w").write(json.dumps({"machines": machines}))
+open(here + "/nodes.json", "w").write(json.dumps(nodes))
+open(here + "/pool.json", "w").write(json.dumps({"volumes": [{"volume": "p1", "by": [{"node": "worker-0", "handed": 1 << 26}]}]}))
+volumes = "".join("DISK\tdsk_%020d\nOPEN\tworker-0\nHELD\tworker-0\nLAYER\tIS\tWHOLE\tSEGMENTS\nl%d\tlive\t-\t1\n\n" % (n, n) for n in range(1200))
+open(here + "/layers.txt", "w").write(volumes)
+holds = "".join("kept\tmch_%020d\ton its way here\t2\tlayer-a-%d layer-b-%d\n" % (n, n, n) for n in range(2000))
+open(here + "/holds.txt", "w").write(holds + "regions\t0\t\nlayers\t0\t\n")
+PY
+size=$(wc -c <"$here/machines.json")
+[ "$size" -gt 131072 ] || { echo "FAIL: the machine list is $size bytes, not over 128 KiB"; exit 1; }
+vx_on_control() {
+    case "${*:2}" in
+    "--json node list") cat "$here/nodes.json" ;;
+    "--json machine list") cat "$here/machines.json" ;;
+    "--json cluster pool") cat "$here/pool.json" ;;
+    *) echo "vx asked ${*:2}" >&2; return 2 ;;
+    esac
+}
+ssh() {
+    shift
+    bash -c "$1"
+}
+printf '#!/bin/bash\n[ "$3" = layers ] && cat %q\n' "$here/layers.txt" >"$here/control"
+chmod +x "$here/control"
+printf '[common]\n' >"$here/ctl-0.toml"
+export ROLLOUT_CONTROL="$here/control --config $here/ctl-0.toml"
+control_host=ctl-test control_vx=staged ours=rollout-fc-
+failed=0
+result() {
+    if eval "$2"; then echo "ok: $1"; else
+        echo "FAILED: $1"
+        printf '%s\n' "$out" | head -n 5 | cut -c1-300 | sed 's/^/    /'
+        failed=1
+    fi
+}
+
+out=$(cluster_now staged 2>&1)
+cluster=$out
+result "cluster_now gives the whole cluster of 2,000 machines ($size bytes of machine list)" \
+    '[ "$(python3 -c "import json, sys; print(len(json.load(sys.stdin)[\"machines\"]))" <<<"$out" 2>/dev/null)" = 2000 ]'
+out=$(beside_on "$cluster" worker-0 2>&1)
+result "beside_on names the ten machines beside the roll on worker-0" '[ "$(grep -c "^mch_" <<<"$out")" = 10 ]'
+out=$(one_by_one_refusals "$cluster" c1 1 5 worker-0 2>&1)
+result "one_by_one_refusals reads the whole cluster and finds nothing against a roll" '[ -z "$out" ]'
+out=$(one_by_one_refusals "$cluster" c1 "" 5 worker-0 2>&1)
+result "one_by_one_refusals still counts what this tool did not make (here none) without --beside" '[ -z "$out" ]'
+out=$(control_record worker-0 2>&1)
+result "control_record of a worker with 1,200 machines and 1,200 volumes answers in full" \
+    '[ "$(python3 -c "import json, sys; r = json.load(sys.stdin); print(len(r[\"on\"]), len(r[\"volumes\"]), r[\"segments\"])" <<<"$out" 2>/dev/null)" = "1200 1200 1" ]'
+out=$(record_lines worker-0 "$(cat "$here/holds.txt")" 2>&1)
+result "record_lines reads 2,000 kept entries" '[ "$(grep -c "kept" <<<"$out")" -ge 2000 ] && ! grep -q "cannot be told" <<<"$out"'
+if [ "$failed" = 0 ]; then echo PASS; else
+    echo FAIL
+    exit 1
+fi

@@ -1,0 +1,71 @@
+#!/bin/bash
+# What rollout's state_lists says of the cluster's state before and after control's roll, tested with a stand-in
+# vx in a directory of this test's own, so that nothing here reaches a host: lists the same pass; a thing another
+# caller made while control rolled (made at or after the instant the lists before began) is said and passes; a thing
+# gone, a thing changed, and a thing new that was made before the lists before (or says not when) fail, naming the
+# files. And held_down, the words of a roll that stops at control, says what that roll took down: nothing else for a
+# roll of control alone.
+#
+# usage: rollout-lists-test [ROLLOUT]     prints one line per case, then PASS or FAIL
+#
+# shellcheck disable=SC2016,SC2034,SC2317 # the functions taken from rollout read these names and call these stand-ins
+set -uo pipefail
+tool=${1:-$(cd "$(dirname "$0")" && pwd)/rollout}
+here=$(mktemp -d)
+trap 'rm -rf "$here"' EXIT
+eval "$(sed -n '/^state_lists() {/,/^}$/p' "$tool" | sed "s|/var/tmp/virtax-|$here/staged-|g")"
+eval "$(sed -n '/^held_down() {/,/^}$/p' "$tool")"
+declare -f state_lists >/dev/null || { echo "FAIL: no state_lists in $tool"; exit 1; }
+export HOME=$here/home
+mkdir -p "$HOME" "$here/staged-s1" "$here/answers"
+: >"$HOME/virtax-env"
+# The stand-in vx answers each kind's list from $here/answers/KIND.json, or an empty list.
+cat >"$here/staged-s1/vx" <<STAND_IN
+#!/bin/bash
+[ "\$1" = --json ] && [ "\$3" = list ] || { echo "asked \$*" >&2; exit 2; }
+cat "$here/answers/\$2.json" 2>/dev/null || echo '{"items": []}'
+STAND_IN
+chmod +x "$here/staged-s1/vx"
+machines() { printf '{"machines": [%s]}\n' "$(IFS=,; echo "$*")" >"$here/answers/machine.json"; }
+one() { printf '{"id": "%s", "name": "%s", "phase": "%s", "made": "%s"}' "$1" "$2" "$3" "$4"; }
+failed=0
+result() {
+    if eval "$2"; then echo "ok: $1"; else
+        echo "FAILED: $1"
+        printf '%s\n' "$out" | sed 's/^/    /'
+        failed=1
+    fi
+}
+round() { # the lists before, then what MAKE changes, then the lists after against them: their words and exit
+    rm -rf "$here/lists"
+    machines "$(one mch_a a running 2026-01-01T00:00:00Z)" "$(one mch_b b stopped 2026-01-01T00:00:00Z)"
+    state_lists s1 "$here/lists/before" >/dev/null 2>&1 || { echo "the lists before failed"; return 9; }
+    eval "$1"
+    state_lists s1 "$here/lists/after" "$here/lists/before" 2>&1
+}
+later=$(date -u -d '+1 minute' +%Y-%m-%dT%H:%M:%S.%NZ)
+out=$(round ':')
+code=$?
+result "lists the same after the roll pass, byte for byte" '[ "$code" = 0 ] && grep -q "byte for byte the same" <<<"$out"'
+out=$(round 'machines "$(one mch_a a running 2026-01-01T00:00:00Z)" "$(one mch_b b stopped 2026-01-01T00:00:00Z)" "$(one mch_new demo running "$later")"')
+code=$?
+result "a machine another caller made while control rolled is said and passes" '[ "$code" = 0 ] && grep -q "NEW machine mch_new (demo), made .*: made after the lists before, by another caller" <<<"$out" && grep -q "unchanged, and 1 things another caller made" <<<"$out"'
+out=$(round 'machines "$(one mch_a a running 2026-01-01T00:00:00Z)" "$(one mch_b b stopped 2026-01-01T00:00:00Z)" "$(one mch_old old running 2025-12-01T00:00:00Z)"')
+code=$?
+result "a machine new after the roll but made before the lists before fails" '[ "$code" = 1 ] && grep -q "NEW machine mch_old (old), made 2025-12-01T00:00:00Z: not made after the lists before" <<<"$out" && grep -q "machine list differs after the roll" <<<"$out"'
+out=$(round 'machines "$(one mch_a a running 2026-01-01T00:00:00Z)" "{\"id\": \"mch_c\", \"name\": \"c\"}"')
+code=$?
+result "a machine gone fails, and a new one that says not when it was made fails" '[ "$code" = 1 ] && grep -q "GONE machine mch_b" <<<"$out" && grep -q "NEW machine mch_c (c), made at no time it says: not made after" <<<"$out"'
+out=$(round 'machines "$(one mch_a a stopped 2026-01-01T00:00:00Z)" "$(one mch_b b stopped 2026-01-01T00:00:00Z)" "$(one mch_new demo running "$later")"')
+code=$?
+result "a machine changed fails, though another is only new" '[ "$code" = 1 ] && grep -q "CHANGED machine mch_a" <<<"$out" && grep -q "NEW machine mch_new" <<<"$out"'
+out=$(held_down "")
+result "a roll of control alone says no other node was taken down" '[ "$out" = "no other node was taken down: this roll was of control alone" ]'
+out=$(held_down 1 worker-0 worker-1)
+result "a roll of all says the ingress node and the workers stay down" '[ "$out" = "the ingress node and worker-0 worker-1 stay down, as this roll took them down before control" ]'
+out=$(held_down 1)
+result "a roll of control and ingress says the ingress node stays down" '[ "$out" = "the ingress node stays down, as this roll took it down before control" ]'
+if [ "$failed" = 0 ]; then echo PASS; else
+    echo FAIL
+    exit 1
+fi
