@@ -33,6 +33,17 @@ This branch is only for looking at in the app; it is never merged. Which numbers
   <img alt="six" src="https://github.com/boxd-sh/virtax/raw/readme-mobile-try/.github/assets/primitives-light.png" width="100%">
 </picture>
 
+**7. plain Markdown image from a folder whose name has no leading dot**
+
+![seven](docs/images/primitives-light.png)
+
+**8. picture, from that same folder**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/primitives-dark.png">
+  <img alt="eight" src="docs/images/primitives-light.png">
+</picture>
+
 ---
 
 <p align="center">
