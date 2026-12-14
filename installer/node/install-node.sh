@@ -603,7 +603,7 @@ install_server_bundle() {
         local module source package
         source=$(manifest_string host_module_source)
         package=$(manifest_string host_module_deb)
-        if [ -n "$package" ] && [ ! -f "$unpack/modules/$(uname -r)/virtax_host.ko" ]; then
+        if [ -n "$package" ] && ! { [ -f "$unpack/modules/$(uname -r)/virtax_host.ko" ] && prebuilt_compiler_fits "$(uname -r)"; }; then
             if ! module_swap_waited "" "$holds_wait" "$source"; then
                 exit 1
             fi
@@ -671,16 +671,52 @@ check_worker_kernel() {
     running=$(uname -r)
     fetch_sums
     fetch_verified "manifest.json" "$scratch/manifest.json"
-    if release_kernels "$scratch/manifest.json" | grep -qxF "$running"; then
+    if release_kernels "$scratch/manifest.json" | grep -qxF "$running" && prebuilt_compiler_fits "$running"; then
         return 0
     fi
-    # A kernel the release has no module built for gets the release's package, when it has one and the module can
-    # be built here.
+    # A kernel the release has no module built for, or one of that name built by another compiler, gets the
+    # release's package, when it has one and the module can be built here.
     if [ -n "$(manifest_string host_module_deb)" ]; then
         module_buildable "$running" || exit 1
         return 0
     fi
+    if release_kernels "$scratch/manifest.json" | grep -qxF "$running"; then
+        echo "this host runs kernel $running built by $(kernel_compiler "$running"), and release $version has the host module for $running only as built by $(release_kernel_compiler "$running")" >&2
+        exit 1
+    fi
     kernel_listed "$scratch/manifest.json" "$running" || exit 1
+}
+
+# The compiler that built kernel $1, as that kernel's build named it (CONFIG_CC_VERSION_TEXT): from its
+# configuration in /boot, else from its headers, else, for the running kernel, from what /proc/version says of it.
+# POSIX sh, so that the installer's preflight runs it as it stands.
+kernel_compiler() {
+    for config in "/boot/config-$1" "/lib/modules/$1/build/include/config/auto.conf"; do
+        [ -f "$config" ] || continue
+        text=$(sed -n 's/^CONFIG_CC_VERSION_TEXT=//p' "$config" | sed 's/^"//; s/"$//')
+        if [ -n "$text" ]; then
+            printf '%s\n' "$text"
+            return 0
+        fi
+    done
+    [ "$1" = "$(uname -r)" ] || return 0
+    sed -n 's/^Linux version [^ ]* ([^)]*) (\(.*\)) #.*/\1/p' /proc/version | sed 's/, [^,]*$//'
+}
+
+# The compiler that built the kernel the release's module for kernel $1 was built against, or nothing when the
+# release does not say (one from before it did).
+release_kernel_compiler() {
+    python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("kernel_compilers", {}).get(sys.argv[2], ""))' \
+        "$scratch/manifest.json" "$1"
+}
+
+# Whether the release's module for kernel $1 was built against a kernel built by the compiler that built this host's
+# kernel of that name: a kernel's name alone does not tell its build (Ubuntu 26.04's 7.0.0-44-generic is gcc 15's,
+# 24.04's is gcc 13's). A release that does not say is taken at its name, as before.
+prebuilt_compiler_fits() {
+    local wanted
+    wanted=$(release_kernel_compiler "$1")
+    [ -z "$wanted" ] || [ "$wanted" = "$(kernel_compiler "$1")" ]
 }
 
 # A string field of the release's manifest.json, or nothing.
@@ -776,9 +812,30 @@ host_module_for() {
     printf '%s\n' "$unpack/virtax_host.ko"
 }
 
+# A worker gets its host module one way only. Where the release's own module for the running kernel is installed, the
+# package of the module's source leaves the host: modprobe takes DKMS's module (updates/) before extra/'s, and DKMS
+# would build it again for a kernel it gets. Called once the release's file is in place, so that the host is never
+# left with no module for its kernel; the module loaded stays loaded.
+drop_module_package() {
+    dpkg -s virtax-host-dkms >/dev/null 2>&1 || return 0
+    say "removing virtax-host-dkms: release $version carries the host module built for kernel $(uname -r)"
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq virtax-host-dkms >/dev/null
+    /sbin/depmod -a "$(uname -r)"
+}
+
+# The other way round: where DKMS's module from the release's package is installed for kernel $1, a module built ahead
+# of time that an earlier release put in extra/ leaves it. The module loaded stays loaded.
+drop_prebuilt_module() {
+    local dest="/lib/modules/$1/extra/virtax_host.ko"
+    [ -f "$dest" ] || return 0
+    say "removing $dest: the host module for kernel $1 is DKMS's, from release $version's package"
+    rm -f "$dest"
+    /sbin/depmod -a "$1"
+}
+
 install_host_module() {
     local module=$1 source=${2:-}
-    local running expected dest parameters
+    local running expected dest parameters loaded_file
     running=$(uname -r)
     expected=$(/sbin/modinfo -F vermagic "$module" | awk '{print $1}')
     if [ "$running" != "$expected" ]; then
@@ -798,6 +855,7 @@ install_host_module() {
     put_text /etc/modules-load.d/virtax.conf 0644 $'virtax_host\n'
 
     if [ -f "$dest" ] && cmp -s "$module" "$dest"; then
+        drop_module_package
         if ! grep -q '^virtax_host ' /proc/modules; then
             /sbin/modprobe virtax_host
         fi
@@ -812,6 +870,7 @@ install_host_module() {
         put_whole "$module" "$dest" 0644
         /sbin/depmod -a "$running"
         modules_whole "$dest"
+        drop_module_package
         note_module_source "$dest" "$source" "$running"
         return 0
     fi
@@ -823,6 +882,14 @@ install_host_module() {
         if [ -f "$dest" ]; then
             swap_before="$scratch/virtax_host.ko.before"
             cp -p "$dest" "$swap_before"
+        fi
+        # A loaded module that is not extra/'s (DKMS's, from a package this install removes) is loaded again from a
+        # copy of its very file when the swap does not finish.
+        loaded_file=$(/sbin/modinfo -n virtax_host 2>/dev/null) || loaded_file=""
+        if [ -n "$loaded_file" ] && [ "$loaded_file" != "$dest" ] &&
+            [ "$(/sbin/modinfo -F srcversion "$loaded_file" 2>/dev/null)" = "$(cat /sys/module/virtax_host/srcversion 2>/dev/null)" ]; then
+            swap_old_file="$scratch/loaded-before.${loaded_file##*/}"
+            cp -p "$loaded_file" "$swap_old_file"
         fi
         say "stopping worker services to replace virtax_host.ko"
         keep_worker_programs
@@ -847,6 +914,7 @@ install_host_module() {
     put_whole "$module" "$dest" 0644
     /sbin/depmod -a "$running"
     modules_whole "$dest"
+    drop_module_package
     if ! /sbin/modprobe virtax_host; then
         echo "the new host module does not load" >&2
         exit 1
@@ -863,8 +931,13 @@ install_host_module() {
 # the same source stays loaded; another is swapped as install_host_module swaps it, before any of the worker's
 # programs, and put back (the very file that was loaded) when the swap does not finish.
 install_package_module() {
-    local package=$1 source=$2 running deb needed=() compiler built said parameters old=""
+    local package=$1 source=$2 running deb needed=() compiler built said parameters old="" kept=no
     running=$(uname -r)
+    # Whether the loaded module stays is told before anything changes: once the package's module is installed and
+    # extra/'s is gone, the loaded module's file may be none of them.
+    if grep -q '^virtax_host ' /proc/modules && module_kept_for_source "$source"; then
+        kept=yes
+    fi
     deb="$scratch/$package"
     fetch_verified "$package" "$deb"
     export DEBIAN_FRONTEND=noninteractive
@@ -876,7 +949,7 @@ install_package_module() {
         apt-get install -y -qq --no-install-recommends "${needed[@]}" >/dev/null
     fi
     put_text /etc/modules-load.d/virtax.conf 0644 $'virtax_host\n'
-    if grep -q '^virtax_host ' /proc/modules && ! module_kept_for_source "$source"; then
+    if grep -q '^virtax_host ' /proc/modules && [ "$kept" = no ]; then
         # The file that is loaded, kept before the package can write over it, to be loaded again if the swap fails.
         built=$(/sbin/modinfo -n virtax_host 2>/dev/null) || built=""
         if [ -n "$built" ] && [ "$(/sbin/modinfo -F srcversion "$built" 2>/dev/null)" = "$(cat /sys/module/virtax_host/srcversion 2>/dev/null)" ]; then
@@ -903,8 +976,9 @@ install_package_module() {
         echo "$built was built with the module's test hooks: it is not loaded" >&2
         exit 1
     fi
+    drop_prebuilt_module "$running"
     if grep -q '^virtax_host ' /proc/modules; then
-        if module_kept_for_source "$source"; then
+        if [ "$kept" = yes ]; then
             say "the loaded host module is built from the release's source $source: it stays loaded"
             return 0
         fi

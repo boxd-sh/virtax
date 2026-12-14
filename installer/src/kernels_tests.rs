@@ -110,7 +110,7 @@ pub(crate) fn checked(running: &str, kernels: &[&str]) -> (bool, String) {
         .arg("-c")
         .arg(format!(
             "uname() {{ echo {running}; }}\n{}",
-            kernel_check("r2", &kernels, false)
+            kernel_check("r2", &kernels, &std::collections::BTreeMap::new(), false)
         ))
         .output()
         .expect("sh runs");

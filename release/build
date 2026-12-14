@@ -175,6 +175,14 @@ while read -r package tree_release repository branch tree_commit; do
     fi
     mkdir -p "$modules_stage/$kernel_release"
     install -m 0644 "$host_module" "$modules_stage/$kernel_release/virtax_host.ko"
+    # The compiler that built the kernel, as its build named it: a host's kernel of the same name built by another
+    # compiler (Ubuntu 26.04's 7.0.0-44-generic and 24.04's) is another kernel, which takes the package.
+    built_by=$(sed -n 's/^CONFIG_CC_VERSION_TEXT=//p' "$headers/include/config/auto.conf" | sed 's/^"//; s/"$//')
+    if [ -z "$built_by" ]; then
+        echo "the headers of kernel $kernel_release ($headers) do not say the compiler that built it (CONFIG_CC_VERSION_TEXT)" >&2
+        exit 1
+    fi
+    printf '%s\t%s\n' "$kernel_release" "$built_by" >>"$scratch/kernel-compilers"
     kernel_releases+=("$kernel_release")
 done <"$here/kernels"
 if [ ${#kernel_releases[@]} -eq 0 ]; then
@@ -294,9 +302,9 @@ say "packaging virtax-sdk (Rust)"
 
 say "writing manifest.json and SHA256SUMS"
 python3 - "$out/manifest.json" "$version" "$commit" "$("$repo/release/cluster-build" "$repo/cluster")" \
-    "$guest_library" "$guest_source" "$guest_files" "$guest_change" "$host_module_source" "$host_module_deb" "${kernel_releases[@]}" <<'PYTHON'
+    "$guest_library" "$guest_source" "$guest_files" "$guest_change" "$host_module_source" "$host_module_deb" "$scratch/kernel-compilers" "${kernel_releases[@]}" <<'PYTHON'
 import json, sys
-path, version, commit, cluster, library, source, files, change, module_source, module_deb, *kernels = sys.argv[1:]
+path, version, commit, cluster, library, source, files, change, module_source, module_deb, compilers, *kernels = sys.argv[1:]
 if not commit:
     sys.exit("release: the commit the release is built from is empty: manifest.json is not written")
 manifest = {
@@ -305,6 +313,7 @@ manifest = {
     "cluster": cluster,
     "kernel_release": kernels[0],
     "kernel_releases": kernels,
+    "kernel_compilers": dict(line.rstrip("\n").split("\t", 1) for line in open(compilers)),
     "host_module_source": module_source,
     "host_module_deb": module_deb,
     "guest_library": library,

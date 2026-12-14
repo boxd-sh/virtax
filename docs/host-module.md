@@ -5,7 +5,10 @@ written in Zig and C, and it needs Linux 6.17 or later. A worker gets it in one 
 
 - **Built ahead of time.** A release carries the module built for the kernels it names (`kernel_releases` in its
   `manifest.json`): Ubuntu's `6.17.0-42-generic` and `7.0.0-44-generic`, and `6.17.0-boxd+`, the kernel boxd's own
-  workers run. On those kernels a worker gets the very file the module's tests ran against, and needs neither a
+  workers run. A kernel's name is not enough: the module is for a kernel of that name built by the same compiler, as
+  the manifest's `kernel_compilers` names it and the kernel says of itself (`CONFIG_CC_VERSION_TEXT` in
+  `/boot/config-$(uname -r)`, or `/proc/version`). Ubuntu 26.04's own `7.0.0-44-generic`, built by gcc 15, is not
+  24.04's of that name, built by gcc 13, and takes the package. On those kernels a worker gets the very file the module's tests ran against, and needs neither a
   compiler nor its kernel's headers.
   A release builds a module ahead of time only with the compiler that built the kernel, and its builder, Ubuntu
   24.04, has gcc 13 and gcc 14 but no gcc 15: a kernel built by gcc 15, such as Ubuntu 26.04's or Fedora 43's, has no
@@ -23,6 +26,11 @@ compiler that built the kernel, when they are not there, then the package, and i
 the module says the release's source. It finds whether all of that can be had before it changes any host, and refuses
 a worker that cannot have it in words that name what is missing. Installing the package by hand, below, is for other
 systems, such as Fedora, which `up` does not install.
+
+A worker gets its module one way only. Where the release's own module is installed, the package leaves the host
+(`modprobe` would otherwise take DKMS's module before it), and where DKMS's module is installed, a module an earlier
+release put in `/lib/modules/$(uname -r)/extra/` leaves; each once the other is in place, and the module loaded stays
+loaded.
 
 A loaded module is replaced only when the release's module is built from another source than the loaded one, never
 for a new version alone, and only on a drained worker whose module holds nothing that unloading it would lose. `up`
@@ -101,7 +109,8 @@ machine owner key (MOK) it makes on its first build: `/var/lib/shim-signed/mok/M
 sudo mokutil --import /var/lib/shim-signed/mok/MOK.der
 ```
 
-Until it is enrolled, `modprobe virtax_host` fails with `Key was rejected by service`.
+Until it is enrolled, `modprobe virtax_host` fails with `Key was rejected by service`. When Secure Boot is on and the
+key is not enrolled, installing the package says so in one line, with the command to run.
 
 ## Removing it
 

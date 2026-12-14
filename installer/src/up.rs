@@ -40,6 +40,10 @@ pub(crate) struct ReleaseManifest {
     /// kernel it carries no module for; none before releases carried one.
     #[serde(default)]
     host_module_deb: Option<String>,
+    /// The compiler that built each kernel the release's modules are built
+    /// against, as its build named it; none before releases said it.
+    #[serde(default)]
+    kernel_compilers: BTreeMap<String, String>,
 }
 
 /// The key of a range that says how the answers to its public ports leave.
@@ -109,34 +113,65 @@ impl ReleaseManifest {
 }
 
 /// The worker's check that the running kernel is one this release carries the
-/// host module for, or, when the release carries the module's package, one
-/// the module can be built for there: install-node.sh's own `module_buildable`.
-pub(crate) fn kernel_check(version: &str, kernels: &[String], package: bool) -> String {
-    let allowed = kernels
-        .iter()
-        .map(|kernel| shell_quote(kernel))
-        .collect::<Vec<_>>()
-        .join("|");
+/// host module for, built against a kernel of that name built by the same
+/// compiler (`compilers`, as each kernel's build named it; a release that names
+/// none is taken at the kernel's name), or, when the release carries the
+/// module's package, one the module can be built for there: install-node.sh's
+/// own `kernel_compiler` and `module_buildable`.
+pub(crate) fn kernel_check(
+    version: &str,
+    kernels: &[String],
+    compilers: &BTreeMap<String, String>,
+    package: bool,
+) -> String {
     let named = kernels.join(", ");
     let refusal = shell_quote(&format!(
         "and release {version} has the host module only for kernels {named}"
     ));
+    let arms = kernels
+        .iter()
+        .map(|kernel| {
+            format!(
+                "{}) listed=yes; wanted={} ;;\n",
+                shell_quote(kernel),
+                shell_quote(compilers.get(kernel).map_or("", String::as_str))
+            )
+        })
+        .collect::<String>();
+    let mut functions = vec!["kernel_compiler"];
     if package {
-        let buildable = ["apt_has", "module_buildable"]
-            .map(|name| install_node_function(name).unwrap_or_default())
-            .concat();
-        return format!(
-            r#"running=$(uname -r)
-version={version}
-{buildable}case "$running" in {allowed}) ;; *) module_buildable "$running" || exit 1 ;; esac
-"#,
-            version = shell_quote(version)
-        );
+        functions.extend(["apt_has", "module_buildable"]);
     }
+    let functions = functions
+        .iter()
+        .map(|name| install_node_function(name).unwrap_or_default())
+        .collect::<String>();
+    let otherwise = if package {
+        r#"module_buildable "$running" || exit 1"#.to_owned()
+    } else {
+        format!(
+            r#"if [ "$listed" = yes ]; then
+    echo "this host runs kernel $running built by $(kernel_compiler "$running"), and release $version has the host module for $running only as built by $wanted" >&2
+else
+    echo "this host runs kernel $running, "{refusal} >&2
+fi
+exit 1"#
+        )
+    };
     format!(
         r#"running=$(uname -r)
-case "$running" in {allowed}) ;; *) echo "this host runs kernel $running, "{refusal} >&2; exit 1 ;; esac
-"#
+version={version}
+{functions}listed=no
+wanted=''
+case "$running" in
+{arms}esac
+if [ "$listed" = yes ] && {{ [ -z "$wanted" ] || [ "$wanted" = "$(kernel_compiler "$running")" ]; }}; then
+    :
+else
+{otherwise}
+fi
+"#,
+        version = shell_quote(version)
     )
 }
 
@@ -444,6 +479,7 @@ async fn preflight(
         let kernel = kernel_check(
             &manifest.version,
             &manifest.kernels(),
+            &manifest.kernel_compilers,
             manifest.host_module_deb.is_some(),
         );
         let check = strict_checks("worker");
