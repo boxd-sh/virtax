@@ -339,11 +339,6 @@ pub(crate) async fn captured(
                 })
             })
             .collect::<Result<Vec<_>, Status>>()?;
-        if !virtax_cluster::rules::fourth(&state)
-            && let Some(refusal) = virtax_cluster::apply::capture_refused(&state, &request.machine)
-        {
-            return Err(failure::of_refusal(refusal));
-        }
         drop(state);
         match agrees
             .propose(Change::CaptureMachine(CaptureMachine {
@@ -565,10 +560,6 @@ impl Service for Api {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
         let machine = self.machine(&request.machine)?;
-        let state = self.state();
-        if !virtax_cluster::rules::second(&state) {
-            return Err(self.rules_not_agreed(&state, 2));
-        }
         let (Some(arriving), Some(on)) = (machine.arriving.clone(), machine.on.clone()) else {
             return Err(not_arriving(request.machine));
         };

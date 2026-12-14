@@ -128,29 +128,17 @@ pub(super) fn regions(state: &State, regions: &proto::Regions) -> Option<Answer>
     }
     machine_of(state, &regions.machine)?;
     let table = state.table::<crate::state::Regions>();
-    let told = regions.are.len();
     let reported = |region: &proto::MemoryRegion| proto::MachineRegion {
         machine: regions.machine.clone(),
         at: region.at,
         size: region.size,
         layers: region.layers.clone(),
     };
-    if crate::rules::fifth(state) {
-        let mut mine = table.of_machine(&regions.machine);
-        let same = regions
-            .are
-            .iter()
-            .all(|region| mine.next().is_some_and(|known| *known == reported(region)))
-            && mine.next().is_none();
-        return same.then(|| Answer::of(&proto::Noted {}));
-    }
-    let mine = table.of_machine(&regions.machine).count();
-    table.len().checked_sub(told)?;
-    let last = table
-        .in_order()
-        .rev()
-        .take(told)
-        .zip(regions.are.iter().rev())
-        .all(|(known, region)| known.region == reported(region));
-    (mine == told && last).then(|| Answer::of(&proto::Noted {}))
+    let mut mine = table.of_machine(&regions.machine);
+    let same = regions
+        .are
+        .iter()
+        .all(|region| mine.next().is_some_and(|known| *known == reported(region)))
+        && mine.next().is_none();
+    same.then(|| Answer::of(&proto::Noted {}))
 }

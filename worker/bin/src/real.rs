@@ -374,11 +374,7 @@ impl Real {
     /// `reported` as the agreed rules have it said, from the agreed state.
     fn said(&self, reported: cluster::Reported) -> cluster::Reported {
         let (_, agreed) = self.cluster.repository().agreed();
-        reported::said_as_changed(
-            &agreed,
-            &self.node.0,
-            reported::under(virtax_cluster::rules_of(&agreed), reported),
-        )
+        reported::said_as_changed(&agreed, &self.node.0, reported)
     }
 
     /// How far this worker lets placement promise its memory, which it says
@@ -902,11 +898,9 @@ async fn propose_in_order(
 > {
     let count = stamped.len();
     let mut stamped = stamped;
-    if virtax_cluster::rules::fifth(&repository.agreed().1) {
-        stamped
-            .iter_mut()
-            .for_each(virtax_cluster::state::runs::by_runs);
-    }
+    stamped
+        .iter_mut()
+        .for_each(virtax_cluster::state::runs::by_runs);
     let change = match <[cluster::Reported; 1]>::try_from(stamped) {
         Ok([one]) => cluster::change::Change::Reported(one),
         Err(many) => cluster::change::Change::ReportedMany(cluster::ReportedMany { reports: many }),
@@ -2347,10 +2341,6 @@ impl Cluster for Real {
                 self.proof.carry(),
             ),
         )
-    }
-
-    fn rules(&self) -> u32 {
-        virtax_cluster::rules_of(&self.cluster.repository().agreed().1)
     }
 
     async fn runs_there(&self, worker: &NodeName, machine: &MachineId) -> Option<bool> {

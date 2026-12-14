@@ -217,16 +217,6 @@ pub fn reporting(change: &Change) -> Reporting {
     })
 }
 
-/// `reported` as a cluster on `rules` can read it: the places of a whole
-/// travel only once the fourth rules are agreed, since a node of a build
-/// before them would drop them without a word.
-pub fn under(rules: u32, mut reported: cluster::Reported) -> cluster::Reported {
-    if rules < 4 {
-        reported.made_of = None;
-    }
-    reported
-}
-
 /// `reported` as the agreed rules have it said: from rules 5 what the
 /// storage keeps is said as what it no longer keeps of what the cluster's
 /// state, `agreed`, holds for `node`. A machine's regions are said whole at
@@ -240,9 +230,6 @@ pub fn said_as_changed(
     mut reported: cluster::Reported,
 ) -> cluster::Reported {
     use cluster::reported::Reported as R;
-    if !virtax_cluster::rules::fifth(agreed) {
-        return reported;
-    }
     if let Some(R::Local(local)) = reported.reported.as_mut() {
         local_changed(agreed, node, local);
     }
@@ -315,11 +302,9 @@ mod tests {
                 },
             ],
         });
-        assert_eq!(under(4, named.clone()).made_of, places);
-        assert_eq!(under(3, named.clone()).made_of, None);
-        assert_eq!(under(3, named.clone()).reported, named.reported);
+        assert_eq!(named.clone().made_of, places);
         assert_eq!(
-            under(4, whole(None)).made_of,
+            whole(None).made_of,
             None,
             "a storage server that does not know them all names none"
         );
@@ -330,11 +315,10 @@ mod tests {
             panic!("a kept state is reported");
         };
         assert_eq!(
-            under(4, kept.clone()).made_of.map(|of| of.places.len()),
+            kept.clone().made_of.map(|of| of.places.len()),
             Some(1),
             "a point's kept state names its places as a whole layer does"
         );
-        assert_eq!(under(3, kept).made_of, None);
     }
 
     #[test]

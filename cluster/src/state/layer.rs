@@ -12,12 +12,6 @@ use super::{
 };
 use crate::proto;
 
-/// Whether the agreed state `agreed`, not yet taken in, names the fifth
-/// rules or newer, as [`crate::rules::fifth`] asks of a state taken in.
-fn at_the_fifth(agreed: &proto::State) -> bool {
-    crate::rules::fifth_number(agreed.rules)
-}
-
 /// The agreed state with what is worked out from it beside it.
 ///
 /// It reads as the agreed state it holds, but for the kinds held as tables.
@@ -95,9 +89,7 @@ impl State {
         let agreed = <proto::State as prost::Message>::decode(whole)?;
         let mut touched = Touched::default();
         let mut tables = Tables::read(whole, &mut touched)?;
-        if at_the_fifth(&agreed) {
-            tables.stand_by_key(crate::rules::fifth::waits);
-        }
+        tables.stand_by_key(crate::rules::fifth::waits);
         Ok(Self {
             agreed,
             derived: tables.derived(),
@@ -137,8 +129,7 @@ impl State {
     /// store or not.
     fn places_written(&self, but: &[&str]) -> Option<(u32, Vec<u8>)> {
         let field = <PoolPlaces as super::Field>::FIELD;
-        (self.places_as_runs() && !but.contains(&field))
-            .then(|| kinds::written_places(self.runs.places()))
+        (!but.contains(&field)).then(|| kinds::written_places(self.runs.places()))
     }
 
     /// [`State::encode`], under prost's name, so that a call that would
@@ -211,10 +202,7 @@ impl State {
 
     /// How long [`State::encode`] is, without writing it.
     pub fn encoded_len(&self) -> usize {
-        match self.places_as_runs() {
-            true => self.encode().len(),
-            false => prost::Message::encoded_len(&self.agreed) + self.tables.encoded_len(),
-        }
+        self.encode().len()
     }
 
     /// A kind held as a table.
@@ -230,18 +218,11 @@ impl State {
     /// The fields of the kinds held as tables whose rows, or their order,
     /// differ from `other`'s: for tools that say where two states part.
     pub fn differing_tables(&self, other: &Self) -> Vec<&'static str> {
-        let as_runs = self.places_as_runs() && other.places_as_runs();
         let mut differing = self.tables.differing(&other.tables);
         differing.retain(|field| {
-            !(as_runs && *field == <PoolPlaces as super::Field>::FIELD && self.runs == other.runs)
+            !(*field == <PoolPlaces as super::Field>::FIELD && self.runs == other.runs)
         });
         differing
-    }
-
-    /// Whether the pool's places are known by their runs: from the fifth
-    /// rules.
-    pub fn places_as_runs(&self) -> bool {
-        crate::rules::fifth(self)
     }
 
     /// How many rows the kind held under `field` has; `None` when the field
@@ -286,7 +267,7 @@ impl State {
             Some(Placed { at, row }),
         );
         tally_bytes(length, again);
-        if before.is_none() && crate::rules::fifth(self) {
+        if before.is_none() {
             K::taken(self, &key, Taking::In);
         }
         Ok(before)
@@ -336,9 +317,7 @@ impl State {
             }),
             None,
         );
-        if crate::rules::fifth(self) {
-            K::taken(self, key, Taking::Out);
-        }
+        K::taken(self, key, Taking::Out);
         Some(before)
     }
 
@@ -515,9 +494,7 @@ impl State {
         fill: impl FnOnce(&mut Tables) -> Result<(), E>,
     ) -> Result<Self, E> {
         fill(&mut self.tables)?;
-        if at_the_fifth(&self.agreed) {
-            self.tables.stand_by_key(crate::rules::fifth::waits);
-        }
+        self.tables.stand_by_key(crate::rules::fifth::waits);
         self.derived = self.tables.derived();
         self.runs = runs_of(&self.tables);
         Ok(self)
@@ -547,11 +524,7 @@ impl State {
 
     /// The pool's places as the state lists them, in the state's order.
     pub fn segments(&self) -> crate::apply::Segments<'_> {
-        crate::apply::Segments::of(
-            PoolPlaces::holding(&self.tables),
-            &self.derived,
-            self.places_as_runs(),
-        )
+        crate::apply::Segments::of(PoolPlaces::holding(&self.tables), &self.derived)
     }
 
     /// Every table in the order of its keys from now on, but the kinds
@@ -761,9 +734,7 @@ impl From<proto::State> for State {
     fn from(agreed: proto::State) -> Self {
         let mut touched = Touched::default();
         let mut tables = Tables::none(&mut touched);
-        if at_the_fifth(&agreed) {
-            tables.stand_by_key(crate::rules::fifth::waits);
-        }
+        tables.stand_by_key(crate::rules::fifth::waits);
         Self {
             agreed,
             derived: tables.derived(),

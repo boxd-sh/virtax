@@ -27,22 +27,6 @@ pub fn founding(state: &crate::state::State) -> bool {
     state.rules() == 0
 }
 
-/// Whether `state` applies changes by the second rules or newer: a switch is
-/// refused once the worker it leaves has reported since, a layer of a held
-/// volume is not recorded empty, a machine moved and not yet run on its
-/// destination is arriving and may be brought back.
-pub fn second(state: &crate::state::State) -> bool {
-    crate::rules_of(state) >= 2
-}
-
-/// Whether `state` applies changes by the fourth rules or newer: a whole
-/// layer's report may name its places and the places held for it are made to
-/// agree, a copy or a capture is refused at its own change for a disk that is
-/// not whole or not let go, and a failed point is never taken nor ready.
-pub fn fourth(state: &crate::state::State) -> bool {
-    crate::rules_of(state) >= 4
-}
-
 /// Whether `state` applies changes by the fifth rules or newer: the one
 /// question every part of the fifth rules asks ([`fifth`]).
 pub fn fifth(state: &crate::state::State) -> bool {

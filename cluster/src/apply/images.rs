@@ -66,7 +66,7 @@ fn unsettled_one(state: &State, image: &proto::ImageLayer) -> Option<(String, bo
 /// in, or below the fifth rules, where every image is one at every change
 /// as the builds before them did.
 fn touched_images(state: &State) -> Option<BTreeSet<String>> {
-    if !crate::rules::fifth(state) || !state.is_settled() {
+    if !state.is_settled() {
         return None;
     }
     let touched = state.touched();

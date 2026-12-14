@@ -60,10 +60,6 @@ impl Service for Api {
         crate::limits::pointed(request.to.as_ref().map(|to| to.port))?;
         crate::limits::from(request.from.as_ref())?;
         crate::limits::blocks(request.from.as_ref())?;
-        let state = self.state();
-        if request.to.is_none() && !virtax_cluster::rules::second(&state) {
-            return Err(self.rules_not_agreed(&state, 2));
-        }
         let mode = request.mode.map_or(Mode::Http, |mode| {
             Mode::try_from(mode).unwrap_or(Mode::Http)
         });
@@ -154,10 +150,6 @@ impl Service for Api {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
         crate::limits::pointed(request.to.as_ref().map(|to| to.port))?;
-        let state = self.state();
-        if request.to.is_none() && !virtax_cluster::rules::second(&state) {
-            return Err(self.rules_not_agreed(&state, 2));
-        }
         self.propose(Change::PointHost(PointHost {
             host: request.host,
             to: request.to,

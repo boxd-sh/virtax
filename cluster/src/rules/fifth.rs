@@ -132,12 +132,12 @@ pub struct Waiting {
 pub const WAITING: &[Waiting] = &[];
 
 const _: () = assert!(
-    crate::APPLIES.to < RULES || WAITING.is_empty(),
+    WAITING.is_empty(),
     "a build offers the fifth rules while an order still has no carrier"
 );
 
 const _: () = assert!(
-    crate::APPLIES.to < RULES || crate::proto::LISTS_IN_THE_REST.is_empty(),
+    crate::proto::LISTS_IN_THE_REST.is_empty(),
     "a build offers the fifth rules while a list of the agreed state is not held as a table"
 );
 

@@ -141,17 +141,14 @@ pub fn check(state: &State, worker: &str, need: Need) -> Result<(), Refusal> {
 /// blocks, its boot disk first: from the fifth rules in that order, each
 /// found by its disk; below them in the order the state lists the volumes.
 fn volumes_of<'s>(state: &'s State, disks: &[&str]) -> Vec<&'s proto::Volume> {
-    match crate::rules::fifth(state) {
-        true => disks
-            .iter()
-            .filter_map(|disk| {
-                state
-                    .table::<crate::state::Volumes>()
-                    .get(&String::from(*disk))
-            })
-            .collect(),
-        false => super::volumes_of(state, disks.iter().copied()),
-    }
+    disks
+        .iter()
+        .filter_map(|disk| {
+            state
+                .table::<crate::state::Volumes>()
+                .get(&String::from(*disk))
+        })
+        .collect()
 }
 
 pub fn where_open<'a>(state: &State, disks: impl IntoIterator<Item = &'a str>) -> Option<String> {

@@ -314,12 +314,6 @@ pub trait Cluster: Send + Sync + 'static {
         None
     }
 
-    /// The rules this worker's view of the cluster applies changes by: a
-    /// machine on its way can be brought back only from the second on.
-    fn rules(&self) -> u32 {
-        1
-    }
-
     /// Whether `worker` runs `machine`, as it answers (Reach.Runs): none
     /// when it cannot tell or does not answer.
     fn runs_there(
@@ -552,11 +546,6 @@ impl Cluster for Local {
     #[cfg(test)]
     fn held(&self) -> Option<String> {
         self.held.lock().expect("the hold is not poisoned").clone()
-    }
-
-    #[cfg(test)]
-    fn rules(&self) -> u32 {
-        self.rules.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn changes(&self) -> watch::Receiver<u64> {

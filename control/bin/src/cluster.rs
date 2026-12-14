@@ -161,7 +161,7 @@ impl Service for Api {
                 name: name.clone(),
                 at: at.clone(),
                 kind: kind as i32,
-                applies: virtax_cluster::rules::second(&self.state()).then_some(applies),
+                applies: Some(applies),
             }))
             .await?;
         let learner = match node {

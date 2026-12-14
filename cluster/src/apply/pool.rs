@@ -123,7 +123,7 @@ fn named_first(layer: &proto::StoredLayerName) -> bool {
 }
 
 pub fn given_back(state: &mut State, report: &proto::reported::GivenBack) -> super::Applied {
-    let runs = places_of_runs(state, &report.runs)?;
+    let runs = places_of_runs(&report.runs)?;
     let places: Vec<proto::SegmentAt> = report
         .segments
         .iter()
@@ -142,12 +142,8 @@ const MOST_PLACES_BY_RUNS: u64 = 1 << 16;
 /// not know them does not. A run that names no place, more places than a
 /// change may, or a place past the end of a volume is malformed.
 pub(super) fn places_of_runs(
-    state: &State,
     runs: &[proto::PlaceRun],
 ) -> Result<Vec<(String, u64)>, super::Refusal> {
-    if !crate::rules::fifth(state) {
-        return Ok(Vec::new());
-    }
     let mut places = Vec::new();
     for run in runs {
         let fits = run.length > 0
@@ -197,11 +193,6 @@ pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> sup
     if by.is_empty() {
         return Err(super::malformed(
             "the worker whose storage tells what it keeps",
-        ));
-    }
-    if local.changed && !crate::rules::fifth(state) {
-        return Err(super::malformed(
-            "what a worker's storage no longer keeps, said as what changed below rules 5",
         ));
     }
     let freed: Vec<u64> = {
@@ -325,7 +316,7 @@ struct Looked {
 
 impl Looked {
     fn of(state: &State) -> Option<Self> {
-        if !crate::rules::fifth(state) || !state.is_settled() {
+        if !state.is_settled() {
             return None;
         }
         let touched = state.touched();

@@ -45,10 +45,7 @@ fn expected(state: &State, switch: &proto::Switch) -> Result<(), &'static str> {
     if told != (0, 0) && applied.is_none_or(|applied| applied < told) {
         return Err("a report the worker made before the switch is not applied yet");
     }
-    if told != (0, 0)
-        && crate::rules::second(state)
-        && applied.is_some_and(|applied| applied > told)
-    {
+    if told != (0, 0) && applied.is_some_and(|applied| applied > told) {
         return Err("the worker it leaves has reported since it proposed the switch");
     }
     let disks: BTreeSet<&str> = blocks(machine.shape.as_ref())
@@ -102,15 +99,12 @@ pub fn switch(state: &mut State, switch: proto::Switch) -> Applied {
     given(&switch.to, "the worker the machine moves to")?;
     machine_at(state, &switch.machine)?;
     expected(state, &switch).map_err(|why| refused(&switch.machine, why))?;
-    let second = crate::rules::second(state);
     let (carried, answer) = super::change_machine(state, &switch.machine, |machine| {
         machine.on = Some(switch.to.clone());
         machine.moving = None;
-        if second {
-            machine.arriving = Some(proto::Arriving {
-                from: switch.from.clone(),
-            });
-        }
+        machine.arriving = Some(proto::Arriving {
+            from: switch.from.clone(),
+        });
         machine.called_off = None;
         let carried = machine.from.take();
         (carried, Answer::of(&*machine))

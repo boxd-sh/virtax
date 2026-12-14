@@ -46,9 +46,6 @@ pub(super) fn names_another_layer(
     layer: &proto::StoredLayerName,
     of: Option<&proto::Places>,
 ) -> bool {
-    if !crate::rules::fifth(state) {
-        return false;
-    }
     let places = state.segments();
     of.into_iter().flat_map(|of| of.places.iter()).any(|place| {
         match places
@@ -72,7 +69,7 @@ pub(super) fn sealing(
     by: &str,
     of: Option<&proto::Places>,
 ) -> Sealing {
-    let Some(of) = of.filter(|_| crate::rules::fourth(state)) else {
+    let Some(of) = of else {
         return Sealing::AsBefore;
     };
     let shown = layer_shown(Some(layer));

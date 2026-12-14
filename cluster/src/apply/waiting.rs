@@ -22,15 +22,13 @@ fn prune(state: &mut State, made: Option<&prost_types::Timestamp>) {
     for id in &gone {
         state.delete::<Pairings>(id);
     }
-    if crate::rules::fifth(state) {
-        let ended: Vec<Vec<u8>> = state
-            .table::<Sessions>()
-            .by::<SessionByUntil>(..=up_to)
-            .map(|session| session.hash.clone())
-            .collect();
-        for hash in &ended {
-            state.delete::<Sessions>(hash);
-        }
+    let ended: Vec<Vec<u8>> = state
+        .table::<Sessions>()
+        .by::<SessionByUntil>(..=up_to)
+        .map(|session| session.hash.clone())
+        .collect();
+    for hash in &ended {
+        state.delete::<Sessions>(hash);
     }
 }
 

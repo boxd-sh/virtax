@@ -310,16 +310,14 @@ impl State {
         Taken<K>: Beside<K>,
     {
         let mut rows: Vec<&K::Row> = rows.collect();
-        if crate::rules::fifth(self) {
-            let taken = self.table::<Taken<K>>();
-            rows.sort_by_cached_key(|row| {
-                taken
-                    .on::<TakenThing>(&K::key(row))
-                    .map(|taken| taken.number)
-                    .next()
-                    .unwrap_or(u64::MAX)
-            });
-        }
+        let taken = self.table::<Taken<K>>();
+        rows.sort_by_cached_key(|row| {
+            taken
+                .on::<TakenThing>(&K::key(row))
+                .map(|taken| taken.number)
+                .next()
+                .unwrap_or(u64::MAX)
+        });
         rows
     }
 
@@ -331,13 +329,10 @@ impl State {
     where
         Taken<K>: Beside<K>,
     {
-        match crate::rules::fifth(self) {
-            true => Box::new(
-                self.table::<Taken<K>>()
-                    .in_order()
-                    .filter_map(|taken| self.table::<K>().get(&taken.thing)),
-            ),
-            false => Box::new(self.table::<K>().in_order()),
-        }
+        Box::new(
+            self.table::<Taken<K>>()
+                .in_order()
+                .filter_map(|taken| self.table::<K>().get(&taken.thing)),
+        )
     }
 }

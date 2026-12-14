@@ -561,9 +561,6 @@ fn tell_stranded(state: &mut State) {
 /// row. From the fifth rules on only: below them a pass looks at every row
 /// as it always did.
 pub(super) fn written<K: crate::state::Registered>(state: &State) -> Option<BTreeSet<K::Key>> {
-    if !crate::rules::fifth(state) {
-        return None;
-    }
     match state.touched().of::<K>() {
         None => Some(BTreeSet::new()),
         Some(crate::state::Rows::Whole) => None,
@@ -1116,16 +1113,14 @@ fn join(state: &mut State, change: proto::JoinNode) -> Applied {
     if let Ok(member) = member_at(state, &change.name) {
         return Ok(Answer::of(member));
     }
-    if crate::rules::second(state) {
-        let applies = change.applies.unwrap_or(proto::Applies { from: 1, to: 1 });
-        let agreed = crate::rules_of(state);
-        if !(applies.from <= agreed && agreed <= applies.to) {
-            return Err(proto::CannotFollow {
-                applies: Some(applies),
-                agreed,
-            }
-            .into());
+    let applies = change.applies.unwrap_or(proto::Applies { from: 1, to: 1 });
+    let agreed = crate::rules_of(state);
+    if !(applies.from <= agreed && agreed <= applies.to) {
+        return Err(proto::CannotFollow {
+            applies: Some(applies),
+            agreed,
         }
+        .into());
     }
     let (kind, placement) = match change.kind() {
         proto::NodeKind::Ingress => (
@@ -1429,15 +1424,6 @@ pub(crate) fn listed_volumes(state: &State) -> Vec<&proto::Volume> {
 #[cfg(test)]
 pub(crate) fn listed_layers(state: &State) -> Vec<&proto::StoredLayer> {
     state.table::<Layers>().in_order().collect()
-}
-
-/// The volumes of `disks`, in the order the state lists them.
-fn volumes_of<'a, 'd>(
-    state: &'a State,
-    disks: impl IntoIterator<Item = &'d str>,
-) -> Vec<&'a proto::Volume> {
-    let disks: Vec<String> = disks.into_iter().map(String::from).collect();
-    state.table::<Volumes>().in_order_of(&disks).collect()
 }
 
 /// The volumes whose chain has the disk layer `layer`, by name: no order.
@@ -1883,7 +1869,7 @@ fn empty(state: &mut State, layer: &str) -> Applied {
         if volume.open.is_some() {
             return Err(malformed("a layer that no open volume has"));
         }
-        if crate::rules::second(state) && volume.held.is_some() {
+        if volume.held.is_some() {
             return Err(malformed(
                 "a layer that no worker still holds: its holder may push writes for it",
             ));
@@ -1959,10 +1945,6 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
 /// hibernated stays wanted so, and is hibernated there. A stop ended arriving.
 /// Only under the second rules.
 fn bring_back(state: &mut State, back: &proto::BringBack) -> Applied {
-    if !crate::rules::second(state) {
-        return Err(malformed("a change the agreed rules know"));
-    }
-    let fifth = crate::rules::fifth(state);
     let (to, from, answer, disks) = change_machine(state, &back.machine, |machine| {
         let to = match (machine.arriving.is_some(), machine.on.clone()) {
             (true, Some(to)) => to,
@@ -1979,7 +1961,7 @@ fn bring_back(state: &mut State, back: &proto::BringBack) -> Applied {
                 .into());
             }
         };
-        if fifth && !names_the_arrival(back, machine, &to) {
+        if !names_the_arrival(back, machine, &to) {
             return Err(proto::NotArriving {
                 machine: back.machine.clone(),
             }
@@ -2034,9 +2016,6 @@ fn control_runs_there(machine: &str, on: &str) -> Refusal {
 /// placed on a member that is held up. Every build before them refused the
 /// change, and the first rules still do.
 fn node_held(state: &mut State, change: proto::NodeHeld) -> Applied {
-    if !crate::rules::second(state) {
-        return Err(malformed("a change this build does not apply yet"));
-    }
     member_at(state, &change.node)?;
     let held = change.held.filter(|held| !held.is_empty());
     in_place(state, &change.node, |member| member.held = held);
@@ -2110,9 +2089,8 @@ fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
             range
         })
         .collect();
-    let once = crate::rules::fifth(state);
     for held in hold.held {
-        if once && held_by_another(state, &held.address, &hold.node) {
+        if held_by_another(state, &held.address, &hold.node) {
             continue;
         }
         let entry = proto::range::Held {
@@ -2195,9 +2173,7 @@ fn settle_copies(state: &mut State) {
 mod copy_tests;
 
 fn copy_disk(state: &mut State, change: proto::CopyDisk) -> Applied {
-    if crate::rules::fourth(state)
-        && let Some(refusal) = copy_refused(state, &change.disk)
-    {
+    if let Some(refusal) = copy_refused(state, &change.disk) {
         return Err(refusal);
     }
     let by = change.described.unwrap_or_default();
@@ -2393,7 +2369,7 @@ fn range_free(state: &State, range: &str) -> Result<(), Refusal> {
         }
         .into()
     };
-    let mut overlapping = state.table::<Networks>().in_order().filter(|network| {
+    let overlapping = state.table::<Networks>().in_order().filter(|network| {
         network
             .range
             .as_deref()
@@ -2403,10 +2379,7 @@ fn range_free(state: &State, range: &str) -> Result<(), Refusal> {
                     && other.0 < block.0.saturating_add(block.1)
             })
     });
-    let named = match crate::rules::fifth(state) {
-        true => overlapping.min_by(|one, other| one.id.cmp(&other.id)),
-        false => overlapping.next(),
-    };
+    let named = overlapping.min_by(|one, other| one.id.cmp(&other.id));
     if let Some(network) = named {
         return Err(taken(Some(network.id.clone()), None));
     }
@@ -3175,9 +3148,7 @@ fn dropped(state: &mut State, report: &proto::reported::Dropped) -> Applied {
             let_go.push(name.as_str());
         }
     }
-    if crate::rules::fifth(state) {
-        record_never_written(state, &let_go);
-    }
+    record_never_written(state, &let_go);
     noted()
 }
 
@@ -3298,7 +3269,7 @@ fn move_machine(state: &mut State, change: proto::MoveMachine) -> Applied {
     }
     settled(state, &change.machine)?;
     let machine = machine_at(state, &change.machine)?;
-    if crate::rules::fifth(state) && !change.draining.is_empty() {
+    if !change.draining.is_empty() {
         let still_on = machine.on.as_deref() == Some(change.draining.as_str());
         let still_drains = state
             .table::<Members>()
@@ -3650,9 +3621,7 @@ pub const CAPTURE_CROSSED: [&str; 2] = [
 ];
 
 fn capture(state: &mut State, change: proto::CaptureMachine) -> Applied {
-    if crate::rules::fourth(state)
-        && let Some(refusal) = capture_refused(state, &change.machine)
-    {
+    if let Some(refusal) = capture_refused(state, &change.machine) {
         return Err(refusal);
     }
     let by = change.described.unwrap_or_default();
@@ -3815,15 +3784,14 @@ fn refers_to_secret(state: &State, secret: &model::SecretRef) -> bool {
                 secret.name.clone(),
             ))
             > 0
-        || crate::rules::fifth(state)
-            && state
-                .table::<crate::state::Makings>()
-                .in_order()
-                .filter_map(|making| making.credentials.as_ref())
-                .any(|credentials| {
-                    matches!(&credentials.password,
+        || state
+            .table::<crate::state::Makings>()
+            .in_order()
+            .filter_map(|making| making.credentials.as_ref())
+            .any(|credentials| {
+                matches!(&credentials.password,
                         Some(proto::image_credentials::Password::Secret(named)) if named == secret)
-                })
+            })
 }
 
 fn refers_to_store(state: &State, store: &model::SecretStore) -> bool {
@@ -3991,7 +3959,7 @@ fn create_key(state: &mut State, change: proto::CreateKey) -> Applied {
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
     given(&change.of, "the person the key is of")?;
-    if crate::rules::fifth(state) && state.table::<Keys>().count::<KeyByHash>(&change.hash) > 0 {
+    if state.table::<Keys>().count::<KeyByHash>(&change.hash) > 0 {
         return Err(malformed("a key whose hash no other key has"));
     }
     let mut key = proto::ApiKey {
@@ -4022,9 +3990,7 @@ fn start_session(state: &mut State, change: proto::StartSession) -> Applied {
         until: change.until,
     });
     state.delete::<crate::state::Sessions>(&change.hash);
-    if crate::rules::fifth(state) {
-        let Ok(_) = state.put::<crate::state::People>(person.clone());
-    }
+    let Ok(_) = state.put::<crate::state::People>(person.clone());
     let Ok(_) = state.put::<crate::state::Sessions>(proto::KeptSession {
         person: Some(person),
         hash: change.hash,
@@ -4054,7 +4020,7 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                 return Err(malformed("the segment and the layer it is granted to"));
             };
             given(&granted.by, "the worker the segment is granted to")?;
-            let runs = pool::places_of_runs(state, &granted.runs)?;
+            let runs = pool::places_of_runs(&granted.runs)?;
             let places: Vec<(String, u64)> = std::iter::once(segment)
                 .chain(granted.also)
                 .map(|segment| (segment.on, segment.at))
@@ -4187,9 +4153,7 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         Some(Reported::Empty(layer)) => empty(state, &layer),
         Some(Reported::Waiting(report)) => waiting(state, report),
         Some(Reported::Taken(taken)) => {
-            if crate::rules::fourth(state)
-                && let Some(refusal) = taken_of_failed(state, &taken.point)
-            {
+            if let Some(refusal) = taken_of_failed(state, &taken.point) {
                 return Err(refusal);
             }
             given(&taken.point, "the point that was taken")?;
@@ -4245,11 +4209,6 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             noted()
         }
         Some(Reported::Regions(regions)) if regions.changed => {
-            if !crate::rules::fifth(state) {
-                return Err(malformed(
-                    "a machine's regions said as what changed, below rules 5",
-                ));
-            }
             machine_at(state, &regions.machine)?;
             regions_changed(state, regions);
             noted()
@@ -4430,9 +4389,6 @@ fn in_doubt<'d>(
     state: &State,
     disks: impl IntoIterator<Item = &'d str>,
 ) -> Option<proto::DiskInDoubt> {
-    if !crate::rules::fifth(state) {
-        return None;
-    }
     disks
         .into_iter()
         .find(|disk| {
@@ -4451,10 +4407,9 @@ fn kept_sealed(state: &mut State, point: String) -> Applied {
     let judged = state
         .update::<Taken, _>(&point, |taken| taken.kept = true)
         .is_some();
-    let fourth = crate::rules::fourth(state);
     if !judged {
         state.update::<Points, _>(&point, |known| {
-            if !(fourth && known.failed.is_some()) {
+            if !(known.failed.is_some()) {
                 known.ready = true;
             }
         });
@@ -4522,11 +4477,8 @@ fn fail_points(state: &mut State) {
             failed.push((point.id.clone(), String::from(why)));
         }
     }
-    let fifth = crate::rules::fifth(state);
     for (id, why) in failed {
-        if fifth {
-            fail_frozen(state, &id, &why);
-        }
+        fail_frozen(state, &id, &why);
         state.update::<Points, _>(&id, |point| point.failed = Some(why));
         state.delete::<Carried>(&id);
         state.delete::<Taken>(&id);
@@ -4637,11 +4589,7 @@ fn settle_points(state: &mut State) {
                 .all(|layer| whole_layer(state, &memory_layer(layer)))
         })
     };
-    let fourth = crate::rules::fourth(state);
-    let judged = match fourth {
-        true => false..=false,
-        false => false..=true,
-    };
+    let judged = false..=false;
     let made_ready: Vec<String> = state
         .table::<Points>()
         .by::<Unready>(judged)
@@ -4661,9 +4609,9 @@ fn settle_points(state: &mut State) {
         state.table::<Taken>().clone(),
     );
     let held_ready = |disk: &String| {
-        points.on::<ByDisk>(disk).any(|point| {
-            point.ready && !(fourth && point.failed.is_some()) && taken.get(&point.id).is_some()
-        })
+        points
+            .on::<ByDisk>(disk)
+            .any(|point| point.ready && !(point.failed.is_some()) && taken.get(&point.id).is_some())
     };
     let disks = state.table::<Disks>();
     let ready_disks: Vec<String> = disks

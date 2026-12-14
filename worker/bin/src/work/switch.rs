@@ -1018,13 +1018,6 @@ pub(super) async fn ask_back<C: Cluster>(cluster: &C, id: &MachineId, to: &NodeN
             "this worker is held up and decides nothing from its view: {why}"
         ));
     }
-    let rules = cluster.rules();
-    if rules < 2 {
-        tracing::info!(%id, %to, rules, "the cluster's rules know no bringing back: the machine is not asked back yet, and stays held still here as before");
-        return Back::Unasked(format!(
-            "the cluster's rules ({rules}) know no bringing back yet"
-        ));
-    }
     match cluster.runs_there(to, id).await {
         Some(false) => {}
         Some(true) => {

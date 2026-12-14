@@ -490,9 +490,6 @@ impl Nodes {
         held: Vec<crate::proto::RangeHeld>,
     ) -> Vec<crate::proto::RangeHeld> {
         let (_, state) = self.repository.agreed();
-        if !crate::rules::fifth(&state) {
-            return held;
-        }
         held.into_iter()
             .filter(|held| !crate::apply::held_by_another(&state, &held.address, node))
             .collect()
@@ -832,7 +829,7 @@ impl Nodes {
     fn record_held(&self, from: &str, held: Option<&String>) {
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
         let state = self.repository.agreed().1;
-        if !leading || !crate::rules::second(&state) {
+        if !leading {
             return;
         }
         let told = held.filter(|held| !held.is_empty()).cloned();
