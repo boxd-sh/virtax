@@ -53,6 +53,8 @@ export const byReason: Record<string, string> = {
   "nothing of virtax runs inside an efi machine": "no-init-inside",
   "no certificate and no issuer were given, and the configuration names no default issuer": "no-issuer",
   "no control node is leading right now": "no-leader",
+  "the text is not a license this cluster takes": "not-taken",
+  "the cluster has no license": "no-license",
   "the configuration names no provider to sign in with": "no-provider",
   "no worker has room for the machine": "no-room",
   "the file system is full": "no-space",
@@ -267,6 +269,8 @@ export const known = new Set([
   "not-in-addresses",
   "not-of-the-network",
   "range-taken",
+  "not-taken",
+  "no-license",
 ]);
 
 export function kebab(name: string): string {

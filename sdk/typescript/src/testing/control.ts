@@ -313,6 +313,7 @@ export const givenOrder: Readonly<Record<string, readonly string[]>> = {
   "Port.Allocate": ["range", "address", "port.port_or_range", "port.port", "port.ports.from", "port.ports.to", "to.machine", "to.net", "to.port"],
   "Port.Point": ["port", "to.machine", "to.net", "to.port"],
   "Machine.Names": ["machine", "net", "names[]"],
+  "License.Install": ["text"],
   "Gateway.Create": ["range", "address", "port.port_or_range", "port.port", "port.ports.from", "port.ports.to", "to", "keys[].key", "keys[].users[]"],
   "Gateway.List": ["range", "machine"],
   "Gateway.Authorize": ["gateway", "key", "users[]"],
@@ -890,6 +891,20 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
   const handlers: Handlers = {
     "Cluster.Nodes": () => ({ controls: state.controls, members: state.members, leader: "control-1" }),
     "Cluster.Version": () => ({ build: "fake", differing: [] }),
+    // A license and usage reports as a cluster answers them before clusters are given an id: no id and no license;
+    // a text that is not a license is not taken, and one that may be is refused for rules not agreed, as control
+    // proposes no license yet. The fake checks no signature: a text that begins virtax-lic1_ is taken for one.
+    "License.Get": () => ({ none: {} }),
+    "License.Install": ({ request }) => {
+      if (!String(request["text"]).trim().startsWith("virtax-lic1_")) {
+        throw new Failed("invalid", "the text is not a license this cluster takes", { why: "REJECTION_NOT_A_LICENSE" }, "virtax.control.license.NotTaken");
+      }
+      throw new Failed("unavailable", "the cluster's nodes do not all run a build that can do this yet", { needs: 6, agreed: 1, waits_for: ["control-1"] }, "virtax.control.machine.RulesNotAgreed");
+    },
+    "License.Remove": () => {
+      throw new Failed("missing", "the cluster has no license", {}, "virtax.control.license.NoLicense");
+    },
+    "UsageReports.Get": () => ({ sent: false, because: "BECAUSE_NO_CLUSTER_ID" }),
     "Cluster.Totals": () => ({
       workers: state.members.filter((member: W) => member["node"]["worker"]).length,
       machines: state.machines.size,

@@ -15,6 +15,8 @@ export * from "./registry.js";
 export * from "./node.js";
 export * from "./events.js";
 export * from "./access.js";
+export * from "./license.js";
+export * from "./usage.js";
 export * from "./errors.js";
 export * from "./client.js";
 export * from "./version.js";

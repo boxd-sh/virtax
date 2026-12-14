@@ -4,6 +4,7 @@ import type { Disk } from "../disk.js";
 import type { Point } from "../point.js";
 import { Access$, Cluster$, Events$, GuestServices$, HostServices$, Nodes$ } from "./cluster.js";
 import { Certificates$, Gateways$, Hosts$, Issuers$, Ports$, Ranges$, Zones$ } from "./ingress.js";
+import { Licenses$, UsageReports$ } from "./license.js";
 import { Machines$ } from "./machines.js";
 import { Points$ } from "./points.js";
 import { RegistryCredentials$ } from "./registries.js";
@@ -31,6 +32,8 @@ export class Client$ implements Client {
   readonly node: Nodes$;
   readonly cluster: Cluster$;
   readonly events: Events$;
+  readonly license: Licenses$;
+  readonly usageReports: UsageReports$;
 
   constructor(private readonly wire: Wire) {
     this.machine = new Machines$(wire);
@@ -53,6 +56,8 @@ export class Client$ implements Client {
     this.node = new Nodes$(wire, this.machine);
     this.cluster = new Cluster$(wire);
     this.events = new Events$(wire);
+    this.license = new Licenses$(wire);
+    this.usageReports = new UsageReports$(wire);
   }
 
   async waitForReady<Thing extends Disk | Point>(thing: Thing, options: Cancel = {}): Promise<Thing> {

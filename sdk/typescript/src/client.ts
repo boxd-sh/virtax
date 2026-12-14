@@ -5,6 +5,7 @@ import type { Access } from "./access.js";
 import type { Cancel } from "./common.js";
 import type { Disk, Disks } from "./disk.js";
 import type { Images } from "./image.js";
+import type { Licenses } from "./license.js";
 import type { Zones } from "./dns.js";
 import type { Events } from "./events.js";
 import type { Gateways } from "./gateway.js";
@@ -17,6 +18,7 @@ import type { RegistryCredentials } from "./registry.js";
 import type { Secrets } from "./secret.js";
 import type { GuestServices, HostServices } from "./services.js";
 import type { Certificates, Issuers } from "./tls.js";
+import type { UsageReports } from "./usage.js";
 
 export interface Client {
   readonly network: Networks;
@@ -43,6 +45,9 @@ export interface Client {
   readonly node: Nodes;
   readonly cluster: Cluster;
   readonly events: Events;
+
+  readonly license: Licenses;
+  readonly usageReports: UsageReports;
 
   /** Waits until a disk or a point is ready and answers it as it is then. A point that can never become ready ends the wait with `point-failed` and why. There is no deadline: give `signal` to stop waiting. */
   waitForReady<Thing extends Disk | Point>(thing: Thing, options?: Cancel): Promise<Thing>;

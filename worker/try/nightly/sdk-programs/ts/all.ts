@@ -6,7 +6,9 @@
 // It reads VIRTAX_API and VIRTAX_API_KEY as the SDK does, NIGHTLY_LABEL (key=value, on everything it makes),
 // NIGHTLY_RUN, NIGHTLY_ZONE,
 // NIGHTLY_ISSUER, NIGHTLY_RANGE, NIGHTLY_IMAGE, NIGHTLY_URL (a small raw image an EFI machine boots),
-// NIGHTLY_CERT and NIGHTLY_KEY (a self-signed certificate and its key for a name of no one's, as PEM files).
+// NIGHTLY_CERT and NIGHTLY_KEY (a self-signed certificate and its key for a name of no one's, as PEM files), and
+// NIGHTLY_LICENSE_FILE (a file that holds a license's text, which boxd signed: a secret, kept on the control host
+// beside the API key and set by ~/virtax-env; the program sends it and never prints it).
 //
 // It writes OUT.json: { called: [...], checks: [{ name, ok, detail, seconds }] }. The calls are every function of
 // the connected client that was called, seen by a Proxy around it, by its path (machine.fs.read); the stage
@@ -187,6 +189,43 @@ await section("the cluster", async () => {
   const hosted = await step("hostService.list", () => c.hostService.list(), (s) => (Array.isArray(s) ? undefined : "not a list"));
   if (hosted?.[0]) await step("hostService.get", () => c.hostService.get(hosted[0]!.name), (s) => (s.name === hosted[0]!.name ? undefined : s.name));
   else await refused("hostService.get", () => c.hostService.get("nightly-no-such-service"));
+});
+
+// The license and the usage reports, as a cluster answers them while it has no id (until clusters are given one):
+// no id and no license; a text that is not a license is not taken (not-a-license); a license boxd signed is refused
+// rules-not-agreed, as control proposes no license yet; there is none to remove; and no report is sent, for want of
+// an id, with no next report. ONCE CLUSTERS HAVE AN ID this changes, and these checks with it: license.get and
+// every answer then has the cluster's id; license.install of the license installs it and answers it valid (or
+// expiring-soon, by its dates), so license.remove must follow at once and answer none, and before install a
+// license staging was given must be kept and put back; usageReports.get then says sent true, not-turned-off, with
+// the next report of this cluster's id and format 1.
+await section("the license and the usage reports", async () => {
+  await step("license.get", () => c.license.get(), (seen) => (seen.state === "none" && seen.cluster === undefined ? undefined : `not none and no id: ${JSON.stringify(seen)}`));
+  const asked = Date.now();
+  const notTaken = await within("license.install (not a license)", 60, () => c.license.install({ text: "this is not a license" })).then(
+    (answer) => ({ answer }),
+    (error: unknown) => ({ error }),
+  );
+  const why = "error" in notTaken && notTaken.error instanceof VirtaxError ? (notTaken.error.failure as { why?: string }).why : undefined;
+  check(
+    "license.install (not a license)",
+    "error" in notTaken && notTaken.error instanceof VirtaxError && notTaken.error.failure.code === "not-taken" && why === "not-a-license",
+    "error" in notTaken ? `refused: ${describe(notTaken.error)}${why ? ` (${why})` : ""}` : `answered where not-taken was wanted: ${JSON.stringify(notTaken.answer)}`,
+    asked,
+  );
+  const file = process.env["NIGHTLY_LICENSE_FILE"];
+  let text: string | undefined;
+  try {
+    text = file ? readFileSync(file, "utf8").trim() : undefined;
+  } catch {
+    text = undefined;
+  }
+  if (text) await refused("license.install (a license)", () => c.license.install({ text: text! }), ["rules-not-agreed"]);
+  else check("license.install (a license)", false, file ? `the license's file cannot be read: ${file}` : "no license to install: NIGHTLY_LICENSE_FILE is not set");
+  await refused("license.remove", () => c.license.remove(), ["no-license"]);
+  await step("usageReports.get", () => c.usageReports.get(), (r) =>
+    r.sent === false && r.because === "no-cluster-id" && r.next === undefined ? undefined : `not unsent for want of an id: ${JSON.stringify({ sent: r.sent, because: r.because, last: r.last, next: r.next !== undefined })}`,
+  );
 });
 
 let me: Awaited<ReturnType<Client["access"]["me"]>> | undefined;

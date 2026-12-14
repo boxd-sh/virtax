@@ -3,7 +3,9 @@
 checked, and no operation left uncalled.
 
 Two programs, built here from the checkout under test and run on the control host as the operator's environment
-there gives them the API and its key (~/virtax-env: VIRTAX_API, VIRTAX_API_KEY; the key never leaves ctl-0):
+there gives them the API and its key (~/virtax-env: VIRTAX_API, VIRTAX_API_KEY; the key never leaves ctl-0), and
+NIGHTLY_LICENSE_FILE, a file on ctl-0 with a license boxd signed, which license.install is given (it never leaves
+ctl-0 either, and no program prints it):
   - worker/try/nightly/sdk-programs/ts/all.ts, with @virtax/sdk installed from the tarball `npm pack` makes of
     sdk/typescript, type-checked against its declarations and run by node (the package's dist, as npm gives it);
   - worker/try/nightly/sdk-programs/rust, a package of its own outside the repository's workspace (its own
@@ -214,8 +216,10 @@ def run_remote(stage, at, sdk, command, seconds):
 
 def run_here(stage, at, sdk, command, seconds):
     """One program here, against the stand-in: (its answer, or None)."""
+    license = Path(at) / "stand-in-license"
+    license.write_text("virtax-lic1_stand-in\n")
     env = {**os.environ, **program_env(stage, str(at)), "VIRTAX_API": "127.0.0.1", "VIRTAX_API_KEY": "vk_stand_in",
-           "NIGHTLY_ISSUER": "internal"}
+           "NIGHTLY_ISSUER": "internal", "NIGHTLY_LICENSE_FILE": str(license)}
     with open(stage.out / f"{sdk}.log", "w") as log:
         try:
             subprocess.run([*command, str(stage.out / f"{sdk}.json")], cwd=at, env=env, stdout=log, stderr=log,

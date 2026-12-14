@@ -1,4 +1,5 @@
 import type { Bytes, CertificateId, CredentialId, DiskId, GatewayId, HostId, MachineId, NetworkId, NodeName, PointId, PortId, ServiceName, SshKeyId, StoreId, ZoneId } from "./common.js";
+import type { Rejection } from "./license.js";
 import type { Phase } from "./machine.js";
 import type { SecretRef } from "./secret.js";
 
@@ -102,6 +103,8 @@ export type Failure = { readonly message: string } & (
   | { class: "forbidden"; code: "needs-person" }
   | { class: "forbidden"; code: "not-admitted"; email: string }
   | { class: "unavailable"; code: "no-leader" }
+  | { class: "invalid"; code: "not-taken"; why: Rejection }
+  | { class: "missing"; code: "no-license" }
   | { class: "unavailable"; code: "not-settled"; machine: MachineId; on: NodeName }
   | { class: "unavailable"; code: "disks-not-said"; machine: MachineId }
   | { class: "missing"; code: "not-found"; path: string }

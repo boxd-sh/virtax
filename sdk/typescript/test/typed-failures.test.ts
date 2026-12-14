@@ -21,6 +21,8 @@ type Row = [code: Failure["code"], name: string | undefined, cls: Failure["class
 
 /** Every failure the SDK types, as control sends it: its detail by name with its fields as the wire carries them, or its sentence alone where control sends no detail; and the very object a caller gets. */
 const rows: Row[] = [
+  ["not-taken", "virtax.control.license.NotTaken", "invalid", "the text is not a license this cluster takes", {"why": "REJECTION_BAD_SIGNATURE"}, {"class": "invalid", "code": "not-taken", "why": "bad-signature", "message": "the text is not a license this cluster takes"}],
+  ["no-license", "virtax.control.license.NoLicense", "missing", "the cluster has no license", {}, {"class": "missing", "code": "no-license", "message": "the cluster has no license"}],
   ["no-such-network", "virtax.machine.NoSuchNetwork", "missing", "no such network", {"network": "net_1"}, {"class": "missing", "code": "no-such-network", "network": "net_1", "message": "no such network"}],
   ["no-such-disk", "virtax.machine.NoSuchDisk", "missing", "no such disk", {"disk": "dsk_1"}, {"class": "missing", "code": "no-such-disk", "disk": "dsk_1", "message": "no such disk"}],
   ["no-such-machine", "virtax.machine.NoSuchMachine", "missing", "no such machine", {"machine": "mch_1"}, {"class": "missing", "code": "no-such-machine", "machine": "mch_1", "message": "no such machine"}],
