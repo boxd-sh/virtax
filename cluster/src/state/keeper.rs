@@ -153,6 +153,20 @@ pub(crate) struct Rounds {
     /// The kinds each round for a stuck journal found holding it with
     /// nothing to flush and marked, and how many keyspaces it flushed.
     pub(crate) marked: Vec<(Vec<&'static str>, u64)>,
+    /// Why each round for a stuck journal took it for stuck.
+    pub(crate) by: Vec<Stuck>,
+    /// How many keyspaces each round for a stuck journal marked, every one
+    /// with nothing in memory when the journal survived two rounds.
+    pub(crate) wrote: Vec<usize>,
+}
+
+/// Why a sealed journal is taken for stuck.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stuck {
+    /// [`STUCK_JOURNALS`] on disk.
+    Count,
+    /// The oldest held for [`STUCK`].
+    Time,
 }
 
 /// Why a store is not read: it is not opened, and nothing is made anew over
@@ -229,9 +243,13 @@ pub(crate) struct Keeper {
     flushed: Option<Instant>,
     /// Where the store is, to find its oldest journal.
     place: PathBuf,
-    /// How many rounds for a stuck journal in a row found no kind holding
-    /// it with nothing to flush.
-    unfound: u32,
+    /// How many rounds for a stuck journal the oldest journal held has
+    /// survived.
+    survived: u32,
+    /// How long the oldest journal is held before it is taken for stuck:
+    /// [`STUCK`], but for the tests of a journal taken for stuck by count.
+    #[cfg(test)]
+    stuck_after: Duration,
     /// The highest seqno of each kind's own writes, meta's included: a kind
     /// with nothing in memory whose tables stop short of it lost them to
     /// compaction, and may hold a sealed journal that no flush lets go.
@@ -329,7 +347,9 @@ impl Keeper {
             held: None,
             flushed: None,
             place: at.to_path_buf(),
-            unfound: 0,
+            survived: 0,
+            #[cfg(test)]
+            stuck_after: STUCK,
             written: BTreeMap::new(),
             #[cfg(test)]
             rounds: Rounds::default(),
@@ -560,10 +580,12 @@ impl Keeper {
     ///   nothing in memory whose tables compaction took past its last write
     ///   ([`Keeper::stuck_kinds`]). Those kinds alone are given one write
     ///   that changes no row, and flushed with every keyspace that holds
-    ///   something. When two such rounds for the same oldest journal find
-    ///   no such kind, every keyspace in the store with nothing in memory is
+    ///   something. When the same oldest journal has survived two such
+    ///   rounds, every keyspace in the store with nothing in memory is
     ///   marked, a later build's included. A round for a stuck journal, as
-    ///   a round for one held, runs at most once in [`HELD_AGAIN`].
+    ///   a round for one held, runs at most once in [`HELD_AGAIN`]; it warns
+    ///   only when it marks something, and says whether the journal was
+    ///   taken for stuck by count or by time.
     ///
     /// Nothing is asked while a flush waits to be run.
     fn bound_journal(&mut self) -> io::Result<()> {
@@ -576,14 +598,14 @@ impl Keeper {
         let since = match (oldest, self.held) {
             (None, _) => {
                 self.held = None;
-                self.unfound = 0;
+                self.survived = 0;
                 None
             }
             (Some(oldest), Some((held, since))) if held == oldest => Some(since),
             (Some(oldest), _) => {
                 let now = Instant::now();
                 self.held = Some((oldest, now));
-                self.unfound = 0;
+                self.survived = 0;
                 Some(now)
             }
         };
@@ -604,7 +626,11 @@ impl Keeper {
         if self.flushed.is_some_and(|at| at.elapsed() < HELD_AGAIN) {
             return Ok(());
         }
-        if journals < STUCK_JOURNALS && since.elapsed() < STUCK {
+        #[cfg(test)]
+        let stuck_after = self.stuck_after;
+        #[cfg(not(test))]
+        let stuck_after = STUCK;
+        if journals < STUCK_JOURNALS && since.elapsed() < stuck_after {
             self.flushed = Some(Instant::now());
             return self.rotate_held();
         }
@@ -612,13 +638,13 @@ impl Keeper {
             self.held = Some((oldest, Instant::now()));
         }
         self.flushed = Some(Instant::now());
-        let stuck = self.stuck_kinds();
-        self.unfound = if stuck.is_empty() {
-            self.unfound + 1
+        let by = if journals >= STUCK_JOURNALS {
+            Stuck::Count
         } else {
-            0
+            Stuck::Time
         };
-        let marked = if self.unfound >= 2 {
+        let stuck = self.stuck_kinds();
+        let marked = if self.survived >= 2 {
             self.keyspaces()?
                 .into_iter()
                 .filter(|(_, keyspace)| keyspace.tree.get_highest_memtable_seqno().is_none())
@@ -630,11 +656,15 @@ impl Keeper {
                 .map(|name| self.keyspace_of(name).clone())
                 .collect()
         };
-        tracing::info!(journals, held = ?since.elapsed(), ?stuck, marked = marked.len(), "a sealed journal is stuck: what holds it back with nothing to flush is marked, and flushed with what holds something");
-        if !marked.is_empty() {
+        let survived = self.survived;
+        if marked.is_empty() {
+            tracing::info!(?by, journals, held = ?since.elapsed(), survived, "a sealed journal is stuck, and no keyspace holds it with nothing to flush: what holds something is flushed");
+        } else {
+            tracing::warn!(?by, journals, held = ?since.elapsed(), survived, ?stuck, marked = marked.len(), "a sealed journal is stuck: the keyspaces that hold it with nothing to flush are marked, and flushed with what holds something");
             self.mark(&marked)?;
             self.note_written();
         }
+        self.survived += 1;
         #[cfg(test)]
         let before = self.rounds.rotated;
         self.rotate_held()?;
@@ -643,6 +673,8 @@ impl Keeper {
             self.rounds.stuck += 1;
             let flushed = self.rounds.rotated - before;
             self.rounds.marked.push((stuck, flushed));
+            self.rounds.by.push(by);
+            self.rounds.wrote.push(marked.len());
         }
         Ok(())
     }
@@ -813,6 +845,13 @@ impl Keeper {
     #[cfg(test)]
     pub(crate) fn compact(&self, field: &str) -> io::Result<()> {
         self.kinds[field].major_compact().map_err(io)
+    }
+
+    /// Makes a journal held taken for stuck by time only after `after`, for
+    /// the tests of a journal taken for stuck by count.
+    #[cfg(test)]
+    pub(crate) fn stuck_after(&mut self, after: Duration) {
+        self.stuck_after = after;
     }
 
     /// Makes the flushes of every kind leave `field` out, with any other

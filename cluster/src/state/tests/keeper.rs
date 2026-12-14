@@ -602,18 +602,13 @@ fn a_journal_sealed_with_a_kind_flushed_late_is_let_go_of_by_a_later_keep() {
     reads_back(keeper, &place, &state, last);
 }
 
-/// A kind whose rows were put and all taken out, flushed and then compacted
-/// away to no table, holds no table as late as its writes in the sealed
-/// journal, and nothing in memory: a later keep gives it one and the journal
-/// is let go of. Another kind is flushed late, so that the journal is still
-/// held when the first kind's tables go; fjall's own bound is set past
-/// reach, so that only the keep's bound can let the journal go.
-#[test]
-fn a_journal_sealed_with_a_kind_compacted_away_is_let_go_of_by_a_later_keep() {
-    super::super::keeper::FJALL_JOURNAL.set(1 << 40);
-    let dir = tempfile::tempdir().expect("a directory");
-    let place = dir.path().join("state");
-    let (mut keeper, mut state) = spread_start(&place);
+/// A store whose accounts were put and all taken out, held out of the
+/// flush that seals the journal, then flushed and compacted away to no
+/// table, while Clashing, also held out, holds the sealed journal. fjall's
+/// own bound must be set past reach. The keeper, the state and the next
+/// position to keep.
+fn compacted_away(place: &Path) -> (Keeper, State, u64) {
+    let (mut keeper, mut state) = spread_start(place);
     let issuers = ["a", "b", "c"];
     for issuer in issuers {
         let Ok(_) = state.put::<Accounts>(account(issuer, issuer, 1));
@@ -629,7 +624,7 @@ fn a_journal_sealed_with_a_kind_compacted_away_is_let_go_of_by_a_later_keep() {
     keeper.flushing_late(<Accounts as crate::state::Field>::FIELD);
     let mut seeded = Seeded(17);
     let mut index = 3;
-    while journals(&place).0 == 1 {
+    while journals(place).0 == 1 {
         assert!(index < 400, "the journal is sealed");
         let padding: String = (0..128 << 10)
             .map(|_| char::from(b'a' + u8::try_from(seeded.below(26)).expect("a letter")))
@@ -659,6 +654,22 @@ fn a_journal_sealed_with_a_kind_compacted_away_is_let_go_of_by_a_later_keep() {
         0,
         "the accounts' tables are compacted away"
     );
+    (keeper, state, index)
+}
+
+/// A kind whose rows were put and all taken out, flushed and then compacted
+/// away to no table, holds no table as late as its writes in the sealed
+/// journal, and nothing in memory: a later keep gives it one and the journal
+/// is let go of. Another kind is flushed late, so that the journal is still
+/// held when the first kind's tables go; fjall's own bound is set past
+/// reach, so that only the keep's bound can let the journal go.
+#[test]
+fn a_journal_sealed_with_a_kind_compacted_away_is_let_go_of_by_a_later_keep() {
+    super::super::keeper::FJALL_JOURNAL.set(1 << 40);
+    let dir = tempfile::tempdir().expect("a directory");
+    let place = dir.path().join("state");
+    let (mut keeper, mut state, index) = compacted_away(&place);
+    let accounts = <Accounts as crate::state::Field>::FIELD;
     let before = keeper.rounds().clone();
     let (last, held) = keep_until_one_journal(&mut keeper, &mut state, &place, index);
     super::super::keeper::FJALL_JOURNAL.set(JOURNAL);
@@ -795,9 +806,9 @@ fn steady_keeps_let_their_journals_go_with_no_mark_and_no_flush_of_a_kind_unwrit
 /// A keyspace no keep of this build writes, as a later build's after a roll
 /// back, written in the journal and then compacted away to no table, holds
 /// the sealed journal with nothing in memory, and this build notes no write
-/// of it: the first round for the stuck journal finds no kind, the second
-/// marks every keyspace with nothing in memory, and the journal is let go
-/// of. The keyspace stays empty, so the store still opens.
+/// of it: the rounds for the stuck journal find no kind, and once it has
+/// survived two of them the next marks every keyspace with nothing in
+/// memory, and the journal is let go of. The keyspace stays empty, so the store still opens.
 #[test]
 fn a_journal_stuck_by_a_keyspace_of_a_later_build_compacted_away_is_let_go_of() {
     super::super::keeper::FJALL_JOURNAL.set(1 << 40);
@@ -842,9 +853,141 @@ fn a_journal_stuck_by_a_keyspace_of_a_later_build_compacted_away_is_let_go_of() 
     let rounds = keeper.rounds();
     let stuck = &rounds.marked[before.marked.len()..];
     assert!(
-        stuck.len() >= 2 && stuck.iter().all(|(marked, _)| marked.is_empty()),
+        stuck.len() >= 3 && stuck.iter().all(|(marked, _)| marked.is_empty()),
         "rounds for the stuck journal that find no kind: {rounds:?}"
     );
+    let wrote = &rounds.wrote[before.wrote.len()..];
+    assert!(
+        wrote[..2].iter().all(|marked| *marked == 0) && wrote[2] > 0,
+        "nothing is marked until the journal survived two rounds: {wrote:?}"
+    );
+    reads_back(keeper, &place, &state, last);
+}
+
+/// Keeps of rows of Clashing and rests of 128 KiB each, from position
+/// `from` on, until the store at `place` holds `wanted` journal files or a
+/// round for a stuck journal ran; the paddings come from eight drawn once,
+/// so that the keeps run fast. The next position to keep.
+fn keep_fast_until(
+    keeper: &mut Keeper,
+    state: &mut State,
+    place: &Path,
+    from: u64,
+    wanted: usize,
+) -> u64 {
+    let mut seeded = Seeded(37);
+    let paddings: Vec<String> = (0..8)
+        .map(|_| {
+            (0..128 << 10)
+                .map(|_| char::from(b'a' + u8::try_from(seeded.below(26)).expect("a letter")))
+                .collect()
+        })
+        .collect();
+    let stuck = keeper.rounds().stuck;
+    let mut index = from;
+    while journals(place).0 < wanted && keeper.rounds().stuck == stuck {
+        assert!(index < from + 2000, "{wanted} journals");
+        let padding = &paddings[usize::try_from(index % 8).expect("small")];
+        let directory = format!("{index}-{padding}");
+        let _ = state.put::<Clashing>(account(&format!("i{}", index % 4), &directory, 2));
+        set(state, 0, &directory);
+        let touched = state.take_touched();
+        keeper.keep(&at(index), &touched, state).expect("kept");
+        index += 1;
+    }
+    index
+}
+
+/// A journal held by a kind compacted away while keeps go on writing: three
+/// journals on disk are taken for stuck by count, the time a journal must
+/// be held set past reach, and the round marks that kind alone.
+#[test]
+fn three_journals_are_taken_for_stuck_by_count_and_the_kind_compacted_away_is_marked() {
+    use super::super::keeper::Stuck;
+    super::super::keeper::FJALL_JOURNAL.set(1 << 40);
+    let dir = tempfile::tempdir().expect("a directory");
+    let place = dir.path().join("state");
+    let (mut keeper, mut state, index) = compacted_away(&place);
+    keeper.stuck_after(std::time::Duration::from_secs(3600));
+    let accounts = <Accounts as crate::state::Field>::FIELD;
+    let before = keeper.rounds().clone();
+    let index = keep_fast_until(&mut keeper, &mut state, &place, index, 4);
+    let (last, held) = keep_until_one_journal(&mut keeper, &mut state, &place, index);
+    super::super::keeper::FJALL_JOURNAL.set(JOURNAL);
+    assert!(
+        held.0 == 1 && held.1 <= JOURNAL,
+        "{} journal files of {} bytes",
+        held.0,
+        held.1
+    );
+    let rounds = keeper.rounds();
+    let by = &rounds.by[before.by.len()..];
+    let marked = &rounds.marked[before.marked.len()..];
+    assert_eq!(
+        by.first(),
+        Some(&Stuck::Count),
+        "the first round is by count: {rounds:?}"
+    );
+    assert_eq!(marked[0].0, [accounts], "{rounds:?}");
+    reads_back(keeper, &place, &state, last);
+}
+
+/// After a restart the keeper has noted no write of any kind, so no round
+/// could find a kind compacted away. None has to: opening the store again
+/// replays the held journal and flushes its kinds, and the journal is let
+/// go of with no round for a stuck journal.
+#[test]
+fn a_journal_held_by_a_kind_compacted_away_is_let_go_of_after_a_restart() {
+    super::super::keeper::FJALL_JOURNAL.set(1 << 40);
+    let dir = tempfile::tempdir().expect("a directory");
+    let place = dir.path().join("state");
+    let (keeper, mut state, index) = compacted_away(&place);
+    assert!(journals(&place).0 > 1, "the journal is held");
+    drop(keeper);
+    let mut keeper = Keeper::open(&place).expect("opens again");
+    let opened = journals(&place);
+    let (last, held) = keep_until_one_journal(&mut keeper, &mut state, &place, index);
+    super::super::keeper::FJALL_JOURNAL.set(JOURNAL);
+    assert!(
+        held.0 == 1 && held.1 <= JOURNAL,
+        "{} journal files of {} bytes after a restart",
+        held.0,
+        held.1
+    );
+    let rounds = keeper.rounds();
+    assert_eq!(
+        rounds.stuck, 0,
+        "the store opened again replays the journal and flushes its kinds: no journal is stuck after it: {rounds:?}"
+    );
+    println!(
+        "after a restart: {} journal files on opening; {rounds:?}",
+        opened.0
+    );
+    reads_back(keeper, &place, &state, last);
+}
+
+/// Meta, written at every keep, holds the sealed journal when it is left
+/// out of the flush that sealed it: the next round for a held journal
+/// flushes it, with nothing marked and no journal taken for stuck.
+#[test]
+fn a_journal_held_by_meta_is_let_go_of_with_nothing_marked() {
+    super::super::keeper::FJALL_JOURNAL.set(1 << 40);
+    let dir = tempfile::tempdir().expect("a directory");
+    let place = dir.path().join("state");
+    let (mut keeper, mut state) = spread_start(&place);
+    keeper.flushing_late(META);
+    let index = keep_fast_until(&mut keeper, &mut state, &place, 1, 2);
+    let (last, held) = keep_until_one_journal(&mut keeper, &mut state, &place, index);
+    super::super::keeper::FJALL_JOURNAL.set(JOURNAL);
+    assert!(
+        held.0 == 1 && held.1 <= JOURNAL,
+        "{} journal files of {} bytes after meta held it",
+        held.0,
+        held.1
+    );
+    let rounds = keeper.rounds();
+    assert_eq!(rounds.stuck, 0, "{rounds:?}");
+    assert!(rounds.marked.is_empty(), "{rounds:?}");
     reads_back(keeper, &place, &state, last);
 }
 
