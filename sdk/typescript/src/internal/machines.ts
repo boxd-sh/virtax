@@ -761,13 +761,13 @@ export class Machines$ implements Machines {
     if (options.keep !== undefined) exec["keep"] = options.keep;
     const { machine: id, ...rest } = exec;
     await call.send({ start: { machine: id, exec: rest } });
-    return processOf(call);
+    return started(call);
   }
 
   async join(machine: OciMachine | MachineId, as: string, options: Cancel = {}): Promise<Process> {
     const call = this.wire.duplex("Inside", "Join", options);
     await call.send({ start: { machine: inward("machine", ref(machine)), exec: as } });
-    return processOf(call);
+    return started(call);
   }
 
   connect(
@@ -823,6 +823,13 @@ function chunks(call: ReturnType<Wire["duplex"]>, field: "typed" | "chunk"): Dup
     end: () => call.end(),
     close: async () => call.cancel(),
   };
+}
+
+/** A process once control has answered its call's headers: by then a kept command is kept under its name, so a join that follows finds it; a refusal before that is thrown here. */
+async function started(call: ReturnType<Wire["duplex"]>): Promise<Process> {
+  const process = processOf(call);
+  await Promise.race([call.answered, process.exit.then(() => undefined)]);
+  return process;
 }
 
 function processOf(call: ReturnType<Wire["duplex"]>): Process {

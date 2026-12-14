@@ -667,10 +667,18 @@ export class Wire {
     const { call: options, signal } = this.#options(cancel);
     let call: grpc.ClientDuplexStream<unknown, unknown> | undefined;
     let written = false;
+    let headers: () => void = () => {};
+    const answered = new Promise<void>((resolve) => {
+      headers = resolve;
+    });
     const opened = () => {
       if (call === undefined) {
         call = this.#held(this.#client().makeBidiStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, this.#metadata, options));
         call.on("error", () => {});
+        call.once("metadata", () => headers());
+        call.once("status", (status: grpc.StatusObject) => {
+          if (status.code === grpc.status.OK) headers();
+        });
       }
       return call;
     };
@@ -691,6 +699,7 @@ export class Wire {
         opened().end();
       },
       cancel: () => call?.cancel(),
+      answered,
     };
   }
 
@@ -762,4 +771,6 @@ export interface Duplex {
   send(request: object): Promise<void>;
   end(): Promise<void>;
   cancel(): void;
+  /** Settles once the server has answered the call's headers, or the call has ended without them. */
+  readonly answered: Promise<void>;
 }
