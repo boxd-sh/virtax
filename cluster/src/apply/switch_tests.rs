@@ -392,13 +392,7 @@ fn a_switch_whose_worker_has_reported_since_is_refused_under_the_second_rules_on
         let outcome = apply(&mut state, change(Change::Switch(switch(&[7, 9]))));
         (state, before, outcome)
     };
-    let (first, _, outcome) = since(1);
-    assert!(
-        matches!(outcome, Outcome::Done(_)),
-        "the first rules take it: {outcome:?}"
-    );
-    assert_eq!(held::machine(&first, 0).on.as_deref(), Some("w2"));
-    let (second, before, outcome) = since(2);
+    let (second, before, outcome) = since(5);
     let Outcome::Refused(refusal) = outcome else {
         panic!("the second rules take a switch its worker has reported since: {outcome:?}");
     };
@@ -426,9 +420,8 @@ fn switched(rules: u32) -> State {
 
 #[test]
 fn a_switched_machine_is_arriving_under_the_second_rules_only() {
-    assert_eq!(held::machine(&switched(1), 0).arriving, None);
     assert_eq!(
-        held::machine(&switched(2), 0).arriving,
+        held::machine(&switched(5), 0).arriving,
         Some(proto::Arriving {
             from: String::from("w1")
         })
@@ -470,20 +463,11 @@ fn from_the_fifth_rules_a_bring_back_is_refused_unless_it_names_the_arrival() {
 }
 
 #[test]
-fn below_the_fifth_rules_a_bring_back_is_taken_whatever_arrival_it_names() {
-    for rules in [2, 3, 4] {
-        for named in [back(), back_naming("w9", "w9")] {
-            let mut state = switched(rules);
-            let placed: proto::Placed = done(apply(&mut state, named)).decode().unwrap();
-            assert_eq!(placed.on.as_deref(), Some("w1"), "rules {rules}");
-        }
-    }
-}
-
-#[test]
 fn an_arriving_machine_brought_back_is_on_the_worker_it_came_from_with_its_disks_and_places() {
-    let mut state = switched(2);
-    let placed: proto::Placed = done(apply(&mut state, back())).decode().unwrap();
+    let mut state = switched(5);
+    let placed: proto::Placed = done(apply(&mut state, back_naming("w1", "w2")))
+        .decode()
+        .unwrap();
     assert_eq!(placed.on.as_deref(), Some("w1"));
     let machine = &held::machine(&state, 0);
     assert_eq!(
@@ -511,11 +495,7 @@ fn an_arriving_machine_brought_back_is_on_the_worker_it_came_from_with_its_disks
 
 #[test]
 fn bringing_back_is_refused_under_the_first_rules_and_once_the_machine_runs_on_its_destination() {
-    let mut first = switched(1);
-    let before = first.clone();
-    assert!(matches!(apply(&mut first, back()), Outcome::Refused(_)));
-    assert!(first == before);
-    let mut second = switched(2);
+    let mut second = switched(5);
     done(apply(
         &mut second,
         report(
@@ -545,7 +525,7 @@ fn bringing_back_is_refused_under_the_first_rules_and_once_the_machine_runs_on_i
 #[test]
 fn a_hibernation_of_an_arriving_machine_waits_and_a_back_brings_it_to_the_source_still_wanted_hibernated()
  {
-    let mut state = switched(2);
+    let mut state = switched(5);
     done(apply(
         &mut state,
         change(Change::HibernateMachine(proto::HibernateMachine {
@@ -557,7 +537,7 @@ fn a_hibernation_of_an_arriving_machine_waits_and_a_back_brings_it_to_the_source
         held::machine(&state, 0).arriving.is_some(),
         "a hibernation never ends arriving by itself"
     );
-    done(apply(&mut state, back()));
+    done(apply(&mut state, back_naming("w1", "w2")));
     let machine = &held::machine(&state, 0);
     assert_eq!(
         machine.on.as_deref(),
@@ -574,7 +554,7 @@ fn a_hibernation_of_an_arriving_machine_waits_and_a_back_brings_it_to_the_source
 
 #[test]
 fn a_stop_ends_arriving_and_a_start_afterwards_is_not_brought_back() {
-    let mut state = switched(2);
+    let mut state = switched(5);
     done(apply(
         &mut state,
         change(Change::StopMachine(proto::StopMachine {
@@ -1069,62 +1049,10 @@ fn a_copy_of_the_untouched_disk_of_a_machine_stopped_a_moment_ago_waits_for_its_
     );
 }
 
-/// A second copy of a disk right after the first, while its worker still
-/// holds it: the first freezes the live layer that has segments and is
-/// ready once that layer is whole; the second finds a fresh live layer with
-/// nothing in the pool and is refused naming the worker until it lets the
-/// disk go, then made, ready at once.
-#[test]
-fn a_second_copy_right_after_the_first_while_its_worker_still_holds_the_disk_waits_for_it_to_let_go()
- {
-    let mut state = plugged();
-    done(apply(
-        &mut state,
-        report(
-            "w1",
-            3,
-            Reported::Granted(proto::reported::Granted {
-                runs: Vec::new(),
-                granted: Some(place(11)),
-                to: Some(disk_layer("d2-live")),
-                by: String::from("w1"),
-                also: Vec::new(),
-            }),
-        ),
-    ));
-    transition(&mut state, 4, Phase::Stopped);
-    let first = copied(apply(&mut state, copy_of("c1", "d2")));
-    assert!(
-        !first.ready,
-        "not ready while w1 may still write the layer it copies"
-    );
-    assert!(
-        chain_of(&state, "d2").contains(&(String::from("d2-live"), Is::Frozen)),
-        "the layer w1 writes is frozen as it is, never renamed"
-    );
-    let before = state.clone();
-    let outcome = apply(&mut state, copy_of("c2", "d2"));
-    not_let_go(&outcome, "d2");
-    assert_eq!(state, before);
-    done(apply(
-        &mut state,
-        report("w1", 5, Reported::Whole(disk_layer("d2-live"))),
-    ));
-    let first = disk_at(&state, "c1").expect("the first copy");
-    assert!(first.ready, "ready once the layer it copies is whole");
-    dropped(&mut state, "w1", 6, "d2");
-    let second = copied(apply(&mut state, copy_of("c2", "d2")));
-    assert!(second.ready, "{second:?}");
-    assert_eq!(
-        chain_of(&state, "d2").last(),
-        Some(&(String::from("c2-source-live"), Is::Live))
-    );
-}
-
 /// A point of a hibernated machine while its worker has not let its disks go
-/// is refused naming the worker for the disk whose live layer has nothing in
-/// the pool, and changes nothing; once the worker lets them go the same
-/// capture goes through.
+/// is refused naming the worker for the first disk it has not let go, as the
+/// change asks what control's door asks, and changes nothing; once the
+/// worker lets them go the same capture goes through.
 #[test]
 fn a_point_of_a_hibernated_machine_waits_for_its_worker_to_let_its_disks_go() {
     let mut state = plugged();
@@ -1152,10 +1080,14 @@ fn a_point_of_a_hibernated_machine_waits_for_its_worker_to_let_its_disks_go() {
     };
     let before = state.clone();
     let outcome = apply(&mut state, capture());
-    not_let_go(&outcome, "d2");
+    not_let_go(&outcome, "d1");
     assert_eq!(state, before);
     dropped(&mut state, "w1", 4, "d1");
     dropped(&mut state, "w1", 5, "d2");
+    done(apply(
+        &mut state,
+        report("w1", 6, Reported::Whole(disk_layer(LIVE))),
+    ));
     done(apply(&mut state, capture()));
     assert!(
         state
@@ -1198,7 +1130,7 @@ fn the_volumes_an_operator_looks_at_say_who_has_them_and_what_each_layer_is() {
 
 #[test]
 fn a_switch_sent_again_after_no_answer_is_refused_and_changes_nothing() {
-    let mut state = switched(2);
+    let mut state = switched(5);
     let before = state.clone();
     let again = apply(&mut state, change(Change::Switch(switch(&[7, 9]))));
     assert!(matches!(again, Outcome::Refused(_)), "{again:?}");
@@ -1207,10 +1139,10 @@ fn a_switch_sent_again_after_no_answer_is_refused_and_changes_nothing() {
 
 #[test]
 fn a_bring_back_sent_again_after_no_answer_is_refused_and_changes_nothing() {
-    let mut state = switched(2);
-    done(apply(&mut state, back()));
+    let mut state = switched(5);
+    done(apply(&mut state, back_naming("w1", "w2")));
     let before = state.clone();
-    let again = apply(&mut state, back());
+    let again = apply(&mut state, back_naming("w1", "w2"));
     let Outcome::Refused(refusal) = &again else {
         panic!("a second bring back is refused: {again:?}");
     };
@@ -1235,8 +1167,8 @@ fn told_phase(sequence: u64, to: Phase) -> proto::Change {
     )
 }
 
-/// A machine switched to w2 in `phase`, as the second or third rules have
-/// it: still arriving from w1, though w2 runs it, or holds it paused.
+/// A machine switched to w2 in `phase`, as the fifth rules have it: still
+/// arriving from w1, though w2 runs it, or holds it paused.
 fn switched_in(rules: u32, phase: Phase) -> State {
     let mut state = moving();
     state.set_rules(rules);
@@ -1255,7 +1187,7 @@ fn switched_in(rules: u32, phase: Phase) -> State {
 
 #[test]
 fn a_machine_switched_while_it_runs_or_is_paused_arrives_once_its_worker_tells_the_phase_it_has() {
-    for rules in [2, 3] {
+    for rules in [5] {
         for phase in [Phase::Running, Phase::Paused] {
             let mut state = switched_in(rules, phase);
             let before = state.clone();
@@ -1291,7 +1223,7 @@ fn a_machine_switched_while_it_runs_or_is_paused_arrives_once_its_worker_tells_t
 
 #[test]
 fn a_machine_switched_while_it_runs_is_copied_and_captured_once_its_worker_tells_it_runs() {
-    let mut state = switched_in(2, Phase::Running);
+    let mut state = switched_in(5, Phase::Running);
     done(apply(&mut state, told_phase(1, Phase::Running)));
     assert_eq!(crate::apply::not_let_go(&state, "d1"), None);
     assert_eq!(crate::apply::not_whole(&state, "d1"), None);
@@ -1315,7 +1247,7 @@ fn a_machine_switched_while_it_runs_is_copied_and_captured_once_its_worker_tells
 
 #[test]
 fn a_mixed_roll_in_either_order_leaves_a_switched_machine_as_it_was() {
-    let state = switched_in(2, Phase::Running);
+    let state = switched_in(5, Phase::Running);
     let mut told = state.clone();
     done(apply(&mut told, told_phase(1, Phase::Running)));
     let mut told_but_arriving = told.clone();

@@ -3202,9 +3202,6 @@ mod reported_many_tests;
 mod point_carried_tests;
 
 #[cfg(test)]
-mod rules_tests;
-
-#[cfg(test)]
 mod fourth_tests;
 
 #[cfg(test)]
@@ -5303,6 +5300,7 @@ mod tests {
             })),
         );
         grant(&mut state, 0, &disk_layer("l1"));
+        done::<proto::Noted>(report(&mut state, Reported::Whole(disk_layer("l1"))));
         let copy: model::Disk = done(apply_to(
             &mut state,
             change(Change::CopyDisk(proto::CopyDisk {
@@ -5568,6 +5566,7 @@ mod tests {
         grant(&mut state, 0, &disk_layer("base"));
         done::<proto::Noted>(report(&mut state, Reported::Whole(disk_layer("base"))));
         grant(&mut state, 1, &disk_layer("l1"));
+        done::<proto::Noted>(report(&mut state, Reported::Whole(disk_layer("l1"))));
         done::<model::Disk>(apply_to(
             &mut state,
             change(Change::CopyDisk(proto::CopyDisk {

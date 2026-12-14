@@ -14,7 +14,7 @@ const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 /// taken in again, with what was touched taken as a node does at start.
 fn taken_in_unsettled() -> State {
     let mut state = State::from(proto::State {
-        rules: 4,
+        rules: 5,
         ..Default::default()
     });
     let Ok(_) = state.put::<Volumes>(proto::Volume {
@@ -50,7 +50,7 @@ fn join(state: &mut State) {
                 name: String::from("w1"),
                 at: String::from("10.0.0.1"),
                 kind: proto::NodeKind::Worker as i32,
-                applies: Some(proto::Applies { from: 1, to: 4 }),
+                applies: Some(proto::Applies { from: 5, to: 5 }),
             })),
         },
     );

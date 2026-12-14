@@ -700,11 +700,11 @@ fn running_on_small(state: &mut State, machine: &str, disk_id: &str) {
 
 /// A move a drain asked for names the draining worker: from the fifth
 /// rules it is refused when that worker does not drain, or when the machine
-/// is no longer on it; below them it is taken as any move is.
+/// is no longer on it.
 #[test]
 fn a_move_a_drain_asked_for_is_refused_from_the_fifth_rules_unless_the_machine_is_still_on_the_draining_worker()
  {
-    for rules in [4, 5] {
+    for rules in [5] {
         let mut state = State::from(proto::State {
             rules,
             ..Default::default()

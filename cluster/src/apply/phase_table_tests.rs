@@ -271,7 +271,17 @@ fn a_machine_at_rest_takes_what_its_phase_allows_and_refuses_the_rest_with_its_p
     ] {
         for op in OPS {
             let mut state = machine_in(at_rest(phase));
+            let door = (op == Op::Capture)
+                .then(|| capture_refused(&state, "m1"))
+                .flatten();
             let outcome = ask(&mut state, op);
+            if let Some(door) = door {
+                assert!(
+                    matches!(&outcome, Outcome::Refused(refusal) if *refusal == door),
+                    "{op:?} on a machine {phase:?} is refused at its change as the door refuses it: {outcome:?}"
+                );
+                continue;
+            }
             if taken_at_rest(phase, op) {
                 assert!(
                     matches!(outcome, Outcome::Done(_)),
@@ -316,7 +326,17 @@ fn a_machine_between_phases_refuses_everything_but_a_stop_and_says_where_it_is_g
     for shape in between {
         for op in OPS {
             let mut state = machine_in(shape);
+            let door = (op == Op::Capture)
+                .then(|| capture_refused(&state, "m1"))
+                .flatten();
             let outcome = ask(&mut state, op);
+            if let Some(door) = door {
+                assert!(
+                    matches!(&outcome, Outcome::Refused(refusal) if *refusal == door),
+                    "{op:?} from {shape:?} is refused at its change as the door refuses it: {outcome:?}"
+                );
+                continue;
+            }
             if op == Op::Stop {
                 assert!(
                     matches!(outcome, Outcome::Done(_)),

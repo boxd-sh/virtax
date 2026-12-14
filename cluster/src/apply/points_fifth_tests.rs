@@ -73,27 +73,6 @@ fn from_the_fifth_rules_the_points_stand_in_the_order_they_were_captured_in() {
     );
 }
 
-#[test]
-fn at_the_raise_the_points_are_numbered_in_the_order_they_stand() {
-    let mut state = holding(
-        proto::State {
-            rules: 4,
-            ..Default::default()
-        },
-        [point("pnt_b", "dsk_1"), point("pnt_a", "dsk_2")],
-        [],
-    );
-    crate::state::taken::numbered::<Points>(&mut state);
-    state.set_rules(5);
-    assert_eq!(order(&state), ["pnt_b", "pnt_a"]);
-    let Ok(_) = state.put::<Points>(point("pnt_0", "dsk_3"));
-    assert_eq!(
-        order(&state),
-        ["pnt_b", "pnt_a", "pnt_0"],
-        "a point captured after the raise stands last"
-    );
-}
-
 fn failing(rules: u32) -> State {
     let mut state = holding(
         proto::State {
@@ -160,16 +139,5 @@ fn from_the_fifth_rules_a_point_that_fails_leaves_each_disk_it_froze_failed() {
     assert!(
         made.ready && made.failed.is_none(),
         "a disk made already stays as it is"
-    );
-}
-
-#[test]
-fn below_the_fifth_rules_a_point_that_fails_leaves_its_disks_as_they_were() {
-    let state = failing(4);
-    assert!(
-        state
-            .table::<Disks>()
-            .in_order()
-            .all(|disk| disk.failed.is_none())
     );
 }

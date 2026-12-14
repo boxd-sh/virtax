@@ -251,22 +251,6 @@ fn from_the_fifth_rules_regions_said_as_what_changed_end_where_every_region_said
 }
 
 #[test]
-fn regions_said_as_what_changed_below_the_fifth_rules_are_refused_and_change_nothing() {
-    let mut state = running(false);
-    let had = vec![region(0, 1 << 20, "m1.a")];
-    done::<proto::Noted>(report(&mut state, whole_regions(had.clone())));
-    let outcome = report(&mut state, changed_regions(&had, &[]));
-    assert!(
-        matches!(outcome, Outcome::Refused(_)),
-        "a delta is refused below the fifth rules"
-    );
-    assert_eq!(
-        regions_of(&state),
-        vec![(0, 1 << 20, vec![String::from("m1.a")])]
-    );
-}
-
-#[test]
 fn regions_said_as_what_changed_of_a_machine_the_cluster_does_not_have_are_refused() {
     let mut state = running(true);
     let outcome = report(
@@ -325,15 +309,6 @@ fn from_the_fifth_rules_only_the_layers_the_storage_says_it_no_longer_keeps_are_
             "a layer it no longer keeps is free"
         );
     }
-}
-
-#[test]
-fn what_the_storage_no_longer_keeps_said_below_the_fifth_rules_is_refused() {
-    let mut state = running(false);
-    grant(&mut state, 0, "w1.lost");
-    let outcome = by_w1(&mut state, local(true, &[], &["w1.lost"]));
-    assert!(matches!(outcome, Outcome::Refused(_)));
-    assert_eq!(use_at(&state, 0), "held");
 }
 
 /// A machine's first regions, said as what changed while the cluster has

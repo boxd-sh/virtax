@@ -1,5 +1,6 @@
-//! Points and what was taken of them, held as tables: each write keeps the
-//! place in blob order the list kept, and each write in place is made.
+//! Points and what was taken of them, held as tables: in the order of their
+//! keys, as every table stands from the fifth rules, and each write in place
+//! is made.
 
 use super::*;
 use crate::state::points::{holding, holding_in};
@@ -61,7 +62,7 @@ fn an_updated_point_keeps_its_place() {
         })),
     );
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
-    assert_eq!(point_ids(&state), ["pnt_b", "pnt_a", "pnt_c"]);
+    assert_eq!(point_ids(&state), ["pnt_a", "pnt_b", "pnt_c"]);
     assert_eq!(
         state
             .table::<Points>()
@@ -82,7 +83,7 @@ fn a_taken_report_keeps_a_known_point_in_its_place_and_puts_a_new_one_last() {
     let mut state = holding_in(
         crate::apply::held::with(
             proto::State {
-                rules: 4,
+                rules: 5,
                 ..Default::default()
             },
             vec![machine],
@@ -110,7 +111,7 @@ fn a_taken_report_keeps_a_known_point_in_its_place_and_puts_a_new_one_last() {
         let outcome = apply_to(&mut state, report(point, layer));
         assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     }
-    assert_eq!(taken_points(&state), ["pnt_b", "pnt_a", "pnt_c"]);
+    assert_eq!(taken_points(&state), ["pnt_a", "pnt_b", "pnt_c"]);
     let memory = state
         .table::<Taken>()
         .get(&String::from("pnt_b"))
@@ -132,6 +133,7 @@ fn what_is_taken_out_by_machine_is_what_the_list_retain_took_out() {
         taken("mch_1.hibernate.2", "mch_1", true),
     ];
     let mut listed: Vec<proto::PointTaken> = rows.to_vec();
+    listed.sort_by(|one, other| one.point.cmp(&other.point));
     let mut state = holding(proto::State::default(), [], rows);
     let kept = |known: &proto::PointTaken| known.point == "mch_1.hibernate.2";
     listed.retain(|known| known.machine != "mch_1" || kept(known));
@@ -147,7 +149,7 @@ fn what_is_taken_out_by_machine_is_what_the_list_retain_took_out() {
     drop_taken_tied(&mut state, "mch_1.move.2", "");
     assert_eq!(
         taken_points(&state),
-        ["pnt_plain", "mch_2.move.1", "mch_1.hibernate.2"]
+        ["mch_1.hibernate.2", "mch_2.move.1", "pnt_plain"]
     );
 }
 
@@ -295,7 +297,13 @@ fn a_captured_point_goes_last_whatever_its_id() {
         })),
     );
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
-    assert_eq!(point_ids(&state), ["pnt_z", "pnt_y", "pnt_a"]);
+    assert_eq!(
+        state
+            .taken_order::<Points>()
+            .map(|point| point.id.as_str())
+            .collect::<Vec<_>>(),
+        ["pnt_z", "pnt_y", "pnt_a"]
+    );
 }
 
 #[test]
@@ -306,7 +314,7 @@ fn a_hidden_point_tied_to_its_hibernating_machine_keeps_its_place() {
         {
             let mut state = crate::state::members::with_members(
                 proto::State {
-                    rules: 4,
+                    rules: 5,
                     ..Default::default()
                 },
                 vec![worker("w1")],
@@ -424,7 +432,7 @@ fn a_hibernation_dropped_keeps_what_was_taken_of_a_visible_point_of_its_machine(
         String::from("mch_1.hibernate.2"),
     ));
     drop_hibernation(&mut state, "mch_1");
-    assert_eq!(taken_points(&state), ["pnt_v", "mch_1.hibernate.2"]);
+    assert_eq!(taken_points(&state), ["mch_1.hibernate.2", "pnt_v"]);
     assert_eq!(
         crate::apply::held::machine(&state, 0).from,
         None,
@@ -556,7 +564,7 @@ fn a_point_ready_before_what_was_taken_of_it_has_its_disk_made_ready_once_that_i
     };
     let mut state = holding(
         proto::State {
-            rules: 4,
+            rules: 5,
             ..Default::default()
         },
         [ready("pnt_a", "dsk_a"), ready("pnt_b", "dsk_b")],

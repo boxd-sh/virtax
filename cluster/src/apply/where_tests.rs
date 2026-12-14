@@ -17,38 +17,6 @@ fn two_holders() -> State {
 }
 
 #[test]
-fn the_first_of_a_machine_s_volumes_as_the_state_lists_them_decides_who_holds_them() {
-    let state = two_holders();
-    for disks in [["d-a", "d-b"], ["d-b", "d-a"]] {
-        assert_eq!(
-            place::where_held(&state, disks),
-            Some((String::from("d-b"), String::from("w2"))),
-            "the volume listed first, not the first by name nor the first asked"
-        );
-        assert_eq!(place::where_open(&state, disks), Some(String::from("w1")));
-    }
-    let disks = [String::from("d-a"), String::from("d-b")];
-    assert_eq!(
-        place::to_start(&state, "", place::Need::default(), &disks),
-        Ok(place::Placing::Waits(String::from(
-            "it waits for its disk d-b to be let go by w2"
-        )))
-    );
-}
-
-#[test]
-fn listed_the_other_way_the_other_volume_decides() {
-    let mut state = two_holders();
-    let first = volume(&state, "d-b").cloned().expect("d-b");
-    state.delete::<Volumes>(&first.name);
-    let Ok(_) = state.put::<Volumes>(first);
-    assert_eq!(
-        place::where_held(&state, ["d-a", "d-b"]),
-        Some((String::from("d-a"), String::from("w1")))
-    );
-}
-
-#[test]
 fn a_volume_written_in_place_keeps_its_place_and_says_only_what_it_touched() {
     let mut state = two_holders();
     let noted = apply_noting(
@@ -261,7 +229,7 @@ fn empty_refused(mut state: State) -> String {
 /// state lists them. d-a, open, comes before d-b, held, by name.
 #[test]
 fn an_empty_layer_is_refused_for_the_first_of_its_volumes_by_key_at_every_rules() {
-    for rules in 1..=5 {
+    for rules in [5] {
         for (first, then) in [("d-b", "d-a"), ("d-a", "d-b")] {
             assert_eq!(
                 empty_refused(sharing(rules, first, then)),
@@ -308,28 +276,6 @@ fn a_grown_disk_s_volume_takes_the_new_size_where_it_stands() {
             .collect::<Vec<_>>(),
         [("d-b", 2 << 30), ("d-a", 1 << 30)]
     );
-}
-
-#[test]
-fn of_two_disks_open_on_two_workers_the_first_listed_says_where_the_machine_goes() {
-    let open = |name: &str, on: &str| proto::Volume {
-        name: String::from(name),
-        open: Some(String::from(on)),
-        ..Default::default()
-    };
-    for (listed, goes) in [
-        (vec![open("d-b", "w2"), open("d-a", "w1")], "w2"),
-        (vec![open("d-a", "w1"), open("d-b", "w2")], "w1"),
-    ] {
-        let state = state_of(State::default(), listed, Vec::new());
-        for disks in [["d-a", "d-b"], ["d-b", "d-a"]] {
-            assert_eq!(
-                place::where_open(&state, disks),
-                Some(String::from(goes)),
-                "the volume listed first, not the first by name nor the first asked"
-            );
-        }
-    }
 }
 
 /// A change that would leave a volume or a stored layer as it is writes

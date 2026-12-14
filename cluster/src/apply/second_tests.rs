@@ -1,6 +1,4 @@
-//! What changes under the second rules, each beside what the first rules do
-//! with the same change: an older node on the first rules ends where the
-//! builds before ended.
+//! What the second rules brought, as a state at rules 5 applies it.
 
 use super::*;
 
@@ -40,14 +38,7 @@ fn held_volume(rules: u32) -> State {
 #[test]
 fn a_layer_of_a_volume_a_worker_still_holds_is_recorded_empty_under_the_first_rules_only() {
     let empty = || reported(Reported::Empty(String::from("never-written")));
-    let mut first = held_volume(1);
-    assert!(matches!(apply(&mut first, empty()), Outcome::Done(_)));
-    assert!(
-        crate::apply::listed_layers(&first)
-            .into_iter()
-            .any(|known| known.whole && known.layer == Some(disk_layer("never-written")))
-    );
-    let mut second = held_volume(2);
+    let mut second = held_volume(5);
     let before = second.clone();
     let outcome = apply(&mut second, empty());
     assert!(
@@ -84,14 +75,7 @@ fn a_host_is_pointed_nowhere_under_the_second_rules_only() {
             to: None,
         })),
     };
-    let mut first = host_pointing(1);
-    let before = first.clone();
-    assert!(
-        matches!(apply(&mut first, nowhere()), Outcome::Refused(_)),
-        "the first rules refuse a host with no target, as every build before them did"
-    );
-    assert!(first == before);
-    let mut second = host_pointing(2);
+    let mut second = host_pointing(5);
     assert!(matches!(apply(&mut second, nowhere()), Outcome::Done(_)));
     assert_eq!(
         second
@@ -113,13 +97,8 @@ fn a_node_whose_build_cannot_apply_the_agreed_rules_is_let_in_under_the_first_ru
             applies: applies.map(|(from, to)| proto::Applies { from, to }),
         })),
     };
-    let mut first = State::default();
-    assert!(matches!(
-        apply(&mut first, join("w1", None)),
-        Outcome::Done(_)
-    ));
     let mut second = State::from(proto::State {
-        rules: 2,
+        rules: 5,
         ..Default::default()
     });
     let before = second.clone();
@@ -130,7 +109,7 @@ fn a_node_whose_build_cannot_apply_the_agreed_rules_is_let_in_under_the_first_ru
     );
     assert!(second == before);
     assert!(matches!(
-        apply(&mut second, join("w2", Some((1, 2)))),
+        apply(&mut second, join("w2", Some((5, 5)))),
         Outcome::Done(_)
     ));
 }
@@ -150,7 +129,7 @@ fn a_member_held_up_is_recorded_and_takes_no_machines_under_the_second_rules_onl
                         name: String::from("w1"),
                         at: String::from("10.0.0.1"),
                         kind: proto::NodeKind::Worker as i32,
-                        applies: Some(proto::Applies { from: 1, to: 2 }),
+                        applies: Some(proto::Applies { from: 5, to: 5 }),
                     })),
                 },
             ),
@@ -164,14 +143,7 @@ fn a_member_held_up_is_recorded_and_takes_no_machines_under_the_second_rules_onl
             held: Some(String::from("its build cannot apply rules 3")),
         })),
     };
-    let mut first = joined(1);
-    let before = first.clone();
-    assert!(
-        matches!(apply(&mut first, held()), Outcome::Refused(_)),
-        "refused as every build before did"
-    );
-    assert!(first == before);
-    let mut second = joined(2);
+    let mut second = joined(5);
     assert!(place::takes_machines(crate::state::members::member_at(
         &second, 0
     )));

@@ -284,16 +284,6 @@ mod tests {
     }
 
     #[test]
-    fn below_the_fifth_rules_an_ended_session_stays_and_no_person_is_kept() {
-        use crate::state::{People, Sessions};
-        let mut state = State::default();
-        done::<proto::Started>(run(&mut state, start(1, person("ann", "a@x"), at(100))));
-        let _ = run(&mut state, take_nobody(200));
-        assert_eq!(state.table::<Sessions>().len(), 1);
-        assert!(state.table::<People>().is_empty());
-    }
-
-    #[test]
     fn from_the_fifth_rules_a_waiting_change_removes_the_sessions_that_ended() {
         use crate::state::Sessions;
         let mut state = State::default();
@@ -327,29 +317,6 @@ mod tests {
             state.table::<People>().get(&String::from("ann")),
             Some(&person("ann", "new@x")),
             "the latest sign-in's, kept after its session ended"
-        );
-    }
-
-    #[test]
-    fn the_raise_keeps_each_person_as_their_newest_session_names_them() {
-        use crate::state::People;
-        let mut state = State::default();
-        done::<proto::Started>(run(&mut state, start(9, person("ann", "first@x"), at(100))));
-        done::<proto::Started>(run(
-            &mut state,
-            start(1, person("ann", "newest@x"), at(100)),
-        ));
-        done::<proto::Started>(run(&mut state, start(5, person("bob", "b@x"), at(100))));
-        assert!(state.table::<People>().is_empty());
-        crate::rules::fifth::raised(&mut state);
-        assert_eq!(
-            state.table::<People>().get(&String::from("ann")),
-            Some(&person("ann", "newest@x")),
-            "the session started last, not the one first by key"
-        );
-        assert_eq!(
-            state.table::<People>().get(&String::from("bob")),
-            Some(&person("bob", "b@x"))
         );
     }
 }

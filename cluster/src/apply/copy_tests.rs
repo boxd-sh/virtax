@@ -151,7 +151,6 @@ fn granted(state: &mut State, at: u64, layer: &str) {
 fn a_copy_of_a_disk_a_running_machine_writes_is_ready_once_its_frozen_layer_is_whole() {
     let mut state = cluster();
     disk(&mut state, "d1");
-    granted(&mut state, 0, "d1-live");
     let idle = copy(&mut state, "d2", "d1");
     assert!(
         idle.ready,

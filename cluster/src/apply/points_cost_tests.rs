@@ -42,7 +42,7 @@ fn held(ready: u64) -> State {
     let mut state = crate::state::points::holding_in(
         crate::apply::held::with(
             proto::State {
-                rules: 4,
+                rules: 5,
                 ..Default::default()
             },
             vec![machine],
@@ -164,18 +164,17 @@ fn stopping_what_cannot_start_reads_its_points_alone_however_many_are_ready() {
 #[test]
 fn forgetting_who_holds_a_point_reads_those_points_alone_however_many_are_ready() {
     // From the fifth rules the pass reads only the holders and the points
-    // the change wrote; below them it walks the holders, by design.
+    // the change wrote.
     let cost = |ready: u64| {
         let mut state = held(ready);
         state.set_rules(5);
         let _ = state.take_touched();
         for point in ["pnt_kept", "pnt_000000"] {
             let point = String::from(point);
-            let on = state.table::<crate::state::PointsOn>().get(&point).cloned();
-            state.delete::<crate::state::PointsOn>(&point);
-            if let Some(on) = on {
-                let Ok(_) = state.put::<crate::state::PointsOn>(on);
-            }
+            let Ok(_) = state.put::<crate::state::PointsOn>(crate::state::PointOn::new(
+                point,
+                String::from("worker-1"),
+            ));
         }
         let cost = cost_of(|| pool::forget_point_on(&mut state));
         (cost, state)

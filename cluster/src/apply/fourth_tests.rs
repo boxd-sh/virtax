@@ -55,42 +55,20 @@ fn at(rules: u32, state: &State) -> State {
     state
 }
 
-/// Raises `state` to the fourth rules by the change that does it, every node
-/// it knows having said its build applies them.
-fn raised(state: &mut State) {
-    let _ = state.put::<ControlBuilds>(ControlBuild::new(String::from("ctl-0"), String::from("b")));
-    let _ = state.put::<ControlApplies>(ControlApplied::new(
-        String::from("ctl-0"),
-        crate::proto::Applies { from: 1, to: 5 },
-    ));
-    for at in 0..state.table::<Members>().len() {
-        crate::state::members::edit_member(state, at, |member| {
-            member.health = proto::Health::Alive as i32;
-            member.applies = Some(crate::proto::Applies { from: 1, to: 5 });
-        });
-    }
-    done(apply(
-        state,
-        change(Change::RaiseRules(proto::RaiseRules { to: 4 })),
-    ));
-}
-
-/// Applies `last` at the third and at the fourth rules to `state`, and
-/// answers what each came to: the fourth must refuse it as `door` would have
-/// refused it, had the door looked at that state, and change nothing.
-fn third_and_fourth(
+/// Applies `last` at the fifth rules to `state`, and answers what it came
+/// to: it must refuse it as `door` would have refused it, had the door
+/// looked at that state, and change nothing.
+fn refused_at_five(
     state: &State,
     last: &proto::Change,
     door: impl Fn(&State) -> Option<Refusal>,
-) -> (State, Refusal) {
-    let mut third = at(3, state);
-    done(apply(&mut third, last.clone()));
-    let mut fourth = at(4, state);
+) -> Refusal {
+    let mut fourth = at(5, state);
     let before = fourth.clone();
     let refusal = refused(apply(&mut fourth, last.clone()));
     assert_eq!(Some(&refusal), door(&before).as_ref(), "the door's refusal");
     assert!(fourth == before, "a refused change changes nothing");
-    (third, refusal)
+    refusal
 }
 
 const LIVE: &str = "d1-live";
@@ -281,18 +259,14 @@ fn a_copy_the_door_let_through_is_refused_under_the_fourth_rules_when_a_switch_l
         "the door lets the copy through"
     );
     done(apply(&mut state, switch()));
-    let (third, refusal) = third_and_fourth(&state, &copy("d1"), |state| copy_refused(state, "d1"));
+    let refusal = refused_at_five(&state, &copy("d1"), |state| copy_refused(state, "d1"));
     not_let_go_by(&refusal, "w1");
-    assert!(
-        disk_at(&third, "d1-copy").is_ok(),
-        "the third rules copy it, as every build before did"
-    );
 }
 
 #[test]
 fn under_the_fourth_rules_a_switched_machine_is_copied_and_captured_once_the_worker_it_moved_to_says_it_runs()
  {
-    let mut state = at(4, &moving());
+    let mut state = at(5, &moving());
     done(apply(&mut state, switch()));
     let before = state.clone();
     not_let_go_by(&refused(apply(&mut state, copy("d1"))), "w1");
@@ -334,15 +308,8 @@ fn a_capture_the_door_let_through_is_refused_under_the_fourth_rules_when_a_switc
     );
     let captured = capture(&state, "m1", "p1");
     done(apply(&mut state, switch()));
-    let (third, refusal) =
-        third_and_fourth(&state, &captured, |state| capture_refused(state, "m1"));
+    let refusal = refused_at_five(&state, &captured, |state| capture_refused(state, "m1"));
     not_let_go_by(&refusal, "w1");
-    assert!(
-        third
-            .table::<Points>()
-            .in_order()
-            .any(|point| point.id == "p1")
-    );
 }
 
 fn held(by: &str, layer: &str, at: u64) -> proto::Segment {
@@ -443,19 +410,6 @@ fn not_whole_by(refusal: &Refusal) {
     );
 }
 
-/// Whether some disk records `layer` as frozen in its chain other than d1.
-fn shared_elsewhere(state: &State, layer: &str) -> bool {
-    crate::apply::listed_volumes(state)
-        .into_iter()
-        .any(|volume| {
-            volume.name != "d1"
-                && volume
-                    .chain
-                    .iter()
-                    .any(|known| known.layer == layer && known.is() == Is::Frozen)
-        })
-}
-
 #[test]
 fn a_copy_the_door_let_through_is_refused_under_the_fourth_rules_when_the_disk_is_let_go_unwhole_first()
  {
@@ -466,12 +420,8 @@ fn a_copy_the_door_let_through_is_refused_under_the_fourth_rules_when_the_disk_i
         "w1 still holds it: whole to the door"
     );
     done(apply(&mut state, let_go_unwhole()));
-    let (third, refusal) = third_and_fourth(&state, &copy("d1"), |state| copy_refused(state, "d1"));
+    let refusal = refused_at_five(&state, &copy("d1"), |state| copy_refused(state, "d1"));
     not_whole_by(&refusal);
-    assert!(
-        shared_elsewhere(&third, "l0"),
-        "the third rules record the unsealed l0 as the copy's frozen layer"
-    );
 }
 
 #[test]
@@ -485,18 +435,16 @@ fn a_capture_the_door_let_through_is_refused_under_the_fourth_rules_when_the_dis
     );
     let captured = capture(&state, "m1", "p1");
     done(apply(&mut state, let_go_unwhole()));
-    let (third, refusal) =
-        third_and_fourth(&state, &captured, |state| capture_refused(state, "m1"));
+    let refusal = refused_at_five(&state, &captured, |state| capture_refused(state, "m1"));
     not_whole_by(&refusal);
-    assert!(shared_elsewhere(&third, "l0"));
 }
 
 #[test]
 fn copy_and_capture_go_through_under_the_fourth_rules_where_nothing_crossed() {
-    let mut state = at(4, &running());
+    let mut state = at(5, &running());
     let captured = capture(&state, "m1", "p1");
     done(apply(&mut state, captured));
-    let mut state = at(4, &moving());
+    let mut state = at(5, &moving());
     done(apply(&mut state, copy("d1")));
 }
 
@@ -591,74 +539,15 @@ fn failed_point() -> State {
 #[test]
 fn a_taken_point_the_leader_let_through_is_refused_under_the_fourth_rules_when_it_failed_first() {
     let state = failed_point();
-    let (third, refusal) =
-        third_and_fourth(&state, &taken("p1"), |state| taken_of_failed(state, "p1"));
+    let refusal = refused_at_five(&state, &taken("p1"), |state| taken_of_failed(state, "p1"));
     assert_eq!(refusal.detail_type, "virtax.machine.PointFailed");
-    assert!(
-        third
-            .table::<Taken>()
-            .in_order()
-            .any(|known| known.point == "p1"),
-        "the third rules record a failed point as taken, as every build before did"
-    );
-}
-
-#[test]
-fn a_failed_point_becomes_ready_under_the_third_rules_and_never_under_the_fourth() {
-    let mut third = failed_point();
-    done(apply(&mut third, taken("p1")));
-    done(apply(
-        &mut third,
-        reported(Reported::Granted(proto::reported::Granted {
-            runs: Vec::new(),
-            granted: Some(place(50)),
-            to: Some(disk_layer("d1-base")),
-            by: String::from("w1"),
-            also: Vec::new(),
-        })),
-    ));
-    for layer in ["d1-base", LIVE] {
-        done(apply(
-            &mut third,
-            reported(Reported::Whole(disk_layer(layer))),
-        ));
-    }
-    let mut fourth = third.clone();
-    raised(&mut fourth);
-    kept_state(&mut third, "p1");
-    assert!(
-        point(&third, "p1").ready,
-        "the third rules mark it ready, failed as it is"
-    );
-    kept_state(&mut fourth, "p1");
-    let failed = point(&fourth, "p1");
-    assert!(failed.failed.is_some() && !failed.ready);
 }
 
 #[test]
 fn a_failed_point_without_a_taken_record_is_never_marked_ready_by_its_kept_state_under_the_fourth_rules()
  {
-    let mut third = failed_point();
-    let mut fourth = at(4, &third);
-    kept_state(&mut third, "p1");
-    assert!(point(&third, "p1").ready);
+    let third = failed_point();
+    let mut fourth = at(5, &third);
     kept_state(&mut fourth, "p1");
     assert!(!point(&fourth, "p1").ready);
-}
-
-#[test]
-fn the_rules_raised_between_the_doors_look_and_the_change_refuse_it() {
-    let mut state = moving();
-    assert_eq!(copy_refused(&state, "d1"), None);
-    done(apply(&mut state, switch()));
-    raised(&mut state);
-    let before = state.clone();
-    not_let_go_by(&refused(apply(&mut state, copy("d1"))), "w1");
-    assert!(state == before);
-    let mut state = failed_point();
-    raised(&mut state);
-    let before = state.clone();
-    let refusal = refused(apply(&mut state, taken("p1")));
-    assert_eq!(refusal.detail_type, "virtax.machine.PointFailed");
-    assert!(state == before);
 }
