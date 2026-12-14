@@ -127,10 +127,6 @@ unpack_headers() {
     fi
     printf '%s\n' "$unpacked/usr/src/linux-headers-$kernel_release"
 }
-# The value of field $1 (name=value) of the release/gated-modules line on standard input.
-gated_field() {
-    awk -v name="$1=" '{ for (i = 2; i <= NF; i++) if (index($i, name) == 1) print substr($i, length(name) + 1) }'
-}
 modules_stage="$scratch/modules"
 kernel_releases=()
 while read -r kind first second third fourth fifth sixth; do
@@ -183,26 +179,8 @@ while read -r kind first second third fourth fifth sixth; do
         host_module=$("$here/tree-module" "$headers" "$scratch/tree-modules/$kernel_release")
         # A tree kernel's module ships only as the very bytes the module's gate ran, from the source it ran: both as
         # release/gated-modules names them, the file the gate wrote and the change it gated committed.
-        shipped_sha=$(sha256sum "$host_module" | cut -d' ' -f1)
-        source_now=$("$here/module-source" "$kernel_release")
-        gated=$(awk -v kernel="$kernel_release" '$1 == kernel' "$here/gated-modules")
-        if [ -z "$gated" ]; then
-            echo "release/gated-modules names no module for kernel $kernel_release: run the module's gate (worker/try/demo) and commit what it writes there" >&2
-            exit 1
-        fi
-        if [ "$(grep -c . <<<"$gated")" -ne 1 ]; then
-            echo "release/gated-modules has more than one line for kernel $kernel_release: the gate writes one, in place of any before it" >&2
-            exit 1
-        fi
-        if [ "$(gated_field source <<<"$gated")" != "$source_now" ]; then
-            echo "the host module's source for kernel $kernel_release is $source_now, and release/gated-modules was written by a gate run on another ($gated): run the module's gate again and commit what it writes" >&2
-            exit 1
-        fi
-        if [ "$(gated_field module <<<"$gated")" != "$shipped_sha" ]; then
-            echo "virtax_host.ko for kernel $kernel_release is sha256 $shipped_sha, and the gate ran $gated from the same source: the module is not built the same here as where the gate ran, and is not shipped" >&2
-            exit 1
-        fi
-        say "virtax_host.ko for kernel $kernel_release is the gate's: sha256 $shipped_sha"
+        gated=$("$here/gated" "$kernel_release" "$host_module")
+        say "$gated"
     elif [ -n "$pin" ]; then
         # Built by the compiler that built the kernel, in a container of its release: the headers' own programs run
         # there, against that release's libraries, at the path a host of that release has them.

@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Whether MODULE, a tree kernel's host module just built (release/tree-module), is the module the gate ran: its sha256
+# is module= and release/module-source gives source= of the kernel's one line of release/gated-modules. Says so on
+# standard output, or refuses in words and exits 1. release/build checks what a release ships with it, and
+# worker/try/rollout what it rolls.
+#
+# usage: release/gated KERNEL_RELEASE MODULE
+set -euo pipefail
+shopt -s inherit_errexit
+
+if [ $# -ne 2 ]; then
+    echo "usage: release/gated KERNEL_RELEASE MODULE" >&2
+    exit 2
+fi
+here=$(cd "$(dirname "$0")" && pwd)
+kernel_release=$1 module=$2
+# The value of field $1 (name=value) of the release/gated-modules line on standard input.
+field() {
+    awk -v name="$1=" '{ for (i = 2; i <= NF; i++) if (index($i, name) == 1) print substr($i, length(name) + 1) }'
+}
+shipped_sha=$(sha256sum "$module" | cut -d' ' -f1)
+source_now=$("$here/module-source" "$kernel_release")
+gated=$(awk -v kernel="$kernel_release" '$1 == kernel' "$here/gated-modules")
+if [ -z "$gated" ]; then
+    echo "release/gated-modules names no module for kernel $kernel_release: run the module's gate (worker/try/demo) and commit what it writes there" >&2
+    exit 1
+fi
+if [ "$(grep -c . <<<"$gated")" -ne 1 ]; then
+    echo "release/gated-modules has more than one line for kernel $kernel_release: the gate writes one, in place of any before it" >&2
+    exit 1
+fi
+if [ "$(field source <<<"$gated")" != "$source_now" ]; then
+    echo "the host module's source for kernel $kernel_release is $source_now, and release/gated-modules was written by a gate run on another ($gated): run the module's gate again and commit what it writes" >&2
+    exit 1
+fi
+if [ "$(field module <<<"$gated")" != "$shipped_sha" ]; then
+    echo "virtax_host.ko for kernel $kernel_release is sha256 $shipped_sha, and the gate ran $gated from the same source: the module is not built the same here as where the gate ran" >&2
+    exit 1
+fi
+echo "virtax_host.ko for kernel $kernel_release is the gate's: sha256 $shipped_sha"

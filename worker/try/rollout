@@ -352,10 +352,30 @@ PYTHON
     { [ -z "$abi" ] && [ -z "$abis" ]; } || { [ -n "$abi" ] && [ -n "$abis" ]; } || fail "the build names its module's ABI ($abi) or its known ABIs ($abis), not both"
     read -r headers release < <(kernel_tree) || :
     [ -n "${headers:-}" ] && [ -n "${release:-}" ] || fail "no prepared kernel tree for the host module"
-    local module_dir
-    module_dir=$(cd "$src" && env -u VIRTAX_MODULE_TEST_HOOKS VIRTAX_KERNEL_HEADERS=$headers cargo build --release --package virtax-host-module --message-format=json |
-        sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' | tail -n 1)
-    install -m 0644 "$module_dir/module/virtax_host.ko" "$out.part/virtax_host.ko"
+    if [ -x "$src/release/tree-module" ] && [ -x "$src/release/gated" ]; then
+        # The tree kernel's module as a release builds it (release/tree-module: in the pinned debian:12, by the
+        # compiler that built the tree, with this machine's zig and rust toolchain mounted), and rolled only as the
+        # bytes the module's gate ran from this source (release/gated, as release/build checks).
+        command -v docker >/dev/null && docker info >/dev/null 2>&1 ||
+            fail "the host module is built in a container (release/tree-module), and docker cannot be run here as $(id -un)"
+        command -v zig >/dev/null || fail "release/tree-module mounts this machine's zig 0.17.1 into its container, and no zig is on PATH (./setup installs it)"
+        (cd "$src" && rustc --print sysroot >/dev/null) || fail "release/tree-module mounts this machine's rust toolchain into its container, and rustc gives none here (./setup installs it)"
+        local built gated
+        rm -rf "$home/tree-module"
+        built=$("$src/release/tree-module" "$headers" "$home/tree-module") ||
+            fail "release/tree-module did not build the host module for $release (above)"
+        gated=$("$src/release/gated" "$release" "$built") ||
+            fail "the host module built for $release is not the one the module's gate ran (above): it is not rolled"
+        say "$gated"
+        install -m 0644 "$built" "$out.part/virtax_host.ko"
+        # The module's look, which the container's build does not leave here.
+        (cd "$src" && env -u VIRTAX_MODULE_TEST_HOOKS cargo build --release --package virtax-host-module --bin virtax-module-look)
+    else
+        local module_dir
+        module_dir=$(cd "$src" && env -u VIRTAX_MODULE_TEST_HOOKS VIRTAX_KERNEL_HEADERS=$headers cargo build --release --package virtax-host-module --message-format=json |
+            sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' | tail -n 1)
+        install -m 0644 "$module_dir/module/virtax_host.ko" "$out.part/virtax_host.ko"
+    fi
     # The module's read-only look (held, regions), built with it.
     [ ! -x "$target/release/virtax-module-look" ] || install -m 0755 "$target/release/virtax-module-look" "$out.part/virtax-module-look"
     [ "$(modinfo -F vermagic "$out.part/virtax_host.ko" | cut -d' ' -f1)" = "$release" ] || fail "virtax_host.ko is not for $release"
