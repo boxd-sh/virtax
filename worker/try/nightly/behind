@@ -8,10 +8,11 @@ A machine of the run with the slow writer of `last` (a line every 0.2 s, fsynced
 worker's program stopped (SIGSTOP: its storage server and vmms run on) while the run's own network has its label
 rewritten until the cluster's head is BEHIND (10000) entries past it, so that the leader's log no longer holds the
 entry after the worker's (worker/try/behind says why); then killed (SIGKILL) and started again.
-Checked: the head went BEHIND past the worker; the worker took the state and follows within FOLLOW seconds (no
-line of its log since the start says it failed or stopped applying, its program runs on with one pid, vx node list
-says it alive, serving and not held); the machine runs on the worker at the end and answers, and its writer's
-longest gap over the whole stage is under NIGHTLY_STALL_MS (3000); every node alive and serving at the end.
+Checked: the head went BEHIND past the worker; the worker took the state within FOLLOW seconds (worker/try/behind's
+(a) to (d): openraft's install at or past the head, no failure line, one pid running on, alive and serving); the
+machine runs on the worker and answers, and its writer's longest gap until then is under NIGHTLY_STALL_MS (3000);
+then the worker acts on a new change: the machine stopped and started again through the API (behind's (e)), and
+runs at the end; every node alive and serving at the end.
 Figures: down_seconds (how long the program was held), behind_entries, followed (1 or 0), writer_longest_gap_ms.
 It never touches a control or ingress node, and leaves the worker's program started.
 
@@ -104,6 +105,7 @@ def body(stage):
                 stage.say(f"changes are not made: {why}")
                 break
     finally:
+        started_at = time.time()
         status, out, err = nightly.ssh(
             chosen, f"sudo -n kill -KILL {pid}; for _ in $(seq 100); do [ -e /proc/{pid} ] || break; sleep 0.05; "
                     f"done; sudo -n systemctl restart virtax-worker-{chosen}; "
@@ -116,27 +118,35 @@ def body(stage):
     stage.figure("behind_entries", head - held_at, "", "higher")
     stage.check(f"the worker was held down until the head was {BEHIND} past it", head - held_at >= BEHIND,
                 f"{head - held_at} past (head {held_at} to {head})")
-    verdict = {"head_when_started": head}
-    behind.follow(types.SimpleNamespace(follow=FOLLOW), staging, chosen, log, offset, started, net, verdict)
-    stage.figure("followed", 1 if verdict.get("followed") else 0, "", "higher")
+    verdict = {"head_when_started": head, "started_at": started_at}
+    behind.follow(types.SimpleNamespace(follow=FOLLOW), staging, chosen, log, offset, started, net, verdict,
+                  prove=False)
     failed = nightly.log_lines(chosen, log, offset, " ERROR ")
-    stage.check(f"the worker took the state and follows within {FOLLOW} s", bool(verdict.get("followed")),
+    stage.check(f"the worker took the state within {FOLLOW} s", bool(verdict.get("taken")),
                 failed[0].strip()[:400] if failed else "see the lines above")
     got_ok, got, _ = stage.vx("machine", "get", machine, timeout=60)
     running = got_ok and isinstance(got, dict) and got.get("phase") == "running" and got.get("on") == chosen
-    stage.check("the machine runs on the worker at the end", running,
+    stage.check("the machine runs on the worker once it took the state", running,
                 f"{got.get('phase')} on {got.get('on')}" if isinstance(got, dict) else str(got)[:300])
     answers, said = staging.answers(machine)
-    stage.check("the machine answers at the end", answers, said[-300:])
+    stage.check("the machine answers once the worker took the state", answers, said[-300:])
     gap = last.longest_gap_ms(last.writer_lines(stage, machine), began_s - 10, int(time.time()) + 1)
     stage.figure("writer_longest_gap_ms", gap, "ms", "lower")
     stage.check("the machine's writer does not stall while the worker is down and after",
                 gap is not None and gap - 200.0 < STALL_MS,
                 "no writer lines in the window" if gap is None else f"longest gap {gap:.0f} ms (limit {STALL_MS} ms)")
+    proved, words = behind.acts(staging, chosen)
+    stage.say(f"a new change: {words}")
+    stage.check("the worker acts on a new change: its machine stopped and started again through the API",
+                proved is True, words)
+    stage.figure("followed", 1 if verdict.get("taken") and proved else 0, "", "higher")
+    got_ok, got, _ = stage.vx("machine", "get", machine, timeout=60)
+    stage.check("the machine runs at the end", got_ok and isinstance(got, dict) and got.get("phase") == "running",
+                f"{got.get('phase')} on {got.get('on')}" if isinstance(got, dict) else str(got)[:300])
     serving, said = last.all_serving(stage)
     stage.check("every node alive and serving at the end", serving, said)
     stage.notes.append(f"Held {chosen}'s program down {down:.0f} s while the head went {head - held_at} entries on, "
-                       f"then started it again: it {'followed' if verdict.get('followed') else 'did not follow'}.")
+                       f"then started it again: it {'followed' if verdict.get('taken') and proved else 'did not follow'}.")
     return None
 
 

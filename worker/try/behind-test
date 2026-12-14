@@ -49,7 +49,7 @@ case "$1 $2" in
     exit 0 ;;
 "machine create") printf '{"id":"mch_1"}\n' ;;
 "machine get") printf '{"id":"mch_1","phase":"running","on":"worker-1"}\n' ;;
-"machine stop" | "machine remove" | "disk remove" | "disk wait") exit 0 ;;
+"machine stop" | "machine start" | "machine remove" | "disk remove" | "disk wait") echo "$*" >>"$here/lifecycle"; exit 0 ;;
 "disk from-image") printf '{"id":"dsk_image"}\n' ;;
 "disk copy") printf '{"id":"dsk_boot"}\n' ;;
 "disk list") printf '{"disks":[]}\n' ;;
@@ -80,12 +80,24 @@ start() {
     [ -f "$here/pid" ] && kill -KILL "$(cat "$here/pid")" 2>/dev/null
     sleep 1000 >/dev/null 2>&1 &
     echo $! >"$here/pid"
-    echo "$(date -u +%FT%TZ)  INFO virtax_cluster::raft::machine: the state is brought from where it was kept to what was applied from=1 to=$STAND_HELD replayed=0" >>"$here/w/worker.log"
-    if [ "$STAND_MODE" = fails ]; then
-        echo "$(date -u +%FT%TZ) ERROR openraft::core: the store keeps the rows of segments whole with the rest, and this build keeps them row by row; it is not opened, and a person must look at it" >>"$here/w/worker.log"
-        ( sleep 3; kill -KILL "$(cat "$here/pid")" 2>/dev/null; sleep 1000 & echo $! >"$here/pid"
-          echo $(($(cat "$here/restarts") + 1)) >"$here/restarts" ) >/dev/null 2>&1 &
-    fi
+    # What a worker started again writes when the leader sends it the state, in openraft's own words as staging's
+    # worker-1 wrote them on 14 Dec: on fc570f1b its state machine fails to take the state and the program runs
+    # on (it hangs); on 28375a21 it installs the state at the head and follows. No line says where it started.
+    at=$(cat "$here/head")
+    now() { date -u +%Y-%m-%dT%H:%M:%S.%6NZ; }
+    {
+        echo "$(now)  INFO openraft::engine::engine_impl: startup begin: state: RaftState { vote: UTime { utime: Some(Instant { tv_sec: 1, tv_nsec: 2 }), data: Vote { leader_id: LeaderId { term: 36, node_id: Some(1) }, committed: true } }, committed: None, purged_next: 0 }, is_leader: false, is_voter: false"
+        echo "$(now)  INFO openraft::engine::engine_impl: startup done, id=5, target_state: Learner"
+        sleep 0.2
+        echo "$(now)  INFO openraft::raft::api::protocol: Raft::install_full_snapshot()"
+        echo "$(now)  INFO openraft::engine::handler::following_handler: install full snapshot, meta: SnapshotMeta { last_log_id: Some(LogId { leader_id: CommittedLeaderId { term: 36, node_id: 1 }, index: $at }), last_membership: StoredMembership { log_id: Some(LogId { leader_id: CommittedLeaderId { term: 36, node_id: 1 }, index: 12 }), membership: Membership { configs: [{1}], nodes: {1: (), 5: ()} } }, snapshot_id: \"36-1-$at\" }"
+        if [ "$STAND_MODE" = fails ]; then
+            echo "$(now) ERROR openraft::core::sm::worker: state machine worker failed error=when Write Snapshot(Some(SnapshotSignature { last_log_id: Some(LogId { leader_id: CommittedLeaderId { term: 36, node_id: 1 }, index: $at }), last_membership_log_id: None, snapshot_id: \"36-1-$at\" })): the store keeps the rows of segments whole with the rest, and this build keeps them row by row; it is not opened, and a person must look at it"
+        else
+            echo "$(now)  INFO openraft::core::sm::worker: Done install complete snapshot, meta: {last_log:T36-N1.$at, last_membership:T36-N1.12:{voters:[{1:()}], learners:[5:()]}, snapshot_id:36-1-$at}"
+            echo "$(now)  INFO openraft::core::raft_core: sm::StateMachine command done: InstallSnapshot: {last_log:T36-N1.$at, last_membership:T36-N1.12:{voters:[{1:()}], learners:[5:()]}, snapshot_id:36-1-$at}: seq: 4"
+        fi
+    } >>"$here/w/worker.log"
 }
 case "$1" in
 restart | start) start ;;
@@ -118,7 +130,7 @@ case_() {
 }
 for mode in fails follows; do
     rm -rf /var/tmp/virtax-staging.lock.d "$here/removed"
-    : >"$here/w/worker.log"
+    : >"$here/w/worker.log"; : >"$here/lifecycle"
     echo 0 >"$here/restarts"
     sleep 1000 &
     echo $! >"$here/pid"
@@ -132,18 +144,20 @@ for mode in fails follows; do
     case_ "$mode: the lock is taken and given back" 'grep -q "lock is taken" <<<"$said" && grep -q "lock is given back" <<<"$said" && [ ! -e /var/tmp/virtax-staging.lock.d ]'
     case_ "$mode: the program is held stopped and killed and started again" 'grep -q "is stopped (SIGSTOP)" <<<"$said" && grep -q "is killed (SIGKILL)" <<<"$said"'
     case_ "$mode: the head moved past the worker by BEHIND" '[ "$head" -ge $((STAND_HELD + behind)) ]'
-    case_ "$mode: the worker's own position is read from its log" 'grep -q "started from its own log at $STAND_HELD" <<<"$said"'
     case_ "$mode: the network is removed" '[ -e "$here/removed" ]'
     case_ "$mode: the worker's program is left started" 'kill -0 "$(cat "$here/pid")" 2>/dev/null'
     if [ "$mode" = fails ]; then
         case_ "fails: exits 1" '[ "$status" = 1 ]'
-        case_ "fails: says it did not take the state, in the log's words" 'grep -q "did NOT take the state: .*keeps the rows of segments whole" <<<"$said"'
-        case_ "fails: says the program exits and is started again" 'grep -q "it EXITS and is started again" <<<"$said"'
+        case_ "fails: says it did not take the state, in the log's words" 'grep -q "did NOT take the state: .*state machine worker failed error=when Write Snapshot" <<<"$said"'
+        case_ "fails: says the program runs on but hangs" 'grep -q "it runs on but does not apply (it HANGS" <<<"$said"'
         case_ "fails: the verdict says so" 'grep -q "VERDICT: worker-1 did NOT follow" <<<"$said"'
     else
         case_ "follows: exits 0" '[ "$status" = 0 ]'
         case_ "follows: the verdict says so" 'grep -q "VERDICT: worker-1 took the state and follows" <<<"$said"'
         case_ "follows: the program runs on" 'grep -q ": it runs on$" <<<"$said"'
+        case_ "follows: says the index the state was installed at and how long it took" 'grep -qE "installed it at $head, [0-9.]+ s after it was started" <<<"$said"'
+        case_ "follows: proves a new change on its machine, stopped and started through the API" 'grep -q "a new change: the machine mch_1 was stopped .* and started again through the API: running on worker-1, answers" <<<"$said" && grep -q "machine start mch_1" "$here/lifecycle"'
+        case_ "follows: no start position is wanted" 'grep -q "state installed at $head)" <<<"$said"'
     fi
     kill "$(cat "$here/pid")" 2>/dev/null
 done
@@ -151,7 +165,7 @@ rm -rf /var/tmp/virtax-staging.lock.d
 
 # The nightly's stage on the same stand-ins, where the worker takes the state: its result must pass.
 rm -f "$here/removed"
-: >"$here/w/worker.log"
+: >"$here/w/worker.log"; : >"$here/lifecycle"
 echo 0 >"$here/restarts"
 sleep 1000 >/dev/null 2>&1 &
 echo $! >"$here/pid"
@@ -164,13 +178,14 @@ printf '%s\n' "$said" | grep -E "check |behind:" | sed 's/^/    /'
 result=$(cat "$here/stage/result.json" 2>/dev/null)
 case_ "stage: it ends and writes its result" '[ "$status" = 0 ] && [ -n "$result" ]'
 case_ "stage: every check passes" 'grep -q "\"status\": \"pass\"" <<<"$result"'
-case_ "stage: the worker followed" 'grep -q "check the worker took the state and follows within 20 s: ok" <<<"$said"'
+case_ "stage: the worker took the state" 'grep -q "check the worker took the state within 20 s: ok" <<<"$said"'
+case_ "stage: the worker acts on a new change" 'grep -q "check the worker acts on a new change: its machine stopped and started again through the API: ok" <<<"$said"'
 case_ "stage: the worker's program is left started" 'kill -0 "$(cat "$here/pid")" 2>/dev/null'
 kill "$(cat "$here/pid")" 2>/dev/null
 rm -rf "$here/stage"
 
 # The stage where the worker refuses the state it was sent: its result must fail on that check, and only there.
-: >"$here/w/worker.log"
+: >"$here/w/worker.log"; : >"$here/lifecycle"
 echo 0 >"$here/restarts"
 sleep 1000 >/dev/null 2>&1 &
 echo $! >"$here/pid"
@@ -182,7 +197,7 @@ echo "---- the stage, the worker refusing the state: exit $status"
 printf '%s\n' "$said" | grep -E "check |behind:" | sed 's/^/    /'
 result=$(cat "$here/stage/result.json" 2>/dev/null)
 case_ "stage, refused: its result fails" 'grep -q "\"status\": \"fail\"" <<<"$result"'
-case_ "stage, refused: on the follow check, in the log's words" 'grep -q "check the worker took the state and follows within 20 s: FAILED: .*keeps the rows of segments whole" <<<"$said"'
+case_ "stage, refused: on the state's check, in the log's words" 'grep -q "check the worker took the state within 20 s: FAILED: .*state machine worker failed" <<<"$said"'
 case_ "stage, refused: the worker's program is left started" 'kill -0 "$(cat "$here/pid")" 2>/dev/null'
 kill "$(cat "$here/pid")" 2>/dev/null
 rm -rf /var/tmp/virtax-staging.lock.d "$here/stage"

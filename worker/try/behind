@@ -24,10 +24,13 @@ What it does, in this order, and nothing else:
     systemd, or hangs); what vx node list says of it; whether its machines still run and answer;
  8. removes its network, makes sure the worker's program is started, and gives the lock back.
 
-No tool reads a running node's applied position from outside (its log and store are its own, locked while it
-runs). "Follows" is judged from what can be read: no failure in its log since it started, its program running on
-with the same pid, vx node list saying it alive and serving and not held, and a change made after it started that
-the cluster shows applied while the worker's log stays clean. Each of these is said apart.
+It took the state and follows when (a) its log has openraft's "Done install complete snapshot" (or the command's
+"InstallSnapshot:" line) at an index at or past the cluster's head when it was started, or it started from its own
+log at or past that head (it needed no state sent); (b) no line of its log says it failed; (c) its program runs on
+with one pid; (d) vx node list says it alive and serving, not held; and (e) it acts on a new change: one of its
+test machines is stopped and started again through the API (when it holds none, that is said and (a) to (d)
+judge). It did NOT follow on a failure line, a hang (no state installed and no start at the head within FOLLOW
+seconds), an exit, or (e) failing. The snapshot's index and the time from the start to its install are said.
 
     worker/try/behind WORKER [--behind ENTRIES] [--follow SECONDS] [--loops N]
 
@@ -40,10 +43,12 @@ import argparse
 import getpass
 import json
 import os
+import re
 import shlex
 import socket
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "nightly"))
@@ -64,6 +69,10 @@ FAILED = (
     "the store received",
 )
 STARTED = "the state is brought from where it was kept to what was applied"
+# openraft's own lines on a node that takes the state it was sent: the install done, and its command done.
+INSTALLED = "Done install complete snapshot"
+INSTALL_DONE = "InstallSnapshot:"
+SNAPSHOT_INDEX = (re.compile(r"last_log:[^,}\s]*?\.(\d+)"), re.compile(r"index: (\d+)"))
 
 
 class Unmade(Exception):
@@ -229,6 +238,7 @@ def run(args, staging, owner, verdict):
             f"at {head}, {head - held_at} past the worker's last entry (at most {held_at}), it has purged past it: "
             f"the worker can only be sent the state")
         verdict["head_when_started"] = head
+        verdict["started_at"] = time.time()
         status, out, err = nightly.ssh(
             worker, f"sudo -n kill -KILL {pid}; for _ in $(seq 100); do [ -e /proc/{pid} ] || break; sleep 0.05; "
                     f"done; sudo -n systemctl restart virtax-worker-{worker}; "
@@ -242,20 +252,79 @@ def run(args, staging, owner, verdict):
         staging.vx("network", "remove", net, as_json=False, timeout=60)
 
 
-def follow(args, staging, worker, log, offset, started, net, verdict):
+def logged_at(line):
+    """The time a log LINE begins with, in seconds since the epoch, or None."""
+    try:
+        return datetime.fromisoformat(line.split(None, 1)[0].replace("Z", "+00:00")).timestamp()
+    except (ValueError, IndexError):
+        return None
+
+
+def snapshot_index(line):
+    for pattern in SNAPSHOT_INDEX:
+        found = pattern.search(line)
+        if found:
+            return int(found.group(1))
+    return None
+
+
+def installed(worker, log, offset):
+    """openraft's line saying the state sent was installed since OFFSET (the install done, else its command done),
+    with the snapshot's index: (line, index), or (None, None)."""
+    for needle in (INSTALLED, INSTALL_DONE):
+        for line in nightly.log_lines(worker, log, offset, needle):
+            index = snapshot_index(line)
+            if index is not None:
+                return line, index
+    return None, None
+
+
+def acts(staging, worker):
+    """The proof that WORKER acts on a new change: one of its test machines stopped and started again through the
+    API. (proved, words); proved is None when it holds no machine."""
+    machines = staging.machines_on(worker)
+    if not machines:
+        return None, f"{worker} holds no machine: nothing to stop and start, so no change of its own is proved"
+    machine = machines[0]["id"]
+    ok, said = staging.vx("machine", "stop", machine, "--force", "--wait", as_json=False, timeout=180)
+    if not ok:
+        return False, f"the machine {machine} is not stopped: {said[-300:]}"
+    got_ok, got = staging.vx("machine", "get", machine, timeout=60)
+    stopped = got.get("phase") if got_ok and isinstance(got, dict) else got
+    ok, said = staging.vx("machine", "start", machine, "--wait", as_json=False, timeout=300)
+    if not ok:
+        return False, f"the machine {machine} stopped ({stopped}) but is not started again: {said[-300:]}"
+    got_ok, got = staging.vx("machine", "get", machine, timeout=60)
+    if not got_ok or not isinstance(got, dict) or got.get("phase") != "running":
+        return False, f"the machine {machine} is not running after its start: {got}"
+    answers, said = staging.answers(machine)
+    return answers, (f"the machine {machine} was stopped ({stopped}) and started again through the API: "
+                     f"running on {got.get('on')}, {'answers' if answers else 'does not answer: ' + said[-200:]}")
+
+
+def follow(args, staging, worker, log, offset, started, net, verdict, prove=True):
+    """Watches the worker started again for up to ARGS.follow seconds and says what came of it. It took the state
+    and follows when (a) its log says the state sent was installed at or past the cluster's head when it started,
+    or it started from its own log at or past that head; (b) no line of its log says it failed; (c) its program
+    runs on with one pid; (d) vx node list says it alive and serving, not held; and (e), when PROVE, it acts on a
+    new change: one of its test machines stopped and started again through the API (none to prove on is said,
+    and (a) to (d) judge alone). VERDICT["followed"] is the whole; VERDICT["taken"] is (a) to (d)."""
     began = time.monotonic()
+    head = verdict.get("head_when_started")
     failure, start_line, restarts = None, None, None
+    install_line, index = None, None
     pids = {started} if started.isdigit() else set()
     _, _, restarts_before = unit(worker)
-    changed_after = None
     while time.monotonic() - began < args.follow:
-        time.sleep(10)
+        time.sleep(5)
         state, pid, restarts = unit(worker)
         if pid and pid.isdigit() and pid != "0":
             pids.add(pid)
         if start_line is None:
             lines = nightly.log_lines(worker, log, offset, STARTED)
             start_line = lines[0] if lines else None
+        if install_line is None:
+            install_line, index = installed(worker, log, offset)
         if failure is None:
             for needle in FAILED:
                 lines = [line for line in nightly.log_lines(worker, log, offset, needle)
@@ -263,21 +332,30 @@ def follow(args, staging, worker, log, offset, started, net, verdict):
                 if lines:
                     failure = lines[0]
                     break
-        if changed_after is None and time.monotonic() - began > 30:
-            changed_after = staging.head(net)
+        position = start_position(start_line)
+        at_head = (index is not None and head is not None and index >= head) or (
+            position is not None and head is not None and position >= head)
+        if failure or (at_head and time.monotonic() - began >= 30):
+            break
     state, pid, restarts = unit(worker)
+    if pid and pid.isdigit() and pid != "0":
+        pids.add(pid)
     member = staging.member(worker)
     say("---- what came of it ----")
-    position = None
+    position = start_position(start_line)
+    say(f"the cluster's head when the worker was started: {head}")
     if start_line:
-        words = dict(w.split("=", 1) for w in start_line.split() if "=" in w)
-        position = words.get("to")
         say(f"the worker started from its own log at {position} (its line: {start_line.strip()[:300]})")
-    else:
-        say("the worker's log has no line saying where it started from")
-    head = verdict.get("head_when_started")
-    say(f"the cluster's head when it started: {head}; a change made {args.follow if changed_after is None else 30} s "
-        f"after: {changed_after}")
+    if install_line:
+        done_at = logged_at(install_line)
+        took = done_at - verdict["started_at"] if done_at and verdict.get("started_at") else None
+        say(f"it was sent the state and installed it at {index}"
+            + (f", {took:.1f} s after it was started" if took is not None else "")
+            + f" (its log: {install_line.strip()[:300]})")
+    elif not start_line:
+        say("its log says neither that it installed a state sent nor where it started from")
+    at_head = (index is not None and head is not None and index >= head) or (
+        position is not None and head is not None and position >= head)
     errors = nightly.log_lines(worker, log, offset, " ERROR ")
     if failure:
         say(f"it did NOT take the state: {failure.strip()[:600]}")
@@ -285,26 +363,46 @@ def follow(args, staging, worker, log, offset, started, net, verdict):
         say(f"no line says it failed to take the state, but its log has errors: {errors[0].strip()[:600]}")
     else:
         say("no line of its log since it started says it failed to take the state or stopped applying")
+    exits = len(pids) > 1 or (restarts and restarts_before and restarts != restarts_before)
+    hangs = not exits and state == "active" and (failure is not None or not at_head)
     program = (f"its program is {state}, pid {pid}; pids seen since the start: {', '.join(sorted(pids))}; "
                f"systemd restarted it {int(restarts or 0) - int(restarts_before or 0)} times")
-    if len(pids) > 1 or (restarts and restarts_before and restarts != restarts_before):
+    if exits:
         program += ": it EXITS and is started again"
-    elif state == "active" and failure:
-        program += ": it runs on but does not apply (it HANGS on the state it could not take)"
+    elif hangs:
+        program += (": it runs on but does not apply (it HANGS on the state it could not take)" if failure else
+                    f": it runs on but has taken no state at the head within {args.follow} s (it HANGS)")
     elif state == "active":
         program += ": it runs on"
     say(program)
     say(f"vx node list says of {worker}: {member_words(member)}")
+    alive = bool(member) and member.get("health") == "alive" and member.get("membership") == "serving" and not member.get("held")
+    taken = failure is None and not errors and at_head and state == "active" and not exits and alive
+    verdict["taken"] = bool(taken)
+    proved = True
+    if prove:
+        proved, words = acts(staging, worker)
+        say(f"a new change: {words}")
+        proved = proved is not False
     for m in staging.machines_on(worker):
         ok, said = staging.answers(m["id"])
         say(f"machine {m['id']} ({m.get('name')}): {m.get('phase')} on {m.get('on')}, "
             f"{'answers' if ok else 'does not answer: ' + said[-200:]}")
-    followed = (failure is None and not errors and state == "active" and len(pids) == 1 and member
-                and member.get("health") == "alive" and member.get("membership") == "serving"
-                and not member.get("held") and position is not None)
-    verdict["followed"] = bool(followed)
-    say(f"VERDICT: {worker} " + ("took the state and follows" if followed else "did NOT follow")
-        + f" (head {head} when it started; its own position {position})")
+    verdict["followed"] = bool(taken and proved)
+    say(f"VERDICT: {worker} " + ("took the state and follows" if verdict["followed"] else "did NOT follow")
+        + f" (head {head} when it was started; " + (f"state installed at {index}" if index is not None else
+                                                     f"started from its own log at {position}" if position is not None
+                                                     else "no state installed") + ")")
+
+
+def start_position(start_line):
+    if not start_line:
+        return None
+    words = dict(w.split("=", 1) for w in start_line.split() if "=" in w)
+    try:
+        return int(words.get("to", ""))
+    except ValueError:
+        return None
 
 
 def main():
