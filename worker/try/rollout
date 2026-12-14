@@ -155,12 +155,6 @@
 # - While the nodes run different builds, the RULES cells of vx node list
 #   are empty: a node tells its rules only once every alive node runs its
 #   build. They fill in when the last node is rolled.
-# - The pool's places can be compared with control's record by hand (the
-#   gates skip it unless XBUILD_COMPARE is set), on a worker that runs no
-#   machine, from a checkout: POOLREAD=target/release/virtax-poolread
-#   worker/try/lost-grants/compare-on ctl-0 WORKER HOSTID WORKER (HOSTID is
-#   the worker's NVMe host id, target.host_id in its storage.toml); a flag,
-#   a leak or a suspect line stops a roll.
 set -euo pipefail
 shopt -s inherit_errexit
 
