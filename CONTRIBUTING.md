@@ -14,7 +14,9 @@ Open an issue with what you ran, what you expected and what happened instead. Sa
 
 ## Reporting a security issue
 
-Do not open a public issue for a security problem. *How to report one privately: to be written.*
+Do not open a public issue for a security problem. Report it privately by e-mail to [contact@boxd.sh](mailto:contact@boxd.sh?subject=%5BSECURITY%20VIRTAX%5D) with the subject `[SECURITY VIRTAX]`.
+
+Say what you found, which release of Virtax it is in and how to reproduce it. We ask for responsible disclosure: give us the time to fix the problem and release the fix before you make it public.
 
 ## Asking for a change
 
