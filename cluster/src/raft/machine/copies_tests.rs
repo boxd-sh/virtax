@@ -48,7 +48,7 @@ fn change(index: u64, dice: &mut Dice) -> Kind {
             name: format!("w{index}"),
             at: format!("10.0.{}.{}", index / 200, index % 200),
             kind: proto::NodeKind::Worker as i32,
-            applies: None,
+            applies: Some(crate::APPLIES),
         }),
         1 => Kind::Drain(proto::DrainNode {
             node: format!("w{}", earlier(dice)),
@@ -82,7 +82,11 @@ impl Reference {
         Self(Kept {
             applied: None,
             membership: StoredMembershipOf::<Types>::default(),
-            state: Box::default(),
+            state: Box::new({
+                let mut state = State::default();
+                crate::rules::fifth::raised(&mut state);
+                state
+            }),
             touched: Default::default(),
         })
     }
@@ -91,14 +95,14 @@ impl Reference {
         applied_one(&mut self.0, &crate::told::Told::default(), entry).expect("applied");
     }
 
-    fn bytes(&self) -> Vec<u8> {
-        self.0.state.encode_to_vec()
+    fn snapshot(&self) -> Snapshot {
+        Snapshot::Version(Arc::new(State::clone(&self.0.state)))
     }
 }
 
 async fn open(directory: &std::path::Path) -> (Log, Machine) {
     let mut log = Log::open(&directory.join("log")).expect("the log opens");
-    let machine = Machine::open(&directory.join("state.sqlite"), &mut log)
+    let machine = Machine::open_raised(&directory.join("state.sqlite"), &mut log)
         .await
         .expect("the state opens");
     (log, machine)
@@ -186,7 +190,7 @@ impl Story {
                 name: String::from("w1"),
                 at: String::from("10.0.0.1"),
                 kind: proto::NodeKind::Worker as i32,
-                applies: None,
+                applies: Some(crate::APPLIES),
             }),
             Kind::Capacity(proto::Capacity {
                 node: String::from("w1"),
@@ -395,7 +399,7 @@ async fn what_readers_have_is_the_state_as_applied_after_every_batch_of_a_long_r
                     last_membership: reference.0.membership.clone(),
                 };
                 machine
-                    .install_snapshot(&meta, reference.bytes().into())
+                    .install_snapshot(&meta, reference.snapshot())
                     .await
                     .expect("the snapshot is installed");
                 same(&machine, &reference, &format!("{case}: after a snapshot"));
@@ -481,7 +485,7 @@ async fn a_snapshot_installed_while_a_reader_holds_a_copy_replaces_both_copies()
         last_membership: reference.0.membership.clone(),
     };
     machine
-        .install_snapshot(&meta, reference.bytes().into())
+        .install_snapshot(&meta, reference.snapshot())
         .await
         .expect("installed");
     same(&machine, &reference, "after the snapshot");
@@ -533,7 +537,14 @@ async fn a_state_kept_and_opened_again_is_both_copies() {
 #[tokio::test]
 async fn a_raise_of_the_rules_is_in_both_copies() {
     let directory = tempfile::tempdir().expect("a directory");
-    let (mut log, mut machine) = open(directory.path()).await;
+    let mut log = Log::open(&directory.path().join("log")).expect("the log opens");
+    let mut machine = Machine::open_raised_applying(
+        &directory.path().join("state.sqlite"),
+        &mut log,
+        proto::Applies { from: 5, to: 6 },
+    )
+    .await
+    .expect("the state opens");
     let mut reference = Reference::new();
     let entries = vec![
         entry(
@@ -542,7 +553,7 @@ async fn a_raise_of_the_rules_is_in_both_copies() {
                 name: String::from("w1"),
                 at: String::from("10.0.0.1"),
                 kind: proto::NodeKind::Worker as i32,
-                applies: None,
+                applies: Some(crate::APPLIES),
             }),
         ),
         entry(
@@ -550,18 +561,18 @@ async fn a_raise_of_the_rules_is_in_both_copies() {
             Kind::Built(proto::Built {
                 node: String::from("w1"),
                 build: String::from("b"),
-                applies: Some(proto::Applies { from: 1, to: 2 }),
+                applies: Some(proto::Applies { from: 5, to: 6 }),
             }),
         ),
-        entry(3, Kind::RaiseRules(proto::RaiseRules { to: 2 })),
+        entry(3, Kind::RaiseRules(proto::RaiseRules { to: 6 })),
     ];
     for one in entries.clone() {
         reference.apply(one);
     }
     applied(&mut log, &mut machine, entries).await;
     same(&machine, &reference, "the raise");
-    assert_eq!(crate::rules_of(&machine.shared().current().state), 2);
-    assert_eq!(crate::rules_of(&machine.kept.state), 2);
+    assert_eq!(crate::rules_of(&machine.shared().current().state), 6);
+    assert_eq!(crate::rules_of(&machine.kept.state), 6);
     let after = vec![entry(
         4,
         Kind::CreateNetwork(proto::CreateNetwork {
@@ -576,17 +587,17 @@ async fn a_raise_of_the_rules_is_in_both_copies() {
     }
     applied(&mut log, &mut machine, after).await;
     same(&machine, &reference, "a batch under the raised rules");
-    assert_eq!(crate::rules_of(&machine.kept.state), 2);
+    assert_eq!(crate::rules_of(&machine.kept.state), 6);
 }
 
 #[tokio::test]
 async fn a_snapshot_set_aside_leaves_both_copies_as_they_were() {
     let directory = tempfile::tempdir().expect("a directory");
     let mut log = Log::open(&directory.path().join("log")).expect("the log opens");
-    let mut machine = Machine::open_applying(
+    let mut machine = Machine::open_raised_applying(
         &directory.path().join("state.sqlite"),
         &mut log,
-        proto::Applies { from: 1, to: 1 },
+        proto::Applies { from: 5, to: 5 },
     )
     .await
     .expect("the state opens");
@@ -599,26 +610,26 @@ async fn a_snapshot_set_aside_leaves_both_copies_as_they_were() {
         reference.apply(one);
     }
     applied(&mut log, &mut machine, first).await;
-    let newer = proto::State {
-        rules: 2,
+    let newer = State::from(proto::State {
+        rules: 6,
         ..Default::default()
-    };
+    });
     let meta = SnapshotMetaOf::<Types> {
         last_log_id: Some(id(30)),
         last_membership: StoredMembershipOf::<Types>::default(),
     };
     machine
-        .install_snapshot(&meta, newer.encode_to_vec().into())
+        .install_snapshot(&meta, Snapshot::Version(Arc::new(newer)))
         .await
         .expect("set aside");
     assert!(machine.shared().held().is_some(), "the node is held up");
     let current = machine.shared().current();
     assert!(
-        current.state.encode_to_vec() == reference.bytes(),
+        current.state.encode_to_vec() == reference.0.state.encode_to_vec(),
         "readers keep the state as it was"
     );
     assert!(
-        machine.kept.state.encode_to_vec() == reference.bytes(),
+        machine.kept.state.encode_to_vec() == reference.0.state.encode_to_vec(),
         "so does the machine"
     );
 }
@@ -728,7 +739,7 @@ async fn a_change_applied_before_an_error_is_in_what_readers_get_after_the_next_
 async fn an_entry_the_build_cannot_apply_in_a_batch_leaves_both_copies_before_it() {
     let directory = tempfile::tempdir().expect("a directory");
     let mut log = Log::open(&directory.path().join("log")).expect("the log opens");
-    let mut machine = Machine::open(&directory.path().join("state.sqlite"), &mut log)
+    let mut machine = Machine::open_raised(&directory.path().join("state.sqlite"), &mut log)
         .await
         .expect("the state opens");
     let mut reference = Reference::new();
@@ -935,6 +946,17 @@ fn entries(first: u64, changes: Vec<Kind>) -> Vec<EntryOf<Types>> {
         .collect()
 }
 
+/// Stops `machine`'s keeper, and keeps it from starting again in the test:
+/// a keeper holds the version it is handed while it writes it, and so takes
+/// a spare from the copies brought up.
+fn unkeeping(machine: &mut Machine) {
+    if let Some(mut keeping) = machine.keeping.take() {
+        keeping.stop();
+    }
+    machine.keep_after_entries = usize::MAX;
+    machine.kept_when = Instant::now() + Duration::from_secs(3600);
+}
+
 /// What the machine noted of each change of the batch that ended at `ended`.
 fn noted(machine: &Machine, ended: u64) -> Vec<apply::Collected> {
     machine
@@ -953,6 +975,7 @@ async fn a_copy_brought_up_runs_only_the_collections_that_changed_something() {
     use apply::Collected::{Nothing, Something};
     let directory = tempfile::tempdir().expect("a directory");
     let (mut log, mut machine) = open(directory.path()).await;
+    unkeeping(&mut machine);
     let mut reference = Reference::new();
     let mut next = 1;
     let mut batch =
@@ -1048,7 +1071,7 @@ async fn a_snapshot_drops_the_batches_and_what_was_noted_of_them() {
         last_membership: reference.0.membership.clone(),
     };
     machine
-        .install_snapshot(&meta, reference.bytes().into())
+        .install_snapshot(&meta, reference.snapshot())
         .await
         .expect("installed");
     assert!(

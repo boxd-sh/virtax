@@ -107,7 +107,16 @@ async fn a_batch_applied_with_spare_copies_logs_each_line_once_and_leaves_the_le
         .expect("the state opens");
     const BATCHES: u64 = 12;
     for batch in 0..BATCHES {
-        let entries = vec![entry(batch + 1, taken(batch))];
+        let mut entries = Vec::new();
+        if batch == 0 {
+            entries.push(entry(
+                1,
+                Kind::RaiseRules(proto::RaiseRules {
+                    to: virtax_cluster::APPLIES.to,
+                }),
+            ));
+        }
+        entries.push(entry(batch + 2, taken(batch)));
         let last = entries.last().map(|entry| entry.log_id).expect("entries");
         log.append(entries.clone(), IOFlushed::noop())
             .await

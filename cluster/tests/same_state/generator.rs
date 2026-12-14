@@ -851,7 +851,7 @@ pub fn generated_scaled(seed: u64, steps: usize, rules: u32, scale: u64) -> Vec<
 /// state. The same_state logs never use it.
 #[allow(dead_code, reason = "only the snapshot test in agreeing.rs uses it")]
 pub fn generated_holding_every_kind(seed: u64, steps: usize) -> Vec<Change> {
-    logged(seed, steps, 4, true, 1, None).0
+    logged(seed, steps, 5, true, 1, None).0
 }
 
 /// The log of `seed` at the fourth rules, as [`generated`] makes it, raised

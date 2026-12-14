@@ -139,7 +139,7 @@ fn worker(state: &mut State, name: &str, cpus: u32, memory_total: u64) {
             name: String::from(name),
             at: String::from("10.0.0.9"),
             kind: proto::NodeKind::Worker as i32,
-            applies: Some(crate::APPLIES),
+            applies: Some(crate::proto::Applies { from: 1, to: 5 }),
         })),
     ));
     done::<proto::Member>(apply(

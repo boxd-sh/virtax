@@ -488,21 +488,6 @@ impl RaftLogStorage<Types> for Log {
 }
 
 #[cfg(test)]
-impl Log {
-    /// The bytes the entry at `index` is stored as, for tests that look at
-    /// its form.
-    pub(crate) async fn stored(&self, index: u64) -> Option<Vec<u8>> {
-        self.current()
-            .await
-            .entries
-            .get(index.to_be_bytes())
-            .ok()
-            .flatten()
-            .map(|value| value.to_vec())
-    }
-}
-
-#[cfg(test)]
 mod kept_tests;
 
 #[cfg(test)]

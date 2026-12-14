@@ -7,7 +7,7 @@
 
 use openraft::storage::IOFlushed;
 
-use super::fourth_tests::{applied, entries, generated, raise};
+use super::logged::{applied, entries, generated, raise};
 use super::*;
 use crate::proto::{self, change::Change as Kind};
 

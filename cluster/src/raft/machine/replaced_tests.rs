@@ -17,7 +17,7 @@ fn joined(index: u64) -> EntryOf<Types> {
             name: format!("w{index}"),
             at: format!("10.0.0.{index}"),
             kind: proto::NodeKind::Worker as i32,
-            applies: None,
+            applies: Some(crate::APPLIES),
         })),
     };
     EntryOf::<Types>::new_normal(
@@ -59,7 +59,7 @@ fn names(state: &State) -> Vec<String> {
 async fn the_published_state_is_the_new_one_and_a_reader_of_the_old_one_reads_it_whole() {
     let directory = tempfile::tempdir().expect("a directory");
     let mut log = Log::open(&directory.path().join("log")).expect("the log opens");
-    let mut machine = Machine::open(&directory.path().join("state.sqlite"), &mut log)
+    let mut machine = Machine::open_raised(&directory.path().join("state.sqlite"), &mut log)
         .await
         .expect("the state opens");
     applied(&mut log, &mut machine, 1, 3).await;

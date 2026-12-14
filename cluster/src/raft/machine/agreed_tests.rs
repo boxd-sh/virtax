@@ -64,7 +64,7 @@ async fn a_follower_too_slow_for_large_changes_is_told_it_is_behind_and_reads_th
     const COUNT: u64 = 40;
     let directory = tempfile::tempdir().expect("a directory");
     let mut log = Log::open(&directory.path().join("log")).expect("the log opens");
-    let mut machine = Machine::open(&directory.path().join("state.sqlite"), &mut log)
+    let mut machine = Machine::open_raised(&directory.path().join("state.sqlite"), &mut log)
         .await
         .expect("the state opens");
     log.rules()
