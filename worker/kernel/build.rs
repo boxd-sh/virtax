@@ -14,6 +14,9 @@ const TEST_HOOKS: &str = "VIRTAX_MODULE_TEST_HOOKS";
 /// How the module's Zig is written out as C (`host.c`): the C a kernel's own
 /// build compiles with the C that touches the kernel. The same words in
 /// release/build give the same bytes.
+/// The Zig whose zig.h is in zig-kernel: the C it writes out needs that
+/// zig.h, so no other Zig writes it.
+const ZIG_VERSION: &str = "0.17.1";
 const ZIG_AS_C: [&str; 9] = [
     "build-obj",
     "-ofmt=c",
@@ -49,6 +52,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
             _ => {}
         }
+    }
+    let zig = Command::new("zig").arg("version").output()?;
+    let version = String::from_utf8(zig.stdout)?;
+    if !zig.status.success() || version.trim() != ZIG_VERSION {
+        return Err(format!(
+            "zig-kernel/zig.h is the one of zig {ZIG_VERSION}, and the zig here is {}: {MODULE}'s Zig is written out as C only by zig {ZIG_VERSION}",
+            if zig.status.success() { version.trim() } else { "none that says its version" }
+        )
+        .into());
     }
     let written = Command::new("zig")
         .args(ZIG_AS_C)
