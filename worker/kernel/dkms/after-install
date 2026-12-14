@@ -1,17 +1,18 @@
 #!/bin/sh
 # After the package's files are in place (the .deb's postinst, the .rpm's
-# %post): the source is added to DKMS, which builds and installs the module
-# for every kernel here that has its headers. A build that fails for the
-# running kernel fails the package's installation, so that apt or dnf says it;
-# the running kernel without its headers is told what to run (a package's
-# script cannot install another package); a kernel installed after gets the
-# module by DKMS's own hooks.
+# %post), on a first install, a reinstall, an upgrade, a downgrade and a second
+# configure alike. This version is added to DKMS and built for every kernel
+# here that has its headers; a kernel it is installed for already counts as
+# done. Only once the running kernel's build has succeeded do the other
+# versions leave DKMS, so that a failed build leaves the module before in
+# place; then this version is installed. A build that fails for the running
+# kernel fails the package's script, so that apt or dnf says it. The running
+# kernel without its headers is told what to run (a package's script cannot
+# install another package); a kernel installed after gets the module by DKMS's
+# own hooks.
 set -eu
 name=virtax-host
 version=@VERSION@
-if ! dkms status -m "$name" -v "$version" | grep -q .; then
-    dkms add -m "$name" -v "$version"
-fi
 running=$(uname -r)
 headers_command() {
     if command -v dnf >/dev/null 2>&1; then
@@ -20,6 +21,20 @@ headers_command() {
         echo "apt-get install linux-headers-$1"
     fi
 }
+# This version's state for kernel $1: installed, built, added or nothing.
+state() {
+    dkms status -m "$name" -v "$version" -k "$1" 2>/dev/null | sed -n 's/^[^:]*: \([a-z]*\).*/\1/p' | head -n 1
+}
+if [ -z "$(dkms status -m "$name" -v "$version" 2>/dev/null)" ]; then
+    dkms add -m "$name" -v "$version"
+fi
+# A reinstall of this version may have kept its source aside (before-replace):
+# its own source is back in /usr/src.
+if [ -d "/var/lib/virtax-host-dkms/$version" ]; then
+    ln -sfn "/usr/src/$name-$version" "/var/lib/dkms/$name/$version/source"
+    rm -rf "/var/lib/virtax-host-dkms/$version"
+fi
+kernels=""
 failed=""
 for modules in /lib/modules/*/; do
     kernel=$(basename "$modules")
@@ -29,18 +44,49 @@ for modules in /lib/modules/*/; do
         fi
         continue
     fi
+    case $(state "$kernel") in
+    installed | built)
+        kernels="$kernels $kernel"
+        continue
+        ;;
+    esac
     status=0
-    dkms install -m "$name" -v "$version" -k "$kernel" || status=$?
+    dkms build -m "$name" -v "$version" -k "$kernel" || status=$?
     case $status in
-    0) ;;
+    0) kernels="$kernels $kernel" ;;
     77) echo "virtax-host: $name $version is not built for kernel $kernel: it needs 6.17 or later" >&2 ;;
     *) [ "$kernel" != "$running" ] || failed=$kernel ;;
     esac
 done
 if [ -n "$failed" ]; then
-    echo "virtax-host: DKMS could not build $name $version for the running kernel $failed; its log is under /var/lib/dkms/$name/$version" >&2
+    echo "virtax-host: DKMS could not build $name $version for the running kernel $failed; its log is under /var/lib/dkms/$name/$version, and the module before, if any, stays" >&2
     exit 1
 fi
+for other in $(dkms status -m "$name" 2>/dev/null | sed -n "s|^$name/\([^,:]*\)[,:].*|\1|p" | sort -u); do
+    [ "$other" != "$version" ] || continue
+    if dkms remove -m "$name" -v "$other" --all; then
+        rm -rf "/var/lib/virtax-host-dkms/$other"
+    else
+        echo "virtax-host: DKMS could not remove $name $other; $name $version is installed beside it" >&2
+    fi
+done
+for kernel in $kernels; do
+    [ "$(state "$kernel")" = installed ] || dkms install -m "$name" -v "$version" -k "$kernel"
+done
 if ! modinfo -k "$running" -n virtax_host >/dev/null 2>&1; then
     echo "virtax-host: the running kernel $running has no virtax_host: the source is installed, and the module is built only for a kernel of 6.17 or later with its headers" >&2
+fi
+# With Secure Boot on, the kernel loads only modules signed by a key it
+# trusts: DKMS signs with its own key, which must be enrolled once.
+if command -v mokutil >/dev/null 2>&1 && mokutil --sb-state 2>/dev/null | grep -q 'SecureBoot enabled'; then
+    key=$(sed -n 's/^mok_certificate=//p' /etc/dkms/framework.conf /etc/dkms/framework.conf.d/*.conf 2>/dev/null | tail -n 1 | tr -d '"')
+    for candidate in "$key" /var/lib/shim-signed/mok/MOK.der /var/lib/dkms/mok.pub; do
+        if [ -n "$candidate" ] && [ -f "$candidate" ]; then
+            key=$candidate
+            break
+        fi
+    done
+    if [ -f "$key" ] && ! mokutil --test-key "$key" 2>/dev/null | grep -q 'already enrolled'; then
+        echo "virtax-host: Secure Boot is on, and the key DKMS signed virtax_host with is not enrolled, so the kernel refuses the module: run mokutil --import $key, reboot, and enroll it in the firmware's screen" >&2
+    fi
 fi

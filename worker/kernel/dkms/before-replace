@@ -1,0 +1,21 @@
+#!/bin/sh
+# Before another version of the package replaces this one (the .deb's prerm on
+# upgrade, a downgrade included): dpkg deletes this version's files before the
+# next version's postinst runs, and DKMS needs a version's source to remove
+# it. So this version's source is kept in /var/lib/virtax-host-dkms, beside
+# DKMS's tree (DKMS deletes a version whose own directory holds nothing but its
+# source link), until the next version, once built, removes this one and its
+# copy; a next version that
+# fails to build leaves this one whole and installed. (The .rpm's %preun does
+# the same when another version stays: rpm deletes these files after the next
+# version's %post, which may have failed.)
+set -eu
+name=virtax-host
+version=@VERSION@
+kept=/var/lib/virtax-host-dkms/$version
+if [ -d "/usr/src/$name-$version" ] && [ -d "/var/lib/dkms/$name/$version" ]; then
+    rm -rf "$kept"
+    mkdir -p /var/lib/virtax-host-dkms
+    cp -a "/usr/src/$name-$version" "$kept"
+    ln -sfn "$kept" "/var/lib/dkms/$name/$version/source"
+fi

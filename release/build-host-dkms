@@ -41,6 +41,8 @@ for tool in dpkg-deb rpmbuild; do
     }
 done
 
+# The packages' modes are their own, whatever the builder's umask.
+umask 022
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
@@ -55,6 +57,7 @@ mkdir "$stage/$source_dir/c"
 cp "$module"/c/*.[ch] "$stage/$source_dir/c/"
 install -m 0644 "$here/../worker/kernel/Makefile" "$stage/$source_dir/Makefile"
 install -m 0755 "$here/../worker/kernel/compiler" "$stage/$source_dir/compiler"
+find "$stage" -type d -exec chmod 0755 {} + -o -type f ! -name compiler -exec chmod 0644 {} +
 "$dkms/source" "$stage/$source_dir" >"$scratch/source.sha256"
 install -m 0644 "$scratch/source.sha256" "$stage/$source_dir/source.sha256"
 source_sha=$(sha256sum <"$scratch/source.sha256" | cut -d' ' -f1)
@@ -63,7 +66,7 @@ sed "s/@VERSION@/$version/" "$dkms/dkms.conf" >"$stage/$source_dir/dkms.conf"
 # a host reads of the module it runs (modinfo -F virtax_source); neither is
 # part of that source.
 printf '#include <linux/module.h>\nMODULE_VERSION("%s");\nMODULE_INFO(virtax_source, "%s");\n' "$version" "$source_sha" >"$stage/$source_dir/version.h"
-for script in after-install before-remove; do
+for script in after-install before-remove before-replace; do
     sed "s/@VERSION@/$version/" "$dkms/$script" >"$scratch/$script"
 done
 
@@ -83,14 +86,19 @@ Homepage: https://github.com/boxd-sh/virtax
 Depends: dkms (>= 3.0.11)
 Section: kernel
 Priority: optional
-Installed-Size: $(du -sk "$deb/usr" | cut -f1)
+Installed-Size: $(find "$deb/usr" -type f -printf '%s\n' | awk '{ size += int(($1 + 1023) / 1024) } END { print size }')
 Description: $summary
 $(printf '%s\n' "$description" | fold -s -w 78 | sed 's/^/ /; s/ *$//')
 CONTROL
 printf '#!/bin/sh\nset -e\ncase "$1" in configure) ;; *) exit 0 ;; esac\n' >"$deb/DEBIAN/postinst"
 sed 1d "$scratch/after-install" >>"$deb/DEBIAN/postinst"
-printf '#!/bin/sh\nset -e\ncase "$1" in remove | upgrade | deconfigure) ;; *) exit 0 ;; esac\n' >"$deb/DEBIAN/prerm"
-sed 1d "$scratch/before-remove" >>"$deb/DEBIAN/prerm"
+{
+    printf '#!/bin/sh\nset -e\ncase "$1" in\nremove)\n'
+    sed 1d "$scratch/before-remove" | sed 's/^/    /; s/^    $//'
+    printf '    ;;\nupgrade)\n'
+    sed 1d "$scratch/before-replace" | sed 's/^/    /; s/^    $//'
+    printf '    ;;\nesac\n'
+} >"$deb/DEBIAN/prerm"
 chmod 0755 "$deb/DEBIAN/postinst" "$deb/DEBIAN/prerm"
 deb_file="$out/${name}-dkms_${package_version}_all.deb"
 SOURCE_DATE_EPOCH=0 dpkg-deb --root-owner-group -Zxz --build "$deb" "$deb_file" >/dev/null
@@ -119,7 +127,11 @@ install -D -m 0644 "$dkms/copyright" %{buildroot}%{_defaultlicensedir}/%{name}/c
 $(sed 1d "$scratch/after-install")
 
 %preun
-$(sed 1d "$scratch/before-remove")
+if [ "\$1" -eq 0 ]; then
+$(sed 1d "$scratch/before-remove" | sed 's/^/    /; s/^    $//')
+else
+$(sed 1d "$scratch/before-replace" | sed 's/^/    /; s/^    $//')
+fi
 
 %files
 %license %{_defaultlicensedir}/%{name}/copyright
