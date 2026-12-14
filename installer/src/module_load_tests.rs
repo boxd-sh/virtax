@@ -583,6 +583,7 @@ fn a_module_dkms_built_that_does_not_load_puts_the_very_file_before_back() {
 fn dkms_s_module_takes_the_place_of_a_module_built_ahead_of_time() {
     let ran = package(Host {
         extra: Some("old"),
+        recorded: Some(("old", OTHER)),
         ..BARE
     });
     assert!(ran.ok, "{}", ran.said);
@@ -670,5 +671,21 @@ fn a_purge_that_fails_after_removing_dkms_s_files_leaves_the_releases_module_on_
         ran.loaded.as_deref(),
         Some("built"),
         "the module before runs now"
+    );
+}
+
+#[test]
+fn a_module_dkms_kept_that_is_not_ours_stays_where_dkms_kept_it() {
+    let ran = package(Host {
+        extra: Some("a distribution's own"),
+        ..BARE
+    });
+    assert!(ran.ok, "{}", ran.said);
+    assert!(ran.original_kept, "{}", ran.said);
+    assert!(
+        ran.said
+            .contains("the module DKMS kept there is not one of virtax's releases"),
+        "{}",
+        ran.said
     );
 }
