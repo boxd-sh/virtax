@@ -93,6 +93,13 @@ mv -f "$INSTALL_DIR/vx.new" "$INSTALL_DIR/vx"
 
 printf 'Installed vx to %s/vx\n' "$INSTALL_DIR"
 
+# Only a release N.N.N is attested.
+if printf '%s\n' "$VERSION" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+'; then
+    printf '\nThis script checks the archive against the release'"'"'s SHA256SUMS only. To check where it was built too, with the GitHub CLI:\n'
+    printf '  curl -fsSLO %s/%s\n' "$release_url" "$archive"
+    printf '  gh attestation verify %s --repo boxd-sh/virtax --signer-workflow boxd-sh/virtax/.github/workflows/release.yml --source-ref refs/heads/main\n' "$archive"
+fi
+
 case ":${PATH:-}:" in
 *":$INSTALL_DIR:"*) ;;
 *)

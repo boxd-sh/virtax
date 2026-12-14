@@ -8,7 +8,9 @@
 # - every action is pinned by commit, with its version in a comment;
 # - an input or anything else a caller writes reaches a shell only through an
 #   environment variable, never pasted into the script;
-# - only this workflow, on main, in the environment release, can publish.
+# - only this workflow, on main, in the environment release, can publish;
+# - only its publish job, on main, attests, tags and makes a GitHub release,
+#   and only for a version N.N.N that has been released nowhere before.
 name: Release
 
 on:
@@ -32,6 +34,7 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.compute.outputs.version }}
+      tagged: ${{ steps.compute.outputs.tagged }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -40,6 +43,7 @@ jobs:
       - id: compute
         env:
           ASKED: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if [ -n "$ASKED" ]; then
@@ -51,7 +55,23 @@ jobs:
           else
             version="$(date -u +%Y%m%d)-$(git rev-parse --short=12 HEAD)"
           fi
+          # Only a version N.N.N is attested, tagged and released on GitHub.
+          # One whose tag or published release exists stops here, before
+          # anything is built; publish looks again, drafts included.
+          tagged=false
+          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            tagged=true
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$version" >/dev/null 2>&1; then
+              echo "::error::the tag v$version exists already" >&2
+              exit 1
+            fi
+            if gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" >/dev/null 2>&1; then
+              echo "::error::the release v$version exists already" >&2
+              exit 1
+            fi
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tagged=$tagged" >> "$GITHUB_OUTPUT"
 
   build-linux:
     needs: version
@@ -66,10 +86,11 @@ jobs:
     # environment's secrets first and the repository's otherwise.
     environment: release-build
     steps:
-      # Keeps its read-only token: release/build fetches the commit of the
-      # release before from origin, which needs it while the repository is
-      # private.
+      # release/build fetches the commit of the release before from origin,
+      # which needs no token now that the repository is public.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Configure git auth for private Go modules
         env:
@@ -167,18 +188,77 @@ jobs:
             dist/${{ needs.version.outputs.version }}/virtax-install-darwin-arm64
           retention-days: 1
 
+  # On every ref, so that a run on a branch shows what a release would be made
+  # of: the SHA256SUMS of the files that are attested and put on GitHub, kept
+  # as the run's artifact release-sums.
+  sums:
+    needs:
+      - version
+      - build-linux
+      - build-macos
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-linux
+          path: dist/release
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-macos
+          path: dist/release
+
+      - name: Write SHA256SUMS of the release's files
+        run: |
+          set -euo pipefail
+          mkdir released
+          release/released dist/release >released/files
+          (
+            cd dist/release
+            while IFS= read -r file; do
+              sha256sum "$file"
+            done
+          ) <released/files | LC_ALL=C sort -k2 >released/SHA256SUMS
+          cat released/SHA256SUMS
+
+      - name: Upload SHA256SUMS
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-sums
+          path: released/SHA256SUMS
+          retention-days: 30
+
+  # The only job that writes anything outside the run: the bucket, and for a
+  # version N.N.N the attestation, the tag and a draft GitHub release, which
+  # the lead publishes by hand once its notes are written
+  # (gh release edit v<version> --draft=false).
   publish:
     needs:
       - version
       - build-linux
       - build-macos
+      - sums
     if: github.ref == 'refs/heads/main'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     # The environment's reviewers approve each publish, and it is kept to main.
     environment: release
     permissions:
-      contents: read
+      # The tag and the draft release, and to see the drafts there are.
+      contents: write
+      # Google Cloud, and the attestation's signature.
       id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TAGGED: ${{ needs.version.outputs.tagged }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -196,10 +276,33 @@ jobs:
           name: release-macos
           path: dist/${{ needs.version.outputs.version }}
 
-      - name: Regenerate combined SHA256SUMS
+      - name: Download SHA256SUMS of the release's files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-sums
+          path: released
+
+      # A re-run, or a version given twice, is refused: no file, tag or
+      # release of a version N.N.N is ever written over.
+      - name: Stop if the version was released on GitHub before
+        if: env.TAGGED == 'true'
         env:
-          VERSION: ${{ needs.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" >/dev/null 2>&1; then
+            echo "::error::the tag v$VERSION exists already" >&2
+            exit 1
+          fi
+          if gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | .tag_name, .name' |
+            grep -qxF -e "v$VERSION" -e "$VERSION"; then
+            echo "::error::a release of $VERSION exists already, draft or published" >&2
+            exit 1
+          fi
+
+      - name: Regenerate combined SHA256SUMS
+        run: |
+          set -euo pipefail
           chmod +x "dist/$VERSION/virtax-install-linux-x86_64" "dist/$VERSION/virtax-install-darwin-arm64"
           (
             cd "dist/$VERSION"
@@ -208,6 +311,7 @@ jobs:
               [ -f "$file" ] || continue
               sha256sum "$file"
             done | LC_ALL=C sort -k2 >SHA256SUMS
+            sha256sum --check --strict ../../released/SHA256SUMS
           )
 
       - name: Authenticate to Google Cloud
@@ -219,7 +323,35 @@ jobs:
       - name: Set up gcloud
         uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2.2.1
 
+      - name: Stop if the bucket has the version
+        if: env.TAGGED == 'true'
+        run: |
+          set -euo pipefail
+          if gcloud storage ls "gs://virtax-releases/releases/$VERSION/" >/dev/null 2>&1; then
+            echo "::error::gs://virtax-releases/releases/$VERSION/ exists already: a release is never written over" >&2
+            exit 1
+          fi
+
+      - name: Attest the provenance of the release's files
+        if: env.TAGGED == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: released/SHA256SUMS
+
       - name: Publish release to GCS
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
         run: ./release/publish "$VERSION" gs://virtax-releases
+
+      - name: Tag the built commit and draft the release
+        if: env.TAGGED == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          files=(released/SHA256SUMS)
+          while IFS= read -r file; do
+            files+=("dist/$VERSION/$file")
+          done < <(release/released "dist/$VERSION")
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/v$VERSION" -f "sha=$GITHUB_SHA" >/dev/null
+          gh release create "v$VERSION" "${files[@]}" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --draft --title "$VERSION" \
+            --notes "virtax $VERSION. The notes follow."

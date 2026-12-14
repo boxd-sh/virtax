@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# The files of a release that are attested and attached to its GitHub release, one a line, as they are named in the
+# release's directory: the server and guest bundles, the host module's packages, the installer and vx for each system,
+# and manifest.json. The SDKs and their crates are not among them: they are in the bucket only.
+#
+#   release/released <release directory>
+set -euo pipefail
+
+if [ $# -ne 1 ] || [ ! -d "$1" ]; then
+    echo "usage: release/released <release directory>" >&2
+    exit 2
+fi
+cd "$1"
+
+# Each pattern names exactly one file: the packages' names carry the version as a .deb's and a .rpm's version is
+# written, which is not always the release's.
+for pattern in \
+    manifest.json \
+    virtax-guest-x86_64.tar.gz \
+    'virtax-host-dkms-*.noarch.rpm' \
+    'virtax-host-dkms_*_all.deb' \
+    virtax-install-darwin-arm64 \
+    virtax-install-linux-x86_64 \
+    virtax-server-linux-x86_64.tar.gz \
+    vx-darwin-arm64.tar.gz \
+    vx-linux-x86_64.tar.gz; do
+    # Word splitting and globbing on purpose: the pattern is matched against the directory.
+    # shellcheck disable=SC2206
+    found=($pattern)
+    if [ "${#found[@]}" -ne 1 ] || [ ! -f "${found[0]}" ]; then
+        echo "release/released: $1 has no single file $pattern" >&2
+        exit 1
+    fi
+    printf '%s\n' "${found[0]}"
+done
