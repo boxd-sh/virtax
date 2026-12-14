@@ -3,8 +3,9 @@
 # %post): the source is added to DKMS, which builds and installs the module
 # for every kernel here that has its headers. A build that fails for the
 # running kernel fails the package's installation, so that apt or dnf says it;
-# a kernel without its headers gets the module once they come, by DKMS's own
-# hooks, as does every kernel installed after.
+# the running kernel without its headers is told what to run (a package's
+# script cannot install another package); a kernel installed after gets the
+# module by DKMS's own hooks.
 set -eu
 name=virtax-host
 version=@VERSION@
@@ -12,12 +13,19 @@ if ! dkms status -m "$name" -v "$version" | grep -q .; then
     dkms add -m "$name" -v "$version"
 fi
 running=$(uname -r)
+headers_command() {
+    if command -v dnf >/dev/null 2>&1; then
+        echo "dnf install kernel-devel-$1"
+    else
+        echo "apt-get install linux-headers-$1"
+    fi
+}
 failed=""
 for modules in /lib/modules/*/; do
     kernel=$(basename "$modules")
     if [ ! -e "$modules/build/include/config/auto.conf" ]; then
         if [ "$kernel" = "$running" ]; then
-            echo "virtax-host: kernel $kernel has no headers here, so $name $version is not built for it until they are installed (linux-headers-$kernel, kernel-devel-$kernel)" >&2
+            echo "virtax-host: the running kernel $kernel has no headers here, so $name $version is not built for it; to build it now, run: $(headers_command "$kernel") && dkms autoinstall -k $kernel" >&2
         fi
         continue
     fi
