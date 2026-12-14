@@ -153,16 +153,14 @@ gate_run() {
 module_gated() {
     local source_before
     source_before=$(module_source)
-    # The module a host gets: built without the module's test hooks, whatever
-    # the environment says, and copied out of target/ at once, so that no
-    # later build (the gate's, with the hooks, in a target of its own) can
-    # change what is shipped. What is shipped is that copy.
-    # The path is the one cargo says this build used: any other module in
-    # target/ (an older one, one with the hooks) is never taken.
+    # The module a host gets: built as the release builds it for a tree
+    # kernel (release/tree-module: in the tree's own container, by the
+    # compiler that built the tree, without the module's test hooks), and
+    # copied out at once, so that no later build (the gate's, with the hooks,
+    # in a target of its own) can change what is shipped. What is shipped is
+    # that copy, and the marker names its sha256 for release/build to match.
     local built shipped_sha
-    built=$(env -u VIRTAX_MODULE_TEST_HOOKS cargo build --package virtax-host-module --message-format=json </dev/null |
-        sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' |
-        tail -n 1)/module/virtax_host.ko
+    built=$("$repository/release/tree-module" "$tree/linux" "$cache/tree-module")
     [ -f "$built" ] || { echo "no host module was built ($built)" >&2; exit 1; }
     [ "$(modinfo -F vermagic "$built" | cut -d' ' -f1)" = "$release" ] || { echo "$built was not built for $release" >&2; exit 1; }
     shipped_sha=$(sha256sum "$built" | cut -d' ' -f1)

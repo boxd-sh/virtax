@@ -2,7 +2,8 @@
 # The host module for a kernel built from a tree, built the way the tree was: in debian:12, by the compiler that built
 # the tree (worker/kernel/try/headers and release/build's prepare_tree build it there), never by one of this machine.
 # The tree is seen at /kernel, whose path the module's bytes carry, so that every builder gets the same bytes from
-# the same commit and tree. The Zig and Rust are this machine's own, as ./setup installed them.
+# the same commit and tree. The Zig and Rust are this machine's own, as ./setup installed them. What is built is the
+# checkout as it is on disk, changes and all: the gate's marker says whether they were any.
 #
 # usage: release/tree-module TREE OUT
 #   TREE: the tree's linux/ directory, built; OUT: where virtax_host.ko is put

@@ -125,6 +125,15 @@ while read -r package tree_release repository branch tree_commit; do
     say "building virtax_host.ko for kernel $kernel_release"
     if [ -n "$tree_commit" ]; then
         host_module=$("$here/tree-module" "$headers" "$scratch/tree-modules/$kernel_release")
+        # A tree kernel's module ships only as the very bytes the module's gate ran (worker/try/demo/common,
+        # module_gated), at this commit with nothing changed: the gate's marker names them.
+        shipped_sha=$(sha256sum "$host_module" | cut -d' ' -f1)
+        marker="${VIRTAX_TRY_CACHE:-$repo/target/virtax-try}/module-passed-$shipped_sha"
+        if ! grep -qxF "shipped=$shipped_sha" "$marker" 2>/dev/null || ! grep -qxF "commit=$commit" "$marker"; then
+            echo "virtax_host.ko for kernel $kernel_release is sha256 $shipped_sha, and the module's gate has not passed on these bytes at $commit with nothing changed ($marker): run the gate (worker/try/demo) on this commit, then the release" >&2
+            exit 1
+        fi
+        say "virtax_host.ko for kernel $kernel_release is the gate's: sha256 $shipped_sha"
     else
         host_module=$(
             env -u VIRTAX_MODULE_TEST_HOOKS VIRTAX_KERNEL_HEADERS=$headers cargo build --release --package virtax-host-module --message-format=json </dev/null |
