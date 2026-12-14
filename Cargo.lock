@@ -5464,6 +5464,7 @@ dependencies = [
  "anyhow",
  "clap",
  "getrandom 0.4.3",
+ "prost",
  "rcgen",
  "reqwest",
  "rustls",

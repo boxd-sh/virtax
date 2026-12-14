@@ -1,9 +1,11 @@
+use std::future::Future;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, Endpoint};
-use tonic::{Code, Request};
+use tonic::{Code, Request, Status};
+use virtax_cluster::apply::Named;
 use virtax_cluster::proto::{
     Health, Ingress, Learner, Member, Membership, Placement, Worker, learner,
 };
@@ -103,6 +105,89 @@ fn format_machine_list(ids: &[String]) -> String {
     }
 }
 
+/// How long a join refused because the node has not yet said which rules
+/// its build applies is asked again, and how often.
+#[derive(Debug, Clone, Copy)]
+pub struct Asking {
+    pub every: Duration,
+    pub at_most: Duration,
+}
+
+const APPLIES_SAID: Asking = Asking {
+    every: Duration::from_millis(1500),
+    at_most: Duration::from_secs(60),
+};
+
+/// Asks `ask` to join `name` until it is let in. A refusal because the
+/// cluster cannot yet tell that the node's build applies its rules is asked
+/// again, as `asking` says: a node that has just started says which rules it
+/// applies a moment after its port opens. Any other refusal ends it at once.
+pub async fn joined_once_rules_said<Ask, Asked>(
+    name: &str,
+    kind: MemberKind,
+    asking: Asking,
+    mut ask: Ask,
+) -> Result<bool>
+where
+    Ask: FnMut() -> Asked,
+    Asked: Future<Output = Result<Result<(), Status>>>,
+{
+    let (kind, unit) = match kind {
+        MemberKind::Worker => ("worker", "virtax-worker.service"),
+        MemberKind::Ingress => ("ingress", "virtax-ingress.service"),
+    };
+    let began = Instant::now();
+    let mut said = false;
+    loop {
+        match ask().await? {
+            Ok(()) => return Ok(true),
+            Err(status) if status.code() == Code::AlreadyExists => return Ok(false),
+            Err(status) if cannot_follow(&status) && began.elapsed() < asking.at_most => {
+                if !said {
+                    println!("  waiting for {kind} '{name}' to say which rules its build applies");
+                    said = true;
+                }
+                tokio::time::sleep(asking.every).await;
+            }
+            Err(status) if cannot_follow(&status) => bail!(
+                "Cluster/Join failed for '{name}': {status}. It was asked again for {}s and the {kind} never said which rules its build applies. Run virtax-install up again; if it is refused again, check that {unit} runs on {kind} '{name}' (journalctl -u {unit})",
+                asking.at_most.as_secs()
+            ),
+            Err(status) => bail!("Cluster/Join failed for '{name}': {status}"),
+        }
+    }
+}
+
+/// Whether `status` is the cluster's refusal of a node whose build it cannot
+/// tell applies the rules it has agreed to.
+pub fn cannot_follow(status: &Status) -> bool {
+    status.code() == Code::FailedPrecondition
+        && detail_name(status).as_deref() == Some(virtax_cluster::proto::CannotFollow::NAME)
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct Any {
+    #[prost(string, tag = "1")]
+    type_url: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct RpcStatus {
+    #[prost(message, repeated, tag = "3")]
+    details: Vec<Any>,
+}
+
+fn detail_name(status: &Status) -> Option<String> {
+    let decoded = <RpcStatus as prost::Message>::decode(status.details()).ok()?;
+    decoded
+        .details
+        .into_iter()
+        .next()?
+        .type_url
+        .strip_prefix("type.googleapis.com/")
+        .map(str::to_owned)
+}
+
 pub struct ControlSession {
     leader_name: String,
     tunnel: Tunnel,
@@ -151,6 +236,7 @@ impl ControlSession {
     pub async fn join_worker(&self, name: &str, at: &str) -> Result<bool> {
         self.join(
             name,
+            MemberKind::Worker,
             Learner {
                 kind: Some(learner::Kind::Worker(Worker {
                     name: name.to_owned(),
@@ -164,6 +250,7 @@ impl ControlSession {
     pub async fn join_ingress(&self, name: &str, at: &str) -> Result<bool> {
         self.join(
             name,
+            MemberKind::Ingress,
             Learner {
                 kind: Some(learner::Kind::Ingress(Ingress {
                     name: name.to_owned(),
@@ -174,7 +261,7 @@ impl ControlSession {
         .await
     }
 
-    async fn join(&self, name: &str, learner: Learner) -> Result<bool> {
+    async fn join(&self, name: &str, kind: MemberKind, learner: Learner) -> Result<bool> {
         let current = self.nodes().await?;
         let already_joined = current.members.iter().any(|member| {
             member_name_and_kind(member).is_some_and(|(existing, _)| existing == name)
@@ -183,19 +270,23 @@ impl ControlSession {
             return Ok(false);
         }
 
-        let mut client = cluster_client_on_port(self.tunnel.local_port()).await?;
-        let request = authorized_request(
-            JoinRequest {
-                node: Some(learner),
-                applies: None,
-            },
-            &self.api_key,
-        )?;
-        match client.join(request).await {
-            Ok(_) => Ok(true),
-            Err(status) if status.code() == Code::AlreadyExists => Ok(false),
-            Err(status) => bail!("Cluster/Join failed for '{name}': {status}"),
-        }
+        let port = self.tunnel.local_port();
+        let api_key = self.api_key.as_str();
+        joined_once_rules_said(name, kind, APPLIES_SAID, || {
+            let learner = learner.clone();
+            async move {
+                let mut client = cluster_client_on_port(port).await?;
+                let request = authorized_request(
+                    JoinRequest {
+                        node: Some(learner),
+                        applies: None,
+                    },
+                    api_key,
+                )?;
+                Ok(client.join(request).await.map(drop))
+            }
+        })
+        .await
     }
 
     pub async fn drain_worker(&self, name: &str) -> Result<Member> {
