@@ -255,14 +255,15 @@ module_swap_holds() {
     [ "$held" = "0 0 0" ] || echo "$held"
 }
 
-# Whether installing host module $1 (none: the one DKMS builds), built from source $2, must be refused: it differs from
+# Whether installing host module $1 (none: the one DKMS builds), built from source $2, must be refused, saying $3 of
+# what the run has changed already (nothing, when not given): it differs from
 # the one installed and the loaded module is of another source, the loaded module would be
 # unloaded for it, and that module holds something unloading destroys, or cannot say. Nothing is changed when it is.
 module_swap_refused() {
     local held
     held=$(module_swap_holds "$1" "${2:-}")
     [ -n "$held" ] || return 1
-    echo "the host module would be replaced, and the loaded one holds what unloading it destroys or cannot say (put-away pages, memory layers, regions: $held); nothing on the worker is changed" >&2
+    echo "the host module would be replaced, and the loaded one holds what unloading it destroys or cannot say (put-away pages, memory layers, regions: $held); ${3:-nothing on the worker is changed}" >&2
     return 0
 }
 
@@ -302,6 +303,9 @@ swap_before=""
 # The file of the host module that was loaded before a swap to a module DKMS builds, loaded again when the swap does
 # not finish (modprobe would take the new one).
 swap_old_file=""
+# What a swap to the release's own module removed of DKMS's before it: "package", or the versions whose builds for the
+# running kernel were removed; a swap that does not finish installs those builds again.
+swap_dkms_removed=""
 swap_new_loaded=0
 # The worker's programs are stopped, for the swap or to reload kvm: from the stop until the service section has started
 # them again.
@@ -353,26 +357,43 @@ swap_put_back() {
         if grep -q '^virtax_host ' /proc/modules && [ "$swap_new_loaded" -eq 1 ]; then
             /sbin/rmmod virtax_host || said+=("the new host module could not be unloaded and stays loaded")
         fi
-        if ! grep -q '^virtax_host ' /proc/modules && [ -n "${swap_old_file:-}" ]; then
-            if /sbin/insmod "${swap_old_file:-}"; then
-                said+=("the host module before is loaded again")
-            else
-                said+=("the host module before did not load again")
+        if ! grep -q '^virtax_host ' /proc/modules; then
+            # extra/ as it was for the next load; but where DKMS's modules were removed and extra/ had none, the
+            # release's file stays, so that the kernel's next boot has a module.
+            if [ -n "$swap_dest" ]; then
+                if [ -n "$swap_before" ]; then
+                    put_whole "$swap_before" "$swap_dest" 0644
+                elif [ -z "${swap_dkms_removed:-}" ]; then
+                    rm -f "$swap_dest"
+                fi
             fi
-        elif ! grep -q '^virtax_host ' /proc/modules && [ -z "$swap_dest" ]; then
-            said+=("no host module is loaded: the file of the one before was not known")
-        elif ! grep -q '^virtax_host ' /proc/modules; then
-            if [ -n "$swap_before" ]; then
-                put_whole "$swap_before" "$swap_dest" 0644
-            else
-                rm -f "$swap_dest"
-            fi
+            case "${swap_dkms_removed:-}" in
+            '') ;;
+            package) said+=("virtax-host-dkms was removed, so the module DKMS built is gone") ;;
+            *)
+                local module_version
+                for module_version in $swap_dkms_removed; do
+                    dkms install -m virtax-host -v "$module_version" -k "$(uname -r)" >/dev/null 2>&1 ||
+                        said+=("DKMS's virtax-host $module_version could not be installed again")
+                done
+                ;;
+            esac
             /sbin/depmod -a "$(uname -r)"
-            modules_whole "$swap_dest"
-            if /sbin/modprobe virtax_host; then
-                said+=("the host module before is loaded again")
+            [ -z "$swap_dest" ] || modules_whole "$swap_dest"
+            if [ -n "${swap_old_file:-}" ]; then
+                if /sbin/insmod "$swap_old_file" && loaded_module_is "$swap_old_file" inserted; then
+                    said+=("the host module before is loaded again")
+                else
+                    said+=("the host module before did not load again")
+                fi
+            elif [ -n "$swap_dest" ]; then
+                if /sbin/modprobe virtax_host; then
+                    said+=("the host module before is loaded again")
+                else
+                    said+=("the host module before did not load again")
+                fi
             else
-                said+=("the host module before did not load again")
+                said+=("no host module is loaded: the file of the one before was not known")
             fi
         elif [ "$swap_new_loaded" -eq 0 ]; then
             said+=("the host module before is still loaded")
@@ -812,15 +833,51 @@ host_module_for() {
     printf '%s\n' "$unpack/virtax_host.ko"
 }
 
-# A worker gets its host module one way only. Where the release's own module for the running kernel is installed, the
-# package of the module's source leaves the host: modprobe takes DKMS's module (updates/) before extra/'s, and DKMS
-# would build it again for a kernel it gets. Called once the release's file is in place, so that the host is never
-# left with no module for its kernel; the module loaded stays loaded.
-drop_module_package() {
-    dpkg -s virtax-host-dkms >/dev/null 2>&1 || return 0
-    say "removing virtax-host-dkms: release $version carries the host module built for kernel $(uname -r)"
-    DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq virtax-host-dkms >/dev/null
-    /sbin/depmod -a "$(uname -r)"
+# Whether the loaded host module is the file $1: the kernel's srcversion of the loaded module is that file's, and, unless
+# $2 is "inserted" (a file loaded by insmod, wherever it is), modprobe resolves virtax_host to that very file. A module
+# DKMS built sits in updates/, which modprobe takes before extra/, so a load is never taken on trust.
+loaded_module_is() {
+    local loaded
+    loaded=$(cat /sys/module/virtax_host/srcversion 2>/dev/null) || return 1
+    [ -n "$loaded" ] && [ "$(/sbin/modinfo -F srcversion "$1" 2>/dev/null)" = "$loaded" ] || return 1
+    [ "${2:-}" = inserted ] || [ "$(/sbin/modinfo -n virtax_host 2>/dev/null)" = "$1" ]
+}
+
+# Keeps a copy of the file of the loaded host module, to load it again with insmod when a swap does not finish, and
+# says where; nothing when the loaded module's file cannot be told (the file modprobe resolves to is not the one
+# loaded).
+keep_loaded_module() {
+    local file
+    file=$(/sbin/modinfo -n virtax_host 2>/dev/null) || return 0
+    loaded_module_is "$file" || return 0
+    cp -p "$file" "$scratch/loaded-before.${file##*/}"
+    printf '%s\n' "$scratch/loaded-before.${file##*/}"
+}
+
+# A worker gets its host module one way only. Where the release's own module is installed for kernel $1, DKMS's
+# modules for it leave first, before anything is stopped: modprobe takes updates/ before extra/. When no other kernel
+# here has a module DKMS built, the package goes too; otherwise only this kernel's builds go, and the package stays
+# for the others. The module loaded stays loaded. What was removed is said in swap_dkms_removed, so that a swap that
+# does not finish can put it back.
+drop_dkms_modules() {
+    local running=$1 builds others
+    command -v dkms >/dev/null 2>&1 || return 0
+    builds=$(dkms status -m virtax-host 2>/dev/null) || return 0
+    [ -n "$builds" ] || { dpkg -s virtax-host-dkms >/dev/null 2>&1 || return 0; }
+    others=$(printf '%s\n' "$builds" | awk -F', ' -v k="$running" 'NF >= 3 && $2 != k && $3 ~ /installed/ { print }')
+    if [ -z "$others" ] && dpkg -s virtax-host-dkms >/dev/null 2>&1; then
+        say "removing virtax-host-dkms: release $version carries the host module built for kernel $running, and no other kernel here has a module DKMS built"
+        DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq virtax-host-dkms >/dev/null
+        swap_dkms_removed=package
+    else
+        local module_version
+        for module_version in $(printf '%s\n' "$builds" | awk -F', ' -v k="$running" '$2 == k { split($1, a, "/"); print a[2] }' | sort -u); do
+            say "removing DKMS's virtax-host $module_version for kernel $running: release $version carries the host module built for it"
+            dkms remove -m virtax-host -v "$module_version" -k "$running" >/dev/null
+            swap_dkms_removed="$swap_dkms_removed $module_version"
+        done
+    fi
+    /sbin/depmod -a "$running"
 }
 
 # The other way round: where DKMS's module from the release's package is installed for kernel $1, a module built ahead
@@ -835,7 +892,7 @@ drop_prebuilt_module() {
 
 install_host_module() {
     local module=$1 source=${2:-}
-    local running expected dest parameters loaded_file
+    local running expected dest parameters kept=no old=""
     running=$(uname -r)
     expected=$(/sbin/modinfo -F vermagic "$module" | awk '{print $1}')
     if [ "$running" != "$expected" ]; then
@@ -851,26 +908,36 @@ install_host_module() {
     fi
 
     dest="/lib/modules/$running/extra/virtax_host.ko"
-    mkdir -p "$(dirname "$dest")"
-    put_text /etc/modules-load.d/virtax.conf 0644 $'virtax_host\n'
 
-    if [ -f "$dest" ] && cmp -s "$module" "$dest"; then
-        drop_module_package
-        if ! grep -q '^virtax_host ' /proc/modules; then
-            /sbin/modprobe virtax_host
+    # Told before anything changes: whether the loaded module stays (it is built from the release's source, whatever
+    # its version and however it was built), whether it is the release's very file already, and, when it is to be
+    # swapped, a copy of its file to load it again if the swap does not finish. A loaded module whose file cannot be
+    # told is not swapped: with no way back, nothing on the worker is changed.
+    if grep -q '^virtax_host ' /proc/modules; then
+        if module_kept_for_source "$source"; then
+            kept=yes
+        elif [ -f "$dest" ] && cmp -s "$module" "$dest" && loaded_module_is "$dest"; then
+            kept=yes
+        else
+            old=$(keep_loaded_module)
+            if [ -z "$old" ]; then
+                echo "the host module would be replaced, and the file of the loaded one cannot be told (the file modprobe resolves to, $(/sbin/modinfo -n virtax_host 2>/dev/null || echo none), is not the one loaded), so it could not be loaded again if the swap failed; nothing on the worker is changed" >&2
+                exit 1
+            fi
         fi
-        note_module_source "$dest" "$source" "$running"
-        return 0
     fi
 
-    # A loaded module built from the release's source stays loaded, whatever its version and however it was built:
-    # the release's file is put in place for its next load, and no worker is stopped.
-    if grep -q '^virtax_host ' /proc/modules && module_kept_for_source "$source"; then
-        say "the loaded host module is built from the release's source $source: it stays loaded, and $dest is the release's for its next load"
-        put_whole "$module" "$dest" 0644
-        /sbin/depmod -a "$running"
-        modules_whole "$dest"
-        drop_module_package
+    mkdir -p "$(dirname "$dest")"
+    put_text /etc/modules-load.d/virtax.conf 0644 $'virtax_host\n'
+    drop_dkms_modules "$running"
+
+    if [ "$kept" = yes ]; then
+        if ! { [ -f "$dest" ] && cmp -s "$module" "$dest"; }; then
+            say "the loaded host module is built from the release's source $source: it stays loaded, and $dest is the release's for its next load"
+            put_whole "$module" "$dest" 0644
+            /sbin/depmod -a "$running"
+            modules_whole "$dest"
+        fi
         note_module_source "$dest" "$source" "$running"
         return 0
     fi
@@ -883,14 +950,7 @@ install_host_module() {
             swap_before="$scratch/virtax_host.ko.before"
             cp -p "$dest" "$swap_before"
         fi
-        # A loaded module that is not extra/'s (DKMS's, from a package this install removes) is loaded again from a
-        # copy of its very file when the swap does not finish.
-        loaded_file=$(/sbin/modinfo -n virtax_host 2>/dev/null) || loaded_file=""
-        if [ -n "$loaded_file" ] && [ "$loaded_file" != "$dest" ] &&
-            [ "$(/sbin/modinfo -F srcversion "$loaded_file" 2>/dev/null)" = "$(cat /sys/module/virtax_host/srcversion 2>/dev/null)" ]; then
-            swap_old_file="$scratch/loaded-before.${loaded_file##*/}"
-            cp -p "$loaded_file" "$swap_old_file"
-        fi
+        swap_old_file=$old
         say "stopping worker services to replace virtax_host.ko"
         keep_worker_programs
         swap_armed=1
@@ -903,7 +963,7 @@ install_host_module() {
         done
         # Asked again with the worker's programs stopped, when nothing can give the module anything more: an undrain
         # during the install included.
-        if module_swap_refused "$module"; then
+        if module_swap_refused "$module" "$source" "DKMS's modules for kernel $running are removed${swap_dkms_removed:+ ($swap_dkms_removed)}, and the worker's programs are started again on the module loaded"; then
             exit 1
         fi
         if ! /sbin/rmmod virtax_host; then
@@ -911,15 +971,21 @@ install_host_module() {
             exit 1
         fi
     fi
-    put_whole "$module" "$dest" 0644
-    /sbin/depmod -a "$running"
-    modules_whole "$dest"
-    drop_module_package
+    if ! { [ -f "$dest" ] && cmp -s "$module" "$dest"; }; then
+        put_whole "$module" "$dest" 0644
+        /sbin/depmod -a "$running"
+        modules_whole "$dest"
+    fi
     if ! /sbin/modprobe virtax_host; then
         echo "the new host module does not load" >&2
         exit 1
     fi
     swap_new_loaded=1
+    if ! loaded_module_is "$dest"; then
+        echo "modprobe loaded another host module than $dest (it resolves to $(/sbin/modinfo -n virtax_host 2>/dev/null || echo none))" >&2
+        [ "$swap_armed" -eq 1 ] || /sbin/rmmod virtax_host || true
+        exit 1
+    fi
     restart_storage=1
     restart_worker=1
     note_module_source "$dest" "$source" "$running"
