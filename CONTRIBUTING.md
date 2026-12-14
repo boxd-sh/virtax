@@ -18,6 +18,8 @@ Do not open a public issue for a security problem. Report it privately by e-mail
 
 Say what you found, which release of Virtax it is in and how to reproduce it. We ask for responsible disclosure: give us the time to fix the problem and release the fix before you make it public.
 
+We reward responsible disclosures. This process will move to HackerOne soon.
+
 ## Asking for a change
 
 Open an issue that describes the problem you want solved, before any solution. A short example of what you would run helps most.
