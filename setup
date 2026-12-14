@@ -44,6 +44,9 @@ as_root apt-get install -y -qq --no-install-recommends \
     build-essential ca-certificates curl e2fsprogs git gnupg golang-go linux-headers-generic nftables qemu-system-x86 unzip xz-utils zstd \
     >/dev/null
 
+say "gcc 12, the kind and version that built boxd's workers' kernel (release/kernels), so that the host module builds against it"
+as_root apt-get install -y -qq --no-install-recommends gcc-12 >/dev/null
+
 say "clang, lld and llvm $llvm_major from apt.llvm.org"
 keyring=/usr/share/keyrings/llvm.gpg
 if [ ! -s "$keyring" ]; then

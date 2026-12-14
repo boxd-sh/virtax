@@ -123,11 +123,15 @@ while read -r package tree_release repository branch tree_commit; do
     fi
 
     say "building virtax_host.ko for kernel $kernel_release"
-    host_module=$(
-        env -u VIRTAX_MODULE_TEST_HOOKS VIRTAX_KERNEL_HEADERS=$headers cargo build --release --package virtax-host-module --message-format=json </dev/null |
-            sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' |
-            tail -n 1
-    )/module/virtax_host.ko
+    if [ -n "$tree_commit" ]; then
+        host_module=$("$here/tree-module" "$headers" "$scratch/tree-modules/$kernel_release")
+    else
+        host_module=$(
+            env -u VIRTAX_MODULE_TEST_HOOKS VIRTAX_KERNEL_HEADERS=$headers cargo build --release --package virtax-host-module --message-format=json </dev/null |
+                sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' |
+                tail -n 1
+        )/module/virtax_host.ko
+    fi
     if [ ! -f "$host_module" ]; then
         echo "virtax_host.ko was not found at $host_module" >&2
         exit 1
