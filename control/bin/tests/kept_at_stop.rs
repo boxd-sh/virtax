@@ -47,12 +47,23 @@ async fn a_control_node_that_stops_keeps_every_change_it_applied() {
         }
         drop(api);
         assert!(running.stop().await.success());
-        let kept =
-            rusqlite::Connection::open(directory.path().join("keep/control/state.sqlite")).unwrap();
-        let state: Vec<u8> = kept
-            .query_row("SELECT state FROM kept", [], |row| row.get(0))
+        let copy = tempfile::tempdir().unwrap();
+        let copied = std::process::Command::new("cp")
+            .args(["-a"])
+            .arg(directory.path().join("keep/control"))
+            .arg(copy.path().join("keep"))
+            .status()
             .unwrap();
-        let state = virtax_cluster::state::State::decode(&state).unwrap();
+        assert!(copied.success());
+        let replayed = virtax_cluster::raft::replay(&copy.path().join("keep"), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            replayed.from,
+            Some(replayed.at),
+            "the store stands at the log's end: nothing applied was left unkept"
+        );
+        let state = replayed.state;
         let held: Vec<String> = state
             .table::<virtax_cluster::state::Keys>()
             .in_order()
