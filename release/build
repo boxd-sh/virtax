@@ -48,6 +48,8 @@ target_dir=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_d
 bin_dir="$target_dir/release"
 
 modinfo_bin=$(command -v modinfo || echo /sbin/modinfo)
+# shellcheck source=debian
+. "$here/debian"
 
 # A kernel tree at one commit, configured as release/config-<release> and built as far as a module build needs: with
 # CONFIG_MODVERSIONS the module carries the CRC of every kernel symbol it uses, which only a build of the kernel itself
@@ -62,7 +64,7 @@ prepare_tree() {
         echo "release/kernels builds $kernel_release from a tree, and release/config-$kernel_release is missing" >&2
         exit 1
     fi
-    local stamp="$commit $(sha256sum <"$config" | cut -d' ' -f1)"
+    local stamp="$commit $(sha256sum <"$config" | cut -d' ' -f1) $debian_image $debian_snapshot"
     if [ -f "$tree/prepared" ] && [ "$(cat "$tree/prepared")" = "$stamp" ]; then
         printf '%s\n' "$tree/linux"
         return 0
@@ -81,8 +83,9 @@ prepare_tree() {
     fi
     cp "$config" "$tree/config"
     say "building kernel $kernel_release for its symbol versions" >&2
-    docker run --rm -v "$tree:/work" -w /work/linux debian:12 bash -c "
+    docker run --rm -v "$tree:/work" -w /work/linux "$debian_image" bash -c "
         set -euo pipefail
+        $debian_sources
         apt-get update -qq
         apt-get install -y -qq --no-install-recommends build-essential bc bison flex libelf-dev libssl-dev cpio git kmod openssl python3 rsync zstd dwarves gawk >/dev/null
         git config --global --add safe.directory /work/linux

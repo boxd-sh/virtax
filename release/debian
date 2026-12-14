@@ -1,0 +1,7 @@
+# Sourced by what builds a tree kernel and its host module (worker/kernel/try/headers, release/build, release/tree-module):
+# the one debian:12, by digest, and its packages from one dated snapshot, so that the compiler behind a tree and behind
+# its module's bytes cannot move under a tree that is kept. Changing either changes those bytes: a release says so.
+debian_image=debian@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75
+debian_snapshot=20261123T000000Z
+# The words that point the container's apt at the snapshot, run first inside it.
+debian_sources="rm -f /etc/apt/sources.list.d/debian.sources && printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/$debian_snapshot bookworm main\ndeb [check-valid-until=no] http://snapshot.debian.org/archive/debian/$debian_snapshot bookworm-updates main\ndeb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/$debian_snapshot bookworm-security main\n' >/etc/apt/sources.list"

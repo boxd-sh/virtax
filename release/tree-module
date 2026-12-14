@@ -19,12 +19,15 @@ repo=$(cd "$here/.." && pwd)
 tree=$(cd "$1" && pwd)
 mkdir -p "$2"
 out=$(cd "$2" && pwd)
+# shellcheck source=debian
+. "$here/debian"
 zig=$(dirname "$(readlink -f "$(command -v zig)")")
 rust=$(cd "$repo" && rustc --print sysroot)
 
 docker run --rm -v "$repo:/src:ro" -v "$tree:/kernel:ro" -v "$out:/out" -v "$zig:/opt/zig:ro" -v "$rust:/opt/rust:ro" \
-    debian:12 bash -c "
+    "$debian_image" bash -c "
     set -euo pipefail
+    $debian_sources
     apt-get update -qq
     apt-get install -y -qq --no-install-recommends build-essential bc bison flex libelf-dev libssl-dev kmod ca-certificates git >/dev/null
     mkdir -p /build
