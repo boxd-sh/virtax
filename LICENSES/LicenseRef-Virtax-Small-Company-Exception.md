@@ -26,4 +26,4 @@ This exception, and the PolyForm Noncommercial License 1.0.0 as it applies to th
 
 ## Other Uses
 
-Any other use for the benefit of a company needs a separate license from the licensor: <COMMERCIAL_LICENSE_URL>.
+Any other use for the benefit of a company needs a separate license from the licensor: <https://virtax.dev/register>.

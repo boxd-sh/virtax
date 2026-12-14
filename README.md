@@ -243,6 +243,6 @@ Virtax uses three licenses.
 - Companies with fewer than 25 employees and contractors and less than $5M revenue in the prior tax year, counting parent and subsidiary companies together
 - Any company evaluating Virtax, for up to 30 days and not in production
 
-Everyone else needs a commercial license: <COMMERCIAL_LICENSE_URL>.
+Everyone else needs a commercial license: <https://virtax.dev/register>.
 
 This is a summary. The license texts in [LICENSES](LICENSES/) are what apply, and [LICENSE](LICENSE) says which part of the repository is under which.
