@@ -668,6 +668,123 @@ fn a_journal_sealed_with_a_kind_compacted_away_is_let_go_of_by_a_later_keep() {
     reads_back(keeper, &place, &state, last);
 }
 
+/// Keeps a small row of Accounts at position 1, then rows of Clashing and
+/// rests of 128 KiB that do not compress until the journal is sealed: the sealed
+/// journal holds the accounts' write, which fjall's own flushes never reach.
+/// The next position to keep.
+fn sealed_over_accounts(keeper: &mut Keeper, state: &mut State, place: &Path, seed: u64) -> u64 {
+    let Ok(_) = state.put::<Accounts>(account("held", "held", 1));
+    let touched = state.take_touched();
+    keeper.keep(&at(1), &touched, state).expect("kept");
+    let mut seeded = Seeded(seed);
+    let mut index = 2;
+    while journals(place).0 == 1 {
+        assert!(index < 400, "the journal is sealed");
+        let padding: String = (0..128 << 10)
+            .map(|_| char::from(b'a' + u8::try_from(seeded.below(26)).expect("a letter")))
+            .collect();
+        let directory = format!("{index}-{padding}");
+        let _ = state.put::<Clashing>(account(&format!("i{}", index % 4), &directory, 2));
+        set(state, 0, &directory);
+        let touched = state.take_touched();
+        keeper.keep(&at(index), &touched, state).expect("kept");
+        index += 1;
+    }
+    index
+}
+
+/// While a sealed journal stays held, the keeps mark and flush every
+/// keyspace at most once in [`HELD_AGAIN`], however many keeps there are,
+/// and a row kept under the mark's own key is put back as it is.
+#[test]
+fn a_journal_held_for_long_is_marked_at_most_once_in_the_limit_and_the_mark_changes_no_row() {
+    use super::super::keeper::HELD_AGAIN;
+    super::super::keeper::FJALL_JOURNAL.set(1 << 40);
+    let dir = tempfile::tempdir().expect("a directory");
+    let place = dir.path().join("state");
+    let (mut keeper, mut state) = spread_start(&place);
+    let accounts = <Accounts as crate::state::Field>::FIELD;
+    let clashing = <Clashing as crate::state::Field>::FIELD;
+    keeper.holding_apart(Some(accounts));
+    let mut index = sealed_over_accounts(&mut keeper, &mut state, &place, 19);
+    keeper
+        .write_raw(clashing, Keeper::MARK, Some(b"kept as it is"))
+        .expect("written");
+    let before = keeper.marked();
+    let started = std::time::Instant::now();
+    let mut keeps = 0_u32;
+    while started.elapsed() < HELD_AGAIN * 5 / 2 {
+        let _ = state.put::<Clashing>(account("small", &format!("small-{index}"), 3));
+        let touched = state.take_touched();
+        keeper.keep(&at(index), &touched, &state).expect("kept");
+        index += 1;
+        keeps += 1;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let elapsed = started.elapsed();
+    let rounds = keeper.marked() - before;
+    assert!(journals(&place).0 > 1, "the journal is still held");
+    let bound = 1 + u32::try_from(elapsed.as_millis() / HELD_AGAIN.as_millis()).expect("small");
+    assert!(
+        (1..=bound).contains(&rounds),
+        "{rounds} rounds of marks in {elapsed:?} of {keeps} keeps, at most {bound}"
+    );
+    assert!(keeps > 5 * rounds, "{keeps} keeps for {rounds} rounds");
+    assert_eq!(
+        keeper.raw(clashing, Keeper::MARK).expect("read").as_deref(),
+        Some(&b"kept as it is"[..]),
+        "the row under the mark's key is put back as it is"
+    );
+    assert_eq!(
+        keeper
+            .raw(super::super::keeper::META, Keeper::MARK)
+            .expect("read"),
+        None,
+        "where no row is kept under the mark's key, none is"
+    );
+    keeper
+        .write_raw(clashing, Keeper::MARK, None)
+        .expect("taken out");
+    keeper.holding_apart(None);
+    let (last, held) = keep_until_one_journal(&mut keeper, &mut state, &place, index);
+    super::super::keeper::FJALL_JOURNAL.set(JOURNAL);
+    assert!(
+        held.0 == 1 && held.1 <= JOURNAL,
+        "{} journal files of {} bytes after the kind held apart is let go",
+        held.0,
+        held.1
+    );
+    reads_back(keeper, &place, &state, last);
+}
+
+/// A keyspace no keep of this build writes, as a later build's left empty
+/// after a roll back, written in a journal and then sealed with it, holds
+/// the sealed journal until it is flushed: a later keep marks and flushes
+/// it as well, the journal is let go of, and the keyspace stays empty, so
+/// that the store still opens.
+#[test]
+fn a_journal_sealed_with_an_empty_keyspace_of_a_later_build_is_let_go_of() {
+    super::super::keeper::FJALL_JOURNAL.set(1 << 40);
+    let dir = tempfile::tempdir().expect("a directory");
+    let place = dir.path().join("state");
+    let (mut keeper, mut state) = spread_start(&place);
+    keeper
+        .write_raw("later", b"k", Some(b"v"))
+        .expect("written");
+    keeper.write_raw("later", b"k", None).expect("taken out");
+    let index = sealed_over_accounts(&mut keeper, &mut state, &place, 23);
+    let (last, held) = keep_until_one_journal(&mut keeper, &mut state, &place, index);
+    super::super::keeper::FJALL_JOURNAL.set(JOURNAL);
+    assert!(
+        held.0 == 1 && held.1 <= JOURNAL,
+        "{} journal files of {} bytes after an empty keyspace of a later build",
+        held.0,
+        held.1
+    );
+    assert_eq!(keeper.raw("later", b"k").expect("read"), None);
+    reads_back(keeper, &place, &state, last);
+}
+
 /// A keep whose flushes fail is kept all the same, and a later keep flushes
 /// every kind and lets the journal go.
 #[test]

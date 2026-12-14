@@ -93,7 +93,7 @@ pub(crate) const JOURNAL: u64 = 64 << 20;
 #[cfg(not(test))]
 const HELD_AGAIN: Duration = Duration::from_secs(10);
 #[cfg(test)]
-const HELD_AGAIN: Duration = Duration::from_secs(1);
+pub(crate) const HELD_AGAIN: Duration = Duration::from_secs(1);
 
 /// The key a keep writes in every keyspace kept before flushing them again
 /// for a sealed journal still held: taken out, or put back as it is when a
@@ -194,12 +194,19 @@ pub(crate) struct Keeper {
     kinds: BTreeMap<&'static str, Keyspace>,
     #[cfg(test)]
     fail_before_commit: bool,
+    /// When the keyspaces were last flushed for the journal's bound.
+    flushed: Option<Instant>,
+    /// How many times a sealed journal held had every keyspace marked.
+    #[cfg(test)]
+    marked: u32,
     /// The kind the next flushes of every kind leave out, as one whose
     /// memtable was empty then and is written before the journal is sealed.
-    /// When the kinds were last flushed for the journal's bound.
-    flushed: Option<Instant>,
     #[cfg(test)]
     late: Option<&'static str>,
+    /// The kind every flush and every mark leaves out until it is let go,
+    /// so that a sealed journal stays held.
+    #[cfg(test)]
+    apart: Option<&'static str>,
     /// Whether the next flushes of every kind fail.
     #[cfg(test)]
     fail_bound: bool,
@@ -285,7 +292,11 @@ impl Keeper {
             fail_before_commit: false,
             flushed: None,
             #[cfg(test)]
+            marked: 0,
+            #[cfg(test)]
             late: None,
+            #[cfg(test)]
+            apart: None,
             #[cfg(test)]
             fail_bound: false,
         })
@@ -496,7 +507,10 @@ impl Keeper {
     /// is left with older tables or none, and with nothing in memory it is
     /// never flushed again. So while a sealed journal is held, at most once
     /// in [`HELD_AGAIN`], every keyspace is first given one write that
-    /// changes no row ([`Keeper::mark`]), and each is flushed past it.
+    /// changes no row ([`Keeper::mark`]), and each is flushed past it. That
+    /// is every keyspace in the store, not only those this build keeps: one
+    /// of a later build, left empty after a roll back, holds the journal as
+    /// well.
     fn bound_journal(&mut self) -> io::Result<()> {
         if self.database.outstanding_flushes() > 0
             || self.database.journal_disk_space().map_err(io)? <= JOURNAL
@@ -512,28 +526,52 @@ impl Keeper {
         if std::mem::take(&mut self.fail_bound) {
             return Err(io::Error::other("the flushes fail, for a test"));
         }
+        let keyspaces = self.keyspaces()?;
+        #[cfg(test)]
+        let keyspaces = keyspaces
+            .into_iter()
+            .filter(|(name, _)| self.apart != Some(name.as_str()))
+            .collect::<Vec<_>>();
         if held {
-            self.mark()?;
+            self.mark(&keyspaces)?;
         }
         #[cfg(test)]
         let late = self.late.take();
-        let kinds = self
-            .kinds
-            .iter()
-            .map(|(name, keyspace)| (*name, keyspace))
-            .chain([(META, &self.meta)]);
         #[cfg(test)]
-        let kinds = kinds.filter(|(name, _)| late != Some(*name));
-        for (_, keyspace) in kinds {
+        let keyspaces = keyspaces
+            .into_iter()
+            .filter(|(name, _)| late != Some(name.as_str()))
+            .collect::<Vec<_>>();
+        for (_, keyspace) in keyspaces {
             keyspace.rotate_memtable().map_err(io)?;
         }
         Ok(())
     }
 
-    /// One write of [`MARK`] in every keyspace kept, which changes no row.
-    fn mark(&self) -> io::Result<()> {
+    /// Every keyspace in the store: the kinds this build keeps, meta, and
+    /// any a later build made.
+    fn keyspaces(&self) -> io::Result<Vec<(String, Keyspace)>> {
+        self.database
+            .list_keyspace_names()
+            .into_iter()
+            .map(|name| {
+                let keyspace = self
+                    .database
+                    .keyspace(&name, KeyspaceCreateOptions::default)
+                    .map_err(io)?;
+                Ok((String::from(&*name), keyspace))
+            })
+            .collect()
+    }
+
+    /// One write of [`MARK`] in each of `keyspaces`, which changes no row.
+    fn mark(&mut self, keyspaces: &[(String, Keyspace)]) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            self.marked += 1;
+        }
         let mut batch = self.database.batch();
-        for keyspace in self.kinds.values().chain([&self.meta]) {
+        for (_, keyspace) in keyspaces {
             match keyspace.get(MARK).map_err(io)? {
                 Some(value) => batch.insert(keyspace, MARK, value),
                 None => batch.remove(keyspace, MARK),
@@ -549,6 +587,44 @@ impl Keeper {
         self.kinds[field].table_count()
     }
 
+    /// How many times a sealed journal held had every keyspace marked, for
+    /// the tests of the rounds' limit.
+    #[cfg(test)]
+    pub(crate) fn marked(&self) -> u32 {
+        self.marked
+    }
+
+    /// The value kept under `key` in the keyspace `name`, read as it is,
+    /// for the tests of the mark.
+    #[cfg(test)]
+    pub(crate) fn raw(&self, name: &str, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        let keyspace = self
+            .database
+            .keyspace(name, KeyspaceCreateOptions::default)
+            .map_err(io)?;
+        Ok(keyspace.get(key).map_err(io)?.map(|value| value.to_vec()))
+    }
+
+    /// Writes `value` under `key` in the keyspace `name`, made when there is
+    /// none, or takes `key` out when `value` is `None`, past any keep: the
+    /// tests of the mark write what no keep writes.
+    #[cfg(test)]
+    pub(crate) fn write_raw(&self, name: &str, key: &[u8], value: Option<&[u8]>) -> io::Result<()> {
+        let keyspace = self
+            .database
+            .keyspace(name, KeyspaceCreateOptions::default)
+            .map_err(io)?;
+        match value {
+            Some(value) => keyspace.insert(key, value),
+            None => keyspace.remove(key),
+        }
+        .map_err(io)
+    }
+
+    /// The key a keep marks every keyspace with, for the tests of the mark.
+    #[cfg(test)]
+    pub(crate) const MARK: &'static [u8] = MARK;
+
     /// Compacts the keyspace of `field` into its last level, where what was
     /// taken out is dropped, for the tests of a kind's tables compacted away.
     #[cfg(test)]
@@ -561,6 +637,13 @@ impl Keeper {
     #[cfg(test)]
     pub(crate) fn flushing_late(&mut self, field: &'static str) {
         self.late = Some(field);
+    }
+
+    /// Makes every flush and mark leave `field` out, or none when `None`,
+    /// for the tests of a journal held for long.
+    #[cfg(test)]
+    pub(crate) fn holding_apart(&mut self, field: Option<&'static str>) {
+        self.apart = field;
     }
 
     /// Makes the next flushes of every kind fail, for the tests of a keep
