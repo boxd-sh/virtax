@@ -94,7 +94,6 @@ nix = { version = "0.32", features = ["socket", "fs"] }
 prost = "0.14"
 prost-reflect = { version = "0.16", features = ["serde"] }
 prost-types = "0.14"
-rusqlite = { version = "0.37", features = ["bundled"] }
 protox = "0.10"
 pty-process = { version = "0.5", features = ["async"] }
 rcgen = "0.14"

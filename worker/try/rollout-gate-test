@@ -25,7 +25,7 @@ gate() {
         set -euo pipefail
         eval "$functions"
         src=$here/src home=$here/home HOME=$here/home control_host=ctl-test control_vx=aaaaaaaaaaaa1111
-        state_db=/var/tmp/virtax-control/ctl-0/control/state.sqlite dry_run="" keep_replay=$keep
+        keep_dir=/var/tmp/virtax-control/ctl-0/control dry_run="" keep_replay=$keep
         mkdir -p "$src" "$home"
         manifest_value() { [ "$1" = "$control_vx" ] && echo cluster-old || echo cluster-new; }
         git() {

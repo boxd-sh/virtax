@@ -32,7 +32,6 @@ opentelemetry = { workspace = true, optional = true }
 virtax-program = { workspace = true, features = ["config"] }
 
 [dev-dependencies]
-rusqlite.workspace = true
 virtax-cluster = { path = ".", features = ["from-rest", "counted", "rules-five"] }
 opentelemetry_sdk.workspace = true
 prost-reflect.workspace = true

@@ -30,17 +30,17 @@ STUB
 printf '#!/bin/bash\ncmp -s "$1" "$2" && echo same || { echo "different: $(cat "$1") | $(cat "$2")"; exit 1; }\n' > "$here/same"
 chmod +x "$here/replay" "$here/same"
 failed=0
-case_() { # name, rows yes|no, wanted exit, wanted text, then VAR=VALUE for the stand-ins
-    local name=$1 rows=$2 wanted=$3 text=$4 dir keep code out
-    shift 4
+case_() { # name, rows yes|no, whole copy yes|no, wanted exit, wanted text, then VAR=VALUE for the stand-ins
+    local name=$1 rows=$2 whole=$3 wanted=$4 text=$5 dir keep code out
+    shift 5
     dir=$here/$name; keep=$here/$name-keep
     mkdir -p "$dir" "$keep/log"
-    python3 -c "import sqlite3,sys; sqlite3.connect(sys.argv[1]).execute('CREATE TABLE kept (x)')" "$keep/state.sqlite"
+    [ "$whole" = yes ] && python3 -c "import sqlite3,sys; sqlite3.connect(sys.argv[1]).execute('CREATE TABLE kept (x)')" "$keep/state.sqlite"
     echo entry > "$keep/log/0.jnl"
     [ "$rows" = yes ] && mkdir -p "$keep/state.rows" && echo FJL > "$keep/state.rows/version"
     cp "$here/replay" "$dir/replay-old"; cp "$here/replay" "$dir/replay-new"; cp "$here/same" "$dir/same-new"
-    local state_db=$keep/state.sqlite script
-    script=$(dir=$dir state_db=$state_db; eval "cat <<REPLAY
+    local keep_dir=$keep script
+    script=$(dir=$dir keep_dir=$keep_dir; eval "cat <<REPLAY
 $body
 REPLAY")
     out=$(cd "$dir" && env CALLS="$dir/calls" "$@" bash -c "$script" 2>&1)
@@ -54,13 +54,14 @@ REPLAY")
     [ "$rows" = yes ] && [ ! -f "$dir/keep/state.rows/version" ] && { echo "FAILED: $name: the row store is not copied"; failed=1; }
     CASE_CALLS=$(cat "$dir/calls" 2>/dev/null)
 }
-case_ copy-below-five no 0 "the copy holds no row store: both builds start from state.sqlite"
-case_ copy-from-five yes 0 "the copy holds the row store (rules 5 on): both builds start from it"
-case_ the-states-differ yes 1 "different: s@end | t@end" NEW_STATE=t
-case_ control-held-at-the-raise no 0 "control's build is held at the entry after 4: the two states are compared at 4" OLD_HELD_AT=4
+case_ copy-below-five no yes 0 "the copy holds no row store: both builds start from state.sqlite"
+case_ copy-from-five yes yes 0 "the copy holds the row store (rules 5 on): both builds start from it"
+case_ copy-of-a-cluster-made-at-five yes no 0 "the copy holds the row store (rules 5 on): both builds start from it"
+case_ the-states-differ yes yes 1 "different: s@end | t@end" NEW_STATE=t
+case_ control-held-at-the-raise no yes 0 "control's build is held at the entry after 4: the two states are compared at 4" OLD_HELD_AT=4
 grep -qx 'new b 4' <<<"$CASE_CALLS" && grep -qx 'new c ' <<<"$CASE_CALLS" && echo "ok: the new build is replayed to 4, then to the end alone" ||
     { echo "FAILED: the new build's replays: $CASE_CALLS"; failed=1; }
-case_ new-held-past-the-raise no 3 "the new build is held, or cannot replay, past 4" OLD_HELD_AT=4 NEW_HELD_AT=7
-case_ new-held-from-five yes 3 "the new build does not replay control's keep to its end" NEW_HELD_AT=2
-case_ control-refuses-the-copy yes 3 "old Error: the log is purged" OLD_CODE=1
+case_ new-held-past-the-raise no yes 3 "the new build is held, or cannot replay, past 4" OLD_HELD_AT=4 NEW_HELD_AT=7
+case_ new-held-from-five yes yes 3 "the new build does not replay control's keep to its end" NEW_HELD_AT=2
+case_ control-refuses-the-copy yes yes 3 "old Error: the log is purged" OLD_CODE=1
 [ "$failed" = 0 ] && echo PASS || { echo FAIL; exit 1; }

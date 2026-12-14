@@ -1,6 +1,6 @@
 use std::process::Command;
 
-const NODE_MACHINERY: [&str; 5] = ["openraft", "fjall", "rusqlite", "aes-gcm", "toml"];
+const NODE_MACHINERY: [&str; 4] = ["openraft", "fjall", "aes-gcm", "toml"];
 
 #[test]
 fn the_sdk_builds_nothing_of_a_nodes_machinery() {

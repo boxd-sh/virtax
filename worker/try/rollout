@@ -945,10 +945,11 @@ status() {
 
 # --- drained and verify --------------------------------------------------------
 
-# control's keep on ctl-0, which only the replay gate copies: from rules 5 its
-# state.sqlite holds only the whole copy written at the raise, and the state is
-# kept row by row in state.rows beside it.
-state_db=/var/tmp/virtax-control/ctl-0/control/state.sqlite
+# control's keep on ctl-0, which only the replay gate copies: the state is kept
+# row by row in state.rows. A cluster raised to rules 5 by a build before
+# 0.1.10 also has state.sqlite there, the whole copy written at the raise,
+# which builds from 0.1.10 never read; a cluster made by one has none.
+keep_dir=/var/tmp/virtax-control/ctl-0/control
 
 # On the control host, as its user: what the control node running there
 # answers, read only, of WORKER: the volumes it opened or still holds (a moved
@@ -3525,14 +3526,15 @@ replay_gate() {
     said=$(ssh "$control_host" "bash -s" <<REPLAY 2>&1
 set -u
 cd $dir
-keep=\$(dirname $state_db)
+keep=$keep_dir
 told() { echo "\$1 said, its last lines:"; tail -n 15 "\$2" | sed 's/^/    /'; }
 listed() { [ -d "\$1" ] && find "\$1" -type f -printf '%P %s\\n' | sort; }
 copied=""
 for attempt in 1 2 3 4 5 6 7 8 9 10; do
     rm -rf keep
     mkdir -m 0700 keep
-    python3 - "\$keep/state.sqlite" keep/state.sqlite <<'PY' || { echo "the copy of the state is not made"; exit 3; }
+    if [ -f "\$keep/state.sqlite" ]; then
+        python3 - "\$keep/state.sqlite" keep/state.sqlite <<'PY' || { echo "the copy of the state is not made"; exit 3; }
 import sqlite3, sys
 src = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True)
 dst = sqlite3.connect(sys.argv[2])
@@ -3540,6 +3542,7 @@ src.backup(dst)
 dst.close()
 src.close()
 PY
+    fi
     rows=\$(listed "\$keep/state.rows")
     if [ -d "\$keep/state.rows" ]; then
         cp -a "\$keep/state.rows" keep/state.rows || continue

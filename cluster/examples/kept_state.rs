@@ -1,11 +1,10 @@
 //! The state a node kept, read from a copy of its keep directory, never from
-//! the node's own: the rows of state.rows when that store holds a position
-//! (from rules 5), the whole copy in state.sqlite otherwise, as a node at its
-//! start chooses. It is written to OUT whole, encoded as state.sqlite's kept
-//! row holds it, so that a tool that read that row's bytes reads OUT in its
-//! place; one line on standard output says the position, the rules and which
-//! of the two it was read from. Run only on a copy: opening the store may
-//! make its journal whole.
+//! the node's own: the rows of its store, state.rows. It is written to OUT
+//! whole, encoded; one line on standard output says the position, the rules
+//! and that it was read from the rows. A keep with no store holding a
+//! position (one a build before rules 5 kept whole in state.sqlite) is
+//! refused: this build reads no such keep. Run only on a copy: opening the
+//! store may make its journal whole.
 //!
 //!   kept_state KEEP_COPY OUT
 
@@ -29,34 +28,14 @@ fn from_rows(rows: &Path) -> Result<Option<(Option<u64>, State)>, String> {
     Ok(read.map(|(at, state)| (at.applied.map(|applied| applied.index), state)))
 }
 
-/// The whole copy in the kept row of the state.sqlite at `sqlite`, with its
-/// position.
-fn from_copy(sqlite: &Path) -> Result<(Option<u64>, Vec<u8>), String> {
-    let connection = rusqlite::Connection::open_with_flags(
-        sqlite,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|error| format!("state.sqlite cannot be opened: {error}"))?;
-    let (applied, state): (String, Vec<u8>) = connection
-        .query_row("SELECT applied, state FROM kept", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .map_err(|error| format!("state.sqlite holds no kept state: {error}"))?;
-    let applied: Option<serde_json::Value> = serde_json::from_str(&applied)
-        .map_err(|error| format!("the kept position does not read: {error}"))?;
-    let index = applied
-        .as_ref()
-        .and_then(|applied| applied.get("index"))
-        .and_then(serde_json::Value::as_u64);
-    Ok((index, state))
-}
-
 fn kept(keep: &Path, out: &Path) -> Result<String, String> {
     let (applied, whole, from) = match from_rows(&keep.join("state.rows"))? {
         Some((applied, state)) => (applied, state.encode(), "rows"),
         None => {
-            let (applied, whole) = from_copy(&keep.join("state.sqlite"))?;
-            (applied, whole, "copy")
+            return Err(format!(
+                "{} holds no store of rows with a position: a keep from before rules 5, which this build does not read",
+                keep.display()
+            ));
         }
     };
     let rules = State::decode(&whole)
@@ -105,35 +84,16 @@ mod tests {
         }
     }
 
-    /// A keep as a node leaves it after the raise: the whole copy in
-    /// state.sqlite written one last time at the raise, at 3, with the
-    /// volume made before it; the rows in state.rows at 7, with one made
-    /// after it too.
+    /// A keep as a node leaves it at rules 5: the rows in state.rows at 7,
+    /// with two volumes.
     fn raised_keep(dir: &Path) {
-        let mut before = State::from(proto::State {
+        let mut state = State::from(proto::State {
             rules: 5,
             ..Default::default()
         });
-        let Ok(_) = before.put::<Volumes>(volume("dsk_before"));
-        let connection = rusqlite::Connection::open(dir.join("state.sqlite")).expect("made");
-        connection
-            .execute_batch(
-                "CREATE TABLE kept (one INTEGER PRIMARY KEY CHECK (one = 1), applied TEXT NOT NULL,
-                 membership TEXT NOT NULL, state BLOB NOT NULL)",
-            )
-            .expect("a table");
-        connection
-            .execute(
-                "INSERT INTO kept (one, applied, membership, state) VALUES (1, ?1, '{}', ?2)",
-                rusqlite::params![
-                    r#"{"leader_id":{"term":1,"node_id":1},"index":3}"#,
-                    before.encode()
-                ],
-            )
-            .expect("kept");
-        let mut after = before.clone();
-        let Ok(_) = after.put::<Volumes>(volume("dsk_after"));
-        let mut whole = State::decode(&after.encode()).expect("reads");
+        let Ok(_) = state.put::<Volumes>(volume("dsk_before"));
+        let Ok(_) = state.put::<Volumes>(volume("dsk_after"));
+        let mut whole = State::decode(&state.encode()).expect("reads");
         let touched = whole.take_touched();
         let mut keeper = Keeper::open(&dir.join("state.rows")).expect("opens");
         keeper
@@ -161,7 +121,7 @@ mod tests {
     }
 
     #[test]
-    fn a_keep_raised_to_the_fifth_rules_is_read_from_its_rows_not_the_last_whole_copy() {
+    fn a_keep_at_the_fifth_rules_is_read_from_its_rows() {
         let dir = tempfile::tempdir().expect("a directory");
         raised_keep(dir.path());
         let out = dir.path().join("kept.state");
@@ -172,16 +132,12 @@ mod tests {
     }
 
     #[test]
-    fn a_keep_with_no_rows_is_read_from_its_whole_copy() {
+    fn a_keep_with_no_rows_is_refused_in_words() {
         let dir = tempfile::tempdir().expect("a directory");
-        raised_keep(dir.path());
-        std::fs::remove_dir_all(dir.path().join("state.rows")).expect("removed");
+        std::fs::write(dir.path().join("state.sqlite"), b"a whole copy").expect("written");
         let out = dir.path().join("kept.state");
-        let said = kept(dir.path(), &out).expect("read");
-        assert_eq!(said, r#"{"applied":3,"from":"copy","rules":5}"#);
-        assert_eq!(
-            names(&std::fs::read(&out).expect("written")),
-            ["dsk_before"]
-        );
+        let refused = kept(dir.path(), &out).expect_err("refused");
+        assert!(refused.contains("from before rules 5"), "{refused}");
+        assert!(!out.exists(), "nothing is written");
     }
 }
