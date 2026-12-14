@@ -117,56 +117,17 @@ prepare_tree() {
     printf '%s\n' "$stamp" >"$tree/prepared"
     printf '%s\n' "$tree/linux"
 }
-# The headers of an Ubuntu kernel of another release than the builder's: its two headers packages, fetched by exact
-# URL into the target directory's cache, checked by their sha256 every time, and unpacked into the scratch directory.
-# Nothing is installed on the builder; the headers' own programs (fixdep, modpost, objtool) run here as they are.
-unpack_headers() {
-    local kernel_release=$1 cache="$target_dir/release-cache/headers" unpacked="$scratch/headers/$kernel_release"
-    shift
-    mkdir -p "$cache" "$unpacked"
-    while [ $# -ge 2 ]; do
-        local url=$1 sha256=$2 file
-        shift 2
-        file="$cache/$(basename "$url")"
-        if ! { [ -f "$file" ] && echo "$sha256  $file" | sha256sum --check --quiet; }; then
-            say "fetching $(basename "$url")" >&2
-            curl -fsSL --retry 3 -o "$file.part" "$url"
-            echo "$sha256  $file.part" | sha256sum --check --quiet ||
-                { echo "release/kernels: $url is not the file whose sha256 the entry names" >&2; exit 1; }
-            mv "$file.part" "$file"
-        fi
-        dpkg-deb -x "$file" "$unpacked"
-    done
-    if [ ! -f "$unpacked/usr/src/linux-headers-$kernel_release/include/config/kernel.release" ] ||
-        [ "$(cat "$unpacked/usr/src/linux-headers-$kernel_release/include/config/kernel.release")" != "$kernel_release" ]; then
-        echo "release/kernels: the packages of the archive entry for $kernel_release do not hold its headers" >&2
-        exit 1
-    fi
-    printf '%s\n' "$unpacked/usr/src/linux-headers-$kernel_release"
-}
 modules_stage="$scratch/modules"
 kernel_releases=()
-while read -r kind first second third fourth fifth sixth; do
+while read -r kind first second third fourth; do
     case "$kind" in '' | '#'*) continue ;; esac
-    tree_commit=""
-    archived=()
-    pin=""
     case "$kind" in
     tree)
         kernel_release=$first repository=$second branch=$third tree_commit=$fourth
         package="the tree $repository at $tree_commit"
         ;;
-    archive)
-        kernel_release=$first pin=$second
-        archived=("$third" "$fourth" "$fifth" "$sixth")
-        package="Ubuntu's headers of $kernel_release from $(dirname "$third")"
-        ;;
-    linux-headers-*)
-        package=$kind
-        kernel_release=${package#linux-headers-}
-        ;;
     *)
-        echo "release/kernels: an entry starts with linux-headers-<kernel release>, archive or tree, not $kind" >&2
+        echo "release/kernels: an entry is a tree (tree <kernel release> <repository> <branch> <commit>), not $kind: every other kernel gets the module through the release's package" >&2
         exit 1
         ;;
     esac
@@ -178,39 +139,14 @@ while read -r kind first second third fourth fifth sixth; do
         echo "$package is for kernel $kernel_release: this kernel cannot install a page in a fault with vmf_insert_page_mkwrite; the host module needs 6.17 or later" >&2
         exit 1
     fi
-    if [ -n "$tree_commit" ]; then
-        headers=$(prepare_tree "$kernel_release" "$repository" "$branch" "$tree_commit")
-    elif [ "${#archived[@]}" -gt 0 ]; then
-        headers=$(unpack_headers "$kernel_release" "${archived[@]}")
-    else
-        headers="/usr/src/$package"
-        if [ ! -d "$headers" ]; then
-            say "installing $package"
-            sudo apt-get update -qq </dev/null
-            sudo apt-get install -y -qq --no-install-recommends "$package" </dev/null
-        fi
-    fi
+    headers=$(prepare_tree "$kernel_release" "$repository" "$branch" "$tree_commit")
 
     say "building virtax_host.ko for kernel $kernel_release"
-    if [ -n "$tree_commit" ]; then
-        host_module=$("$here/tree-module" "$headers" "$scratch/tree-modules/$kernel_release")
-        # A tree kernel's module ships only as the very bytes the module's gate ran, from the source it ran: both as
-        # release/gated-modules names them, the file the gate wrote and the change it gated committed.
-        gated=$("$here/gated" "$kernel_release" "$host_module")
-        say "$gated"
-    elif [ -n "$pin" ]; then
-        # Built by the compiler that built the kernel, in a container of its release: the headers' own programs run
-        # there, against that release's libraries, at the path a host of that release has them.
-        host_module=$("$here/module-in-container" "$pin" "$(dirname "$headers")" /usr/src "/usr/src/linux-headers-$kernel_release" \
-            "$scratch/archive-modules/$kernel_release")
-        say "virtax_host.ko for kernel $kernel_release, built in release/$pin: sha256 $(sha256sum "$host_module" | cut -d' ' -f1)"
-    else
-        host_module=$(
-            env -u VIRTAX_MODULE_TEST_HOOKS VIRTAX_KERNEL_HEADERS=$headers cargo build --release --package virtax-host-module --message-format=json </dev/null |
-                sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' |
-                tail -n 1
-        )/module/virtax_host.ko
-    fi
+    host_module=$("$here/tree-module" "$headers" "$scratch/tree-modules/$kernel_release")
+    # A tree kernel's module ships only as the very bytes the module's gate ran, from the source it ran: both as
+    # release/gated-modules names them, the file the gate wrote and the change it gated committed.
+    gated=$("$here/gated" "$kernel_release" "$host_module")
+    say "$gated"
     if [ ! -f "$host_module" ]; then
         echo "virtax_host.ko was not found at $host_module" >&2
         exit 1
@@ -228,22 +164,18 @@ while read -r kind first second third fourth fifth sixth; do
         echo "virtax_host.ko for $package has the test hooks $hooks: a release is built without them" >&2
         exit 1
     fi
-    # The C that Zig writes out is the same for every kernel, whatever built the module (here, or a tree's or an
-    # archive kernel's container, which leaves host.c beside the module): the packages carry it once.
+    # The C that Zig writes out is the same for every kernel (each tree's container leaves host.c beside the module):
+    # the packages carry it once.
     host_c=$(sha256sum <"$(dirname "$host_module")/host.c" | cut -d' ' -f1)
     if [ -n "${first_host_c:-}" ] && [ "$host_c" != "$first_host_c" ]; then
         echo "the C that Zig wrote out for kernel $kernel_release differs from the one for kernel $first_host_c_kernel: the module's packages carry one" >&2
         exit 1
     fi
-    first_host_c=$host_c first_host_c_kernel=$kernel_release
-    # The rest of the packages' source is taken from a build made here.
-    if [ -z "$tree_commit" ] && [ "${#archived[@]}" -eq 0 ]; then
-        module_dir=$(dirname "$host_module")
-    fi
+    first_host_c=$host_c first_host_c_kernel=$kernel_release host_c_dir=$(dirname "$host_module")
     mkdir -p "$modules_stage/$kernel_release"
     install -m 0644 "$host_module" "$modules_stage/$kernel_release/virtax_host.ko"
     # The compiler that built the kernel, as its build named it: a host's kernel of the same name built by another
-    # compiler (Ubuntu 26.04's 7.0.0-44-generic and 24.04's) is another kernel, which takes the package.
+    # compiler is another kernel, which takes the package.
     built_by=$(sed -n 's/^CONFIG_CC_VERSION_TEXT=//p' "$headers/include/config/auto.conf" | sed 's/^"//; s/"$//')
     if [ -z "$built_by" ]; then
         echo "the headers of kernel $kernel_release ($headers) do not say the compiler that built it (CONFIG_CC_VERSION_TEXT)" >&2
@@ -253,17 +185,13 @@ while read -r kind first second third fourth fifth sixth; do
     kernel_releases+=("$kernel_release")
 done <"$here/kernels"
 if [ ${#kernel_releases[@]} -eq 0 ]; then
-    echo "release/kernels lists no kernel headers package" >&2
+    echo "release/kernels lists no kernel: the packages take the C that Zig writes out from a module built for one" >&2
     exit 1
 fi
 say "virtax_host.ko built for kernels ${kernel_releases[*]}"
 
 say "packaging the host module's source for DKMS (.deb and .rpm)"
-if [ -z "${module_dir:-}" ]; then
-    echo "release/kernels lists no headers package: the host module's packages take their source from a build against one" >&2
-    exit 1
-fi
-host_module_source=$("$here/build-host-dkms" "$version" "$module_dir" "$out")
+host_module_source=$("$here/build-host-dkms" "$version" "$host_c_dir" "$out")
 say "the host module's source is sha256 $host_module_source"
 host_module_deb=$(cd "$out" && ls virtax-host-dkms_*_all.deb)
 

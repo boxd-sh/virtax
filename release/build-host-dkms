@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
 # The host module's source as DKMS packages, a .deb and a .rpm, for hosts whose
 # kernel the release carries no module for: the source a kernel's own build
-# takes ($2, the module's build directory, holding the C that Zig wrote out as
-# host.c), under /usr/src/virtax-host-<version>, built and installed by DKMS
-# for every kernel a host has and gets.
-#   release/build-host-dkms <version> <module build directory> <out directory>
+# takes, under /usr/src/virtax-host-<version>, built and installed by DKMS for
+# every kernel a host has and gets. The C that Zig wrote out, host.c, is the
+# one a release's module was built from ($2, the directory holding it beside
+# that module); the rest is worker/kernel's at this commit, the files the
+# module's build takes (worker/kernel/build.rs).
+#   release/build-host-dkms <version> <directory holding host.c> <out directory>
 # It prints the sha256 of the source the packages carry (source.sha256 in it).
 set -euo pipefail
 shopt -s inherit_errexit
 
 if [ $# -ne 3 ]; then
-    echo "usage: release/build-host-dkms <version> <module build directory> <out directory>" >&2
+    echo "usage: release/build-host-dkms <version> <directory holding host.c> <out directory>" >&2
     exit 2
 fi
-version=$1 module=$2 out=$3
+version=$1 written=$2 out=$3
 here=$(cd "$(dirname "$0")" && pwd)
 dkms="$here/../worker/kernel/dkms"
 
@@ -50,13 +52,16 @@ name=virtax-host
 source_dir="usr/src/$name-$version"
 stage="$scratch/stage"
 mkdir -p "$stage/$source_dir"
-# What the module's build compiled, host.c among it, and the way it is built
-# (Makefile, compiler) from this same commit.
-cp -R "$module/Kbuild" "$module/zig.c" "$module/host.c" "$module/zig-kernel" "$stage/$source_dir/"
+kernel="$here/../worker/kernel"
+if [ ! -f "$written/host.c" ]; then
+    echo "release/build-host-dkms: $written holds no host.c" >&2
+    exit 1
+fi
+cp -R "$kernel/Kbuild" "$kernel/zig.c" "$written/host.c" "$kernel/zig-kernel" "$stage/$source_dir/"
 mkdir "$stage/$source_dir/c"
-cp "$module"/c/*.[ch] "$stage/$source_dir/c/"
-install -m 0644 "$here/../worker/kernel/Makefile" "$stage/$source_dir/Makefile"
-install -m 0755 "$here/../worker/kernel/compiler" "$stage/$source_dir/compiler"
+cp "$kernel"/c/*.[ch] "$stage/$source_dir/c/"
+install -m 0644 "$kernel/Makefile" "$stage/$source_dir/Makefile"
+install -m 0755 "$kernel/compiler" "$stage/$source_dir/compiler"
 find "$stage" -type d -exec chmod 0755 {} + -o -type f ! -name compiler -exec chmod 0644 {} +
 "$dkms/source" "$stage/$source_dir" >"$scratch/source.sha256"
 install -m 0644 "$scratch/source.sha256" "$stage/$source_dir/source.sha256"

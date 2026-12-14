@@ -1,7 +1,0 @@
-# The container release/module-in-container builds an Ubuntu 26.04 kernel's host module in (an archive entry of
-# release/kernels that names it): ubuntu:26.04 by digest, and its packages from one dated snapshot, so that the gcc 15
-# behind the module's bytes cannot move. The image brings no certificates for the snapshot's https: apt takes the
-# builder's own bundle, which release/module-in-container shows the container read only at /etc/ssl/builder-ca.crt.
-container_image=ubuntu@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
-ubuntu_snapshot=20261214T000000Z
-container_sources="echo 'Acquire::https::CaInfo \"/etc/ssl/builder-ca.crt\";' >/etc/apt/apt.conf.d/99builder-ca && rm -f /etc/apt/sources.list.d/ubuntu.sources && printf 'deb [check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/$ubuntu_snapshot resolute main universe\ndeb [check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/$ubuntu_snapshot resolute-updates main universe\ndeb [check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/$ubuntu_snapshot resolute-security main universe\n' >/etc/apt/sources.list"

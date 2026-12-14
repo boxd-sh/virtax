@@ -4,8 +4,8 @@
 # <kernel release> module=<sha256> source=<digest> commit=<gate's commit>[+changes] hooks=<ran> shipped=<ran> left-out=<n> hooks-log=<sha256> shipped-log=<sha256>
 # release/build builds the module again in the pinned container and ships it only when its sha256 is module= and
 # release/module-source gives source=, both of the kernel's one line here.
-# The rule holds for tree kernels only: the module of an Ubuntu kernel (a headers package or an archive entry of
-# release/kernels) is not gated, and the module's suite has been run on such kernels by hand, not by the gate.
+# release/kernels names tree kernels only: every other kernel gets the module through the release's package, built on
+# the host by DKMS from the source the gate's hooks run names (its package_source).
 # Nothing but review keeps this file honest. A reviewer checks that commit= is the change's own base, that the counts
 # are the suite's, and asks for the gate's two logs (kept under target/virtax-try/gate-logs/<module sha256>/), whose
 # sha256 must be hooks-log= and shipped-log=.
