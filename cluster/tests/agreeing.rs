@@ -337,6 +337,57 @@ async fn from_rules_five_a_learner_is_sent_the_state_row_by_row_into_a_store_of_
     .expect("the test finishes within two minutes");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_learner_is_sent_a_state_whose_places_are_held_as_runs_and_holds_it_whole() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let keep = tempfile::tempdir().expect("a directory");
+        let all = addresses(25);
+        let common = common(&all[22..23]);
+        let control = up(&common, 0, keep.path()).await;
+        let at = all[24];
+        propose(
+            &control.cluster,
+            Change {
+                change: Some(change::Change::RaiseRules(
+                    virtax_cluster::proto::RaiseRules { to: 5 },
+                )),
+            },
+        )
+        .await;
+        let mut last = Position(0);
+        for change in generator::generated(7, 300, 5) {
+            last = propose(&control.cluster, change).await;
+        }
+        let (_, leader) = control.cluster.repository().agreed();
+        assert!(
+            leader.runs().rows().count() > 0,
+            "the leader holds the pool's places as runs"
+        );
+        control
+            .cluster
+            .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
+                name: virtax_cluster::NodeName::from("worker-0".to_owned()),
+                at: virtax_cluster::NodeAddress::from(at.to_string()),
+            }))
+            .await
+            .expect("the leader takes the learner");
+        compact(&common, all[22]).await;
+        let worker = learner(&common, at, keep.path()).await;
+        reached(&worker.cluster, last).await;
+        let (_, leader) = control.cluster.repository().agreed();
+        let (_, learned) = worker.cluster.repository().agreed();
+        assert_eq!(virtax_cluster::rules_of(&learned), 5);
+        assert!(
+            *learned == *leader,
+            "the learner holds the leader's state whole, its places included"
+        );
+        worker.stop.cancel();
+        control.stop.cancel();
+    })
+    .await
+    .expect("the test finishes within two minutes");
+}
+
 async fn compact(common: &Common, address: Ipv4Addr) {
     let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
     let channel = virtax_program::tcp_channel(&address.to_string(), ports::NODES)

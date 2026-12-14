@@ -1,12 +1,13 @@
-//! The state sent row by row from rules 5: every row of each kind kept row
-//! by row, kind by kind in the order of their keys, then the rest, as the
-//! row `rest` of `#meta`; and the sum a receiver checks them by.
+//! The state sent row by row from rules 5, as a keep writes it: every row
+//! of each kind kept row by row, kind by kind in the order of their keys,
+//! the runs of the pool's places, then the rest without them, as the row
+//! `rest` of `#meta`; and the sum a receiver checks them by.
 
 use sha2::Digest;
 
 use super::State;
-use super::keeper::{META, REST, REST_FORM, formed};
-use super::keys::{EachKept, KEPT, Kept, KeptRows, each_kept, key_bytes, record};
+use super::keeper::{META, REST, REST_FORM, apart, formed, place_rows};
+use super::keys::{EachKept, Kept, KeptRows, each_kept, key_bytes, record};
 
 /// How many bytes of rows one piece of a state sent row by row holds, at
 /// most, but for a single row larger than that.
@@ -66,6 +67,31 @@ pub(crate) fn each_row(
     if each_kept(&mut giving).is_err() {
         return false;
     }
-    let rest = state.encode_but(KEPT);
+    let (places, rows) = place_rows(state);
+    for (key, value) in rows {
+        if !each(places, key, value) {
+            return false;
+        }
+    }
+    let rest = state.encode_but(&apart());
+    each(META, REST.to_vec(), formed(REST_FORM, &rest))
+}
+
+/// [`each_row`] as the builds before this one send a state: the places held
+/// as runs inside the rest, and no row of them. For the tests of a node that
+/// takes the state from a leader of such a build.
+#[cfg(test)]
+pub(crate) fn each_row_as_before(
+    state: &State,
+    mut each: impl FnMut(&'static str, Vec<u8>, Vec<u8>) -> bool,
+) -> bool {
+    let mut giving = Giving {
+        state,
+        each: &mut each,
+    };
+    if each_kept(&mut giving).is_err() {
+        return false;
+    }
+    let rest = state.encode_but(super::keys::KEPT);
     each(META, REST.to_vec(), formed(REST_FORM, &rest))
 }

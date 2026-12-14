@@ -26,7 +26,7 @@ use virtax_machine::proto as model;
 #[path = "../../../tests/same_state/canonical.rs"]
 mod canonical;
 #[path = "../../../tests/same_state/generator.rs"]
-mod generator;
+pub(super) mod generator;
 
 const STEPS: usize = 1_500;
 const SEEDS: [u64; 3] = [11, 12, 13];
@@ -353,4 +353,74 @@ mod places_indexed {
             }
         }
     }
+}
+
+/// `state` sent row by row, as a leader of this build sends it or, `before`,
+/// as a leader of a build before it did (its places inside the rest), into
+/// a store of its own, and read back from there as a learner installs it.
+fn sent_row_by_row(
+    state: &crate::state::State,
+    before: bool,
+) -> Result<crate::state::State, String> {
+    let directory = tempfile::tempdir().expect("a directory");
+    let at = directory.path().join("receiving");
+    let mut receiving = Keeper::receive(&at).map_err(|error| error.to_string())?;
+    let mut summed = crate::state::Summed::new();
+    let mut counts: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    let mut rows = Vec::new();
+    let each = |kind: &'static str, key: Vec<u8>, record: Vec<u8>| {
+        summed.add(kind, &key, &record);
+        *counts.entry(kind.to_owned()).or_default() += 1;
+        rows.push((kind.to_owned(), key, record));
+        true
+    };
+    match before {
+        false => crate::state::each_row(state, each),
+        true => crate::state::each_row_as_before(state, each),
+    };
+    receiving.rows(rows).map_err(|error| error.to_string())?;
+    receiving
+        .finish(&KeptAt::default(), &counts, &summed.finish())
+        .map_err(|error| error.to_string())?;
+    let keeper = Keeper::open(&at).map_err(|error| error.to_string())?;
+    match keeper.read() {
+        Ok(Some((_, read))) => Ok(read),
+        Ok(None) => Err(String::from("the store holds no state")),
+        Err(unreadable) => Err(unreadable.to_string()),
+    }
+}
+
+/// A state at rules 5 sent row by row, after every 25th change of a
+/// generated log, is read back by the learner as the leader's state, its
+/// pool's places held as runs included: sent as the runs a keep writes, and
+/// sent as a leader of a build before this one sends them, inside the rest,
+/// which the learner takes out of it. How a change is applied is not at
+/// stake: no rules number changes, only how the state travels.
+#[test]
+fn a_state_sent_row_by_row_along_a_generated_log_is_the_learner_s_state() {
+    let mut state = crate::state::State::default();
+    let raise = proto::Change {
+        change: Some(proto::change::Change::RaiseRules(proto::RaiseRules {
+            to: 5,
+        })),
+    };
+    let _ = apply::apply_to(&mut state, raise);
+    let mut runs = 0;
+    for (at, change) in generator::generated(7, 300, 5).into_iter().enumerate() {
+        let _ = apply::apply_to(&mut state, change);
+        runs = runs.max(state.runs().rows().count());
+        if at % 25 != 24 {
+            continue;
+        }
+        for before in [false, true] {
+            match sent_row_by_row(&state, before) {
+                Ok(read) => assert!(
+                    read == state,
+                    "after change {at}, sent as before: {before}: the learner's state differs"
+                ),
+                Err(why) => panic!("after change {at}, sent as before: {before}: {why}"),
+            }
+        }
+    }
+    assert!(runs > 0, "the log holds places as runs");
 }
