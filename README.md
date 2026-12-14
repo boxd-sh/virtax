@@ -13,7 +13,7 @@
 <p align="center">
   <a href="#install"><b>Install</b></a> ·
   <a href="#an-example">Example</a> ·
-  <a href="docs/">Docs</a> ·
+  <a href="https://docs.virtax.dev">Docs</a> ·
   <a href="#more-examples">SDK examples</a> ·
   <a href="#license">License</a>
 </p>
@@ -48,7 +48,7 @@ Workloads now range from a few long-lived servers to thousands of short-lived ma
 
 ## Performance
 
-Measured on build `e446862e` in December 2026, on two workers with AMD EPYC processors, by the test suite in `worker/try/nightly`: a machine made from an OCI image runs its first command 0.69 s after the call, and one started from a point 0.09 s after. Hibernating takes 0.16 s and waking 0.09 s. A live move holds the machine still for 31 ms at the median and 55 ms at p99, over 390 moves under load. An fsync from inside a machine returns in 0.08 ms. [Performance](docs/performance.md) says how each figure is measured, on what, and what it means.
+Measured on build `e446862e` in December 2026, on two workers with AMD EPYC processors, by the test suite in `worker/try/nightly`: a machine made from an OCI image runs its first command 0.69 s after the call, and one started from a point 0.09 s after. Hibernating takes 0.16 s and waking 0.09 s. A live move holds the machine still for 31 ms at the median and 55 ms at p99, over 390 moves under load. An fsync from inside a machine returns in 0.08 ms. [Performance](https://docs.virtax.dev/internals/performance) says how each figure is measured, on what, and what it means.
 
 ## The four primitives
 
@@ -76,7 +76,7 @@ Install `vx`, the command line, on Linux or macOS:
 curl -fsSL https://storage.googleapis.com/virtax-releases/install-vx.sh | sh
 ```
 
-To run Virtax on your own servers, `virtax-install` sets up the whole cluster over SSH from one file that describes it. [Installing](docs/installing.md) walks through it, from what the servers need to the first `vx node list`.
+To run Virtax on your own servers, `virtax-install` sets up the whole cluster over SSH from one file that describes it. [Install a cluster](https://docs.virtax.dev/setup/install) walks through it, from what the servers need to the first `vx node list`.
 
 ## The parts
 
@@ -183,7 +183,7 @@ $ vx machine create dsk_e7b2c4198a3f4d60b5c9 --point pnt_a83c0e6d27f14b59c6e2 --
     --net eth0=net_7c1e5a90b2d44f0e8a31
 ```
 
-`web-2` gets an address of its own on the network. [Points](docs/points.md) says what else a machine from a point keeps and what changes.
+`web-2` gets an address of its own on the network. [Points](https://docs.virtax.dev/concepts/points) says what else a machine from a point keeps and what changes.
 
 ## More examples
 
@@ -211,22 +211,23 @@ The SDKs come with short programs for the things people build most:
 | `@virtax/sdk` | your programs | `sdk/typescript/` |
 | `virtax-sdk` | your Rust programs | `sdk/rust/` |
 
-Every node runs Linux on x86-64, and workers need KVM and a kernel the release has virtax's host module for. [Installing](docs/installing.md) says how to set up a cluster from a release. To build everything from this repository on Ubuntu 24.04, run `./setup` once to install what the build needs, then `./check`, which builds every program and runs its tests.
+Every node runs Linux on x86-64, and workers need KVM and a kernel the release has virtax's host module for. [Install a cluster](https://docs.virtax.dev/setup/install) says how to set up a cluster from a release. To build everything from this repository on Ubuntu 24.04, run `./setup` once to install what the build needs, then `./check`, which builds every program and runs its tests.
 
 ## Documentation
 
-The pages in [docs](docs/) explain each part in more detail:
+The documentation at [docs.virtax.dev](https://docs.virtax.dev) explains each part in more detail:
 
-- [How the parts fit together](docs/overview.md)
-- [Machines](docs/machines.md)
-- [Disks](docs/disks.md)
-- [Networks](docs/networks.md)
-- [Points, hibernation and moving](docs/points.md)
-- [Reaching machines from the outside](docs/reaching-machines.md)
-- [The cluster](docs/cluster.md)
-- [vx and the SDK](docs/vx-and-sdk.md)
-- [Installing](docs/installing.md)
-- [Monitoring](docs/monitoring.md)
+- [Overview](https://docs.virtax.dev)
+- [Machines](https://docs.virtax.dev/concepts/machines)
+- [Disks](https://docs.virtax.dev/concepts/disks)
+- [Networks](https://docs.virtax.dev/concepts/networks)
+- [Points, hibernation and moving](https://docs.virtax.dev/concepts/points)
+- [Reaching machines from the outside](https://docs.virtax.dev/concepts/reaching-machines)
+- [Running a cluster](https://docs.virtax.dev/setup/workers)
+- [vx](https://docs.virtax.dev/reference/vx) and the [TypeScript SDK](https://docs.virtax.dev/reference/typescript-sdk)
+- [Install a cluster](https://docs.virtax.dev/setup/install)
+- [Monitoring](https://docs.virtax.dev/setup/monitoring)
+- [How it works inside](https://docs.virtax.dev/internals/cluster-state)
 
 ## License
 

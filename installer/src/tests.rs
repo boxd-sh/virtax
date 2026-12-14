@@ -1221,30 +1221,6 @@ fn telemetry_reaches_every_program_when_asked_and_none_otherwise() {
         );
     }
 }
-
-const INSTALLING: &str = include_str!("../../docs/installing.md");
-
-/// The starter file `virtax-install init` writes and the document that shows
-/// it give the move times in the same words.
-#[test]
-fn the_starter_file_and_the_document_give_the_move_times_alike() {
-    let temp = TempDir::new().expect("temp dir");
-    let path = temp.path().join("cluster.toml");
-    write_starter_config(&path, false).expect("init");
-    let starter = std::fs::read_to_string(&path).expect("the starter file");
-    let lines: Vec<&str> = starter
-        .lines()
-        .filter(|line| line.starts_with("# move_still"))
-        .collect();
-    assert_eq!(lines.len(), 2, "the starter file's move time lines");
-    for line in lines {
-        assert!(
-            INSTALLING.lines().any(|shown| shown == line),
-            "docs/installing.md does not show: {line}"
-        );
-    }
-}
-
 #[test]
 fn the_cluster_file_turns_usage_reports_off_in_every_node_as_given() {
     let file = |cluster: &str| {

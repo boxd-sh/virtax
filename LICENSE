@@ -9,7 +9,7 @@ own LICENSE file. The full text of the core license follows this summary.
    clients (control/api/, client/), the protocol and model crates with their
    .proto files (cluster/protocol/, cluster/proto/, machine/), the shared
    program helpers (program/, guest/program/), the dashboards (monitoring/)
-   and the documentation (docs/, README.md, CONTRIBUTING.md).
+   and README.md and CONTRIBUTING.md.
 
    License: LICENSES/Apache-2.0.txt
 

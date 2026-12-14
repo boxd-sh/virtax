@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The figures of a run of the test suite in worker/try/nightly, as docs/performance.md shows them, printed from
+"""The figures of a run of the test suite in worker/try/nightly, as https://docs.virtax.dev/internals/performance shows them, printed from
 its results directory.
 
     figures DIR
