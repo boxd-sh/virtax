@@ -1,5 +1,6 @@
 [package]
 name = "virtax-cluster-proto"
+license = "Apache-2.0"
 description = "The cluster's protocol types alone, for the control API, the client and every SDK: nothing of how a node keeps or agrees the state"
 version.workspace = true
 edition.workspace = true

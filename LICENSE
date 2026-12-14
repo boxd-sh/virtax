@@ -1,7 +1,51 @@
-The licence for Virtax is to be decided.
+Virtax is under three licenses. Which one applies to a file depends on the part
+of the repository it is in. REUSE.toml lists each part by path, and every
+license text is in the LICENSES folder.
 
-Until a licence is published in this file, no licence is granted to use,
-copy, modify or distribute this code.
+1. Edge: Apache-2.0 (open source)
 
-The kernel modules in guest/kernel and worker/kernel are licensed under
-the GPL, as each declares with MODULE_LICENSE("GPL").
+   What you build against: the SDKs (sdk/), the vx CLI (cli/), the API and its
+   clients (control/api/, client/), the protocol and model crates with their
+   .proto files (cluster/protocol/, cluster/proto/, machine/), the shared
+   program helpers (program/, guest/program/), the dashboards (monitoring/)
+   and the documentation (docs/, README.md, CONTRIBUTING.md).
+
+   License: LICENSES/Apache-2.0.txt
+
+2. Core: source-available, PolyForm Noncommercial 1.0.0 with the Virtax Small
+   Company Exception
+
+   Everything that is not edge or kernel: the virtual machine monitor, the
+   control plane, the cluster, storage, networking, ingress, images, the
+   console, the installer and the release tooling.
+
+   The source is public, but the core is not open source. It may be used for
+   any noncommercial purpose. The Virtax Small Company Exception adds one more
+   permitted purpose: use for the benefit of a company with fewer than 25
+   employees and independent contractors and less than 5,000,000 USD revenue
+   in the prior tax year, counting the whole group of companies it belongs to.
+   Any other use for the benefit of a company needs a commercial license:
+   <COMMERCIAL_LICENSE_URL>.
+
+   Licenses: LICENSES/PolyForm-Noncommercial-1.0.0.md
+             LICENSES/LicenseRef-Virtax-Small-Company-Exception.md
+
+   Required Notice: Copyright (c) 2026 Azin Tech Operating Company B.V.
+
+3. Kernel: GPL-2.0-only
+
+   The code that runs in the Linux kernel: the host kernel module
+   (worker/kernel/c/, worker/kernel/zig/), the guest kernel module
+   (guest/kernel/c/, guest/kernel/zig/), the eBPF programs (worker/ebpf/,
+   ingress/ebpf/) and the kernel configurations (guest/linux/config,
+   release/config-*).
+
+   The interface they share with the core (worker/kernel/c/abi.h,
+   worker/kernel/zig/abi.zig and worker/network/maps/) is under GPL-2.0-only OR
+   MIT, so that both sides may build on it.
+
+   Licenses: LICENSES/GPL-2.0-only.txt, LICENSES/MIT.txt
+
+Third-party software that Virtax releases include is listed in NOTICE.
+
+Copyright (c) 2026 Azin Tech Operating Company B.V.

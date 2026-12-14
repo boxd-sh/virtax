@@ -1,5 +1,6 @@
 [package]
 name = "virtax-guest-program"
+license = "Apache-2.0"
 description = "What the guest's init shares with virtax's other programs: logs, stopping on signals, serving and calling over a unix socket, and a call's failure details. It is one of the guest's crates (guest/crates): every line of it is built into the files a machine carries, so it holds only what init runs."
 version.workspace = true
 edition.workspace = true

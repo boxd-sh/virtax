@@ -1,0 +1,74 @@
+version = 1
+SPDX-PackageName = "Virtax"
+SPDX-PackageSupplier = "Azin Tech Operating Company B.V."
+SPDX-PackageDownloadLocation = "https://github.com/boxd-sh/virtax"
+
+# Which licence each part of the repository is under; LICENSE says the same in words.
+# When more than one entry matches a file, the last one wins, so the entries run from
+# the widest to the narrowest. A file that carries its own SPDX tags keeps them.
+
+# Core: everything not named below. PolyForm Noncommercial 1.0.0, unchanged, together
+# with the Virtax Small Company Exception, which adds a permitted purpose to it.
+[[annotations]]
+path = "**"
+SPDX-FileCopyrightText = "2026 Azin Tech Operating Company B.V."
+SPDX-License-Identifier = "PolyForm-Noncommercial-1.0.0 AND LicenseRef-Virtax-Small-Company-Exception"
+
+# Edge: what you build against. The SDKs, the vx CLI, the API and its clients, the
+# protocol and model crates with their .proto files, the shared program helpers,
+# the dashboards and the documentation.
+[[annotations]]
+path = [
+  "sdk/**",
+  "cli/**",
+  "client/**",
+  "control/api/**",
+  "cluster/protocol/**",
+  "cluster/proto/**",
+  "machine/**",
+  "program/**",
+  "guest/program/**",
+  "monitoring/**",
+  "docs/**",
+  "README.md",
+  "CONTRIBUTING.md",
+  ".github/pull_request_template.md",
+]
+SPDX-FileCopyrightText = "2026 Azin Tech Operating Company B.V."
+SPDX-License-Identifier = "Apache-2.0"
+
+# GPL: the code that runs in the Linux kernel. The host and guest kernel modules, the
+# eBPF programs, and the kernel configurations Virtax builds a kernel from.
+[[annotations]]
+path = [
+  "worker/kernel/c/**",
+  "worker/kernel/zig/**",
+  "worker/kernel/Kbuild",
+  "guest/kernel/c/**",
+  "guest/kernel/zig/**",
+  "guest/kernel/Kbuild",
+  "worker/ebpf/**",
+  "ingress/ebpf/**",
+  "guest/linux/config",
+  "release/config-*",
+]
+SPDX-FileCopyrightText = "2026 Azin Tech Operating Company B.V."
+SPDX-License-Identifier = "GPL-2.0-only"
+
+# Shared between the kernel side and the core: the module's ABI and the eBPF maps.
+# GPL-2.0-only or MIT, the way the kernel licenses its own interface headers, so that
+# both a GPL module or program and the core may build on them.
+[[annotations]]
+path = [
+  "worker/kernel/c/abi.h",
+  "worker/kernel/zig/abi.zig",
+  "worker/network/maps/**",
+]
+SPDX-FileCopyrightText = "2026 Azin Tech Operating Company B.V."
+SPDX-License-Identifier = "GPL-2.0-only OR MIT"
+
+# The code of conduct is adapted from the Contributor Covenant 2.1. Its licence is to be confirmed.
+[[annotations]]
+path = "CODE_OF_CONDUCT.md"
+SPDX-FileCopyrightText = ["Organization for Ethical Source", "2026 Azin Tech Operating Company B.V."]
+SPDX-License-Identifier = "CC-BY-4.0"

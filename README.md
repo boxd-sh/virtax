@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  Virtax is an open source, fully integrated, and performance focused virtualization platform.<br>
+  Virtax is a source-available, fully integrated, and performance focused virtualization platform.<br>
   Fast microVMs, orchestration across nodes, storage and network management, all under a unified, easy to use API.
 </p>
 
@@ -29,13 +29,13 @@ That is why we built Virtax: a general-purpose virtualization platform for micro
 
 ## What is Virtax?
 
-Virtax is an open source virtualization platform, purpose-built for running thousands of machines at the same time, all started from a template: sandboxes, AI agents, CI jobs, or whatever you build on top. A template is a snapshot of a running machine, so every new machine starts already booted and set up. Compute, storage and network are one system behind one API. Virtax runs workloads in copy-on-write virtual machines, from microVMs that start straight from an OCI image to full virtual machines with [UEFI boot](https://github.com/cloud-hypervisor/edk2). It combines the speed and efficiency of microVMs with built-in orchestration: live migration, placement and detached storage.
+Virtax is a virtualization platform, purpose-built for running thousands of machines at the same time, all started from a template: sandboxes, AI agents, CI jobs, or whatever you build on top. A template is a snapshot of a running machine, so every new machine starts already booted and set up. Compute, storage and network are one system behind one API. Virtax runs workloads in copy-on-write virtual machines, from microVMs that start straight from an OCI image to full virtual machines with [UEFI boot](https://github.com/cloud-hypervisor/edk2). It combines the speed and efficiency of microVMs with built-in orchestration: live migration, placement and detached storage.
 
 ## Overview
 
 The main components of Virtax are a virtual machine monitor (VMM), written in Rust on the Linux Kernel Virtual Machine (KVM), and the platform around it: a control plane that places machines across your servers, storage for disks and memory on shared block storage, a network, and ingress. Virtax has a [zero-compromise](#zero-compromise) design. It does not trade performance for live migration, for placement on any server, or for storage that is detached from compute. Memory and disks are copy-on-write by default (memory through a kernel module of our own), and a machine's state lives in the shared storage, so no machine is tied to the server it runs on. This is what makes a clone of a running machine usable in a fraction of a second, lets a machine hibernate and wake on another server, and lets it move while it runs. Virtax is made to be built on. Everything is one API and four things you make with it: machines, disks, networks and points (snapshots of a running machine). The product, the tenant model and the billing on top are yours.
 
-Virtax was developed by Boxd to run its own sandboxing infrastructure. Virtax is open sourced under `[licence, to be decided]`.
+Virtax was developed by Boxd to run its own sandboxing infrastructure. Its source is public; see [License](#license).
 
 ## Zero compromise
 
@@ -223,6 +223,10 @@ The pages in [docs](docs/) explain each part in more detail:
 - [Installing](docs/installing.md)
 - [Monitoring](docs/monitoring.md)
 
-## Licence
+## License
 
-`[licence, to be decided]`. The kernel modules are GPL.
+- **SDKs, CLI and APIs:** [Apache-2.0](LICENSES/Apache-2.0.txt), open source.
+- **Virtax core:** source-available under [PolyForm Noncommercial 1.0.0](LICENSES/PolyForm-Noncommercial-1.0.0.md) with the [Virtax Small Company Exception](LICENSES/LicenseRef-Virtax-Small-Company-Exception.md). Free for noncommercial use, and free for companies with fewer than 25 employees and contractors and less than $5M revenue. Everyone else needs a commercial license: <COMMERCIAL_LICENSE_URL>.
+- **Kernel modules and eBPF programs:** [GPL-2.0-only](LICENSES/GPL-2.0-only.txt).
+
+[LICENSE](LICENSE) says which part of the repository is under which license.

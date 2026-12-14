@@ -1,0 +1,36 @@
+Virtax
+Copyright (c) 2026 Azin Tech Operating Company B.V.
+
+Required Notice: Copyright (c) 2026 Azin Tech Operating Company B.V.
+
+The license of each part of this repository is set out in LICENSE.
+
+Third-party software in Virtax releases
+=======================================
+
+Linux kernel (the guest kernel, bzImage)
+  Version 6.18.66, built unmodified from
+  https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.66.tar.xz
+  with the configuration in guest/linux/config (see guest/linux/build).
+  License: GPL-2.0-only, with the Linux-syscall-note.
+
+UEFI firmware (firmware.fd, for machines that boot with UEFI)
+  CLOUDHV.fd, the Cloud Hypervisor build of EDK II, from
+  https://github.com/cloud-hypervisor/edk2/releases/tag/ch-97eeb7b09
+  Copyright (c) 2019, TianoCore and contributors. All rights reserved.
+  License: BSD-2-Clause-Patent.
+
+tar2ext4 (compiled into the worker's image tool)
+  A copy of the ext4/tar2ext4 package of github.com/microsoft/hcsshim.
+  Copyright (c) 2015 Microsoft
+  License: MIT.
+
+Inter and JetBrains Mono (fonts in the console)
+  From the npm packages @fontsource-variable/inter and
+  @fontsource-variable/jetbrains-mono.
+  License: OFL-1.1.
+
+Dependencies
+  The Rust crates, Go modules and npm packages that Virtax is built with are
+  listed in Cargo.lock, worker/images/go.sum, sdk/typescript/bun.lock and
+  console/spa/bun.lock. Each is under its own license.

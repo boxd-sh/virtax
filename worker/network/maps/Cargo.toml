@@ -1,5 +1,6 @@
 [package]
 name = "virtax-network-maps"
+license = "GPL-2.0-only OR MIT"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

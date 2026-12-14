@@ -3,6 +3,7 @@
   "version": "0.1.1",
   "description": "The TypeScript client of virtax's control API, for Node 22+ and Bun. Build it from a commit of the virtax repository with `npm pack` in sdk/typescript and install the tarball. @virtax/sdk/testing is a fake control plane that answers at the wire, for tests.",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

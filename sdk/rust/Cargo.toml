@@ -1,5 +1,6 @@
 [package]
 name = "virtax-sdk"
+license = "Apache-2.0"
 description = "The Rust SDK of virtax's control API: asynchronous, on tokio, with typed ids, builders and failures"
 version.workspace = true
 edition.workspace = true

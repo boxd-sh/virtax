@@ -1,49 +1,29 @@
 # Contributing to Virtax
 
-Thank you for your interest in Virtax. This page explains how to report a problem, propose a change and get it merged.
-
-> The rules for contributions are still being written. The sections marked *To be written* will be filled in soon.
+Thank you for your interest in Virtax. This page explains how to report a problem or ask for a change.
 
 Everyone who takes part agrees to follow our [Code of Conduct](CODE_OF_CONDUCT.md).
 
-## Ways to contribute
+## Issues, not pull requests
 
-*To be written.*
+Virtax takes issues and does not accept pull requests from outside Boxd. We read every issue: bug reports, questions and ideas for what Virtax should do next are all welcome. When an issue leads to a change, the Virtax team writes it. We close pull requests from outside without review and point to this page.
 
 ## Reporting a bug
 
-*To be written.*
+Open an issue with what you ran, what you expected and what happened instead. Say which release of Virtax you run, and include the output of the command that failed.
 
 ## Reporting a security issue
 
 Do not open a public issue for a security problem. *How to report one privately: to be written.*
 
-## Proposing a change
+## Asking for a change
 
-*To be written.*
+Open an issue that describes the problem you want solved, before any solution. A short example of what you would run helps most.
 
-## Setting up
+## Building from source
 
 To build everything from this repository on Ubuntu 24.04, run `./setup` once to install what the build needs. Then run `./check`, which builds every program and runs its tests. Workers need Linux on x86-64 with KVM; see [Installing](docs/installing.md).
 
-## Making a change
+## Licensing
 
-### Code style
-
-*To be written.* Rust formatting and lints follow `rustfmt.toml` and `clippy.toml` in the root of the repository.
-
-### Tests
-
-*To be written.* `./check` builds every program and runs all the tests.
-
-### Commit messages
-
-*To be written.*
-
-## Pull requests
-
-*To be written.*
-
-## Licensing of contributions
-
-*To be written, once the licence is chosen.* See [LICENSE](LICENSE).
+Virtax is under three licenses: Apache-2.0 for the SDKs, the CLI and the APIs; PolyForm Noncommercial 1.0.0 with the Virtax Small Company Exception for the core; GPL-2.0-only for the code that runs in the kernel. See [LICENSE](LICENSE).
