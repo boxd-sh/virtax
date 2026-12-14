@@ -939,7 +939,7 @@ fn a_run_of_applied_changes_gives_the_events_it_gave_before() {
                     name: format!("w{}", dice.roll(4)),
                     at: format!("10.0.0.{}", dice.roll(200)),
                     kind: virtax_cluster::proto::NodeKind::Worker as i32,
-                    applies: None,
+                    applies: Some(virtax_cluster::APPLIES),
                 }),
                 Kind::Capacity(virtax_cluster::proto::Capacity {
                     node: format!("w{}", dice.roll(4)),

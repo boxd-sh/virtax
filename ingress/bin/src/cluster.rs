@@ -802,7 +802,7 @@ mod tests {
             name: "worker-0".to_owned(),
             at: "10.0.0.7".to_owned(),
             kind: proto::NodeKind::Worker as i32,
-            applies: None,
+            applies: Some(virtax_cluster::APPLIES),
         }))
         .await;
         for id in ["mch_z", "mch_m", "mch_a"] {

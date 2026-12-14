@@ -302,7 +302,7 @@ async fn the_worker_makes_a_disk_from_its_image_at_the_size_the_cluster_holds_fo
             name: "worker-0".to_owned(),
             at: worker_at.to_string(),
             kind: NodeKind::Worker.into(),
-            applies: None,
+            applies: Some(virtax_cluster::APPLIES),
         }),
         Kind::DiskFromImage(DiskFromImage {
             id: "dsk_v".to_owned(),

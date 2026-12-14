@@ -299,7 +299,7 @@ impl Bench {
                     name: name.to_owned(),
                     at: worker_at(first).to_string(),
                     kind: cluster::NodeKind::Worker as i32,
-                    applies: None,
+                    applies: Some(virtax_cluster::APPLIES),
                 }))
                 .await;
         }
@@ -775,7 +775,7 @@ async fn a_public_port_of_the_state_held_gives_the_worker_its_reply_route() {
             name: "ingress-0".to_owned(),
             at: "10.9.0.9".to_owned(),
             kind: cluster::NodeKind::Ingress as i32,
-            applies: None,
+            applies: Some(virtax_cluster::APPLIES),
         }),
         Change::CreateNetwork(cluster::CreateNetwork {
             id: "n1".to_owned(),

@@ -175,7 +175,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
                         at: "127.0.0.1".to_owned(),
                     })),
                 }),
-                applies: None,
+                applies: Some(virtax_cluster::APPLIES),
             })
             .await
             .unwrap();
@@ -293,7 +293,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
                         at: "127.0.0.8".to_owned(),
                     })),
                 }),
-                applies: None,
+                applies: Some(virtax_cluster::APPLIES),
             })
             .await
             .expect_err("what a node said before it asked counts when the join does not say");
@@ -935,7 +935,7 @@ async fn a_nets_rules_counted_by_their_ports_and_its_names_are_limited_where_eve
                         at: "127.0.0.1".to_owned(),
                     })),
                 }),
-                applies: None,
+                applies: Some(virtax_cluster::APPLIES),
             })
             .await
             .unwrap();
@@ -1557,7 +1557,7 @@ async fn a_most_that_gives_one_half_lets_that_half_grow_and_keeps_the_other_at_i
                         at: "127.0.0.1".to_owned(),
                     })),
                 }),
-                applies: None,
+                applies: Some(virtax_cluster::APPLIES),
             })
             .await
             .unwrap();
@@ -1716,7 +1716,7 @@ async fn the_service_answers_for_the_members_it_holds_in_the_order_they_joined()
                             at: at.to_owned(),
                         })),
                     }),
-                    applies: None,
+                    applies: Some(virtax_cluster::APPLIES),
                 })
                 .await
                 .unwrap();
@@ -1797,7 +1797,7 @@ async fn the_disk_service_answers_from_the_disks_the_cluster_holds_in_the_order_
                         at: "127.0.0.1".to_owned(),
                     })),
                 }),
-                applies: None,
+                applies: Some(virtax_cluster::APPLIES),
             })
             .await
             .unwrap();
@@ -1901,7 +1901,7 @@ async fn machines_are_answered_through_the_services_in_the_order_they_were_made(
                         at: "127.0.0.1".to_owned(),
                     })),
                 }),
-                applies: None,
+                applies: Some(virtax_cluster::APPLIES),
             })
             .await
             .unwrap();

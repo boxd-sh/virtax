@@ -296,7 +296,7 @@ async fn files_and_the_console_reach_a_machine_through_its_worker() {
                             at: worker.to_string(),
                         })),
                     }),
-                    applies: None,
+                    applies: Some(virtax_cluster::APPLIES),
                 })
                 .await;
             if joined.is_ok() {

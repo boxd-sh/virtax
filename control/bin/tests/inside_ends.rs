@@ -224,7 +224,7 @@ async fn reached(last: u8) -> Reached {
                     at: worker.to_string(),
                 })),
             }),
-            applies: None,
+            applies: Some(virtax_cluster::APPLIES),
         })
         .await
         .is_err()

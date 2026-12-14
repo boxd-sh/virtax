@@ -308,7 +308,7 @@ async fn probe_control_under_load() {
                     at: "127.0.0.1".to_owned(),
                 })),
             }),
-            applies: None,
+            applies: Some(virtax_cluster::APPLIES),
         })
         .await
         .expect("joined");

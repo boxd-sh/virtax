@@ -127,7 +127,7 @@ async fn machine(
                     at: "127.0.0.1".to_owned(),
                 })),
             }),
-            applies: None,
+            applies: Some(virtax_cluster::APPLIES),
         })
         .await
         .expect("the machine is made");

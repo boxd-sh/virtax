@@ -743,7 +743,7 @@ impl Staged {
                 name: "worker-0".into(),
                 at: worker_at.to_string(),
                 kind: cluster::NodeKind::Worker as i32,
-                applies: None,
+                applies: Some(virtax_cluster::APPLIES),
             }))
             .await;
         staged

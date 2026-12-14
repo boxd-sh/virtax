@@ -1919,7 +1919,7 @@ async fn a_lawful_request_that_leaves_out_only_what_it_may_gets_past_what_must_b
                     at: s("10.0.0.9"),
                 })),
             }),
-            applies: None,
+            applies: Some(virtax_cluster::APPLIES),
         })
     );
     lawful!(

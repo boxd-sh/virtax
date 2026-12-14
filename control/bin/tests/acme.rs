@@ -265,7 +265,7 @@ async fn an_acme_issuer_proves_names_over_dns_and_gets_and_renews_certificates()
                     at: "127.0.0.1".to_owned(),
                 })),
             }),
-            applies: None,
+            applies: Some(virtax_cluster::APPLIES),
         })
         .await
         .unwrap();
