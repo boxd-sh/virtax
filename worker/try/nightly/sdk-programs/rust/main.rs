@@ -26,7 +26,7 @@ use virtax::{
     Api, ApiKey, Arrival, Block, Bytes, CertificateChoice, CertificateState, Client, Conflict,
     DiskState, Egress, Environment, Error, Exec, Forbidden, Invalid, Learner, Missing, Most,
     MoveStep, Net, Phase, PointState, PortProtocol, Proof, RecordKind, RemoveDisks, SecretFile,
-    SecretRef, Size, Terminal, TunnelTo, Typed, UsesService, With, Written,
+    SecretRef, Size, Terminal, TunnelTo, Typed, Unavailable, UsesService, With, Written,
 };
 
 const SSH_KEY: &str =
@@ -392,6 +392,7 @@ async fn main() {
     };
     section("connecting", connecting()).await;
     section("the cluster", cluster(&it)).await;
+    section("the license and the usage reports", license(&it)).await;
     let me = access(&it).await;
     let store = secrets(&it).await;
     let (network, boot, data) = storage(&it).await;
@@ -530,6 +531,95 @@ async fn connecting() -> Result<(), String> {
             .unwrap_or_default(),
         started,
     );
+    Ok(())
+}
+
+// The license and the usage reports, as a cluster answers them while it has no id (until clusters are given one):
+// no id and no license; a text that is not a license is not taken (not-a-license); a license boxd signed is refused
+// rules-not-agreed, as control proposes no license yet; there is none to remove; and no report is sent, for want of
+// an id, with no next report. ONCE CLUSTERS HAVE AN ID this changes, and these checks with it: license.get and
+// every answer then has the cluster's id; license.install of the license installs it and answers it valid (or
+// expiring-soon, by its dates), so license.remove must follow at once and answer none, and before install a
+// license staging was given must be kept and put back; usageReports.get then says sent true, not-turned-off, with
+// the next report of this cluster's id and format 1. The license's text reaches no output: only the answers' and
+// the failures' words are said, and neither carries it.
+async fn license(it: &Run) -> Result<(), String> {
+    let licenses = call!(it.client => license());
+    step("Licenses::get", 60, call!(licenses => get()), |seen| {
+        (!matches!(seen.licensed, virtax::Licensed::None) || seen.cluster.is_some()).then(|| {
+            format!(
+                "not none and no id: {} {:?}",
+                seen.licensed.name(),
+                seen.cluster
+            )
+        })
+    })
+    .await;
+    refused(
+        "Licenses::install (not a license)",
+        call!(licenses => install("this is not a license")),
+        |error| {
+            matches!(
+                error,
+                Error::Invalid(Invalid::NotTaken {
+                    why: virtax::Rejection::NotALicense
+                })
+            )
+        },
+    )
+    .await;
+    let file = variable("NIGHTLY_LICENSE_FILE", "");
+    let text = (!file.is_empty())
+        .then(|| std::fs::read_to_string(&file).ok())
+        .flatten()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    match text {
+        Some(text) => {
+            refused(
+                "Licenses::install (a license)",
+                call!(licenses => install(text)),
+                |error| {
+                    matches!(
+                        error,
+                        Error::Unavailable(Unavailable::RulesNotAgreed { .. })
+                    )
+                },
+            )
+            .await;
+        }
+        None => check(
+            "Licenses::install (a license)",
+            false,
+            &if file.is_empty() {
+                "no license to install: NIGHTLY_LICENSE_FILE is not set".to_owned()
+            } else {
+                format!("the license's file cannot be read: {file}")
+            },
+            Instant::now(),
+        ),
+    }
+    refused("Licenses::remove", call!(licenses => remove()), |error| {
+        matches!(error, Error::Missing(Missing::NoLicense))
+    })
+    .await;
+    step(
+        "UsageReports::get",
+        60,
+        call!(call!(it.client => usage_reports()) => get()),
+        |r| {
+            (r.sent || r.because != virtax::Because::NoClusterId || r.next.is_some()).then(|| {
+                format!(
+                    "not unsent for want of an id: sent {}, because {:?}, last {:?}, next {}",
+                    r.sent,
+                    r.because,
+                    r.last,
+                    r.next.is_some()
+                )
+            })
+        },
+    )
+    .await;
     Ok(())
 }
 
