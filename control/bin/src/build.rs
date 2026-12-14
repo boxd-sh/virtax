@@ -186,6 +186,8 @@ pub fn answer_raise_due(cluster: &Arc<Cluster>, raise: &Arc<Watch>) {
 /// The leader raises the cluster's rules, by itself, to the newest rules
 /// every control node and every member can apply, once all of them have been
 /// able to apply them without a break for the configuration's `raise_after`.
+/// A new cluster has nothing to go back to: its leader raises it at once to
+/// the newest rules its own build applies.
 pub async fn raise(api: Api, stop: CancellationToken) {
     let after = Duration::from_secs(api.cluster.common().raise_after.0);
     loop {
@@ -196,6 +198,20 @@ pub async fn raise(api: Api, stop: CancellationToken) {
         let read = Instant::now();
         let leading = api.cluster.is_leader();
         let state = api.state();
+        if leading && virtax_cluster::rules::founding(&state) {
+            let to = virtax_cluster::APPLIES.to;
+            match api
+                .propose::<Noted>(Change::RaiseRules(RaiseRules { to }))
+                .await
+            {
+                Ok(_) => tracing::info!(
+                    to,
+                    "a new cluster is raised to the rules of its first leader's build"
+                ),
+                Err(status) => tracing::warn!(%status, to, "a new cluster is not raised yet"),
+            }
+            continue;
+        }
         let controls: Vec<String> = api
             .cluster
             .controls()

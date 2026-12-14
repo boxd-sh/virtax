@@ -48,6 +48,14 @@ pub(crate) const PLACES: &str = places::PLACES;
 
 /// The keyspace of what is not a kind's row.
 pub(crate) const META: &str = "#meta";
+/// The keyspace of a snapshot of the leader's state this node's build could
+/// not follow, kept as it came until a build that can installs it: made
+/// only when one is set aside.
+pub(crate) const ASIDE: &str = "#aside";
+/// The key in [`ASIDE`] of what the snapshot says of itself.
+const ASIDE_META: &[u8] = b"meta";
+/// The key in [`ASIDE`] of the snapshot's state, encoded whole.
+const ASIDE_STATE: &[u8] = b"state";
 /// The key in [`META`] of the position the store stands for.
 const POSITION: &[u8] = b"position";
 /// The key in [`META`] of the rest, written whole.
@@ -509,7 +517,7 @@ impl Keeper {
     fn unknown(&self) -> Result<(), StoreUnreadable> {
         for name in self.database.list_keyspace_names() {
             let name: &str = &name;
-            if name == META || self.kinds.contains_key(name) {
+            if name == META || name == ASIDE || self.kinds.contains_key(name) {
                 continue;
             }
             let keyspace = self
@@ -522,6 +530,56 @@ impl Keeper {
             }
         }
         Ok(())
+    }
+
+    /// The snapshot set aside, if any: what it says of itself, and its
+    /// state encoded whole, both from one write.
+    pub(crate) fn aside(&self) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+        if !self.database.keyspace_exists(ASIDE) {
+            return Ok(None);
+        }
+        let aside = self
+            .database
+            .keyspace(ASIDE, KeyspaceCreateOptions::default)
+            .map_err(io)?;
+        let snapshot = self.database.snapshot();
+        let meta = snapshot.get(&aside, ASIDE_META).map_err(io)?;
+        let state = snapshot.get(&aside, ASIDE_STATE).map_err(io)?;
+        match (meta, state) {
+            (Some(meta), Some(state)) => Ok(Some((meta.to_vec(), state.to_vec()))),
+            (None, None) => Ok(None),
+            _ => Err(io::Error::other(
+                "the snapshot set aside is kept in part: it is not read, and a person must look at it",
+            )),
+        }
+    }
+
+    /// Sets a snapshot aside, `meta` and `state` in one write synced to disk,
+    /// in place of any set aside before.
+    pub(crate) fn set_aside(&self, meta: &[u8], state: &[u8]) -> io::Result<()> {
+        let aside = self
+            .database
+            .keyspace(ASIDE, KeyspaceCreateOptions::default)
+            .map_err(io)?;
+        let mut batch = self.database.batch().durability(Some(PersistMode::SyncAll));
+        batch.insert(&aside, ASIDE_META, meta);
+        batch.insert(&aside, ASIDE_STATE, state);
+        batch.commit().map_err(io)
+    }
+
+    /// Lets the snapshot set aside go, in one write synced to disk.
+    pub(crate) fn forget_aside(&self) -> io::Result<()> {
+        if !self.database.keyspace_exists(ASIDE) {
+            return Ok(());
+        }
+        let aside = self
+            .database
+            .keyspace(ASIDE, KeyspaceCreateOptions::default)
+            .map_err(io)?;
+        let mut batch = self.database.batch().durability(Some(PersistMode::SyncAll));
+        batch.remove(&aside, ASIDE_META);
+        batch.remove(&aside, ASIDE_STATE);
+        batch.commit().map_err(io)
     }
 
     /// The names of the keyspaces this build writes.
