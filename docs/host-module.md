@@ -7,7 +7,10 @@ written in Zig and C, and it needs Linux 6.17 or later. A worker gets it in one 
   `manifest.json`): Ubuntu's `6.17.0-42-generic` and `7.0.0-44-generic`, and `6.17.0-boxd+`, the kernel boxd's own
   workers run. On those kernels a worker gets the very file the module's tests ran against, and needs neither a
   compiler nor its kernel's headers.
-- **Built on the host.** For any other kernel of 6.17 or later, the release carries the module's source as a package,
+  A release builds a module ahead of time only with the compiler that built the kernel, and its builder, Ubuntu
+  24.04, has gcc 13 and gcc 14 but no gcc 15: a kernel built by gcc 15, such as Ubuntu 26.04's or Fedora 43's, has no
+  module built ahead of time.
+- **Built on the host.** For every other kernel of 6.17 or later, the release carries the module's source as a package,
   `virtax-host-dkms_<version>_all.deb` and `virtax-host-dkms-<version>.noarch.rpm`. DKMS builds it on the host, for
   the running kernel and again by itself for every kernel the host gets after, with the compiler that built each
   kernel and never another.
