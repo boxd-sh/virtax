@@ -186,7 +186,6 @@ def program_env(stage, at):
     return {
         "NIGHTLY_LABEL": stage.label,
         "NIGHTLY_RUN": stage.run,
-        "NIGHTLY_SHA": stage.sha or "",
         "NIGHTLY_ZONE": ZONE,
         "NIGHTLY_ISSUER": ISSUER,
         "NIGHTLY_RANGE": RANGE,

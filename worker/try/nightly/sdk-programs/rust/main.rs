@@ -6,7 +6,7 @@
 //! ```
 //!
 //! It reads `VIRTAX_API` and `VIRTAX_API_KEY` as the SDK does, and from the stage `NIGHTLY_LABEL` (key=value, on
-//! everything it makes), `NIGHTLY_RUN`, `NIGHTLY_SHA`, `NIGHTLY_ZONE`, `NIGHTLY_ISSUER`, `NIGHTLY_RANGE`,
+//! everything it makes), `NIGHTLY_RUN`, `NIGHTLY_ZONE`, `NIGHTLY_ISSUER`, `NIGHTLY_RANGE`,
 //! `NIGHTLY_IMAGE`, `NIGHTLY_URL`, `NIGHTLY_CERT` and `NIGHTLY_KEY` (as the TypeScript program reads them).
 //!
 //! It writes OUT.json: the operations it called (`called`) and its checks. Every call goes through [`call!`] or
@@ -535,15 +535,10 @@ async fn connecting() -> Result<(), String> {
 
 async fn cluster(it: &Run) -> Result<(), String> {
     let c = &it.client;
-    let sha = variable("NIGHTLY_SHA", "");
+    // The cluster's build id (cluster/build.rs: 16 hex digits of what the cluster's code is), not a commit.
     step("Client::version", 60, call!(c => version()), |v| {
-        let same = sha.is_empty()
-            || v.build.starts_with(&sha[..sha.len().min(12)])
-            || sha.starts_with(&v.build[..v.build.len().min(12)]);
-        (!v.build.is_empty() && same).then_some(()).map_or(
-            Some(format!("build {}, staging runs {sha}", v.build)),
-            |()| None,
-        )
+        let id = v.build.len() == 16 && v.build.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'));
+        (!id || v.rules == 0).then(|| format!("build {}, rules {}", v.build, v.rules))
     })
     .await;
     step("Client::pool", 60, call!(c => pool()), |p| {
@@ -738,12 +733,20 @@ async fn access(it: &Run) -> Option<With> {
         || "nightly-no-pairing".to_owned(),
         |p| p.pairing.to_string(),
     );
-    refused(
-        "Access::paired",
-        call!(access => paired(pairing)),
-        any_refusal,
-    )
-    .await;
+    // Nobody approves the pairing: it waits. Still waiting after 3 s is the answer; the wait is then let go, and
+    // the pairing lapses by itself.
+    let started = Instant::now();
+    let waited =
+        tokio::time::timeout(Duration::from_secs(3), call!(access => paired(pairing))).await;
+    check(
+        "Access::paired waits while nobody approves",
+        waited.is_err(),
+        &waited.map_or_else(
+            |_| "still waiting after 3 s".to_owned(),
+            |answer| format!("answered: {answer:?}"),
+        ),
+        started,
+    );
     // The nightly calls as an API key: it reads keys, and every change of one is refused to it (NeedsPerson). The
     // operator's own key is only ever read; a change is asked of a key that does not exist.
     let own = me.as_ref().and_then(|m| match &m.with {
@@ -1276,6 +1279,31 @@ async fn machine(
         }
         drop(keep_in);
     }
+    // The tunnel goes to what listens inside: the machine's web server, once it answers there.
+    let started = Instant::now();
+    let mut answered = String::new();
+    for _ in 0..60 {
+        if let Ok(answer) = m
+            .exec(
+                Exec::new(["sh", "-c", "wget -q -O - http://127.0.0.1:8080/"]),
+                given(""),
+            )
+            .await
+        {
+            let (output, _, end) = written(answer, 15, |_| false).await;
+            answered = format!("{end:?}");
+            if output.contains("nightly-tunnel") {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    check(
+        "the machine's port 8080 answers inside it",
+        answered == "Some(\"Code(0)\")",
+        &answered,
+        started,
+    );
     if let Some(tunnel) = step("MachineHandle::tunnel", 60, call!(m => tunnel(TunnelTo::Port { port: 8080, address: None }, tokio_stream::iter(vec![b"GET / HTTP/1.0\r\nHost: nightly\r\n\r\n".to_vec()]))), |_| None).await {
         let started = Instant::now();
         let said = bytes(tunnel, 20, |text| text.contains("nightly-tunnel")).await;
@@ -1298,16 +1326,33 @@ async fn machine(
             started,
         );
     }
-    match &guest {
-        Some(guest) => {
-            if let Some(answers) = step("MachineHandle::call", 60, call!(m => call(guest.clone(), "nightly.NoSuchMethod", tokio_stream::iter(Vec::<Vec<u8>>::new()))), |_| None).await {
-                let started = Instant::now();
-                let said = first(answers, 30, |_| true).await;
-                check("MachineHandle::call answers or refuses an unknown method", true, &format!("{said:?}"), started);
+    // A call of a guest service the machine does not have, by a method of the right form: NoSuchService, said
+    // when the call is made or as the first thing of its answer.
+    let started = Instant::now();
+    let answered = tokio::time::timeout(
+        Duration::from_secs(60),
+        call!(m => call("nightly-no-such-service", "/nightly.NoSuch/Method", tokio_stream::iter(Vec::<Vec<u8>>::new()))),
+    )
+    .await;
+    let said = match answered {
+        Err(_) => Err("did not return within 60 s".to_owned()),
+        Ok(Err(error)) => Ok(error),
+        Ok(Ok(mut answers)) => {
+            match tokio::time::timeout(Duration::from_secs(30), answers.next()).await {
+                Ok(Some(Err(error))) => Ok(error),
+                other => Err(format!(
+                    "answered: {:?}",
+                    other.map(|item| item.map(|chunk| chunk.map(|bytes| bytes.len())))
+                )),
             }
         }
-        None => refused("MachineHandle::call", call!(m => call("nightly-no-such-service", "nightly.NoSuchMethod", tokio_stream::iter(Vec::<Vec<u8>>::new()))), any_refusal).await,
-    }
+    };
+    check(
+        "MachineHandle::call of a service the machine does not have",
+        matches!(&said, Ok(Error::Missing(Missing::NoSuchService { .. }))),
+        &format!("{said:?}"),
+        started,
+    );
     let fs = call!(m => fs()).user("root");
     step(
         "Fs::mkdir",
@@ -1964,14 +2009,18 @@ async fn ingress(
             |z| (!z.tags.iter().any(|t| t == "updated")).then(|| format!("{:?}", z.tags)),
         )
         .await;
+        // A record's name is the whole name in DNS, in the zone: www.<the zone's domain>.
+        let www = format!("www.{domain}");
+        let same = |name: &str| name.trim_end_matches('.') == www;
         step(
             "ZoneHandle::set",
             60,
-            call!(handle => set("www", RecordKind::A, ["192.0.2.7"])).ttl(Duration::from_secs(60)),
+            call!(handle => set(www.clone(), RecordKind::A, ["192.0.2.7"]))
+                .ttl(Duration::from_secs(60)),
             |z| {
-                (!z.records.iter().any(|r| {
-                    r.name.starts_with("www") && r.values.iter().any(|v| v == "192.0.2.7")
-                }))
+                (!z.records
+                    .iter()
+                    .any(|r| same(&r.name) && r.values.iter().any(|v| v == "192.0.2.7")))
                 .then(|| format!("{:?}", z.records))
             },
         )
@@ -1979,11 +2028,11 @@ async fn ingress(
         step(
             "ZoneHandle::unset",
             60,
-            call!(handle => unset("www", RecordKind::A)),
+            call!(handle => unset(www.clone(), RecordKind::A)),
             |z| {
                 z.records
                     .iter()
-                    .any(|r| r.name.starts_with("www") && r.kind == RecordKind::A)
+                    .any(|r| same(&r.name) && r.kind == RecordKind::A)
                     .then(|| "still set".to_owned())
             },
         )

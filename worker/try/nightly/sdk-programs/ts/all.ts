@@ -4,7 +4,7 @@
 //   node all.ts OUT.json
 //
 // It reads VIRTAX_API and VIRTAX_API_KEY as the SDK does, NIGHTLY_LABEL (key=value, on everything it makes),
-// NIGHTLY_RUN, NIGHTLY_SHA (the build staging runs, checked against the cluster's version), NIGHTLY_ZONE,
+// NIGHTLY_RUN, NIGHTLY_ZONE,
 // NIGHTLY_ISSUER, NIGHTLY_RANGE, NIGHTLY_IMAGE, NIGHTLY_URL (a small raw image an EFI machine boots),
 // NIGHTLY_CERT and NIGHTLY_KEY (a self-signed certificate and its key for a name of no one's, as PEM files).
 //
@@ -148,7 +148,6 @@ const raw = await within("connect", 60, () => connect());
 called.add("connect");
 const c = seen(raw as Client, "");
 const nightly = { [labelKey]: labelValue };
-const sha = process.env["NIGHTLY_SHA"];
 
 let network: Awaited<ReturnType<Client["network"]["create"]>> | undefined;
 let boot: Awaited<ReturnType<Client["disk"]["create"]>> | undefined;
@@ -156,7 +155,8 @@ let data: Awaited<ReturnType<Client["disk"]["create"]>> | undefined;
 let machine: OciMachine | undefined;
 
 await section("the cluster", async () => {
-  await step("cluster.version", () => c.cluster.version(), (v) => (v.build && (!sha || v.build.startsWith(sha.slice(0, 12)) || sha.startsWith(v.build.slice(0, 12))) ? undefined : `build ${v.build}, staging runs ${sha}`));
+  // The cluster's build id (cluster/build.rs: 16 hex digits of what the cluster's code is), not a commit.
+  await step("cluster.version", () => c.cluster.version(), (v) => (/^[0-9a-f]{16}$/.test(v.build) && v.rules >= 1 ? undefined : `build ${v.build}, rules ${v.rules}`));
   await step("cluster.leader", () => c.cluster.leader(), (n) => (n.kind === "control" && n.name ? undefined : `not a control node: ${JSON.stringify(n)}`));
   await step("cluster.leadership", () => first(c.cluster.leadership(), 30), (n) => (n.name ? undefined : "no leader named"));
   await step("cluster.pool", () => c.cluster.pool(), (p) => (p.volumes.length > 0 ? undefined : "no volume"));
@@ -364,6 +364,14 @@ await section("a machine and everything inside it", async () => {
     check("machine.connect runs a shell", said.includes("nightly-42"), JSON.stringify(said.slice(-200)));
     await shell.close();
   }
+  // The tunnel goes to what listens inside: the machine's web server, once it answers there.
+  await step("the machine's port 8080 answers inside it", async () => {
+    for (let tries = 0; ; tries += 1) {
+      const r = await c.machine.exec(id, ["sh", "-c", "wget -q -O - http://127.0.0.1:8080/"]);
+      if (r.code === 0 || tries >= 60) return r;
+      await new Promise((done) => setTimeout(done, 1000));
+    }
+  }, (r) => (Buffer.from(r.output).toString().includes("nightly-tunnel") ? undefined : `code ${r.code}`), 90);
   const tunnel = await step("machine.tunnel", () => c.machine.tunnel(id, 8080), (d) => (d.output ? undefined : "no output"));
   if (tunnel) {
     await tunnel.write("GET / HTTP/1.0\r\nHost: nightly\r\n\r\n");
@@ -406,6 +414,8 @@ await section("a machine and everything inside it", async () => {
     const channel = c.machine.service(id, "nightly-no-such-service");
     check("machine.service", channel.machine === id, channel.machine);
   }
+  // A call of a guest service the machine does not have, by a method of the right form: NoSuchService.
+  await refused("a call of a guest service the machine does not have", () => c.machine.service(id, "nightly-no-such-service").unary("/nightly.NoSuch/Method", new Uint8Array()), ["no-such-service"]);
   await step("machine.setNames", () => c.machine.setNames(id, "eth0", [`nightly-sdk-${slug}`]), (m) => (JSON.stringify(m).includes(`nightly-sdk-${slug}`) ? undefined : "the name is not kept"));
   await step("machine.setEgress", () => c.machine.setEgress(id, "eth0", true), (m) => (m.id === id ? undefined : m.id));
   const spare = await c.disk.create({ ...named("spare"), size: GiB(1) }, { wait: true });
@@ -515,8 +525,11 @@ await section("ingress: ports, gateways, zones, certificates, hosts", async () =
     await step("zone.get", () => c.zone.get(zone.id), (z) => (z.id === zone.id ? undefined : z.id));
     await step("zone.list", () => c.zone.list({ labels: nightly }), (z) => (z.some((one) => one.id === zone.id) ? undefined : "not listed"));
     await step("zone.update", () => c.zone.update(zone.id, { ...named("zone"), tags: ["nightly", "updated"] }), (z) => (z.tags?.includes("updated") ? undefined : JSON.stringify(z.tags)));
-    await step("zone.set", () => c.zone.set(zone.id, { name: "www", kind: "a", values: ["192.0.2.7"] }), (z) => (z.records.some((r) => r.name.startsWith("www") && r.values.includes("192.0.2.7")) ? undefined : JSON.stringify(z.records)));
-    await step("zone.unset", () => c.zone.unset(zone.id, "www", "a"), (z) => (z.records.some((r) => r.name.startsWith("www") && r.kind === "a") ? "still set" : undefined));
+    // A record's name is the whole name in DNS, in the zone: www.<the zone's domain>.
+    const www = `www.${domain}`;
+    const same = (name: string) => name.replace(/\.$/, "") === www;
+    await step("zone.set", () => c.zone.set(zone.id, { name: www, kind: "a", values: ["192.0.2.7"] }), (z) => (z.records.some((r) => same(r.name) && r.values.includes("192.0.2.7")) ? undefined : JSON.stringify(z.records)));
+    await step("zone.unset", () => c.zone.unset(zone.id, www, "a"), (z) => (z.records.some((r) => same(r.name) && r.kind === "a") ? "still set" : undefined));
     await step("zone.remove", () => c.zone.remove(zone.id));
   }
   const hostname = `nightly-${slug}-ts.${zoneName}`;
