@@ -44,6 +44,23 @@ VIRTAX_RELEASE=$version VIRTAX_COMMIT=$commit cargo build --release \
     --package virtax-cli \
     --package virtax-install
 
+# The cluster build the programs apply the cluster's changes with, as the
+# cluster crate's build script gives it to the compiler (cluster/build_id.rs):
+# the one the release's nodes report, which manifest.json names.
+cluster=$(cargo build --release --package virtax-cluster --message-format=json | python3 -c '
+import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("reason") == "build-script-executed":
+        for key, value in message.get("env", []):
+            if key == "VIRTAX_CLUSTER_BUILD":
+                print(value)')
+if [ "$(wc -l <<<"$cluster")" != 1 ] || [ -z "$cluster" ]; then
+    echo "release: the cluster crate did not give one cluster build: '$cluster'" >&2
+    exit 1
+fi
+say "cluster build $cluster"
+
 target_dir=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 bin_dir="$target_dir/release"
 
@@ -349,7 +366,7 @@ say "packaging virtax-sdk (Rust)"
 "$here/build-rust-sdk" "$version"
 
 say "writing manifest.json and SHA256SUMS"
-python3 - "$out/manifest.json" "$version" "$commit" "$("$repo/release/cluster-build" "$repo/cluster")" \
+python3 - "$out/manifest.json" "$version" "$commit" "$cluster" \
     "$guest_library" "$guest_source" "$guest_files" "$guest_change" "$host_module_source" "$host_module_deb" "$scratch/kernel-compilers" "${kernel_releases[@]}" <<'PYTHON'
 import json, sys
 path, version, commit, cluster, library, source, files, change, module_source, module_deb, compilers, *kernels = sys.argv[1:]
