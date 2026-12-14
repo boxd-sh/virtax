@@ -100,6 +100,10 @@ prepare_tree() {
     printf '%s\n' "$stamp" >"$tree/prepared"
     printf '%s\n' "$tree/linux"
 }
+# The value of field $1 (name=value) of the release/gated-modules line on standard input.
+gated_field() {
+    awk -v name="$1=" '{ for (i = 2; i <= NF; i++) if (index($i, name) == 1) print substr($i, length(name) + 1) }'
+}
 modules_stage="$scratch/modules"
 kernel_releases=()
 while read -r package tree_release repository branch tree_commit; do
@@ -137,11 +141,15 @@ while read -r package tree_release repository branch tree_commit; do
             echo "release/gated-modules names no module for kernel $kernel_release: run the module's gate (worker/try/demo) and commit what it writes there" >&2
             exit 1
         fi
-        if ! grep -qw "source=$source_now" <<<"$gated"; then
+        if [ "$(grep -c . <<<"$gated")" -ne 1 ]; then
+            echo "release/gated-modules has more than one line for kernel $kernel_release: the gate writes one, in place of any before it" >&2
+            exit 1
+        fi
+        if [ "$(gated_field source <<<"$gated")" != "$source_now" ]; then
             echo "the host module's source for kernel $kernel_release is $source_now, and release/gated-modules was written by a gate run on another ($gated): run the module's gate again and commit what it writes" >&2
             exit 1
         fi
-        if ! grep -qw "module=$shipped_sha" <<<"$gated"; then
+        if [ "$(gated_field module <<<"$gated")" != "$shipped_sha" ]; then
             echo "virtax_host.ko for kernel $kernel_release is sha256 $shipped_sha, and the gate ran $gated from the same source: the module is not built the same here as where the gate ran, and is not shipped" >&2
             exit 1
         fi

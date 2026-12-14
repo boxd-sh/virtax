@@ -1,7 +1,10 @@
-# <kernel release> module=<sha256> source=<digest> commit=<gate's commit>[+changes] hooks=<ran> shipped=<ran> left-out=<n>
-# The gate's word for each tree kernel of release/kernels: the host module a release may ship for it, written by the
-# is the change's own base, that hooks= and shipped= are the suite's counts, and asks for the gate's output.
-# module's gate (worker/try/demo/common, module_gated) when its two runs passed, and committed with the change it gates.
-# release/build builds the module again in the pinned container and ships it only when its sha256 is module= here and
-# release/module-source gives source= here. Nothing but review keeps this file honest: a reviewer checks that commit=
+# The gate's word for each tree kernel of release/kernels: the host module a release may ship for it. One line a
+# kernel, written by the module's gate (worker/try/demo/common, module_gated) when its two runs passed, in place of
+# any line before it, and committed with the change it gates:
+# <kernel release> module=<sha256> source=<digest> commit=<gate's commit>[+changes] hooks=<ran> shipped=<ran> left-out=<n> hooks-log=<sha256> shipped-log=<sha256>
+# release/build builds the module again in the pinned container and ships it only when its sha256 is module= and
+# release/module-source gives source=, both of the kernel's one line here.
+# Nothing but review keeps this file honest. A reviewer checks that commit= is the change's own base, that the counts
+# are the suite's, and asks for the gate's two logs (kept under target/virtax-try/gate-logs/<module sha256>/), whose
+# sha256 must be hooks-log= and shipped-log=.
 6.17.0-boxd+ module=7a06b642b2ef5f5176bf5ebd6d80555a847cb37b0bd414d7172e300b6032d627 source=017664dfd876e55d552008e16dd0e65863478bc7e631cf6f809e71c1bb626681 commit=06dab42721274f622993854823d98822212839af hooks=92 shipped=84 left-out=8

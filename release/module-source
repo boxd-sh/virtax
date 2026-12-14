@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # The digest of what a tree kernel's host module is built and gated from, as it is on disk: the module's crate (its
 # Zig, its C, its build, its suite and the scripts that run the suite in a virtual machine), the container that builds
-# it (release/tree-module, release/debian) and the kernel's configuration (release/config-<kernel release>). Each file
-# git tracks or would track there, by path and content. The gate writes it into release/gated-modules and release/build
+# it (release/tree-module, release/debian), the kernel's configuration (release/config-<kernel release>) and the
+# kernel's own line of release/kernels (its tree's repository, branch and commit). Each file git tracks or would track
+# there, by path and content, and that line. The gate writes it into release/gated-modules and release/build
 # computes it again, so that a module whose source changed after its gate run is never shipped.
 #
 # usage: release/module-source KERNEL_RELEASE
@@ -19,11 +20,18 @@ if [ ! -f "$repo/$config" ]; then
     echo "$config is missing: $1 is not a tree kernel of release/kernels" >&2
     exit 1
 fi
+tree=$(awk -v kernel="$1" '$1 == "tree" && $2 == kernel' "$repo/release/kernels")
+if [ "$(grep -c . <<<"$tree")" -ne 1 ]; then
+    echo "release/kernels has not exactly one tree line for $1" >&2
+    exit 1
+fi
 cd "$repo"
-git ls-files --cached --others --exclude-standard -- worker/kernel release/tree-module release/debian "$config" |
-    LC_ALL=C sort -u |
-    while read -r file; do
-        [ -f "$file" ] || continue
-        printf '%s %s\n' "$(sha256sum <"$file" | cut -d' ' -f1)" "$file"
-    done |
-    sha256sum | cut -d' ' -f1
+{
+    printf '%s release/kernels\n' "$(printf '%s\n' "$tree" | sha256sum | cut -d' ' -f1)"
+    git ls-files --cached --others --exclude-standard -- worker/kernel release/tree-module release/debian "$config" |
+        LC_ALL=C sort -u |
+        while read -r file; do
+            [ -f "$file" ] || continue
+            printf '%s %s\n' "$(sha256sum <"$file" | cut -d' ' -f1)" "$file"
+        done
+} | sha256sum | cut -d' ' -f1

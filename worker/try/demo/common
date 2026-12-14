@@ -152,16 +152,24 @@ gate_run() {
 
 # Writes the gate's word for kernel $1 into release/gated-modules, in place of any line for that kernel: the module's
 # sha256, its source digest (release/module-source), the commit the gate ran at (+changes when what the module is
-# built from differed from it), and the two runs' counts. It is committed with the change it gates; release/build
-# ships the kernel's module only as these bytes from this source.
+# built from differed from it), the two runs' counts and the sha256 of their logs, which are kept under
+# $cache/gate-logs/<module sha256>/ for a pull request to attach. It is committed with the change it gates;
+# release/build ships the kernel's module only as these bytes from this source.
 gated_line() {
-    local file=$repository/release/gated-modules
+    local file=$repository/release/gated-modules logs=$cache/gate-logs/$2
+    mkdir -p "$logs"
+    cp "$cache/module-vm-hooks.out" "$logs/hooks.out"
+    cp "$cache/module-vm-shipped.out" "$logs/shipped.out"
     {
-        grep -v -e "^$1 " "$file" 2>/dev/null || true
-        printf '%s module=%s source=%s commit=%s hooks=%s shipped=%s left-out=%s\n' "$@"
-    } | LC_ALL=C sort >"$file.part"
+        grep -e '^#' "$file" 2>/dev/null || true
+        {
+            grep -v -e '^#' -e "^$1 " "$file" 2>/dev/null || true
+            printf '%s module=%s source=%s commit=%s hooks=%s shipped=%s left-out=%s hooks-log=%s shipped-log=%s\n' "$@" \
+                "$(sha256sum <"$logs/hooks.out" | cut -d' ' -f1)" "$(sha256sum <"$logs/shipped.out" | cut -d' ' -f1)"
+        } | LC_ALL=C sort
+    } >"$file.part"
     mv "$file.part" "$file"
-    echo "virtax-demo: release/gated-modules now names $2 for kernel $1: commit it with the change it gates"
+    echo "virtax-demo: release/gated-modules now names $2 for kernel $1, and the gate's two logs are in $logs: commit the line with the change it gates, and attach the logs to its pull request"
 }
 
 module_gated() {
