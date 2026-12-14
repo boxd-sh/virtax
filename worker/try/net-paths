@@ -24,7 +24,14 @@
 #                echo, UDP, and outside names resolved inside
 #   same-worker  np-b -> np-a, one worker, one network
 #   across       np-x -> np-a, two workers, one network
-#   networks     np-c <-> np-a, two networks: TCP, UDP and ping must NOT pass either way, nor np-a's name resolve
+#   networks     np-c <-> np-a, two networks: TCP, UDP and ping must NOT pass either way, nor np-a's name resolve:
+#                np-c asks its worker for np-a's name, a name of another network, which the worker forwards to the
+#                name servers of the cluster's configuration; it asks NET_DNS_FORWARDED_RATE (10) a second for
+#                NET_DNS_FORWARDED_SECONDS (10), never as fast as it can (a made-up name sent to an outside resolver
+#                every night), and every answer must say there is no such name, never an address (wrong 0, strictly);
+#                a question that is not answered within the probe's second is a forwarded one lost or late outside,
+#                and fails the path only above NET_DNS_FORWARDED_UNANSWERED (0.02: 2 of 100, which a public resolver
+#                meets), the count printed either way
 #   dns          np-b and np-x resolve np-a's name (rate and correctness), np-c must not; the cluster's own names
 #                (NET_DNS_NAMES) asked from this host at NET_DNS_SERVER
 # For each path where it applies: iperf3 bulk for NET_SECONDS (10) at 1, 8 and 64 connections in both directions;
@@ -66,7 +73,9 @@
 # NET_INGRESS (virtax-ingress-0), NET_INGRESS_SSH (ctl-0), NET_INGRESS_LOG (/var/tmp/virtax-ingress/node/ingress.log),
 # NET_HOST_ID, NET_HOST, NET_HOST_CERTIFICATE, NET_DNS_SERVER (109.94.97.83), NET_DNS_NAMES (ns1.staging.virtax.dev),
 # NET_DNS_RATE, else NET_DNS_OUTSIDE_RATE (250: outside names asked from inside, at most this many a second, under
-# what the workers' own firewall lets a host send to a name server; 0: unpaced), NET_SECONDS (10), NET_UDP_RATE (100M),
+# what the workers' own firewall lets a host send to a name server; 0: unpaced), NET_DNS_FORWARDED_RATE (10),
+# NET_DNS_FORWARDED_SECONDS (10) and NET_DNS_FORWARDED_UNANSWERED (0.02) for the networks path's forwarded name (above),
+# NET_SECONDS (10), NET_UDP_RATE (100M),
 # NET_BULK_REPLY (200M), NET_RETRANS (0.001), NET_FLOOR (0.1), NET_KEEP=1,
 # NET_OUTSIDE_RETRANS (judge; figure: an outside path's retransmits are said, not judged against the baseline),
 # NET_EGRESS_RETRANS (judge; figure: egress's bulk reply is judged only over NET_REPLY_RETRANS),
@@ -102,6 +111,9 @@ iperf=${NET_IPERF3:-}
 label=${NET_LABEL:-virtax.test=net-paths}
 passes=${NET_PASSES:-2}
 dns_rate=${NET_DNS_RATE:-${NET_DNS_OUTSIDE_RATE:-250}}
+dns_forwarded_rate=${NET_DNS_FORWARDED_RATE:-10}
+dns_forwarded_seconds=${NET_DNS_FORWARDED_SECONDS:-10}
+dns_forwarded_unanswered=${NET_DNS_FORWARDED_UNANSWERED:-0.02}
 big=${NET_FILE_BYTES:-268435456}
 repeats=${NET_REPEATS:-1}
 omit=${NET_OMIT:-0}
@@ -503,11 +515,16 @@ for f in said.get("reply", []):
 for f in said.get("dns", []):
     who, d = f[0], kv(f[1:])
     asked = int(d.get("answered", 0)) + int(d.get("failed", 0))
+    # A forwarded name is answered by the configuration's name servers, outside: its own tolerance for questions
+    # lost or late there (NET_DNS_FORWARDED_UNANSWERED); every name the worker answers itself keeps NET_RETRANS.
+    tolerance = float(d["forwarded"]) if "forwarded" in d else floor
     parts.append(f"dns {who} {d.get('rate', '-')}/s wrong {d.get('wrong', '-')} unanswered {d.get('failed', '-')}"
-                 + (f" (no address: {d['without_address']})" if 'without_address' in d else ""))
+                 + (f" of {asked}, at most {tolerance * 100:g}%" if "forwarded" in d else "")
+                 + (f" (no address: {d['without_address']})" if 'without_address' in d else "")
+                 + (f" (answered as: {d['answered_as']})" if 'answered_as' in d else ""))
     if d.get("wrong", "1") != "0":
         why.append(f"dns {who}: wrong answers")
-    if int(d.get("failed", 0)) > floor * max(1, asked):
+    if int(d.get("failed", 0)) > tolerance * max(1, asked):
         why.append(f"dns {who}: unanswered")
 for f in said.get("reach", []):
     parts.append("reach " + " ".join(f))
@@ -831,7 +848,7 @@ for home in "${homes[@]}"; do
         echo "reach $1->$2 ${crossed:-none}" >>"$notes"
     done
     resolver_c=$(inside "$p-c" awk '/^nameserver/ { print $2; exit }' /etc/resolv.conf)
-    echo "dns c-for-np-a $(probe_in "$p-c" dns "$resolver_c" np-a.netpaths.test none 3)" >>"$notes"
+    echo "dns c-for-np-a forwarded $dns_forwarded_unanswered $(T=$((dns_forwarded_seconds + 30))s probe_in "$p-c" dns "$resolver_c" np-a.netpaths.test nxdomain "$dns_forwarded_seconds" "$dns_forwarded_rate")" >>"$notes"
     window networks "$home" "$start"
     judge networks "$notes" isolation "$home"; tail -n 1 "$state/results"
 

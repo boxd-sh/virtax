@@ -276,8 +276,13 @@ def dns(server, name, want, seconds, rate="0"):
             failed += 1
             continue
         answered += 1
+        key = "rcode%d:%s" % (code, ",".join(str(k) for k in kinds) or "empty")
+        if want == "nxdomain":
+            if found or code != 3:
+                wrong += 1
+                why[key] = why.get(key, 0) + 1
+            continue
         if not found and want != "none":
-            key = "rcode%d:%s" % (code, ",".join(str(k) for k in kinds) or "empty")
             why[key] = why.get(key, 0) + 1
         if want == "none":
             wrong += 1 if found else 0
@@ -286,8 +291,10 @@ def dns(server, name, want, seconds, rate="0"):
         else:
             wrong += 0 if want in found else 1
     took = time.monotonic() - began
+    said = ";".join(f"{k}={v}" for k, v in sorted(why.items()))
+    label = "answered_as" if want == "nxdomain" else "without_address"
     print(f"rate {asked / took:.0f} answered {answered} wrong {wrong} failed {failed}"
-          + (" without_address " + ";".join(f"{k}={v}" for k, v in sorted(why.items())) if why else ""))
+          + (f" {label} {said}" if why else ""))
 
 
 def iperf(path):
