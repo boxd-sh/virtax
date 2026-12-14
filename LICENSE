@@ -20,10 +20,12 @@ license text is in the LICENSES folder.
    console, the installer and the release tooling.
 
    The source is public, but the core is not open source. It may be used for
-   any noncommercial purpose. The Virtax Small Company Exception adds one more
-   permitted purpose: use for the benefit of a company with fewer than 25
+   any noncommercial purpose. The Virtax Small Company Exception adds two more
+   permitted purposes: use for the benefit of a company with fewer than 25
    employees and independent contractors and less than 5,000,000 USD revenue
-   in the prior tax year, counting the whole group of companies it belongs to.
+   in the prior tax year, counting the whole group of companies it belongs to;
+   and evaluation by any company for up to 30 consecutive days, not in
+   production.
    Any other use for the benefit of a company needs a commercial license:
    <COMMERCIAL_LICENSE_URL>.
 

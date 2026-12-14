@@ -8,7 +8,13 @@ Azin Tech Operating Company B.V., the licensor, makes the software available und
 
 In addition to the permitted purposes in the PolyForm Noncommercial License 1.0.0, use of the software for the benefit of your company is use for a permitted purpose if your company has fewer than 25 total individuals working as employees and independent contractors, and less than 5,000,000 USD total revenue in the prior tax year.
 
-All the terms of the PolyForm Noncommercial License 1.0.0 apply to use under this exception, as they apply to any other permitted purpose.
+## Evaluation
+
+In addition to the permitted purposes in the PolyForm Noncommercial License 1.0.0, use of the software for the benefit of your company to evaluate whether the software suits it is use for a permitted purpose, for no more than 30 consecutive calendar days and not in production.
+
+## Terms
+
+All the terms of the PolyForm Noncommercial License 1.0.0 apply to use under the two permitted purposes of this exception, as they apply to any other permitted purpose.
 
 ## This Release
 
