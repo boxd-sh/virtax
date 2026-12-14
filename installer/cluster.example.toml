@@ -195,10 +195,11 @@ at = "192.0.2.10"
 # -----------------------------------------------------------------------------
 # Worker nodes (optional — omit to test a control-only cluster first)
 # -----------------------------------------------------------------------------
-# Ubuntu 24.04 x86_64 hosts with KVM (/dev/kvm) running exactly one of the
-# kernels the release carries a prebuilt `virtax_host.ko` for (6.17 or later;
-# `uname -r` must match, checked in preflight). Release 0.1.4: 6.17.0-42-generic,
-# 7.0.0-44-generic (Ubuntu 24.04 packages) and 6.17.0-boxd+. No Debian kernel.
+# Ubuntu 24.04 x86_64 hosts with KVM (/dev/kvm) and a kernel of 6.17 or later.
+# On a kernel the release carries a prebuilt `virtax_host.ko` for (manifest.json's
+# kernel_releases), the worker gets that one; on any other, when the release
+# carries the module's package, the module is built on the worker by DKMS, and
+# `up` adds the kernel's headers and its compiler. Checked in preflight.
 # Runs `virtax-storage.service` and `virtax-worker.service` (spawns `virtax-vmm`
 # per VM).
 [[worker]]
