@@ -723,13 +723,12 @@ impl Service for Api {
             })
         });
         let written = self.serial(&machine, typed).await?;
-        Ok(Response::new(Box::pin(
-            self.ending(
-                written
-                    .map(|piece| piece.map(|bytes| Chunk { bytes }))
-                    .merge(refusals.map(Err)),
+        Ok(Response::new(Box::pin(self.ending(
+            crate::given::answering(
+                written.map(|piece| piece.map(|bytes| Chunk { bytes })),
+                refusals,
             ),
-        )))
+        ))))
     }
 }
 

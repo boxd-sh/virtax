@@ -70,16 +70,15 @@ impl Service for Api {
         let answered = self
             .call(&start.machine, "/virtax.init.Init/Exec", said)
             .await?;
-        Ok(Response::new(Box::pin(
-            self.ending(
-                answered
-                    .map(|piece| {
-                        <Written as prost::Message>::decode(piece?.as_slice())
-                            .map_err(|error| Status::internal(error.to_string()))
-                    })
-                    .merge(refusals.map(Err)),
+        Ok(Response::new(Box::pin(self.ending(
+            crate::given::answering(
+                answered.map(|piece| {
+                    <Written as prost::Message>::decode(piece?.as_slice())
+                        .map_err(|error| Status::internal(error.to_string()))
+                }),
+                refusals,
             ),
-        )))
+        ))))
     }
 
     async fn join(
@@ -123,16 +122,15 @@ impl Service for Api {
         let answered = self
             .call(&start.machine, "/virtax.init.Init/Join", said)
             .await?;
-        Ok(Response::new(Box::pin(
-            self.ending(
-                answered
-                    .map(|piece| {
-                        <Written as prost::Message>::decode(piece?.as_slice())
-                            .map_err(|error| Status::internal(error.to_string()))
-                    })
-                    .merge(refusals.map(Err)),
+        Ok(Response::new(Box::pin(self.ending(
+            crate::given::answering(
+                answered.map(|piece| {
+                    <Written as prost::Message>::decode(piece?.as_slice())
+                        .map_err(|error| Status::internal(error.to_string()))
+                }),
+                refusals,
             ),
-        )))
+        ))))
     }
 
     async fn tunnel(
@@ -176,16 +174,15 @@ impl Service for Api {
         let answered = self
             .call(&start.machine, "/virtax.init.Init/Tunnel", said)
             .await?;
-        Ok(Response::new(Box::pin(
-            self.ending(
-                answered
-                    .map(|piece| {
-                        <Chunk as prost::Message>::decode(piece?.as_slice())
-                            .map_err(|error| Status::internal(error.to_string()))
-                    })
-                    .merge(refusals.map(Err)),
+        Ok(Response::new(Box::pin(self.ending(
+            crate::given::answering(
+                answered.map(|piece| {
+                    <Chunk as prost::Message>::decode(piece?.as_slice())
+                        .map_err(|error| Status::internal(error.to_string()))
+                }),
+                refusals,
             ),
-        )))
+        ))))
     }
 
     async fn logs(&self, request: Request<LogsRequest>) -> Result<Response<Answers<Line>>, Status> {
@@ -239,16 +236,15 @@ impl Service for Api {
         let said: Pieces =
             Box::pin(tokio_stream::iter([Ok(prost::Message::encode_to_vec(&first))]).chain(rest));
         let answered = Api::call(self, &start.machine, "/virtax.init.Init/Call", said).await?;
-        Ok(Response::new(Box::pin(
-            self.ending(
-                answered
-                    .map(|piece| {
-                        <Chunk as prost::Message>::decode(piece?.as_slice())
-                            .map_err(|error| Status::internal(error.to_string()))
-                    })
-                    .merge(refusals.map(Err)),
+        Ok(Response::new(Box::pin(self.ending(
+            crate::given::answering(
+                answered.map(|piece| {
+                    <Chunk as prost::Message>::decode(piece?.as_slice())
+                        .map_err(|error| Status::internal(error.to_string()))
+                }),
+                refusals,
             ),
-        )))
+        ))))
     }
 
     async fn environment(

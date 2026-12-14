@@ -454,6 +454,61 @@ where
 /// The refusal of a message after a stream's opening, if one came.
 pub type Refusals = tokio_stream::wrappers::ReceiverStream<Status>;
 
+/// What a call answers: `answered`, with a refusal of what the caller said
+/// put first, as soon as it comes. It ends when `answered` ends, though the
+/// caller still holds its side open; a refusal that would come after is
+/// dropped.
+pub fn answering<A>(
+    answered: impl tokio_stream::Stream<Item = Result<A, Status>> + Send + 'static,
+    refusals: Refusals,
+) -> Answering<A> {
+    Answering {
+        answered: Some(Box::pin(answered)),
+        refusals: Some(refusals),
+    }
+}
+
+type Answered<A> = std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<A, Status>> + Send>>;
+
+pub struct Answering<A> {
+    answered: Option<Answered<A>>,
+    refusals: Option<Refusals>,
+}
+
+impl<A> tokio_stream::Stream for Answering<A> {
+    type Item = Result<A, Status>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        if let Some(refusals) = self.refusals.as_mut() {
+            match std::pin::Pin::new(refusals).poll_next(context) {
+                Poll::Ready(Some(refused)) => {
+                    self.answered = None;
+                    self.refusals = None;
+                    return Poll::Ready(Some(Err(refused)));
+                }
+                Poll::Ready(None) => self.refusals = None,
+                Poll::Pending => {}
+            }
+        }
+        let Some(answered) = self.answered.as_mut() else {
+            return Poll::Ready(None);
+        };
+        match answered.as_mut().poll_next(context) {
+            Poll::Ready(Some(answer)) => Poll::Ready(Some(answer)),
+            Poll::Ready(None) => {
+                self.answered = None;
+                self.refusals = None;
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
 /// The opening of a write.
 pub fn write_start(start: Option<&fs::WriteStart>) -> Result<(), Status> {
     let start = given(start, &of("start"))?;

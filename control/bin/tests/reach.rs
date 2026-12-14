@@ -178,6 +178,7 @@ impl Reach for Fake {
             };
             let asked = init::ExecRequest::decode(first.bytes.as_slice())
                 .expect("the control node sends an exec request");
+            while let Ok(Some(_)) = said.message().await {}
             let told = format!("keep={:?} name={:?}", asked.keep, asked.name);
             let written = |written: init::written::Written| Chunk {
                 bytes: init::Written {
