@@ -79,6 +79,8 @@ struct Ran {
     calls: Vec<String>,
     /// The bytes of the module loaded after the run.
     loaded: Option<String>,
+    /// DKMS still keeps the earlier module it found in extra/, to put back.
+    original_kept: bool,
     extra: Option<String>,
     dkms_left: bool,
     said: String,
@@ -116,6 +118,9 @@ fn run(host: Host, call: &str) -> Ran {
     write("programs/virtax-worker.service", "old");
     if let Some(bytes) = host.extra {
         write("extra.ko", bytes);
+        // DKMS, installing its own, keeps the file it found as the original.
+        std::fs::create_dir_all(path("original_module/x86_64")).expect("DKMS's original");
+        write("original_module/x86_64/virtax_host.ko", bytes);
     }
     let dkms_file = path("updates/dkms/virtax_host.ko");
     let mut status = String::new();
@@ -255,6 +260,10 @@ fn run(host: Host, call: &str) -> Ran {
                 &format!("{d}/extra.ko"),
             )
             .replace(
+                "/var/lib/dkms/virtax-host/original_module/$1",
+                &format!("{d}/original_module"),
+            )
+            .replace(
                 "/lib/modules/$running/build/include/config/auto.conf",
                 &format!("{d}/auto.conf"),
             )
@@ -329,6 +338,7 @@ fn run(host: Host, call: &str) -> Ran {
             .map(|said| said.trim().trim_start_matches("SV-").to_owned()),
         extra: read(path("extra.ko")),
         dkms_left: Path::new(&dkms_file).exists(),
+        original_kept: path("original_module").exists(),
         said: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
 }
@@ -577,6 +587,10 @@ fn dkms_s_module_takes_the_place_of_a_module_built_ahead_of_time() {
     });
     assert!(ran.ok, "{}", ran.said);
     assert!(ran.extra.is_none(), "extra/'s module is gone");
+    assert!(
+        !ran.original_kept,
+        "DKMS keeps no copy of it to put back when its own is uninstalled"
+    );
     assert_eq!(ran.loaded.as_deref(), Some("rebuilt"));
 }
 

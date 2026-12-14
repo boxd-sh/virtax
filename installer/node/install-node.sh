@@ -928,7 +928,12 @@ drop_dkms_modules() {
 # The other way round: where DKMS's module from the release's package is installed for kernel $1, a module built ahead
 # of time that an earlier release put in extra/ leaves it. The module loaded stays loaded.
 drop_prebuilt_module() {
-    local dest="/lib/modules/$1/extra/virtax_host.ko"
+    local dest="/lib/modules/$1/extra/virtax_host.ko" kept="/var/lib/dkms/virtax-host/original_module/$1"
+    # DKMS keeps the file it found there when it installed its own, as the "original" module it puts back when its
+    # own is uninstalled: that copy goes too, so that the earlier release's module never comes back.
+    if [ -d "$kept" ]; then
+        rm -rf "$kept"
+    fi
     [ -f "$dest" ] || return 0
     say "removing $dest: the host module for kernel $1 is DKMS's, from release $version's package"
     rm -f "$dest"
