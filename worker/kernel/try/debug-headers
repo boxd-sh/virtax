@@ -19,8 +19,11 @@ if [ "$(git -C "$out/linux" rev-parse HEAD)" != "$commit" ]; then
 fi
 scp -q "$host:/boot/config-$release" "$out/config"
 
-docker run --rm -v "$out:/work" -w /work/linux debian:12 bash -c "
+# shellcheck source=../../../release/debian
+. "$(dirname "$0")/../../../release/debian"
+docker run --rm -v "$out:/work" -w /work/linux "$debian_image" bash -c "
     set -euo pipefail
+    $debian_sources
     apt-get update -qq
     apt-get install -y -qq --no-install-recommends build-essential bc bison flex libelf-dev libssl-dev cpio git kmod openssl python3 rsync zstd dwarves gawk >/dev/null
     git config --global --add safe.directory /work/linux 2>/dev/null || true
