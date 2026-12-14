@@ -540,3 +540,123 @@ async fn a_replay_of_a_copy_with_a_snapshot_set_aside_says_it_starts_from_that_s
         "every kind stands in the order of its keys"
     );
 }
+
+/// What `start_applying` says of `keep` when it does not start, and the
+/// files of `keep` before and after: a keep a node refuses is left as it
+/// was, its log not even made.
+async fn refused_and_left(keep: &std::path::Path) -> String {
+    let before = files(keep);
+    let name = crate::node::NodeName::from(String::from("w1"));
+    let network = super::super::Network::new(crate::proof::NodeProof::new(None));
+    let refused = match super::super::start_applying(&name, keep, network, FIRST).await {
+        Err(super::super::Unstarted::State(why)) => why.to_string(),
+        Err(other) => panic!("refused for another reason: {other:?}"),
+        Ok(_) => panic!("a node started on a keep it cannot read"),
+    };
+    assert_eq!(files(keep), before, "the keep is left as it was");
+    assert!(!keep.join("log").exists(), "no log is made");
+    refused
+}
+
+fn files(keep: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
+    let mut found = Vec::new();
+    let mut under = vec![keep.to_path_buf()];
+    while let Some(directory) = under.pop() {
+        for entry in std::fs::read_dir(&directory).expect("read") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                under.push(path);
+            } else {
+                let size = std::fs::metadata(&path).expect("its size").len();
+                found.push((path, size));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[tokio::test]
+async fn a_keep_of_state_sqlite_alone_is_refused_in_words_and_left_as_it_was() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let keep = directory.path().join("w1");
+    std::fs::create_dir_all(&keep).expect("its keep");
+    std::fs::write(keep.join("state.sqlite"), b"a whole copy").expect("written");
+    let refused = refused_and_left(&keep).await;
+    assert!(refused.contains("rules older than 5"), "{refused}");
+    assert!(refused.contains("lost its state.rows"), "{refused}");
+    assert!(refused.contains("does not start"), "{refused}");
+}
+
+#[tokio::test]
+async fn a_store_of_rows_with_no_position_is_refused_in_words_and_left_as_it_was() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let keep = directory.path().join("w1");
+    let place = store_place(&keep.join("state.sqlite"));
+    drop(Keeper::open(&place).expect("made"));
+    {
+        let database = fjall::Database::builder(&place).open().expect("opens");
+        database
+            .keyspace("accounts", fjall::KeyspaceCreateOptions::default)
+            .expect("a keyspace")
+            .insert(b"k", b"v")
+            .expect("written");
+        database
+            .persist(fjall::PersistMode::SyncAll)
+            .expect("persisted");
+    }
+    let refused = refused_and_left(&keep).await;
+    assert!(refused.contains("cannot be read"), "{refused}");
+    assert!(refused.contains("does not start"), "{refused}");
+}
+
+/// A whole state written out with two accounts of one issuer at rules 6:
+/// only bytes can say that, as no table holds it.
+fn twice() -> Vec<u8> {
+    let mut whole = State::from(proto::State {
+        rules: 6,
+        ..Default::default()
+    })
+    .encode();
+    for credential in [1u8, 2] {
+        prost::encoding::message::encode(
+            24,
+            &proto::AcmeAccount {
+                issuer: String::from("le"),
+                directory: String::from("https://x.example/d"),
+                credentials: vec![credential],
+            },
+            &mut whole,
+        );
+    }
+    whole
+}
+
+#[tokio::test]
+async fn a_snapshot_set_aside_with_two_rows_of_one_key_is_not_opened_and_says_why() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let at = directory.path().join("state.sqlite");
+    {
+        let mut log = Log::open(&directory.path().join("log")).expect("the log opens");
+        drop(
+            Machine::open_raised_applying(&at, &mut log, FIRST)
+                .await
+                .expect("made"),
+        );
+    }
+    let meta = SnapshotMetaOf::<Types> {
+        last_log_id: Some(id(10)),
+        last_membership: StoredMembershipOf::<Types>::default(),
+    };
+    Keeper::open(&store_place(&at))
+        .expect("opens")
+        .set_aside(&serde_json::to_vec(&meta).expect("written"), &twice())
+        .expect("set aside");
+    let mut log = Log::open(&directory.path().join("log")).expect("the log opens");
+    let Err(refused) = Machine::open_applying(&at, &mut log, FIRST).await else {
+        panic!("opened");
+    };
+    let refused = refused.to_string();
+    assert!(refused.contains("two rows of key"), "{refused}");
+    assert!(refused.contains("a person must look at it"), "{refused}");
+}

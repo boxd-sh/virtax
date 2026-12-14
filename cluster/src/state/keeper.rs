@@ -476,6 +476,13 @@ impl Keeper {
         Self::open(place)
     }
 
+    /// Whether a store is being put in place of the one at `place`: a
+    /// replacement stopped part way left its new or its old store beside it,
+    /// which [`Keeper::recovered`] finishes.
+    pub(crate) fn replacing(place: &Path) -> io::Result<bool> {
+        Ok(beside(place, ".next").try_exists()? || beside(place, ".old").try_exists()?)
+    }
+
     /// Puts back a store a replacement moved aside and was stopped before
     /// it put the new one at its place, and removes a replacement filled
     /// part way: what a stop in [`Keeper::replaced`] leaves.

@@ -124,19 +124,39 @@ pub async fn start(
 }
 
 /// Why a node of a build that applies `applies` does not start on `keep`:
-/// it holds only the state a build before rules 5 kept whole in
-/// `state.sqlite`, and no store of rows. Nothing is opened, written or
-/// removed to find it out.
+/// it holds `state.sqlite`, the whole copy a build before rules 5 kept the
+/// state in, and no store of rows. Nothing is opened, written or removed
+/// to find it out.
 fn older_keep(keep: &Path, applies: crate::proto::Applies) -> std::io::Result<Option<String>> {
     let whole = keep.join("state.sqlite");
     if !whole.try_exists()? || made::finished(&machine::store_place(&whole))? {
         return Ok(None);
     }
     Ok(Some(format!(
-        "the state kept at {} is from rules older than {}, the oldest this node's build knows: it was kept whole by a build before rules 5. The cluster first runs a build that knows both those rules and newer ones, and raises its rules; until then this node changes nothing in its keep and does not start",
+        "the state kept at {} is in state.sqlite alone, with no store of rows beside it: either a build before rules 5 kept it, and it is from rules older than {}, the oldest this node's build knows, or a node of rules 5 lost its state.rows, and its state.sqlite is the copy written at the raise. In the first case the cluster first runs a build that knows both those rules and newer ones, and raises its rules; in the second the node is given its state again (its keep emptied, it joins anew). Until then this node changes nothing in its keep and does not start",
         keep.display(),
         applies.from
     )))
+}
+
+/// Why a node does not start on the store of rows in `keep`: a store made
+/// whole that cannot be read, such as one holding rows and no position. It
+/// is read before the log is opened or anything is made, so that a keep a
+/// node refuses is left as it was; a store being put in place of another (a
+/// snapshot installed when the node stopped) is left to the open, which
+/// finishes that first.
+fn unreadable_keep(keep: &Path) -> std::io::Result<Option<String>> {
+    let place = machine::store_place(&keep.join("state.sqlite"));
+    if !made::finished(&place)? || crate::state::Keeper::replacing(&place)? {
+        return Ok(None);
+    }
+    let keeper = crate::state::Keeper::open(&place)?;
+    Ok(keeper.read().err().map(|unreadable| {
+        format!(
+            "the state kept at {} cannot be read: {unreadable}; this node changes nothing in its keep and does not start, and a person must look at it",
+            place.display()
+        )
+    }))
 }
 
 /// What [`replay`] came to.
@@ -260,6 +280,9 @@ async fn started(
     applies: crate::proto::Applies,
 ) -> Result<(Raft, Arc<Shared>), Unstarted> {
     if let Some(why) = older_keep(keep, applies).map_err(Unstarted::State)? {
+        return Err(Unstarted::State(std::io::Error::other(why)));
+    }
+    if let Some(why) = unreadable_keep(keep).map_err(Unstarted::State)? {
         return Err(Unstarted::State(std::io::Error::other(why)));
     }
     std::fs::create_dir_all(keep).map_err(Unstarted::Log)?;

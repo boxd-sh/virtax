@@ -208,6 +208,9 @@ pub async fn raise(api: Api, stop: CancellationToken) {
                     to,
                     "a new cluster is raised to the rules of its first leader's build"
                 ),
+                Err(_) if !virtax_cluster::rules::founding(&api.state()) => {
+                    tracing::debug!(to, "a new cluster was raised by another change first");
+                }
                 Err(status) => tracing::warn!(%status, to, "a new cluster is not raised yet"),
             }
             continue;
