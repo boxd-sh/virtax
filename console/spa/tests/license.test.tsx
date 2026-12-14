@@ -251,3 +251,32 @@ describe("the License screen", () => {
     await done();
   });
 });
+
+describe("the fake cluster's report", () => {
+  test("orders its nodes as the spec does: by kind, then processors, then memory", async () => {
+    const { fakeApi } = await import("../src/api/fake");
+    const answer = await fakeApi(() => "rows").usageReports.get({});
+    if (!("next" in answer) || answer.next === undefined) throw new Error("the fake cluster has a next report");
+    const kinds = ["control", "worker", "ingress"];
+    const key = (node: { kind: string; cpus?: number; memory?: number }) => [kinds.indexOf(node.kind), node.cpus ?? -1, node.memory ?? -1];
+    const keys = answer.next.nodes.map(key);
+    expect(answer.next.nodes.length).toBeGreaterThan(2);
+    for (let at = 1; at < keys.length; at++) {
+      const [before, after] = [keys[at - 1]!, keys[at]!];
+      const order = before[0]! - after[0]! || before[1]! - after[1]! || before[2]! - after[2]!;
+      expect(order).toBeLessThanOrEqual(0);
+    }
+  });
+
+  test("the screen shows the nodes in the order the report gives them", async () => {
+    const { fakeApi } = await import("../src/api/fake");
+    const reporting = await fakeApi(() => "rows").usageReports.get({});
+    if (!("next" in reporting) || reporting.next === undefined) throw new Error("the fake cluster has a next report");
+    answering({ license: { state: "none" }, reporting });
+    const { page, done } = await shown();
+    const row = [...page.querySelectorAll("div")].find((each) => each.firstElementChild?.textContent === "control" && each.parentElement?.children.length === reporting.next!.nodes.length);
+    const shownKinds = [...(row?.parentElement?.children ?? [])].map((each) => each.firstElementChild?.textContent);
+    expect(shownKinds).toEqual(reporting.next.nodes.map((node) => node.kind));
+    await done();
+  });
+});

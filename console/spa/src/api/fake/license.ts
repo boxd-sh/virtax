@@ -24,6 +24,13 @@ function made(world: World): License {
   return license;
 }
 
+const kindOrder: Record<NodeSize["kind"], number> = { control: 0, worker: 1, ingress: 2 };
+
+function byKindThenSize(one: NodeSize, other: NodeSize): number {
+  const said = (value: number | undefined) => (value === undefined ? -1 : value);
+  return kindOrder[one.kind] - kindOrder[other.kind] || said(one.cpus) - said(other.cpus) || said(one.memory) - said(other.memory);
+}
+
 function report(world: World): UsageReport {
   const license = world.license;
   const workers = world.members.flatMap((member) => (member.kind === "worker" ? [member] : []));
@@ -36,7 +43,7 @@ function report(world: World): UsageReport {
       if (member.memoryTotal !== undefined) node.memory = member.memoryTotal;
       return node;
     }),
-  ];
+  ].sort(byKindThenSize);
   return {
     format: 1,
     cluster: world.cluster ?? "",
