@@ -171,7 +171,7 @@ module_gated() {
     # the same source with the test hooks, then the suite on these very bytes
     # (the tests that need the hooks skipped by name); both of one source,
     # and each having run the tests it must, counted.
-    local passed hooks_sha hooked hooks_ran hooks_out shipped_ran shipped_out
+    local passed hooks_sha package_source hooked hooks_ran hooks_out shipped_ran shipped_out
     passed="$cache/module-passed-$shipped_sha"
     if [ ! -e "$passed" ]; then
         hooked=$(grep -cv -e '^$' -e '^#' "$repository/worker/kernel/tests/memory/hooked" || true)
@@ -182,6 +182,8 @@ module_gated() {
         gate_run "$cache/module-vm-hooks.out"
         hooks_sha=$(sed -n 's/^virtax-try: the module, built with its test hooks, is sha256 \([0-9a-f]*\).*/\1/p' "$cache/module-vm-hooks.out" | head -n 1)
         test -n "$hooks_sha" || { echo "the gate's run with the test hooks did not say its module" >&2; exit 1; }
+        package_source=$(sed -n 's/^virtax-try: the module.s source is sha256 \([0-9a-f]*\).*/\1/p' "$cache/module-vm-hooks.out" | head -n 1)
+        test -n "$package_source" || { echo "the gate's run with the test hooks did not say its module's source" >&2; exit 1; }
         read -r hooks_ran hooks_out < <(gate_counts "$cache/module-vm-hooks.out") || true
         if [ -z "${hooks_ran:-}" ] || [ "$hooks_out" -ne 0 ] || [ "$hooks_ran" -le "$hooked" ]; then
             # In the virtual machine the suite runs its tests that need root and
@@ -202,10 +204,10 @@ module_gated() {
         [ "$source_after" = "$source_before" ] || { echo "what the module is built from changed while the gate ran: its two runs may be of two sources" >&2; exit 1; }
         read_module_parts
         changed=$(git -C "$repository" status --porcelain -- "${module_parts[@]}")
-        printf 'shipped=%s\nhooks=%s\ncommit=%s%s\nsource=%s\nwith the hooks: %s tests ran, none left out\nas shipped: %s tests ran, %s that need the hooks left out\n' \
+        printf 'shipped=%s\nhooks=%s\ncommit=%s%s\nsource=%s\npackage_source=%s\nwith the hooks: %s tests ran, none left out\nas shipped: %s tests ran, %s that need the hooks left out\n' \
             "$shipped_sha" "$hooks_sha" "$(git -C "$repository" rev-parse HEAD)" \
             "$([ -z "$changed" ] || echo ' with changes to what the module is built from')" \
-            "$source_before" "$hooks_ran" "$shipped_ran" "$shipped_out" >"$passed.part"
+            "$source_before" "$package_source" "$hooks_ran" "$shipped_ran" "$shipped_out" >"$passed.part"
         mv "$passed.part" "$passed"
         echo "virtax-demo: this build of the host module passed in a virtual machine first, with its test hooks built in ($hooks_ran tests) and as shipped ($shipped_ran tests)"
     fi

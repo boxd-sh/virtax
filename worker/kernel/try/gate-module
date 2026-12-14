@@ -56,6 +56,9 @@ choose_module() {
         [ -f "$module" ] || { echo "no module was built ($module)" >&2; exit 1; }
         has_test_hooks "$module" || { echo "$module, built for the suite, has no test hooks" >&2; exit 1; }
         echo "virtax-try: the module, built with its test hooks, is sha256 $(sha256sum "$module" | cut -d' ' -f1); every test runs"
+        # The source it is built from, as a package carries it and the release names it (worker/kernel/dkms/source):
+        # the hooks are a word on make's command line, no file of it.
+        echo "virtax-try: the module's source is sha256 $("$repository/worker/kernel/dkms/source" "$(dirname "$module")" | sha256sum | cut -d' ' -f1)"
     else
         mode=shipped
         module=$VIRTAX_TRY_MODULE
