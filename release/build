@@ -266,9 +266,7 @@ tar -C "$server_stage" -czf "$out/virtax-server-linux-x86_64.tar.gz" .
 say "building guest kernel and assets"
 guest_linux_dir=${VIRTAX_GUEST_LINUX:-$target_dir/guestlinux}
 guest_linux_version=$(sed -n 's/^version=//p' "$repo/guest/linux/build")
-if [ ! -f "$guest_linux_dir/bzImage" ] || [ ! -d "$guest_linux_dir/linux-$guest_linux_version" ]; then
-    "$repo/guest/linux/build" "$guest_linux_dir"
-fi
+"$repo/guest/linux/build" "$guest_linux_dir"
 
 guest_stage="$scratch/guest"
 mkdir -p "$guest_stage"

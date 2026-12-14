@@ -387,7 +387,7 @@ PYTHON
     ! grep -q ':for tests:' <<<"$parameters" || fail "virtax_host.ko has the module's test hooks"
     local version
     version=$(sed -n 's/^version=//p' "$src/guest/linux/build")
-    [ -f "$guestlinux/bzImage" ] && [ -d "$guestlinux/linux-$version" ] || "$src/guest/linux/build" "$guestlinux"
+    "$src/guest/linux/build" "$guestlinux"
     install -m 0644 "$guestlinux/bzImage" "$out.part/guest-bzImage"
     local library
     library=$("$src/guest/init/try/assets" "$out.part/assets" "$guestlinux/linux-$version" | tail -n 1)

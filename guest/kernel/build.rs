@@ -14,6 +14,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         copy(Path::new(source), &out.join(source))?;
     }
     let headers = headers()?;
+    for built in [".config", "Module.symvers"] {
+        println!("cargo::rerun-if-changed={}", headers.join(built).display());
+    }
     let clang = clang_version()?;
     let status = Command::new("make")
         .arg("-C")

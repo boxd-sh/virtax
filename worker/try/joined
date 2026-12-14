@@ -28,7 +28,7 @@ guest() {
         return 0
     fi
     version=$(sed -n 's/^version=//p' "$repository/guest/linux/build")
-    [ -f "$work/bzImage" ] && [ -d "$work/linux-$version" ] || "$repository/guest/linux/build" "$work" >&2
+    "$repository/guest/linux/build" "$work" >&2
     cp "$work/bzImage" "$cache/guest-bzImage"
     rm -rf "$assets"
     library=$("$repository/guest/init/try/assets" "$assets" "$work/linux-$version" | tail -n 1)

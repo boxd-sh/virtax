@@ -8,7 +8,7 @@ kernel=${2:-$repository/target/linux/bzImage}
 cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
 work=${VIRTAX_TRY_WORK:-/var/tmp/virtax/linux}
 
-test -f "$kernel" || "$repository/guest/linux/build"
+[ -n "${2:-}" ] || "$repository/guest/linux/build"
 "$repository/worker/vmm/try/guest" "$cache" >/dev/null
 cd "$repository"
 cargo build --release --package virtax-vmm

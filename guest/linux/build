@@ -18,6 +18,24 @@ say() {
     printf 'linux: %s\n' "$*"
 }
 
+# What a bzImage is built from, kept beside it: the kernel's version, this
+# script and the configuration's fragment. A bzImage is current only when its
+# record says the same and its tree, which modules build against, is there;
+# one with no record (every cache made before it) is built again.
+record=$work/bzImage.from
+from=$(printf 'version %s\nbuild %s\nconfig %s\n' "$version" \
+    "$(sha256sum <"$here/build" | cut -d' ' -f1)" "$(sha256sum <"$fragment" | cut -d' ' -f1)")
+if [ -f "$work/bzImage" ] && [ -f "$source/Makefile" ] && [ "$(cat "$record" 2>/dev/null)" = "$from" ]; then
+    say "bzImage is current for this configuration"
+    exit 0
+fi
+if [ -f "$record" ]; then
+    say "the configuration changed: building"
+else
+    say "no bzImage recorded for this configuration: building"
+fi
+rm -f "$record"
+
 if ! { [ -f "$archive" ] && echo "$sha256  $archive" | sha256sum --check --quiet; }; then
     say "downloading $url"
     curl -fsSL --retry 3 -o "$archive.part" "$url"
@@ -61,4 +79,6 @@ fi
 say "building bzImage and Module.symvers with $(nproc) jobs"
 make -s -j"$(nproc)" all
 cp arch/x86/boot/bzImage "$work/bzImage"
+printf '%s\n' "$from" >"$record.part"
+mv "$record.part" "$record"
 say "built $(cat include/config/kernel.release) at $work/bzImage; modules build against $source"
