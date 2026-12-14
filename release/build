@@ -97,15 +97,61 @@ prepare_tree() {
     printf '%s\n' "$stamp" >"$tree/prepared"
     printf '%s\n' "$tree/linux"
 }
+# The headers of an Ubuntu kernel of another release than the builder's: its two headers packages, fetched by exact
+# URL into the target directory's cache, checked by their sha256 every time, and unpacked into the scratch directory.
+# Nothing is installed on the builder; the headers' own programs (fixdep, modpost, objtool) run here as they are.
+unpack_headers() {
+    local kernel_release=$1 cache="$target_dir/release-cache/headers" unpacked="$scratch/headers/$kernel_release"
+    shift
+    mkdir -p "$cache" "$unpacked"
+    while [ $# -ge 2 ]; do
+        local url=$1 sha256=$2 file
+        shift 2
+        file="$cache/$(basename "$url")"
+        if ! { [ -f "$file" ] && echo "$sha256  $file" | sha256sum --check --quiet; }; then
+            say "fetching $(basename "$url")" >&2
+            curl -fsSL --retry 3 -o "$file.part" "$url"
+            echo "$sha256  $file.part" | sha256sum --check --quiet ||
+                { echo "release/kernels: $url is not the file whose sha256 the entry names" >&2; exit 1; }
+            mv "$file.part" "$file"
+        fi
+        dpkg-deb -x "$file" "$unpacked"
+    done
+    if [ ! -f "$unpacked/usr/src/linux-headers-$kernel_release/include/config/kernel.release" ] ||
+        [ "$(cat "$unpacked/usr/src/linux-headers-$kernel_release/include/config/kernel.release")" != "$kernel_release" ]; then
+        echo "release/kernels: the packages of the archive entry for $kernel_release do not hold its headers" >&2
+        exit 1
+    fi
+    printf '%s\n' "$unpacked/usr/src/linux-headers-$kernel_release"
+}
 modules_stage="$scratch/modules"
 kernel_releases=()
-while read -r package tree_release repository branch tree_commit; do
-    case "$package" in '' | '#'*) continue ;; esac
-    if [ "$package" = tree ]; then
-        kernel_release=$tree_release
+while read -r kind first second third fourth fifth; do
+    case "$kind" in '' | '#'*) continue ;; esac
+    tree_commit=""
+    archived=()
+    case "$kind" in
+    tree)
+        kernel_release=$first repository=$second branch=$third tree_commit=$fourth
         package="the tree $repository at $tree_commit"
-    else
+        ;;
+    archive)
+        kernel_release=$first
+        archived=("$second" "$third" "$fourth" "$fifth")
+        package="Ubuntu's headers of $kernel_release from $(dirname "$second")"
+        ;;
+    linux-headers-*)
+        package=$kind
         kernel_release=${package#linux-headers-}
+        ;;
+    *)
+        echo "release/kernels: an entry starts with linux-headers-<kernel release>, archive or tree, not $kind" >&2
+        exit 1
+        ;;
+    esac
+    if printf '%s\n' "${kernel_releases[@]}" | grep -qxF "$kernel_release"; then
+        echo "release/kernels names kernel $kernel_release twice: a release carries one module for each kernel release" >&2
+        exit 1
     fi
     if [ "$(printf '%s\n' 6.17 "${kernel_release%%-*}" | sort -V | head -n 1)" != 6.17 ]; then
         echo "$package is for kernel $kernel_release: this kernel cannot install a page in a fault with vmf_insert_page_mkwrite; the host module needs 6.17 or later" >&2
@@ -113,6 +159,8 @@ while read -r package tree_release repository branch tree_commit; do
     fi
     if [ -n "$tree_commit" ]; then
         headers=$(prepare_tree "$kernel_release" "$repository" "$branch" "$tree_commit")
+    elif [ "${#archived[@]}" -gt 0 ]; then
+        headers=$(unpack_headers "$kernel_release" "${archived[@]}")
     else
         headers="/usr/src/$package"
         if [ ! -d "$headers" ]; then

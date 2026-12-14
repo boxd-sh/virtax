@@ -1,12 +1,19 @@
 # The kernels the host module is built for, one per line; each release carries modules/<kernel release>/virtax_host.ko
-# for every entry. Only kernels of 6.17 or newer: below that the module refuses to load (worker/kernel/c/main.c), so
-# release/build refuses the entry.
+# for every entry, and one module for each kernel release. Only kernels of 6.17 or newer: below that the module
+# refuses to load (worker/kernel/c/main.c), so release/build refuses the entry.
 #
-# An Ubuntu kernel is its headers package:
+# An Ubuntu kernel whose headers package is the builder's own (Ubuntu 24.04's) is that package:
 #   linux-headers-<kernel release>
+# An Ubuntu kernel of another release is its two headers packages, fetched by exact URL and checked by their sha256,
+# unpacked for the build and never installed on the builder:
+#   archive <kernel release> <url of linux-headers-<version>> <sha256> <url of linux-headers-<kernel release>> <sha256>
 # A kernel built from a tree, such as the one boxd's own workers run, is the tree at one commit and the release it
 # builds, with its configuration in release/config-<kernel release> (as the workers' /boot/config-<kernel release>):
 #   tree <kernel release> <repository> <branch> <commit>
+#
+# 7.0.0-44-generic is Ubuntu 26.04's own kernel of that name (7.0.0-44.44, built by gcc 15), not Ubuntu 24.04's HWE
+# kernel of the same name (built by gcc 13): the two kernels' symbol versions differ, and each refuses the other's
+# module. A host that runs 24.04's 7.0.0-44-generic is not served by this release.
 linux-headers-6.17.0-42-generic
-linux-headers-7.0.0-44-generic
+archive 7.0.0-44-generic https://snapshot.ubuntu.com/ubuntu/20261214T000000Z/pool/main/l/linux/linux-headers-7.0.0-44_7.0.0-44.44_all.deb d5acaf7d2ef996f1b35e762085207eac266ca4fca82f76dd876082353f06f6b2 https://snapshot.ubuntu.com/ubuntu/20261214T000000Z/pool/main/l/linux/linux-headers-7.0.0-44-generic_7.0.0-44.44_amd64.deb bff6f14763c5e80d426fe226c3a7aafc94a0e3ef753c5f6a5ab6e37d6a5dc07b
 tree 6.17.0-boxd+ https://github.com/azin-tech/host-linux.git feat/sys-import-cow-v1 90bffd1a6b142524d92fa2f00eabd8658e2394b7

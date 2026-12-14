@@ -59,6 +59,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "CONFIG_UBSAN_BOUNDS_STRICT=",
             "CONFIG_FTRACE_MCOUNT_USE_CC=",
             "CONFIG_CC_IMPLICIT_FALLTHROUGH=-Wimplicit-fallthrough",
+            // Kconfig asked gcc whether it takes -fmin-function-alignment
+            // (gcc 14 and later do); clang does not, and the kernel's
+            // Makefile gives it -falign-functions of the same
+            // CONFIG_FUNCTION_ALIGNMENT instead, as for a kernel built by
+            // clang.
+            "CONFIG_CC_HAS_MIN_FUNCTION_ALIGNMENT=",
             "delay-objtool=y",
         ])
         .arg(format!("CONFIG_CLANG_VERSION={}", clang.number()))
