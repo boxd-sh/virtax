@@ -5,6 +5,7 @@ ccflags-$(VIRTAX_TEST_HOOKS) += -DVIRTAX_TEST_HOOKS
 
 # The Zig, as the C it writes out (host.c through zig.c), with zig.h and the
 # few standard headers zig.h asks for; and quiet about what that C does by
-# its nature: locals it leaves unused, the math builtins zig.h declares in its
-# own words, and zig.h's tests of float macros a kernel does not define.
-CFLAGS_zig.o := -I$(src)/zig-kernel -Wno-unused-variable -Wno-builtin-declaration-mismatch -Wno-undef
+# its nature: locals it leaves unused or only sets, constants it never reads,
+# the math builtins zig.h declares in its own words, and zig.h's tests of
+# float macros a kernel does not define.
+CFLAGS_zig.o := -I$(src)/zig-kernel -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-const-variable -Wno-builtin-declaration-mismatch -Wno-undef
