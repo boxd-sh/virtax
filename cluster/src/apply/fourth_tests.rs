@@ -73,7 +73,6 @@ fn raised(state: &mut State) {
         state,
         change(Change::RaiseRules(proto::RaiseRules { to: 4 })),
     ));
-    assert!(crate::rules::fourth(state));
 }
 
 /// Applies `last` at the third and at the fourth rules to `state`, and

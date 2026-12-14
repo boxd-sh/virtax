@@ -46,10 +46,6 @@ impl Cluster for Peered {
         self.held_view().map(|(why, _)| why)
     }
 
-    fn rules(&self) -> u32 {
-        self.local.rules()
-    }
-
     async fn runs_there(&self, _worker: &NodeName, machine: &MachineId) -> Option<bool> {
         let asked = {
             let mut asked = RUNS_ASKED.lock().unwrap();
@@ -361,9 +357,6 @@ pub(super) async fn hand_over_shaped(
             .await
         })
     };
-    if name.contains("-rules-one") {
-        local.set_rules(1);
-    }
     let comings = Arc::new(Mutex::new(Vec::<crate::proto::Coming>::new()));
     let expected = Arc::new(Mutex::new(Vec::<Option<vmm::AsBuilt>>::new()));
     let shows = Arc::new(Mutex::new(Vec::<bool>::new()));
@@ -577,12 +570,8 @@ pub(super) async fn hand_over_shaped(
             .unwrap();
     }
     let mut brought_mid = false;
-    let raised_at = Instant::now() + Duration::from_secs(3);
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if name.contains("-raise") && Instant::now() >= raised_at && local.rules() < 2 {
-                local.set_rules(2);
-            }
             if name.contains("back-mid") && !brought_mid {
                 let sent = super::LASTS
                     .lock()

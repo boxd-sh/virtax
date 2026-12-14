@@ -22,10 +22,6 @@ impl Cluster for Sourced {
         self.local.held()
     }
 
-    fn rules(&self) -> u32 {
-        self.local.rules()
-    }
-
     fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.local.changes()
     }
