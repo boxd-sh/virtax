@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""The nightly stage `sdk`: every operation of both SDKs, called on staging through the SDK itself, each answer
+checked, and no operation left uncalled.
+
+Two programs, built here from the checkout under test and run on the control host as the operator's environment
+there gives them the API and its key (~/virtax-env: VIRTAX_API, VIRTAX_API_KEY; the key never leaves ctl-0):
+  - worker/try/nightly/sdk-programs/ts/all.ts, with @virtax/sdk installed from the tarball `npm pack` makes of
+    sdk/typescript, type-checked against its declarations and run by node (the package's dist, as npm gives it);
+  - worker/try/nightly/sdk-programs/rust (the workspace's virtax-nightly-sdk), on sdk/rust.
+Both run at once. Each makes its own network, disks, secret store, machines (oci, from a point, efi), ports, a
+gateway, a zone, certificates and a host, all labelled with the run's label, and calls on them every operation its
+SDK has: each within a bound of time, so a call that never returns fails with its name. What would change the
+cluster's own nodes or the operator's key is asked so that it is refused (a node that does not exist, a join with
+no name, a key the API key may not change), and the refusal is checked.
+
+The guard: the operations each SDK offers, taken from the SDK itself (TypeScript: every function the Client
+interface reaches, from the installed package's declarations; Rust: every public method that reaches the API, from
+sdk/rust/src by rust_surface.py), against the operations its program called (seen by a Proxy around the client,
+and by the program's call! macro, which names the receiver's type as the compiler does). An operation not called
+fails the stage by its name, so a new method cannot ship unexercised.
+
+Checks: every program check (`typescript: NAME`, `rust: NAME`), both programs built and run to their end, and the
+guard per SDK. Figures: sdk_typescript_seconds and sdk_rust_seconds, how long each program ran; and per SDK the
+number of operations offered (context). It leaves uncalled.txt and the programs' own logs and answers in DIR.
+
+What it needs here: node 22 or later with npm, bun (to install the TypeScript SDK's own dependencies from its
+lock, for npm pack), cargo, openssl. On ctl-0: nothing; node and the programs are copied there.
+
+    sdk --out DIR --budget SECONDS --run RUN
+    sdk --cleanup --run RUN
+    sdk --stand-in --out DIR --budget SECONDS --run RUN   (a dry run here: both programs against the TypeScript
+                                                         SDK's testing fake of control on 127.0.0.1:7400)
+"""
+
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+STAND_IN = "--stand-in" in sys.argv
+if STAND_IN:
+    sys.argv.remove("--stand-in")
+    os.environ.setdefault("NIGHTLY_CONTROL", "nightly-sdk-stand-in.invalid")
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nightly  # noqa: E402
+
+CHECKOUT = Path(__file__).resolve().parents[3]
+PROGRAMS = Path(__file__).resolve().parent / "sdk-programs"
+CACHE = Path(os.environ.get("NIGHTLY_SDK_CACHE", Path.home() / ".cache/virtax-nightly-sdk"))
+REMOTE = "/var/tmp/virtax-nightly-sdk"
+ZONE = os.environ.get("NIGHTLY_ZONE", "staging.virtax.dev")
+ISSUER = os.environ.get("NIGHTLY_ISSUER", "try")
+RANGE = os.environ.get("NET_RANGE", "public")
+# The oci machines' image: python serves the page a tunnel reaches (alpine's own busybox has no httpd); the
+# operations stage uses it every night, so staging has it.
+IMAGE = "docker.io/library/python:3.12-alpine"
+# A small raw image the firmware boots: Alpine's virt ISO (hybrid, EFI), 60 MiB from a public address.
+RAW_URL = os.environ.get("NIGHTLY_SDK_URL",
+                         "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-virt-3.21.3-x86_64.iso")
+# What the stage sweeps beyond nightly.KINDS: (vx words, the list's key, the remove's words), in the order they go.
+MORE_KINDS = (
+    (("zone",), "zones", ("zone", "remove")),
+    (("registry-credential",), "credentials", ("registry-credential", "remove")),
+    (("secret", "store"), "stores", ("secret", "store", "remove")),
+)
+PROGRAM_SECONDS = 900
+
+
+def run(stage, what, command, cwd=None, env=None, timeout=900):
+    """COMMAND here, its output kept in DIR/build.log: True when it ended well."""
+    began = time.monotonic()
+    try:
+        done = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL)
+        ok, said = done.returncode == 0, done.stdout + done.stderr
+    except (OSError, subprocess.TimeoutExpired) as error:
+        ok, said = False, str(error)
+    with open(stage.out / "build.log", "a") as log:
+        log.write(f"$ {' '.join(map(str, command))}\n{said}\n")
+    stage.say(f"{what}: {'ok' if ok else 'FAILED'} in {time.monotonic() - began:.0f} s")
+    if not ok:
+        stage.say(" ".join(said.split())[-600:])
+    return ok
+
+
+def needs(stage):
+    """The tools the stage builds with: a check, and False when one is missing."""
+    missing = [tool for tool in ("node", "npm", "bun", "cargo", "openssl") if shutil.which(tool) is None]
+    node = subprocess.run(["node", "--version"], capture_output=True, text=True).stdout.strip() if shutil.which("node") else ""
+    old = node and int(node.lstrip("v").split(".")[0]) < 22
+    stage.check("the tools to build both programs are here", not missing and not old,
+                f"missing: {' '.join(missing)}" if missing else f"node {node} is older than 22" if old else f"node {node}")
+    return not missing and not old
+
+
+def build_typescript(stage, into):
+    """The TypeScript program in INTO, with the SDK installed from the tarball npm pack makes of sdk/typescript."""
+    sdk = CHECKOUT / "sdk/typescript"
+    if not run(stage, "the TypeScript SDK's own dependencies", ["bun", "install", "--frozen-lockfile"], cwd=sdk):
+        return False
+    packed = into / "packed"
+    packed.mkdir(parents=True, exist_ok=True)
+    if not run(stage, "npm pack of sdk/typescript", ["npm", "pack", "--pack-destination", str(packed)], cwd=sdk):
+        return False
+    tarballs = sorted(packed.glob("*.tgz"))
+    if not tarballs:
+        stage.say("npm pack made no tarball")
+        return False
+    project = into / "ts"
+    project.mkdir(parents=True, exist_ok=True)
+    for name in ("all.ts", "package.json", "tsconfig.json"):
+        shutil.copy(PROGRAMS / "ts" / name, project / name)
+    development = json.loads((sdk / "package.json").read_text()).get("devDependencies", {})
+    tools = [f"{name}@{development[name]}" for name in ("typescript", "@types/node") if name in development]
+    if not run(stage, "the program's project, the SDK from its tarball",
+               ["npm", "install", "--no-audit", "--no-fund", str(tarballs[-1]), *tools], cwd=project):
+        return False
+    return run(stage, "the TypeScript program checked against the SDK's declarations",
+               [str(project / "node_modules/.bin/tsc"), "-p", str(project)], cwd=project)
+
+
+def build_rust(stage):
+    """The Rust program: the workspace's virtax-nightly-sdk, built on sdk/rust. Its path, or None."""
+    target = CACHE / "target"
+    env = {**os.environ, "CARGO_TARGET_DIR": str(target)}
+    if not run(stage, "the Rust program", ["cargo", "build", "--locked", "-p", "virtax-nightly-sdk"],
+               cwd=CHECKOUT, env=env, timeout=1800):
+        return None
+    return target / "debug/virtax-nightly-sdk"
+
+
+def rust_surface():
+    done = subprocess.run([sys.executable, "-I", str(PROGRAMS / "rust_surface.py"), str(CHECKOUT / "sdk/rust/src")],
+                          capture_output=True, text=True, check=True)
+    return sorted(done.stdout.split())
+
+
+def certificate(into):
+    """A self-signed certificate and its key for a name that is no one's: what Certificates.given is given."""
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                    "-days", "2", "-subj", "/CN=nightly-sdk-given.sdk.invalid", "-addext",
+                    "subjectAltName=DNS:nightly-sdk-given.sdk.invalid", "-keyout", str(into / "key.pem"),
+                    "-out", str(into / "cert.pem")], check=True, capture_output=True)
+
+
+def node_binary():
+    return Path(shutil.which("node") or "node").resolve()
+
+
+def ship(stage, local, remote):
+    """LOCAL's files to REMOTE on the control host, node beside them (kept there by its digest across nights)."""
+    node = node_binary()
+    digest = hashlib.sha256(node.read_bytes()).hexdigest()[:16]
+    kept = f"{REMOTE}/node-{digest}"
+    status, _, _ = nightly.ssh(nightly.CONTROL, f"test -x {shlex.quote(kept)}", timeout=30)
+    if status != 0:
+        stage.say(f"node {digest} is copied to {nightly.CONTROL}")
+        with open(node, "rb") as source:
+            done = subprocess.run(nightly.SSH + [nightly.CONTROL, f"mkdir -p {REMOTE} && cat >{kept}.part && "
+                                                 f"chmod 755 {kept}.part && mv {kept}.part {kept}"],
+                                  stdin=source, capture_output=True, timeout=600)
+        if done.returncode != 0:
+            stage.say(f"node is not copied: {done.stderr.decode()[-300:]}")
+            return None
+    packed = subprocess.run(["tar", "-C", str(local), "-cz", "."], capture_output=True, timeout=300, check=True)
+    done = subprocess.run(nightly.SSH + [nightly.CONTROL, f"rm -rf {remote} && mkdir -p {remote} && "
+                                         f"tar -C {remote} -xz && ln -s {kept} {remote}/node"],
+                          input=packed.stdout, capture_output=True, timeout=600)
+    if done.returncode != 0:
+        stage.say(f"the programs are not copied: {done.stderr.decode()[-300:]}")
+        return None
+    return remote
+
+
+def program_env(stage, at):
+    return {
+        "NIGHTLY_LABEL": stage.label,
+        "NIGHTLY_RUN": stage.run,
+        "NIGHTLY_SHA": stage.sha or "",
+        "NIGHTLY_ZONE": ZONE,
+        "NIGHTLY_ISSUER": ISSUER,
+        "NIGHTLY_RANGE": RANGE,
+        "NIGHTLY_IMAGE": IMAGE,
+        "NIGHTLY_URL": RAW_URL,
+        "NIGHTLY_CERT": f"{at}/cert.pem",
+        "NIGHTLY_KEY": f"{at}/key.pem",
+    }
+
+
+def run_remote(stage, at, sdk, command, seconds):
+    """One program on the control host, with the operator's environment: (its answer, or None)."""
+    words = " ".join(f"{key}={shlex.quote(value)}" for key, value in program_env(stage, at).items())
+    script = (f"source ~/virtax-env >/dev/null 2>&1 && cd {at} && {words} timeout {seconds} {command} "
+              f"{at}/{sdk}.json 2>{at}/{sdk}.log; echo \"exit $?\" >>{at}/{sdk}.log")
+    nightly.ssh(nightly.CONTROL, script, timeout=seconds + 60)
+    for name in (f"{sdk}.json", f"{sdk}.log"):
+        status, out, _ = nightly.ssh(nightly.CONTROL, f"cat {at}/{name}", timeout=120)
+        if status == 0:
+            stage.write(name, out)
+    try:
+        return json.loads((stage.out / f"{sdk}.json").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def run_here(stage, at, sdk, command, seconds):
+    """One program here, against the stand-in: (its answer, or None)."""
+    env = {**os.environ, **program_env(stage, str(at)), "VIRTAX_API": "127.0.0.1", "VIRTAX_API_KEY": "vk_stand_in",
+           "NIGHTLY_ISSUER": "internal"}
+    with open(stage.out / f"{sdk}.log", "w") as log:
+        try:
+            subprocess.run([*command, str(stage.out / f"{sdk}.json")], cwd=at, env=env, stdout=log, stderr=log,
+                           timeout=seconds, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            log.write(f"stopped after {seconds} s\n")
+    try:
+        return json.loads((stage.out / f"{sdk}.json").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def judge(stage, sdk, answer, offered):
+    """A program's answer as the stage's checks, figures and the guard."""
+    if answer is None:
+        stage.check(f"the {sdk} program ran to its end", False, f"no answer: see {sdk}.log")
+        return []
+    stage.check(f"the {sdk} program ran to its end", True, f"{answer.get('seconds', 0):.0f} s")
+    for one in answer.get("checks", []):
+        stage.checks.append({"name": f"{sdk}: {one['name']}", "ok": bool(one["ok"]), "detail": one.get("detail", "")})
+    stage.figure(f"sdk_{sdk}_seconds", answer.get("seconds"), "s", "lower")
+    stage.figure(f"sdk_{sdk}_operations", len(offered), "", "higher")
+    called = set(answer.get("called", []))
+    uncalled = [name for name in offered if name not in called]
+    stage.check(f"every operation of the {sdk} SDK was called", bool(offered) and not uncalled,
+                f"not called: {', '.join(uncalled)}" if uncalled else f"{len(offered)} operations")
+    return uncalled
+
+
+def sweep(stage):
+    """What the run's label names, of every kind the programs make: the ids left."""
+    left = stage.sweep_label(stage.label)
+    for words, key, remove in MORE_KINDS:
+        ok, answer, _ = stage.vx(*words, "list", "--label", stage.label, timeout=120)
+        if not ok or not isinstance(answer, dict):
+            stage.say(f"the {' '.join(words)}s cannot be listed: {answer}")
+            continue
+        for thing in answer.get(key, []):
+            ident = thing.get("id")
+            if not ident:
+                continue
+            ok, said, _ = stage.vx(*remove, ident, timeout=120, as_json=False)
+            stage.say(f"found by {stage.label}: the {' '.join(words)} {ident}; " + ("removed" if ok else f"not removed: {said}"))
+            if not ok:
+                left.append(ident)
+    return left
+
+
+def main():
+    stage = nightly.Stage("sdk", cleanup_reserve=180)
+    if stage.cleaning:
+        left = sweep(stage)
+        print(f"left behind: {' '.join(left)}" if left else "nothing of the run is left")
+        return 0 if not left else 1
+    if not STAND_IN:
+        left = sweep(stage)
+        if left:
+            stage.notes.append(f"A run of the same label left {' '.join(left)}, and it could not be removed.")
+    work = Path(tempfile.mkdtemp(prefix="nightly-sdk-"))
+    try:
+        if not needs(stage):
+            return finish(stage)
+        typescript_built = build_typescript(stage, work)
+        stage.check("the TypeScript program builds, the SDK from its npm pack tarball", typescript_built)
+        rust = build_rust(stage)
+        stage.check("the Rust program builds", rust is not None)
+        typescript_offered = []
+        if typescript_built:
+            done = subprocess.run(["node", "-e", SURFACE, str(work / "ts/node_modules/@virtax/sdk/dist")],
+                                  capture_output=True, text=True)
+            typescript_offered = sorted(done.stdout.split())
+        rust_offered = rust_surface()
+        stage.write("offered.txt", "typescript\n  " + "\n  ".join(typescript_offered) + "\nrust\n  "
+                    + "\n  ".join(rust_offered) + "\n")
+        if not typescript_built and rust is None:
+            return finish(stage)
+        shipped = work / "shipped"
+        shipped.mkdir()
+        certificate(shipped)
+        if typescript_built:
+            shutil.copytree(work / "ts", shipped / "ts", symlinks=True)
+        if rust is not None:
+            shutil.copy(rust, shipped / "virtax-nightly-sdk")
+        seconds = int(max(60, min(PROGRAM_SECONDS, stage.left())))
+        answers = {}
+        if STAND_IN:
+            stand_in = subprocess.Popen(["bun", "run", str(PROGRAMS / "stand-in.ts")], cwd=CHECKOUT / "sdk/typescript",
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            time.sleep(3)
+            at = shipped
+            runs = {"typescript": ["node", "--experimental-strip-types", "ts/all.ts"], "rust": ["./virtax-nightly-sdk"]}
+            target = run_here
+        else:
+            at = ship(stage, shipped, f"{REMOTE}/{stage.run}")
+            stage.check("the programs are on the control host", at is not None)
+            if at is None:
+                return finish(stage)
+            runs = {"typescript": "./node --experimental-strip-types ts/all.ts", "rust": "./virtax-nightly-sdk"}
+            target = run_remote
+        threads = []
+        for sdk, command in runs.items():
+            if (sdk == "typescript" and not typescript_built) or (sdk == "rust" and rust is None):
+                continue
+            thread = threading.Thread(target=lambda s=sdk, c=command: answers.__setitem__(s, target(stage, at, s, c, seconds)))
+            thread.start()
+            threads.append(thread)
+        for thread in threads:
+            thread.join()
+        if STAND_IN:
+            stand_in.terminate()
+            stand_in.wait(timeout=30)
+        uncalled = []
+        if typescript_built:
+            uncalled += [f"typescript {name}" for name in judge(stage, "typescript", answers.get("typescript"), typescript_offered)]
+        if rust is not None:
+            uncalled += [f"rust {name}" for name in judge(stage, "rust", answers.get("rust"), rust_offered)]
+        stage.write("uncalled.txt", "\n".join(uncalled) + ("\n" if uncalled else ""))
+        if not STAND_IN:
+            nightly.ssh(nightly.CONTROL, f"rm -rf {REMOTE}/{shlex.quote(stage.run)}", timeout=60)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return finish(stage)
+
+
+def finish(stage):
+    if not STAND_IN:
+        stage.left_behind.extend(sweep(stage))
+    else:
+        stage.notes.append("A dry run against the TypeScript SDK's testing fake of control: it has no guests, signs in "
+                           "anyone and keeps no proof, so the checks of what runs inside a machine and of refusals "
+                           "fail there; the guard's lists and every call's return are what it proves.")
+    stage.finish()
+    return 0
+
+
+# What the TypeScript SDK offers: every function the Client interface reaches, by its path (machine.fs.read), read
+# from the installed package's own declarations.
+SURFACE = r"""
+const fs = require("node:fs"), path = require("node:path");
+const dist = process.argv[1];
+const text = fs.readdirSync(dist, { recursive: true }).map(String).filter((f) => f.endsWith(".d.ts"))
+  .map((f) => fs.readFileSync(path.join(dist, f), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "")).join("\n");
+const body = (name) => {
+  const found = new RegExp(`(?:interface|type) ${name}\\b[^{=]*[{=]`).exec(text);
+  if (!found || text[found.index + found[0].length - 1] === "=") return undefined;
+  let depth = 1, at = found.index + found[0].length; const start = at;
+  while (depth > 0 && at < text.length) { if (text[at] === "{") depth++; else if (text[at] === "}") depth--; at++; }
+  return text.slice(start, at - 1);
+};
+const found = new Set();
+const walk = (name, prefix) => {
+  const members = body(name); if (members === undefined) return;
+  let depth = 0;
+  for (const line of members.split("\n")) {
+    if (depth === 0) {
+      const m = /^\s*(?:readonly\s+)?([a-zA-Z_]\w*)\s*(\(|<|:\s*([A-Z]\w*))/.exec(line);
+      if (m) {
+        const at = prefix ? `${prefix}.${m[1]}` : m[1];
+        if (m[2] === "(" || m[2] === "<" || m[3] === "Update") found.add(at);
+        else if (m[3] && m[3] !== m[1] && body(m[3]) !== undefined) walk(m[3], at);
+      }
+    }
+    depth += (line.match(/[{(]/g) || []).length - (line.match(/[})]/g) || []).length;
+  }
+};
+walk("Client", "");
+console.log([...found].sort().join("\n"));
+"""
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -5528,6 +5528,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-nightly-sdk"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "virtax-sdk",
+]
+
+[[package]]
 name = "virtax-pool"
 version = "0.0.0"
 dependencies = [

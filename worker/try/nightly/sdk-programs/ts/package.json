@@ -1,0 +1,6 @@
+{
+  "name": "virtax-nightly-sdk-ts",
+  "private": true,
+  "type": "module",
+  "description": "The nightly's sdk stage, TypeScript: @virtax/sdk is installed into it from the tarball npm pack makes of sdk/typescript (worker/try/nightly/sdk says how)."
+}
