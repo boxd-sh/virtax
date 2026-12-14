@@ -38,8 +38,27 @@ cat >"$bin/vx" <<'EOF'
 here=$STAND_HERE
 case "$1 $2" in
 "node list") printf '{"members":[{"name":"worker-1","health":"alive","membership":"serving"}]}\n' ;;
-"machine list") printf '{"machines":[{"id":"mch_1","name":"t1","on":"worker-1","phase":"running","labels":{"virtax.test":"behind"}}]}\n' ;;
-"machine exec") exit 0 ;;
+"machine list") printf '{"machines":[{"id":"mch_1","name":"t1","on":"worker-1","phase":"running","labels":{"virtax.test":"%s"}}]}\n' "${STAND_LABEL:-behind}" ;;
+"machine exec")
+    case "$*" in
+    *"tail -n"*)
+        # The slow writer's lines over the last 1200 s: counter, guest uptime, wall clock.
+        now=$(date +%s)
+        awk -v now="$now" 'BEGIN { for (i = 0; i < 6000; i++) { t = now - 1200 + i * 0.2; printf "%d %.2f %d\n", i + 1, t - now + 5000, t } }' ;;
+    esac
+    exit 0 ;;
+"machine create") printf '{"id":"mch_1"}\n' ;;
+"machine get") printf '{"id":"mch_1","phase":"running","on":"worker-1"}\n' ;;
+"machine stop" | "machine remove" | "disk remove" | "disk wait") exit 0 ;;
+"disk from-image") printf '{"id":"dsk_image"}\n' ;;
+"disk copy") printf '{"id":"dsk_boot"}\n' ;;
+"disk list") printf '{"disks":[]}\n' ;;
+"network list") printf '{"networks":[]}\n' ;;
+"point list") printf '{"points":[]}\n' ;;
+"port list") printf '{"ports":[]}\n' ;;
+"host list") printf '{"hosts":[]}\n' ;;
+"gateway list") printf '{"gateways":[]}\n' ;;
+"certificate list") printf '{"certificates":[]}\n' ;;
 "network create") printf '{"id":"net_1"}\n' ;;
 "network update") (flock 9; echo $(($(cat "$here/head") + 1)) >"$here/head") 9>"$here/head.lock" ;;
 "network remove") touch "$here/removed" ;;
@@ -129,4 +148,42 @@ for mode in fails follows; do
     kill "$(cat "$here/pid")" 2>/dev/null
 done
 rm -rf /var/tmp/virtax-staging.lock.d
+
+# The nightly's stage on the same stand-ins, where the worker takes the state: its result must pass.
+rm -f "$here/removed"
+: >"$here/w/worker.log"
+echo 0 >"$here/restarts"
+sleep 1000 >/dev/null 2>&1 &
+echo $! >"$here/pid"
+STAND_HELD=$(cat "$here/head")
+export STAND_MODE=follows STAND_HELD STAND_LABEL=nightly-test NIGHTLY_WORKERS=worker-1 NIGHTLY_BEHIND="$behind" NIGHTLY_BEHIND_FOLLOW=20
+said=$("$(dirname "$tool")/nightly/behind" --out "$here/stage" --budget 900 --run test 2>&1)
+status=$?
+echo "---- the stage: exit $status"
+printf '%s\n' "$said" | grep -E "check |behind:" | sed 's/^/    /'
+result=$(cat "$here/stage/result.json" 2>/dev/null)
+case_ "stage: it ends and writes its result" '[ "$status" = 0 ] && [ -n "$result" ]'
+case_ "stage: every check passes" 'grep -q "\"status\": \"pass\"" <<<"$result"'
+case_ "stage: the worker followed" 'grep -q "check the worker took the state and follows within 20 s: ok" <<<"$said"'
+case_ "stage: the worker's program is left started" 'kill -0 "$(cat "$here/pid")" 2>/dev/null'
+kill "$(cat "$here/pid")" 2>/dev/null
+rm -rf "$here/stage"
+
+# The stage where the worker refuses the state it was sent: its result must fail on that check, and only there.
+: >"$here/w/worker.log"
+echo 0 >"$here/restarts"
+sleep 1000 >/dev/null 2>&1 &
+echo $! >"$here/pid"
+STAND_HELD=$(cat "$here/head")
+export STAND_MODE=fails STAND_HELD
+said=$("$(dirname "$tool")/nightly/behind" --out "$here/stage" --budget 900 --run test 2>&1)
+status=$?
+echo "---- the stage, the worker refusing the state: exit $status"
+printf '%s\n' "$said" | grep -E "check |behind:" | sed 's/^/    /'
+result=$(cat "$here/stage/result.json" 2>/dev/null)
+case_ "stage, refused: its result fails" 'grep -q "\"status\": \"fail\"" <<<"$result"'
+case_ "stage, refused: on the follow check, in the log's words" 'grep -q "check the worker took the state and follows within 20 s: FAILED: .*keeps the rows of segments whole" <<<"$said"'
+case_ "stage, refused: the worker's program is left started" 'kill -0 "$(cat "$here/pid")" 2>/dev/null'
+kill "$(cat "$here/pid")" 2>/dev/null
+rm -rf /var/tmp/virtax-staging.lock.d "$here/stage"
 if [ "$failed" = 0 ]; then echo PASS; else echo FAIL; exit 1; fi
