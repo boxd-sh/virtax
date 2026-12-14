@@ -45,6 +45,11 @@ modinfo -F virtax_source virtax_host
 modinfo -F version virtax_host
 ```
 
+A module DKMS builds is not measured against the module's bound of 1024 bytes of stack a function, as a release's
+are: on a kernel whose configuration makes frames larger, such as one with KASAN, the kernel's build only warns when a
+frame passes the kernel's own `CONFIG_FRAME_WARN` (1024 on Ubuntu, 2048 on Fedora), and builds the module all the
+same.
+
 A module built ahead of time says no version and no source: its bytes stay the same from release to release while its
 source does.
 
