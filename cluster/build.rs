@@ -1,42 +1,18 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use sha2::{Digest, Sha256};
-
-fn files(under: &Path, into: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(under)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            files(&path, into)?;
-        } else {
-            into.push(path);
-        }
-    }
-    Ok(())
-}
-
-fn build() -> Result<String, Box<dyn std::error::Error>> {
-    let mut found = Vec::new();
-    for under in ["src", "proto", "../machine/proto"] {
-        files(Path::new(under), &mut found)?;
-    }
-    found.sort();
-    let mut hash = Sha256::new();
-    for path in found {
-        hash.update(path.to_string_lossy().as_bytes());
-        hash.update(std::fs::read(&path)?);
-    }
-    Ok(hash
-        .finalize()
-        .iter()
-        .take(8)
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+mod build_id {
+    include!("build_id.rs");
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("cargo::rerun-if-changed=proto");
-    println!("cargo::rerun-if-changed=../machine/proto");
-    println!("cargo::rerun-if-changed=src");
-    println!("cargo::rustc-env=VIRTAX_CLUSTER_BUILD={}", build()?);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or("the cluster crate is in the repository")?;
+    for path in build_id::SOURCES.iter().chain(build_id::SCRIPTS) {
+        println!("cargo::rerun-if-changed=../{path}");
+    }
+    let id = build_id::build_id(root, build_id::SOURCES, build_id::SCRIPTS)
+        .map_err(|uncounted| uncounted.to_string())?;
+    println!("cargo::rustc-env=VIRTAX_CLUSTER_BUILD={id}");
     Ok(())
 }

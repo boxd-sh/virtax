@@ -29,6 +29,9 @@ pub mod state;
 pub mod told;
 mod traced;
 
+#[cfg(test)]
+mod build_id_tests;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
