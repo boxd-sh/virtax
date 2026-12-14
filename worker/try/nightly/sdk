@@ -6,7 +6,8 @@ Two programs, built here from the checkout under test and run on the control hos
 there gives them the API and its key (~/virtax-env: VIRTAX_API, VIRTAX_API_KEY; the key never leaves ctl-0):
   - worker/try/nightly/sdk-programs/ts/all.ts, with @virtax/sdk installed from the tarball `npm pack` makes of
     sdk/typescript, type-checked against its declarations and run by node (the package's dist, as npm gives it);
-  - worker/try/nightly/sdk-programs/rust (the workspace's virtax-nightly-sdk), on sdk/rust.
+  - worker/try/nightly/sdk-programs/rust, a package of its own outside the repository's workspace (its own
+    Cargo.lock, so nothing of it unifies with what ships), on sdk/rust by path.
 Both run at once. Each makes its own network, disks, secret store, machines (oci, from a point, efi), ports, a
 gateway, a zone, certificates and a host, all labelled with the run's label, and calls on them every operation its
 SDK has: each within a bound of time, so a call that never returns fails with its name. What would change the
@@ -128,10 +129,11 @@ def build_typescript(stage, into):
 
 
 def build_rust(stage):
-    """The Rust program: the workspace's virtax-nightly-sdk, built on sdk/rust. Its path, or None."""
+    """The Rust program, its own package and lock, built on sdk/rust. Its path, or None."""
     target = CACHE / "target"
     env = {**os.environ, "CARGO_TARGET_DIR": str(target)}
-    if not run(stage, "the Rust program", ["cargo", "build", "--locked", "-p", "virtax-nightly-sdk"],
+    manifest = PROGRAMS / "rust/Cargo.toml"
+    if not run(stage, "the Rust program", ["cargo", "build", "--locked", "--manifest-path", str(manifest)],
                cwd=CHECKOUT, env=env, timeout=1800):
         return None
     return target / "debug/virtax-nightly-sdk"
