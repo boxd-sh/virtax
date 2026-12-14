@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "src/externs.rs"]
+mod externs;
 #[path = "src/frames.rs"]
 mod frames;
 
@@ -42,6 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out = PathBuf::from(std::env::var("OUT_DIR")?).join("module");
     std::fs::create_dir_all(&out)?;
     println!("cargo::rerun-if-changed=src/frames.rs");
+    println!("cargo::rerun-if-changed=src/externs.rs");
     println!("cargo::rerun-if-changed=zig");
     for source in SOURCES {
         println!("cargo::rerun-if-changed={source}");
@@ -70,6 +73,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !written.success() {
         return Err(format!("zig did not write {MODULE}'s Zig out as C: {written}").into());
     }
+    let host_c = std::fs::read_to_string(out.join("host.c"))?;
+    let header = std::fs::read_to_string(out.join("c/virtax.h"))?;
+    let crossing = externs::compare(&host_c, &header).map_err(|mismatches| {
+        format!(
+            "the functions between {MODULE}'s Zig and its C do not match: {}",
+            mismatches
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+    })?;
+    std::fs::write(
+        out.join("externs"),
+        format!(
+            "{crossing} functions between {MODULE}'s Zig and its C, each as c/virtax.h has it\n"
+        ),
+    )?;
     let headers = headers()?;
     for built in [
         "include/config/kernel.release",

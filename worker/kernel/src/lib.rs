@@ -1,5 +1,6 @@
 mod abi;
 mod control;
+pub mod externs;
 mod failures;
 pub mod frames;
 mod memory;
