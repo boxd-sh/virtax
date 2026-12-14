@@ -225,8 +225,19 @@ The pages in [docs](docs/) explain each part in more detail:
 
 ## License
 
+Virtax uses three licenses.
+
 - **SDKs, CLI and APIs:** [Apache-2.0](LICENSES/Apache-2.0.txt), open source.
-- **Virtax core:** source-available under [PolyForm Noncommercial 1.0.0](LICENSES/PolyForm-Noncommercial-1.0.0.md) with the [Virtax Small Company Exception](LICENSES/LicenseRef-Virtax-Small-Company-Exception.md). Free for noncommercial use, and free for companies with fewer than 25 employees and contractors and less than $5M revenue. Everyone else needs a commercial license: <COMMERCIAL_LICENSE_URL>.
+- **Virtax core:** source-available under the [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0), with the [Virtax Small Company Exception](LICENSES/LicenseRef-Virtax-Small-Company-Exception.md).
 - **Kernel modules and eBPF programs:** [GPL-2.0-only](LICENSES/GPL-2.0-only.txt).
 
-[LICENSE](LICENSE) says which part of the repository is under which license.
+### Who can use the core for free
+
+- Anyone, for personal, hobby or research use with no commercial application in view
+- Charities, schools and universities, public research institutions, public health and safety organizations, and government institutions
+- Companies with fewer than 25 employees and contractors and less than $5M revenue in the prior tax year, counting parent and subsidiary companies together
+- Any company evaluating Virtax, for up to 30 days and not in production
+
+Everyone else needs a commercial license: <COMMERCIAL_LICENSE_URL>.
+
+This is a summary. The license texts in [LICENSES](LICENSES/) are what apply, and [LICENSE](LICENSE) says which part of the repository is under which.
