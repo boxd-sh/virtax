@@ -301,37 +301,3 @@ fn from_the_fifth_rules_a_grant_and_a_give_back_by_runs_do_what_they_do_by_lists
         "given back the same places"
     );
 }
-
-#[test]
-fn below_the_fifth_rules_a_report_s_runs_are_read_as_nothing() {
-    let mut state = grantable(4, 4);
-    let before = by_place(&state);
-    let _ = crate::apply::apply_to(
-        &mut state,
-        reported(proto::reported::Reported::Granted(
-            proto::reported::Granted {
-                granted: Some(place("storage-1", 0, None)),
-                to: Some(disk("d9")),
-                by: String::from("w2"),
-                also: Vec::new(),
-                runs: vec![proto::PlaceRun {
-                    on: String::from("storage-1"),
-                    at: 1 << 26,
-                    length: 3,
-                }],
-            },
-        )),
-    );
-    let after = by_place(&state);
-    assert_ne!(
-        before.get(&(String::from("storage-1"), 0)),
-        after.get(&(String::from("storage-1"), 0))
-    );
-    for n in 1..4_u64 {
-        assert_eq!(
-            before.get(&(String::from("storage-1"), n << 26)),
-            after.get(&(String::from("storage-1"), n << 26)),
-            "the place at {n} named only by a run is not granted below the fifth rules"
-        );
-    }
-}

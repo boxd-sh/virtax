@@ -46,7 +46,7 @@ fn many(layers: u64) -> State {
     crate::apply::state_of(
         State::from_ordered(
             proto::State {
-                rules: 4,
+                rules: 5,
                 ..Default::default()
             },
             places,

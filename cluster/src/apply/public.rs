@@ -2465,24 +2465,15 @@ mod tests {
 
     /// One key there may be only one of: from the fifth rules a gateway
     /// asked for with the same key twice is refused at its change, naming
-    /// the first; below them it keeps the key once.
+    /// the first.
     #[test]
     fn a_gateway_asked_with_one_key_twice_is_refused_from_the_fifth_rules() {
-        for rules in [4, 5] {
-            let mut state = cluster();
-            state.set_rules(rules);
-            let outcome = run(&mut state, gateway("g-1", Some("m-1")));
-            match crate::rules::fifth(&state) {
-                true => assert_eq!(
-                    refused(outcome).decode::<proto::KeyTwice>().unwrap().key,
-                    String::from("k-1")
-                ),
-                false => {
-                    let made: proto::Gateway = done(outcome);
-                    assert_eq!(made.keys.len(), 1);
-                }
-            }
-        }
+        let mut state = cluster();
+        let outcome = run(&mut state, gateway("g-1", Some("m-1")));
+        assert_eq!(
+            refused(outcome).decode::<proto::KeyTwice>().unwrap().key,
+            String::from("k-1")
+        );
     }
 
     #[test]
@@ -2490,7 +2481,11 @@ mod tests {
         let mut state = cluster();
         let efi = refused(run(&mut state, gateway("g-0", Some("m-efi"))));
         assert_eq!(efi.detail_type, "virtax.machine.NoInit");
-        let made: proto::Gateway = done(run(&mut state, gateway("g-1", Some("m-1"))));
+        let Change::CreateGateway(mut asked) = gateway("g-1", Some("m-1")) else {
+            unreachable!("a gateway's change")
+        };
+        asked.keys.truncate(1);
+        let made: proto::Gateway = done(run(&mut state, Change::CreateGateway(asked)));
         assert_eq!((made.address.as_str(), made.port), ("203.0.113.9", 2222));
         assert_eq!(made.keys.len(), 1);
         assert_eq!(

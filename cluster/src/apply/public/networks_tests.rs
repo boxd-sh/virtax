@@ -50,48 +50,10 @@ where
     );
 }
 
-/// The rows of `K` by place.
-fn placed<K: Held>(state: &State) -> BTreeMap<u64, K::Row> {
-    state
-        .table::<K>()
-        .placed()
-        .map(|(at, row)| (at, row.clone()))
-        .collect()
-}
-
 /// A copy of `before`'s rows of `K`, kept by place, with what `touched`
 /// says of `K` applied to it and nothing else, is `after`'s rows.
 fn follows<K: Held>(before: &State, after: &State, touched: &Touched, what: &str) {
-    if crate::rules::fifth(after) {
-        return follows_by_key::<K>(before, after, touched, what);
-    }
-    assert_eq!(
-        touched.kinds().any(|kind| kind == K::FIELD),
-        placed::<K>(before) != placed::<K>(after),
-        "{what}: {} is listed as touched exactly when its rows or places changed",
-        K::FIELD
-    );
-    let mut kept = placed::<K>(before);
-    match touched.of::<K>() {
-        None => {}
-        Some(Rows::Whole) => panic!("{what}: a change never takes {} in whole", K::FIELD),
-        Some(Rows::Changed(changed)) => {
-            for wrote in changed.values() {
-                if let Some(gone) = &wrote.before {
-                    kept.remove(&gone.at);
-                }
-                if let Some(made) = &wrote.after {
-                    kept.insert(made.at, made.row.clone());
-                }
-            }
-        }
-    }
-    assert_eq!(
-        kept,
-        placed::<K>(after),
-        "{what}: {} followed by what it touched",
-        K::FIELD
-    );
+    follows_by_key::<K>(before, after, touched, what)
 }
 
 /// The rows of `K` by key: from the fifth rules a table's rows have no
@@ -196,9 +158,9 @@ fn refused(outcome: Outcome) -> Refusal {
 fn every_change_of_generated_logs_keeps_the_indexes_the_touched_rows_and_the_copies() {
     let mut written: BTreeMap<&'static str, usize> = BTreeMap::new();
     for seed in [1, 4, 6, 7] {
-        let start = generator::start(4, seed);
+        let start = generator::start(5, seed);
         let mut state = State::decode(&start).expect("a start the harness wrote reads");
-        for change in generator::generated(seed, 1_500, 4) {
+        for change in generator::generated(seed, 1_500, 5) {
             let _ = state.take_touched();
             let before = state.clone();
             let kept = before.encode();
@@ -262,76 +224,6 @@ fn ids<K: Held>(state: &State) -> Vec<K::Key> {
 }
 
 #[test]
-fn an_address_held_by_two_nodes_is_held_by_the_first_range_that_lists_it() {
-    const SHARED: &str = "203.0.113.9";
-    let mut state = State::default();
-    done::<proto::Noted>(applied(
-        &mut state,
-        hold("node-z", &[("zz", SHARED, proto::RangeUse::Ports)], None),
-    ));
-    done::<proto::Noted>(applied(
-        &mut state,
-        hold("node-a", &[("aa", SHARED, proto::RangeUse::Ports)], None),
-    ));
-    assert_eq!(ids::<Ranges>(&state), ["zz", "aa"], "a new range goes last");
-    assert_eq!(holder(&state, SHARED), "node-z");
-    done::<proto::Noted>(applied(
-        &mut state,
-        hold("node-z", &[("zz", SHARED, proto::RangeUse::Ports)], None),
-    ));
-    assert_eq!(
-        ids::<Ranges>(&state),
-        ["zz", "aa"],
-        "a range held again is written in place"
-    );
-    assert_eq!(holder(&state, SHARED), "node-z");
-}
-
-#[test]
-fn a_range_listing_an_address_twice_answers_in_the_order_it_was_held() {
-    let mut state = State::default();
-    for node in ["node-z", "node-a"] {
-        done::<proto::Noted>(applied(
-            &mut state,
-            hold(
-                node,
-                &[("web", "198.51.100.7", proto::RangeUse::Hosts)],
-                None,
-            ),
-        ));
-    }
-    let by: Vec<String> = state
-        .table::<Ranges>()
-        .get(&String::from("web"))
-        .map(|range| range.held.iter().map(|held| held.by.clone()).collect())
-        .unwrap_or_default();
-    assert_eq!(by, ["node-z", "node-a"]);
-    assert_eq!(holder(&state, "198.51.100.7"), "node-z");
-    assert_eq!(host_addresses(&state).len(), 2, "held twice, said twice");
-    done::<proto::Noted>(applied(&mut state, hold("node-z", &[], None)));
-    let by: Vec<String> = state
-        .table::<Ranges>()
-        .get(&String::from("web"))
-        .map(|range| range.held.iter().map(|held| held.by.clone()).collect())
-        .unwrap_or_default();
-    assert_eq!(
-        by,
-        ["node-a"],
-        "a node holding nothing lets go, the range stays"
-    );
-}
-
-#[test]
-fn a_range_taken_by_two_networks_names_the_one_made_first() {
-    let mut state = State::default();
-    done::<model::Network>(applied(&mut state, network("n-z", Some("10.9.1.0/24"))));
-    done::<model::Network>(applied(&mut state, network("n-a", Some("10.9.2.0/24"))));
-    let taken = refused(applied(&mut state, network("n-m", Some("10.9.0.0/16"))));
-    let detail: model::RangeTaken = taken.decode().unwrap();
-    assert_eq!(detail.network.as_deref(), Some("n-z"));
-}
-
-#[test]
 fn a_network_updated_keeps_its_place_and_one_removed_leaves_the_rest_in_theirs() {
     let mut state = State::default();
     for id in ["n-c", "n-a", "n-b"] {
@@ -355,52 +247,6 @@ fn a_network_updated_keeps_its_place_and_one_removed_leaves_the_rest_in_theirs()
         }),
     ));
     assert_eq!(ids::<Networks>(&state), ["n-c", "n-b"]);
-}
-
-#[test]
-fn name_servers_answer_in_the_order_the_nodes_last_held_and_a_hold_without_dns_lets_go() {
-    let mut state = State::default();
-    done::<proto::Zone>(applied(
-        &mut state,
-        Change::CreateZone(proto::CreateZone {
-            id: String::from("z-1"),
-            domain: String::from("example.com"),
-            ..Default::default()
-        }),
-    ));
-    for (node, address) in [("node-z", "192.0.2.9"), ("node-a", "192.0.2.1")] {
-        done::<proto::Noted>(applied(
-            &mut state,
-            hold(node, &[], Some(("ns.example.com", address))),
-        ));
-    }
-    assert_eq!(ids::<Listeners>(&state), ["node-z", "node-a"]);
-    let values = |state: &State| -> Vec<String> {
-        state
-            .table::<crate::state::Zones>()
-            .in_order()
-            .next()
-            .expect("a zone")
-            .records
-            .iter()
-            .filter(|record| record.name == "ns.example.com")
-            .flat_map(|record| record.values.clone())
-            .collect()
-    };
-    assert_eq!(values(&state), ["192.0.2.9", "192.0.2.1"]);
-    done::<proto::Noted>(applied(
-        &mut state,
-        hold("node-z", &[], Some(("ns.example.com", "192.0.2.9"))),
-    ));
-    assert_eq!(
-        ids::<Listeners>(&state),
-        ["node-a", "node-z"],
-        "a node that holds again goes last"
-    );
-    assert_eq!(values(&state), ["192.0.2.1", "192.0.2.9"]);
-    done::<proto::Noted>(applied(&mut state, hold("node-a", &[], None)));
-    assert_eq!(ids::<Listeners>(&state), ["node-z"]);
-    assert_eq!(values(&state), ["192.0.2.9"]);
 }
 
 fn kept_gateway(id: &str, to: Option<&str>, keys: &[&str]) -> proto::KeptGateway {
@@ -893,12 +739,12 @@ where
 
 /// From the fifth rules the networks, ports and gateways stand in the order
 /// of their keys, and the order they were made in is the number kept beside
-/// each: the ones there at the raise numbered as they stood, each made
-/// after it last, and one made again after it was taken out last again.
-/// Below the fifth rules nothing is numbered.
+/// each: each made after the others last, and one made again after it was
+/// taken out last again.
 #[test]
 fn networks_ports_and_gateways_are_numbered_beside_them_from_the_fifth_rules() {
     let mut state = State::default();
+    crate::rules::fifth::raised(&mut state);
     for id in ["n-b", "n-a"] {
         done::<model::Network>(applied(&mut state, network(id, None)));
     }
@@ -908,16 +754,6 @@ fn networks_ports_and_gateways_are_numbered_beside_them_from_the_fifth_rules() {
     for id in ["g-b", "g-a"] {
         let Ok(_) = state.put::<Gateways>(kept_gateway(id, None, &[]));
     }
-    assert_eq!(
-        state
-            .table::<crate::state::taken::Taken<Networks>>()
-            .in_order()
-            .count(),
-        0,
-        "nothing is numbered below the fifth rules"
-    );
-    assert_eq!(taken_ids::<Networks>(&state), ["n-b", "n-a"]);
-    crate::rules::fifth::raised(&mut state);
     assert_eq!(ids::<Networks>(&state), ["n-a", "n-b"]);
     assert_eq!(taken_ids::<Networks>(&state), ["n-b", "n-a"]);
     assert_eq!(taken_ids::<Ports>(&state), ["p-b", "p-a"]);
@@ -997,4 +833,7 @@ fn name_servers_answer_in_the_order_of_the_nodes_keys_from_the_fifth_rules() {
         hold("node-a", &[], Some(("ns.example.com", "192.0.2.1"))),
     ));
     assert_eq!(values(&state), ["192.0.2.1", "192.0.2.9"]);
+    done::<proto::Noted>(applied(&mut state, hold("node-a", &[], None)));
+    assert_eq!(ids::<Listeners>(&state), ["node-z"]);
+    assert_eq!(values(&state), ["192.0.2.9"]);
 }

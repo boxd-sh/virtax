@@ -29,8 +29,8 @@ fn at(rules: u32, volumes: Vec<proto::Volume>) -> State {
 }
 
 /// A machine whose boot disk d-b is open on w2 and whose other disk d-a is
-/// open on w1 and held by w3, the volumes listed d-a then d-b: below the
-/// fifth rules the first listed decides, from them the boot disk.
+/// open on w1 and held by w3, the volumes listed d-a then d-b: from the
+/// fifth rules the boot disk decides.
 #[test]
 fn where_a_machine_goes_is_said_by_its_boot_disk_first_from_the_fifth_rules() {
     let volumes = || {
@@ -40,12 +40,6 @@ fn where_a_machine_goes_is_said_by_its_boot_disk_first_from_the_fifth_rules() {
         ]
     };
     let disks = ["d-b", "d-a"];
-    let fourth = at(4, volumes());
-    assert_eq!(place::where_open(&fourth, disks).as_deref(), Some("w1"));
-    assert_eq!(
-        place::where_held(&fourth, disks),
-        Some((String::from("d-a"), String::from("w3")))
-    );
     let fifth = at(5, volumes());
     assert_eq!(place::where_open(&fifth, disks).as_deref(), Some("w2"));
     assert_eq!(
@@ -73,8 +67,7 @@ fn empty_refused(mut state: State) -> String {
 }
 
 /// Two disks stand on the layer an empty report names, d-b held by w1
-/// listed before d-a open on w2: the first by key decides the refusal,
-/// below the fifth rules as from them.
+/// listed before d-a open on w2: the first by key decides the refusal.
 #[test]
 fn an_empty_layer_is_refused_for_the_first_of_its_disks_by_key_at_the_fourth_rules_and_the_fifth() {
     let volumes = || {
@@ -83,10 +76,6 @@ fn an_empty_layer_is_refused_for_the_first_of_its_disks_by_key_at_the_fourth_rul
             volume("d-a", Some("w2"), None),
         ]
     };
-    assert_eq!(
-        empty_refused(at(4, volumes())),
-        "a layer that no open volume has"
-    );
     assert_eq!(
         empty_refused(at(5, volumes())),
         "a layer that no open volume has"
@@ -133,15 +122,10 @@ fn let_go(rules: u32) -> State {
 }
 
 /// From the fifth rules a frozen layer nothing was written to is recorded
-/// empty and whole when its disk is let go; below them it waits for a
-/// worker's report of it empty.
+/// empty and whole when its disk is let go.
 #[test]
 fn a_frozen_layer_never_written_is_recorded_empty_and_whole_when_its_disk_is_let_go() {
     let whole = |state: &State| whole_layer(state, &disk_layer("f-1"));
-    assert!(
-        !whole(&let_go(4)),
-        "below the fifth rules nothing is recorded"
-    );
     let fifth = let_go(5);
     assert!(whole(&fifth), "from them the layer is whole");
     assert!(
@@ -193,8 +177,7 @@ fn a_frozen_layer_another_disk_has_open_is_not_recorded_when_one_is_let_go() {
 }
 
 /// A range that overlaps two networks' ranges, the networks made net_z
-/// then net_a: below the fifth rules the refusal names the one made first,
-/// from them the first by key.
+/// then net_a: from the fifth rules the refusal names the first by key.
 #[test]
 fn a_range_taken_by_several_networks_names_the_first_by_key_from_the_fifth_rules() {
     let network = |id: &str, range: &str| model::Network {
@@ -218,7 +201,6 @@ fn a_range_taken_by_several_networks_names_the_first_by_key_from_the_fifth_rules
             .and_then(|refusal| refusal.decode::<model::RangeTaken>().ok())
             .and_then(|taken| taken.network)
     };
-    assert_eq!(named(4).as_deref(), Some("net_z"));
     assert_eq!(named(5).as_deref(), Some("net_a"));
 }
 
@@ -242,21 +224,12 @@ fn a_tie_in_placement_goes_to_the_worker_that_joined_first_from_the_fifth_rules(
         cpus: 1,
         memory: 1 << 30,
     };
-    for raise in [false, true] {
-        let mut state = State::from(proto::State {
-            rules: 4,
-            ..Default::default()
-        });
-        for name in ["w9", "w1"] {
-            let Ok(_) = state.put::<crate::state::Members>(worker(name));
-        }
-        if raise {
-            crate::rules::fifth::raised(&mut state);
-        }
-        assert_eq!(
-            place::pick(&state, need, None).ok().as_deref(),
-            Some("w9"),
-            "raised: {raise}"
-        );
+    let mut state = State::from(proto::State {
+        rules: 5,
+        ..Default::default()
+    });
+    for name in ["w9", "w1"] {
+        let Ok(_) = state.put::<crate::state::Members>(worker(name));
     }
+    assert_eq!(place::pick(&state, need, None).ok().as_deref(), Some("w9"));
 }

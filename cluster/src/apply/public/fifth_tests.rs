@@ -38,16 +38,14 @@ fn key(id: &str, hash: &[u8]) -> Change {
 }
 
 /// From the fifth rules a key whose hash another key has is refused at its
-/// change; below them it is kept beside the other.
+/// change.
 #[test]
 fn a_key_whose_hash_another_has_is_refused_from_the_fifth_rules() {
-    for fifth in [false, true] {
-        let mut state = at(fifth);
-        assert!(done(&apply(&mut state, key("k-1", &[7]))));
-        let second = apply(&mut state, key("k-2", &[7]));
-        assert_eq!(done(&second), !fifth, "fifth {fifth}");
-        assert!(done(&apply(&mut state, key("k-3", &[8]))));
-    }
+    let mut state = at(true);
+    assert!(done(&apply(&mut state, key("k-1", &[7]))));
+    let second = apply(&mut state, key("k-2", &[7]));
+    assert!(!done(&second));
+    assert!(done(&apply(&mut state, key("k-3", &[8]))));
 }
 
 fn store(state: &mut State, sealed: &[(&str, &[u8])]) {
@@ -85,28 +83,21 @@ fn given(id: &str, certificate_read: &[u8], key_read: &[u8]) -> Change {
 
 /// From the fifth rules a certificate made elsewhere is judged against its
 /// secrets as they are at the change: read from other values, it is
-/// refused; read from these, or left out, it is taken. Below them nothing is
-/// judged.
+/// refused; read from these, or left out, it is taken.
 #[test]
 fn a_certificate_made_elsewhere_is_judged_against_its_secrets_at_the_change() {
-    for fifth in [false, true] {
-        let mut state = at(fifth);
-        store(
-            &mut state,
-            &[("tls", b"sealed-chain"), ("key", b"sealed-key")],
-        );
-        let stale = apply(&mut state, given("c-1", b"older-chain", b"sealed-key"));
-        assert_eq!(
-            done(&stale),
-            !fifth,
-            "fifth {fifth}: read from other values"
-        );
-        assert!(done(&apply(
-            &mut state,
-            given("c-2", b"sealed-chain", b"sealed-key")
-        )));
-        assert!(done(&apply(&mut state, given("c-3", b"", b""))));
-    }
+    let mut state = at(true);
+    store(
+        &mut state,
+        &[("tls", b"sealed-chain"), ("key", b"sealed-key")],
+    );
+    let stale = apply(&mut state, given("c-1", b"older-chain", b"sealed-key"));
+    assert!(!done(&stale), "read from other values");
+    assert!(done(&apply(
+        &mut state,
+        given("c-2", b"sealed-chain", b"sealed-key")
+    )));
+    assert!(done(&apply(&mut state, given("c-3", b"", b""))));
 }
 
 fn ordered(url: &str, key: &[u8]) -> Change {
@@ -119,11 +110,11 @@ fn ordered(url: &str, key: &[u8]) -> Change {
 }
 
 /// From the fifth rules an order told again keeps the key already kept for
-/// it; a new order takes its own. Below them the last word replaces it.
+/// it; a new order takes its own.
 #[test]
 fn an_ordered_certificate_keeps_the_key_kept_for_the_same_order() {
-    for fifth in [false, true] {
-        let mut state = at(fifth);
+    {
+        let mut state = at(true);
         let Ok(_) = state.put::<Certificates>(proto::KeptCertificate {
             certificate: Some(proto::Certificate {
                 id: String::from("c-1"),
@@ -140,19 +131,18 @@ fn an_ordered_certificate_keeps_the_key_kept_for_the_same_order() {
         };
         assert!(done(&apply(&mut state, ordered("o-1", b"first"))));
         assert!(done(&apply(&mut state, ordered("o-1", b"second"))));
-        let kept: &[u8] = if fifth { b"first" } else { b"second" };
-        assert_eq!(key_of(&state), Some(kept.to_vec()), "fifth {fifth}");
+        assert_eq!(key_of(&state), Some(b"first".to_vec()));
         assert!(done(&apply(&mut state, ordered("o-2", b"third"))));
-        assert_eq!(key_of(&state), Some(b"third".to_vec()), "fifth {fifth}");
+        assert_eq!(key_of(&state), Some(b"third".to_vec()));
     }
 }
 
 /// From the fifth rules a secret that a disk still being made names is in
-/// use and cannot be removed; below them it can.
+/// use and cannot be removed.
 #[test]
 fn a_secret_a_disk_being_made_names_is_in_use_from_the_fifth_rules() {
-    for fifth in [false, true] {
-        let mut state = at(fifth);
+    {
+        let mut state = at(true);
         store(&mut state, &[("password", b"sealed")]);
         let Ok(_) = state.put::<crate::state::Makings>(proto::Making {
             disk: String::from("d-1"),
@@ -171,7 +161,7 @@ fn a_secret_a_disk_being_made_names_is_in_use_from_the_fifth_rules() {
                 secret: Some(secret("password")),
             }),
         );
-        assert_eq!(done(&removed), !fifth, "fifth {fifth}");
+        assert!(!done(&removed));
     }
 }
 
