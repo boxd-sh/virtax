@@ -289,6 +289,13 @@ if wanted G6; then
 say "G6: the head takes in what the released build keeps"
 g6=$root/wt-g6
 git -C "$clone" worktree add -q --detach "$g6" "$head_sha" >"$logs/g6-setup.log" 2>&1
+# From 0.1.10 a build knows rules 5 on only and reads no keep a build before
+# them wrote: the takes_in test and tool went with that, and G6 has nothing
+# to take in.
+g6from=$(sed -n 's/.*pub const APPLIES: proto::Applies = proto::Applies { from: \([0-9]*\),.*/\1/p' "$g6/cluster/src/lib.rs")
+if [ "${g6from:-1}" -ge 5 ]; then
+    echo "G6: the head's build knows rules $g6from on only: no keep below them to take in" | tee -a "$logs/gate.log"
+else
 [ -f "$g6/cluster/tests/takes_in.rs" ] && [ -f "$g6/cluster/examples/takes_in.rs" ] ||
     fail G6 "the head has no takes_in test or tool (#1103 is not in it)"
 (cd "$g6" && timeout $T cargo test -p virtax-cluster --test takes_in --target-dir "$root/target-head" -- --include-ignored) \
@@ -318,6 +325,7 @@ if (cd "$g6" && timeout $T cargo build -q -p virtax-cluster --example takes_in -
     g6tool worker-no-log 'rm -r "$at/keep/log"' 1 "takes_in: FAILED: the keep has no log/"
 else
     fail G6 "the takes_in example does not build (see g6-build.log)"
+fi
 fi
 fi
 

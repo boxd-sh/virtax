@@ -1,6 +1,6 @@
-//! Replays a COPY of a node's keep (state.sqlite, state.rows from rules 5,
-//! and log/) from where the node would start (a snapshot set aside, the row
-//! store, the replay base, else the kept state) to what its log has
+//! Replays a COPY of a node's keep (its store of rows, state.rows, and
+//! log/) from where the node would start (a snapshot set aside, else the row
+//! store) to what its log has
 //! committed, or to UPTO, by this build's rules, and writes the state,
 //! encoded, to OUT. It prints "from F at N bytes B" and exits 0; or, when
 //! this build is held up on the copy, writes the state it was held up on,
