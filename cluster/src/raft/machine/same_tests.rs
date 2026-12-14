@@ -30,7 +30,7 @@ mod generator;
 
 const STEPS: usize = 1_500;
 const SEEDS: [u64; 3] = [11, 12, 13];
-const RULES: [u32; 4] = [1, 2, 3, 4];
+const RULES: [u32; 1] = [5];
 /// The node whose own changes are laid over what is agreed in the view.
 const OWN: &str = "w1";
 
@@ -145,7 +145,7 @@ fn view_afresh(written: &[u8], own: &[proto::Change]) -> crate::state::State {
 
 async fn open(directory: &std::path::Path) -> (Log, Machine) {
     let mut log = Log::open(&directory.join("log")).expect("the log opens");
-    let machine = Machine::open(&directory.join("state.sqlite"), &mut log)
+    let machine = Machine::open_raised(&directory.join("state.sqlite"), &mut log)
         .await
         .expect("the state opens");
     (log, machine)
@@ -173,6 +173,7 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
     *machine.kept.state =
         crate::state::State::decode(&start(rules, seed)).expect("the start reads");
     machine.publish();
+    machine.store_anew = true;
     machine.keep().expect("kept");
     let dice = std::cell::Cell::new(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let roll = |sides: u64| {

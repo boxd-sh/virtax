@@ -39,7 +39,7 @@ fn entry(index: u64) -> EntryOf<Types> {
             name: format!("w{index}"),
             at: format!("10.0.{}.{}", index / 200, index % 200),
             kind: proto::NodeKind::Worker as i32,
-            applies: None,
+            applies: Some(crate::APPLIES),
         }),
         1 => Kind::CreateNetwork(proto::CreateNetwork {
             id: format!("n{index}"),
@@ -60,7 +60,11 @@ fn uncrashed(through: u64) -> (State, StoredMembershipOf<Types>, Option<LogIdOf<
     let mut kept = Kept {
         applied: None,
         membership: StoredMembershipOf::<Types>::default(),
-        state: Box::default(),
+        state: Box::new({
+            let mut state = State::default();
+            crate::rules::fifth::raised(&mut state);
+            state
+        }),
         touched: Default::default(),
     };
     for index in 1..=through {
@@ -90,7 +94,7 @@ struct Node {
 impl Node {
     async fn open(directory: &std::path::Path, keeping: usize) -> Self {
         let mut log = Log::open(&directory.join("log")).expect("the log opens");
-        let mut machine = Machine::open(&directory.join("state.sqlite"), &mut log)
+        let mut machine = Machine::open_raised(&directory.join("state.sqlite"), &mut log)
             .await
             .expect("the state opens");
         machine.keep_after_entries = keeping;
@@ -104,7 +108,12 @@ impl Node {
     /// Stops as a crash would: nothing is kept on the way out.
     async fn killed(self, keeping: usize) -> Self {
         let directory = self.directory.clone();
-        std::mem::forget(self.machine);
+        let mut machine = self.machine;
+        if let Some(mut keeping) = machine.keeping.take() {
+            keeping.kill();
+        }
+        drop(machine.store.take());
+        std::mem::forget(machine);
         drop(self.log);
         Self::open(&directory, keeping).await
     }

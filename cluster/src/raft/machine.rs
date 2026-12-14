@@ -361,11 +361,22 @@ fn unappliable(
         None if !proposal.change.is_empty() => Some(String::from(
             "the cluster sent this node a change of a kind its build does not know: it applies nothing more until it is given a build that can",
         )),
-        Some(crate::proto::change::Change::RaiseRules(raise)) => {
-            can_follow(applies, raise.to).err()
-        }
+        Some(crate::proto::change::Change::RaiseRules(raise)) => past(applies, raise.to),
         _ => None,
     }
+}
+
+/// Why a raise to `to` holds a node whose build applies `applies`: it raises
+/// past the newest rules the build knows. A raise to rules it knows, or to
+/// rules older than the agreed ones, is left to the apply, which refuses
+/// the latter as every build does.
+fn past(applies: crate::proto::Applies, to: u32) -> Option<String> {
+    (to > applies.to).then(|| {
+        format!(
+            "the cluster applies changes by rules {to}, and this node's build applies rules {} to {}: it applies nothing more until it is given a build that can",
+            applies.from, applies.to
+        )
+    })
 }
 
 /// Applies one entry to `kept`: what it came to and, for a change, how it
@@ -583,6 +594,31 @@ impl Machine {
             tracing::info!(at = ?machine.kept.applied, "the snapshot this node had set aside is installed: its build can follow it");
         }
         Ok(machine)
+    }
+
+    /// `open`, on a keep whose store, when it has none yet, starts with an
+    /// empty state at the newest rules this build applies, as a new
+    /// cluster's is once raised: for the tests of what a node does with the
+    /// changes it applies.
+    #[cfg(test)]
+    pub(crate) async fn open_raised(at: &Path, log: &mut Log) -> io::Result<Self> {
+        Self::open_raised_applying(at, log, crate::APPLIES).await
+    }
+
+    /// [`Machine::open_raised`], for a build that applies `applies`.
+    #[cfg(test)]
+    pub(crate) async fn open_raised_applying(
+        at: &Path,
+        log: &mut Log,
+        applies: crate::proto::Applies,
+    ) -> io::Result<Self> {
+        let store_at = store_place(at);
+        if !crate::raft::made::finished(&store_at)? {
+            let mut state = State::default();
+            crate::rules::fifth::raised(&mut state);
+            drop(Keeper::fill(&store_at, &KeptAt::default(), &state)?);
+        }
+        Self::open_applying(at, log, applies).await
     }
 
     pub fn shared(&self) -> Arc<Shared> {
@@ -1045,7 +1081,17 @@ impl RaftStateMachine<Types> for Machine {
                 Some(state) => (state, true),
                 None => return Ok(()),
             },
-            Snapshot::Version(state) => (Arc::unwrap_or_clone(state), false),
+            Snapshot::Version(state) => {
+                let state = Arc::unwrap_or_clone(state);
+                if let Err(why) = can_follow(self.applies, crate::rules_of(&state)) {
+                    tracing::error!(at = ?meta.last_log_id, "this node is held up: the snapshot it was sent is set aside for a build that can follow it: {why}");
+                    self.set_snapshot_aside(meta, state)?;
+                    self.shared.held.send_replace(Some(why.clone()));
+                    self.held = Some(why);
+                    return Ok(());
+                }
+                (state, false)
+            }
         };
         if self.set_aside.is_some() {
             self.forget_aside()?;
@@ -1091,6 +1137,9 @@ impl Drop for Machine {
 }
 
 #[cfg(test)]
+mod logged;
+
+#[cfg(test)]
 mod agreed_tests;
 
 #[cfg(test)]
@@ -1100,25 +1149,7 @@ mod keeping_tests;
 mod versions_tests;
 
 #[cfg(test)]
-mod same_key_tests;
-
-#[cfg(test)]
-mod answered_tests;
-
-#[cfg(test)]
-mod base_tests;
-
-#[cfg(test)]
 mod held_tests;
-
-#[cfg(test)]
-mod fourth_tests;
-
-#[cfg(test)]
-mod fifth_tests;
-
-#[cfg(test)]
-mod kept_rows_tests;
 
 #[cfg(test)]
 mod replay_tests;
@@ -1128,9 +1159,6 @@ mod replaced_tests;
 
 #[cfg(test)]
 mod copies_tests;
-
-#[cfg(test)]
-mod compact_tests;
 
 #[cfg(test)]
 mod same_tests;

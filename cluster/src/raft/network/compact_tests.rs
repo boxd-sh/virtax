@@ -15,7 +15,9 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
 use super::*;
-use crate::proto::{LearnAnswer, RestoreAnswer, VoteAnswer, VoteRequest as Asked, replica_server};
+use crate::proto::{
+    LearnAnswer, RestoreAnswer, RestoreRequest, VoteAnswer, VoteRequest as Asked, replica_server,
+};
 use crate::raft::{Appended, Proposal};
 
 /// A peer that answers each learn with the next of `says` (whether it reads

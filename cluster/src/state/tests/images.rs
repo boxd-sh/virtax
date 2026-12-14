@@ -687,7 +687,7 @@ fn join() -> proto::Change {
             name: String::from("w1"),
             at: String::from("10.0.0.1"),
             kind: proto::NodeKind::Worker as i32,
-            applies: Some(crate::APPLIES),
+            applies: Some(crate::proto::Applies { from: 1, to: 5 }),
         })),
     }
 }

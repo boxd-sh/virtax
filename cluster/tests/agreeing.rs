@@ -502,7 +502,7 @@ fn joined(name: &str) -> Change {
             name: name.to_owned(),
             at: String::from("10.0.0.9"),
             kind: kind as i32,
-            applies: Some(virtax_cluster::proto::Applies { from: 1, to: 4 }),
+            applies: Some(virtax_cluster::APPLIES),
         })),
     }
 }
@@ -1264,8 +1264,8 @@ async fn a_control_node_answers_its_volumes_in_the_order_the_state_lists_them() 
             .into_inner();
         assert_eq!(
             names(every),
-            ["dsk-b", "dsk-a"],
-            "as the disks were made, not by name"
+            ["dsk-a", "dsk-b"],
+            "as the state lists them: from rules 5, every kind in the order of its keys"
         );
         let one = nodes
             .volumes(virtax_cluster::proto::VolumesRequest {

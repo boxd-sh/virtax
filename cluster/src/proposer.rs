@@ -242,12 +242,12 @@ impl Proposer {
 
     /// Raises a new cluster, before `change` and anything else is agreed, to
     /// the newest rules this build applies: its first change. A change asked
-    /// before it waits for that one entry. Nothing is done for a raise, nor
-    /// once the cluster's rules are raised.
+    /// before it waits for that one entry. Nothing is done for that raise
+    /// itself, nor once the cluster's rules are raised.
     async fn founded(&self, from: &str, change: &Change) -> Result<(), NotProposed> {
         if matches!(
-            change.change,
-            Some(crate::proto::change::Change::RaiseRules(_))
+            &change.change,
+            Some(crate::proto::change::Change::RaiseRules(raise)) if raise.to == crate::APPLIES.to
         ) {
             return Ok(());
         }

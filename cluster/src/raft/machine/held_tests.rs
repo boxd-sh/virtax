@@ -30,7 +30,7 @@ fn joined(index: u64) -> EntryOf<Types> {
                 name: format!("w{index}"),
                 at: format!("10.0.0.{index}"),
                 kind: proto::NodeKind::Worker as i32,
-                applies: Some(proto::Applies { from: 1, to: 2 }),
+                applies: Some(proto::Applies { from: 5, to: 6 }),
             })),
         }
         .encode_to_vec(),
@@ -54,7 +54,7 @@ fn told(index: u64, node: &str) -> EntryOf<Types> {
             change: Some(Kind::Built(proto::Built {
                 node: String::from(node),
                 build: String::from("b"),
-                applies: Some(proto::Applies { from: 1, to: 2 }),
+                applies: Some(proto::Applies { from: 5, to: 6 }),
             })),
         }
         .encode_to_vec(),
@@ -80,8 +80,8 @@ fn names(state: &State) -> Vec<String> {
         .collect()
 }
 
-const FIRST: proto::Applies = proto::Applies { from: 1, to: 1 };
-const NEWER: proto::Applies = proto::Applies { from: 1, to: 2 };
+const FIRST: proto::Applies = proto::Applies { from: 5, to: 5 };
+const NEWER: proto::Applies = proto::Applies { from: 5, to: 6 };
 
 async fn written(log: &mut Log, entries: Vec<EntryOf<Types>>) {
     let last = entries.last().map(|entry| entry.log_id).expect("entries");
@@ -96,10 +96,10 @@ async fn a_node_whose_build_cannot_follow_a_raise_applies_nothing_from_it_on_and
  {
     let directory = tempfile::tempdir().expect("a directory");
     let state = directory.path().join("state.sqlite");
-    let entries = || vec![joined(1), told(2, "w1"), raised(3, 2), joined(4)];
+    let entries = || vec![joined(1), told(2, "w1"), raised(3, 6), joined(4)];
     {
         let mut log = Log::open(&directory.path().join("log")).expect("the log opens");
-        let mut machine = Machine::open_applying(&state, &mut log, FIRST)
+        let mut machine = Machine::open_raised_applying(&state, &mut log, FIRST)
             .await
             .expect("the state opens");
         written(&mut log, entries()).await;
@@ -114,12 +114,12 @@ async fn a_node_whose_build_cannot_follow_a_raise_applies_nothing_from_it_on_and
             ["w1"],
             "nothing from the raise on"
         );
-        assert_eq!(crate::rules_of(&machine.kept.state), 1);
+        assert_eq!(crate::rules_of(&machine.kept.state), 5);
         assert!(
             machine
                 .shared()
                 .held()
-                .is_some_and(|why| why.contains("rules 2"))
+                .is_some_and(|why| why.contains("rules 6"))
         );
         assert_eq!(machine.shared().current().at, Position(2));
         assert!(
@@ -129,7 +129,7 @@ async fn a_node_whose_build_cannot_follow_a_raise_applies_nothing_from_it_on_and
     }
     {
         let mut log = Log::open(&directory.path().join("log")).expect("the log opens");
-        let machine = Machine::open_applying(&state, &mut log, FIRST)
+        let machine = Machine::open_raised_applying(&state, &mut log, FIRST)
             .await
             .expect("the state opens");
         assert_eq!(
@@ -141,7 +141,7 @@ async fn a_node_whose_build_cannot_follow_a_raise_applies_nothing_from_it_on_and
     }
     {
         let mut log = Log::open(&directory.path().join("log")).expect("the log opens");
-        let machine = Machine::open_applying(&state, &mut log, NEWER)
+        let machine = Machine::open_raised_applying(&state, &mut log, NEWER)
             .await
             .expect("the state opens");
         assert_eq!(
@@ -149,19 +149,19 @@ async fn a_node_whose_build_cannot_follow_a_raise_applies_nothing_from_it_on_and
             ["w1", "w4"],
             "a build that can catches up from where it stopped"
         );
-        assert_eq!(crate::rules_of(&machine.kept.state), 2);
+        assert_eq!(crate::rules_of(&machine.kept.state), 6);
         assert_eq!(machine.shared().held(), None);
     }
     {
         let mut log = Log::open(&directory.path().join("log")).expect("the log opens");
-        let machine = Machine::open_applying(&state, &mut log, FIRST)
+        let machine = Machine::open_raised_applying(&state, &mut log, FIRST)
             .await
             .expect("the state opens");
         assert!(
             machine
                 .shared()
                 .held()
-                .is_some_and(|why| why.contains("rules 2")),
+                .is_some_and(|why| why.contains("rules 6")),
             "an older build again is held from the start: the state is at rules it cannot apply"
         );
     }
@@ -172,7 +172,7 @@ async fn a_change_of_a_kind_the_build_does_not_know_holds_the_node_at_it() {
     let directory = tempfile::tempdir().expect("a directory");
     let mut log = Log::open(&directory.path().join("log")).expect("the log opens");
     let mut machine =
-        Machine::open_applying(&directory.path().join("state.sqlite"), &mut log, FIRST)
+        Machine::open_raised_applying(&directory.path().join("state.sqlite"), &mut log, FIRST)
             .await
             .expect("the state opens");
     let entries = || vec![joined(1), unknown(2), joined(3)];
@@ -197,21 +197,17 @@ async fn a_control_node_whose_build_cannot_apply_the_agreed_rules_takes_no_part(
     let directory = tempfile::tempdir().expect("a directory");
     let keep = directory.path().join("ctl-0");
     std::fs::create_dir_all(&keep).expect("its keep");
-    {
-        let mut log = Log::open(&keep.join("log")).expect("the log opens");
-        let mut machine = Machine::open_applying(
-            &keep.join("state.sqlite"),
-            &mut log,
-            proto::Applies {
-                from: 1,
-                to: crate::APPLIES.to + 1,
-            },
+    let mut newer = State::default();
+    crate::rules::fifth::raised(&mut newer);
+    newer.set_rules(crate::APPLIES.to + 1);
+    drop(
+        Keeper::fill(
+            &store_place(&keep.join("state.sqlite")),
+            &KeptAt::default(),
+            &newer,
         )
-        .await
-        .expect("the state opens");
-        machine.kept.state.set_rules(crate::APPLIES.to + 1);
-        machine.keep().expect("kept as a newer build left it");
-    }
+        .expect("kept as a newer build left it"),
+    );
     let common: crate::Common = toml::from_str(
         "controls = [{ name = \"ctl-0\", at = \"127.0.0.1\" }]\nkek = \"kek\"\nnode_key = \"node\"",
     )
@@ -227,7 +223,7 @@ async fn a_control_node_whose_build_cannot_apply_the_agreed_rules_takes_no_part(
     }
 }
 
-fn snapshot_at(index: u64, rules: u32) -> (SnapshotMetaOf<Types>, Vec<u8>) {
+fn snapshot_at(index: u64, rules: u32) -> (SnapshotMetaOf<Types>, Snapshot) {
     let mut state = crate::state::State::from(proto::State {
         rules,
         ..Default::default()
@@ -246,7 +242,7 @@ fn snapshot_at(index: u64, rules: u32) -> (SnapshotMetaOf<Types>, Vec<u8>) {
             last_log_id: Some(id(index)),
             last_membership: StoredMembershipOf::<Types>::default(),
         },
-        state.encode_to_vec(),
+        Snapshot::Version(Arc::new(state)),
     )
 }
 
@@ -258,7 +254,7 @@ async fn a_snapshot_a_held_node_cannot_follow_is_set_aside_told_as_applied_and_i
     let log = || Log::open(&directory.path().join("log")).expect("the log opens");
     {
         let mut log = log();
-        let mut machine = Machine::open_applying(&state, &mut log, FIRST)
+        let mut machine = Machine::open_raised_applying(&state, &mut log, FIRST)
             .await
             .expect("the state opens");
         written(&mut log, vec![joined(1)]).await;
@@ -266,16 +262,16 @@ async fn a_snapshot_a_held_node_cannot_follow_is_set_aside_told_as_applied_and_i
             .apply(tokio_stream::iter([Ok((joined(1), None))]))
             .await
             .expect("applied");
-        let (meta, bytes) = snapshot_at(10, 2);
+        let (meta, bytes) = snapshot_at(10, 6);
         machine
-            .install_snapshot(&meta, bytes.into())
+            .install_snapshot(&meta, bytes)
             .await
             .expect("a snapshot it cannot follow is taken, set aside");
         assert!(
             machine
                 .shared()
                 .held()
-                .is_some_and(|why| why.contains("rules 2"))
+                .is_some_and(|why| why.contains("rules 6"))
         );
         assert_eq!(
             names(&machine.kept.state),
@@ -291,7 +287,7 @@ async fn a_snapshot_a_held_node_cannot_follow_is_set_aside_told_as_applied_and_i
     }
     {
         let mut log = log();
-        let mut machine = Machine::open_applying(&state, &mut log, FIRST)
+        let mut machine = Machine::open_raised_applying(&state, &mut log, FIRST)
             .await
             .expect("the held build starts again");
         assert!(machine.shared().held().is_some());
@@ -305,7 +301,7 @@ async fn a_snapshot_a_held_node_cannot_follow_is_set_aside_told_as_applied_and_i
     }
     {
         let mut log = log();
-        let mut machine = Machine::open_applying(&state, &mut log, NEWER)
+        let mut machine = Machine::open_raised_applying(&state, &mut log, NEWER)
             .await
             .expect("a build that can follow starts");
         assert_eq!(machine.shared().held(), None);
@@ -314,13 +310,13 @@ async fn a_snapshot_a_held_node_cannot_follow_is_set_aside_told_as_applied_and_i
             ["w9"],
             "the snapshot set aside is installed"
         );
-        assert_eq!(crate::rules_of(&machine.kept.state), 2);
+        assert_eq!(crate::rules_of(&machine.kept.state), 6);
         let (applied, _) = machine.applied_state().await.expect("applied state");
         assert_eq!(applied, Some(id(10)));
     }
     {
         let mut log = log();
-        let machine = Machine::open_applying(&state, &mut log, NEWER)
+        let machine = Machine::open_raised_applying(&state, &mut log, NEWER)
             .await
             .expect("and starts again");
         assert_eq!(
@@ -337,12 +333,12 @@ async fn a_wait_for_a_change_this_node_will_never_show_ends_with_what_holds_it_u
     let directory = tempfile::tempdir().expect("a directory");
     let mut log = Log::open(&directory.path().join("log")).expect("the log opens");
     let mut machine =
-        Machine::open_applying(&directory.path().join("state.sqlite"), &mut log, FIRST)
+        Machine::open_raised_applying(&directory.path().join("state.sqlite"), &mut log, FIRST)
             .await
             .expect("the state opens");
     let repository = crate::Repository::new(Some(machine.shared()), "w1");
     let waiting = tokio::spawn(async move { repository.reached(Position(3)).await });
-    let entries = || vec![joined(1), raised(2, 2), joined(3)];
+    let entries = || vec![joined(1), raised(2, 6), joined(3)];
     written(&mut log, entries()).await;
     machine
         .apply(tokio_stream::iter(
@@ -355,7 +351,7 @@ async fn a_wait_for_a_change_this_node_will_never_show_ends_with_what_holds_it_u
         .expect("the wait ends")
         .expect("the waiting task");
     assert!(
-        matches!(&ended, Err(crate::Held(why)) if why.contains("rules 2")),
+        matches!(&ended, Err(crate::Held(why)) if why.contains("rules 6")),
         "{ended:?}"
     );
     let again = crate::Repository::new(Some(machine.shared()), "w1");
@@ -382,9 +378,10 @@ async fn a_raft_node_whose_snapshot_was_set_aside_and_its_log_purged_starts_agai
     std::fs::create_dir_all(&keep).expect("its keep");
     {
         let mut log = Log::open(&keep.join("log")).expect("the log opens");
-        let mut machine = Machine::open_applying(&keep.join("state.sqlite"), &mut log, FIRST)
-            .await
-            .expect("the state opens");
+        let mut machine =
+            Machine::open_raised_applying(&keep.join("state.sqlite"), &mut log, FIRST)
+                .await
+                .expect("the state opens");
         let entries = |last: u64| {
             std::iter::once(EntryOf::<Types>::new_blank(id(0)))
                 .chain((1..=last).map(joined))
@@ -397,9 +394,9 @@ async fn a_raft_node_whose_snapshot_was_set_aside_and_its_log_purged_starts_agai
             ))
             .await
             .expect("applied up to 5: the snapshot at 10 comes from ahead of it");
-        let (meta, bytes) = snapshot_at(10, 2);
+        let (meta, bytes) = snapshot_at(10, 6);
         machine
-            .install_snapshot(&meta, bytes.into())
+            .install_snapshot(&meta, bytes)
             .await
             .expect("set aside");
         log.purge(id(10))
@@ -411,7 +408,7 @@ async fn a_raft_node_whose_snapshot_was_set_aside_and_its_log_purged_starts_agai
     let (raft, shared) = super::super::start_applying(&name, &keep, network(), FIRST)
         .await
         .expect("a raft node on the build that could not follow starts again");
-    assert!(shared.held().is_some_and(|why| why.contains("rules 2")));
+    assert!(shared.held().is_some_and(|why| why.contains("rules 6")));
     raft.shutdown().await.expect("it stops");
     drop(raft);
     let (raft, shared) = super::super::start_applying(&name, &keep, network(), NEWER)
@@ -427,7 +424,7 @@ async fn a_raft_node_whose_snapshot_was_set_aside_and_its_log_purged_starts_agai
 }
 
 #[tokio::test]
-async fn a_replay_refuses_a_log_purged_past_the_kept_state_and_replays_a_whole_one() {
+async fn a_replay_refuses_a_log_purged_past_the_kept_state_and_replays_from_the_store() {
     use openraft::storage::RaftLogStorage;
 
     let directory = tempfile::tempdir().expect("a directory");
@@ -435,9 +432,10 @@ async fn a_replay_refuses_a_log_purged_past_the_kept_state_and_replays_a_whole_o
     std::fs::create_dir_all(&keep).expect("the copy");
     {
         let mut log = Log::open(&keep.join("log")).expect("the log opens");
-        let mut machine = Machine::open_applying(&keep.join("state.sqlite"), &mut log, FIRST)
-            .await
-            .expect("the state opens");
+        let mut machine =
+            Machine::open_raised_applying(&keep.join("state.sqlite"), &mut log, FIRST)
+                .await
+                .expect("the state opens");
         let entries = |last: u64| (1..=last).map(joined).collect::<Vec<_>>();
         written(&mut log, entries(6)).await;
         machine
@@ -446,7 +444,7 @@ async fn a_replay_refuses_a_log_purged_past_the_kept_state_and_replays_a_whole_o
             ))
             .await
             .expect("applied up to 3");
-        machine.keep().expect("kept at 3, the replay base");
+        machine.keep().expect("kept at 3");
         machine
             .apply(tokio_stream::iter(
                 entries(5)[3..]
@@ -465,8 +463,8 @@ async fn a_replay_refuses_a_log_purged_past_the_kept_state_and_replays_a_whole_o
         .expect("a whole log replays");
     assert_eq!(
         from,
-        Some(3),
-        "it starts from the replay base, not the kept state"
+        Some(5),
+        "it starts from the store, where it was last kept"
     );
     assert_eq!(at, 6);
     assert_eq!(names(&state), ["w1", "w2", "w3", "w4", "w5", "w6"]);
@@ -478,9 +476,10 @@ async fn a_replay_refuses_a_log_purged_past_the_kept_state_and_replays_a_whole_o
     std::fs::create_dir_all(&broken).expect("another copy");
     {
         let mut log = Log::open(&broken.join("log")).expect("the log opens");
-        let mut machine = Machine::open_applying(&broken.join("state.sqlite"), &mut log, FIRST)
-            .await
-            .expect("the state opens");
+        let mut machine =
+            Machine::open_raised_applying(&broken.join("state.sqlite"), &mut log, FIRST)
+                .await
+                .expect("the state opens");
         written(&mut log, (1..=12).map(joined).collect()).await;
         machine
             .apply(tokio_stream::iter(
@@ -510,18 +509,19 @@ async fn a_replay_of_a_copy_with_a_snapshot_set_aside_says_it_starts_from_that_s
     let keep = directory.path().to_path_buf();
     {
         let mut log = Log::open(&keep.join("log")).expect("the log opens");
-        let mut machine = Machine::open_applying(&keep.join("state.sqlite"), &mut log, FIRST)
-            .await
-            .expect("the state opens");
+        let mut machine =
+            Machine::open_raised_applying(&keep.join("state.sqlite"), &mut log, FIRST)
+                .await
+                .expect("the state opens");
         written(&mut log, vec![joined(1)]).await;
         machine
             .apply(tokio_stream::iter([Ok((joined(1), None))]))
             .await
             .expect("applied");
-        machine.keep().expect("kept at 1, the replay base");
-        let (meta, bytes) = snapshot_at(10, 2);
+        machine.keep().expect("kept at 1");
+        let (meta, bytes) = snapshot_at(10, 6);
         machine
-            .install_snapshot(&meta, bytes.into())
+            .install_snapshot(&meta, bytes)
             .await
             .expect("set aside by a build that cannot follow it");
         assert!(machine.set_aside.is_some());
@@ -529,14 +529,14 @@ async fn a_replay_of_a_copy_with_a_snapshot_set_aside_says_it_starts_from_that_s
     }
     let super::super::Replayed {
         from, at, state, ..
-    } = super::super::replay(&keep, None)
+    } = super::super::replay_applying(&keep, None, NEWER)
         .await
         .expect("a build that can follow the snapshot replays from it");
-    assert_eq!(
-        from,
-        Some(10),
-        "where open started, not the replay base at 1"
-    );
+    assert_eq!(from, Some(10), "where open started, not the store at 1");
     assert_eq!(at, 12);
-    assert_eq!(names(&state), ["w9", "w11", "w12"]);
+    assert_eq!(
+        names(&state),
+        ["w11", "w12", "w9"],
+        "every kind stands in the order of its keys"
+    );
 }
