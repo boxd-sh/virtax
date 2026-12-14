@@ -197,6 +197,7 @@ function Navigation({
 export function Frame({
   title,
   groups,
+  above,
   top,
   warning,
   person,
@@ -207,6 +208,7 @@ export function Frame({
 }: {
   title: string;
   groups: Group[];
+  above?: ReactNode;
   top?: ReactNode;
   warning?: { title: string; says: string };
   person: { name?: string; email: string };
@@ -240,40 +242,43 @@ export function Frame({
   );
 
   return (
-    <div className="flex h-full min-h-0 bg-surface text-text">
-      {!narrow && navigation}
-      {narrow && unfolded && (
-        <div className="fixed inset-0 z-sheet">
-          <div className="absolute inset-0 bg-overlay/50 animate-in fade-in-0 duration-240" onClick={() => setUnfolded(false)} />
-          <div className="relative h-full w-fit shadow-sheet animate-in slide-in-from-left duration-240 ease-settle">{navigation}</div>
-        </div>
-      )}
-      <div className="flex min-w-0 flex-1 flex-col">
-        <div className="flex h-top shrink-0 items-center gap-m border-b border-line px-page">
-          {narrow && (
-            <button
-              type="button"
-              aria-label="Navigation"
-              aria-expanded={unfolded}
-              onClick={() => setUnfolded(true)}
-              className="-ml-s flex size-control items-center justify-center rounded-m transition-colors duration-quick outline-none hover:bg-hover focus-visible:ring-[3px] focus-visible:ring-focus"
-            >
-              <Logo form="mark" />
-            </button>
-          )}
-          <div className="ml-auto flex min-w-0 items-center gap-m">{top}</div>
-        </div>
-        {warning && (
-          <div role="alert" className="flex shrink-0 flex-wrap items-baseline gap-x-s gap-y-xs border-b border-line bg-warning-soft px-page py-s text-text">
-            <span className="font-medium text-warning">{warning.title}</span>
-            <span>{warning.says}</span>
+    <div className="flex h-full min-h-0 flex-col bg-surface text-text">
+      {above}
+      <div className="flex min-h-0 flex-1">
+        {!narrow && navigation}
+        {narrow && unfolded && (
+          <div className="fixed inset-0 z-sheet">
+            <div className="absolute inset-0 bg-overlay/50 animate-in fade-in-0 duration-240" onClick={() => setUnfolded(false)} />
+            <div className="relative h-full w-fit shadow-sheet animate-in slide-in-from-left duration-240 ease-settle">{navigation}</div>
           </div>
         )}
-        <main ref={page} data-fill-root className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto w-full max-w-[1440px] px-page pt-xl pb-page">
-            <Fills top={page}>{children}</Fills>
+        <div className="flex min-w-0 flex-1 flex-col">
+          <div className="flex h-top shrink-0 items-center gap-m border-b border-line px-page">
+            {narrow && (
+              <button
+                type="button"
+                aria-label="Navigation"
+                aria-expanded={unfolded}
+                onClick={() => setUnfolded(true)}
+                className="-ml-s flex size-control items-center justify-center rounded-m transition-colors duration-quick outline-none hover:bg-hover focus-visible:ring-[3px] focus-visible:ring-focus"
+              >
+                <Logo form="mark" />
+              </button>
+            )}
+            <div className="ml-auto flex min-w-0 items-center gap-m">{top}</div>
           </div>
-        </main>
+          {warning && (
+            <div role="alert" className="flex shrink-0 flex-wrap items-baseline gap-x-s gap-y-xs border-b border-line bg-warning-soft px-page py-s text-text">
+              <span className="font-medium text-warning">{warning.title}</span>
+              <span>{warning.says}</span>
+            </div>
+          )}
+          <main ref={page} data-fill-root className="min-h-0 flex-1 overflow-y-auto">
+            <div className="mx-auto w-full max-w-[1440px] px-page pt-xl pb-page">
+              <Fills top={page}>{children}</Fills>
+            </div>
+          </main>
+        </div>
       </div>
       <Notices />
       <Confirms />

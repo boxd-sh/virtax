@@ -14,10 +14,16 @@ use virtax_control_api::cluster::cluster_server::{Cluster, ClusterServer};
 use virtax_control_api::cluster::{
     Event, EventsRequest, MachinePhase, NoSuchNode, NodeAnswer, NodeRequest, event, node_answer,
 };
+use virtax_control_api::license::license_server::{License, LicenseServer};
+use virtax_control_api::license::{
+    InstallRequest, LicenseSeen, NotTaken, Rejection, RemoveRequest, license_seen,
+};
 use virtax_control_api::machine::machine_server::{Machine, MachineServer};
 use virtax_control_api::machine::{
     Chunk, ConsoleRequest, GetRequest, UpdateRequest, console_request,
 };
+use virtax_control_api::usage_reports::usage_reports_server::{UsageReports, UsageReportsServer};
+use virtax_control_api::usage_reports::{Because, Reporting};
 use virtax_machine::proto::{
     BlockDevice, Described, Device, Kind, Labels, Phase, Shape, Tags, device,
 };
@@ -159,6 +165,55 @@ impl Cluster for Fake {
     }
 }
 
+#[tonic::async_trait]
+impl License for Fake {
+    async fn install(
+        &self,
+        _request: Request<InstallRequest>,
+    ) -> Result<Response<LicenseSeen>, Status> {
+        Err(virtax_program::failure(
+            Code::InvalidArgument,
+            "the text is not a license this cluster takes",
+            "virtax.control.license.NotTaken",
+            &NotTaken {
+                why: Rejection::NotALicense.into(),
+            },
+        ))
+    }
+
+    async fn get(
+        &self,
+        _request: Request<virtax_control_api::license::GetRequest>,
+    ) -> Result<Response<LicenseSeen>, Status> {
+        Ok(Response::new(LicenseSeen {
+            cluster: None,
+            state: Some(license_seen::State::None(license_seen::Unheld {})),
+        }))
+    }
+
+    async fn remove(
+        &self,
+        _request: Request<RemoveRequest>,
+    ) -> Result<Response<LicenseSeen>, Status> {
+        Err(Status::not_found("the cluster has no license"))
+    }
+}
+
+#[tonic::async_trait]
+impl UsageReports for Fake {
+    async fn get(
+        &self,
+        _request: Request<virtax_control_api::usage_reports::GetRequest>,
+    ) -> Result<Response<Reporting>, Status> {
+        Ok(Response::new(Reporting {
+            sent: false,
+            because: Because::NoClusterId.into(),
+            last: None,
+            next: None,
+        }))
+    }
+}
+
 async fn fake() -> Api {
     let listener = TcpListener::bind(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0))
         .await
@@ -168,6 +223,8 @@ async fn fake() -> Api {
         Server::builder()
             .add_service(MachineServer::new(Fake))
             .add_service(ClusterServer::new(Fake))
+            .add_service(LicenseServer::new(Fake))
+            .add_service(UsageReportsServer::new(Fake))
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
     Api::new(virtax_client::reach_addresses(vec![at], None).route())
@@ -408,4 +465,48 @@ async fn an_operation_that_answers_once_is_not_followed() {
         .expect("get answers once");
 
     assert_eq!(refused.class, Class::Invalid);
+}
+
+#[tokio::test]
+async fn the_license_and_the_usage_reports_come_back_in_the_spec_shape() {
+    let api = fake().await;
+
+    let license = api
+        .ask(asked("license", "get", json!({})), Some(&token()))
+        .await
+        .expect("the license is told");
+    let reporting = api
+        .ask(asked("usageReports", "get", json!({})), Some(&token()))
+        .await
+        .expect("the reports are told");
+
+    assert_eq!(license, json!({ "state": "none" }));
+    assert_eq!(
+        reporting,
+        json!({ "sent": false, "because": "no-cluster-id" })
+    );
+}
+
+#[tokio::test]
+async fn a_text_that_is_not_a_license_comes_back_with_its_reason_alone() {
+    let api = fake().await;
+    let text = "virtax-lic1_not-really";
+
+    let failure = api
+        .ask(
+            asked("license", "install", json!({ "text": text })),
+            Some(&token()),
+        )
+        .await
+        .expect_err("the text is not taken");
+
+    assert_eq!(
+        failure.to_json(),
+        json!({
+            "failure": "invalid",
+            "reason": "the text is not a license this cluster takes",
+            "why": "not-a-license",
+        })
+    );
+    assert!(!failure.to_json().to_string().contains(text));
 }

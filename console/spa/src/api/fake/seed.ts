@@ -73,6 +73,8 @@ export function seedRows(): World {
 function seedWorld(): World {
   const world = seedEmpty();
   world.provider = "https://accounts.google.com";
+  world.cluster = "0f3c9a7e5b2d4c81a6e9f0b1c2d3e4f5";
+  world.lastReport = ago(60 * 23);
   const history: { body: EventBody; secondsAgo: number }[] = [];
   const happened = (secondsAgo: number, body: EventBody): void => {
     history.push({ body, secondsAgo });

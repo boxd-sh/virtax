@@ -8,6 +8,7 @@ import { fsArea } from "./fs";
 import { gatewayArea, portArea, rangeArea } from "./ingress";
 import { insideArea } from "./inside";
 import { enliven } from "./life";
+import { licenseArea, usageReportsArea } from "./license";
 import { machineArea } from "./machine";
 import { hostArea, zoneArea } from "./names";
 import { networkArea } from "./network";
@@ -45,5 +46,7 @@ export function fakeApi(face: () => Face): Api {
     gateway: gatewayArea(ctx),
     hostService: hostServiceArea(ctx),
     guestService: guestServiceArea(ctx),
+    license: licenseArea(ctx),
+    usageReports: usageReportsArea(ctx),
   };
 }

@@ -5,6 +5,7 @@ import type { Event } from "../types/control";
 import type { Gateway } from "../types/gateways";
 import type { PublicPort, Range } from "../types/ingress";
 import type { Line } from "../types/init";
+import type { ClusterId, Licensed } from "../types/license";
 import type { MachineId, Phase } from "../types/machine";
 import type { Described, Disk, Matching, Network, Point, SecretName, SecretStore, StoreId, RegistryCredential } from "../types/model";
 import type { Host, HostId, Zone } from "../types/names";
@@ -48,6 +49,10 @@ export type World = {
   pairings: Pairing[];
   attempts: Set<string>;
   moving: Map<MachineId, ReturnType<typeof setTimeout>>;
+  cluster?: ClusterId;
+  license: Licensed;
+  reportsOff: boolean;
+  lastReport?: string;
 };
 
 export function emptyWorld(person: Person): World {
@@ -84,6 +89,8 @@ export function emptyWorld(person: Person): World {
     pairings: [],
     attempts: new Set(),
     moving: new Map(),
+    license: { state: "none" },
+    reportsOff: false,
   };
 }
 

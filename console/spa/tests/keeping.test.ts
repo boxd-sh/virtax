@@ -70,7 +70,7 @@ describe("a list asks again when the cluster says something about its kind", () 
   });
 });
 
-const timed = ["access.", "range.", "issuer.", "hostService.", "guestService.", "cluster.pool"];
+const timed = ["access.", "range.", "issuer.", "hostService.", "guestService.", "cluster.pool", "license.", "usageReports."];
 const timedIn: Record<string, string[]> = { "cluster/storage.tsx": ["cluster.nodes"] };
 
 function files(dir: string): string[] {

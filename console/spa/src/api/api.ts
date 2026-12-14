@@ -114,6 +114,7 @@ import type {
   ZoneInUse,
   ZoneTaken,
 } from "./types/names";
+import type { LicenseSeen, LicenseText, NoLicense, NotTaken, Reporting, RulesNotAgreed } from "./types/license";
 import type { NoLeader } from "./types/proposer";
 import type { GuestService, HostService, NoSuchGuestService, NoSuchHostService, ServiceName } from "./types/services";
 
@@ -373,5 +374,15 @@ export type Api = {
   guestService: {
     get(request: { service: ServiceName }): Answer<GuestService | NoSuchGuestService>;
     list(request: {}): Answer<{ guestServices: GuestService[] }>;
+  };
+
+  license: {
+    install(request: { text: LicenseText }): Answer<LicenseSeen | NotTaken | RulesNotAgreed | NoLeader>;
+    get(request: {}): Answer<LicenseSeen>;
+    remove(request: {}): Answer<LicenseSeen | NoLicense | NoLeader>;
+  };
+
+  usageReports: {
+    get(request: {}): Answer<Reporting | NoLeader>;
   };
 };

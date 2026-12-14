@@ -2,6 +2,7 @@ import type { Person } from "@/api/types/access";
 import { failed } from "@/kit/failure";
 import { fadeLength, fadesIn } from "@/ui/gives-way";
 import { useLoading } from "@/ui/loading";
+import { Banner } from "@/ui/banner";
 import { Frame, type Choosing, type Group } from "@/ui/frame";
 import { Skeleton } from "@/ui/skeleton";
 import { StatusMark } from "@/ui/status";
@@ -10,6 +11,7 @@ import { Approve } from "./access/approve";
 import { Keys } from "./access/keys";
 import { SignIn, coming } from "./access/sign-in";
 import { Events } from "./cluster/events";
+import { License, nag } from "./cluster/license";
 import { Nodes } from "./cluster/nodes";
 import { Services } from "./cluster/services";
 import { Storage } from "./cluster/storage";
@@ -48,6 +50,7 @@ const words: Record<At, string> = {
   storage: "Storage",
   services: "Services",
   events: "Events",
+  license: "License",
   keys: "API keys",
   approve: "Approve a program",
 };
@@ -101,6 +104,12 @@ function NoLeader() {
   return leads === false ? <StatusMark tone="bad" label="No leader" /> : null;
 }
 
+function Nag() {
+  const stands = useKept(() => api.license.get({}), [], []);
+  const nagging = stands.state === "ready" ? nag(stands.value) : undefined;
+  return nagging ? <Banner tone={nagging.tone} says={nagging.says} leads={nagging.leads} go={() => go({ at: "license" })} /> : null;
+}
+
 function useTried(): boolean {
   const [tried, setTried] = useState(false);
   useEffect(() => {
@@ -140,7 +149,7 @@ export function Console() {
     { places: [place("machines"), place("disks"), place("networks"), place("points")] },
     { heading: "From outside", places: [place("ports"), place("gateways"), place("hosts"), place("zones"), place("certificates"), place("ranges"), place("issuers")] },
     { heading: "Secrets", places: [place("secrets"), place("credentials")] },
-    { heading: "Cluster", places: [place("nodes"), place("storage"), place("services"), place("events")] },
+    { heading: "Cluster", places: [place("nodes"), place("storage"), place("services"), place("events"), place("license")] },
     { heading: "You", places: [place("keys")] },
   ];
   const person: Person = me.value.person.email === "" && !me.value.person.name ? { ...me.value.person, email: me.value.person.id } : me.value.person;
@@ -150,6 +159,7 @@ export function Console() {
       <Frame
         title={`${words[here.at]} · virtax`}
         groups={groups}
+        above={<Nag />}
         top={<NoLeader />}
         warning={
           tried
@@ -185,6 +195,7 @@ export function Console() {
         {here.at === "storage" && <Storage />}
         {here.at === "services" && <Services place={here} />}
         {here.at === "events" && <Events place={here} />}
+        {here.at === "license" && <License />}
         {here.at === "keys" && <Keys place={here} />}
         {here.at === "approve" && <Approve place={here} />}
       </Frame>
