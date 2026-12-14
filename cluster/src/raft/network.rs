@@ -19,8 +19,8 @@ use crate::proof::{Carry, NodeProof};
 use crate::proto::replica_client::ReplicaClient;
 use crate::proto::restore_piece::Piece;
 use crate::proto::{
-    LearnRequest, RestoreHeader, RestorePiece, RestoreRequest, RestoreTrailer, RestoredCount,
-    RestoredRow, RestoredRows, VoteRequest as Asked,
+    LearnRequest, RestoreHeader, RestorePiece, RestoreTrailer, RestoredCount, RestoredRow,
+    RestoredRows, VoteRequest as Asked,
 };
 use crate::sizes::{BYTES_AT_ONCE, LARGEST_MESSAGE};
 
@@ -229,7 +229,6 @@ impl RaftNetworkV2<Types> for Peer {
         let raft = serde_json::to_vec(&(vote, snapshot.meta))
             .map_err(|error| StreamingError::Network(NetworkError::new(&error)))?;
         let state = match snapshot.snapshot {
-            Snapshot::Whole(state) => return self.restore_whole(state, at, raft).await,
             Snapshot::Version(state) => state,
             Snapshot::Received(_) => {
                 return Err(StreamingError::Network(NetworkError::new(&Failed(
@@ -237,11 +236,13 @@ impl RaftNetworkV2<Types> for Peer {
                 ))));
             }
         };
-        match self.restore_rows(&state, at, raft.clone()).await {
-            Err(status) if status.code() == tonic::Code::Unimplemented => {
-                tracing::info!(peer = %self.at, "the peer's build takes no state row by row: it is sent the state whole");
-                self.restore_whole(state.encode_to_vec(), at, raft).await
-            }
+        match self.restore_rows(&state, at, raft).await {
+            Err(status) if status.code() == tonic::Code::Unimplemented => Err(
+                StreamingError::Network(NetworkError::new(&Failed(format!(
+                    "the peer at {} takes no state row by row: its build is from before rules 5, and this one sends no state whole",
+                    self.at
+                )))),
+            ),
             Err(status) => Err(StreamingError::Unreachable(Unreachable::new(&status))),
             Ok(answer) => restored(&answer.raft),
         }
@@ -323,25 +324,6 @@ fn pieces(
 }
 
 impl Peer {
-    /// Sends the state whole, in one request, as the builds before rules 5
-    /// take it.
-    async fn restore_whole(
-        &mut self,
-        state: Vec<u8>,
-        at: u64,
-        raft: Vec<u8>,
-    ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
-        let replica = self
-            .replica
-            .as_mut()
-            .map_err(|why| StreamingError::Unreachable(Unreachable::new(&Failed(why.clone()))))?;
-        let answer = replica
-            .restore(RestoreRequest { state, at, raft })
-            .await
-            .map_err(|error| StreamingError::Unreachable(Unreachable::new(&error)))?;
-        restored(&answer.into_inner().raft)
-    }
-
     /// Sends `state` row by row: the peer answers unimplemented when its
     /// build takes no state so.
     async fn restore_rows(

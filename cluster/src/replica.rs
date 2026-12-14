@@ -89,21 +89,11 @@ impl replica_server::Replica for Replica {
 
     async fn restore(
         &self,
-        request: Request<RestoreRequest>,
+        _request: Request<RestoreRequest>,
     ) -> Result<Response<RestoreAnswer>, Status> {
-        let raft = self.raft()?;
-        let request = request.into_inner();
-        let (vote, meta): (VoteOf<Types>, SnapshotMetaOf<Types>) = read(&request.raft)?;
-        let at = request.at;
-        let snapshot = SnapshotOf::<Types, crate::raft::Snapshot> {
-            meta,
-            snapshot: crate::raft::Snapshot::Whole(request.state),
-        };
-        let result = raft.install_full_snapshot(vote, snapshot).await;
-        Ok(Response::new(RestoreAnswer {
-            at,
-            raft: answer(result)?,
-        }))
+        Err(Status::failed_precondition(
+            "this node's build takes the state row by row only: a state sent whole comes from a build before rules 5, which this cluster no longer runs",
+        ))
     }
 
     async fn restore_rows(

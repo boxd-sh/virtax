@@ -1,7 +1,7 @@
 pub const BUILD: &str = env!("VIRTAX_CLUSTER_BUILD");
 
 /// The rules this build can apply changes by, oldest to newest.
-pub const APPLIES: proto::Applies = proto::Applies { from: 1, to: 5 };
+pub const APPLIES: proto::Applies = proto::Applies { from: 5, to: 5 };
 
 /// The rules `state` names; a state from before there were numbered rules
 /// names none, and is at the first.
@@ -173,6 +173,7 @@ impl Cluster {
             &common,
             &proof,
             None,
+            None,
             Arc::clone(&heard),
         )?;
         let repository = Arc::new(Repository::new(None, node.name().as_str()));
@@ -222,6 +223,7 @@ impl Cluster {
             &common,
             &proof,
             Some(raft.clone()),
+            Some(Arc::clone(&shared)),
             Arc::clone(&heard),
         )?;
         let repository = Arc::new(Repository::new(Some(shared), node.name().as_str()));

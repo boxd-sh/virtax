@@ -19,6 +19,14 @@ pub struct Raise {
     pub waits_for: Vec<Waiting>,
 }
 
+/// Whether `state` is a new cluster's, before the change that raises it to
+/// the newest rules its first leader's build applies: it names no rules, as
+/// no state a build of numbered rules keeps does. Nothing but that raise is
+/// agreed while it is.
+pub fn founding(state: &crate::state::State) -> bool {
+    state.rules() == 0
+}
+
 /// Whether `state` applies changes by the second rules or newer: a switch is
 /// refused once the worker it leaves has reported since, a layer of a held
 /// volume is not recorded empty, a machine moved and not yet run on its

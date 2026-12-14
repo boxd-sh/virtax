@@ -142,6 +142,11 @@ type Up = NodesClient<InterceptedService<crate::traced::Up, Carry>>;
 pub struct Proposer {
     from: NodeName,
     raft: Option<Raft>,
+    /// The state as this node applied it, to see whether the cluster is a
+    /// new one that its founding raise has not raised yet.
+    shared: Option<Arc<crate::raft::Shared>>,
+    /// One founding raise at a time.
+    founding: tokio::sync::Mutex<()>,
     heard: Arc<crate::heard::Heard>,
     up: Vec<(u64, Up)>,
     lane: Lane,
@@ -181,6 +186,7 @@ impl Proposer {
         common: &Common,
         proof: &NodeProof,
         raft: Option<Raft>,
+        shared: Option<Arc<crate::raft::Shared>>,
         heard: Arc<crate::heard::Heard>,
     ) -> Result<Self, virtax_program::Error> {
         let up = common
@@ -203,6 +209,8 @@ impl Proposer {
         Ok(Self {
             from,
             raft,
+            shared,
+            founding: tokio::sync::Mutex::new(()),
             heard,
             up,
             lane: Lane::default(),
@@ -230,6 +238,43 @@ impl Proposer {
 
     pub fn from(&self) -> &NodeName {
         &self.from
+    }
+
+    /// Raises a new cluster, before `change` and anything else is agreed, to
+    /// the newest rules this build applies: its first change. A change asked
+    /// before it waits for that one entry. Nothing is done for a raise, nor
+    /// once the cluster's rules are raised.
+    async fn founded(&self, from: &str, change: &Change) -> Result<(), NotProposed> {
+        if matches!(
+            change.change,
+            Some(crate::proto::change::Change::RaiseRules(_))
+        ) {
+            return Ok(());
+        }
+        let founding = || {
+            self.shared
+                .as_ref()
+                .is_some_and(|shared| crate::rules::founding(&shared.current().state))
+        };
+        if !founding() {
+            return Ok(());
+        }
+        let _one = self.founding.lock().await;
+        if !founding() {
+            return Ok(());
+        }
+        let raise = Change {
+            change: Some(crate::proto::change::Change::RaiseRules(
+                crate::proto::RaiseRules {
+                    to: crate::APPLIES.to,
+                },
+            )),
+        };
+        tracing::info!(
+            to = crate::APPLIES.to,
+            "a new cluster is raised to the newest rules this build applies, by its first change"
+        );
+        self.propose_from_traced(from, raise, None).await.map(drop)
     }
 
     pub async fn propose(
@@ -277,6 +322,7 @@ impl Proposer {
         if let Some(raft) = &self.raft
             && raft.is_leader()
         {
+            Box::pin(self.founded(from, &change)).await?;
             let _turn = self.lane.enter(&change).await;
             let res = raft
                 .client_write(proposal)
