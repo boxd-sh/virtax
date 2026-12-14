@@ -99,6 +99,17 @@ asks for `kernel-devel` to match every kernel. A kernel that comes without its h
 does not start on it until its headers are installed (`apt-get install linux-headers-$(uname -r)` or
 `dnf install kernel-devel-$(uname -r)`, then `dkms autoinstall -k $(uname -r)`) or `virtax-install up` runs again.
 
+A version of the package replaces the others only on the kernels it is built for: a kernel without its headers keeps
+the module it has, of the version before, and that version stays in DKMS until no kernel has it installed. After a
+downgrade, the newer version kept that way is the one DKMS builds for a kernel the host gets later, since DKMS builds
+the newest version it has. `dkms status virtax-host` shows it; to keep the version the package has, remove the newer
+one, then build for the kernels that lack the module:
+
+```
+sudo dkms remove -m virtax-host -v <newer version> --all
+sudo dkms autoinstall
+```
+
 ## Secure Boot
 
 With Secure Boot on, a kernel loads only modules signed by a key it trusts. DKMS signs every module it builds with a
