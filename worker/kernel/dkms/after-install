@@ -1,0 +1,38 @@
+#!/bin/sh
+# After the package's files are in place (the .deb's postinst, the .rpm's
+# %post): the source is added to DKMS, which builds and installs the module
+# for every kernel here that has its headers. A build that fails for the
+# running kernel fails the package's installation, so that apt or dnf says it;
+# a kernel without its headers gets the module once they come, by DKMS's own
+# hooks, as does every kernel installed after.
+set -eu
+name=virtax-host
+version=@VERSION@
+if ! dkms status -m "$name" -v "$version" | grep -q .; then
+    dkms add -m "$name" -v "$version"
+fi
+running=$(uname -r)
+failed=""
+for modules in /lib/modules/*/; do
+    kernel=$(basename "$modules")
+    if [ ! -e "$modules/build/include/config/auto.conf" ]; then
+        if [ "$kernel" = "$running" ]; then
+            echo "virtax-host: kernel $kernel has no headers here, so $name $version is not built for it until they are installed (linux-headers-$kernel, kernel-devel-$kernel)" >&2
+        fi
+        continue
+    fi
+    status=0
+    dkms install -m "$name" -v "$version" -k "$kernel" || status=$?
+    case $status in
+    0) ;;
+    77) echo "virtax-host: $name $version is not built for kernel $kernel: it needs 6.17 or later" >&2 ;;
+    *) [ "$kernel" != "$running" ] || failed=$kernel ;;
+    esac
+done
+if [ -n "$failed" ]; then
+    echo "virtax-host: DKMS could not build $name $version for the running kernel $failed; its log is under /var/lib/dkms/$name/$version" >&2
+    exit 1
+fi
+if ! modinfo -k "$running" -n virtax_host >/dev/null 2>&1; then
+    echo "virtax-host: the running kernel $running has no virtax_host: the source is installed, and the module is built only for a kernel of 6.17 or later with its headers" >&2
+fi

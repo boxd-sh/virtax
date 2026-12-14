@@ -1,0 +1,12 @@
+#!/bin/sh
+# Before the package's files go (the .deb's prerm, the .rpm's %preun), on
+# removal and on an upgrade alike: this version leaves DKMS, and its module
+# leaves every kernel. A module that is loaded stays loaded: what it holds
+# (regions, layers, what is put away) outlives the programs that use it, so
+# only its operator unloads it, once nothing is held.
+set -eu
+name=virtax-host
+version=@VERSION@
+if dkms status -m "$name" -v "$version" | grep -q .; then
+    dkms remove -m "$name" -v "$version" --all
+fi

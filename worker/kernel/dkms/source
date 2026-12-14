@@ -1,0 +1,17 @@
+#!/bin/sh
+# The host module's source as a kernel's build takes it, in the directory $1
+# (a package's /usr/src/virtax-host-<version>, or the module's build directory
+# in the module's OUT_DIR): one line for each file, as sha256sum writes it,
+# in one order on every machine. The sha256 of these lines is the source's
+# own: the one a release names, a package carries and the module's gate ran.
+set -eu
+cd "$1"
+for file in Kbuild Makefile compiler zig.c host.c; do
+    [ -f "$file" ] || { echo "$1 has no $file: it is not the host module's source" >&2; exit 1; }
+done
+{
+    printf '%s\n' Kbuild Makefile compiler zig.c host.c
+    find c zig-kernel -type f \( -name '*.[ch]' -o -name 'LICENSE*' \) -print
+} | LC_ALL=C sort | while read -r file; do
+    sha256sum "$file"
+done

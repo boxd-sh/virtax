@@ -1,0 +1,14 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: virtax
+Source: https://github.com/boxd-sh/virtax
+
+Files: *
+License: GPL-2.0-only
+ The host module declares MODULE_LICENSE("GPL"), which a kernel reads as the
+ GNU General Public License, version 2.
+
+Files: zig-kernel/*
+Copyright: Zig contributors
+License: MIT
+ The text of the licence is zig-kernel/LICENSE-zig in the module's source,
+ /usr/src/virtax-host-<version>/zig-kernel/LICENSE-zig.

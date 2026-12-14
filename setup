@@ -40,7 +40,7 @@ say "packages from Ubuntu"
 as_root apt-get update -qq
 as_root apt-get install -y -qq --no-install-recommends \
     bc bison build-essential ca-certificates cpio curl e2fsprogs erofs-utils flex git gnupg golang-go libelf-dev libssl-dev \
-    linux-headers-generic qemu-system-x86 unzip xz-utils zstd \
+    linux-headers-generic qemu-system-x86 rpm unzip xz-utils zstd \
     build-essential ca-certificates curl e2fsprogs git gnupg golang-go linux-headers-generic nftables qemu-system-x86 unzip xz-utils zstd \
     >/dev/null
 

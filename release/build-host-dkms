@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# The host module's source as DKMS packages, a .deb and a .rpm, for hosts whose
+# kernel the release carries no module for: the source a kernel's own build
+# takes ($2, the module's build directory, holding the C that Zig wrote out as
+# host.c), under /usr/src/virtax-host-<version>, built and installed by DKMS
+# for every kernel a host has and gets.
+#   release/build-host-dkms <version> <module build directory> <out directory>
+# It prints the sha256 of the source the packages carry (source.sha256 in it).
+set -euo pipefail
+shopt -s inherit_errexit
+
+if [ $# -ne 3 ]; then
+    echo "usage: release/build-host-dkms <version> <module build directory> <out directory>" >&2
+    exit 2
+fi
+version=$1 module=$2 out=$3
+here=$(cd "$(dirname "$0")" && pwd)
+dkms="$here/../worker/kernel/dkms"
+
+case $version in
+[0-9]*) ;;
+*)
+    echo "release/build-host-dkms: the version $version does not start with a digit, which a .deb's and a .rpm's version must" >&2
+    exit 2
+    ;;
+esac
+case $version in
+*[!0-9A-Za-z.+~-]*)
+    echo "release/build-host-dkms: the version $version has a character that is not a letter, a digit or one of . + ~ -" >&2
+    exit 2
+    ;;
+esac
+# A .deb takes - only before a Debian revision, and a .rpm not at all: both
+# take ~ for it, and the files are named by that version.
+package_version=${version//-/\~}
+
+for tool in dpkg-deb rpmbuild; do
+    command -v "$tool" >/dev/null || {
+        echo "release/build-host-dkms: $tool is not here (./setup installs it)" >&2
+        exit 1
+    }
+done
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+name=virtax-host
+source_dir="usr/src/$name-$version"
+stage="$scratch/stage"
+mkdir -p "$stage/$source_dir"
+# What the module's build compiled, host.c among it, and the way it is built
+# (Makefile, compiler) from this same commit.
+cp -R "$module/Kbuild" "$module/zig.c" "$module/host.c" "$module/zig-kernel" "$stage/$source_dir/"
+mkdir "$stage/$source_dir/c"
+cp "$module"/c/*.[ch] "$stage/$source_dir/c/"
+install -m 0644 "$here/../worker/kernel/Makefile" "$stage/$source_dir/Makefile"
+install -m 0755 "$here/../worker/kernel/compiler" "$stage/$source_dir/compiler"
+"$dkms/source" "$stage/$source_dir" >"$scratch/source.sha256"
+install -m 0644 "$scratch/source.sha256" "$stage/$source_dir/source.sha256"
+source_sha=$(sha256sum <"$scratch/source.sha256" | cut -d' ' -f1)
+sed "s/@VERSION@/$version/" "$dkms/dkms.conf" >"$stage/$source_dir/dkms.conf"
+# The release's version, and the sha256 of the source it was built from, which
+# a host reads of the module it runs (modinfo -F virtax_source); neither is
+# part of that source.
+printf '#include <linux/module.h>\nMODULE_VERSION("%s");\nMODULE_INFO(virtax_source, "%s");\n' "$version" "$source_sha" >"$stage/$source_dir/version.h"
+for script in after-install before-remove; do
+    sed "s/@VERSION@/$version/" "$dkms/$script" >"$scratch/$script"
+done
+
+summary="virtax's host module, built on this host by DKMS"
+description="The source of virtax_host.ko (C, and the C that Zig writes out of the module's Zig), built by DKMS with the compiler that built each kernel, for every kernel of 6.17 or later this host has and gets. Its sha256, as the release names it: $source_sha."
+
+deb="$scratch/deb"
+mkdir -p "$deb/DEBIAN" "$deb/usr/share/doc/$name-dkms"
+cp -R "$stage/usr" "$deb/"
+install -m 0644 "$dkms/copyright" "$deb/usr/share/doc/$name-dkms/copyright"
+cat >"$deb/DEBIAN/control" <<CONTROL
+Package: $name-dkms
+Version: $package_version
+Architecture: all
+Maintainer: Virtax <https://github.com/boxd-sh/virtax>
+Homepage: https://github.com/boxd-sh/virtax
+Depends: dkms (>= 3.0.11)
+Section: kernel
+Priority: optional
+Installed-Size: $(du -sk "$deb/usr" | cut -f1)
+Description: $summary
+$(printf '%s\n' "$description" | fold -s -w 78 | sed 's/^/ /; s/ *$//')
+CONTROL
+printf '#!/bin/sh\nset -e\ncase "$1" in configure) ;; *) exit 0 ;; esac\n' >"$deb/DEBIAN/postinst"
+sed 1d "$scratch/after-install" >>"$deb/DEBIAN/postinst"
+printf '#!/bin/sh\nset -e\ncase "$1" in remove | upgrade | deconfigure) ;; *) exit 0 ;; esac\n' >"$deb/DEBIAN/prerm"
+sed 1d "$scratch/before-remove" >>"$deb/DEBIAN/prerm"
+chmod 0755 "$deb/DEBIAN/postinst" "$deb/DEBIAN/prerm"
+deb_file="$out/${name}-dkms_${package_version}_all.deb"
+SOURCE_DATE_EPOCH=0 dpkg-deb --root-owner-group -Zxz --build "$deb" "$deb_file" >/dev/null
+
+rpm="$scratch/rpm"
+mkdir -p "$rpm/SPECS"
+cat >"$rpm/SPECS/$name-dkms.spec" <<SPEC
+Name: $name-dkms
+Version: $package_version
+Release: 1
+Summary: $summary
+License: GPL-2.0-only AND MIT
+URL: https://github.com/boxd-sh/virtax
+BuildArch: noarch
+Requires: dkms >= 3.0.11
+
+%description
+$(printf '%s\n' "$description" | fold -s -w 78 | sed 's/ *$//')
+
+%install
+mkdir -p %{buildroot}
+cp -R "$stage/usr" %{buildroot}/
+install -D -m 0644 "$dkms/copyright" %{buildroot}%{_defaultlicensedir}/%{name}/copyright
+
+%post
+$(sed 1d "$scratch/after-install")
+
+%preun
+$(sed 1d "$scratch/before-remove")
+
+%files
+%license %{_defaultlicensedir}/%{name}/copyright
+/$source_dir
+SPEC
+SOURCE_DATE_EPOCH=0 rpmbuild --quiet -bb \
+    --define "_topdir $rpm" \
+    --define "_build_id_links none" \
+    --define "_buildhost virtax" \
+    --define "use_source_date_epoch_as_buildtime 1" \
+    --define "clamp_mtime_to_source_date_epoch 1" \
+    "$rpm/SPECS/$name-dkms.spec" >&2
+install -m 0644 "$rpm/RPMS/noarch/$name-dkms-$package_version-1.noarch.rpm" "$out/$name-dkms-$package_version.noarch.rpm"
+
+printf '%s\n' "$source_sha"

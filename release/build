@@ -161,6 +161,14 @@ while read -r package tree_release repository branch tree_commit; do
         echo "virtax_host.ko for $package has the test hooks $hooks: a release is built without them" >&2
         exit 1
     fi
+    # The C that Zig writes out is the same for every kernel: the packages
+    # carry it once, so every kernel's build must have compiled the same.
+    host_c=$(sha256sum <"$(dirname "$host_module")/host.c" | cut -d' ' -f1)
+    if [ -n "${module_dir:-}" ] && [ "$host_c" != "$(sha256sum <"$module_dir/host.c" | cut -d' ' -f1)" ]; then
+        echo "the C that Zig wrote out for kernel $kernel_release differs from the one for ${kernel_releases[0]}: the module's packages carry one" >&2
+        exit 1
+    fi
+    module_dir=$(dirname "$host_module")
     mkdir -p "$modules_stage/$kernel_release"
     install -m 0644 "$host_module" "$modules_stage/$kernel_release/virtax_host.ko"
     kernel_releases+=("$kernel_release")
@@ -170,6 +178,10 @@ if [ ${#kernel_releases[@]} -eq 0 ]; then
     exit 1
 fi
 say "virtax_host.ko built for kernels ${kernel_releases[*]}"
+
+say "packaging the host module's source for DKMS (.deb and .rpm)"
+host_module_source=$("$here/build-host-dkms" "$version" "$module_dir" "$out")
+say "the host module's source is sha256 $host_module_source"
 
 say "packaging virtax-server-linux-x86_64.tar.gz"
 server_stage="$scratch/server"
@@ -273,9 +285,9 @@ say "packaging virtax-sdk (Rust)"
 
 say "writing manifest.json and SHA256SUMS"
 python3 - "$out/manifest.json" "$version" "$commit" "$("$repo/release/cluster-build" "$repo/cluster")" \
-    "$guest_library" "$guest_source" "$guest_files" "$guest_change" "${kernel_releases[@]}" <<'PYTHON'
+    "$guest_library" "$guest_source" "$guest_files" "$guest_change" "$host_module_source" "${kernel_releases[@]}" <<'PYTHON'
 import json, sys
-path, version, commit, cluster, library, source, files, change, *kernels = sys.argv[1:]
+path, version, commit, cluster, library, source, files, change, module_source, *kernels = sys.argv[1:]
 if not commit:
     sys.exit("release: the commit the release is built from is empty: manifest.json is not written")
 manifest = {
@@ -284,6 +296,7 @@ manifest = {
     "cluster": cluster,
     "kernel_release": kernels[0],
     "kernel_releases": kernels,
+    "host_module_source": module_source,
     "guest_library": library,
     "guest_source": source,
     "guest_files": files,
