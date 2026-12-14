@@ -128,12 +128,21 @@ while read -r package tree_release repository branch tree_commit; do
     say "building virtax_host.ko for kernel $kernel_release"
     if [ -n "$tree_commit" ]; then
         host_module=$("$here/tree-module" "$headers" "$scratch/tree-modules/$kernel_release")
-        # A tree kernel's module ships only as the very bytes the module's gate ran (worker/try/demo/common,
-        # module_gated), at this commit with nothing changed: the gate's marker names them.
+        # A tree kernel's module ships only as the very bytes the module's gate ran, from the source it ran: both as
+        # release/gated-modules names them, the file the gate wrote and the change it gated committed.
         shipped_sha=$(sha256sum "$host_module" | cut -d' ' -f1)
-        marker="${VIRTAX_TRY_CACHE:-$repo/target/virtax-try}/module-passed-$shipped_sha"
-        if ! grep -qxF "shipped=$shipped_sha" "$marker" 2>/dev/null || ! grep -qxF "commit=$commit" "$marker"; then
-            echo "virtax_host.ko for kernel $kernel_release is sha256 $shipped_sha, and the module's gate has not passed on these bytes at $commit with nothing changed ($marker): run the gate (worker/try/demo) on this commit, then the release" >&2
+        source_now=$("$here/module-source" "$kernel_release")
+        gated=$(awk -v kernel="$kernel_release" '$1 == kernel' "$here/gated-modules")
+        if [ -z "$gated" ]; then
+            echo "release/gated-modules names no module for kernel $kernel_release: run the module's gate (worker/try/demo) and commit what it writes there" >&2
+            exit 1
+        fi
+        if ! grep -qw "source=$source_now" <<<"$gated"; then
+            echo "the host module's source for kernel $kernel_release is $source_now, and release/gated-modules was written by a gate run on another ($gated): run the module's gate again and commit what it writes" >&2
+            exit 1
+        fi
+        if ! grep -qw "module=$shipped_sha" <<<"$gated"; then
+            echo "virtax_host.ko for kernel $kernel_release is sha256 $shipped_sha, and the gate ran $gated from the same source: the module is not built the same here as where the gate ran, and is not shipped" >&2
             exit 1
         fi
         say "virtax_host.ko for kernel $kernel_release is the gate's: sha256 $shipped_sha"

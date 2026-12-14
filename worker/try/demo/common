@@ -150,9 +150,24 @@ gate_run() {
         { tail -n 30 "$log" >&2; exit 1; }
 }
 
+# Writes the gate's word for kernel $1 into release/gated-modules, in place of any line for that kernel: the module's
+# sha256, its source digest (release/module-source), the commit the gate ran at (+changes when what the module is
+# built from differed from it), and the two runs' counts. It is committed with the change it gates; release/build
+# ships the kernel's module only as these bytes from this source.
+gated_line() {
+    local file=$repository/release/gated-modules
+    {
+        grep -v -e "^$1 " "$file" 2>/dev/null || true
+        printf '%s module=%s source=%s commit=%s hooks=%s shipped=%s left-out=%s\n' "$@"
+    } | LC_ALL=C sort >"$file.part"
+    mv "$file.part" "$file"
+    echo "virtax-demo: release/gated-modules now names $2 for kernel $1: commit it with the change it gates"
+}
+
 module_gated() {
-    local source_before
+    local source_before gated_source
     source_before=$(module_source)
+    gated_source=$("$repository/release/module-source" "$release")
     # The module a host gets: built as the release builds it for a tree
     # kernel (release/tree-module: in the tree's own container, by the
     # compiler that built the tree, without the module's test hooks), and
@@ -207,6 +222,10 @@ module_gated() {
             "$([ -z "$changed" ] || echo ' with changes to what the module is built from')" \
             "$source_before" "$hooks_ran" "$shipped_ran" "$shipped_out" >"$passed.part"
         mv "$passed.part" "$passed"
+        [ "$("$repository/release/module-source" "$release")" = "$gated_source" ] ||
+            { echo "what release/module-source digests changed while the gate ran: nothing is written to release/gated-modules" >&2; exit 1; }
+        gated_line "$release" "$shipped_sha" "$gated_source" \
+            "$(git -C "$repository" rev-parse HEAD)$([ -z "$changed" ] || echo +changes)" "$hooks_ran" "$shipped_ran" "$shipped_out"
         echo "virtax-demo: this build of the host module passed in a virtual machine first, with its test hooks built in ($hooks_ran tests) and as shipped ($shipped_ran tests)"
     fi
 }
