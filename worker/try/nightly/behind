@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""The nightly's stage `behind`: a worker held down past the leader's keep must take the state and follow again
+within FOLLOW seconds (180), with its machines running throughout. It runs worker/try/behind's steps on a worker
+that holds no machine but the run's own (none labelled virtax.beside=yes, none of anyone else); when every worker
+holds such a machine it does nothing and says so. The runner holds staging's lock, so the stage takes none.
+
+A machine of the run with the slow writer of `last` (a line every 0.2 s, fsynced) on the chosen worker; the
+worker's program stopped (SIGSTOP: its storage server and vmms run on) while the run's own network has its label
+rewritten until the cluster's head is BEHIND (10000) entries past it, so that the leader's log no longer holds the
+entry after the worker's (worker/try/behind says why); then killed (SIGKILL) and started again.
+Checked: the head went BEHIND past the worker; the worker took the state and follows within FOLLOW seconds (no
+line of its log since the start says it failed or stopped applying, its program runs on with one pid, vx node list
+says it alive, serving and not held); the machine runs on the worker at the end and answers, and its writer's
+longest gap over the whole stage is under NIGHTLY_STALL_MS (3000); every node alive and serving at the end.
+Figures: down_seconds (how long the program was held), behind_entries, followed (1 or 0), writer_longest_gap_ms.
+It never touches a control or ingress node, and leaves the worker's program started.
+
+    behind --out DIR --budget SECONDS --run RUN
+    behind --cleanup --run RUN       (also lets go a worker's program a stopped run left stopped, from its note here)
+"""
+
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import time
+import types
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import nightly  # noqa: E402
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+behind = load("behind", HERE.parent / "behind")
+last = load("last", HERE / "last")
+
+BEHIND = int(os.environ.get("NIGHTLY_BEHIND", "10000"))
+FOLLOW = int(os.environ.get("NIGHTLY_BEHIND_FOLLOW", "180"))
+STALL_MS = int(os.environ.get("NIGHTLY_STALL_MS", "3000"))
+STOPPED_FILE = Path("/tmp/virtax-nightly-behind-stopped")
+
+
+def body(stage):
+    workers = nightly.WORKERS
+    chosen = next((w for w in workers if all(ours for _, _, ours in last.machines_on(stage, w))), None)
+    if not chosen:
+        stage.check("skipped: every worker holds a machine beside the run", True,
+                    "; ".join(f"{w}: {', '.join(n for _, n, o in last.machines_on(stage, w) if not o)}"
+                              for w in workers))
+        stage.notes.append("Nothing was held down: every worker holds a machine that is not the run's.")
+        return None
+    stage.say(f"the chosen worker is {chosen}")
+    ok, image, _ = stage.vx("disk", "from-image", last.IMAGE, "--name", "nightly-behind-image", "--label",
+                            stage.label, timeout=300)
+    if not ok or not isinstance(image, dict) or not image.get("id"):
+        raise nightly.Failed(f"the image disk is not made: {image}")
+    stage.keep("disk", image["id"])
+    stage.vx("disk", "wait", image["id"], timeout=600, as_json=False)
+    ok, network, _ = stage.vx("network", "create", "--name", "nightly-behind-net", "--label", stage.label, timeout=60)
+    if not ok or not isinstance(network, dict) or not network.get("id"):
+        raise nightly.Failed(f"the network is not made: {network}")
+    stage.keep("network", network["id"])
+    machine, _ = last.make_machine(stage, "nightly-behind-a", image["id"], network["id"], chosen)
+    if not all(o for _, _, o in last.machines_on(stage, chosen)):
+        stage.check("skipped: a machine beside the run came onto the worker", True, chosen)
+        return None
+    staging = behind.Staging()
+    log = nightly.worker_log(chosen)
+    if not log:
+        raise nightly.Failed(f"{chosen}'s worker.log is not found from its unit")
+    _, pid, _ = behind.unit(chosen)
+    if not pid or not pid.isdigit() or pid == "0":
+        raise nightly.Failed(f"{chosen}'s program is not running")
+    net = network["id"]
+    began_s = int(time.time())
+    held_at = staging.head(net)
+    if held_at is None:
+        raise nightly.Failed("the cluster's head is not read from vx cluster events")
+    offset = nightly.log_size(chosen, log) or 0
+    status, _, err = nightly.ssh(chosen, f"sudo -n kill -STOP {pid}", timeout=30)
+    stage.check("the worker's program is stopped", status == 0, err.strip()[:300])
+    if status != 0:
+        return None
+    STOPPED_FILE.write_text(f"{stage.run} {chosen} {pid}\n")
+    stopped = time.monotonic()
+    head = held_at
+    try:
+        stage.say(f"{chosen}'s program (pid {pid}) is stopped at the cluster's head {held_at}")
+        while head < held_at + BEHIND and stage.left() > FOLLOW + 120:
+            each = max(10, min(500, -(-(held_at + BEHIND - head) // 8)))
+            churned, why = staging.churn(net, 8, each)
+            head = staging.head(net) or head
+            stage.say(f"the cluster's head is {head}, {head - held_at} past the worker")
+            if not churned:
+                stage.say(f"changes are not made: {why}")
+                break
+    finally:
+        status, out, err = nightly.ssh(
+            chosen, f"sudo -n kill -KILL {pid}; for _ in $(seq 100); do [ -e /proc/{pid} ] || break; sleep 0.05; "
+                    f"done; sudo -n systemctl restart virtax-worker-{chosen}; "
+                    f"systemctl show -p MainPID --value virtax-worker-{chosen}", timeout=120)
+        STOPPED_FILE.unlink(missing_ok=True)
+    down = time.monotonic() - stopped
+    started = out.strip().splitlines()[-1] if status == 0 and out.strip() else "?"
+    stage.say(f"{chosen}'s program is killed after {down:.0f} s down and started again as pid {started}")
+    stage.figure("down_seconds", down, "s", "lower")
+    stage.figure("behind_entries", head - held_at, "", "higher")
+    stage.check(f"the worker was held down until the head was {BEHIND} past it", head - held_at >= BEHIND,
+                f"{head - held_at} past (head {held_at} to {head})")
+    verdict = {"head_when_started": head}
+    behind.follow(types.SimpleNamespace(follow=FOLLOW), staging, chosen, log, offset, started, net, verdict)
+    stage.figure("followed", 1 if verdict.get("followed") else 0, "", "higher")
+    failed = nightly.log_lines(chosen, log, offset, " ERROR ")
+    stage.check(f"the worker took the state and follows within {FOLLOW} s", bool(verdict.get("followed")),
+                failed[0].strip()[:400] if failed else "see the lines above")
+    got_ok, got, _ = stage.vx("machine", "get", machine, timeout=60)
+    running = got_ok and isinstance(got, dict) and got.get("phase") == "running" and got.get("on") == chosen
+    stage.check("the machine runs on the worker at the end", running,
+                f"{got.get('phase')} on {got.get('on')}" if isinstance(got, dict) else str(got)[:300])
+    answers, said = staging.answers(machine)
+    stage.check("the machine answers at the end", answers, said[-300:])
+    gap = last.longest_gap_ms(last.writer_lines(stage, machine), began_s - 10, int(time.time()) + 1)
+    stage.figure("writer_longest_gap_ms", gap, "ms", "lower")
+    stage.check("the machine's writer does not stall while the worker is down and after",
+                gap is not None and gap - 200.0 < STALL_MS,
+                "no writer lines in the window" if gap is None else f"longest gap {gap:.0f} ms (limit {STALL_MS} ms)")
+    serving, said = last.all_serving(stage)
+    stage.check("every node alive and serving at the end", serving, said)
+    stage.notes.append(f"Held {chosen}'s program down {down:.0f} s while the head went {head - held_at} entries on, "
+                       f"then started it again: it {'followed' if verdict.get('followed') else 'did not follow'}.")
+    return None
+
+
+def cleanup_stopped():
+    """A stopped run of this RUN may have left its worker's program stopped: let it go on, and start the unit."""
+    run = sys.argv[sys.argv.index("--run") + 1] if "--run" in sys.argv else ""
+    words = STOPPED_FILE.read_text().split() if STOPPED_FILE.exists() else []
+    if len(words) != 3 or words[0] != run:
+        return
+    worker, pid = words[1], words[2]
+    nightly.ssh(worker, f"sudo -n kill -CONT {pid} 2>/dev/null; systemctl is-active --quiet virtax-worker-{worker} "
+                        f"|| sudo -n systemctl start virtax-worker-{worker}", timeout=120)
+    STOPPED_FILE.unlink(missing_ok=True)
+    print(f"{worker}'s program {pid} let go on and its unit started")
+
+
+if __name__ == "__main__":
+    if "--cleanup" in sys.argv:
+        cleanup_stopped()
+    nightly.main("behind", 240, body)
