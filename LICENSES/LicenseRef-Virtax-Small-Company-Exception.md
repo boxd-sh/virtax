@@ -20,6 +20,10 @@ All the terms of the PolyForm Noncommercial License 1.0.0 apply to use under the
 
 This exception applies to the release of the software it comes with. The licensor cannot withdraw it for that release. The licensor may change or drop it for later releases.
 
+## Governing Law
+
+This exception, and the PolyForm Noncommercial License 1.0.0 as it applies to the software, are governed by the laws of the Netherlands. The courts of Amsterdam, the Netherlands, have jurisdiction over any dispute about them, to the extent the law allows.
+
 ## Other Uses
 
 Any other use for the benefit of a company needs a separate license from the licensor: <COMMERCIAL_LICENSE_URL>.
