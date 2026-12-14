@@ -147,6 +147,16 @@ pub fn not_proposed(error: &virtax_cluster::NotProposed) -> Status {
                 most: u64::try_from(*most).unwrap_or(u64::MAX),
             },
         ),
+        virtax_cluster::NotProposed::KeyTooLong { kind, length, most } => failure(
+            Code::InvalidArgument,
+            "the change makes a row whose key is longer than the cluster keeps",
+            "virtax.cluster.KeyTooLong",
+            &virtax_cluster::proto::KeyTooLong {
+                kind: kind.clone(),
+                length: u64::try_from(*length).unwrap_or(u64::MAX),
+                most: u64::try_from(*most).unwrap_or(u64::MAX),
+            },
+        ),
     }
 }
 

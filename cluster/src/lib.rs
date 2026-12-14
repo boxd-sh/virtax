@@ -221,7 +221,7 @@ impl Cluster {
             node.name().clone(),
             &common,
             &proof,
-            Some(raft.clone()),
+            Some((raft.clone(), Arc::clone(&shared))),
             Arc::clone(&heard),
         )?;
         let repository = Arc::new(Repository::new(Some(shared), node.name().as_str()));

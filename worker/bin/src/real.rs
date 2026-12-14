@@ -874,13 +874,10 @@ fn split(set: Queued) -> Vec<Queued> {
 /// Proposes `reports`, stamped in order: one alone as it is, several as one
 /// change the cluster applies one after another. Answers what each came to,
 /// in the same order.
-/// The cluster refused a change for its size: it is never proposed again as
-/// it is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TooLarge {
-    size: usize,
-    most: usize,
-}
+/// The cluster refused a change for its size, or for a key too long that a
+/// row it makes would have: it is never proposed again as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TooLarge(virtax_cluster::NotProposed);
 
 /// How a report this worker waits for is answered when the cluster agreed it
 /// but this worker is held up, so that its own view will never show it: the
@@ -928,8 +925,11 @@ async fn propose_in_order(
                 }
                 break (at, outcome);
             }
-            Err(virtax_cluster::NotProposed::TooLarge { size, most }) => {
-                return Err(TooLarge { size, most });
+            Err(
+                refused @ (virtax_cluster::NotProposed::TooLarge { .. }
+                | virtax_cluster::NotProposed::KeyTooLong { .. }),
+            ) => {
+                return Err(TooLarge(refused));
             }
             Err(error) => {
                 tracing::debug!(%error, count, "proposing again");
@@ -1054,9 +1054,8 @@ fn smaller(mut batch: Vec<Queued>, refused: TooLarge) -> Vec<Queued> {
         let rest = batch.split_off(batch.len() / 2);
         tracing::warn!(
             reports = batch.len() + rest.len(),
-            size = refused.size,
-            most = refused.most,
-            "the cluster refused a change of reports for its size: it goes again as two"
+            refused = %refused.0,
+            "the cluster refused a change of reports: it goes again as two"
         );
         batch.extend(rest);
         return batch;
@@ -1068,9 +1067,8 @@ fn smaller(mut batch: Vec<Queued>, refused: TooLarge) -> Vec<Queued> {
         Some(cluster::reported::Reported::GivenBack(given)) if given.segments.len() > 1 => {
             tracing::warn!(
                 segments = given.segments.len(),
-                size = refused.size,
-                most = refused.most,
-                "the cluster refused a report of segments given back for its size: it goes again in two parts"
+                refused = %refused.0,
+                "the cluster refused a report of segments given back: it goes again in two parts"
             );
             let half = given.segments.len() / 2;
             [
@@ -1097,15 +1095,9 @@ fn smaller(mut batch: Vec<Queued>, refused: TooLarge) -> Vec<Queued> {
             .collect()
         }
         _ => {
-            tracing::error!(report = ?report.reported, size = refused.size, most = refused.most, "the cluster refused a report for its size, and it cannot be said in parts: it is dropped");
+            tracing::error!(report = ?report.reported, refused = %refused.0, "the cluster refused a report, and it cannot be said in parts: it is dropped");
             if let Some(done) = report.done {
-                let _ = done.send((
-                    Err(format!(
-                        "the report is {} bytes, over the {} a change may be",
-                        refused.size, refused.most
-                    )),
-                    None,
-                ));
+                let _ = done.send((Err(refused.0.to_string()), None));
             }
             Vec::new()
         }
@@ -1643,7 +1635,11 @@ impl Real {
                 Err(error) => {
                     unknown |= matches!(error, virtax_cluster::NotProposed::Unknown(_));
                     let last = tries >= NOW_TRIES
-                        || matches!(error, virtax_cluster::NotProposed::TooLarge { .. });
+                        || matches!(
+                            error,
+                            virtax_cluster::NotProposed::TooLarge { .. }
+                                | virtax_cluster::NotProposed::KeyTooLong { .. }
+                        );
                     if last {
                         let why = format!("the cluster did not take it: {error}");
                         return match unknown {
@@ -1904,6 +1900,9 @@ impl Cluster for Real {
                     return Err(Unswitched::NotProposed(format!(
                         "the switch is {size} bytes, over the {most} a change may be"
                     )));
+                }
+                Err(refused @ virtax_cluster::NotProposed::KeyTooLong { .. }) => {
+                    return Err(Unswitched::NotProposed(refused.to_string()));
                 }
                 Err(error) => {
                     let past = std::time::Instant::now() >= by;

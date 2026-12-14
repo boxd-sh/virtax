@@ -201,7 +201,7 @@ impl Keeper {
             part,
             batch,
         };
-        each_kept(&mut writing).map_err(fjall_io)
+        each_kept(&mut writing)
     }
 
     /// Writes `value` under `key` of the kind `field` straight into the
@@ -334,16 +334,16 @@ struct Rewriting<'a> {
 }
 
 impl EachKept for Rewriting<'_> {
-    type Error = fjall::Error;
+    type Error = io::Error;
 
-    fn kind<K: Kept>(&mut self) -> Result<(), fjall::Error> {
+    fn kind<K: Kept>(&mut self) -> io::Result<()> {
         if K::FIELD != self.part.field {
             return Ok(());
         }
         let keyspace = &self.keeper.kinds[K::FIELD];
         let range = range(self.part.after.as_deref(), self.part.end.as_deref());
         for kept in self.snapshot.range(keyspace, range) {
-            self.batch.remove(keyspace, kept.key()?);
+            self.batch.remove(keyspace, kept.key().map_err(fjall_io)?);
         }
         let after = self
             .part
@@ -355,7 +355,9 @@ impl EachKept for Rewriting<'_> {
             if self.part.end.as_ref().is_some_and(|end| key > *end) {
                 break;
             }
-            self.batch.insert(keyspace, key, record(row));
+            let record = record(row);
+            super::bounds::row(K::FIELD, &key, &record)?;
+            self.batch.insert(keyspace, key, record);
         }
         Ok(())
     }

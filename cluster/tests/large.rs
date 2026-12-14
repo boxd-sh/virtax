@@ -92,9 +92,18 @@ fn network(id: String) -> Change {
     }
 }
 
-/// A change that takes `size` bytes, give or take a few.
+/// A change that takes `size` bytes, give or take a few, in the name it
+/// describes its network by: its key stays short.
 fn sized(size: usize) -> Change {
-    network("n".repeat(size.saturating_sub(8)))
+    let mut change = network(String::from("large"));
+    if let Some(change::Change::CreateNetwork(create)) = &mut change.change {
+        create.described = Some(virtax_machine::proto::Described {
+            name: Some("n".repeat(size.saturating_sub(24))),
+            labels: None,
+            tags: None,
+        });
+    }
+    change
 }
 
 async fn propose(cluster: &Cluster, change: Change) -> Position {
@@ -102,8 +111,8 @@ async fn propose(cluster: &Cluster, change: Change) -> Position {
         loop {
             match cluster.proposer().propose(change.clone()).await {
                 Ok((at, _)) => return at,
-                Err(NotProposed::TooLarge { size, most }) => {
-                    panic!("a change of {size} bytes is refused, over {most}")
+                Err(refused @ (NotProposed::TooLarge { .. } | NotProposed::KeyTooLong { .. })) => {
+                    panic!("{refused}")
                 }
                 Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
             }
@@ -224,6 +233,68 @@ async fn a_proposal_over_the_largest_size_is_refused_and_the_next_change_still_r
                 .in_order()
                 .all(|known| known.id.len() < 64)
         );
+        learner.stop.cancel();
+        leader.stop.cancel();
+    })
+    .await
+    .expect("the test finishes within two minutes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_whose_row_key_is_over_the_store_s_limit_is_refused_at_the_door_in_words_on_every_node()
+ {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let keep = tempfile::tempdir().expect("a directory");
+        let all = addresses(23);
+        let common = common(all[21]);
+        let (leader, learner) = joined(&common, keep.path(), all[22]).await;
+
+        let id = "n".repeat(LARGEST_CHANGE / 2);
+        let long = network(id.clone());
+        let length = id.len() + 2;
+        let refusal = NotProposed::KeyTooLong {
+            kind: String::from("networks"),
+            length,
+            most: usize::from(u16::MAX),
+        };
+        for proposer in [&leader.cluster, &learner.cluster] {
+            let refused = proposer.proposer().propose(long.clone()).await.unwrap_err();
+            assert_eq!(
+                refused, refusal,
+                "refused on the leader and on a node that passes it on"
+            );
+            assert_eq!(
+                refused.to_string(),
+                format!(
+                    "the change makes a row of networks whose key takes {length} bytes, more than the 65535 the cluster keeps"
+                )
+            );
+        }
+        let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
+        let channel = virtax_program::tcp_channel(&all[21].to_string(), ports::NODES)
+            .expect("a channel to the control node");
+        let refused = virtax_cluster::proto::nodes_client::NodesClient::with_interceptor(
+            channel,
+            proof.carry(),
+        )
+        .max_encoding_message_size(virtax_cluster::LARGEST_MESSAGE)
+        .propose(ProposeRequest {
+            from: "worker-0".to_owned(),
+            change: Some(long.clone()),
+            trace: None,
+        })
+        .await
+        .expect_err("a node that does not look first is refused by the leader");
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        assert_eq!(refused.message(), refusal.to_string());
+        assert!(!virtax_cluster::never_proposed(&refused));
+
+        let next = propose(&learner.cluster, network("after".to_owned())).await;
+        reached(&leader.cluster, next).await;
+        reached(&learner.cluster, next).await;
+        let (_, state) = learner.cluster.repository().agreed();
+        assert!(state.table::<Networks>().get(&id).is_none());
+        assert!(leader.cluster.repository().held().is_none());
         learner.stop.cancel();
         leader.stop.cancel();
     })

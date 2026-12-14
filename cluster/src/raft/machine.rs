@@ -66,6 +66,12 @@ pub struct Shared {
     agreed: crate::agreed::Sender,
     /// Whether the state machine has stopped, its state kept.
     stopped: watch::Sender<bool>,
+    /// Whether the node stops: a node held because it cannot keep its state
+    /// then stops waiting for a keep.
+    stopping: watch::Sender<bool>,
+    /// What holds this node up while it cannot keep its state: it applies
+    /// nothing until a keep is durable again, and then goes on.
+    unkept: watch::Sender<Option<String>>,
     /// What each node's newest stamped reports came to, as this node applied
     /// them: beside the state, for the answers to reports sent again.
     told: crate::told::Told,
@@ -86,6 +92,8 @@ impl Shared {
             }),
             agreed: crate::agreed::Sender::new(),
             stopped: watch::Sender::new(false),
+            stopping: watch::Sender::new(false),
+            unkept: watch::Sender::new(None),
             told: crate::told::Told::default(),
             held: watch::Sender::new(None),
             installed: std::sync::atomic::AtomicU64::new(0),
@@ -125,6 +133,12 @@ impl Shared {
         self.held.borrow().clone()
     }
 
+    /// What holds this node up while it cannot keep its state, in plain
+    /// words; none while it keeps it.
+    pub fn unkept(&self) -> Option<String> {
+        self.unkept.borrow().clone()
+    }
+
     /// What each node's newest stamped reports came to, as this node applied
     /// them.
     pub fn told(&self) -> &crate::told::Told {
@@ -139,6 +153,7 @@ impl Shared {
     /// Waits until the state machine has stopped and kept its state, for at
     /// most `patience`.
     pub async fn stopped(&self, patience: Duration) -> bool {
+        self.stopping.send_replace(true);
         let mut stopped = self.stopped.subscribe();
         tokio::time::timeout(patience, stopped.wait_for(|stopped| *stopped))
             .await
@@ -632,6 +647,8 @@ impl Machine {
                 current,
                 agreed: crate::agreed::Sender::new(),
                 stopped: watch::Sender::new(false),
+                stopping: watch::Sender::new(false),
+                unkept: watch::Sender::new(None),
                 held: watch::Sender::new(held.clone()),
                 told,
                 installed: std::sync::atomic::AtomicU64::new(0),
@@ -810,6 +827,57 @@ impl Machine {
         if self.store.is_some() && self.held.is_none() {
             self.start_keeping()?;
         }
+        Ok(())
+    }
+
+    /// While what is applied cannot be kept, applies nothing: the node is
+    /// held, in words, until a keep is durable again. The keeper writes again
+    /// every [`keeping::AFTER_A_FAILED_KEEP`] what it could not, laid over
+    /// nothing new, and this looks every [`keeping::LOOK_AGAIN`] whether it
+    /// has; a keeper whose thread ended is replaced by a keep of the state
+    /// whole, tried as often. A node that stops while held stops waiting,
+    /// and starts again from its last keep and its log.
+    async fn held_while_unkept(&mut self) -> io::Result<()> {
+        let Some(why) = self.keeping.as_mut().and_then(keeping::Keeping::trouble) else {
+            return Ok(());
+        };
+        let mut said = format!("this node cannot keep its state: {why}");
+        tracing::error!(at = ?self.kept.applied, "this node is held up: {said}");
+        self.shared.unkept.send_replace(Some(said.clone()));
+        let mut stopping = self.shared.stopping.subscribe();
+        let mut whole = false;
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(keeping::LOOK_AGAIN) => {}
+                _ = stopping.wait_for(|stopping| *stopping) => {
+                    return Err(io::Error::other(said));
+                }
+            }
+            if !whole
+                && self
+                    .keeping
+                    .as_ref()
+                    .is_none_or(|keeping| !keeping.running())
+            {
+                whole = true;
+                self.store_anew = true;
+            }
+            let trouble = match whole {
+                true => self.keep().err().map(|error| error.to_string()),
+                false => self.keeping.as_mut().and_then(keeping::Keeping::trouble),
+            };
+            let Some(why) = trouble else {
+                break;
+            };
+            let now = format!("this node cannot keep its state: {why}");
+            if now != said {
+                tracing::error!(at = ?self.kept.applied, "this node is held up: {now}");
+                self.shared.unkept.send_replace(Some(now.clone()));
+                said = now;
+            }
+        }
+        tracing::info!(at = ?self.kept.applied, "this node keeps its state again and applies again");
+        self.shared.unkept.send_replace(None);
         Ok(())
     }
 
@@ -1149,6 +1217,7 @@ impl RaftStateMachine<Types> for Machine {
             + openraft::OptionalSend,
     {
         self.ready();
+        self.held_while_unkept().await?;
         let mut answers = Vec::new();
         let mut agreed = Vec::new();
         while let Some(next) = entries.next().await {

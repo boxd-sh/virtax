@@ -76,7 +76,9 @@ fn controls(api: &Api) -> Vec<Control> {
                 .table::<ControlBuilds>()
                 .get(&control.name.to_string())
                 .map(|row| row.build.clone()),
-            held: None,
+            held: (&control.name == api.cluster.node().name())
+                .then(|| api.cluster.repository().held())
+                .flatten(),
             applies: state
                 .table::<ControlApplies>()
                 .get(&control.name.to_string())

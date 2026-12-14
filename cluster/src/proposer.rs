@@ -27,6 +27,14 @@ pub enum NotProposed {
     Unknown(String),
     #[error("the change takes {size} bytes, more than the {most} the cluster takes in one change")]
     TooLarge { size: usize, most: usize },
+    #[error(
+        "the change makes a row of {kind} whose key takes {length} bytes, more than the {most} the cluster keeps"
+    )]
+    KeyTooLong {
+        kind: String,
+        length: usize,
+        most: usize,
+    },
 }
 
 const PROPOSED: &str = "virtax-proposed";
@@ -37,15 +45,72 @@ impl NotProposed {
             Self::NoLeader => (Status::unavailable(self.to_string()), "no"),
             Self::Unknown(_) => (Status::unavailable(self.to_string()), "unknown"),
             Self::TooLarge { .. } => (Status::invalid_argument(self.to_string()), TOO_LARGE),
+            Self::KeyTooLong { .. } => (Status::invalid_argument(self.to_string()), KEY_TOO_LONG),
         };
-        status
-            .metadata_mut()
-            .insert(PROPOSED, tonic::metadata::MetadataValue::from_static(said));
+        let metadata = status.metadata_mut();
+        metadata.insert(PROPOSED, tonic::metadata::MetadataValue::from_static(said));
+        if let Self::KeyTooLong { kind, length, .. } = self
+            && let Ok(kind) = kind.parse()
+        {
+            metadata.insert(KEY_KIND, kind);
+            metadata.insert(
+                KEY_LENGTH,
+                tonic::metadata::MetadataValue::from(*length as u64),
+            );
+        }
         status
     }
 }
 
 const TOO_LARGE: &str = "too-large";
+const KEY_TOO_LONG: &str = "key-too-long";
+
+/// The kind and the length a refusal of a key too long names, carried to
+/// the node that sent the change on.
+const KEY_KIND: &str = "virtax-key-kind";
+const KEY_LENGTH: &str = "virtax-key-length";
+
+/// How long a change is, encoded, before the door looks at the keys of the
+/// rows it makes: a key is made of the change's strings, each at most twice
+/// as long in a key as in the change, and of short ones the state holds.
+const LOOKED_AT_FROM: usize = crate::state::LONGEST_KEY / 4;
+
+/// Whether `change`, applied to `state`, makes a row whose key the store
+/// cannot keep. Only a change long enough to make one is applied, to a copy.
+pub(crate) fn keys_fit(state: &crate::state::State, change: &Change) -> Result<(), NotProposed> {
+    if change.encoded_len() < LOOKED_AT_FROM {
+        return Ok(());
+    }
+    let mut after = state.clone();
+    let noted = crate::apply::apply_noting(&mut after, change.clone());
+    match crate::state::unkeepable_key(&after, &noted.touched) {
+        None => Ok(()),
+        Some(crate::state::Unkeepable::LongKey { kind, length }) => Err(NotProposed::KeyTooLong {
+            kind,
+            length,
+            most: crate::state::LONGEST_KEY,
+        }),
+        Some(
+            crate::state::Unkeepable::EmptyKey { .. } | crate::state::Unkeepable::LongValue { .. },
+        ) => Ok(()),
+    }
+}
+
+/// The refusal of a key too long a control node sent back, as it said it.
+fn key_too_long(status: &Status) -> Option<NotProposed> {
+    let metadata = status.metadata();
+    let said = metadata.get(PROPOSED)?;
+    if said.as_bytes() != KEY_TOO_LONG.as_bytes() {
+        return None;
+    }
+    let kind = metadata.get(KEY_KIND)?.to_str().ok()?.to_owned();
+    let length = metadata.get(KEY_LENGTH)?.to_str().ok()?.parse().ok()?;
+    Some(NotProposed::KeyTooLong {
+        kind,
+        length,
+        most: crate::state::LONGEST_KEY,
+    })
+}
 
 /// Whether `change` is small enough for the cluster to take.
 pub fn fits(change: &Change) -> Result<(), NotProposed> {
@@ -142,6 +207,9 @@ type Up = NodesClient<InterceptedService<crate::traced::Up, Carry>>;
 pub struct Proposer {
     from: NodeName,
     raft: Option<Raft>,
+    /// The state this node applied, on a node that applies it: what the
+    /// door applies a change to, to see the keys of the rows it makes.
+    state: Option<Arc<crate::raft::Shared>>,
     heard: Arc<crate::heard::Heard>,
     up: Vec<(u64, Up)>,
     lane: Lane,
@@ -180,9 +248,10 @@ impl Proposer {
         from: NodeName,
         common: &Common,
         proof: &NodeProof,
-        raft: Option<Raft>,
+        raft: Option<(Raft, Arc<crate::raft::Shared>)>,
         heard: Arc<crate::heard::Heard>,
     ) -> Result<Self, virtax_program::Error> {
+        let (raft, state) = raft.unzip();
         let up = common
             .controls
             .iter()
@@ -203,6 +272,7 @@ impl Proposer {
         Ok(Self {
             from,
             raft,
+            state,
             heard,
             up,
             lane: Lane::default(),
@@ -269,6 +339,13 @@ impl Proposer {
             crate::raft::metrics::proposed("too_large");
             return Err(refused);
         }
+        if let Some(shared) = &self.state
+            && let Err(refused) = keys_fit(&shared.current().state, &change)
+        {
+            tracing::warn!(%refused, from, "a change that makes a key too long for the store is refused");
+            crate::raft::metrics::proposed("key_too_long");
+            return Err(refused);
+        }
         let proposal = Proposal {
             from: from.to_owned(),
             change: change.encode_to_vec(),
@@ -294,6 +371,7 @@ impl Proposer {
                 Err(NotProposed::NoLeader) => "no_leader",
                 Err(NotProposed::Unknown(_)) => "unknown",
                 Err(NotProposed::TooLarge { .. }) => "too_large",
+                Err(NotProposed::KeyTooLong { .. }) => "key_too_long",
             });
             return res;
         }
@@ -348,6 +426,9 @@ impl Proposer {
                         size: change.encoded_len(),
                         most: LARGEST_CHANGE,
                     });
+                }
+                Err(status) if let Some(refused) = key_too_long(&status) => {
+                    return Err(refused);
                 }
                 Err(status) if never_proposed(&status) => {
                     tracing::debug!(%status, "a control node did not take a change");
@@ -853,6 +934,10 @@ impl nodes_server::Nodes for Nodes {
             metrics.last_log_index == metrics.last_applied.map(|applied| applied.index)
         };
         let (agreed, state) = self.repository.agreed();
+        keys_fit(&state, &change).map_err(|refused| {
+            tracing::warn!(%refused, from = request.from, "a change that makes a key too long for the store is refused");
+            refused.status()
+        })?;
         if let Some(told) = self.repository.told()
             && let Some(outcome) = told.known(&state, &change)
         {

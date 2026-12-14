@@ -38,8 +38,11 @@ use super::streamed::Summed;
 use super::{Registered, Rows, State, Touched, Unreadable};
 use crate::raft::Types;
 
+mod bounds;
 mod check;
 mod places;
+
+pub(crate) use bounds::{LONGEST_KEY, Unkeepable, unkeepable_key};
 
 /// The keyspace of the pools' places, for the tests that name the kinds a
 /// keep writes.
@@ -407,10 +410,11 @@ impl Keeper {
                     .durability(Some(PersistMode::SyncAll)),
                 rows: 0,
             };
-            each_kept(&mut filling).map_err(io)?;
-            filling.places(&keeper.kinds[places::PLACES]).map_err(io)?;
+            each_kept(&mut filling)?;
+            filling.places(&keeper.kinds[places::PLACES])?;
             let mut last = filling.batch;
             let rest = state.encode_but(&apart());
+            bounds::row(META, REST, &rest)?;
             last.insert(&keeper.meta, REST, formed(REST_FORM, &rest));
             let position = serde_json::to_vec(at).map_err(io::Error::other)?;
             last.insert(&keeper.meta, POSITION, formed(POSITION_FORM, &position));
@@ -553,12 +557,11 @@ impl Keeper {
             state,
             wrote: Wrote::default(),
         };
-        each_kept(&mut writing).map_err(io)?;
-        writing
-            .places(&self.kinds[places::PLACES])
-            .map_err(io::Error::other)?;
+        each_kept(&mut writing)?;
+        writing.places(&self.kinds[places::PLACES])?;
         let mut wrote = writing.wrote;
         let rest = state.encode_but(&apart());
+        bounds::row(META, REST, &rest)?;
         wrote.rest = rest.len() as u64;
         batch.insert(&self.meta, REST, formed(REST_FORM, &rest));
         let position = serde_json::to_vec(at).map_err(io::Error::other)?;
@@ -1058,24 +1061,27 @@ struct Writing<'a> {
 }
 
 impl EachKept for Writing<'_> {
-    type Error = fjall::Error;
+    type Error = io::Error;
 
-    fn kind<K: Kept>(&mut self) -> Result<(), fjall::Error> {
+    fn kind<K: Kept>(&mut self) -> io::Result<()> {
         let keyspace = &self.kinds[K::FIELD];
         match self.touched.of::<K>() {
             None => {}
             Some(Rows::Changed(written)) => {
                 for (key, wrote) in written {
+                    let key = key_bytes(key);
                     match &wrote.after {
                         Some(placed) => {
-                            self.batch
-                                .insert(keyspace, key_bytes(key), record(&placed.row));
+                            let record = record(&placed.row);
+                            bounds::row(K::FIELD, &key, &record)?;
+                            self.batch.insert(keyspace, key, record);
                             self.wrote.put += 1;
                         }
-                        None => {
-                            self.batch.remove(keyspace, key_bytes(key));
+                        None if bounds::could_be_kept(&key) => {
+                            self.batch.remove(keyspace, key);
                             self.wrote.removed += 1;
                         }
+                        None => {}
                     }
                 }
             }
@@ -1084,12 +1090,14 @@ impl EachKept for Writing<'_> {
                 let mut held = BTreeSet::new();
                 for (key, row) in holding.keyed() {
                     let key = key_bytes(&key);
-                    self.batch.insert(keyspace, key.clone(), record(row));
+                    let record = record(row);
+                    bounds::row(K::FIELD, &key, &record)?;
+                    self.batch.insert(keyspace, key.clone(), record);
                     held.insert(key);
                     self.wrote.put += 1;
                 }
                 for kept in keyspace.iter() {
-                    let key = kept.key()?;
+                    let key = kept.key().map_err(io)?;
                     if !held.contains(&*key) {
                         self.batch.remove(keyspace, key);
                         self.wrote.removed += 1;
@@ -1111,19 +1119,21 @@ struct Filling<'a> {
 }
 
 impl EachKept for Filling<'_> {
-    type Error = fjall::Error;
+    type Error = io::Error;
 
-    fn kind<K: Kept>(&mut self) -> Result<(), fjall::Error> {
+    fn kind<K: Kept>(&mut self) -> io::Result<()> {
         let keyspace = &self.kinds[K::FIELD];
         for (key, row) in self.state.holding::<K>().keyed() {
-            self.batch.insert(keyspace, key_bytes(&key), record(row));
+            let (key, record) = (key_bytes(&key), record(row));
+            bounds::row(K::FIELD, &key, &record)?;
+            self.batch.insert(keyspace, key, record);
             self.rows += 1;
             if self.rows.is_multiple_of(FILL_ROWS) {
                 let full = std::mem::replace(
                     &mut self.batch,
                     self.database.batch().durability(Some(PersistMode::SyncAll)),
                 );
-                full.commit()?;
+                full.commit().map_err(io)?;
             }
         }
         Ok(())
@@ -1179,7 +1189,9 @@ impl Receiving {
             self.summed.add(&kind, &key, &value);
             if kind == META && key == REST {
                 let (rest, places) = rest_apart(&value)?;
+                bounds::row(META, REST, &rest)?;
                 for (key, run) in places {
+                    bounds::row(places::PLACES, &key, &run)?;
                     batch.insert(&self.keeper.kinds[places::PLACES], key, run);
                 }
                 batch.insert(&self.keeper.meta, key, rest);
@@ -1194,6 +1206,7 @@ impl Receiving {
                     )));
                 }
             };
+            bounds::row(&kind, &key, &value)?;
             batch.insert(keyspace, key, value);
             *self.counts.entry(kind).or_default() += 1;
         }

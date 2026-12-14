@@ -17,16 +17,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::state::{Keeper, KeptAt, State, Touched};
+
+/// How often a wait for a durable keep looks again whether the keeper's
+/// thread still runs: a thread that ended is found within this.
+pub(super) const LOOK_AGAIN: Duration = Duration::from_millis(100);
 
 /// How many hands wait for the keeper, at most.
 pub(super) const WAITING: usize = 4;
 
 /// How long the keeper waits before it writes again after a keep failed:
 /// what that keep held is written with the next, never dropped.
-const AFTER_A_FAILED_KEEP: Duration = Duration::from_millis(100);
+pub(super) const AFTER_A_FAILED_KEEP: Duration = Duration::from_millis(100);
+
+/// How often a keep that fails again in the same words is logged again.
+const SAID_AGAIN: Duration = Duration::from_secs(60);
 
 /// A batch applied: where it ends, what its changes touched, and the
 /// version readers were handed with it, shared and never copied for a keep.
@@ -58,6 +65,12 @@ struct Kept {
     /// Whether the keeper ends without writing what it holds: for the tests
     /// of a node killed between applying and keeping.
     killed: bool,
+    /// Why the keeper's thread ended, once it has.
+    ended: Option<String>,
+    /// Whether every keep fails before its write: for the tests of a node
+    /// that cannot keep its state.
+    #[cfg(test)]
+    failing: bool,
 }
 
 struct Shared {
@@ -174,13 +187,69 @@ impl Keeping {
             if let Some(failed) = &kept.failed {
                 return Err(io::Error::other(failed.clone()));
             }
+            if let Some(ended) = &kept.ended {
+                return Err(io::Error::other(ended.clone()));
+            }
+            if self.thread.as_ref().is_none_or(JoinHandle::is_finished) {
+                drop(kept);
+                return Err(io::Error::other(self.ended()));
+            }
             kept = self
                 .shared
                 .moved
-                .wait(kept)
-                .unwrap_or_else(PoisonError::into_inner);
+                .wait_timeout(kept, LOOK_AGAIN)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
         Ok(())
+    }
+
+    /// Why what is applied is not kept now, in words: the last keep failed
+    /// and none after it ended well, or the keeper's thread has ended.
+    pub(super) fn trouble(&mut self) -> Option<String> {
+        {
+            let kept = self.shared.kept();
+            if let Some(why) = kept.failed.as_ref().or(kept.ended.as_ref()) {
+                return Some(why.clone());
+            }
+        }
+        if self.hand.is_none() {
+            return Some(String::from(
+                "the state's keeper is gone: what is applied is no longer kept",
+            ));
+        }
+        self.thread
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished)
+            .then(|| self.ended())
+    }
+
+    /// Whether the keeper's thread still runs, with applying's hold on it.
+    pub(super) fn running(&self) -> bool {
+        self.hand.is_some()
+            && self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
+    }
+
+    /// Why the keeper's thread ended, in words, once it has: what it said
+    /// as it ended, else its panic's.
+    fn ended(&mut self) -> String {
+        let said = self.shared.kept().ended.clone();
+        if let Some(ended) = said {
+            return ended;
+        }
+        let said = match self.thread.take().map(JoinHandle::join) {
+            Some(Err(panic)) => format!(": it panicked: {}", panicked(panic.as_ref())),
+            _ => String::new(),
+        };
+        let ended = format!(
+            "the state's keeper ended before a keep was durable{said}: what is applied is no longer kept"
+        );
+        tracing::error!("{ended}");
+        self.shared.kept().ended = Some(ended.clone());
+        ended
     }
 
     /// The position of the last keep that is durable.
@@ -199,6 +268,14 @@ impl Keeping {
     #[cfg(test)]
     pub(super) fn go_on(&self) {
         self.shared.kept().stalled = false;
+        self.shared.moved.notify_all();
+    }
+
+    /// Makes every keep fail before its write, or no longer: for the tests
+    /// of a node that cannot keep its state.
+    #[cfg(test)]
+    pub(super) fn fail(&self, failing: bool) {
+        self.shared.kept().failing = failing;
         self.shared.moved.notify_all();
     }
 
@@ -227,9 +304,12 @@ impl Keeping {
         self.hand = None;
         self.go_on_for_good();
         if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
+            && let Err(panic) = thread.join()
         {
-            tracing::error!("the state's keeper ended in a panic");
+            tracing::error!(
+                "the state's keeper ended in a panic: {}",
+                panicked(panic.as_ref())
+            );
         }
     }
 
@@ -245,18 +325,61 @@ impl Drop for Keeping {
     }
 }
 
+/// What a panic said, in words.
+fn panicked(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|said| (*said).to_owned()))
+        .unwrap_or_else(|| String::from("it said nothing"))
+}
+
+/// Says, as the keeper's thread ends, whatever ends it, why: in the log,
+/// and to whoever waits for a keep.
+struct Ending<'a> {
+    shared: &'a Shared,
+    why: Option<&'static str>,
+}
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        let ended = match self.why {
+            Some(why) => format!("the state's keeper ended: {why}"),
+            None => String::from(
+                "the state's keeper ended in a panic: what is applied is no longer kept",
+            ),
+        };
+        match self.why {
+            Some(_) => tracing::info!("{ended}"),
+            None => tracing::error!("{ended}"),
+        }
+        let mut kept = self.shared.kept();
+        if self.why.is_none() || kept.failed.is_some() {
+            kept.ended = Some(ended);
+        }
+        drop(kept);
+        self.shared.moved.notify_all();
+    }
+}
+
 /// The keeper's thread: takes a hand, lays every hand waiting over it, and
 /// writes them as one keep, until applying lets go of the channel. A keep
-/// that fails is written again with what comes after it; once applying has
-/// let go, a keep that fails is the last tried.
+/// that fails, in words or in a panic of the store, is written again with
+/// what comes after it; once applying has let go, a keep that fails is the
+/// last tried. Its end is logged, whatever ends it.
 fn keep(mut keeper: Keeper, hands: &Receiver<Hand>, shared: &Shared, kept_at: &AtomicU64) {
+    let mut ending = Ending { shared, why: None };
     let mut writing: Option<Hand> = None;
+    let mut said = Instant::now();
     loop {
         let mut hand = match writing.take() {
             Some(hand) => hand,
             None => match hands.recv() {
                 Ok(hand) => hand,
-                Err(_) => return,
+                Err(_) => {
+                    ending.why = Some("applying let go of it, with every keep handed written");
+                    return;
+                }
             },
         };
         let mut let_go = merged(&mut hand, hands);
@@ -269,11 +392,12 @@ fn keep(mut keeper: Keeper, hands: &Receiver<Hand>, shared: &Shared, kept_at: &A
                     .unwrap_or_else(PoisonError::into_inner);
             }
             if kept.killed {
+                ending.why = Some("killed, for a test");
                 return;
             }
         }
         let_go |= merged(&mut hand, hands);
-        match keeper.keep(&hand.at, &hand.touched, &hand.state) {
+        match kept_once(&mut keeper, &hand, shared) {
             Ok(_) => {
                 if let Err(error) = keeper.check(&hand.at, &hand.state) {
                     tracing::warn!(%error, at = ?hand.at.applied, "a part of the store could not be checked after its keep");
@@ -286,17 +410,46 @@ fn keep(mut keeper: Keeper, hands: &Receiver<Hand>, shared: &Shared, kept_at: &A
                 shared.moved.notify_all();
             }
             Err(error) => {
-                tracing::error!(%error, at = ?hand.at.applied, "the state could not be kept; what it held is written with the next keep");
-                shared.kept().failed = Some(error.to_string());
+                let why = error.to_string();
+                let again = shared.kept().failed.as_ref() == Some(&why);
+                if !again || said.elapsed() >= SAID_AGAIN {
+                    tracing::error!(%error, at = ?hand.at.applied, "the state could not be kept; it is written again every {AFTER_A_FAILED_KEEP:?} with what comes after it, and applying waits");
+                    said = Instant::now();
+                }
+                shared.kept().failed = Some(why);
                 shared.moved.notify_all();
                 if let_go {
                     tracing::error!(at = ?hand.at.applied, "the state's keeper stops with its last keep failed: the node starts again from the keep before and replays the log after it");
+                    ending.why = Some(
+                        "its last keep failed as applying let go of it: the node starts again from the keep before and replays the log after it",
+                    );
                     return;
                 }
                 writing = Some(hand);
                 std::thread::sleep(AFTER_A_FAILED_KEEP);
             }
         }
+    }
+}
+
+/// One keep of `hand`: a panic of the store's is a keep that failed, in
+/// its words: the write it was making is dropped unmade.
+fn kept_once(keeper: &mut Keeper, hand: &Hand, shared: &Shared) -> io::Result<()> {
+    #[cfg(test)]
+    if shared.kept().failing {
+        return Err(io::Error::other("the keep fails, for a test"));
+    }
+    #[cfg(not(test))]
+    let _ = shared;
+    let kept = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        keeper.keep(&hand.at, &hand.touched, &hand.state)
+    }));
+    match kept {
+        Ok(kept) => kept.map(drop),
+        Err(panic) => Err(io::Error::other(format!(
+            "the store refused the keep: {}",
+            panicked(panic.as_ref())
+        ))),
     }
 }
 

@@ -70,10 +70,10 @@ fn small_reports_go_sixty_four_to_a_change() {
     assert_eq!(batch_of(&mut pending).len(), 100 - BATCH);
 }
 
-const REFUSED: TooLarge = TooLarge {
+const REFUSED: TooLarge = TooLarge(virtax_cluster::NotProposed::TooLarge {
     size: 5 << 20,
     most: 4 << 20,
-};
+});
 
 fn segments(report: &Queued) -> usize {
     match &report.reported.reported {
@@ -87,14 +87,14 @@ fn a_change_refused_for_its_size_goes_again_smaller_and_never_as_it_was() {
     let batch: Vec<Queued> = (0..4)
         .map(|index| given_back(&format!("layer-{index}"), 10))
         .collect();
-    let again = smaller(batch, REFUSED);
+    let again = smaller(batch, REFUSED.clone());
     assert_eq!(
         again.len(),
         4,
         "a batch goes again as its reports, in order"
     );
 
-    let again = smaller(vec![given_back("huge", 9000)], REFUSED);
+    let again = smaller(vec![given_back("huge", 9000)], REFUSED.clone());
     assert_eq!(
         again.iter().map(segments).collect::<Vec<_>>(),
         vec![4500, 4500],
@@ -105,7 +105,7 @@ fn a_change_refused_for_its_size_goes_again_smaller_and_never_as_it_was() {
     let mut alone = given_back("one", 1);
     alone.done = Some(done);
     assert!(
-        smaller(vec![alone], REFUSED).is_empty(),
+        smaller(vec![alone], REFUSED.clone()).is_empty(),
         "a report that cannot be said in parts is dropped, not sent again"
     );
     assert!(

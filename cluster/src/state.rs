@@ -158,7 +158,7 @@ pub use images::{
     ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
     UnmadeImage,
 };
-pub(crate) use keeper::{Keeper, KeptAt};
+pub(crate) use keeper::{Keeper, KeptAt, LONGEST_KEY, Unkeepable, unkeepable_key};
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::{PlaceWrite, Refused, State};
 pub use listed::{Beside, Listed, Listing};

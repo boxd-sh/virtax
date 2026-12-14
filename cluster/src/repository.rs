@@ -210,10 +210,13 @@ impl Repository {
         }
     }
 
-    /// What holds this node up while its build cannot apply what the
-    /// cluster agreed, in plain words; none while nothing does.
+    /// What holds this node up, in plain words: its build cannot apply what
+    /// the cluster agreed, or it cannot keep its state; none while nothing
+    /// does.
     pub fn held(&self) -> Option<String> {
-        self.shared.as_ref().and_then(|shared| shared.held())
+        self.shared
+            .as_ref()
+            .and_then(|shared| shared.held().or_else(|| shared.unkept()))
     }
 
     /// Follows what holds this node up; none for a repository without a

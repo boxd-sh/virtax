@@ -10,6 +10,7 @@ use openraft::storage::IOFlushed;
 use super::fourth_tests::{applied, entries, generated, raise};
 use super::*;
 use crate::proto::{self, change::Change as Kind};
+use keeping::Keeping;
 
 const FIFTH: proto::Applies = proto::Applies { from: 1, to: 5 };
 
@@ -189,4 +190,133 @@ async fn hands_laid_over_one_another_keep_what_the_last_left() {
         kept == state,
         "every change's rows, merged by key, leave the store at the state"
     );
+}
+
+fn network(id: String) -> proto::Change {
+    proto::Change {
+        change: Some(Kind::CreateNetwork(proto::CreateNetwork {
+            id,
+            made: None,
+            described: None,
+            range: None,
+        })),
+    }
+}
+
+/// Waits, at most five seconds, until the keeper says what is applied is
+/// not kept, and says why.
+async fn unkept(machine: &mut Machine) -> String {
+    let keeping = machine.keeping.as_mut().expect("kept by rows");
+    for _ in 0..250 {
+        if let Some(why) = keeping.trouble() {
+            return why;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the keeper never said the keep failed");
+}
+
+#[tokio::test]
+async fn a_row_whose_key_the_store_cannot_keep_fails_the_keep_in_words_and_holds_the_node() {
+    let (mut changes, raised) = changes();
+    let id = "n".repeat(70_000);
+    changes.push(network(id.clone()));
+    changes.push(network(String::from("after")));
+    let all = entries(&changes);
+    let directory = tempfile::tempdir().expect("a directory");
+    let (_log, mut machine) = opened(directory.path(), &changes).await;
+    applying(&mut machine, &all[..raised]).await;
+    machine.keep().expect("the raise is kept");
+    let last = all.len() - 1;
+    applying(&mut machine, &all[raised..last]).await;
+    let why = unkept(&mut machine).await;
+    let words =
+        "a row of networks has a key of 70002 bytes, longer than the 65535 bytes the store keeps";
+    assert_eq!(
+        why, words,
+        "the keep fails in words, and the keeper goes on"
+    );
+    assert!(machine.keeping.as_ref().is_some_and(Keeping::running));
+
+    let after = tokio::time::timeout(
+        Duration::from_millis(500),
+        machine.apply(tokio_stream::iter([Ok((all[last].clone(), None))])),
+    )
+    .await;
+    assert!(
+        after.is_err(),
+        "a node that cannot keep its state applies nothing"
+    );
+    assert_eq!(
+        machine.shared().unkept(),
+        Some(format!("this node cannot keep its state: {words}")),
+        "and is held, in words"
+    );
+    assert!(
+        machine
+            .shared()
+            .current()
+            .state
+            .table::<crate::state::Networks>()
+            .get(&String::from("after"))
+            .is_none()
+    );
+
+    assert!(!machine.shared().stopped(Duration::from_millis(1)).await);
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(5),
+        machine.apply(tokio_stream::iter([Ok((all[last].clone(), None))])),
+    )
+    .await
+    .expect("a held node that stops stops waiting");
+    assert_eq!(
+        stopped.expect_err("nothing is applied").to_string(),
+        format!("this node cannot keep its state: {words}")
+    );
+    let dropped = tokio::task::spawn_blocking(move || drop(machine));
+    tokio::time::timeout(Duration::from_secs(5), dropped)
+        .await
+        .expect("the node stops in bounded time")
+        .expect("and without a panic");
+}
+
+#[tokio::test]
+async fn a_node_held_because_it_cannot_keep_its_state_keeps_again_when_the_cause_is_gone() {
+    let (changes, raised) = changes();
+    let all = entries(&changes);
+    let directory = tempfile::tempdir().expect("a directory");
+    let (_log, mut machine) = opened(directory.path(), &changes).await;
+    applying(&mut machine, &all[..raised]).await;
+    machine.keep().expect("the raise is kept");
+    let half = raised + (all.len() - raised) / 2;
+    machine.keeping.as_ref().expect("kept by rows").fail(true);
+    applying(&mut machine, &all[raised..half]).await;
+    assert_eq!(unkept(&mut machine).await, "the keep fails, for a test");
+
+    let rest = || tokio_stream::iter(all[half..].iter().cloned().map(|entry| Ok((entry, None))));
+    let held = tokio::time::timeout(Duration::from_millis(500), machine.apply(rest())).await;
+    assert!(held.is_err(), "held while the keep fails");
+    assert_eq!(
+        machine.shared().unkept().as_deref(),
+        Some("this node cannot keep its state: the keep fails, for a test")
+    );
+
+    machine.keeping.as_ref().expect("kept by rows").fail(false);
+    tokio::time::timeout(Duration::from_secs(5), machine.apply(rest()))
+        .await
+        .expect("a node whose keep succeeds again applies again")
+        .expect("applied");
+    assert_eq!(machine.shared().unkept(), None, "and is no longer held");
+    machine.keep().expect("kept");
+    assert_eq!(
+        machine
+            .keeping
+            .as_ref()
+            .and_then(Keeping::durable)
+            .and_then(|at| at.applied)
+            .map(|id| id.index),
+        Some(changes.len() as u64),
+        "everything applied is kept"
+    );
+    assert!(*machine.shared().current().state == applied(&changes));
 }

@@ -13,6 +13,7 @@
 //! written.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 
 use fjall::{Keyspace, PersistMode, Readable};
 
@@ -104,16 +105,18 @@ pub(super) fn read(
 
 impl Filling<'_> {
     /// Every run of the state's places, [`super::FILL_ROWS`] rows a write.
-    pub(super) fn places(&mut self, keyspace: &Keyspace) -> Result<(), fjall::Error> {
+    pub(super) fn places(&mut self, keyspace: &Keyspace) -> io::Result<()> {
         for (key, run) in self.state.runs().rows() {
-            self.batch.insert(keyspace, key_bytes(key), value(key, run));
+            let (key, value) = (key_bytes(key), value(key, run));
+            super::bounds::row(PLACES, &key, &value)?;
+            self.batch.insert(keyspace, key, value);
             self.rows += 1;
             if self.rows.is_multiple_of(super::FILL_ROWS) {
                 let full = std::mem::replace(
                     &mut self.batch,
                     self.database.batch().durability(Some(PersistMode::SyncAll)),
                 );
-                full.commit()?;
+                full.commit().map_err(io::Error::other)?;
             }
         }
         Ok(())
@@ -125,14 +128,14 @@ impl Writing<'_> {
     /// runs kept that hold a place from the one before it to the one after
     /// it taken out, and the state's runs there put. All of them when the
     /// places were taken in whole.
-    pub(super) fn places(&mut self, keyspace: &Keyspace) -> Result<(), StoreUnreadable> {
+    pub(super) fn places(&mut self, keyspace: &Keyspace) -> io::Result<()> {
         let mut gone: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         let mut put: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         match self.touched.of::<PoolPlaces>() {
             None => return Ok(()),
             Some(Rows::Whole) => {
                 for kept in keyspace.iter() {
-                    let (key, value) = kept.into_inner()?;
+                    let (key, value) = kept.into_inner().map_err(io::Error::other)?;
                     gone.insert(key.to_vec(), value.to_vec());
                 }
                 for (key, run) in self.state.runs().rows() {
@@ -152,7 +155,7 @@ impl Writing<'_> {
                     let from = key_bytes(&(on.clone(), 0_u64));
                     let to = key_bytes(&(on.clone(), high));
                     for kept in keyspace.range(from..=to).rev() {
-                        let (key, value) = kept.into_inner()?;
+                        let (key, value) = kept.into_inner().map_err(io::Error::other)?;
                         let ((kept_on, start), run) = run_of(&key, &value)?;
                         if kept_on != on {
                             break;
@@ -193,6 +196,7 @@ impl Writing<'_> {
             if gone.get(&key) == Some(&value) {
                 continue;
             }
+            super::bounds::row(PLACES, &key, &value)?;
             self.batch.insert(keyspace, key, value);
             self.wrote.put += 1;
         }
