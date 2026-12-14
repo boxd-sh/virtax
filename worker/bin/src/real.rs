@@ -4848,6 +4848,81 @@ mod tests {
         let _ = serving.await;
     }
 
+    #[tokio::test]
+    async fn a_worker_says_what_its_build_applies_to_the_control_node_as_it_starts() {
+        let [_, b, c, _] = virtax_program::testing::loopback().octets();
+        let at = std::net::Ipv4Addr::new(127, b, c, 202);
+        let configuration: virtax_cluster::Configuration = toml::from_str(&format!(
+            r#"
+            [common]
+            controls = [{{ name = "ctl-0", at = "{at}" }}]
+            kek = "a test kek"
+            node_key = "a test node key"
+
+            [own]
+            name = "worker-0"
+            at = "127.0.0.1"
+            "#
+        ))
+        .unwrap();
+        let control = Arc::new(
+            virtax_cluster::Cluster::new(
+                virtax_cluster::Node::Control(configuration.common.controls[0].clone()),
+                configuration.common.clone(),
+            )
+            .unwrap(),
+        );
+        let stop = tokio_util::sync::CancellationToken::new();
+        let serving = {
+            let (nodes, stop) = (control.nodes(), stop.clone());
+            tokio::spawn(async move {
+                virtax_program::serve_tcp(
+                    tonic::transport::Server::builder().add_service(nodes),
+                    std::net::SocketAddr::new(at.into(), virtax_cluster::ports::NODES),
+                    stop,
+                )
+                .await
+            })
+        };
+        let keep = tempfile::tempdir().unwrap();
+        let real = Real::start(
+            virtax_cluster::Node::Learner(virtax_cluster::Learner::Worker(
+                virtax_cluster::Worker {
+                    name: configuration.own.name.clone(),
+                    at: configuration.own.at.clone(),
+                },
+            )),
+            configuration.common.clone(),
+            keep.path(),
+            Vec::new(),
+            fitted(),
+        )
+        .await
+        .unwrap();
+        let measuring = tokio::spawn(crate::measure::on_own_thread(
+            real,
+            stop.clone(),
+            false,
+            Arc::default(),
+        ));
+        let began = std::time::Instant::now();
+        while control.applies_said("worker-0").is_none() && began.elapsed() < Duration::from_secs(3)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            control.applies_said("worker-0"),
+            Some(virtax_cluster::APPLIES),
+            "the control node hears what the worker's build applies within a moment of its start, not {} s after",
+            crate::measure::EVERY.as_secs()
+        );
+        let told = control.usage().lock().unwrap().get("worker-0").copied();
+        assert_eq!(told.map(|usage| usage.cpu), Some(0.0));
+        stop.cancel();
+        measuring.await.unwrap().unwrap();
+        let _ = serving.await;
+    }
+
     fn queued(reported: cluster::reported::Reported) -> Queued {
         let reported = cluster::Reported {
             reported: Some(reported),

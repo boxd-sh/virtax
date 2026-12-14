@@ -216,15 +216,17 @@ async fn measure<C: Cluster>(
 ) {
     let cpus = std::thread::available_parallelism().map_or(1, usize::from);
     let page = page_size();
-    let mut before = ticks(&read("/proc/stat"));
-    let mut before_psi_cpu = pressure_total(&read("/proc/pressure/cpu"), "some ");
-    let mut before_psi_mem = pressure_total(&read("/proc/pressure/memory"), "full ");
-    let mut before_psi_io = pressure_total(&read("/proc/pressure/io"), "full ");
-    let mut before_swap = swap_pages(&read("/proc/vmstat"));
+    // The first report goes at once, for it says what this build applies,
+    // which a join waits for; it has measured over no time, so it says
+    // nothing of the time between two readings.
+    let mut before: Option<Ticks> = None;
+    let mut before_psi_cpu = None;
+    let mut before_psi_mem = None;
+    let mut before_psi_io = None;
+    let mut before_swap: Option<SwapPages> = None;
     let mut last_at = Instant::now();
     let mut every = tokio::time::interval(every);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    every.tick().await;
     loop {
         tokio::select! {
             _ = every.tick() => {}
