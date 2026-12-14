@@ -1032,7 +1032,9 @@ impl nodes_server::Nodes for Nodes {
             .get()
             .filter(|_| leading)
             .map(|answering| answering());
-        Ok(Response::new(crate::proto::UsageReportsAnswer { reporting }))
+        Ok(Response::new(crate::proto::UsageReportsAnswer {
+            reporting,
+        }))
     }
 
     async fn compact(

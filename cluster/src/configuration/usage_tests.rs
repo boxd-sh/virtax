@@ -28,3 +28,11 @@ fn a_node_may_name_another_receiver_for_its_reports() {
     );
     assert!(to("report_to = \"not a url\"").is_err());
 }
+
+#[test]
+fn a_node_may_wait_another_time_between_its_reports() {
+    let every = |own| loaded("", own).map(|loaded| loaded.own.report_every);
+    assert_eq!(every(""), Ok(None));
+    assert_eq!(every("report_every = 2"), Ok(Some(super::Seconds(2))));
+    assert!(every("report_every = \"soon\"").is_err());
+}

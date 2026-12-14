@@ -170,6 +170,9 @@ async fn main() -> ExitCode {
 
 async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()> {
     let report_to = reports::receiver(own.report_to.as_ref())?;
+    let report_every = own.report_every.map_or(reports::EVERY, |every| {
+        std::time::Duration::from_secs(every.0.max(1))
+    });
     let node = Node::Control(Control {
         name: own.name,
         at: own.at,
@@ -215,7 +218,12 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
     tokio::spawn(own::keep(api.clone(), stop.clone()));
     tokio::spawn(build::tell(api.clone(), stop.clone()));
     reports::answer_others(&api);
-    tokio::spawn(reports::send(api.clone(), report_to, stop.clone()));
+    tokio::spawn(reports::send(
+        api.clone(),
+        report_to,
+        report_every,
+        stop.clone(),
+    ));
     build::answer_raise_due(&api.cluster, &api.raise);
     tokio::spawn(build::raise(api.clone(), stop.clone()));
     let held: Arc<std::sync::Mutex<Option<String>>> = Arc::default();

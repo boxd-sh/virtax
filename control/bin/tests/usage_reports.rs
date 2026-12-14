@@ -43,6 +43,7 @@ fn configure(directory: &Path, addresses: &[Ipv4Addr], at: usize, report_to: &st
             listen = "{address}"
             keep = "{keep}"
             report_to = "{report_to}"
+            report_every = 1
             "#,
             controls = controls.join(", "),
             address = addresses[at],

@@ -241,3 +241,13 @@ async fn a_receiver_that_never_answers_is_given_up_after_10_seconds() {
     );
     holding.abort();
 }
+
+#[test]
+fn a_node_told_another_wait_reports_by_it() {
+    let began = Instant::now();
+    let every = Duration::from_secs(2);
+    let mut schedule = Schedule::every(every);
+    assert!(!schedule.due(true, began, Duration::ZERO));
+    assert!(schedule.due(true, began + every, Duration::ZERO));
+    assert!(schedule.due(true, began + every * 2, Duration::ZERO));
+}

@@ -685,6 +685,10 @@ pub struct Own {
     /// tests: boxd's receiver unless given. The cluster file has no word for
     /// it.
     pub report_to: Option<url::Url>,
+    /// How long a control node waits, when it leads, before its first usage
+    /// report and between reports, for tests: an hour unless given. The
+    /// cluster file has no word for it.
+    pub report_every: Option<Seconds>,
 }
 
 /// How a move's calls reach the worker the machine moves to.

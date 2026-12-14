@@ -105,12 +105,23 @@ impl Service for Api {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Schedule {
     next: Option<Instant>,
+    every: Duration,
+}
+
+impl Default for Schedule {
+    fn default() -> Self {
+        Self::every(EVERY)
+    }
 }
 
 impl Schedule {
+    pub fn every(every: Duration) -> Self {
+        Self { next: None, every }
+    }
+
     pub fn due(&mut self, leading: bool, now: Instant, part: Duration) -> bool {
         match (leading, self.next) {
             (false, _) => {
@@ -118,11 +129,11 @@ impl Schedule {
                 false
             }
             (true, None) => {
-                self.next = Some(now + EVERY + part);
+                self.next = Some(now + self.every + part);
                 false
             }
             (true, Some(next)) if now >= next => {
-                self.next = Some(next + EVERY);
+                self.next = Some(next + self.every);
                 true
             }
             (true, Some(_)) => false,
@@ -185,10 +196,11 @@ pub async fn post(client: &reqwest::Client, to: &url::Url, json: &[u8]) -> Resul
     Ok(())
 }
 
-fn part_of_an_hour() -> Duration {
+fn part_of(every: Duration) -> Duration {
     let mut bytes = [0; 8];
+    let millis = u64::try_from(every.as_millis()).unwrap_or(u64::MAX).max(1);
     match getrandom::fill(&mut bytes) {
-        Ok(()) => Duration::from_millis(u64::from_le_bytes(bytes) % 3_600_000),
+        Ok(()) => Duration::from_millis(u64::from_le_bytes(bytes) % millis),
         Err(_) => Duration::ZERO,
     }
 }
@@ -199,10 +211,10 @@ pub fn json_of(report: &virtax_control_api::usage_reports::UsageReport) -> Vec<u
         .into_bytes()
 }
 
-pub async fn send(api: Api, to: url::Url, stop: CancellationToken) {
+pub async fn send(api: Api, to: url::Url, every: Duration, stop: CancellationToken) {
     const LOOK_EVERY: Duration = Duration::from_secs(1);
     let client = client();
-    let mut schedule = Schedule::default();
+    let mut schedule = Schedule::every(every);
     let mut said = Said::default();
     let mut leading = false;
     loop {
@@ -215,7 +227,7 @@ pub async fn send(api: Api, to: url::Url, stop: CancellationToken) {
             api.reports.forget();
             leading = now_leading;
         }
-        if !schedule.due(leading, Instant::now(), part_of_an_hour()) {
+        if !schedule.due(leading, Instant::now(), part_of(every)) {
             continue;
         }
         let reporting = api.reporting(SystemTime::now());
