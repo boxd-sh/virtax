@@ -15,22 +15,34 @@ fi
 value() {
     sed -n "s/^$1=//p" "$config" | sed 's/^"//; s/"$//'
 }
+# The major version a configuration number such as 130300 or 220108 says, or a
+# refusal that names the missing key.
+major() {
+    number=$(value "$1")
+    case $number in
+    '' | *[!0-9]*)
+        echo "virtax-host: the configuration of kernel $release says no $1, so the compiler that built it cannot be told" >&2
+        exit 1
+        ;;
+    esac
+    echo $((number / 10000))
+}
 major_of() {
     "$1" -dumpversion 2>/dev/null | cut -d. -f1
 }
 if [ "$(value CONFIG_CC_IS_CLANG)" = y ]; then
-    major=$(($(value CONFIG_CLANG_VERSION) / 10000))
+    major=$(major CONFIG_CLANG_VERSION)
     if command -v "clang-$major" >/dev/null 2>&1; then
         echo "LLVM=-$major"
     elif [ "$(major_of clang)" = "$major" ]; then
         echo "LLVM=1"
     else
-        echo "virtax-host: kernel $release was built by clang $major, and no clang $major is here (clang-$major or clang): install clang $major" >&2
+        echo "virtax-host: kernel $release was built by clang $major, and no clang $major is here (clang-$major, or clang as clang $major): install clang $major" >&2
         exit 1
     fi
     exit 0
 fi
-major=$(($(value CONFIG_GCC_VERSION) / 10000))
+major=$(major CONFIG_GCC_VERSION)
 own=$(value CONFIG_CC_VERSION_TEXT | cut -d' ' -f1)
 case $own in *gcc*) ;; *) own="" ;; esac
 if [ -n "$own" ] && [ "$(major_of "$own")" = "$major" ]; then
@@ -40,6 +52,7 @@ elif command -v "gcc-$major" >/dev/null 2>&1; then
 elif [ "$(major_of gcc)" = "$major" ]; then
     echo "CC=gcc"
 else
-    echo "virtax-host: kernel $release was built by gcc $major, and no gcc $major is here (${own:+$own, }gcc-$major or gcc): install gcc $major" >&2
+    [ "$own" != "gcc-$major" ] || own=""
+    echo "virtax-host: kernel $release was built by gcc $major, and no gcc $major is here (${own:+$own, }gcc-$major, or gcc as gcc $major): install gcc $major" >&2
     exit 1
 fi
