@@ -1,3 +1,40 @@
+# Image test for the GitHub mobile app
+
+This branch is only for looking at in the app; it is never merged. Which numbers show a picture?
+
+**1. picture with a dark source, as main has it**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/primitives-dark.png">
+  <img alt="one" src=".github/assets/primitives-light.png" width="100%">
+</picture>
+
+**2. plain Markdown image**
+
+![two](.github/assets/primitives-light.png)
+
+**3. an img tag alone**
+
+<img alt="three" src=".github/assets/primitives-light.png" width="100%">
+
+**4. two Markdown images, one for each theme**
+
+![four light](.github/assets/primitives-light.png#gh-light-mode-only)
+![four dark](.github/assets/primitives-dark.png#gh-dark-mode-only)
+
+**5. plain Markdown image, as SVG**
+
+![five](.github/assets/primitives-light.svg)
+
+**6. picture with full addresses**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://github.com/boxd-sh/virtax/raw/readme-mobile-try/.github/assets/primitives-dark.png">
+  <img alt="six" src="https://github.com/boxd-sh/virtax/raw/readme-mobile-try/.github/assets/primitives-light.png" width="100%">
+</picture>
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/virtax-logo-dark.png">
