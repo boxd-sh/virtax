@@ -14,7 +14,8 @@
   <a href="#install"><b>Install</b></a> ·
   <a href="#an-example">Example</a> ·
   <a href="docs/">Docs</a> ·
-  <a href="#more-examples">SDK examples</a>
+  <a href="#more-examples">SDK examples</a> ·
+  <a href="#license">License</a>
 </p>
 
 <br>

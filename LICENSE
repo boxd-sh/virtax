@@ -1,20 +1,66 @@
-The PolyForm Noncommercial License 1.0.0, together with the Virtax Small Company
-Exception, both below, applies to all parts of this repository except for these:
+Virtax is under three licenses. Which one applies to a file depends on the part
+of the repository it is in. REUSE.toml lists each part by path, every license
+text is in the LICENSES folder, and each edge and kernel directory holds its
+own LICENSE file. The full text of the core license follows this summary.
 
-- Apache-2.0: the directories sdk/, cli/, client/, control/api/, cluster/protocol/, cluster/proto/, machine/, program/, guest/program/, monitoring/, docs/, and README.md and CONTRIBUTING.md.
-- GPL-2.0-only: the directories worker/kernel/c/, worker/kernel/zig/, guest/kernel/c/, guest/kernel/zig/, worker/ebpf/, ingress/ebpf/, and the files guest/linux/config and release/config-*.
-- GPL-2.0-only OR MIT: the directory worker/network/maps/, and the files worker/kernel/c/abi.h and worker/kernel/zig/abi.zig.
-- CC-BY-4.0: CODE_OF_CONDUCT.md, adapted from the Contributor Covenant 2.1.
+1. Edge: Apache-2.0 (open source)
 
-Each of those directories holds its own LICENSE file. REUSE.toml lists every part by path, and LICENSES/ holds every license text.
+   What you build against: the SDKs (sdk/), the vx CLI (cli/), the API and its
+   clients (control/api/, client/), the protocol and model crates with their
+   .proto files (cluster/protocol/, cluster/proto/, machine/), the shared
+   program helpers (program/, guest/program/), the dashboards (monitoring/)
+   and the documentation (docs/, README.md, CONTRIBUTING.md).
 
-Required Notice: Copyright (c) 2026 Azin Tech Operating Company B.V.
+   License: LICENSES/Apache-2.0.txt
 
-The laws of the Netherlands apply, and the courts of Amsterdam, as the exception says.
+2. Core: source-available, PolyForm Noncommercial 1.0.0 with the Virtax Small
+   Company Exception
+
+   Everything that is not edge or kernel: the virtual machine monitor, the
+   control plane, the cluster, storage, networking, ingress, images, the
+   console, the installer and the release tooling.
+
+   The source is public, but the core is not open source. It may be used for
+   any noncommercial purpose. The Virtax Small Company Exception adds two more
+   permitted purposes: use for the benefit of a company with fewer than 25
+   employees and independent contractors and less than 5,000,000 USD revenue
+   in the prior tax year, counting the whole group of companies it belongs to;
+   and evaluation by any company for up to 30 consecutive days, not in
+   production.
+   Any other use for the benefit of a company needs a commercial license:
+   <COMMERCIAL_LICENSE_URL>.
+
+   The laws of the Netherlands apply, and the courts of Amsterdam.
+
+   Licenses: below, and in LICENSES/PolyForm-Noncommercial-1.0.0.md
+             and LICENSES/LicenseRef-Virtax-Small-Company-Exception.md
+
+   Required Notice: Copyright (c) 2026 Azin Tech Operating Company B.V.
+
+3. Kernel: GPL-2.0-only
+
+   The code that runs in the Linux kernel: the host kernel module
+   (worker/kernel/c/, worker/kernel/zig/), the guest kernel module
+   (guest/kernel/c/, guest/kernel/zig/), the eBPF programs (worker/ebpf/,
+   ingress/ebpf/) and the kernel configurations (guest/linux/config,
+   release/config-*).
+
+   The interface they share with the core (worker/kernel/c/abi.h,
+   worker/kernel/zig/abi.zig and worker/network/maps/) is under GPL-2.0-only OR
+   MIT, so that both sides may build on it.
+
+   Licenses: LICENSES/GPL-2.0-only.txt, LICENSES/MIT.txt
+
+The code of conduct (CODE_OF_CONDUCT.md) is adapted from the Contributor
+Covenant 2.1, under CC-BY-4.0.
 
 Third-party software that Virtax releases include is listed in NOTICE.
 
--------------------------------------------------------------------------------
+This summary is not the license. The license texts are what apply.
+
+Copyright (c) 2026 Azin Tech Operating Company B.V.
+
+===============================================================================
 
 # PolyForm Noncommercial License 1.0.0
 
@@ -90,7 +136,7 @@ The **licensor** is the individual or entity offering these terms, and the **sof
 
 **Use** means anything you do with the software requiring one of your licenses.
 
--------------------------------------------------------------------------------
+===============================================================================
 
 # Virtax Small Company Exception
 
