@@ -65,7 +65,7 @@ fn agreed() -> State {
     let mut state = crate::apply::state_of(
         crate::apply::held::with(
             proto::State {
-                rules: 4,
+                rules: 5,
                 ..Default::default()
             },
             vec![machine],

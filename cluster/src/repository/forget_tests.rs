@@ -183,7 +183,7 @@ fn differs(view: &State, want: &State, what: &str) {
 
 fn start() -> (Arc<Shared>, Repository) {
     let shared = Arc::new(Shared::holding(proto::State {
-        rules: 4,
+        rules: 5,
         ..Default::default()
     }));
     let repository = Repository::new(Some(Arc::clone(&shared)), "worker-0");

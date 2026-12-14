@@ -370,7 +370,7 @@ fn hosts_zones_and_certificates_through_every_change_keep_their_indexes_touched_
     );
     assert_eq!(
         ids::<Certificates>(&state),
-        ["c-9", "c-5"],
+        ["c-5", "c-9"],
         "c-2 was h-2's alone"
     );
     done(
@@ -408,7 +408,7 @@ fn hosts_zones_and_certificates_through_every_change_keep_their_indexes_touched_
     );
     assert_eq!(
         ids::<Hosts>(&state),
-        ["h-2", "h-1", "h-3"],
+        ["h-1", "h-2", "h-3"],
         "hosts written in place keep their places"
     );
     done(
@@ -565,7 +565,7 @@ fn stores_keys_and_credentials_through_every_change_keep_their_indexes_touched_a
             described: named("vault"),
         }),
     );
-    for (id, of, hash) in [("k-1", "ann", 1u8), ("k-2", "bob", 1), ("k-3", "ann", 2)] {
+    for (id, of, hash) in [("k-1", "ann", 1u8), ("k-2", "bob", 3), ("k-3", "ann", 2)] {
         done(
             &mut state,
             Change::CreateKey(proto::CreateKey {
@@ -787,30 +787,6 @@ fn two_hosts_of_one_hostname_hold_the_node_in_words() {
     ));
 }
 
-/// The one place where this build and the one before would differ, on a
-/// change no build sends: one SetOwnNames with two names whose new
-/// certificates share an id. The build before kept two rows of that id;
-/// this one puts the second over the first, at the first's place.
-#[test]
-fn a_second_certificate_of_one_id_in_one_set_own_names_replaces_the_first() {
-    let mut state = cluster();
-    done(&mut state, zone("z-1", "example.com"));
-    done(
-        &mut state,
-        own_names(&[("api.example.com", "c-own"), ("app.example.com", "c-own")]),
-    );
-    let certificates = state.table::<Certificates>();
-    assert_eq!(certificates.len(), 1);
-    assert_eq!(
-        certificates
-            .get(&String::from("c-own"))
-            .and_then(|kept| kept.certificate.as_ref())
-            .map(|certificate| certificate.hostnames.clone()),
-        Some(vec![String::from("app.example.com")]),
-        "the second name's certificate"
-    );
-}
-
 #[test]
 fn a_host_refused_for_a_hostname_already_there_leaves_everything_as_it_was() {
     let mut state = cluster();
@@ -862,8 +838,8 @@ fn a_settle_with_nothing_to_change_touches_nothing() {
     );
     assert_eq!(
         noted.touched.kinds().collect::<Vec<_>>(),
-        ["networks"],
-        "the network made is the one row touched"
+        ["networks", "counted", "networks_taken"],
+        "the network made is the one row touched, with its number"
     );
     let after = State::decode(&state.encode()).expect("reads");
     let expected = State::decode(&before).expect("reads");
@@ -873,50 +849,6 @@ fn a_settle_with_nothing_to_change_touches_nothing() {
             && after.table::<Certificates>() == expected.table::<Certificates>(),
         "and leaves them as they were"
     );
-}
-
-/// The cluster's records of the hosts in a zone come in the hosts' order in
-/// the agreed bytes, which is not the order of their ids.
-#[test]
-fn hosts_records_are_refreshed_in_the_hosts_order_not_their_ids() {
-    let mut state = cluster();
-    done(&mut state, zone("z-1", "example.com"));
-    done(&mut state, host("h-b", "b.example.com", None));
-    done(&mut state, host("h-a", "a.example.com", None));
-    done(&mut state, hold_addresses("198.51.100.7"));
-    let names: Vec<&str> = state
-        .table::<Zones>()
-        .get(&String::from("z-1"))
-        .expect("the zone")
-        .records
-        .iter()
-        .map(|record| record.name.as_str())
-        .collect();
-    assert_eq!(names, ["b.example.com", "a.example.com"]);
-}
-
-/// A caller is signed in with the first unexpired key of its hash in the
-/// order the keys were made, and a person's keys are listed in that order,
-/// whatever their ids.
-#[test]
-fn keys_of_one_hash_or_one_person_come_in_the_order_they_were_made() {
-    let mut state = State::default();
-    for (id, of) in [("k-b", "ann"), ("k-a", "ann"), ("k-c", "bob")] {
-        done(
-            &mut state,
-            Change::CreateKey(proto::CreateKey {
-                id: String::from(id),
-                of: String::from(of),
-                hash: vec![7],
-                ..Default::default()
-            }),
-        );
-    }
-    let keys = state.table::<Keys>();
-    let hashed: Vec<String> = keys.hashed(&[7]).map(Keys::key).collect();
-    assert_eq!(hashed, ["k-b", "k-a", "k-c"]);
-    let of: Vec<String> = keys.of_person("ann").map(Keys::key).collect();
-    assert_eq!(of, ["k-b", "k-a"]);
 }
 
 #[test]
@@ -982,7 +914,7 @@ fn zones_written_in_place_keep_their_places() {
             }),
         }),
     );
-    assert_eq!(ids::<Zones>(&state), ["z-b", "z-a"]);
+    assert_eq!(ids::<Zones>(&state), ["z-a", "z-b"]);
     assert!(
         state
             .table::<Zones>()
@@ -1017,7 +949,7 @@ fn zones_written_in_place_keep_their_places() {
     );
     assert_eq!(
         ids::<Zones>(&state),
-        ["z-b", "z-a"],
+        ["z-a", "z-b"],
         "the one zone whose proof is let go keeps its place"
     );
 }
@@ -1042,7 +974,7 @@ fn a_name_is_in_the_first_zone_in_the_agreed_bytes_that_holds_it() {
             .get(&String::from("h-1"))
             .and_then(|host| host.dns.clone()),
         Some(proto::host::Dns::Cluster(proto::host::ByCluster {
-            zone: String::from("z-2")
+            zone: String::from("z-1")
         }))
     );
 }
@@ -1308,60 +1240,6 @@ fn regions_feed_the_memory_layers_they_name() {
     );
 }
 
-/// A machine's report takes out its regions and puts the reported ones last,
-/// in their order, numbered from 0; the other machines' keep their places.
-#[test]
-fn a_region_report_puts_the_machine_s_regions_last_in_its_order() {
-    let mut state = machines(&["m1", "m2"]);
-    done(&mut state, report_regions("m1", &[7, 8]));
-    done(&mut state, report_regions("m2", &[1]));
-    assert_eq!(
-        regions_in_order(&state),
-        [
-            (String::from("m1"), 7, 0),
-            (String::from("m1"), 8, 1),
-            (String::from("m2"), 1, 0)
-        ]
-    );
-    done(&mut state, report_regions("m1", &[9, 3, 9]));
-    assert_eq!(
-        regions_in_order(&state),
-        [
-            (String::from("m2"), 1, 0),
-            (String::from("m1"), 9, 0),
-            (String::from("m1"), 3, 1),
-            (String::from("m1"), 9, 2)
-        ],
-        "two regions at one place are both kept, as the list kept them"
-    );
-    done(&mut state, report_regions("m1", &[]));
-    assert_eq!(regions_in_order(&state), [(String::from("m2"), 1, 0)]);
-}
-
-/// A state whose machines' regions lie apart (only tests make one) is taken
-/// in in its own order, each machine's numbered in it, and written back to
-/// the very bytes it was read from.
-#[test]
-fn regions_lying_apart_are_taken_in_in_their_order_and_written_as_they_were() {
-    use prost::Message;
-    let rows = [
-        machine_region("m1", 1, &["a"]),
-        machine_region("m2", 1, &["b"]),
-        machine_region("m1", 2, &["c"]),
-    ];
-    let whole = whole_with("regions", &rows.map(|row| row.encode_to_vec()));
-    let state = State::decode(&whole).expect("taken in");
-    assert_eq!(
-        regions_in_order(&state),
-        [
-            (String::from("m1"), 1, 0),
-            (String::from("m2"), 1, 0),
-            (String::from("m1"), 2, 1)
-        ]
-    );
-    assert!(state.encode() == whole, "the same bytes");
-}
-
 /// After every write of a random run of reports and forgettings, and after
 /// taking the state in again, a machine's rows in key order are its rows in
 /// blob order, and its ordinals run from 0 with no gap.
@@ -1404,70 +1282,6 @@ fn a_machine_s_regions_by_key_are_its_regions_by_place_after_every_write() {
             );
         }
     }
-}
-
-/// Whether a report of regions changes nothing, as unchanged.rs decided it
-/// on the list before regions were a table: the machine's regions are the
-/// last `told` of the list, equal to the report's.
-fn skipped_by_the_list(list: &[proto::MachineRegion], regions: &proto::Regions) -> bool {
-    let told = regions.are.len();
-    let mine = list
-        .iter()
-        .filter(|region| region.machine == regions.machine)
-        .count();
-    let Some(start) = list.len().checked_sub(told) else {
-        return false;
-    };
-    let last = list[start..]
-        .iter()
-        .zip(&regions.are)
-        .all(|(known, region)| {
-            *known
-                == proto::MachineRegion {
-                    machine: regions.machine.clone(),
-                    at: region.at,
-                    size: region.size,
-                    layers: region.layers.clone(),
-                }
-        });
-    mine == told && last
-}
-
-/// The cheap check of a region report decides, for every list of regions
-/// (their groups together or apart) and every report, what the check on
-/// the list decided.
-#[test]
-fn a_region_report_is_skipped_exactly_when_the_list_skipped_it() {
-    let mut dice = Rolls(0x2545_f491_4f6c_dd1d);
-    let (mut skipped, mut proposed) = (0, 0);
-    for _ in 0..20_000 {
-        let list: Vec<proto::MachineRegion> = (0..dice.roll(5))
-            .map(|_| {
-                let machine = ["m1", "m2"][usize::try_from(dice.roll(2)).expect("small")];
-                let at = dice.roll(3);
-                machine_region(machine, at, &[&format!("{machine}.{at}")])
-            })
-            .collect();
-        let mut state = machines(&["m1", "m2"]);
-        state.put_regions(list.clone());
-        let machine = ["m1", "m2", "nobody"][usize::try_from(dice.roll(3)).expect("small")];
-        let ats: Vec<u64> = (0..dice.roll(4)).map(|_| dice.roll(3)).collect();
-        let Change::Reported(reported) = report_regions(machine, &ats) else {
-            unreachable!("a report");
-        };
-        let Some(proto::reported::Reported::Regions(regions)) = &reported.reported else {
-            unreachable!("a report of regions");
-        };
-        let listed = machine != "nobody" && skipped_by_the_list(&list, regions);
-        let cheap = crate::apply::unchanged::by(&state, &reported).is_some();
-        assert_eq!(cheap, listed, "{list:?} told {regions:?}");
-        skipped += usize::from(cheap);
-        proposed += usize::from(!cheap);
-    }
-    assert!(
-        skipped > 100 && proposed > 100,
-        "{skipped} skipped, {proposed} proposed"
-    );
 }
 
 /// Forgetting a machine's regions takes every row under its keys, a gap in
@@ -1527,60 +1341,45 @@ fn a_report_of_the_regions_as_they_stand_writes_none() {
 }
 
 /// From the fifth rules a report of a machine's regions as they stand by
-/// key writes nothing, wherever its group stands; below them the same report
-/// is written and puts the group last.
+/// key writes nothing, wherever its group stands.
 #[test]
 fn from_the_fifth_rules_a_report_of_the_regions_by_key_writes_none_wherever_they_stand() {
-    for (rules, written) in [(4, true), (5, false)] {
-        let mut state = crate::apply::held::with(
-            proto::State {
-                rules,
-                ..Default::default()
-            },
-            ["m1", "m2"].map(|id| proto::Placed {
-                id: String::from(id),
-                ..Default::default()
-            }),
-        );
-        done(&mut state, report_regions("m1", &[7, 8]));
-        done(&mut state, report_regions("m2", &[1]));
-        let before = state.clone();
-        let _ = state.take_touched();
-        let noted = crate::apply::apply_noting(
-            &mut state,
-            proto::Change {
-                change: Some(report_regions("m1", &[7, 8])),
-            },
-        );
-        assert!(matches!(noted.outcome, Outcome::Done(_)), "rules {rules}");
-        assert_eq!(
-            noted.touched.kinds().any(|kind| kind == "regions"),
-            written,
-            "rules {rules}: regions written"
-        );
-        if written {
-            assert_eq!(
-                regions_in_order(&state),
-                [
-                    (String::from("m2"), 1, 0),
-                    (String::from("m1"), 7, 0),
-                    (String::from("m1"), 8, 1)
-                ]
-            );
-        } else {
-            assert_eq!(
-                rows_by_key::<Regions>(&before),
-                rows_by_key::<Regions>(&state)
-            );
-            assert_eq!(
-                regions_in_order(&state),
-                [
-                    (String::from("m1"), 7, 0),
-                    (String::from("m1"), 8, 1),
-                    (String::from("m2"), 1, 0)
-                ],
-                "in key order"
-            );
-        }
-    }
+    let mut state = crate::apply::held::with(
+        proto::State {
+            rules: 5,
+            ..Default::default()
+        },
+        ["m1", "m2"].map(|id| proto::Placed {
+            id: String::from(id),
+            ..Default::default()
+        }),
+    );
+    done(&mut state, report_regions("m1", &[7, 8]));
+    done(&mut state, report_regions("m2", &[1]));
+    let before = state.clone();
+    let _ = state.take_touched();
+    let noted = crate::apply::apply_noting(
+        &mut state,
+        proto::Change {
+            change: Some(report_regions("m1", &[7, 8])),
+        },
+    );
+    assert!(matches!(noted.outcome, Outcome::Done(_)));
+    assert!(
+        !noted.touched.kinds().any(|kind| kind == "regions"),
+        "regions written"
+    );
+    assert_eq!(
+        rows_by_key::<Regions>(&before),
+        rows_by_key::<Regions>(&state)
+    );
+    assert_eq!(
+        regions_in_order(&state),
+        [
+            (String::from("m1"), 7, 0),
+            (String::from("m1"), 8, 1),
+            (String::from("m2"), 1, 0)
+        ],
+        "in key order"
+    );
 }

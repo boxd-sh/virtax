@@ -1,12 +1,11 @@
 //! The order things were taken in, kept beside them from the fifth rules:
 //! the layer numbers a thing at its first put, keeps the number through a
 //! put that replaces it, takes it out with the thing, and never counts
-//! back; the raise numbers what is there by where it stands.
+//! back.
 
 use super::State;
 use super::members::worker;
 use crate::proto;
-use crate::rules::fifth::raised;
 use crate::state::{Counters, Kind, Members, TakenOf as Taken};
 
 fn at(rules: u32) -> State {
@@ -47,41 +46,11 @@ fn counter(state: &State) -> Option<u64> {
 }
 
 #[test]
-fn below_the_fifth_rules_nothing_is_numbered_and_the_order_is_where_things_stand() {
-    let mut state = at(4);
-    for name in ["w2", "w1", "w3"] {
-        joined(&mut state, name);
-    }
-    left(&mut state, "w1");
-    joined(&mut state, "w1");
-    assert!(numbers(&state).is_empty());
-    assert_eq!(counter(&state), None);
-    assert_eq!(taken(&state), ["w2", "w3", "w1"]);
-}
-
-#[test]
-fn the_raise_numbers_every_thing_by_where_it_stands_and_counts_to_the_last() {
-    let mut state = at(4);
-    for name in ["w2", "w1", "w3"] {
-        joined(&mut state, name);
-    }
-    let before = taken(&state);
-    raised(&mut state);
-    assert_eq!(
-        numbers(&state),
-        [(1, "w2".into()), (2, "w1".into()), (3, "w3".into())]
-    );
-    assert_eq!(counter(&state), Some(3));
-    assert_eq!(taken(&state), before);
-}
-
-#[test]
 fn a_put_that_replaces_a_thing_keeps_its_number() {
-    let mut state = at(4);
+    let mut state = at(5);
     for name in ["w2", "w1"] {
         joined(&mut state, name);
     }
-    raised(&mut state);
     let mut again = worker("w2");
     again.build = Some(String::from("another build"));
     let Ok(Some(_)) = state.put::<Members>(again) else {
@@ -94,11 +63,10 @@ fn a_put_that_replaces_a_thing_keeps_its_number() {
 
 #[test]
 fn a_thing_taken_out_and_made_again_gets_a_new_number_and_stands_last() {
-    let mut state = at(4);
+    let mut state = at(5);
     for name in ["w2", "w1", "w3"] {
         joined(&mut state, name);
     }
-    raised(&mut state);
     left(&mut state, "w2");
     assert_eq!(numbers(&state), [(2, "w1".into()), (3, "w3".into())]);
     joined(&mut state, "w2");
@@ -111,11 +79,10 @@ fn a_thing_taken_out_and_made_again_gets_a_new_number_and_stands_last() {
 
 #[test]
 fn the_counter_never_goes_back_not_even_when_the_last_thing_goes() {
-    let mut state = at(4);
+    let mut state = at(5);
     for name in ["w1", "w2"] {
         joined(&mut state, name);
     }
-    raised(&mut state);
     left(&mut state, "w1");
     left(&mut state, "w2");
     assert!(numbers(&state).is_empty());
@@ -127,11 +94,10 @@ fn the_counter_never_goes_back_not_even_when_the_last_thing_goes() {
 
 #[test]
 fn a_state_read_back_at_the_fifth_rules_keeps_its_numbers() {
-    let mut state = at(4);
+    let mut state = at(5);
     for name in ["w3", "w1", "w2"] {
         joined(&mut state, name);
     }
-    raised(&mut state);
     left(&mut state, "w3");
     joined(&mut state, "w0");
     let again = State::decode(&state.encode()).expect("it reads back");
@@ -141,8 +107,7 @@ fn a_state_read_back_at_the_fifth_rules_keeps_its_numbers() {
     assert_eq!(counter(&again), Some(4));
 }
 
-/// Random joins, leaves and replacements, from below the raise across it
-/// and on, against a plain list in arrival order: the order the members
+/// Random joins, leaves and replacements against a plain list in arrival order: the order the members
 /// are taken in is the list's after every step, and so are the numbers.
 #[test]
 fn the_order_kept_beside_is_a_list_in_arrival_order_whatever_the_writes() {
@@ -155,13 +120,9 @@ fn the_order_kept_beside_is_a_list_in_arrival_order_whatever_the_writes() {
     };
     let mut wrong = 0;
     for run in 0..40 {
-        let mut state = at(4);
+        let mut state = at(5);
         let mut model: Vec<String> = Vec::new();
-        let raise_at = roll(60);
         for step in 0..120 {
-            if step == raise_at {
-                raised(&mut state);
-            }
             let name = format!("w{}", roll(12));
             match roll(3) {
                 0 => {
@@ -190,17 +151,15 @@ fn the_order_kept_beside_is_a_list_in_arrival_order_whatever_the_writes() {
                     taken(&state)
                 );
             }
-            if step >= raise_at {
-                let numbers = numbers(&state);
-                let things: Vec<String> = numbers.iter().map(|(_, thing)| thing.clone()).collect();
-                let ascending = numbers.windows(2).all(|pair| pair[0].0 < pair[1].0);
-                let counted = numbers
-                    .last()
-                    .is_none_or(|(last, _)| counter(&state).is_some_and(|given| given >= *last));
-                if things != model || !ascending || !counted {
-                    wrong += 1;
-                    eprintln!("run {run}, step {step}: numbers {numbers:?} against {model:?}");
-                }
+            let numbers = numbers(&state);
+            let things: Vec<String> = numbers.iter().map(|(_, thing)| thing.clone()).collect();
+            let ascending = numbers.windows(2).all(|pair| pair[0].0 < pair[1].0);
+            let counted = numbers
+                .last()
+                .is_none_or(|(last, _)| counter(&state).is_some_and(|given| given >= *last));
+            if things != model || !ascending || !counted {
+                wrong += 1;
+                eprintln!("run {run}, step {step}: numbers {numbers:?} against {model:?}");
             }
         }
     }
@@ -335,43 +294,4 @@ fn only_taken_order_walks_an_ordered_kind_for_an_answer_or_a_choice() {
         gone.is_empty(),
         "these no longer walk an ordered kind: {gone:?}"
     );
-}
-
-/// What the order kept beside costs at the shape of a large cluster:
-/// 25,000 things of an ordered kind (members stand in for any), the bytes
-/// the state grows by at the raise, and the time of one put of a new thing
-/// and one delete, below the raise and above it. Prints its figures; run by
-/// hand: `cargo test -p virtax-cluster --lib taken_beside_costs -- --ignored --nocapture`.
-#[test]
-#[ignore = "a measurement, run by hand"]
-fn taken_beside_costs_at_the_shape_of_a_large_cluster() {
-    const THINGS: usize = 25_000;
-    const TRIES: u32 = 2_000;
-    let mut below = at(4);
-    for at in 0..THINGS {
-        joined(&mut below, &format!("w{at:05}"));
-    }
-    let mut above = below.clone();
-    raised(&mut above);
-    let bytes = |state: &State| state.encode().len();
-    println!(
-        "bytes: {} below, {} above, {} more ({} a thing)",
-        bytes(&below),
-        bytes(&above),
-        bytes(&above) - bytes(&below),
-        (bytes(&above) - bytes(&below)) / THINGS
-    );
-    for (name, state) in [("below", &mut below), ("above", &mut above)] {
-        let started = std::time::Instant::now();
-        for at in 0..TRIES {
-            joined(state, &format!("n{at:05}"));
-        }
-        let put = started.elapsed() / TRIES;
-        let started = std::time::Instant::now();
-        for at in 0..TRIES {
-            left(state, &format!("n{at:05}"));
-        }
-        let delete = started.elapsed() / TRIES;
-        println!("{name}: one put {put:?}, one delete {delete:?}");
-    }
 }

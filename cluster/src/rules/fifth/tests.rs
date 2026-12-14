@@ -419,8 +419,7 @@ fn the_fifth_rules_are_offered_only_once_every_list_of_the_state_is_held() {
 /// applies and the rules agreed.
 #[test]
 fn a_node_of_the_fourth_rules_cannot_join_a_cluster_at_the_fifth() {
-    let mut state = cluster(4, FIFTH);
-    raised(&mut state);
+    let mut state = cluster(RULES, FIFTH);
     let join = |applies: proto::Applies| proto::Change {
         change: Some(Change::Join(proto::JoinNode {
             name: String::from("w3"),
@@ -454,11 +453,11 @@ fn making(disk: &str, digest: &str) -> proto::Making {
     }
 }
 
-/// A cluster at the fourth rules whose members joined w2 then w1, whose
-/// makings were made d-z then d-a (one digest) and whose accounts were
-/// put b then a.
+/// A cluster at the fifth rules whose members joined w1 and w2 then w0,
+/// whose makings were made d-z then d-a (one digest) and whose accounts
+/// were put b then a.
 fn put_out_of_key_order() -> State {
-    let mut state = cluster(4, FIFTH);
+    let mut state = cluster(RULES, FIFTH);
     for key in ["d-z", "d-a"] {
         let Ok(_) = state.put::<crate::state::Makings>(making(key, "sha256:aa"));
     }
@@ -481,13 +480,10 @@ fn keys_of<K: crate::state::Held>(state: &State) -> Vec<K::Key> {
 fn the_raise_puts_every_table_in_key_order_but_those_whose_order_waits_for_a_carrier() {
     use crate::state::{Accounts, Makings, Members, Order};
     let mut state = put_out_of_key_order();
-    let members = keys_of::<Members>(&state);
-    assert_eq!(keys_of::<Makings>(&state), ["d-z", "d-a"]);
-    raised(&mut state);
+    let members = ["w1", "w2", "w0"];
     assert_eq!(keys_of::<Makings>(&state), ["d-a", "d-z"]);
     assert_eq!(keys_of::<Accounts>(&state), ["https://a", "https://b"]);
     assert_eq!(state.table::<Makings>().stands(), Order::Keys);
-    assert_eq!(members, ["w1", "w2", "w0"]);
     assert!(!waits("members"));
     assert_eq!(state.table::<Members>().stands(), Order::Keys);
     assert_eq!(keys_of::<Members>(&state), ["w0", "w1", "w2"]);
@@ -515,20 +511,15 @@ fn the_raise_puts_every_table_in_key_order_but_those_whose_order_waits_for_a_car
 #[test]
 fn a_state_at_the_fifth_rules_is_taken_in_and_written_in_key_order() {
     use crate::state::{Makings, Order};
-    let mut state = put_out_of_key_order();
-    raised(&mut state);
+    let state = put_out_of_key_order();
     let again = State::decode(&state.encode()).expect("it reads back");
     assert!(again == state, "read back as it was, order and all");
     assert_eq!(again.table::<Makings>().stands(), Order::Keys);
-    let below = put_out_of_key_order();
-    let again = State::decode(&below.encode()).expect("it reads back");
-    assert_eq!(again.table::<Makings>().stands(), Order::Put);
-    assert_eq!(keys_of::<Makings>(&again), ["d-z", "d-a"]);
+    assert_eq!(keys_of::<Makings>(&again), ["d-a", "d-z"]);
 }
 
 /// Which making of one image makes it once its maker's disk goes: the
-/// first made below the fifth rules, the first by disk from them. A line of
-/// the two runs' differences (`raise_five`'s DIFFERING).
+/// first by disk.
 #[test]
 fn the_next_maker_of_an_image_is_the_first_disk_by_key_from_the_fifth_rules() {
     use crate::state::Makings;
@@ -539,9 +530,7 @@ fn the_next_maker_of_an_image_is_the_first_disk_by_key_from_the_fifth_rules() {
             .map(|making| making.disk.clone())
             .collect()
     };
-    let mut state = put_out_of_key_order();
-    assert_eq!(next(&state), ["d-z", "d-a"]);
-    raised(&mut state);
+    let state = put_out_of_key_order();
     assert_eq!(next(&state), ["d-a", "d-z"]);
 }
 
@@ -551,7 +540,6 @@ fn the_next_maker_of_an_image_is_the_first_disk_by_key_from_the_fifth_rules() {
 fn a_raise_past_the_fifth_rules_changes_no_order() {
     use crate::state::Makings;
     let mut state = put_out_of_key_order();
-    raised(&mut state);
     let raised_once = state.clone();
     super::raised_to(&mut state, RULES + 1);
     assert_eq!(state.rules(), RULES + 1);

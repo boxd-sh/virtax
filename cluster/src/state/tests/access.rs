@@ -39,22 +39,23 @@ where
     );
 }
 
-/// The rows of `K` by place.
-fn placed<K: Held>(state: &State) -> BTreeMap<u64, K::Row> {
+/// The rows of `K` by key: every table stands by key from the fifth
+/// rules, and has no places.
+fn placed<K: Held>(state: &State) -> BTreeMap<K::Key, K::Row> {
     state
         .table::<K>()
-        .placed()
-        .map(|(at, row)| (at, row.clone()))
+        .in_order()
+        .map(|row| (K::key(row), row.clone()))
         .collect()
 }
 
-/// A copy of `before`'s rows of `K`, kept by place, with what `touched`
+/// A copy of `before`'s rows of `K`, kept by key, with what `touched`
 /// says of `K` applied to it and nothing else, is `after`'s rows.
 pub(super) fn follows<K: Held>(before: &State, after: &State, touched: &Touched, what: &str) {
     assert_eq!(
         touched.kinds().any(|kind| kind == K::FIELD),
         placed::<K>(before) != placed::<K>(after),
-        "{what}: {} is listed as touched exactly when its rows or places changed",
+        "{what}: {} is listed as touched exactly when its rows changed",
         K::FIELD
     );
     let mut kept = placed::<K>(before);
@@ -62,12 +63,14 @@ pub(super) fn follows<K: Held>(before: &State, after: &State, touched: &Touched,
         None => {}
         Some(Rows::Whole) => panic!("{what}: a change never takes {} in whole", K::FIELD),
         Some(Rows::Changed(changed)) => {
-            for wrote in changed.values() {
-                if let Some(gone) = &wrote.before {
-                    kept.remove(&gone.at);
-                }
-                if let Some(made) = &wrote.after {
-                    kept.insert(made.at, made.row.clone());
+            for (key, wrote) in changed {
+                match &wrote.after {
+                    Some(made) => {
+                        kept.insert(key.clone(), made.row.clone());
+                    }
+                    None => {
+                        kept.remove(key);
+                    }
                 }
             }
         }
@@ -652,10 +655,11 @@ fn own_names_set_again_and_again_are_the_change_s_list_and_give_records_in_its_o
                 }
             })
             .collect();
-        let wanted: Vec<proto::OwnName> = names
+        let mut wanted: Vec<proto::OwnName> = names
             .iter()
             .filter_map(|named| named.name.clone())
             .collect();
+        wanted.sort_by(|one, other| one.hostname.cmp(&other.hostname));
         let was: Vec<proto::OwnName> = state.table::<OwnNames>().in_order().cloned().collect();
         let outcome = applied(
             &mut state,
@@ -672,7 +676,7 @@ fn own_names_set_again_and_again_are_the_change_s_list_and_give_records_in_its_o
         match refusal(&outcome) {
             None => {
                 done += 1;
-                assert_eq!(now, wanted, "the change's names, in its order");
+                assert_eq!(now, wanted, "the change's names, by key");
                 let recorded: Vec<String> = state
                     .table::<crate::state::Zones>()
                     .in_order()
@@ -684,7 +688,7 @@ fn own_names_set_again_and_again_are_the_change_s_list_and_give_records_in_its_o
                     .map(|record| record.name.clone())
                     .collect();
                 let named: Vec<String> = wanted.iter().map(|own| own.hostname.clone()).collect();
-                assert_eq!(recorded, named, "their records, in the names' order");
+                assert_eq!(recorded, named, "their records, by key");
             }
             Some(_) => assert_eq!(now, was, "a refused change leaves the names"),
         }

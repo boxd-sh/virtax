@@ -63,33 +63,37 @@ fn agrees(state: &State, what: &str) {
     );
 }
 
-fn placed(state: &State) -> BTreeMap<u64, proto::Member> {
+/// The members by key: every table stands by key from the fifth rules,
+/// and has no places.
+fn placed(state: &State) -> BTreeMap<String, proto::Member> {
     state
         .table::<Members>()
-        .placed()
-        .map(|(at, row)| (at, row.clone()))
+        .in_order()
+        .map(|row| (Members::key(row), row.clone()))
         .collect()
 }
 
-/// A copy of `before`'s members, kept by place, with what `touched` says
+/// A copy of `before`'s members, kept by key, with what `touched` says
 /// of them applied and nothing else, is `after`'s members.
 fn follows(before: &State, after: &State, touched: &Touched, what: &str) {
     assert_eq!(
         touched.kinds().any(|kind| kind == Members::FIELD),
         placed(before) != placed(after),
-        "{what}: members are listed as touched exactly when their rows or places changed"
+        "{what}: members are listed as touched exactly when their rows changed"
     );
     let mut kept = placed(before);
     match touched.of::<Members>() {
         None => {}
         Some(Rows::Whole) => panic!("{what}: a change never takes the members in whole"),
         Some(Rows::Changed(changed)) => {
-            for wrote in changed.values() {
-                if let Some(gone) = &wrote.before {
-                    kept.remove(&gone.at);
-                }
-                if let Some(made) = &wrote.after {
-                    kept.insert(made.at, made.row.clone());
+            for (key, wrote) in changed {
+                match &wrote.after {
+                    Some(made) => {
+                        kept.insert(key.clone(), made.row.clone());
+                    }
+                    None => {
+                        kept.remove(key);
+                    }
                 }
             }
         }
@@ -292,9 +296,9 @@ fn draining_members_are_found_by_their_membership_and_settle_alone() {
 
 #[test]
 fn members_are_written_byte_for_byte_as_prost_writes_them_and_read_in_their_order() {
-    let rows = [worker("w2"), ingress("i1"), worker("w1")];
+    let rows = [ingress("i1"), worker("w1"), worker("w2")];
     let mut rest = proto::State {
-        rules: 4,
+        rules: 5,
         ..Default::default()
     };
     rest.image_names = 3;
@@ -315,7 +319,7 @@ fn members_are_written_byte_for_byte_as_prost_writes_them_and_read_in_their_orde
     let state = State::decode(&reference).expect("taken in");
     assert_eq!(state.encode(), reference, "byte for byte");
     assert_eq!(state.encoded_len(), reference.len());
-    assert_eq!(order(&state), ["w2", "i1", "w1"], "in the list's order");
+    assert_eq!(order(&state), ["i1", "w1", "w2"], "in key order");
     assert_eq!(state.rest(), rest);
     agrees(&state, "taken in");
     let copy = state.clone();
@@ -372,7 +376,7 @@ fn two_members_of_one_name_are_refused_at_load_whatever_their_kinds() {
         );
     }
     let state = taken_in(&[worker("w1"), ingress("i1")]).expect("taken in");
-    assert_eq!(order(&state), ["w1", "i1"]);
+    assert_eq!(order(&state), ["i1", "w1"]);
 }
 
 #[test]
@@ -419,7 +423,7 @@ fn answered(outcome: Outcome) -> proto::Member {
 #[test]
 fn a_member_written_in_place_is_answered_as_the_write_left_it() {
     let mut state = State::from(proto::State {
-        rules: 4,
+        rules: 5,
         ..Default::default()
     });
     done(&applied(
@@ -428,7 +432,7 @@ fn a_member_written_in_place_is_answered_as_the_write_left_it() {
             name: node("w1"),
             at: String::from("10.0.0.9"),
             kind: proto::NodeKind::Worker as i32,
-            applies: Some(proto::Applies { from: 1, to: 4 }),
+            applies: Some(proto::Applies { from: 1, to: 5 }),
         }),
     ));
     let dead = answered(applied(

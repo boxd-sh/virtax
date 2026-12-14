@@ -692,18 +692,6 @@ fn join() -> proto::Change {
     }
 }
 
-/// Below the fifth rules a settle walks every image at every change, as the
-/// build before did: a stuck image is settled by a change that writes no
-/// image and no volume, on a node that has settled before.
-#[test]
-fn below_the_fifth_rules_a_change_that_writes_no_image_settles_a_stuck_one() {
-    let mut state = stuck_start(4);
-    state.mark_settled();
-    let _ = state.take_touched();
-    let _ = crate::apply::apply_noting(&mut state, join());
-    assert!(renamed(&state), "the stuck image is given a fresh name");
-}
-
 /// A node that takes in a state never settled (as it starts, its
 /// writes taken as it starts to apply) settles it whole at its first
 /// change, from the fifth rules too, whatever that change writes.

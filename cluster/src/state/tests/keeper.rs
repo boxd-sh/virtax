@@ -32,7 +32,7 @@ fn at(index: u64) -> KeptAt {
 
 fn start() -> State {
     State::from(proto::State {
-        rules: 4,
+        rules: 5,
         ..Default::default()
     })
 }
@@ -251,7 +251,7 @@ fn touched_laid_over_keeps_the_first_before_and_the_last_after() {
             String::from("a"),
             Noted {
                 before: None,
-                after: Some(placed(1, "a", 1)),
+                after: Some(placed(0, "a", 1)),
             }
         )]),
         "something over nothing"
@@ -338,13 +338,9 @@ fn touched_laid_over_keeps_the_first_before_and_the_last_after() {
             let Ok(_) = state.put::<Accounts>(account("held", "d", 0));
         },
     ]);
-    assert_eq!(
-        changed::<Accounts>(&laid)[&String::from("held")],
-        Noted {
-            before: Some(placed(0, "held", 0)),
-            after: Some(placed(1, "held", 0)),
-        },
-        "a row taken out and put back goes last, so it stays noted"
+    assert!(
+        laid.is_empty(),
+        "a row taken out and put back stands at its key, as it was: {laid:?}"
     );
 
     let whole = || {
@@ -1520,7 +1516,10 @@ fn a_store_with_only_rows_and_no_position_is_refused() {
 fn a_store_below_rules_five_is_refused_to_a_node() {
     let dir = tempfile::tempdir().expect("a directory");
     let mut keeper = Keeper::open(&dir.path().join("state")).expect("a store");
-    let mut state = start();
+    let mut state = State::from(proto::State {
+        rules: 4,
+        ..Default::default()
+    });
     let Ok(_) = state.put::<Accounts>(account("a", "d", 1));
     let touched = state.take_touched();
     keeper.keep(&at(1), &touched, &state).expect("kept");

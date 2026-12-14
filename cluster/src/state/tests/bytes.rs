@@ -57,8 +57,11 @@ fn two_states_are_the_same_only_with_the_same_rest_and_the_same_rows_in_the_same
     let fewer = read(around(), vec![a.clone()]);
     let other = read(around(), vec![a.clone(), account("b", "x", 3)]);
     let rest = read(proto::State::default(), vec![a.clone(), b.clone()]);
+    assert!(
+        both == turned,
+        "the same rows, by key whatever order they came in"
+    );
     for (name, differs) in [
-        ("the rows in another order", &turned),
         ("a row fewer", &fewer),
         ("another row of one key", &other),
         ("another rest", &rest),
@@ -66,10 +69,6 @@ fn two_states_are_the_same_only_with_the_same_rest_and_the_same_rows_in_the_same
         assert!(both != *differs, "{name}");
         assert!(*differs != both, "{name}, the other way");
     }
-    assert!(
-        both.table::<Accounts>() != turned.table::<Accounts>(),
-        "a table's order is part of it"
-    );
     let mut renumbered = read(around(), vec![account("gone", "x", 9), a, b]);
     renumbered.delete::<Accounts>(&"gone".into());
     assert!(
@@ -103,7 +102,8 @@ fn every_shape_of_rows_is_written_as_prost_writes_it() {
             credentials: vec![7; 200_000],
         }],
     ];
-    for (shape, accounts) in shapes.into_iter().enumerate() {
+    for (shape, mut accounts) in shapes.into_iter().enumerate() {
+        accounts.sort_by(|one, other| one.issuer.cmp(&other.issuer));
         for (named, rest) in [("no rest", proto::State::default()), ("around", around())] {
             let machines = vec![proto::Placed::default().encode_to_vec()];
             let reference = prost_whole_with(&rest, &accounts, &[("machines", machines)]);
@@ -134,12 +134,9 @@ fn every_shape_of_rows_is_written_as_prost_writes_it() {
 /// same.
 #[test]
 fn with_every_field_filled_each_is_written_once_in_number_order() {
-    fn one<T: Default>() -> Vec<T> {
-        vec![T::default()]
-    }
     let rest = proto::State {
         image_names: 3,
-        rules: 4,
+        rules: 5,
     };
     let entries = [
         (
@@ -190,8 +187,8 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         ),
     ];
     let accounts = vec![
-        account("b", "x", 1),
         account("a", "x", 2),
+        account("b", "x", 1),
         account("c", "x", 3),
     ];
     let others = [
@@ -439,7 +436,15 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
             ],
         ),
     ];
-    let reference = with_places(prost_whole_of(&rest, &accounts, &others, &entries), &one());
+    let held = proto::Segment {
+        on: String::from("storage-1"),
+        r#use: Some(proto::segment::Use::Held(proto::segment::Held {
+            by: String::from("w1"),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let reference = with_places(prost_whole_of(&rest, &accounts, &others, &entries), &[held]);
     let state = State::decode(&reference).expect("read");
     let bytes = state.encode();
     assert_eq!(bytes, reference, "exactly prost's bytes");

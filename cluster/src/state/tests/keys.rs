@@ -381,7 +381,7 @@ fn a_rows_record_is_what_the_whole_state_holds_for_it() {
     ];
     for row in rows {
         let mut state = State::from(proto::State {
-            rules: 4,
+            rules: 5,
             ..Default::default()
         });
         let Ok(_) = state.put::<Accounts>(row.clone());

@@ -489,7 +489,7 @@ fn the_cost_counts_the_bytes_a_write_puts_and_those_put_again_under_a_key_writte
 /// as the reference writes a map's entries in an order of its own.
 fn around() -> proto::State {
     proto::State {
-        rules: 4,
+        rules: 5,
         image_names: 3,
     }
 }
@@ -508,9 +508,10 @@ fn the_state_is_written_byte_for_byte_as_prost_writes_it_whole() {
         ("empty", proto::State::default()),
     ] {
         for count in [0, 1, 3, 50] {
-            let accounts: Vec<_> = (0..count)
+            let mut accounts: Vec<_> = (0..count)
                 .map(|n| account(&format!("i{n}"), "https://x.example/d", n as u8))
                 .collect();
+            accounts.sort_by(|one, other| one.issuer.cmp(&other.issuer));
             let reference = prost_whole(&rest, &accounts);
             let state = State::decode(&reference).expect("taken in");
             assert_eq!(state.encode(), reference, "{shape}, {count}: byte for byte");
@@ -1765,15 +1766,14 @@ fn a_kind_is_reached_by_its_field_for_its_length_its_order_and_how_two_states_di
     assert_eq!(state.put_again("rules", &[0]), None);
     assert_eq!(
         issuers(state.table::<Accounts>()),
-        ["c", "a", "b"],
-        "in the order given, by blob place"
+        ["a", "b", "c"],
+        "by key whatever the order given: a kind whose writes do not decide its order"
     );
-    assert_eq!(state.differing_tables(&before), ["accounts"]);
+    assert_eq!(state.differing_tables(&before), Vec::<&str>::new());
     assert_eq!(state.differing_tables(&state.clone()), Vec::<&str>::new());
-    assert_eq!(
-        state.take_touched().kinds().collect::<Vec<_>>(),
-        ["accounts"],
-        "put again by its own writes, which are noted"
+    assert!(
+        state.take_touched().is_empty(),
+        "a kind that stands by key is not put in another order"
     );
 }
 

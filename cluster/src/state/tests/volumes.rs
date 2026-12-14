@@ -200,7 +200,10 @@ fn layer(roll: &mut impl FnMut(u64) -> u64) -> proto::StoredLayer {
 
 #[test]
 fn the_stored_layers_feed_nothing_and_are_read_back_as_written_after_every_write() {
-    let mut state = State::default();
+    let mut state = State::from(proto::State {
+        rules: 5,
+        ..Default::default()
+    });
     let mut dice: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut roll = |sides: u64| {
         dice ^= dice << 13;
@@ -272,7 +275,7 @@ fn odd_layers() -> Vec<u8> {
         prost::encoding::message::encode(number, &row, &mut whole);
     }
     let rest = proto::State {
-        rules: 4,
+        rules: 5,
         ..Default::default()
     };
     assert!(

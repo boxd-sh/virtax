@@ -10,24 +10,28 @@ fn read(accounts: Vec<proto::AcmeAccount>) -> State {
     State::decode(&written(around(), accounts)).expect("read")
 }
 
-fn placed(state: &State) -> Vec<(u64, proto::AcmeAccount)> {
+/// The rows by key: every table stands by key from the fifth rules, and
+/// has no places.
+fn placed(state: &State) -> Vec<(String, proto::AcmeAccount)> {
     state
         .table::<Accounts>()
-        .placed()
-        .map(|(at, row)| (at, row.clone()))
+        .in_order()
+        .map(|row| (Accounts::key(row), row.clone()))
         .collect()
 }
 
-/// A copy of the rows before, kept by place, with what the writes touched
+/// A copy of the rows before, kept by key, with what the writes touched
 /// applied to it and nothing else.
-fn followed(before: &State, touched: &Touched) -> Vec<(u64, proto::AcmeAccount)> {
-    let mut kept: BTreeMap<u64, proto::AcmeAccount> = placed(before).into_iter().collect();
-    for wrote in changed(touched).values() {
-        if let Some(gone) = &wrote.before {
-            kept.remove(&gone.at);
-        }
-        if let Some(made) = &wrote.after {
-            kept.insert(made.at, made.row.clone());
+fn followed(before: &State, touched: &Touched) -> Vec<(String, proto::AcmeAccount)> {
+    let mut kept: BTreeMap<String, proto::AcmeAccount> = placed(before).into_iter().collect();
+    for (key, wrote) in changed(touched) {
+        match &wrote.after {
+            Some(made) => {
+                kept.insert(key, made.row.clone());
+            }
+            None => {
+                kept.remove(&key);
+            }
         }
     }
     kept.into_iter().collect()
@@ -64,30 +68,6 @@ fn a_copy_kept_by_place_follows_the_writes_by_what_they_touched_alone() {
         "d, put back as it was, is not touched"
     );
     assert_eq!(followed(&before, &touched), placed(&after));
-}
-
-#[test]
-fn a_row_taken_out_and_put_back_is_touched_otherwise_than_one_put_in_place() {
-    let before = read(vec![account("a", "x", 1), account("b", "x", 1)]);
-    let mut moved = before.clone();
-    let mut stayed = before.clone();
-    moved.delete::<Accounts>(&"a".into());
-    let Ok(_) = moved.put::<Accounts>(account("a", "x", 2));
-    let Ok(_) = stayed.put::<Accounts>(account("a", "x", 2));
-    assert_ne!(moved.encode(), stayed.encode(), "the two write other bytes");
-    let (moved_touched, stayed_touched) = (moved.take_touched(), stayed.take_touched());
-    let (one, other) = (changed(&moved_touched), changed(&stayed_touched));
-    assert_ne!(one, other, "and are touched otherwise");
-    let (moved_to, stayed_at) = (
-        one["a"].after.as_ref().map(|placed| placed.at),
-        other["a"].after.as_ref().map(|placed| placed.at),
-    );
-    assert!(
-        moved_to > stayed_at,
-        "the row put back is placed last: {moved_to:?} after {stayed_at:?}"
-    );
-    assert_eq!(followed(&before, &moved_touched), placed(&moved));
-    assert_eq!(followed(&before, &stayed_touched), placed(&stayed));
 }
 
 #[test]
@@ -309,18 +289,11 @@ fn an_update_is_noted_once_and_keeps_the_row_s_place() {
     ]);
     drop(state.take_touched());
     let before = state.clone();
-    let places = placed(&state);
     for credential in [5, 6] {
         let done =
             state.update::<Accounts, _>(&"b".into(), |row| row.credentials = vec![credential]);
         assert_eq!(done, Some(Ok(())));
     }
-    let after: Vec<u64> = placed(&state).into_iter().map(|(at, _)| at).collect();
-    assert_eq!(
-        after,
-        places.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
-        "every row where it stood"
-    );
     let touched = state.take_touched();
     let changed = changed(&touched);
     assert_eq!(changed.len(), 1, "one key noted: {changed:?}");
@@ -330,14 +303,14 @@ fn an_update_is_noted_once_and_keeps_the_row_s_place() {
             wrote
                 .before
                 .as_ref()
-                .map(|placed| (placed.at, placed.row.credentials.clone())),
+                .map(|placed| placed.row.credentials.clone()),
             wrote
                 .after
                 .as_ref()
-                .map(|placed| (placed.at, placed.row.credentials.clone())),
+                .map(|placed| placed.row.credentials.clone()),
         ),
-        (Some((places[1].0, vec![2])), Some((places[1].0, vec![6]))),
-        "from the row before the first update to the row after the last, at one place"
+        (Some(vec![2]), Some(vec![6])),
+        "from the row before the first update to the row after the last"
     );
     assert_eq!(followed(&before, &touched), placed(&state));
 }

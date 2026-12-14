@@ -196,53 +196,33 @@ fn the_leader_raises_past_no_configured_control_node_that_has_not_said_its_build
 fn a_raise_waits_for_control_builds_by_name_then_members_as_listed_then_unsaid_controls_as_configured()
  {
     let mut state = cluster(
-        (1, 1),
+        (5, 5),
         vec![
-            member("w2", Some((1, 1)), true),
-            member("w0", Some((1, 4)), true),
-            member("w1", Some((1, 1)), true),
+            member("w2", Some((5, 5)), true),
+            member("w0", Some((5, 6)), true),
+            member("w1", Some((5, 5)), true),
         ],
     );
+    state.set_rules(5);
     for node in ["ctl-2", "ctl-1"] {
         let _ =
             state.put::<ControlBuilds>(ControlBuild::new(String::from(node), String::from("b")));
     }
     let _ = state.put::<ControlApplies>(ControlApplied::new(
         String::from("ctl-1"),
-        Applies { from: 1, to: 1 },
+        Applies { from: 5, to: 5 },
     ));
     let controls = ["ctl-0", "ctl-9", "ctl-3"].map(String::from);
-    let raise = raise(&state, &controls).expect("a raise to 4 waits");
-    assert_eq!(raise.to, 4);
+    let raise = raise(&state, &controls).expect("a raise to 6 waits");
+    assert_eq!(raise.to, 6);
     assert_eq!(
         raise
             .waits_for
             .iter()
             .map(|waiting| waiting.node.as_str())
             .collect::<Vec<_>>(),
-        ["ctl-0", "ctl-1", "ctl-2", "w2", "w1", "ctl-9", "ctl-3"],
-        "the control builds in key order, the members in the order they joined, the controls not said in the configuration's order"
-    );
-}
-
-#[test]
-fn a_raise_waits_for_the_members_behind_it_in_the_order_they_joined() {
-    let state = cluster(
-        (1, 3),
-        vec![
-            member("z", Some((1, 2)), true),
-            member("a", Some((1, 2)), true),
-        ],
-    );
-    let raise = raise(&state, &[String::from("ctl-0")]).expect("a raise to 3 waits");
-    assert_eq!(
-        raise
-            .waits_for
-            .iter()
-            .map(|waiting| waiting.node.as_str())
-            .collect::<Vec<_>>(),
-        ["z", "a"],
-        "z joined before a"
+        ["ctl-0", "ctl-1", "ctl-2", "w1", "w2", "ctl-9", "ctl-3"],
+        "the control builds in key order, the members in key order, the controls not said in the configuration's order"
     );
 }
 
@@ -250,19 +230,20 @@ fn a_raise_waits_for_the_members_behind_it_in_the_order_they_joined() {
 fn a_raise_waits_for_the_same_nodes_in_the_same_order_however_the_control_builds_were_written() {
     let members = || {
         vec![
-            member("w2", Some((1, 1)), true),
-            member("w0", Some((1, 4)), true),
-            member("w1", Some((1, 1)), true),
+            member("w2", Some((5, 5)), true),
+            member("w0", Some((5, 6)), true),
+            member("w1", Some((5, 5)), true),
         ]
     };
     let written = |order: [&str; 3]| {
-        let mut state = cluster((1, 1), members());
+        let mut state = cluster((5, 5), members());
+        state.set_rules(5);
         for node in order {
             let _ = state
                 .put::<ControlBuilds>(ControlBuild::new(String::from(node), String::from("b")));
             let _ = state.put::<ControlApplies>(ControlApplied::new(
                 String::from(node),
-                Applies { from: 1, to: 1 },
+                Applies { from: 5, to: 5 },
             ));
         }
         state
@@ -277,7 +258,7 @@ fn a_raise_waits_for_the_same_nodes_in_the_same_order_however_the_control_builds
             .map(|waiting| waiting.node.as_str())
             .collect::<Vec<_>>(),
         [
-            "ctl-0", "ctl-1", "ctl-2", "ctl-5", "w2", "w1", "ctl-9", "ctl-3"
+            "ctl-0", "ctl-1", "ctl-2", "ctl-5", "w1", "w2", "ctl-9", "ctl-3"
         ]
     );
 }

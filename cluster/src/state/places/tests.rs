@@ -1,11 +1,9 @@
 use std::collections::BTreeMap;
 
-use prost::Message;
-
 use super::{Firsts, GRID, Places};
 use crate::proto;
 use crate::proto::segment::Use;
-use crate::state::{Layers, Placed, PoolPlaces, PoolSize, PoolSizes, Rows, State, Wrote};
+use crate::state::{Placed, PoolPlaces, Rows, State, Wrote};
 
 fn held(by: &str, layer: &str) -> Option<Use> {
     Some(Use::Held(proto::segment::Held {
@@ -160,75 +158,10 @@ fn a_position_no_slot_holds_is_kept_beside_the_grid() {
     assert_eq!(firsts.first("storage-1", 10 * GRID), None);
 }
 
-/// What prost writes for the agreed state with every field: written through
-/// the protocol's own descriptors, the places set as its segments and
-/// `size` as the one entry of its pool sizes and `layer` as its one stored
-/// layer.
-fn prost_whole(
-    rest: &proto::State,
-    places: &[proto::Segment],
-    size: &PoolSize,
-    layer: &proto::StoredLayer,
-) -> Vec<u8> {
-    use prost_reflect::{DescriptorPool, DynamicMessage, Value};
-    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let files = protox::compile(
-        ["virtax/cluster/cluster.proto"],
-        [here.join("proto"), here.join("../machine/proto")],
-    )
-    .expect("the protocol compiles");
-    let pool = DescriptorPool::from_file_descriptor_set(files).expect("its descriptors");
-    let state = pool
-        .get_message_by_name("virtax.cluster.State")
-        .expect("the state");
-    let segment = pool
-        .get_message_by_name("virtax.cluster.Segment")
-        .expect("a place");
-    let mut bytes = rest.encode_to_vec();
-    let sizes = state
-        .get_field_by_name("pool_sizes")
-        .expect("the pool sizes field");
-    prost::encoding::message::encode(sizes.number(), size, &mut bytes);
-    let layers = state.get_field_by_name("layers").expect("the layers field");
-    prost::encoding::message::encode(layers.number(), layer, &mut bytes);
-    let mut whole = DynamicMessage::decode(state.clone(), bytes.as_slice()).expect("read");
-    let field = state
-        .get_field_by_name("segments")
-        .expect("the segments field");
-    whole.set_field(
-        &field,
-        Value::List(
-            places
-                .iter()
-                .map(|row| {
-                    Value::Message(
-                        DynamicMessage::decode(segment.clone(), row.encode_to_vec().as_slice())
-                            .expect("read"),
-                    )
-                })
-                .collect(),
-        ),
-    );
-    whole.encode_to_vec()
-}
-
 fn around() -> proto::State {
     proto::State {
-        rules: 4,
+        rules: 5,
         image_names: 3,
-    }
-}
-
-/// The stored layer the places' bytes test holds beside them.
-fn stored() -> proto::StoredLayer {
-    proto::StoredLayer {
-        layer: Some(proto::StoredLayerName {
-            name: Some(proto::stored_layer_name::Name::Disk(String::from(
-                "d0-live",
-            ))),
-        }),
-        whole: true,
-        here: vec![String::from("w1")],
     }
 }
 
@@ -253,39 +186,16 @@ fn some_places(count: u64) -> Vec<proto::Segment> {
 }
 
 #[test]
-fn a_state_with_places_is_written_byte_for_byte_as_prost_writes_it_and_reads_back() {
-    for count in [0, 1, 64, 65, 500] {
-        let mut rows = some_places(count);
-        if count > 3 {
-            rows.push(rows[1].clone());
-        }
-        let size = PoolSize::new(String::from("storage-1"), 1 << 40);
-        let mut state = State::from_ordered(around(), rows.clone());
-        let Ok(_) = state.put::<PoolSizes>(size.clone());
-        let Ok(_) = state.put::<Layers>(stored());
-        let kept = state.encode();
-        assert_eq!(
-            kept,
-            prost_whole(&around(), &rows, &size, &stored()),
-            "{count} places"
-        );
-        assert_eq!(kept.len(), state.encoded_len());
-        let again = State::decode(&kept).expect("read");
-        assert!(again == state, "{count} places read back");
-        assert!(again.segments().iter().eq(rows.iter()));
-    }
-}
-
-#[test]
 fn every_write_of_a_place_is_noted_with_its_position_and_a_state_taken_in_is_whole() {
     let kept = State::from_ordered(around(), some_places(10)).encode();
     let mut state = State::decode(&kept).expect("read");
     assert_eq!(state.take_touched().of::<PoolPlaces>(), Some(&Rows::Whole));
+    let listed = state.segments().len();
     let before = state.segments().get(4).cloned();
     state.use_place(4, held("w9", "d4"));
     let added = place("storage-3", GRID, held("w9", "d4"));
     let position = state.list_place(added.clone());
-    assert_eq!(position, 10);
+    assert_eq!(position, listed);
     let touched = state.take_touched();
     let Some(Rows::Changed(changed)) = touched.of::<PoolPlaces>() else {
         panic!("the places were written: {touched:?}");
@@ -303,10 +213,13 @@ fn every_write_of_a_place_is_noted_with_its_position_and_a_state_taken_in_is_who
             },
         ),
         (
-            10,
+            listed,
             Wrote {
                 before: None,
-                after: Some(Placed { at: 10, row: added }),
+                after: Some(Placed {
+                    at: listed,
+                    row: added,
+                }),
             },
         ),
     ];
@@ -1219,16 +1132,16 @@ fn at_the_raise_the_places_are_listed_in_key_order_once_each_and_none_free() {
 }
 
 /// What a walk of every place listed in `state` answers: for each pool
-/// volume a place is listed on, its places held and sealed, and every
+/// volume somebody has a place on (a free place is no place), its places
+/// held and sealed, and every
 /// listing that holds or seals a place, by volume and where it lies.
 fn walked(state: &State) -> (BTreeMap<String, crate::apply::Counts>, Vec<(String, u64)>) {
     let mut counts: BTreeMap<String, crate::apply::Counts> = BTreeMap::new();
     let mut taken = Vec::new();
     for place in state.segments().iter() {
-        let counted = counts.entry(place.on.clone()).or_default();
         match place.r#use {
-            Some(Use::Held(_)) => counted.held += 1,
-            Some(Use::Sealed(_)) => counted.sealed += 1,
+            Some(Use::Held(_)) => counts.entry(place.on.clone()).or_default().held += 1,
+            Some(Use::Sealed(_)) => counts.entry(place.on.clone()).or_default().sealed += 1,
             Some(Use::Free(_)) | None => continue,
         }
         taken.push((place.on.clone(), place.at));

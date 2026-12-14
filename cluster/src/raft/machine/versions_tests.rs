@@ -88,7 +88,7 @@ fn change(n: u64) -> proto::Change {
 /// it stops reading, however soon after its last hand-over the writer stops.
 fn readers_against_the_writer(stop_after: u64) {
     let start = proto::State {
-        rules: 4,
+        rules: 5,
         ..Default::default()
     };
     let mut model = vec![State::from(start).encode()];
