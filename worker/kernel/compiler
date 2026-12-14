@@ -1,0 +1,45 @@
+#!/bin/sh
+# The make words that build the host module with the compiler that built the
+# kernel whose build directory is $1, and never another: the very compiler
+# that kernel's build named when it is here, else one of the same kind and
+# major version. A kernel whose compiler is not here is refused, in words that
+# name what is missing.
+set -eu
+kernel=$1
+config=$kernel/include/config/auto.conf
+release=$(cat "$kernel/include/config/kernel.release" 2>/dev/null || echo "at $kernel")
+if [ ! -f "$config" ]; then
+    echo "virtax-host: the headers of kernel $release have no include/config/auto.conf: they are not a kernel's prepared headers" >&2
+    exit 1
+fi
+value() {
+    sed -n "s/^$1=//p" "$config" | sed 's/^"//; s/"$//'
+}
+major_of() {
+    "$1" -dumpversion 2>/dev/null | cut -d. -f1
+}
+if [ "$(value CONFIG_CC_IS_CLANG)" = y ]; then
+    major=$(($(value CONFIG_CLANG_VERSION) / 10000))
+    if command -v "clang-$major" >/dev/null 2>&1; then
+        echo "LLVM=-$major"
+    elif [ "$(major_of clang)" = "$major" ]; then
+        echo "LLVM=1"
+    else
+        echo "virtax-host: kernel $release was built by clang $major, and no clang $major is here (clang-$major or clang): install clang $major" >&2
+        exit 1
+    fi
+    exit 0
+fi
+major=$(($(value CONFIG_GCC_VERSION) / 10000))
+own=$(value CONFIG_CC_VERSION_TEXT | cut -d' ' -f1)
+case $own in *gcc*) ;; *) own="" ;; esac
+if [ -n "$own" ] && [ "$(major_of "$own")" = "$major" ]; then
+    echo "CC=$own"
+elif command -v "gcc-$major" >/dev/null 2>&1; then
+    echo "CC=gcc-$major"
+elif [ "$(major_of gcc)" = "$major" ]; then
+    echo "CC=gcc"
+else
+    echo "virtax-host: kernel $release was built by gcc $major, and no gcc $major is here (${own:+$own, }gcc-$major or gcc): install gcc $major" >&2
+    exit 1
+fi
