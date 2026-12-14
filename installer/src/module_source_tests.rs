@@ -84,6 +84,28 @@ fn preflight_package_with(
     dkms_installed: Option<&str>,
     dkms_candidate: &str,
 ) -> (bool, String) {
+    preflight_package_reaching(
+        running,
+        config,
+        apt,
+        here,
+        dkms_installed,
+        dkms_candidate,
+        true,
+    )
+}
+
+/// As [`preflight_package_with`], with the distribution's archive, where apt
+/// says it would fetch what the run installs, answering or not.
+fn preflight_package_reaching(
+    running: &str,
+    config: &str,
+    apt: &[&str],
+    here: &[(&str, u32)],
+    dkms_installed: Option<&str>,
+    dkms_candidate: &str,
+    archive_up: bool,
+) -> (bool, String) {
     let dir = TempDir::new().expect("temp dir");
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).expect("bin dir");
@@ -111,6 +133,14 @@ fn preflight_package_with(
             &format!("#!/bin/sh\necho {major}.2.0\n"),
         );
     }
+    crate::stubs::executable(
+        &bin.join("apt-get"),
+        "#!/bin/sh\necho \"'http://archive.ubuntu.example/ubuntu/pool/main/l/linux/linux-headers.deb' linux-headers.deb 1 SHA256:00\"\n",
+    );
+    crate::stubs::executable(
+        &bin.join("curl"),
+        &format!("#!/bin/sh\nexit {}\n", if archive_up { 0 } else { 28 }),
+    );
     let script = crate::up::kernel_check(
         "r2",
         &["6.17.0-42-generic".to_owned()],
@@ -408,4 +438,34 @@ fn a_kernel_built_by_clang_is_refused_until_the_package_is_tried_with_one() {
         said.ends_with("it lacks a kernel built by gcc (this one was built by clang, which the host module's package is not yet tried with)"),
         "{said}"
     );
+}
+
+#[test]
+fn a_host_whose_archive_does_not_answer_is_refused_before_anything_is_changed() {
+    let gcc15 = "CONFIG_CC_VERSION_TEXT=\"gcc-15 (Ubuntu) 15.2.0\"\nCONFIG_GCC_VERSION=150200\nCONFIG_CC_IS_GCC=y\n";
+    let apt = ["linux-headers-7.0.0-44-generic-other", "gcc-15"];
+    let (ok, said) = preflight_package_reaching(
+        "7.0.0-44-generic-other",
+        gcc15,
+        &apt,
+        &[],
+        None,
+        "3.2.2-1ubuntu1",
+        false,
+    );
+    assert!(!ok);
+    assert_eq!(
+        said,
+        "this host runs kernel 7.0.0-44-generic-other, which release r2 has no host module built for, and the module cannot be built here: it lacks its distribution's archive, which does not answer (http://archive.ubuntu.example, from which it would get linux-headers-7.0.0-44-generic-other gcc-15 dkms)"
+    );
+    let (ok, said) = preflight_package_reaching(
+        "7.0.0-44-generic-other",
+        gcc15,
+        &apt,
+        &[],
+        None,
+        "3.2.2-1ubuntu1",
+        true,
+    );
+    assert!(ok, "{said}");
 }

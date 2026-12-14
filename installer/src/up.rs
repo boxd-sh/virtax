@@ -140,7 +140,7 @@ pub(crate) fn kernel_check(
         .collect::<String>();
     let mut functions = vec!["kernel_compiler"];
     if package {
-        functions.extend(["apt_has", "module_buildable"]);
+        functions.extend(["apt_has", "archive_answers", "module_buildable"]);
     }
     let functions = functions
         .iter()

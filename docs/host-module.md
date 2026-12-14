@@ -3,28 +3,28 @@
 Every worker runs virtax's host module, `virtax_host.ko`: the memory of the machines on the worker lives in it. It is
 written in Zig and C, and it needs Linux 6.17 or later. A worker gets it in one of two ways.
 
-- **Built ahead of time.** A release carries the module built for the kernels it names (`kernel_releases` in its
-  `manifest.json`): Ubuntu's `6.17.0-42-generic` and `7.0.0-44-generic`, and `6.17.0-boxd+`, the kernel boxd's own
-  workers run. A kernel's name is not enough: the module is for a kernel of that name built by the same compiler, as
-  the manifest's `kernel_compilers` names it and the kernel says of itself (`CONFIG_CC_VERSION_TEXT` in
-  `/boot/config-$(uname -r)`, or `/proc/version`). Ubuntu 26.04's own `7.0.0-44-generic`, built by gcc 15, is not
-  24.04's of that name, built by gcc 13, and takes the package. On those kernels a worker gets the very file the module's tests ran against, and needs neither a
-  compiler nor its kernel's headers.
-  A release builds a module ahead of time only with the compiler that built the kernel, and its builder, Ubuntu
-  24.04, has gcc 13 and gcc 14 but no gcc 15: a kernel built by gcc 15, such as Ubuntu 26.04's or Fedora 43's, has no
-  module built ahead of time.
-- **Built on the host.** For every other kernel of 6.17 or later, the release carries the module's source as a package,
-  `virtax-host-dkms_<version>_all.deb` and `virtax-host-dkms-<version>.noarch.rpm`. DKMS builds it on the host, for
-  the running kernel and again by itself for every kernel the host gets after, with the compiler that built each
-  kernel and never another.
+- **Built on the host**, on every kernel but the ones the release names: Ubuntu's, Debian's and any distribution's.
+  The release carries the module's source as a package, `virtax-host-dkms_<version>_all.deb` and
+  `virtax-host-dkms-<version>.noarch.rpm`. DKMS builds it on the host, for the running kernel and again by itself for
+  every kernel the host gets after, with the compiler that built each kernel and never another. What the host needs
+  from its distribution: the kernel's headers (`linux-headers-$(uname -r)`, `kernel-devel-$(uname -r)`), the compiler
+  that built the kernel, of its kind and major version (gcc 15 for Ubuntu 26.04's kernels, gcc 13 for 24.04's), and
+  `dkms` 3.0.11 or later, which brings `make`.
+- **Built ahead of time**, for the kernels the release names (`kernel_releases` in its `manifest.json`):
+  `6.17.0-boxd+`, the kernel boxd's own workers run. On it a worker gets the very file the module's tests ran against,
+  and needs neither a compiler nor its kernel's headers. A kernel's name is not enough: the module is for a kernel of
+  that name built by the same compiler, as the manifest's `kernel_compilers` names it and the kernel says of itself
+  (`CONFIG_CC_VERSION_TEXT` in `/boot/config-$(uname -r)`, or `/proc/version`); another kernel of that name takes the
+  package.
 
 ## What `virtax-install up` does
 
 On a worker whose kernel the release has a module for, `up` installs that module. On any other kernel of 6.17 or
 later it installs the release's package with `apt`: first the kernel's headers (`linux-headers-$(uname -r)`) and the
-compiler that built the kernel, when they are not there, then the package, and it loads the module DKMS built once
-the module says the release's source. It finds whether all of that can be had before it changes any host, and refuses
-a worker that cannot have it in words that name what is missing. Installing the package by hand, below, is for other
+compiler that built the kernel, when they are not there, then the package, each without what it only recommends, and
+it loads the module DKMS built once the module says the release's source. It finds whether all of that can be had,
+and that the worker reaches its distribution's archive, before it changes any host, and refuses a worker that cannot
+have it in words that name what is missing. Installing the package by hand, below, is for other
 systems, such as Fedora, which `up` does not install.
 
 A worker gets its module one way only. Where the release's own module is installed, the package leaves the host

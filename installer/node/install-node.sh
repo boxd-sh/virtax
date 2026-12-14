@@ -810,9 +810,36 @@ module_buildable() {
         ! { [ -n "$candidate" ] && dpkg --compare-versions "$candidate" ge 3.0.11; }; then
         missing="$missing; dkms 3.0.11 or later (installed: ${installed:-none}; apt has: ${candidate:-none})"
     fi
+    # What the run installs from the distribution's archive: the headers and the kernel's compiler when they are not
+    # here, and dkms with what it depends on. apt says where it would fetch them from; that place must answer now,
+    # or the run would stop halfway, after the host was changed.
+    if [ -z "$missing" ]; then
+        fetched=""
+        [ -f "$headers" ] || fetched="$fetched linux-headers-$running"
+        [ -z "${major:-}" ] || command -v "gcc-$major" >/dev/null 2>&1 ||
+            [ "$(gcc -dumpversion 2>/dev/null | cut -d. -f1)" = "$major" ] || fetched="$fetched gcc-$major"
+        [ -n "$installed" ] || fetched="$fetched dkms"
+        if [ -n "$fetched" ]; then
+            # shellcheck disable=SC2086
+            from=$(apt-get -qq --print-uris install $fetched 2>/dev/null | sed -n "s/^'\([^']*\)'.*/\1/p" | head -n 1)
+            if [ -n "$from" ] && ! archive_answers "$from"; then
+                missing="$missing; its distribution's archive, which does not answer ($(printf '%s\n' "$from" | cut -d/ -f1-3), from which it would get${fetched})"
+            fi
+        fi
+    fi
     if [ -n "$missing" ]; then
         echo "this host runs kernel $running, which release $version has no host module built for, and the module cannot be built here: it lacks ${missing#; }" >&2
         return 1
+    fi
+}
+
+# Whether the address $1 answers within ten seconds, asked with curl or wget, whichever is here (neither here: taken
+# as answering, since nothing here can tell).
+archive_answers() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsI --max-time 10 "$1" >/dev/null 2>&1
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q --spider --timeout=10 --tries=1 "$1" >/dev/null 2>&1
     fi
 }
 
