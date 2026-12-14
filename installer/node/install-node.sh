@@ -193,37 +193,88 @@ in_memory, put_away, room, layers, regions = struct.unpack("<5Q", buf)
 print(put_away, layers, regions)' 2>/dev/null || echo "?"
 }
 
-# What the loaded host module holds that keeps host module $1 from being installed, as module_holds says it, or
-# nothing when it may be: the same module, none loaded, or a loaded one that holds nothing. Says so on its output.
+# Where the installer keeps, for each module built ahead of time it installed, the sha256 of the file, the sha256 of
+# the source it was built from and the kernel it is for, one line each, never the same line twice. A module built on
+# a host says its source itself (modinfo's virtax_source).
+module_sources=/var/lib/virtax/host-module-sources
+
+# The sha256 of the source the loaded host module was built from, or nothing when that cannot be told: no module
+# loaded, the file the kernel would load is not the one loaded (their srcversions differ, or the kernel says none),
+# or the file neither says its source nor is one the installer recorded.
+loaded_module_source() {
+    local file loaded said sum
+    grep -q '^virtax_host ' /proc/modules || return 0
+    file=$(/sbin/modinfo -n virtax_host 2>/dev/null) || return 0
+    loaded=$(cat /sys/module/virtax_host/srcversion 2>/dev/null) || return 0
+    [ -n "$loaded" ] && [ "$(/sbin/modinfo -F srcversion "$file" 2>/dev/null)" = "$loaded" ] || return 0
+    said=$(/sbin/modinfo -F virtax_source "$file" 2>/dev/null) || said=""
+    if [ -n "$said" ]; then
+        printf '%s\n' "$said"
+        return 0
+    fi
+    sum=$(sha256sum <"$file" | cut -d' ' -f1)
+    [ -f "$module_sources" ] || return 0
+    awk -v sum="$sum" '$1 == sum { print $2; exit }' "$module_sources"
+}
+
+# Whether the loaded host module is built from source $1, so that it stays loaded for the release's module of that
+# source, whatever their versions and however each was built. A source that cannot be told is another.
+module_kept_for_source() {
+    local loaded
+    [ -n "$1" ] || return 1
+    loaded=$(loaded_module_source)
+    [ -n "$loaded" ] && [ "$loaded" = "$1" ]
+}
+
+# Records that the module file $1, for kernel $3, is built from source $2, unless it is recorded already.
+note_module_source() {
+    local line
+    [ -n "$2" ] || return 0
+    line="$(sha256sum <"$1" | cut -d' ' -f1) $2 $3"
+    if [ -f "$module_sources" ] && grep -qxF "$line" "$module_sources"; then
+        return 0
+    fi
+    mkdir -p "$(dirname "$module_sources")"
+    { [ ! -f "$module_sources" ] || cat "$module_sources"; printf '%s\n' "$line"; } >"$module_sources.new"
+    sync "$module_sources.new"
+    mv -f "$module_sources.new" "$module_sources"
+}
+
+# What the loaded host module holds that keeps host module $1, built from source $2, from being installed, as
+# module_holds says it, or nothing when it may be: the same module, none loaded, a loaded one built from the same
+# source, which stays loaded, or a loaded one that holds nothing. Says so on its output.
 module_swap_holds() {
     local dest held
     dest="/lib/modules/$(uname -r)/extra/virtax_host.ko"
-    if [ -f "$dest" ] && cmp -s "$1" "$dest"; then
+    if [ -n "$1" ] && [ -f "$dest" ] && cmp -s "$1" "$dest"; then
         return 0
     fi
     grep -q '^virtax_host ' /proc/modules || return 0
+    module_kept_for_source "${2:-}" && return 0
     held=$(module_holds)
     [ "$held" = "0 0 0" ] || echo "$held"
 }
 
-# Whether installing host module $1 must be refused: it differs from the one installed, the loaded module would be
+# Whether installing host module $1 (none: the one DKMS builds), built from source $2, must be refused: it differs from
+# the one installed and the loaded module is of another source, the loaded module would be
 # unloaded for it, and that module holds something unloading destroys, or cannot say. Nothing is changed when it is.
 module_swap_refused() {
     local held
-    held=$(module_swap_holds "$1")
+    held=$(module_swap_holds "$1" "${2:-}")
     [ -n "$held" ] || return 1
     echo "the host module would be replaced, and the loaded one holds what unloading it destroys or cannot say (put-away pages, memory layers, regions: $held); nothing on the worker is changed" >&2
     return 0
 }
 
-# Waits up to $2 seconds for the loaded host module to hold nothing that keeps host module $1 from being installed,
+# Waits up to $2 seconds for the loaded host module to hold nothing that keeps host module $1, of source $3, from being
+# installed,
 # as a drained worker gives up what it held; answers whether it may be installed. Nothing is changed meanwhile, and a
 # worker whose module still holds something at the end is left as it is, draining.
 module_swap_waited() {
-    local module=$1 seconds=$2 held said="" deadline
+    local module=$1 seconds=$2 source=${3:-} held said="" deadline
     deadline=$((SECONDS + seconds))
     while :; do
-        held=$(module_swap_holds "$module")
+        held=$(module_swap_holds "$module" "$source")
         [ -n "$held" ] || return 0
         if [ "$SECONDS" -ge "$deadline" ]; then
             echo "the worker did not drain within ${seconds}s: the host module would be replaced, and the loaded one still holds what unloading it destroys or cannot say (put-away pages, memory layers, regions: $held); nothing on the worker is changed, and it stays draining" >&2
@@ -248,6 +299,9 @@ scratch=$(mktemp -d)
 swap_armed=0
 swap_dest=""
 swap_before=""
+# The file of the host module that was loaded before a swap to a module DKMS builds, loaded again when the swap does
+# not finish (modprobe would take the new one).
+swap_old_file=""
 swap_new_loaded=0
 # The worker's programs are stopped, for the swap or to reload kvm: from the stop until the service section has started
 # them again.
@@ -299,7 +353,15 @@ swap_put_back() {
         if grep -q '^virtax_host ' /proc/modules && [ "$swap_new_loaded" -eq 1 ]; then
             /sbin/rmmod virtax_host || said+=("the new host module could not be unloaded and stays loaded")
         fi
-        if ! grep -q '^virtax_host ' /proc/modules; then
+        if ! grep -q '^virtax_host ' /proc/modules && [ -n "${swap_old_file:-}" ]; then
+            if /sbin/insmod "${swap_old_file:-}"; then
+                said+=("the host module before is loaded again")
+            else
+                said+=("the host module before did not load again")
+            fi
+        elif ! grep -q '^virtax_host ' /proc/modules && [ -z "$swap_dest" ]; then
+            said+=("no host module is loaded: the file of the one before was not known")
+        elif ! grep -q '^virtax_host ' /proc/modules; then
             if [ -n "$swap_before" ]; then
                 put_whole "$swap_before" "$swap_dest" 0644
             else
@@ -505,7 +567,7 @@ install_server_bundle() {
             ;;
         worker)
             if [ -x /usr/local/bin/virtax-worker ] && [ -x /usr/local/bin/virtax-vmm ] &&
-                [ -f "/lib/modules/$(uname -r)/extra/virtax_host.ko" ]; then
+                /sbin/modinfo -n virtax_host >/dev/null 2>&1; then
                 say "worker binaries $version are already installed"
                 return 0
             fi
@@ -538,18 +600,28 @@ install_server_bundle() {
         note_installed "$lines" "$unpack/systemd/virtax-console.service" /etc/systemd/system/virtax-console.service
         ;;
     worker)
-        local module
-        module=$(host_module_for "$unpack" "$(uname -r)") || exit 1
-        if ! module_swap_waited "$module" "$holds_wait"; then
-            exit 1
+        local module source package
+        source=$(manifest_string host_module_source)
+        package=$(manifest_string host_module_deb)
+        if [ -n "$package" ] && [ ! -f "$unpack/modules/$(uname -r)/virtax_host.ko" ]; then
+            if ! module_swap_waited "" "$holds_wait" "$source"; then
+                exit 1
+            fi
+            install_package_module "$package" "$source"
+            module=""
+        else
+            module=$(host_module_for "$unpack" "$(uname -r)") || exit 1
+            if ! module_swap_waited "$module" "$holds_wait" "$source"; then
+                exit 1
+            fi
+            install_host_module "$module" "$source"
         fi
-        install_host_module "$module"
         install_binary "$unpack/bin/virtax-worker" virtax-worker
         install_binary "$unpack/bin/virtax-vmm" virtax-vmm
         install_unit "$unpack/systemd/virtax-storage.service" virtax-storage.service
         install_unit "$unpack/systemd/virtax-worker.service" virtax-worker.service
         swap_armed=0
-        note_installed "$lines" "$module" "/lib/modules/$(uname -r)/extra/virtax_host.ko"
+        [ -z "$module" ] || note_installed "$lines" "$module" "/lib/modules/$(uname -r)/extra/virtax_host.ko"
         note_installed "$lines" "$unpack/bin/virtax-worker" /usr/local/bin/virtax-worker
         note_installed "$lines" "$unpack/bin/virtax-vmm" /usr/local/bin/virtax-vmm
         note_installed "$lines" "$unpack/systemd/virtax-storage.service" /etc/systemd/system/virtax-storage.service
@@ -599,7 +671,93 @@ check_worker_kernel() {
     running=$(uname -r)
     fetch_sums
     fetch_verified "manifest.json" "$scratch/manifest.json"
+    if release_kernels "$scratch/manifest.json" | grep -qxF "$running"; then
+        return 0
+    fi
+    # A kernel the release has no module built for gets the release's package, when it has one and the module can
+    # be built here.
+    if [ -n "$(manifest_string host_module_deb)" ]; then
+        module_buildable "$running" || exit 1
+        return 0
+    fi
     kernel_listed "$scratch/manifest.json" "$running" || exit 1
+}
+
+# A string field of the release's manifest.json, or nothing.
+manifest_string() {
+    sed -n "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/p" "$scratch/manifest.json" | head -n 1
+}
+
+# Whether apt can install package $1.
+apt_has() {
+    [ -n "$(apt-cache policy "$1" 2>/dev/null | sed -n 's/^ *Candidate: //p' | grep -v '(none)')" ]
+}
+
+# Whether the host module can be built here for kernel $1 from the release's package, found before anything on the
+# host is changed: a kernel of 6.17 or later, its configuration, its headers here or in apt, the compiler that built
+# it (its kind and major version, never another) here or in apt, and dkms 3.0.11 or later here or in apt. Says what is
+# missing when it cannot. POSIX sh, so that the installer's preflight runs it as it stands.
+module_buildable() {
+    running=$1
+    if [ "$(printf '%s\n' 6.17 "${running%%-*}" | sort -V | head -n 1)" != 6.17 ]; then
+        echo "this host runs kernel $running, and the host module needs 6.17 or later" >&2
+        return 1
+    fi
+    headers=/lib/modules/$running/build/include/config/auto.conf
+    if [ -f "$headers" ]; then
+        config=$headers
+    elif [ -f "/boot/config-$running" ]; then
+        config=/boot/config-$running
+    else
+        echo "this host runs kernel $running, which release $version has no host module built for, and the module cannot be built for it: its configuration is in neither /lib/modules/$running/build nor /boot/config-$running" >&2
+        return 1
+    fi
+    missing=""
+    if [ ! -f "$headers" ] && ! apt_has "linux-headers-$running"; then
+        missing="$missing; the kernel's headers (linux-headers-$running, which apt does not have)"
+    fi
+    if [ "$(sed -n 's/^CONFIG_CC_IS_CLANG=//p' "$config")" = y ]; then
+        major=$(($(sed -n 's/^CONFIG_CLANG_VERSION=//p' "$config") / 10000))
+        if ! command -v "clang-$major" >/dev/null 2>&1 &&
+            [ "$(clang -dumpversion 2>/dev/null | cut -d. -f1)" != "$major" ] && ! apt_has "clang-$major"; then
+            missing="$missing; clang $major, which built the kernel (clang-$major, which apt does not have)"
+        fi
+    else
+        major=$(($(sed -n 's/^CONFIG_GCC_VERSION=//p' "$config") / 10000))
+        own=$(sed -n 's/^CONFIG_CC_VERSION_TEXT=//p' "$config" | sed 's/^"//' | cut -d' ' -f1)
+        if ! { command -v "$own" >/dev/null 2>&1 && [ "$("$own" -dumpversion 2>/dev/null | cut -d. -f1)" = "$major" ]; } &&
+            ! command -v "gcc-$major" >/dev/null 2>&1 &&
+            [ "$(gcc -dumpversion 2>/dev/null | cut -d. -f1)" != "$major" ] && ! apt_has "gcc-$major"; then
+            missing="$missing; gcc $major, which built the kernel (gcc-$major, which apt does not have)"
+        fi
+    fi
+    dkms=$(dpkg-query -W -f '${Version}' dkms 2>/dev/null) || dkms=""
+    [ -n "$dkms" ] || dkms=$(apt-cache policy dkms 2>/dev/null | sed -n 's/^ *Candidate: //p' | grep -v '(none)')
+    if [ -z "$dkms" ] || ! dpkg --compare-versions "$dkms" ge 3.0.11; then
+        missing="$missing; dkms 3.0.11 or later (${dkms:+apt has $dkms}${dkms:-apt has none})"
+    fi
+    if [ -n "$missing" ]; then
+        echo "this host runs kernel $running, which release $version has no host module built for, and the module cannot be built here: it lacks ${missing#; }" >&2
+        return 1
+    fi
+}
+
+# The package that brings the compiler that built kernel $1 when none is here, or nothing.
+module_compiler_package() {
+    local config major own
+    config=/lib/modules/$1/build/include/config/auto.conf
+    [ -f "$config" ] || config=/boot/config-$1
+    if [ "$(sed -n 's/^CONFIG_CC_IS_CLANG=//p' "$config")" = y ]; then
+        major=$(($(sed -n 's/^CONFIG_CLANG_VERSION=//p' "$config") / 10000))
+        command -v "clang-$major" >/dev/null 2>&1 || [ "$(clang -dumpversion 2>/dev/null | cut -d. -f1)" = "$major" ] ||
+            echo "clang-$major"
+        return 0
+    fi
+    major=$(($(sed -n 's/^CONFIG_GCC_VERSION=//p' "$config") / 10000))
+    own=$(sed -n 's/^CONFIG_CC_VERSION_TEXT=//p' "$config" | sed 's/^"//' | cut -d' ' -f1)
+    { command -v "$own" >/dev/null 2>&1 && [ "$("$own" -dumpversion 2>/dev/null | cut -d. -f1)" = "$major" ]; } ||
+        command -v "gcc-$major" >/dev/null 2>&1 || [ "$(gcc -dumpversion 2>/dev/null | cut -d. -f1)" = "$major" ] ||
+        echo "gcc-$major"
 }
 
 host_module_for() {
@@ -619,7 +777,7 @@ host_module_for() {
 }
 
 install_host_module() {
-    local module=$1
+    local module=$1 source=${2:-}
     local running expected dest parameters
     running=$(uname -r)
     expected=$(/sbin/modinfo -F vermagic "$module" | awk '{print $1}')
@@ -643,6 +801,18 @@ install_host_module() {
         if ! grep -q '^virtax_host ' /proc/modules; then
             /sbin/modprobe virtax_host
         fi
+        note_module_source "$dest" "$source" "$running"
+        return 0
+    fi
+
+    # A loaded module built from the release's source stays loaded, whatever its version and however it was built:
+    # the release's file is put in place for its next load, and no worker is stopped.
+    if grep -q '^virtax_host ' /proc/modules && module_kept_for_source "$source"; then
+        say "the loaded host module is built from the release's source $source: it stays loaded, and $dest is the release's for its next load"
+        put_whole "$module" "$dest" 0644
+        /sbin/depmod -a "$running"
+        modules_whole "$dest"
+        note_module_source "$dest" "$source" "$running"
         return 0
     fi
 
@@ -684,6 +854,87 @@ install_host_module() {
     swap_new_loaded=1
     restart_storage=1
     restart_worker=1
+    note_module_source "$dest" "$source" "$running"
+}
+
+# Installs the release's package of the host module's source ($1, a file of the release, of source $2) for the
+# running kernel, whose module the release does not carry: the kernel's headers and its own compiler are added when
+# they are not here, DKMS builds the module, and it is loaded once it says the release's source. A loaded module of
+# the same source stays loaded; another is swapped as install_host_module swaps it, before any of the worker's
+# programs, and put back (the very file that was loaded) when the swap does not finish.
+install_package_module() {
+    local package=$1 source=$2 running deb needed=() compiler built said parameters old=""
+    running=$(uname -r)
+    deb="$scratch/$package"
+    fetch_verified "$package" "$deb"
+    export DEBIAN_FRONTEND=noninteractive
+    [ -f "/lib/modules/$running/build/include/config/auto.conf" ] || needed+=("linux-headers-$running")
+    compiler=$(module_compiler_package "$running")
+    [ -z "$compiler" ] || needed+=("$compiler")
+    if [ "${#needed[@]}" -gt 0 ]; then
+        say "installing ${needed[*]} to build the host module for kernel $running"
+        apt-get install -y -qq --no-install-recommends "${needed[@]}" >/dev/null
+    fi
+    put_text /etc/modules-load.d/virtax.conf 0644 $'virtax_host\n'
+    if grep -q '^virtax_host ' /proc/modules && ! module_kept_for_source "$source"; then
+        # The file that is loaded, kept before the package can write over it, to be loaded again if the swap fails.
+        built=$(/sbin/modinfo -n virtax_host 2>/dev/null) || built=""
+        if [ -n "$built" ] && [ "$(/sbin/modinfo -F srcversion "$built" 2>/dev/null)" = "$(cat /sys/module/virtax_host/srcversion 2>/dev/null)" ]; then
+            old="$scratch/loaded-before.${built##*/}"
+            cp -p "$built" "$old"
+        fi
+    fi
+    if [ "$(dpkg-query -W -f '${Version}' virtax-host-dkms 2>/dev/null)" != "$(dpkg-deb -f "$deb" Version)" ]; then
+        say "installing $package: DKMS builds the host module for kernel $running"
+        if ! apt-get install -y -qq "$deb" >"$scratch/package.log" 2>&1; then
+            cat "$scratch/package.log" >&2
+            echo "the host module could not be built for kernel $running from $package; nothing loaded was changed" >&2
+            exit 1
+        fi
+    fi
+    built=$(/sbin/modinfo -k "$running" -n virtax_host 2>/dev/null) || built=""
+    said=$([ -z "$built" ] || /sbin/modinfo -F virtax_source "$built" 2>/dev/null)
+    if [ "$said" != "$source" ]; then
+        echo "the host module for kernel $running (${built:-none}) says source ${said:-none}, not release $version's $source" >&2
+        exit 1
+    fi
+    parameters=$(/sbin/modinfo -F parm "$built")
+    if grep -q ':for tests:' <<<"$parameters"; then
+        echo "$built was built with the module's test hooks: it is not loaded" >&2
+        exit 1
+    fi
+    if grep -q '^virtax_host ' /proc/modules; then
+        if module_kept_for_source "$source"; then
+            say "the loaded host module is built from the release's source $source: it stays loaded"
+            return 0
+        fi
+        swap_old_file=$old
+        say "stopping worker services to replace virtax_host"
+        keep_worker_programs
+        swap_armed=1
+        programs_down=1
+        systemctl stop virtax-worker.service virtax-storage.service 2>/dev/null || true
+        end_spare_vmms
+        for _ in $(seq 50); do
+            vmms_left || break
+            sleep 0.2
+        done
+        if module_swap_refused "" "$source"; then
+            exit 1
+        fi
+        if ! /sbin/rmmod virtax_host; then
+            echo "the host module could not be unloaded to be replaced" >&2
+            exit 1
+        fi
+    fi
+    if ! /sbin/modprobe virtax_host; then
+        echo "the host module DKMS built for kernel $running does not load" >&2
+        exit 1
+    fi
+    swap_new_loaded=1
+    restart_storage=1
+    restart_worker=1
+    say "the host module DKMS built for kernel $running is loaded: ABI $(cat /sys/module/virtax_host/parameters/abi 2>/dev/null || echo '?'), source $source"
 }
 
 install_guest_bundle() {

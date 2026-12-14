@@ -36,6 +36,10 @@ pub(crate) struct ReleaseManifest {
     /// a node of an older release refuses.
     #[serde(default)]
     knows: Vec<String>,
+    /// The release's package of the host module's source, for a worker whose
+    /// kernel it carries no module for; none before releases carried one.
+    #[serde(default)]
+    host_module_deb: Option<String>,
 }
 
 /// The key of a range that says how the answers to its public ports leave.
@@ -104,8 +108,10 @@ impl ReleaseManifest {
     }
 }
 
-/// The worker's check that the running kernel is one this release carries the host module for.
-pub(crate) fn kernel_check(version: &str, kernels: &[String]) -> String {
+/// The worker's check that the running kernel is one this release carries the
+/// host module for, or, when the release carries the module's package, one
+/// the module can be built for there: install-node.sh's own `module_buildable`.
+pub(crate) fn kernel_check(version: &str, kernels: &[String], package: bool) -> String {
     let allowed = kernels
         .iter()
         .map(|kernel| shell_quote(kernel))
@@ -115,11 +121,30 @@ pub(crate) fn kernel_check(version: &str, kernels: &[String]) -> String {
     let refusal = shell_quote(&format!(
         "and release {version} has the host module only for kernels {named}"
     ));
+    if package {
+        let buildable = ["apt_has", "module_buildable"]
+            .map(|name| install_node_function(name).unwrap_or_default())
+            .concat();
+        return format!(
+            r#"running=$(uname -r)
+version={version}
+{buildable}case "$running" in {allowed}) ;; *) module_buildable "$running" || exit 1 ;; esac
+"#,
+            version = shell_quote(version)
+        );
+    }
     format!(
         r#"running=$(uname -r)
 case "$running" in {allowed}) ;; *) echo "this host runs kernel $running, "{refusal} >&2; exit 1 ;; esac
 "#
     )
+}
+
+/// install-node.sh's own function `name`, as it stands in the script.
+fn install_node_function(name: &str) -> Option<&'static str> {
+    let start = INSTALL_NODE_SCRIPT.find(&format!("\n{name}() {{"))? + 1;
+    let end = start + INSTALL_NODE_SCRIPT[start..].find("\n}\n")? + 3;
+    Some(&INSTALL_NODE_SCRIPT[start..end])
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -416,7 +441,11 @@ async fn preflight(
     for node in &spec.worker {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let kernel = kernel_check(&manifest.version, &manifest.kernels());
+        let kernel = kernel_check(
+            &manifest.version,
+            &manifest.kernels(),
+            manifest.host_module_deb.is_some(),
+        );
         let check = strict_checks("worker");
         let asked = ask(&name)?;
         checks.spawn(async move {
@@ -1308,7 +1337,7 @@ pub(crate) fn worker_probe_script(version: &str, files: &RenderedWorker) -> Stri
         shell_quote(version)
     ));
     script.push_str(
-        "[ -x /usr/local/bin/virtax-worker ] && [ -x /usr/local/bin/virtax-vmm ] && [ -f \"/lib/modules/$(uname -r)/extra/virtax_host.ko\" ] || echo 'drain:worker binaries or kmod missing'\n",
+        "[ -x /usr/local/bin/virtax-worker ] && [ -x /usr/local/bin/virtax-vmm ] && /sbin/modinfo -n virtax_host >/dev/null 2>&1 || echo 'drain:worker binaries or kmod missing'\n",
     );
     script.push_str(&format!(
         "check_record /var/lib/virtax/installed-guest-version {} 'guest bundle'\n",

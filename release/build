@@ -190,6 +190,7 @@ if [ -z "${module_dir:-}" ]; then
 fi
 host_module_source=$("$here/build-host-dkms" "$version" "$module_dir" "$out")
 say "the host module's source is sha256 $host_module_source"
+host_module_deb=$(cd "$out" && ls virtax-host-dkms_*_all.deb)
 
 say "packaging virtax-server-linux-x86_64.tar.gz"
 server_stage="$scratch/server"
@@ -293,9 +294,9 @@ say "packaging virtax-sdk (Rust)"
 
 say "writing manifest.json and SHA256SUMS"
 python3 - "$out/manifest.json" "$version" "$commit" "$("$repo/release/cluster-build" "$repo/cluster")" \
-    "$guest_library" "$guest_source" "$guest_files" "$guest_change" "$host_module_source" "${kernel_releases[@]}" <<'PYTHON'
+    "$guest_library" "$guest_source" "$guest_files" "$guest_change" "$host_module_source" "$host_module_deb" "${kernel_releases[@]}" <<'PYTHON'
 import json, sys
-path, version, commit, cluster, library, source, files, change, module_source, *kernels = sys.argv[1:]
+path, version, commit, cluster, library, source, files, change, module_source, module_deb, *kernels = sys.argv[1:]
 if not commit:
     sys.exit("release: the commit the release is built from is empty: manifest.json is not written")
 manifest = {
@@ -305,6 +306,7 @@ manifest = {
     "kernel_release": kernels[0],
     "kernel_releases": kernels,
     "host_module_source": module_source,
+    "host_module_deb": module_deb,
     "guest_library": library,
     "guest_source": source,
     "guest_files": files,

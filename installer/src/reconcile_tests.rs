@@ -1000,7 +1000,7 @@ fn module_swap(
     )
     .replace("/proc/modules", &modules.display().to_string());
     let script = format!(
-        "set -euo pipefail\nscratch='{}'\nrestart_storage=0\nrestart_worker=0\ndaemon_reload=0\nswap_armed=0\nswap_dest=''\nswap_before=''\nswap_new_loaded=0\nprograms_down=0\nsay() {{ :; }}\nworker_holds() {{ printf '{NOTHING_HELD}'; }}\nmodule_holds() {{ echo '{holds_when_stopped}'; }}\nvmms_left() {{ return 1; }}\nworker_program_files() {{ printf '%s\\n' \"$scratch/programs/virtax-worker\" \"$scratch/programs/virtax-worker.service\"; }}\n{}\n{}\n{}\n{}\n{refused}\n{put_back}\ntrap swap_put_back EXIT\n{function}\ninstall_host_module '{}'\n{then}\n",
+        "set -euo pipefail\nscratch='{}'\nrestart_storage=0\nrestart_worker=0\ndaemon_reload=0\nswap_armed=0\nswap_dest=''\nswap_before=''\nswap_new_loaded=0\nprograms_down=0\nsay() {{ :; }}\nworker_holds() {{ printf '{NOTHING_HELD}'; }}\nmodule_holds() {{ echo '{holds_when_stopped}'; }}\nvmms_left() {{ return 1; }}\nmodule_kept_for_source() {{ return 1; }}\nnote_module_source() {{ :; }}\nworker_program_files() {{ printf '%s\\n' \"$scratch/programs/virtax-worker\" \"$scratch/programs/virtax-worker.service\"; }}\n{}\n{}\n{}\n{}\n{refused}\n{put_back}\ntrap swap_put_back EXIT\n{function}\ninstall_host_module '{}'\n{then}\n",
         dir.path().display(),
         install_node_function("holds_nothing"),
         install_node_function("end_spare_vmms"),

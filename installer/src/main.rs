@@ -7,6 +7,8 @@ mod failure;
 #[cfg(test)]
 mod kernels_tests;
 #[cfg(test)]
+mod module_source_tests;
+#[cfg(test)]
 mod reconcile_tests;
 mod render;
 mod spec;
