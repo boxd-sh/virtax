@@ -6,6 +6,7 @@ mod control_api;
 mod failure;
 #[cfg(test)]
 mod join_tests;
+mod follows_tests;
 #[cfg(test)]
 mod kernels_tests;
 #[cfg(test)]

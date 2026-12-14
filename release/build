@@ -63,6 +63,13 @@ say "cluster build $cluster"
 
 target_dir=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 bin_dir="$target_dir/release"
+# The rules the release's build applies, as its built control program says
+# them: the installer refuses the release for a cluster on rules it does not
+# know, before any host is changed.
+applies=$("$bin_dir/virtax-control" applies)
+python3 -c 'import json, sys; a = json.loads(sys.argv[1]); assert set(a) == {"from", "to"} and 1 <= a["from"] <= a["to"]' "$applies" ||
+    { echo "release: virtax-control does not say which rules it applies: '$applies'" >&2; exit 1; }
+say "the build applies rules $applies"
 
 modinfo_bin=$(command -v modinfo || echo /sbin/modinfo)
 # shellcheck source=debian
@@ -294,9 +301,9 @@ say "packaging virtax-sdk (Rust)"
 "$here/build-rust-sdk" "$version"
 
 say "writing manifest.json and SHA256SUMS"
-python3 - "$out/manifest.json" "$version" "$commit" "$cluster" \
+VIRTAX_APPLIES=$applies python3 - "$out/manifest.json" "$version" "$commit" "$cluster" \
     "$guest_library" "$guest_source" "$guest_files" "$guest_change" "$host_module_source" "$host_module_deb" "$scratch/kernel-compilers" "${kernel_releases[@]}" <<'PYTHON'
-import json, sys
+import json, os, sys
 path, version, commit, cluster, library, source, files, change, module_source, module_deb, compilers, *kernels = sys.argv[1:]
 if not commit:
     sys.exit("release: the commit the release is built from is empty: manifest.json is not written")
@@ -314,6 +321,7 @@ manifest = {
     "guest_files": files,
     "guest_change": change,
     "knows": ["ranges.answers", "ranges.largest_segment", "common.raise_after"],
+    "applies": json.loads(os.environ["VIRTAX_APPLIES"]),
 }
 with open(path, "w") as f:
     json.dump(manifest, f, indent=2)

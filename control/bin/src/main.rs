@@ -100,6 +100,16 @@ enum Command {
     },
     /// Read the node's configuration as a start does, and say "ok" or why it cannot be used, with none of its values
     CheckConfig,
+    /// Print the rules this build applies, as JSON: {"from": OLDEST, "to": NEWEST}; needs no configuration
+    Applies,
+}
+
+/// Prints the rules this build applies, as JSON, for the release to say
+/// them in its manifest.
+fn applies() -> ExitCode {
+    let applies = virtax_cluster::APPLIES;
+    println!(r#"{{"from":{},"to":{}}}"#, applies.from, applies.to);
+    ExitCode::SUCCESS
 }
 
 /// How long a stopping control node gives calls still open: its streams end
@@ -109,6 +119,9 @@ const STOPPING: std::time::Duration = std::time::Duration::from_secs(1);
 #[tokio::main]
 async fn main() -> ExitCode {
     let flags = Flags::parse();
+    if let Some(Command::Applies) = flags.command {
+        return applies();
+    }
     let Some(config) = flags.config.clone() else {
         eprintln!("--config names the node's configuration");
         return ExitCode::from(2);
@@ -130,6 +143,7 @@ async fn main() -> ExitCode {
                         Configuration::load(&config).map(drop),
                     );
                 }
+                Command::Applies => return applies(),
             }
         }
         None => match Configuration::load(&config) {

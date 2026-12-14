@@ -12,6 +12,7 @@ use virtax_cluster::proto::{
 use virtax_control_api::cluster::cluster_client::ClusterClient;
 use virtax_control_api::cluster::{
     DrainRequest, JoinRequest, LeaveRequest, NodesAnswer, NodesRequest, UndrainRequest,
+    VersionRequest,
 };
 use virtax_control_api::machine::ListRequest;
 use virtax_control_api::machine::machine_client::MachineClient;
@@ -475,6 +476,30 @@ impl ControlSession {
     pub async fn close(self) {
         self.tunnel.close().await;
     }
+}
+
+/// How long a control node is given to answer which rules the cluster has
+/// agreed.
+const RULES_PATIENCE: Duration = Duration::from_secs(15);
+
+/// The rules the cluster has agreed, as the control node `node` answers its
+/// version call; an error when it cannot be asked. Any control node will
+/// do: the rules are never lowered, so a node behind the others answers
+/// older rules, never newer ones.
+pub async fn agreed_rules(node: &ControlNode, api_key: &str) -> Result<u32> {
+    let tunnel = Tunnel::open(&node.ssh, &node.at, virtax_control_api::PORT).await?;
+    let asked = async {
+        let mut client = cluster_client_on_port(tunnel.local_port()).await?;
+        let request = authorized_request(VersionRequest {}, api_key)?;
+        let answer = tokio::time::timeout(RULES_PATIENCE, client.version(request))
+            .await
+            .context("no answer in time")?
+            .context("Cluster/Version RPC failed")?;
+        Ok::<u32, anyhow::Error>(answer.into_inner().rules)
+    }
+    .await;
+    tunnel.close().await;
+    asked
 }
 
 async fn wait_for_leader(local_port: u16, api_key: &str) -> Result<String> {

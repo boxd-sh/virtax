@@ -44,6 +44,11 @@ pub(crate) struct ReleaseManifest {
     /// against, as its build named it; none before releases said it.
     #[serde(default)]
     kernel_compilers: BTreeMap<String, String>,
+    /// The rules the release's build applies, as its built program says
+    /// them; none before releases said it, taken as from the first rules to
+    /// rules not known.
+    #[serde(default)]
+    pub(crate) applies: Option<crate::failure::Applies>,
 }
 
 /// The key of a range that says how the answers to its public ports leave.
@@ -298,7 +303,8 @@ pub async fn run(
         manifest.kernels().join(", ")
     );
 
-    preflight(&spec, &manifest, &state).await?;
+    let running = preflight(&spec, &manifest, &state).await?;
+    rules_followed(&spec, &manifest, &state, running).await?;
 
     install_controls(&spec, &rendered, base_url, &manifest.version).await?;
     ensure_operator_key(&spec, &mut state).await?;
@@ -436,11 +442,13 @@ case "$installed" in ''|none|{wanted}) ;; *) echo "this node runs release $insta
     )
 }
 
+/// Looks at every host before any is changed; whether a host already runs
+/// the cluster with the keys of `state`.
 async fn preflight(
     spec: &ClusterSpec,
     manifest: &ReleaseManifest,
     state: &ClusterState,
-) -> Result<()> {
+) -> Result<bool> {
     println!("virtax-install: running preflight checks over SSH...");
     let mut checks = tokio::task::JoinSet::new();
     let mut asked = asking(spec)?;
@@ -501,18 +509,88 @@ async fn preflight(
     }
 
     let mut others = Vec::new();
+    let mut running = false;
     while let Some(joined) = checks.join_next().await {
         match joined.context("preflight task panicked")? {
-            Ok((name, said, asked)) => {
-                if judge(&said, &asked.salt, state, asked.authority) == Identity::Other {
-                    others.push(name);
-                }
-            }
+            Ok((name, said, asked)) => match judge(&said, &asked.salt, state, asked.authority) {
+                Identity::Other => others.push(name),
+                Identity::Same => running = true,
+                Identity::Fresh => {}
+            },
             Err(error) => failed.push(format!("{error:#}")),
         }
     }
     preflight_refusal(failed)?;
-    not_this_cluster(others)
+    not_this_cluster(others)?;
+    Ok(running)
+}
+
+/// Refuses, before any host is changed, a release whose build cannot apply
+/// the rules a cluster the hosts already run has agreed to. The rules are
+/// asked of the cluster's control nodes, the first that answers; when none
+/// can be asked (control down, or no API key in the state), a release that
+/// still applies the first rules goes on, and any other is refused: the
+/// installer never takes a cluster's rules for granted.
+async fn rules_followed(
+    spec: &ClusterSpec,
+    manifest: &ReleaseManifest,
+    state: &ClusterState,
+    running: bool,
+) -> Result<()> {
+    if !running {
+        return Ok(());
+    }
+    let mut unasked = Vec::new();
+    let mut agreed = None;
+    match state.api_key.as_deref() {
+        None => {
+            for node in &spec.control {
+                unasked.push((
+                    node.name.clone(),
+                    String::from("the installer's state holds no API key"),
+                ));
+            }
+        }
+        Some(key) => {
+            for node in &spec.control {
+                match crate::control_api::agreed_rules(node, key).await {
+                    Ok(rules) => {
+                        agreed = Some(rules);
+                        break;
+                    }
+                    Err(error) => unasked.push((node.name.clone(), format!("{error:#}"))),
+                }
+            }
+        }
+    }
+    follows(manifest.applies, agreed, unasked)
+}
+
+/// What [`rules_followed`] comes to, given what the release applies, the
+/// rules the cluster answered and why each control node could not be asked.
+pub(crate) fn follows(
+    applies: Option<crate::failure::Applies>,
+    agreed: Option<u32>,
+    unasked: Vec<(String, String)>,
+) -> Result<()> {
+    match (agreed, applies) {
+        (Some(agreed), Some(applies)) if agreed < applies.from || agreed > applies.to => {
+            Err(crate::failure::Failure::CannotFollow { applies, agreed }.into())
+        }
+        (Some(_), _) => Ok(()),
+        (None, None) => Ok(()),
+        (None, Some(applies)) if applies.from <= 1 => Ok(()),
+        (None, Some(_)) => preflight_refusal(
+            unasked
+                .into_iter()
+                .map(|(node, why)| {
+                    format!(
+                        "{node}: the cluster's rules cannot be asked of it ({why}); bring control up on its current release first"
+                    )
+                })
+                .collect(),
+        ),
+    }
 }
 
 /// What each host of the cluster file is asked of the keys it runs with: a
