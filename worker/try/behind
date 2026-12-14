@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""A member held down until the leader's log no longer holds what it needs, then started again: it must be sent the
+state, take it and follow. Run by hand against ONE named worker of staging that holds only test machines (every
+machine on it labelled virtax.test=...); it refuses any other.
+
+What it does, in this order, and nothing else:
+ 1. takes staging's lock (ctl-0:/var/tmp/virtax-staging.lock.d, as a roll does) and gives it back at the end;
+ 2. checks the worker is alive and serving and holds only test machines, and that each of them runs and answers
+    (vx machine exec ID -- true);
+ 3. makes one network of its own (labelled virtax.test=behind-RUN), whose label it rewrites to make changes;
+ 4. holds the worker's program down the way the cross-build gate does: its main process is stopped (SIGSTOP), so
+    it neither answers the leader nor ends anything; its storage server and its machines' vmms run on
+    (virtax-worker-NAME has KillMode=process);
+ 5. makes changes until the cluster's head is BEHIND (10000) entries past where it was when the worker stopped, and
+    says both positions. The leader keeps a snapshot every 5000 entries and keeps 1000 entries behind it (openraft
+    0.10's snapshot_policy and max_in_snapshot_log_to_keep, which this build leaves at their defaults), so once the
+    head is 10000 past the worker's last entry the leader's log no longer holds the entry after it, whatever its
+    last snapshot was: the worker can only be sent the state. The head is the position of the cluster's newest
+    change, read from vx cluster events on ctl-0; the worker's own position is the "to" of the line its program
+    writes when it starts again ("the state is brought from where it was kept to what was applied");
+ 6. kills the stopped process (SIGKILL) and starts the unit again (systemctl restart), as the gate does;
+ 7. watches it for FOLLOW seconds (300) and says, in plain lines and with its log's own words, whether it took the
+    state and follows, or failed to, and what its program does then (runs on, exits and is started again by
+    systemd, or hangs); what vx node list says of it; whether its machines still run and answer;
+ 8. removes its network, makes sure the worker's program is started, and gives the lock back.
+
+No tool reads a running node's applied position from outside (its log and store are its own, locked while it
+runs). "Follows" is judged from what can be read: no failure in its log since it started, its program running on
+with the same pid, vx node list saying it alive and serving and not held, and a change made after it started that
+the cluster shows applied while the worker's log stays clean. Each of these is said apart.
+
+    worker/try/behind WORKER [--behind ENTRIES] [--follow SECONDS] [--loops N]
+
+Exits 0 when the worker followed, 1 when it did not (the run itself worked), 2 when the run could not be made
+(lock held, worker not as asked, staging not answering). The hosts are reached as the nightly reaches them
+(worker/try/nightly/nightly.py: ssh to ctl-0 and to the worker by name, vx of the control's build on ctl-0).
+"""
+
+import argparse
+import getpass
+import json
+import os
+import shlex
+import socket
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "nightly"))
+import nightly  # noqa: E402
+
+LOCK = "/var/tmp/virtax-staging.lock.d"
+SNAPSHOT_EVERY = 5000
+KEPT_BEHIND = 1000
+# Words of a worker's log that say it did not take the state, or stopped applying.
+FAILED = (
+    "keeps the rows of",
+    "cannot be read",
+    "is not installed",
+    "is not opened",
+    "held up",
+    "panicked",
+    "state machine",
+    "the store received",
+)
+STARTED = "the state is brought from where it was kept to what was applied"
+
+
+class Unmade(Exception):
+    """The run could not be made as asked: nothing was held down."""
+
+
+def say(line):
+    print(f"{nightly.now()} {line}", flush=True)
+
+
+class Staging:
+    def __init__(self):
+        sha, directory = nightly.staging_build()
+        self.vx_path = f"{directory}/vx" if directory else "/usr/local/bin/vx"
+        self.sha = sha
+
+    def vx(self, *args, as_json=True, timeout=120):
+        words = " ".join(shlex.quote(str(arg)) for arg in args)
+        command = f"source ~/virtax-env && exec {shlex.quote(self.vx_path)} {'--json ' if as_json else ''}{words}"
+        status, out, err = nightly.ssh(nightly.CONTROL, command, timeout=timeout)
+        if status != 0:
+            return False, (out + err).strip()[-600:]
+        if not as_json:
+            return True, out.strip()
+        try:
+            return True, json.loads(out)
+        except ValueError:
+            return True, out.strip()
+
+    def control(self, command, timeout=120):
+        return nightly.ssh(nightly.CONTROL, f"source ~/virtax-env && {command}", timeout=timeout)
+
+    def head(self, network):
+        """The position of the cluster's newest change: the first event vx cluster events streams once a change
+        is made after it starts (the network's label rewritten)."""
+        vx = shlex.quote(self.vx_path)
+        net = shlex.quote(network)
+        command = (f"( timeout 15 {vx} --json cluster events & sleep 2; "
+                   f"{vx} network update {net} --label virtax.behind.head=$RANDOM >/dev/null; wait ) | head -n 1")
+        status, out, _ = self.control(command, timeout=60)
+        try:
+            return int(json.loads(out.splitlines()[0]).get("at"))
+        except (ValueError, IndexError, TypeError):
+            return None
+
+    def churn(self, network, loops, each):
+        """LOOPS loops on ctl-0, each rewriting the network's label EACH times: LOOPS*EACH changes."""
+        vx = shlex.quote(self.vx_path)
+        net = shlex.quote(network)
+        command = (f"for l in $(seq {loops}); do ( for i in $(seq {each}); do "
+                   f"{vx} network update {net} --label virtax.behind.n=$l-$i >/dev/null 2>&1 || exit 1; done ) & done; "
+                   "failed=0; for job in $(jobs -p); do wait $job || failed=1; done; exit $failed")
+        status, _, err = self.control(command, timeout=max(600, each * 2))
+        return status == 0, err.strip()[-300:]
+
+    def member(self, name):
+        ok, answer = self.vx("node", "list", timeout=60)
+        if not ok or not isinstance(answer, dict):
+            return None
+        return next((m for m in answer.get("members", []) if m.get("name") == name), {})
+
+    def machines_on(self, worker):
+        ok, answer = self.vx("machine", "list", timeout=120)
+        if not ok:
+            raise Unmade(f"vx machine list: {answer}")
+        listed = answer.get("machines", []) if isinstance(answer, dict) else answer
+        return [m for m in listed or [] if worker in (m.get("on"), m.get("moving"))]
+
+    def answers(self, machine):
+        ok, said = self.vx("machine", "exec", "--no-terminal", "--timeout", "30s", machine, "--", "true",
+                           as_json=False, timeout=60)
+        return ok, said
+
+
+def member_words(member):
+    if member is None:
+        return "vx node list does not answer"
+    if not member:
+        return "not listed"
+    words = [f"health {member.get('health')}", f"membership {member.get('membership')}"]
+    if member.get("held"):
+        words.append(f"held: {member.get('held')}")
+    if member.get("build"):
+        words.append(f"build {member.get('build')}")
+    return ", ".join(words)
+
+
+def unit(worker):
+    """(active state, main pid, systemd's restart count) of the worker's unit."""
+    status, out, _ = nightly.ssh(worker, f"systemctl show -p ActiveState -p MainPID -p NRestarts "
+                                         f"virtax-worker-{worker}.service", timeout=30)
+    values = dict(line.split("=", 1) for line in out.splitlines() if "=" in line) if status == 0 else {}
+    return values.get("ActiveState"), values.get("MainPID"), values.get("NRestarts")
+
+
+def lock(owner):
+    command = (f"mkdir {LOCK} 2>/dev/null && printf '%s\\n' {shlex.quote(owner)} >{LOCK}/owner || "
+               f"{{ cat {LOCK}/owner 2>/dev/null; exit 1; }}")
+    status, out, _ = nightly.ssh(nightly.CONTROL, command, timeout=30)
+    if status != 0:
+        raise Unmade(f"staging is in use: {nightly.CONTROL}:{LOCK} is held by {out.strip() or 'an owner that says nothing'}")
+    say(f"staging's lock is taken: {owner}")
+
+
+def unlock(owner):
+    command = f"[ \"$(cat {LOCK}/owner 2>/dev/null)\" = {shlex.quote(owner)} ] && rm -rf {LOCK}"
+    status, _, _ = nightly.ssh(nightly.CONTROL, command, timeout=30)
+    say("staging's lock is given back" if status == 0 else f"staging's lock {nightly.CONTROL}:{LOCK} is not ours any more")
+
+
+def run(args, staging, owner, verdict):
+    worker = args.worker
+    member = staging.member(worker)
+    say(f"{worker} before: {member_words(member)}")
+    if not member or member.get("health") != "alive" or member.get("membership") != "serving":
+        raise Unmade(f"{worker} is not alive and serving: {member_words(member)}")
+    machines = staging.machines_on(worker)
+    others = [m.get("id") for m in machines if not (m.get("labels") or {}).get("virtax.test")]
+    if others:
+        raise Unmade(f"{worker} holds machines that are not test machines (no virtax.test label): {', '.join(others)}")
+    before = {}
+    for m in machines:
+        ok, said = staging.answers(m["id"])
+        before[m["id"]] = (m.get("phase"), ok)
+        say(f"machine {m['id']} ({m.get('name')}): {m.get('phase')} on {m.get('on')}, "
+            f"{'answers' if ok else 'does not answer: ' + said[-200:]}")
+    log = nightly.worker_log(worker)
+    if not log:
+        raise Unmade(f"{worker}'s worker.log is not found from its unit")
+    _, pid, _ = unit(worker)
+    if not pid or pid == "0":
+        raise Unmade(f"{worker}'s program is not running")
+
+    ok, network = staging.vx("network", "create", "--name", f"behind-{args.run}", "--label",
+                             f"virtax.test=behind-{args.run}", timeout=60)
+    if not ok or not isinstance(network, dict) or not network.get("id"):
+        raise Unmade(f"the run's network is not made: {network}")
+    net = network["id"]
+    verdict["network"] = net
+    try:
+        held_at = staging.head(net)
+        if held_at is None:
+            raise Unmade("the cluster's head is not read from vx cluster events")
+        offset = nightly.log_size(worker, log) or 0
+        status, _, err = nightly.ssh(worker, f"sudo -n kill -STOP {pid}", timeout=30)
+        if status != 0:
+            raise Unmade(f"{worker}'s program ({pid}) is not stopped: {err.strip()[:300]}")
+        verdict["stopped"] = pid
+        stopped = time.monotonic()
+        say(f"{worker}'s program (pid {pid}) is stopped (SIGSTOP); its storage server and vmms run on. "
+            f"The cluster's head is {held_at}: the worker has nothing past it")
+        goal = held_at + args.behind
+        head = held_at
+        while head < goal:
+            left = goal - head
+            each = max(10, min(500, -(-left // args.loops)))
+            churned, why = staging.churn(net, args.loops, each)
+            head = staging.head(net) or head
+            say(f"the cluster's head is {head} ({head - held_at} past the worker, {max(0, goal - head)} to go)")
+            if not churned:
+                raise Unmade(f"changes are not made: {why}")
+        say(f"the leader keeps a snapshot every {SNAPSHOT_EVERY} entries and {KEPT_BEHIND} behind it: with its head "
+            f"at {head}, {head - held_at} past the worker's last entry (at most {held_at}), it has purged past it: "
+            f"the worker can only be sent the state")
+        verdict["head_when_started"] = head
+        status, out, err = nightly.ssh(
+            worker, f"sudo -n kill -KILL {pid}; for _ in $(seq 100); do [ -e /proc/{pid} ] || break; sleep 0.05; "
+                    f"done; sudo -n systemctl restart virtax-worker-{worker}; "
+                    f"systemctl show -p MainPID --value virtax-worker-{worker}", timeout=120)
+        verdict["stopped"] = None
+        started = out.strip().splitlines()[-1] if status == 0 and out.strip() else "?"
+        say(f"{worker}'s program is killed (SIGKILL) after {time.monotonic() - stopped:.0f} s down and started again "
+            f"as pid {started}" + ("" if status == 0 else f": {err.strip()[:300]}"))
+        follow(args, staging, worker, log, offset, started, net, verdict)
+    finally:
+        staging.vx("network", "remove", net, as_json=False, timeout=60)
+
+
+def follow(args, staging, worker, log, offset, started, net, verdict):
+    began = time.monotonic()
+    failure, start_line, restarts = None, None, None
+    pids = {started} if started.isdigit() else set()
+    _, _, restarts_before = unit(worker)
+    changed_after = None
+    while time.monotonic() - began < args.follow:
+        time.sleep(10)
+        state, pid, restarts = unit(worker)
+        if pid and pid.isdigit() and pid != "0":
+            pids.add(pid)
+        if start_line is None:
+            lines = nightly.log_lines(worker, log, offset, STARTED)
+            start_line = lines[0] if lines else None
+        if failure is None:
+            for needle in FAILED:
+                lines = [line for line in nightly.log_lines(worker, log, offset, needle)
+                         if " ERROR " in line or " WARN " in line or "panicked" in line]
+                if lines:
+                    failure = lines[0]
+                    break
+        if changed_after is None and time.monotonic() - began > 30:
+            changed_after = staging.head(net)
+    state, pid, restarts = unit(worker)
+    member = staging.member(worker)
+    say("---- what came of it ----")
+    position = None
+    if start_line:
+        words = dict(w.split("=", 1) for w in start_line.split() if "=" in w)
+        position = words.get("to")
+        say(f"the worker started from its own log at {position} (its line: {start_line.strip()[:300]})")
+    else:
+        say("the worker's log has no line saying where it started from")
+    head = verdict.get("head_when_started")
+    say(f"the cluster's head when it started: {head}; a change made {args.follow if changed_after is None else 30} s "
+        f"after: {changed_after}")
+    errors = nightly.log_lines(worker, log, offset, " ERROR ")
+    if failure:
+        say(f"it did NOT take the state: {failure.strip()[:600]}")
+    elif errors:
+        say(f"no line says it failed to take the state, but its log has errors: {errors[0].strip()[:600]}")
+    else:
+        say("no line of its log since it started says it failed to take the state or stopped applying")
+    program = (f"its program is {state}, pid {pid}; pids seen since the start: {', '.join(sorted(pids))}; "
+               f"systemd restarted it {int(restarts or 0) - int(restarts_before or 0)} times")
+    if len(pids) > 1 or (restarts and restarts_before and restarts != restarts_before):
+        program += ": it EXITS and is started again"
+    elif state == "active" and failure:
+        program += ": it runs on but does not apply (it HANGS on the state it could not take)"
+    elif state == "active":
+        program += ": it runs on"
+    say(program)
+    say(f"vx node list says of {worker}: {member_words(member)}")
+    for m in staging.machines_on(worker):
+        ok, said = staging.answers(m["id"])
+        say(f"machine {m['id']} ({m.get('name')}): {m.get('phase')} on {m.get('on')}, "
+            f"{'answers' if ok else 'does not answer: ' + said[-200:]}")
+    followed = (failure is None and not errors and state == "active" and len(pids) == 1 and member
+                and member.get("health") == "alive" and member.get("membership") == "serving"
+                and not member.get("held") and position is not None)
+    verdict["followed"] = bool(followed)
+    say(f"VERDICT: {worker} " + ("took the state and follows" if followed else "did NOT follow")
+        + f" (head {head} when it started; its own position {position})")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="behind", description=__doc__.split("\n\n")[0])
+    parser.add_argument("worker")
+    parser.add_argument("--behind", type=int, default=2 * SNAPSHOT_EVERY)
+    parser.add_argument("--follow", type=int, default=300)
+    parser.add_argument("--loops", type=int, default=8)
+    parser.add_argument("--run", default=time.strftime("%Y%m%d%H%M%S"))
+    args = parser.parse_args()
+    owner = f"behind {args.worker} {getpass.getuser()}@{socket.gethostname()} {nightly.now()} pid {os.getpid()}"
+    staging = None
+    verdict = {}
+    try:
+        lock(owner)
+    except Unmade as unmade:
+        say(f"not run: {unmade}")
+        return 2
+    try:
+        staging = Staging()
+        say(f"vx {staging.vx_path} on {nightly.CONTROL} (build {staging.sha or 'not among those kept on ctl-0'})")
+        run(args, staging, owner, verdict)
+        return 0 if verdict.get("followed") else 1
+    except Unmade as unmade:
+        say(f"not run: {unmade}")
+        return 2
+    finally:
+        pid = verdict.get("stopped")
+        if pid:
+            nightly.ssh(args.worker, f"sudo -n kill -CONT {pid}", timeout=30)
+            say(f"{args.worker}'s program (pid {pid}) is let go on (SIGCONT)")
+        state, pid, _ = unit(args.worker)
+        if state != "active":
+            nightly.ssh(args.worker, f"sudo -n systemctl start virtax-worker-{args.worker}", timeout=120)
+            state, pid, _ = unit(args.worker)
+            say(f"{args.worker}'s program was {state} and is started: now {state}, pid {pid}")
+        unlock(owner)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
