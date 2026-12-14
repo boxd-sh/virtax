@@ -77,6 +77,18 @@ fn run_of(key: &[u8], value: &[u8]) -> Result<(RunKey, Run), StoreUnreadable> {
     }
 }
 
+/// The rows of the state's places as a keep writes them, in the order of
+/// their keys: what a state sent row by row carries of them.
+pub(super) fn rows(state: &crate::state::State) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut rows: Vec<(Vec<u8>, Vec<u8>)> = state
+        .runs()
+        .rows()
+        .map(|(key, run)| (key_bytes(key), value(key, run)))
+        .collect();
+    rows.sort();
+    rows
+}
+
 /// Every run kept in `keyspace`, read from `snapshot`.
 pub(super) fn read(
     snapshot: &fjall::Snapshot,

@@ -217,6 +217,30 @@ pub(crate) enum StoreUnreadable {
 
 /// What the rest written whole leaves out: every kind kept row by row, and
 /// the pool's places, kept as runs.
+/// A row as a store keeps it: its key and its value.
+pub(crate) type KeptRow = (Vec<u8>, Vec<u8>);
+
+/// The rest of a state sent row by row, as a keep writes it, and the rows of
+/// the pool's places a keep writes apart from it. A leader of a build before
+/// this one sends the places inside the rest: they are taken out of it and
+/// written as a keep of this build writes them, so that a node takes the
+/// state from a leader of either build.
+fn rest_apart(value: &[u8]) -> io::Result<(Vec<u8>, Vec<KeptRow>)> {
+    let rest = State::decode(unformed("rest", REST_FORM, value).map_err(io::Error::from)?)
+        .map_err(|unread| io::Error::other(format!("the rest sent: {unread}")))?;
+    if rest.rows_of(places::PLACES).is_none_or(|rows| rows == 0) {
+        return Ok((value.to_vec(), Vec::new()));
+    }
+    let places = places::rows(&rest);
+    Ok((formed(REST_FORM, &rest.encode_but(&apart())), places))
+}
+
+/// The rows of the state's places as a keep writes them, under the name
+/// of their keyspace: what a state sent row by row carries of them.
+pub(crate) fn place_rows(state: &State) -> (&'static str, Vec<KeptRow>) {
+    (places::PLACES, places::rows(state))
+}
+
 pub(crate) fn apart() -> Vec<&'static str> {
     KEPT.iter().copied().chain([places::PLACES]).collect()
 }
@@ -1153,9 +1177,17 @@ impl Receiving {
         let mut batch = self.keeper.database.batch();
         for (kind, key, value) in rows {
             self.summed.add(&kind, &key, &value);
+            if kind == META && key == REST {
+                let (rest, places) = rest_apart(&value)?;
+                for (key, run) in places {
+                    batch.insert(&self.keeper.kinds[places::PLACES], key, run);
+                }
+                batch.insert(&self.keeper.meta, key, rest);
+                *self.counts.entry(kind).or_default() += 1;
+                continue;
+            }
             let keyspace = match self.keeper.kinds.get(kind.as_str()) {
                 Some(keyspace) => keyspace,
-                None if kind == META && key == REST => &self.keeper.meta,
                 None => {
                     return Err(io::Error::other(format!(
                         "the state sent holds rows of {kind}, which this build does not keep row by row"

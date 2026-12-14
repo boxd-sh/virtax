@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# A state at rules 5 whose pool's places are held as runs, sent row by row
+# from this tree's build to an OLDER build's (default fc570f1b, 0.1.9's
+# cluster code), and from the older build to this one: each must read the
+# store it received as the sender's state. The older build is a worktree of
+# that commit, given this tree's hooks (cluster/src/raft/machine/
+# across_tests.rs, added as a module of its machine), built with a target
+# directory of its own. Usage: worker/try/snapshot-across [OLDER]
+set -euo pipefail
+older=${1:-fc570f1b}
+here=$(cd "$(dirname "$0")/../.." && pwd)
+work=$(mktemp -d "${TMPDIR:-/tmp}/snapshot-across.XXXXXX")
+trap 'git -C "$here" worktree remove --force "$work/older" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+say() { echo "virtax-try: $*"; }
+git -C "$here" worktree add --quiet --detach "$work/older" "$older"
+cp "$here/cluster/src/raft/machine/across_tests.rs" "$work/older/cluster/src/raft/machine/across_tests.rs"
+grep -q '^mod across_tests;' "$work/older/cluster/src/raft/machine.rs" ||
+    printf '\n#[cfg(test)]\nmod across_tests;\n' >>"$work/older/cluster/src/raft/machine.rs"
+grep -q '^pub(super) mod generator;' "$work/older/cluster/src/raft/machine/same_tests.rs" ||
+    sed -i 's/^mod generator;$/pub(super) mod generator;/' "$work/older/cluster/src/raft/machine/same_tests.rs"
+hook() { # TREE TARGET VARIABLE DIRECTORY TEST
+    (cd "$1" && env "$3=$4" CARGO_TARGET_DIR="$2" cargo test -q -p virtax-cluster --lib -- --ignored --exact "raft::machine::across_tests::$5" --nocapture) 2>&1 |
+        grep -E 'virtax-try|panicked|refused|test result' || true
+}
+mkdir -p "$work/from-older" "$work/from-this"
+say "older build $older sends; this build receives"
+hook "$work/older" "$work/target-older" VIRTAX_ACROSS_SEND "$work/from-older" send_rows_across
+hook "$here" "$here/target" VIRTAX_ACROSS_RECEIVE "$work/from-older" receive_rows_across
+say "control: older build $older sends and receives (refused: the fault this fixes)"
+mkdir -p "$work/older-to-older"
+hook "$work/older" "$work/target-older" VIRTAX_ACROSS_SEND "$work/older-to-older" send_rows_across
+hook "$work/older" "$work/target-older" VIRTAX_ACROSS_RECEIVE "$work/older-to-older" receive_rows_across
+say "this build sends; older build $older receives"
+hook "$here" "$here/target" VIRTAX_ACROSS_SEND "$work/from-this" send_rows_across
+hook "$work/older" "$work/target-older" VIRTAX_ACROSS_RECEIVE "$work/from-this" receive_rows_across
