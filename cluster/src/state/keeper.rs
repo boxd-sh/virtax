@@ -257,8 +257,8 @@ pub(crate) struct Keeper {
     /// What the rounds for the journal did, for the tests that count it.
     #[cfg(test)]
     rounds: Rounds,
-    /// The kinds the flushes of every kind leave out until a journal is
-    /// sealed, as ones whose memtable was empty then.
+    /// The kinds the flushes of every kind leave out until the test lets
+    /// them go, as ones whose memtable was empty then.
     #[cfg(test)]
     late: Vec<&'static str>,
     /// Whether the next flushes of every kind fail.
@@ -728,12 +728,7 @@ impl Keeper {
     fn rotate_held(&mut self) -> io::Result<()> {
         let keyspaces = self.keyspaces()?;
         #[cfg(test)]
-        let late = if self.database.journal_count() > 1 {
-            self.late.clear();
-            Vec::new()
-        } else {
-            self.late.clone()
-        };
+        let late = self.late.clone();
         #[cfg(test)]
         let keyspaces = keyspaces
             .into_iter()
@@ -855,11 +850,33 @@ impl Keeper {
     }
 
     /// Makes the flushes of every kind leave `field` out, with any other
-    /// left out so, until a journal is sealed: for the tests of a kind
-    /// flushed late.
+    /// left out so, until [`Keeper::letting_go_late`]: for the tests of a
+    /// kind flushed late.
     #[cfg(test)]
     pub(crate) fn flushing_late(&mut self, field: &'static str) {
         self.late.push(field);
+    }
+
+    /// Makes the flushes of every kind leave none out again.
+    #[cfg(test)]
+    pub(crate) fn letting_go_late(&mut self) {
+        self.late.clear();
+    }
+
+    /// Flushes every keyspace in the store, those left out of the keeps'
+    /// flushes included, and waits for each; then runs fjall's journal
+    /// maintenance once they are all in, as a rotation runs it, so that
+    /// every sealed journal no keyspace holds is let go of. How many
+    /// journals are left: the tests of a journal held by a keyspace with
+    /// nothing to flush make sure that it holds it, alone.
+    #[cfg(test)]
+    pub(crate) fn settled_journals(&self) -> io::Result<usize> {
+        for (_, keyspace) in self.keyspaces()? {
+            keyspace.rotate_memtable_and_wait().map_err(io)?;
+        }
+        self.meta.remove(MARK).map_err(io)?;
+        self.meta.rotate_memtable_and_wait().map_err(io)?;
+        Ok(self.database.journal_count())
     }
 
     /// Makes the next flushes of every kind fail, for the tests of a keep

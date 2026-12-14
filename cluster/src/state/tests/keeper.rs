@@ -591,6 +591,11 @@ fn a_journal_sealed_with_a_kind_flushed_late_is_let_go_of_by_a_later_keep() {
             "the keeps write past the bound"
         )
     };
+    assert!(
+        journals(&place).0 > 1,
+        "the journal is sealed while the kind is left out"
+    );
+    keeper.letting_go_late();
     let (last, held) = keep_until_one_journal(&mut keeper, &mut state, &place, spread_to + 1);
     super::super::keeper::FJALL_JOURNAL.set(JOURNAL);
     assert!(
@@ -654,7 +659,20 @@ fn compacted_away(place: &Path) -> (Keeper, State, u64) {
         0,
         "the accounts' tables are compacted away"
     );
+    held_alone(&mut keeper, "the accounts compacted away");
     (keeper, state, index)
+}
+
+/// Every keyspace flushed and waited for, and fjall's journal maintenance
+/// run once they are all in: a journal is still sealed and held, so what
+/// holds it is the keyspace with nothing to flush, `what`, alone. Then the
+/// keeps' flushes leave nothing out again.
+fn held_alone(keeper: &mut Keeper, what: &str) {
+    assert!(
+        keeper.settled_journals().expect("settled") > 1,
+        "the sealed journal is held by {what} alone"
+    );
+    keeper.letting_go_late();
 }
 
 /// A kind whose rows were put and all taken out, flushed and then compacted
@@ -841,6 +859,7 @@ fn a_journal_stuck_by_a_keyspace_of_a_later_build_compacted_away_is_let_go_of() 
         0,
         "the later build's keyspace is compacted away"
     );
+    held_alone(&mut keeper, "the later build's keyspace compacted away");
     let before = keeper.rounds().clone();
     let (last, held) = keep_until_one_journal(&mut keeper, &mut state, &place, index);
     super::super::keeper::FJALL_JOURNAL.set(JOURNAL);
@@ -977,6 +996,11 @@ fn a_journal_held_by_meta_is_let_go_of_with_nothing_marked() {
     let (mut keeper, mut state) = spread_start(&place);
     keeper.flushing_late(META);
     let index = keep_fast_until(&mut keeper, &mut state, &place, 1, 2);
+    assert!(
+        journals(&place).0 > 1,
+        "the journal is sealed while meta is left out"
+    );
+    keeper.letting_go_late();
     let (last, held) = keep_until_one_journal(&mut keeper, &mut state, &place, index);
     super::super::keeper::FJALL_JOURNAL.set(JOURNAL);
     assert!(
