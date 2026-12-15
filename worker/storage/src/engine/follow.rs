@@ -320,7 +320,7 @@ impl Engine {
                 if following.frozen[at].is_some() {
                     continue;
                 }
-                match self.frozen_layer(name, &segments) {
+                match self.frozen_layer(name, &segments, None) {
                     Ok(layer) => following.frozen[at] = Some(layer),
                     Err(EngineError::NotWhole(layer)) => {
                         tracing::info!(%volume, %layer, "a frozen layer of a followed volume is not whole in the pool yet");
@@ -473,7 +473,7 @@ impl Engine {
         };
         for (at, name) in follower.frozen.iter().enumerate() {
             if following.frozen[at].is_none() {
-                following.frozen[at] = Some(self.frozen_layer(name, &segments)?);
+                following.frozen[at] = Some(self.frozen_layer(name, &segments, None)?);
             }
         }
         self.learn(&tail.live, following, &segments)?;

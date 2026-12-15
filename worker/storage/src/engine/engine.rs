@@ -29,6 +29,27 @@ pub use follow::{Followed, Released, Tail};
 type Slot = Arc<Mutex<Option<Arc<Disk>>>>;
 
 const CHUNKS_EVERY: Duration = Duration::from_secs(10);
+/// What a warm read of a frozen layer from the pool before opening it.
+struct Read {
+    found: Found,
+    map: Option<MapRead>,
+}
+
+/// A frozen layer's map as read from the pool: its head, and its body when
+/// the head is the layer's.
+struct MapRead {
+    head: Result<Vec<u8>, EngineError>,
+    body: Option<Result<Vec<u8>, EngineError>>,
+}
+
+/// The largest map body a warm reads ahead of opening its layer: a larger
+/// one is read as its layer is opened, so that reading ahead never holds
+/// more than this for each layer read together.
+const AHEAD_BODY: u64 = 1 << 20;
+
+/// How many of a chain's frozen layers a warm reads from the pool together
+/// before it opens them.
+const OPENED_TOGETHER: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InUse {
@@ -316,9 +337,10 @@ impl Engine {
             chain.frozen.push(live.clone());
             chain.live = Some(fresh);
         }
+        let mut read = self.read_ahead_of_opening(&chain.frozen, &segments);
         let mut frozen = Vec::with_capacity(chain.frozen.len());
         for name in &chain.frozen {
-            frozen.push(self.frozen_layer(name, &segments)?);
+            frozen.push(self.frozen_layer(name, &segments, read.remove(name))?);
         }
         let live = match &chain.live {
             Some(name) => Some(self.live_layer(
@@ -636,18 +658,60 @@ impl Engine {
         opened
     }
 
+    /// What the pool holds of each of `names` that this engine has not open,
+    /// read together: a chain's frozen layers are then opened one after
+    /// another as before, each from what was read for it, so that a long
+    /// chain waits for the pool about once, not once a layer. Only reads are
+    /// made here; what each layer's opening tells and keeps happens there,
+    /// in the chain's order.
+    fn read_ahead_of_opening(
+        &self,
+        names: &[LayerName],
+        segments: &[Segment],
+    ) -> HashMap<LayerName, Result<Read, EngineError>> {
+        let unknown: Vec<&LayerName> = names
+            .iter()
+            .filter(|name| self.known(name).is_none())
+            .collect();
+        let mut read = HashMap::with_capacity(unknown.len());
+        for together in unknown.chunks(OPENED_TOGETHER) {
+            std::thread::scope(|scope| {
+                let reading: Vec<_> = together
+                    .iter()
+                    .map(|name| {
+                        let any = AnyLayer::Disk((*name).clone());
+                        scope.spawn(move || {
+                            let found = self.shared.pools.find_all(&any, segments)?;
+                            let map = (!found.map.is_empty())
+                                .then(|| self.read_map(name, &found, AHEAD_BODY));
+                            Ok(Read { found, map })
+                        })
+                    })
+                    .collect();
+                for (name, reading) in together.iter().zip(reading) {
+                    if let Ok(found) = reading.join() {
+                        read.insert((*name).clone(), found);
+                    }
+                }
+            });
+        }
+        read
+    }
+
     fn frozen_layer(
         &self,
         name: &LayerName,
         segments: &[Segment],
+        read: Option<Result<Read, EngineError>>,
     ) -> Result<Arc<Layer>, EngineError> {
-        self.opening(name, || self.frozen_layer_once(name, segments))
+        self.opening(name, || self.frozen_layer_once(name, segments, read))
     }
 
     fn frozen_layer_once(
         &self,
         name: &LayerName,
         segments: &[Segment],
+        read: Option<Result<Read, EngineError>>,
     ) -> Result<Arc<Layer>, EngineError> {
         if let Some(layer) = self.known(name) {
             if layer.phase() == Phase::Live {
@@ -661,7 +725,13 @@ impl Engine {
             return Ok(layer);
         }
         let any = AnyLayer::Disk(name.clone());
-        let found = self.shared.pools.find_all(&any, segments)?;
+        let (found, map) = match read {
+            Some(read) => {
+                let Read { found, map } = read?;
+                (found, map)
+            }
+            None => (self.shared.pools.find_all(&any, segments)?, None),
+        };
         self.give_back_strays(name, &found);
         let end = found
             .log
@@ -669,7 +739,12 @@ impl Engine {
             .next_back()
             .map_or(0, |last| (u64::from(*last) + 1) * self.shared.segment);
         if !found.map.is_empty()
-            && let Some(layer) = self.whole_layer(name, &found, end)?
+            && let Some(layer) = self.whole_layer(
+                name,
+                &found,
+                end,
+                map.unwrap_or_else(|| self.read_map(name, &found, u64::MAX)),
+            )?
         {
             self.remember(&layer);
             self.tell_whole_unless_agreed(&layer, segments);
@@ -844,17 +919,44 @@ impl Engine {
         });
     }
 
+    /// The map of a frozen layer as the pool holds it in `found`: its head,
+    /// and, when the head is the layer's and its body is at most `body_at_most`
+    /// bytes, its body (a larger one is read when the layer is opened).
+    fn read_map(&self, name: &LayerName, found: &Found, body_at_most: u64) -> MapRead {
+        let layout = Stream {
+            segment: self.shared.segment,
+        };
+        let mut head = vec![0; BLOCK];
+        if let Err(error) = layout.read(&found.map, 0, &mut head) {
+            return MapRead {
+                head: Err(error),
+                body: None,
+            };
+        }
+        let body = match MapHeader::decode(&head) {
+            Ok(header)
+                if header.tag == tag(name.as_str())
+                    && header.stream_bytes() - BLOCK_U64 <= body_at_most =>
+            {
+                let mut body = vec![0; (header.stream_bytes() - BLOCK_U64) as usize];
+                Some(layout.read(&found.map, BLOCK_U64, &mut body).map(|()| body))
+            }
+            Ok(_) | Err(_) => None,
+        };
+        MapRead {
+            head: Ok(head),
+            body,
+        }
+    }
+
     fn whole_layer(
         &self,
         name: &LayerName,
         found: &Found,
         end: u64,
+        map: MapRead,
     ) -> Result<Option<Arc<Layer>>, EngineError> {
-        let layout = Stream {
-            segment: self.shared.segment,
-        };
-        let mut head = vec![0; BLOCK];
-        layout.read(&found.map, 0, &mut head)?;
+        let head = map.head?;
         let header = match MapHeader::decode(&head) {
             Ok(header) if header.tag == tag(name.as_str()) => header,
             Ok(_) | Err(_) => {
@@ -862,10 +964,17 @@ impl Engine {
                 return Ok(None);
             }
         };
-        let body_len = header.stream_bytes() - BLOCK_U64;
-        let mut body = vec![0; body_len as usize];
-        let readable = layout.read(&found.map, BLOCK_U64, &mut body);
-        let extents = match readable.map(|()| decode_extents(&header, &body)) {
+        let readable = match map.body {
+            Some(read) => read,
+            None => {
+                let layout = Stream {
+                    segment: self.shared.segment,
+                };
+                let mut body = vec![0; (header.stream_bytes() - BLOCK_U64) as usize];
+                layout.read(&found.map, BLOCK_U64, &mut body).map(|()| body)
+            }
+        };
+        let extents = match readable.map(|body| decode_extents(&header, &body)) {
             Ok(Ok(extents)) => extents,
             Ok(Err(error)) => {
                 tracing::info!(layer = %name, %error, "a frozen layer's map is not whole in the pool");
