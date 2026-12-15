@@ -15,7 +15,7 @@
 // compares them with what the package's own declarations offer. Nothing is printed of a secret: only names, ids
 // and the checks' words.
 import { readFileSync, writeFileSync } from "node:fs";
-import { GiB, VirtaxError, connect, type Client, type Machine, type OciMachine } from "@virtax/sdk";
+import { GiB, VirtaxError, connect, type Client, type LicenseSeen, type Machine, type OciMachine } from "@virtax/sdk";
 
 type Check = { name: string; ok: boolean; detail: string; seconds: number };
 
@@ -191,16 +191,20 @@ await section("the cluster", async () => {
   else await refused("hostService.get", () => c.hostService.get("nightly-no-such-service"));
 });
 
-// The license and the usage reports, as a cluster answers them while it has no id (until clusters are given one):
-// no id and no license; a text that is not a license is not taken (not-a-license); a license boxd signed is refused
-// rules-not-agreed, as control proposes no license yet; there is none to remove; and no report is sent, for want of
-// an id, with no next report. ONCE CLUSTERS HAVE AN ID this changes, and these checks with it: license.get and
-// every answer then has the cluster's id; license.install of the license installs it and answers it valid (or
-// expiring-soon, by its dates), so license.remove must follow at once and answer none, and before install a
-// license staging was given must be kept and put back; usageReports.get then says sent true, not-turned-off, with
-// the next report of this cluster's id and format 1.
+// The license and the usage reports. Which checks are right is told by what license.get answers first:
+// - No cluster id (a cluster at rules 5, before clusters are given one): no license; a text that is not a license
+//   is not taken (not-a-license); a license boxd signed is refused rules-not-agreed, as control proposes no license
+//   yet; there is none to remove; and no report is sent, for want of an id, with no next report.
+// - A cluster id (rules 6): the license NIGHTLY_LICENSE_FILE holds is installed and answered with the cluster's id.
+//   It is removed and, when the cluster had it before, installed again, only when that can be undone: when the
+//   cluster held no license, or held that very license (the same license id). The cluster is left as it was found,
+//   in a finally, whatever fails between. A cluster that held another license (or one its build does not take) is
+//   not removed and the check says so. usageReports.get names the next report, of the cluster's id; whether the
+//   last report reached boxd is not asked, as a lost report is a right state.
 await section("the license and the usage reports", async () => {
-  await step("license.get", () => c.license.get(), (seen) => (seen.state === "none" && seen.cluster === undefined ? undefined : `not none and no id: ${JSON.stringify(seen)}`));
+  const before = await step("license.get", () => c.license.get(), (seen) =>
+    seen.cluster !== undefined || seen.state === "none" ? undefined : `not none and no id: ${JSON.stringify(seen)}`,
+  );
   const asked = Date.now();
   const notTaken = await within("license.install (not a license)", 60, () => c.license.install({ text: "this is not a license" })).then(
     (answer) => ({ answer }),
@@ -220,13 +224,88 @@ await section("the license and the usage reports", async () => {
   } catch {
     text = undefined;
   }
-  if (text) await refused("license.install (a license)", () => c.license.install({ text: text! }), ["rules-not-agreed"]);
-  else check("license.install (a license)", false, file ? `the license's file cannot be read: ${file}` : "no license to install: NIGHTLY_LICENSE_FILE is not set");
-  await refused("license.remove", () => c.license.remove(), ["no-license"]);
-  await step("usageReports.get", () => c.usageReports.get(), (r) =>
-    r.sent === false && r.because === "no-cluster-id" && r.next === undefined ? undefined : `not unsent for want of an id: ${JSON.stringify({ sent: r.sent, because: r.because, last: r.last, next: r.next !== undefined })}`,
-  );
+  const noText = file ? `the license's file cannot be read: ${file}` : "no license to install: NIGHTLY_LICENSE_FILE is not set";
+  if (before === undefined) {
+    check("license.install (a license)", false, "license.get did not answer, so the cluster's license is not touched");
+    check("license.remove", false, "license.get did not answer, so the cluster's license is not touched");
+    await step("usageReports.get", () => c.usageReports.get());
+  } else if (before.cluster === undefined) {
+    if (text) await refused("license.install (a license)", () => c.license.install({ text: text! }), ["rules-not-agreed"]);
+    else check("license.install (a license)", false, noText);
+    await refused("license.remove", () => c.license.remove(), ["no-license"]);
+    await step("usageReports.get", () => c.usageReports.get(), (r) =>
+      r.sent === false && r.because === "no-cluster-id" && r.next === undefined ? undefined : `not unsent for want of an id: ${JSON.stringify({ sent: r.sent, because: r.because, last: r.last, next: r.next !== undefined })}`,
+    );
+  } else {
+    await withId(before.cluster, before, text, noText);
+    const id = before.cluster;
+    await step("usageReports.get", () => c.usageReports.get(), (r) => {
+      const sent = r.because === "not-turned-off" || r.because === "no-opt-out";
+      return r.because !== "no-cluster-id" && r.sent === sent && r.next !== undefined && r.next.cluster === id && r.next.format === 1
+        ? undefined
+        : `not a report of cluster ${id}: ${JSON.stringify({ sent: r.sent, because: r.because, next: r.next && { cluster: r.next.cluster, format: r.next.format } })}`;
+    });
+  }
 });
+
+/** The license's checks of a cluster that has an id, BEFORE being what license.get answered first. */
+async function withId(id: string, before: LicenseSeen, text: string | undefined, noText: string) {
+  const heldBefore = "license" in before ? before.license.id : undefined;
+  const seenAs = (seen: LicenseSeen) => JSON.stringify({ cluster: seen.cluster, state: seen.state, license: "license" in seen ? seen.license.id : undefined });
+  let fileId: string | undefined;
+  // What the cluster is to be left with: none, or the file's license by its id; undefined while that is not known
+  // to be undoable, and then nothing more is changed.
+  let wanted: { none: true } | { license: string } | undefined = before.state === "none" ? { none: true } : undefined;
+  try {
+    if (text) {
+      const taken = await step("license.install (a license)", () => c.license.install({ text: text! }), (seen) =>
+        "license" in seen && seen.cluster === id ? undefined : `not taken, with the cluster's id ${id}: ${seenAs(seen)}`,
+      );
+      if (taken && "license" in taken) fileId = taken.license.id;
+    } else check("license.install (a license)", false, noText);
+    if (wanted === undefined && fileId !== undefined && heldBefore === fileId) wanted = { license: fileId };
+    if (wanted === undefined) {
+      check(
+        "license.remove",
+        false,
+        before.state === "rejected"
+          ? "the cluster held a license its build does not take; not removed"
+          : fileId === undefined
+            ? `the cluster held license ${heldBefore}, and the file's was not taken; not removed`
+            : "the cluster held another license; not removed",
+      );
+      return;
+    }
+    if (fileId === undefined) await refused("license.remove", () => c.license.remove(), ["no-license"]);
+    else {
+      await step("license.remove", () => c.license.remove(), (seen) => (seen.state === "none" && seen.cluster === id ? undefined : `not none: ${seenAs(seen)}`));
+      await step("license.get (removed)", () => c.license.get(), (seen) => (seen.state === "none" && seen.cluster === id ? undefined : `not none: ${seenAs(seen)}`));
+    }
+    if ("license" in wanted) {
+      const back = wanted.license;
+      await step("license.install (put back)", () => c.license.install({ text: text! }), (seen) => ("license" in seen && seen.license.id === back ? undefined : `not back: ${seenAs(seen)}`));
+      await step("license.get (put back)", () => c.license.get(), (seen) => ("license" in seen && seen.license.id === back && seen.cluster === id ? undefined : `not back: ${seenAs(seen)}`));
+    }
+  } finally {
+    if (wanted !== undefined) await leaveAsFound(wanted, text);
+  }
+}
+
+/** Puts the cluster's license back to WANTED when a check between left it otherwise, and says how it was left. */
+async function leaveAsFound(wanted: { none: true } | { license: string }, text: string | undefined) {
+  const start = Date.now();
+  try {
+    let now = await within("license.get (as found)", 60, () => c.license.get());
+    if ("none" in wanted && now.state !== "none") now = await within("license.remove (as found)", 60, () => c.license.remove());
+    if ("license" in wanted && !("license" in now && now.license.id === wanted.license) && text) {
+      now = await within("license.install (as found)", 60, () => c.license.install({ text }));
+    }
+    const right = "none" in wanted ? now.state === "none" : "license" in now && now.license.id === wanted.license;
+    check("the license is left as it was found", right, `${"none" in wanted ? "none" : `license ${wanted.license}`} wanted, ${now.state} left`, start);
+  } catch (error) {
+    check("the license is left as it was found", false, describe(error), start);
+  }
+}
 
 let me: Awaited<ReturnType<Client["access"]["me"]>> | undefined;
 await section("access", async () => {
