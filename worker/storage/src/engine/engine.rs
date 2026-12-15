@@ -350,7 +350,14 @@ impl Engine {
         // that a write after a quiet while does not wait for a look.
         let room = free.saturating_sub(kept + band);
         let idle_share = u64::from(room > writing + idle);
-        let writer_share = room.saturating_sub(idle * idle_share) / writing.max(1);
+        // With any room above the band each writer may begin at least one:
+        // what that takes past the room is at most a segment a writer, which
+        // the band keeps for each. With none, the pool is short, and a
+        // waiting write's room is asked for as it frees.
+        let writer_share = match room.saturating_sub(idle * idle_share) {
+            0 => 0,
+            left => (left / writing.max(1)).max(1),
+        };
         for (layer, writes_now) in &writes {
             let share = match writes_now {
                 true => writer_share,

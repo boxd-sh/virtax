@@ -1216,8 +1216,8 @@ impl Layer {
 
     /// The last segment the guest's `writes` may not go into yet, if any.
     /// While the pool is short: any the layer holds no place for. Else,
-    /// when they would begin more segments with no place than the layer may
-    /// begin before the worker's room is looked at again. With room, none:
+    /// when they would begin a segment with no place and the layer has spent
+    /// what it may begin before the worker's room is looked at again. With room, none:
     /// the guest's writes never wait for the pool.
     fn guest_waits_through(&self, log: &Log, writes: &[Write<'_>]) -> Option<u32> {
         let short = self.is_short();
@@ -1228,7 +1228,10 @@ impl Layer {
         let (unheld, begun) = self.reach(log, writes);
         match short {
             true => unheld,
-            false => unheld.filter(|_| begun > budget),
+            // A budget not yet spent lets a write begin what it begins: a
+            // write that begins more than is left would else wait at every
+            // look for a share it never gets.
+            false => unheld.filter(|_| begun > 0 && budget == 0),
         }
     }
 
