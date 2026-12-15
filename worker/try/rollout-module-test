@@ -307,34 +307,83 @@ setup notree; look "$nothing" "$node/bin"; sed -i "s/^kernel=.*/tree=$(uname -r)
 ( worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
 result "a worker on the tree kernel is refused, in words, by a build without its module" '[ $status = 1 ] && grep -q "runs the tree kernel .*, and .* was built without its module (rollout build --tree-module" "$root/out" && ! grep -qE "^(dpkg|rmmod|insmod|systemctl stop)" "$CALLS"'
 
-# rollout return: the calls in order, with stand-ins for what reaches hosts and control. KERNEL_0 and KERNEL_1 are the
-# workers' kernels; KEPT=no has no command lines kept for the build.
+# rollout return: the calls in order, with stand-ins for what reaches control and for on; the worker's own check
+# (worker_returnable) runs as on a host, reading its units' LoadState (UNITS: loaded or not-found) and the kept
+# /var/tmp/virtax-SHA/before-worker-1. Control's record of the worker (MEMBERSHIP, drained when unset) is a file the
+# undrain changes to serving. KERNEL_0 and KERNEL_1 are the workers' kernels. DRY=1 runs it as --dry-run.
+cat > "$stubs/systemctl" <<'STUB'
+#!/bin/bash
+case "$*" in *LoadState*) echo "${UNITS:-not-found}" ;; esac
+STUB
+chmod +x "$stubs/systemctl"
+return_down() {
+    local keep=$new/before-worker-1
+    mkdir -p "$keep"
+    echo "/node/bin/virtax-worker --config /node/node.toml" > "$keep/argv-worker"
+    echo "/node/bin/virtax-worker --config /node/storage.toml" > "$keep/argv-storage"
+    [ "${1:-}" = unmarked ] || printf 'sha=%s\nat=2026-12-15T10:00:00Z\nboot=before-restart\n' "$sha" > "$keep/down-drained"
+}
 return_case() {
     (
-        eval "$(sed -n '/^return_worker() {/,/^}/p' "$tool")"
-        CALLS=$root/calls node_dir=/node dry_run=1
+        eval "$(sed -n '/^return_worker() {/,/^}/p;/^worker_returnable() {/,/^}/p' "$tool")"
+        echo "${MEMBERSHIP:-drained}" > "$root/membership"
+        node_dir=/node dry_run=${DRY:-}
+        export VIRTAX_BOOT_ID_FILE=$root/boot && echo after-restart > "$VIRTAX_BOOT_ID_FILE"
         full_sha() { echo "$1"; }
         ssh() {
             case "$*" in
             *"uname -r"*) [ "$1" = worker-0 ] && echo "${KERNEL_0:-7.0.0-38-generic}" || echo "${KERNEL_1:-7.0.0-38-generic}" ;;
-            *argv-worker*) [ "${KEPT:-}" != no ] ;;
+            *"sudo bash -s"*) bash -s ;;
             *) : ;;
+            esac
+        }
+        vx_on_control() {
+            case "$*" in
+            *"node undrain"*) echo "vx node undrain ${*: -1}" >> "$CALLS"; echo serving > "$root/membership" ;;
+            *"--json node list"*) printf '{"members": [{"name": "worker-1", "membership": "%s"}]}\n' "$(cat "$root/membership")" ;;
             esac
         }
         say() { echo "say $*" >> "$CALLS"; }
         fail() { echo "fail $*" >> "$CALLS"; exit 1; }
         on() { echo "on $1 ${2%% *}" >> "$CALLS"; }
         own_args() { :; }
-        for f in find_control_vx lock_staging reported first_check end_check verify after_failure; do eval "$f() { echo \"$f \$*\" >> \"\$CALLS\"; }"; done
-        return_worker S worker-1
+        sleep() { :; }
+        for f in find_control_vx lock_staging reported first_check end_check verify after_failure abi_check put_away_check; do eval "$f() { echo \"$f \$*\" >> \"\$CALLS\"; }"; done
+        return_worker "$sha" worker-1
     )
 }
-setup ret; return_case > "$root/out" 2>&1; status=$?
-result "return runs the module build, the preflight, the swap and start, then the report, undrain, checks, in that order" '[ $status = 0 ] && [ "$(grep -oE "^(on worker-1 [a-z_]+|reported|first_check S worker-1 [a-z]+|end_check)" "$CALLS" | tr "\n" ";")" = "on worker-1 worker_module_build;on worker-1 worker_preflight;on worker-1 worker_swap;reported;first_check S worker-1 moves;end_check;" ]'
-setup retkernels; export KERNEL_0=6.17.0-old+; return_case > "$root/out" 2>&1; unset KERNEL_0
-result "return on a worker whose kernel differs from the other's says a move passes only once both moved, and checks with no move" 'grep -q "passes only once both run the same kernel" "$CALLS" && grep -q "^first_check S worker-1 still" "$CALLS"'
-setup retnokept; export KEPT=no; return_case > "$root/out" 2>&1; status=$?; unset KEPT
-result "return refuses a worker with no command lines kept, and says how to keep them" '[ $status = 1 ] && grep -q "has no command lines kept" "$CALLS" && ! grep -q "^on " "$CALLS"'
+order='grep -oE "^(on worker-1 [a-z_]+|abi_check|put_away_check|reported|vx node undrain|first_check [^ ]+ worker-1 [a-z]+|end_check|verify)" "$CALLS" | sed "s/^first_check [^ ]* /first_check /" | tr "\n" ";"'
+setup ret; return_down; return_case > "$root/out" 2>&1; status=$?
+result "return checks the worker and control, then builds, swaps, checks the ABI and put_away, starts, undrains for real and waits for serving, then checks and verifies" '[ $status = 0 ] && [ "$(eval "$order")" = "on worker-1 worker_module_build;on worker-1 worker_preflight;on worker-1 worker_swap;abi_check;put_away_check;on worker-1 worker_up;reported;vx node undrain;first_check worker-1 moves;end_check;verify;" ] && [ "$(cat "$root/membership")" = serving ]'
+result "return says how it tells the worker was taken down for this build and its host restarted" 'grep -q "was taken down drained for .* and its host restarted since (boot before-r then, after-re now)" "$root/out"'
+setup retdry; return_down; DRY=1 return_case > "$root/out" 2>&1; status=$?
+result "return with --dry-run prints the undrain and leaves control's record as it was" '[ $status = 0 ] && ! grep -q "^vx node undrain" "$CALLS" && [ "$(cat "$root/membership")" = drained ]'
+setup retkernels; return_down; export KERNEL_0=6.17.0-old+; DRY=1 return_case > "$root/out" 2>&1; unset KERNEL_0
+result "return on a worker whose kernel differs from the other's says a move passes only once both moved, and checks with no move" 'grep -q "passes only once both run the same kernel" "$CALLS" && grep -qE "^first_check [^ ]+ worker-1 still" "$CALLS"'
+setup retrunning; return_down; export UNITS=loaded; return_case > "$root/out" 2>&1; status=$?; unset UNITS
+result "return on a worker that runs (its units loaded) is refused: nothing stopped, swapped, installed or undrained" '[ $status = 1 ] && grep -q "virtax-storage-worker-1 is loaded" "$root/out" && ! grep -qE "^(on |vx node undrain|systemctl stop|install)" "$CALLS" && [ "$(cat "$root/membership")" = drained ]'
+setup retserving; return_down; export MEMBERSHIP=serving; return_case > "$root/out" 2>&1; status=$?; unset MEMBERSHIP
+result "return on a down worker that control does not record as drained is refused, nothing changed" '[ $status = 1 ] && grep -q "control records worker-1 as serving, not drained" "$CALLS" && ! grep -qE "^(on |vx node undrain)" "$CALLS"'
+setup retunmarked; return_down unmarked; return_case > "$root/out" 2>&1; status=$?
+result "return on a worker this tool did not take down drained (no mark) is refused, nothing changed" '[ $status = 1 ] && grep -q "nothing says this tool took it down drained" "$root/out" && ! grep -qE "^(on |vx node undrain)" "$CALLS"'
+setup retnokept; return_case > "$root/out" 2>&1; status=$?
+result "return refuses a worker with no command lines kept, and says how to keep them" '[ $status = 1 ] && grep -q "no command lines are kept" "$root/out" && ! grep -q "^on " "$CALLS"'
+
+# worker_down for a drained worker marks it, with the build and the host's boot.
+setup downmark; look "$nothing" "$node/bin"; export VIRTAX_BOOT_ID_FILE=$root/boot; echo boot-one > "$VIRTAX_BOOT_ID_FILE"
+( eval "$(sed -n '/^worker_down() {/,/^}/p' "$tool")"; pids_named() { :; }; worker_down worker-9 "$node" "$sha" drained ) > "$root/out" 2>&1; status=$?; unset VIRTAX_BOOT_ID_FILE
+result "worker_down of a drained worker leaves the mark rollout return reads: the build and the boot" '[ $status = 0 ] && grep -qx "sha=$sha" "$new/before-worker-9/down-drained" && grep -qx "boot=boot-one" "$new/before-worker-9/down-drained"'
+
+# A roll one by one rolls with the module: a worker on the tree kernel and a build without its module is refused
+# by the build before the drain.
+setup notreeearly; look "$nothing" "$node/bin"; sed -i "s/^kernel=.*/tree=$(uname -r)/" "$new/manifest"; rm -f "$new/virtax_host.ko"
+( worker_module_build worker-9 "$node" "$sha" ) > "$root/out" 2>&1; status=$?
+result "the build before the drain refuses a worker on the tree kernel when the build has no module for it" '[ $status = 1 ] && grep -q "was built without its module (rollout build --tree-module" "$root/out" && grep -q "it is not drained" "$root/out" && ! grep -qE "^(dpkg|systemctl)" "$CALLS"'
+
+# An old bin/virtax_host.ko.new goes where the staged module is written.
+package_case oldnew; echo old-staged > "$node/bin/virtax_host.ko.new"
+( worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a module an earlier rollout staged as virtax_host.ko.new is removed, and said" '[ $status = 0 ] && [ ! -e "$node/bin/virtax_host.ko.new" ] && grep -q "removed bin/virtax_host.ko.new" "$root/out" && [ ! -e "$node/bin/staged/virtax_host.ko.part" ]'
 
 # package_needs, on a host laid out under VIRTAX_HOST_ROOT: kernel KERNEL, its configuration in its headers or in
 # /boot (CONFIG_GCC_VERSION 990000 is a gcc 99 no machine has).
