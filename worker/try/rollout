@@ -2234,14 +2234,6 @@ unit_started() {
         --setenv=VIRTAX_LOG=info -- $argv
 }
 
-# Starts the storage server, then the worker, with the arguments of the
-# units kept by worker_down, the worker's --library turned to the build's
-# when ARGV is "new" and as they were when it is "before". The worker's unit
-# has a stop timeout of 60 s, so that a stop waits for a move's last step
-# (capped at 40 s); the storage server's stays 120 s. The worker must listen
-# within 60 s: a worker that cannot load its packet programs, or fails to
-# start for any other reason, exits with an error line and is restarted by
-# systemd again and again, and that is what this reports.
 # On a worker: the marks of drained downs (down-drained) of HOST that any build's keep holds, but SHA's, taken away
 # (with SHA's too when ALL is given): a down or an up onto one build leaves no older build's mark behind, which a
 # later rollout return of that build could go by.
@@ -2254,6 +2246,14 @@ marks_cleared() {
     done
 }
 
+# Starts the storage server, then the worker, with the arguments of the
+# units kept by worker_down, the worker's --library turned to the build's
+# when ARGV is "new" and as they were when it is "before". The worker's unit
+# has a stop timeout of 60 s, so that a stop waits for a move's last step
+# (capped at 40 s); the storage server's stays 120 s. The worker must listen
+# within 60 s: a worker that cannot load its packet programs, or fails to
+# start for any other reason, exits with an error line and is restarted by
+# systemd again and again, and that is what this reports.
 worker_up() {
     local host=$1 node_dir=$2 sha=$3 which=${4:-new}
     set -euo pipefail
