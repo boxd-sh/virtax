@@ -314,7 +314,9 @@ pub async fn run(
         .as_deref()
         .context("operator API key was not initialized")?;
 
-    let session = ControlSession::connect_leader(&spec.control, api_key).await?;
+    let session = ControlSession::connect_leader(&spec.control, api_key)
+        .await?
+        .applying(manifest.applies);
     println!(
         "virtax-install: connected to control plane leader {}",
         session.leader_name()

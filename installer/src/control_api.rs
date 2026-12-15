@@ -193,6 +193,10 @@ pub struct ControlSession {
     leader_name: String,
     tunnel: Tunnel,
     api_key: String,
+    /// The rules the release's build applies, as its manifest says them:
+    /// what a node joins as applying, so that the cluster need not wait to
+    /// hear it from the node.
+    applies: Option<crate::failure::Applies>,
 }
 
 impl ControlSession {
@@ -208,6 +212,7 @@ impl ControlSession {
                 leader_name,
                 tunnel,
                 api_key: api_key.to_owned(),
+                applies: None,
             });
         }
 
@@ -223,7 +228,14 @@ impl ControlSession {
             leader_name,
             tunnel: leader_tunnel,
             api_key: api_key.to_owned(),
+            applies: None,
         })
+    }
+
+    /// This session, joining nodes as applying `applies`, the release's.
+    pub fn applying(mut self, applies: Option<crate::failure::Applies>) -> Self {
+        self.applies = applies;
+        self
     }
 
     pub fn leader_name(&self) -> &str {
@@ -273,6 +285,10 @@ impl ControlSession {
 
         let port = self.tunnel.local_port();
         let api_key = self.api_key.as_str();
+        let applies = self.applies.map(|applies| virtax_cluster::proto::Applies {
+            from: applies.from,
+            to: applies.to,
+        });
         joined_once_rules_said(name, kind, APPLIES_SAID, || {
             let learner = learner.clone();
             async move {
@@ -280,7 +296,7 @@ impl ControlSession {
                 let request = authorized_request(
                     JoinRequest {
                         node: Some(learner),
-                        applies: None,
+                        applies,
                     },
                     api_key,
                 )?;
