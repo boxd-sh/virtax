@@ -24,11 +24,13 @@ fi
 
 export CARGO_BUILD_WARNINGS=deny
 
-# The check builds for itself alone, never for a release or a rollout (which
-# build in release). It must fit a machine of 100 GB: with incremental
-# compilation and full debug information its build directory grows past 70 GB.
-# Line tables only still tell where a test failed, in its backtrace as in its
-# panic; CHOSEN
+# These settings are for the check's own builds; a release or a rollout never
+# runs it. It must fit a machine of 100 GB: with incremental compilation and
+# full debug information its build directory grows past 70 GB. Without
+# incremental compilation it peaked at 32 GB with line tables, 14 GB with no
+# debug information, in 40 minutes either way on 8 processors. Line tables are
+# kept: a panic names its line without them, but a backtrace's frames only
+# with them.
 export CARGO_INCREMENTAL=0
 export CARGO_PROFILE_DEV_DEBUG=line-tables-only
 
