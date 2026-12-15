@@ -499,12 +499,11 @@ fn gradually_short(paced: bool, cleaned: bool) -> u64 {
     let mut longest = 0;
     loop {
         let all: Vec<_> = names.iter().map(|name| stats(&source, name)).collect();
-        longest = longest.max(
-            all.iter()
-                .map(|now| now.end.saturating_sub(now.pushed) / SEGMENT)
-                .max()
-                .unwrap_or(0),
-        );
+        // What lacks a place, which is what C bounds; a push may lag behind
+        // places it holds on a loaded machine.
+        if free(&place) <= KEPT {
+            longest = longest.max(all.iter().map(|now| now.unplaced).max().unwrap_or(0));
+        }
         let still = all
             .iter()
             .all(|now| now.owed == 0 && now.unreached == 0 && now.pinned.is_empty());
@@ -536,25 +535,37 @@ fn gradually_short(paced: bool, cleaned: bool) -> u64 {
 #[test]
 fn a_pool_short_by_degrees_paced_with_the_cleaner() {
     let longest = gradually_short(true, true);
-    assert!(longest <= 3, "a tail of {longest} segments at the reserve");
+    assert!(
+        longest <= 2,
+        "a tail of {longest} segments with no place at the reserve"
+    );
 }
 
 #[test]
 fn a_pool_short_by_degrees_unpaced_with_the_cleaner() {
     let longest = gradually_short(false, true);
-    assert!(longest <= 3, "a tail of {longest} segments at the reserve");
+    assert!(
+        longest <= 2,
+        "a tail of {longest} segments with no place at the reserve"
+    );
 }
 
 #[test]
 fn a_pool_short_by_degrees_paced_the_guest_alone() {
     let longest = gradually_short(true, false);
-    assert!(longest <= 3, "a tail of {longest} segments at the reserve");
+    assert!(
+        longest <= 2,
+        "a tail of {longest} segments with no place at the reserve"
+    );
 }
 
 #[test]
 fn a_pool_short_by_degrees_unpaced_the_guest_alone() {
     let longest = gradually_short(false, false);
-    assert!(longest <= 3, "a tail of {longest} segments at the reserve");
+    assert!(
+        longest <= 2,
+        "a tail of {longest} segments with no place at the reserve"
+    );
 }
 
 /// A pool that turns short in one step under a layer that only grows, its

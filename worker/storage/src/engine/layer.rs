@@ -346,6 +346,9 @@ pub struct LogStats {
     pub pool_short: bool,
     /// Whether the push waits for a segment the pool has none of.
     pub starved: bool,
+    /// Segments the log has written into, past what is pushed, that hold
+    /// no place in the pool yet: what a loan would be for.
+    pub unplaced: u64,
     /// When a guest's write began to wait (ms since the epoch), or 0.
     pub waiting_since: u64,
     /// What the push last needed and the layer would have given back, when
@@ -833,6 +836,7 @@ impl Layer {
                 .filter(|placed| *placed < before && !live.contains_key(placed))
                 .count() as u64
         };
+        let unplaced = self.unplaced_tail();
         LogStats {
             end,
             pushed,
@@ -858,6 +862,7 @@ impl Layer {
             room_wanted: self.room_wanted.load(std::sync::atomic::Ordering::Acquire),
             pool_short: self.pool_short.load(std::sync::atomic::Ordering::Acquire),
             starved: self.starved.load(std::sync::atomic::Ordering::Acquire),
+            unplaced,
             waiting_since: self
                 .waiting_since
                 .load(std::sync::atomic::Ordering::Relaxed),
