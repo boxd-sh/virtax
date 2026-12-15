@@ -373,3 +373,30 @@ fn no_key_a_change_of_the_generated_log_puts_is_longer_than_twice_the_change_and
     }
     assert!(longest <= 64, "a key {longest} bytes past twice its change");
 }
+
+#[tokio::test]
+async fn a_node_whose_keeps_fail_gives_its_current_snapshot_from_memory() {
+    let (changes, raised) = changes();
+    let all = entries(&changes);
+    let directory = tempfile::tempdir().expect("a directory");
+    let (_log, mut machine) = opened(directory.path(), &changes).await;
+    applying(&mut machine, &all[..raised]).await;
+    machine.keep().expect("the raise is kept");
+    machine.keeping.as_ref().expect("kept by rows").fail(true);
+    applying(&mut machine, &all[raised..]).await;
+    unkept(&machine).await;
+    let snapshot = machine
+        .get_current_snapshot()
+        .await
+        .expect("a leader that cannot keep still gives its snapshot")
+        .expect("a snapshot");
+    assert_eq!(
+        snapshot.meta.last_log_id.map(|id| id.index),
+        Some(changes.len() as u64),
+        "standing where the state as applied stands"
+    );
+    assert!(
+        machine.shared().unkept().is_some(),
+        "and it still says it cannot keep"
+    );
+}

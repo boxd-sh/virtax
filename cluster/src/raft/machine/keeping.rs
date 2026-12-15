@@ -246,6 +246,7 @@ impl Keeping {
                 .thread
                 .as_ref()
                 .is_some_and(|thread| !thread.is_finished())
+            && self.shared.kept().ended.is_none()
     }
 
     /// Why the keeper's thread ended, in words, once it has: what it said
@@ -442,7 +443,6 @@ fn keep(
         match kept_once(&mut keeper, &hand, shared) {
             Once::Panicked(why) => {
                 tracing::error!(at = ?hand.at.applied, "the store panicked in a keep: this keeper ends, and the node keeps its state whole into the store opened anew: {why}");
-                shared.kept().failed = Some(why.clone());
                 ending.why = Some(format!("the store panicked in a keep: {why}"));
                 ending.trouble = true;
                 return;

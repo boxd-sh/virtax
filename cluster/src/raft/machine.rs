@@ -1291,7 +1291,9 @@ impl RaftStateMachine<Types> for Machine {
             && (self.since_kept >= self.keep_after_entries
                 || self.kept_when.elapsed() >= KEEP_AFTER)
         {
-            self.keep()?;
+            if let Err(error) = self.keep() {
+                tracing::warn!(%error, "the state could not be kept: the node goes on applying, and its log is kept from its last keep");
+            }
         }
         Ok(())
     }
@@ -1351,7 +1353,11 @@ impl RaftStateMachine<Types> for Machine {
                     self.start_keeping()?;
                 }
             }
-            false => self.keep()?,
+            false => {
+                if let Err(error) = self.keep() {
+                    tracing::warn!(%error, at = ?meta.last_log_id, "the snapshot installed could not be kept: the node goes on, and keeps it again");
+                }
+            }
         }
         self.shared.installed.fetch_add(1, Ordering::AcqRel);
         self.publish();
@@ -1362,8 +1368,10 @@ impl RaftStateMachine<Types> for Machine {
         &mut self,
     ) -> Result<Option<SnapshotOf<Types, Snapshot>>, io::Error> {
         self.ready();
-        if self.unkept() {
-            self.keep()?;
+        if self.unkept()
+            && let Err(error) = self.keep()
+        {
+            tracing::warn!(%error, "the state could not be kept before a snapshot of it: the snapshot is sent from memory");
         }
         Ok(self.kept.applied.is_some().then(|| self.snapshot()))
     }
