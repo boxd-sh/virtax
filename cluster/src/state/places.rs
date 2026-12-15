@@ -27,19 +27,14 @@ impl Field for PoolPlaces {
     type Row = proto::Segment;
 }
 
-/// Every place listed counts on its pool volume, and a place held or
-/// sealed by its use and by the chunk of the grid it lies in, each listing
-/// once.
+/// A place held or sealed counts on its pool volume, by its use and by the
+/// chunk of the grid it lies in, each listing once. A free place counts
+/// nowhere: the agreed state's runs hold none, so a state read back has
+/// none to count, and a live state counts as it does.
 impl Feeds for PoolPlaces {
     fn feed(derived: &mut super::Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
         let same_place =
             matches!((before, after), (Some(before), Some(after)) if before.on == after.on);
-        if !same_place {
-            let volume = |place: &proto::Segment| place.on.clone();
-            derived
-                .pool_volumes
-                .moved(before.map(volume), after.map(volume));
-        }
         let taken = |place: &proto::Segment| match place.r#use {
             Some(Use::Held(_)) => Some(PlaceTaken::Held),
             Some(Use::Sealed(_)) => Some(PlaceTaken::Sealed),
@@ -55,6 +50,10 @@ impl Feeds for PoolPlaces {
             place.and_then(|place| taken(place).map(|taken| (place.on.clone(), place.at, taken)))
         };
         let (gone, made) = (used(before), used(after));
+        derived.pool_volumes.moved(
+            gone.as_ref().map(|(on, _, _)| on.clone()),
+            made.as_ref().map(|(on, _, _)| on.clone()),
+        );
         derived.pool_uses.moved(
             gone.clone().map(|(on, _, taken)| (on, taken)),
             made.clone().map(|(on, _, taken)| (on, taken)),

@@ -753,16 +753,23 @@ fn take_records(state: &mut State, gone: impl Fn(&proto::DnsRecord) -> bool) {
     }
 }
 
-/// Whether the records of `zone` that `ours` picks are already `records`,
-/// last: putting `records` last in their place would change nothing.
-fn records_last(
+/// Whether putting `records` in place of those of `zone` that `ours` picks
+/// would leave the zone as it is: its records as [`change_zone`] would
+/// write them, in the order of their keys, are already its records.
+fn records_stand(
     zone: &proto::Zone,
     ours: impl Fn(&proto::DnsRecord) -> bool,
     records: &[proto::DnsRecord],
 ) -> bool {
-    records.iter().all(&ours)
-        && zone.records.ends_with(records)
-        && zone.records.iter().filter(|record| ours(record)).count() == records.len()
+    let mut after: Vec<proto::DnsRecord> = zone
+        .records
+        .iter()
+        .filter(|record| !ours(record))
+        .chain(records)
+        .cloned()
+        .collect();
+    in_key_order(&mut after);
+    after == zone.records
 }
 
 /// Changes the zone of `id` where it stands; `None` when there is none.
@@ -944,7 +951,7 @@ pub(super) fn refresh_name_servers(
             continue;
         }
         let records = address_records(name, &addresses);
-        if records_last(zone, |record| listener_record(record, name), &records) {
+        if records_stand(zone, |record| listener_record(record, name), &records) {
             continue;
         }
         let id = zone.id.clone();
@@ -1036,6 +1043,10 @@ fn own_names_at(state: &mut State, before: &[proto::OwnName], addresses: &[IpAdd
     }
     let changed: Vec<(String, Vec<proto::DnsRecord>)> = worked
         .into_iter()
+        .map(|(id, (mut records, held))| {
+            in_key_order(&mut records);
+            (id, (records, held))
+        })
         .filter(|(_, (records, held))| records != *held)
         .map(|(id, (records, _))| (id, records))
         .collect();

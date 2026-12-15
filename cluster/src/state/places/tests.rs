@@ -785,17 +785,10 @@ fn read_as_a_reader(derived: &crate::state::Derived) -> impl PartialEq + std::fm
 }
 
 /// The proof that what the places feed is built again
-/// (`fed_is_built_again::<PoolPlaces>`), as a reader sees it: after every
-/// write, the state read back from its bytes gives every reader of the
-/// figures what the live state gives, and the live state's figures are what
-/// its rows make.
-///
-/// The raw figures are not the same today, and the second assertion says so:
-/// a live state counts every listing of a pool volume, a free one too, while
-/// the same state read back from its runs lists no free place, so its
-/// `pool_volumes` counts only the places somebody has. No answer differs,
-/// since every read filters by `pool_taken_on`; the day the two are made
-/// equal, that assertion fails and is to go.
+/// (`fed_is_built_again::<PoolPlaces>`): after every write, the state read
+/// back from its bytes has the very figures the live state has, as a reader
+/// sees them and raw, and they are what the places somebody has make: a
+/// free place, which the runs do not hold, counts nowhere.
 #[test]
 fn what_a_reader_of_the_places_figures_sees_is_built_again_after_every_write() {
     reader_fed_is_built_again::<PoolPlaces>();
@@ -821,7 +814,6 @@ fn reader_fed_is_built_again<K: crate::state::Registered>() {
     });
     let mut dice = Roll(0x2545_f491_4f6c_dd1d);
     let mut made_something = false;
-    let mut raw_differed = false;
     for step in 0..2_000 {
         let on = format!("storage-{}", dice.roll(2));
         let at = dice.roll(30) * GRID + if dice.roll(9) == 0 { 4096 } else { 0 };
@@ -843,10 +835,8 @@ fn reader_fed_is_built_again<K: crate::state::Registered>() {
             read_as_a_reader(state.derived()),
             "step {step}: a reader sees what the writes fed"
         );
-        let mut listed = crate::state::Derived::default();
         let mut somebody_has = crate::state::Derived::default();
         for place in state.segments().iter() {
-            listed.pool_volumes.add(place.on.clone());
             let taken = match place.r#use {
                 Some(Use::Held(_)) => Some(PlaceTaken::Held),
                 Some(Use::Sealed(_)) => Some(PlaceTaken::Sealed),
@@ -854,32 +844,25 @@ fn reader_fed_is_built_again<K: crate::state::Registered>() {
             };
             if let Some(taken) = taken {
                 somebody_has.pool_volumes.add(place.on.clone());
-                for wanted in [&mut listed, &mut somebody_has] {
-                    wanted.pool_uses.add((place.on.clone(), taken));
-                    wanted
-                        .pool_chunks
-                        .add((place.on.clone(), place.at / super::CHUNK));
-                }
+                somebody_has.pool_uses.add((place.on.clone(), taken));
+                somebody_has
+                    .pool_chunks
+                    .add((place.on.clone(), place.at / super::CHUNK));
             }
         }
-        made_something |= listed != crate::state::Derived::default();
+        made_something |= somebody_has != crate::state::Derived::default();
         assert_eq!(
             *state.derived(),
-            listed,
-            "step {step}: fed as its rows make"
+            somebody_has,
+            "step {step}: fed as the places somebody has make"
         );
         assert_eq!(
             *taken_in.derived(),
-            somebody_has,
-            "step {step}: read back, the volumes count only the places somebody has"
+            *state.derived(),
+            "step {step}: read back, the same raw figures"
         );
-        raw_differed |= taken_in.derived() != state.derived();
     }
     assert!(made_something, "the writes made something");
-    assert!(
-        raw_differed,
-        "a live state's pool_volumes and the one read back are the same now: this test's second assertion goes"
-    );
 }
 
 fn listed_by_scan(places: &Places, on: &str, from: u64, to: u64) -> Vec<u64> {

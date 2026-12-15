@@ -692,11 +692,12 @@ struct Trace<Key> {
 }
 
 /// The keys a table wrote since it was made or last marked for a write.
+/// The one key is shared, so that a copy of the table allocates nothing.
 #[cfg(debug_assertions)]
 #[derive(Clone)]
 enum Written<Key> {
     None,
-    One(Key),
+    One(Arc<Key>),
     Several,
 }
 
@@ -725,8 +726,8 @@ impl<Key: PartialEq + Clone> Trace<Key> {
     fn wrote(&mut self, key: &Key) {
         self.stamp = stamp();
         self.written = match std::mem::replace(&mut self.written, Written::Several) {
-            Written::None => Written::One(key.clone()),
-            Written::One(held) if held == *key => Written::One(held),
+            Written::None => Written::One(Arc::new(key.clone())),
+            Written::One(held) if *held == *key => Written::One(held),
             Written::One(_) | Written::Several => Written::Several,
         };
     }
@@ -738,7 +739,7 @@ impl<Key: PartialEq + Clone> Trace<Key> {
             || self.since == other.stamp
                 && match &self.written {
                     Written::None => true,
-                    Written::One(held) => held == key,
+                    Written::One(held) => **held == *key,
                     Written::Several => false,
                 }
     }

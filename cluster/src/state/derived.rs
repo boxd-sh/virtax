@@ -451,8 +451,8 @@ pub struct Derived {
     /// proof until a real feeder is converted.
     #[cfg(test)]
     pub(super) directories: Counted<String>,
-    /// The pool's places by pool volume, every place listed counted, free
-    /// ones too: fed by the places.
+    /// The pool's places held and sealed by pool volume, each place listed
+    /// counted; a free place counts nowhere: fed by the places.
     pub(super) pool_volumes: Counted<String>,
     /// The pool's places held and sealed, by pool volume and use, each place
     /// listed counted: fed by the places.
@@ -472,7 +472,7 @@ pub enum PlaceTaken {
 /// What is counted of the pool's places, for the pool's figures and for
 /// the room a stretch of it has.
 impl Derived {
-    /// The pool volumes some place is listed on, by name.
+    /// The pool volumes some place is held or sealed on, by name.
     pub fn pool_volumes(&self) -> impl Iterator<Item = &str> {
         self.pool_volumes
             .values()

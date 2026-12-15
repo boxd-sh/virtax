@@ -307,11 +307,8 @@ fn taken_by_machine_is_what_a_walk_finds_and_writes_are_touched() {
     });
 }
 
-/// One allocation, whatever the state holds: in a build with debug
-/// assertions the copy of the counters' table copies the one key it wrote
-/// (`Written::One`, the points' counter); the rows themselves are shared.
 #[test]
-fn a_copy_of_a_state_with_points_and_taken_allocates_once_whatever_it_holds() {
+fn a_copy_of_a_state_with_points_and_taken_allocates_nothing() {
     let mut state = State::from(proto::State::default());
     let mut dice = Dice(7);
     for _ in 0..500 {
@@ -322,11 +319,7 @@ fn a_copy_of_a_state_with_points_and_taken_allocates_once_whatever_it_holds() {
         let copy = state.clone();
         assert_eq!(copy.table::<Points>().len(), state.table::<Points>().len());
     });
-    assert_eq!(
-        copied,
-        u64::from(cfg!(debug_assertions)),
-        "a copy shares the tables"
-    );
+    assert_eq!(copied, 0, "a copy shares the tables");
     let tables = super::allocations::counted(|| {
         let points = state.table::<Points>().clone();
         let taken = state.table::<Taken>().clone();

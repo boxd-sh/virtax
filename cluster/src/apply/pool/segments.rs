@@ -34,14 +34,11 @@ impl<'a> Segments<'a> {
         Self { places, counted }
     }
 
-    /// The pool volumes the figures name: every volume a place is listed on,
-    /// and from the fifth rules only those where somebody has a place, as a
-    /// node restarted from its store, which lists no free place, has them.
+    /// The pool volumes the figures name: those where somebody has a place,
+    /// as a node restarted from its store, which lists no free place, has
+    /// them.
     fn named_volumes(self) -> impl Iterator<Item = &'a str> {
-        let counted = self.counted;
-        counted
-            .pool_volumes()
-            .filter(move |on| counted.pool_taken_on(on) > 0)
+        self.counted.pool_volumes()
     }
 
     /// How many places are listed.
