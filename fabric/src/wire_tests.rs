@@ -149,6 +149,7 @@ fn a_host_route_is_taken_by_its_second_number() {
             &["65100:2001", "65100:1001"],
         )),
         own().as_number,
+        leaf_number(),
     );
     let Heard::Changes(changes) = heard else {
         panic!("changes: {heard:?}")
@@ -180,6 +181,7 @@ fn a_host_route_with_one_number_is_passed_over() {
     let heard = hear(
         &update_of(leaf_route(host_route(None), vec![65100], &["65100:2001"])),
         own().as_number,
+        leaf_number(),
     );
     assert_eq!(
         heard,
@@ -217,6 +219,7 @@ fn a_route_whose_path_holds_our_own_number_is_not_taken() {
             &["65100:1001"],
         )),
         own().as_number,
+        leaf_number(),
     );
     let Heard::Changes(changes) = heard else {
         panic!("changes: {heard:?}")
@@ -238,6 +241,7 @@ fn an_endpoint_is_learned_with_its_link_local_next_hop() {
     let heard = hear(
         &update_of(announce_endpoint(leaf, next_hop)),
         own().as_number,
+        leaf.as_number,
     );
     assert_eq!(
         heard,
@@ -254,11 +258,19 @@ fn an_endpoint_is_learned_with_its_link_local_next_hop() {
 #[test]
 fn end_of_rib_is_told_apart_for_each_family() {
     assert_eq!(
-        hear(&update_of(end_of_rib(Family::Ipv4)), own().as_number),
+        hear(
+            &update_of(end_of_rib(Family::Ipv4)),
+            own().as_number,
+            leaf_number()
+        ),
         Heard::EndOfRib(Family::Ipv4)
     );
     assert_eq!(
-        hear(&update_of(end_of_rib(Family::Evpn)), own().as_number),
+        hear(
+            &update_of(end_of_rib(Family::Evpn)),
+            own().as_number,
+            leaf_number()
+        ),
         Heard::EndOfRib(Family::Evpn)
     );
 }
@@ -273,6 +285,7 @@ fn a_withdrawn_prefix_route_is_heard_as_gone() {
     let heard = hear(
         &update_of(message),
         AsNumber::new(NonZeroU32::new(65100).expect("not zero")),
+        leaf_number(),
     );
     assert_eq!(
         heard,
@@ -299,7 +312,7 @@ fn captured() -> Vec<Vec<u8>> {
 
 fn heard_from(wire: &[u8]) -> Heard {
     match read(wire) {
-        BgpMessage::Update(update) => hear(&update, own().as_number),
+        BgpMessage::Update(update) => hear(&update, own().as_number, leaf_number()),
         other => panic!("not an update: {other:?}"),
     }
 }
@@ -783,4 +796,30 @@ fn a_network_has_at_most_four_hundred_targets() {
     };
     assert!(Targets::new(targets(400)).is_ok());
     assert_eq!(Targets::new(targets(401)), Err(TooManyTargets));
+}
+
+#[test]
+fn a_route_whose_path_does_not_begin_with_the_peer_is_taken_as_withdrawn() {
+    let captured = captured();
+    let somebody_else = AsNumber::new(NonZeroU32::new(65202).expect("not zero"));
+    let BgpMessage::Update(update) = read(&captured[0]) else {
+        panic!("an update")
+    };
+    assert_eq!(
+        hear(&update, own().as_number, somebody_else),
+        Heard::Changes(vec![Change::Endpoint {
+            block: "10.255.0.11/32".parse().expect("a block"),
+            way: None,
+        }])
+    );
+    let BgpMessage::Update(update) = read(&captured[18]) else {
+        panic!("an update")
+    };
+    let Heard::Changes(changes) = hear(&update, own().as_number, somebody_else) else {
+        panic!("changes")
+    };
+    assert!(matches!(
+        changes.as_slice(),
+        [Change::Evpn { reach: None, .. }]
+    ));
 }

@@ -475,14 +475,14 @@ struct Attributes {
     path_length: usize,
     loops: bool,
     origin: bool,
-    as_path: bool,
+    from_peer: bool,
     targets: BTreeSet<RouteTarget>,
     router: Option<RouterAddress>,
 }
 
 impl Attributes {
     const fn usable(&self) -> bool {
-        self.origin && self.as_path && !self.loops
+        self.origin && self.from_peer && !self.loops
     }
 }
 
@@ -501,12 +501,12 @@ const fn segment_length(kind: AsPathSegmentType, count: usize) -> usize {
 
 // AS4_PATH is never read: a peer must offer four-octet numbers (the session refuses
 // one that does not), so its AS_PATH carries every number whole.
-fn attributes_of(update: &BgpUpdateMessage, own: AsNumber) -> Attributes {
+fn attributes_of(update: &BgpUpdateMessage, own: AsNumber, peer: AsNumber) -> Attributes {
     let mut read = Attributes {
         path_length: 0,
         loops: false,
         origin: false,
-        as_path: false,
+        from_peer: false,
         targets: BTreeSet::new(),
         router: None,
     };
@@ -514,7 +514,10 @@ fn attributes_of(update: &BgpUpdateMessage, own: AsNumber) -> Attributes {
         match attribute.value() {
             PathAttributeValue::Origin(_) => read.origin = true,
             PathAttributeValue::AsPath(AsPath::As4PathSegments(segments)) => {
-                read.as_path = true;
+                read.from_peer = segments.first().is_some_and(|first| {
+                    first.segment_type() == AsPathSegmentType::AsSequence
+                        && first.as_numbers().first() == Some(&peer.get())
+                });
                 read.path_length = segments
                     .iter()
                     .map(|segment| {
@@ -526,7 +529,10 @@ fn attributes_of(update: &BgpUpdateMessage, own: AsNumber) -> Attributes {
                     .any(|segment| segment.as_numbers().contains(&own.get()));
             }
             PathAttributeValue::AsPath(AsPath::As2PathSegments(segments)) => {
-                read.as_path = true;
+                read.from_peer = segments.first().is_some_and(|first| {
+                    first.segment_type() == AsPathSegmentType::AsSequence
+                        && first.as_numbers().first().map(|asn| u32::from(*asn)) == Some(peer.get())
+                });
                 read.path_length = segments
                     .iter()
                     .map(|segment| {
@@ -628,8 +634,11 @@ fn endpoint_change(address: &Ipv4UnicastAddress, way: Option<Way>) -> Change {
     }
 }
 
+/// What an UPDATE from the peer of number `peer` says. A route without ORIGIN, or
+/// whose AS_PATH does not begin with the peer's number (RFC 4271 6.3), or that holds
+/// our own, is taken as withdrawn (RFC 7606 3(d), 7.2).
 #[must_use]
-pub fn hear(update: &BgpUpdateMessage, own: AsNumber) -> Heard {
+pub fn hear(update: &BgpUpdateMessage, own: AsNumber, peer: AsNumber) -> Heard {
     if update.path_attributes().is_empty()
         && update.withdraw_routes().is_empty()
         && update.nlri().is_empty()
@@ -639,7 +648,7 @@ pub fn hear(update: &BgpUpdateMessage, own: AsNumber) -> Heard {
     if is_evpn_end_of_rib(update) {
         return Heard::EndOfRib(Family::Evpn);
     }
-    let read = attributes_of(update, own);
+    let read = attributes_of(update, own, peer);
     let usable = read.usable();
     let mut changes: Vec<Change> = update
         .withdraw_routes()
