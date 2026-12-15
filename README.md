@@ -257,7 +257,6 @@ The documentation at [docs.virtax.dev](https://docs.virtax.dev) explains each pa
 
 - Windows support for the `vx` CLI
 - A Python SDK
-- The SDKs on npm and crates.io, and signed, attested releases
 
 ## License
 
