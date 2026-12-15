@@ -73,14 +73,6 @@ pub(super) fn fed_is_built_again<K: Held>(
     );
 }
 
-/// [`fed_by_writes_is_built_again`] for a kind held as a list, whose
-/// writes are its own (the pool's places): the proof of what it feeds, named
-/// for the kind, as [`fed_is_built_again`] is for a kind held as a table.
-#[expect(
-    clippy::extra_unused_type_parameters,
-    reason = "the kind names, at the call, which kind's proof this is"
-)]
-
 /// [`fed_is_built_again`] for a kind whose writes are not a table's put and
 /// delete: `write` makes one write of its own (a place granted, given back,
 /// sealed) on the state, by the dice.

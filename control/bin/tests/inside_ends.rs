@@ -26,6 +26,10 @@ use virtax_init_proto::init;
 use virtax_machine::proto::{FromOci, Inside, Phase, Run, Size, Start, start};
 use virtax_program::testing::{Running, tcp};
 
+#[expect(
+    dead_code,
+    reason = "the whole worker protocol is generated, and this test serves a part of it"
+)]
 mod worker {
     tonic::include_proto!("virtax.worker");
 }

@@ -67,7 +67,8 @@ fn the_fifth_rules_are_asked_by_one_predicate() {
 /// no rules named.
 #[test]
 fn the_raise_to_the_fifth_rules_by_its_change_does_what_the_tests_raise_does() {
-    for rules in [0] {
+    {
+        let rules = 0;
         let mut by_change = cluster(rules, FIFTH);
         let mut by_test = by_change.clone();
         let outcome = apply_to(&mut by_change, raise(RULES));
@@ -85,7 +86,8 @@ fn the_raise_to_the_fifth_rules_by_its_change_does_what_the_tests_raise_does() {
 #[test]
 fn a_leader_proposes_no_rules_its_own_build_does_not_apply() {
     let controls = [String::from("ctl-0")];
-    for rules in [crate::APPLIES.to] {
+    {
+        let rules = crate::APPLIES.to;
         let past = proto::Applies {
             from: 1,
             to: crate::APPLIES.to + 1,

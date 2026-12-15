@@ -93,7 +93,11 @@ async fn tells_the_control_nodes_what_its_configuration_says() {
             ..Default::default()
         }
     );
-    assert!(report.size.is_some_and(|size| size.cpus > 0 && size.memory_total > 0));
+    assert!(
+        report
+            .size
+            .is_some_and(|size| size.cpus > 0 && size.memory_total > 0)
+    );
     assert!(running.stop().await.success());
 }
 

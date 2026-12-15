@@ -404,7 +404,6 @@ async fn an_ingress_node_serves_the_ranges_ports_and_gateways_of_the_state_it_ho
             .collect();
         assert_eq!(held, ["203.0.113.7"], "the range's holder");
         let mut ports: Vec<u32> = view.ports.iter().map(|port| u32::from(port.port)).collect();
-        let mut allocated = allocated;
         ports.sort_unstable();
         allocated.sort_unstable();
         assert_eq!(

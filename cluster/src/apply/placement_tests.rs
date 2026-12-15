@@ -704,7 +704,8 @@ fn running_on_small(state: &mut State, machine: &str, disk_id: &str) {
 #[test]
 fn a_move_a_drain_asked_for_is_refused_from_the_fifth_rules_unless_the_machine_is_still_on_the_draining_worker()
  {
-    for rules in [5] {
+    {
+        let rules = 5;
         let mut state = State::from(proto::State {
             rules,
             ..Default::default()

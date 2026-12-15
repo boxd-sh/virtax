@@ -810,7 +810,8 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
     );
     for (seed, fifth) in BEFORE {
         let changes = generated(seed, STEPS);
-        for (rules, before) in [(5, fifth)] {
+        {
+            let (rules, before) = (5, fifth);
             let (chain, done) = chained(rules, &changes);
             assert!(
                 done * 4 > changes.len(),
