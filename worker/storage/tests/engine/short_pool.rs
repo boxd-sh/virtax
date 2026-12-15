@@ -34,6 +34,15 @@ fn fill_to(place: &Place, leave: usize) {
     }
 }
 
+/// Whether a layer at a pool that turned short in one step keeps no room
+/// it could give back, or waits, saying so, as one whose tail lacks more
+/// segments than it would give back: lent nothing, which the pool allows.
+fn settled_or_said(now: &virtax_storage::engine::LogStats) -> bool {
+    let settled = now.owed == 0 && now.unreached == 0 && now.pinned.is_empty();
+    let said = now.unlent.is_some_and(|(needed, returns)| needed > returns);
+    settled || said
+}
+
 /// Another layer gives back `count` of the segments it took: room that
 /// comes from outside.
 fn hand_back(place: &Place, count: usize) {
@@ -145,7 +154,7 @@ fn at_the_reserve(cleaned: bool, paced: bool) {
         let now = stats(&source, "v-0");
         // A live layer never keeps room it could give back: it owes
         // nothing, and holds nothing its map no longer reaches.
-        let still = now.owed == 0 && now.unreached == 0 && now.pinned.is_empty();
+        let still = settled_or_said(&now);
         let waits = !source.waiting_volumes(Duration::from_secs(1)).is_empty();
         if writing.is_finished() || (still && waits) {
             break now;
@@ -269,7 +278,7 @@ fn live_layers_at_the_reserve_all_drain() {
     loop {
         let still = names.iter().all(|name| {
             let now = stats(&source, name);
-            now.owed == 0 && now.unreached == 0 && now.pinned.is_empty()
+            settled_or_said(&now)
         });
         let waits = !source.waiting_volumes(Duration::from_secs(1)).is_empty();
         if writing.is_finished() || (still && waits) {
@@ -277,7 +286,11 @@ fn live_layers_at_the_reserve_all_drain() {
         }
         assert!(
             since.elapsed() < Duration::from_secs(120),
-            "the layers drain and give back by themselves, or their writes end"
+            "the layers drain and give back by themselves, or their writes end: {:?}",
+            names
+                .iter()
+                .map(|name| stats(&source, name))
+                .collect::<Vec<_>>()
         );
         thread::sleep(Duration::from_millis(50));
     }
