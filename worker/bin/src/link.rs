@@ -1701,6 +1701,22 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
                 }
             }
         }
+        Some(wire::asked::Ask::Segment(ask)) if ask.lend > 0 => match layer(ask.layer) {
+            Some(wanted) => {
+                let lent = cluster.lend(&wanted, ask.lend, ask.returns).await;
+                tracing::info!(question, layer = %wanted, asked = ask.lend, returns = ask.returns, lent = lent.len(), "asked for a loan of segments");
+                To::Lent(wire::SegmentsAnswer {
+                    segments: lent
+                        .iter()
+                        .map(|placed| segment(placed, wire_layer(&wanted), false))
+                        .collect(),
+                })
+            }
+            None => {
+                tracing::warn!(question, "asked for a loan of segments of no layer");
+                To::None(wire::PoolFull {})
+            }
+        },
         Some(wire::asked::Ask::Segment(ask)) => match layer(ask.layer) {
             Some(wanted) => match cluster.grant(&wanted).await {
                 Ok(placed) => {

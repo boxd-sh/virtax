@@ -264,6 +264,13 @@ pub enum Asking<E> {
 pub trait Cluster: Send + Sync {
     fn volume(&self, volume: &VolumeName) -> Result<(Volume, Vec<Segment>), Asking<NoSuchVolume>>;
     fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>>;
+    /// Lends live layer `layer`, at a short pool, `count` segments out of
+    /// what the worker keeps for what is new, to be given back by the
+    /// `returns` it holds that its map no longer reaches: those granted,
+    /// which the caller gives back unless they are all it asked for.
+    fn lend(&self, _layer: AnyLayer, _count: u32, _returns: u32) -> Vec<Segment> {
+        Vec::new()
+    }
     fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>>;
     fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>>;
     /// As [`Cluster::layer`], for a save of the layer: answered from a view

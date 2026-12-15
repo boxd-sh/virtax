@@ -476,6 +476,8 @@ mod tests {
                 8,
                 wire::asked::Ask::Segment(wire::AskSegment {
                     layer: Some(crate::record::wire_layer(&AnyLayer::Disk(live.clone()))),
+                    lend: 0,
+                    returns: 0,
                 }),
             )))
             .await

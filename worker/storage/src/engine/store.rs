@@ -492,6 +492,14 @@ impl LayerStore {
         self.places.read().ok()?.get(&ordinal).cloned()
     }
 
+    /// The segments of the log that have a place in the pool.
+    pub fn placed(&self) -> Vec<u32> {
+        self.places
+            .read()
+            .map(|places| places.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
     /// Lets go of segment `ordinal` of the log: its local file is deleted and
     /// its place in the pool forgotten, and answered.
     pub fn give_back(&self, ordinal: u32) -> Result<Option<PoolPlace>, StoreError> {

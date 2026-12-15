@@ -136,7 +136,7 @@ impl FakeCluster {
     fn answer(&self, ask: asked::Ask, size: u64) -> answered::To {
         match ask {
             asked::Ask::Volume(AskVolume { volume }) => self.volume(&volume, size),
-            asked::Ask::Segment(virtax_storage::AskSegment { layer }) => {
+            asked::Ask::Segment(virtax_storage::AskSegment { layer, .. }) => {
                 match self.segment(layer.expect("a segment is asked for a layer")) {
                     Some(segment) => answered::To::Segment(SegmentAnswer {
                         segment: Some(segment),
@@ -655,6 +655,8 @@ async fn a_saved_layer_of_memory_is_told_whole_and_a_brought_one_is_handed_in_an
         asked.ask,
         Some(asked::Ask::Segment(virtax_storage::AskSegment {
             layer: Some(memory("point-1")),
+            lend: 0,
+            returns: 0,
         }))
     );
     let to = worker.cluster.answer(asked.ask.expect("a question"), 0);

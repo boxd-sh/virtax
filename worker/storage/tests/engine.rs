@@ -24,6 +24,35 @@ struct State {
     /// Records the cluster agrees, one each time a freeze is told: as a
     /// capture agreed while a freeze is under way would.
     agreed_at_freeze: std::collections::VecDeque<Volume>,
+    /// The free segments kept for what is new, as a worker keeps them: a
+    /// live layer of a volume that exists is granted none while the free
+    /// ones are at or under this, and may be lent as a worker lends.
+    kept: usize,
+}
+
+impl State {
+    fn free(&self) -> usize {
+        self.segments
+            .iter()
+            .filter(|segment| segment.usage == Use::Free)
+            .count()
+    }
+
+    fn writes_of_an_existing_disk(&self, layer: &AnyLayer) -> bool {
+        matches!(layer, AnyLayer::Disk(name) if self.volumes.values().any(|volume| volume.chain.live.as_ref() == Some(name)))
+    }
+
+    fn grant(&mut self, node: &NodeName, layer: AnyLayer) -> Option<Segment> {
+        let free = self
+            .segments
+            .iter_mut()
+            .find(|segment| segment.usage == Use::Free)?;
+        free.usage = Use::Held {
+            by: node.clone(),
+            layer,
+        };
+        Some(free.clone())
+    }
 }
 
 #[derive(Clone)]
@@ -51,6 +80,7 @@ impl Record {
                 told: Vec::new(),
                 volume_asks: 0,
                 agreed_at_freeze: std::collections::VecDeque::new(),
+                kept: 0,
             })),
         }
     }
@@ -194,16 +224,21 @@ impl Cluster for View {
 
     fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
         let mut state = self.record.state.lock().expect("record");
-        let free = state
-            .segments
-            .iter_mut()
-            .find(|segment| segment.usage == Use::Free)
-            .ok_or(Asking::No(PoolFull))?;
-        free.usage = Use::Held {
-            by: self.node.clone(),
-            layer,
-        };
-        Ok(free.clone())
+        if state.writes_of_an_existing_disk(&layer) && state.free() <= state.kept {
+            return Err(Asking::No(PoolFull));
+        }
+        Ok(state.grant(&self.node, layer).ok_or(Asking::No(PoolFull))?)
+    }
+
+    fn lend(&self, layer: AnyLayer, count: u32, returns: u32) -> Vec<Segment> {
+        let mut state = self.record.state.lock().expect("record");
+        let lendable = state.writes_of_an_existing_disk(&layer) && count > 0 && count <= returns;
+        if !lendable || state.free() < count as usize {
+            return Vec::new();
+        }
+        (0..count)
+            .filter_map(|_| state.grant(&self.node, layer.clone()))
+            .collect()
     }
 
     fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {
@@ -402,6 +437,69 @@ impl PoolIo for Gated {
 
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
         self.pool.write_then(at, data, done);
+    }
+}
+
+/// A pool whose queued writes, those the push makes, are held until they
+/// are let go: nothing written reaches it, though it has room.
+struct WritesHeld {
+    pool: Arc<FilePool>,
+    held: Mutex<Option<Vec<Held>>>,
+}
+
+impl WritesHeld {
+    fn new(pool: Arc<FilePool>) -> Self {
+        Self {
+            pool,
+            held: Mutex::new(Some(Vec::new())),
+        }
+    }
+
+    fn let_go(&self) {
+        let held = self.held.lock().expect("held").take();
+        for write in held.into_iter().flatten() {
+            write();
+        }
+    }
+}
+
+impl PoolIo for WritesHeld {
+    fn size(&self) -> u64 {
+        self.pool.size()
+    }
+    fn refresh(&self) -> Result<u64, PoolFailure> {
+        self.pool.refresh()
+    }
+    fn block(&self) -> u32 {
+        self.pool.block()
+    }
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        self.pool.read(at, into)
+    }
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        self.pool.write(at, data)
+    }
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        self.pool.write_zeroes(at, len)
+    }
+    fn flush(&self) -> Result<(), PoolFailure> {
+        self.pool.flush()
+    }
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        self.pool.read_then(at, len, done);
+    }
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        let mut held = self.held.lock().expect("held");
+        match held.as_mut() {
+            Some(held) => {
+                let pool = Arc::clone(&self.pool);
+                held.push(Box::new(move || pool.write_then(at, data, done)));
+            }
+            None => {
+                drop(held);
+                self.pool.write_then(at, data, done);
+            }
+        }
     }
 }
 
@@ -1653,12 +1751,18 @@ fn a_live_layer_opens_on_another_worker_from_the_pool() {
 fn a_flush_is_answered_while_nothing_has_reached_the_pool() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let pool = Arc::new(FilePool::create(&dir.path().join("pool"), 64 * MIB, 512).expect("a pool"));
-    let record = Record::range("pool-a", 0, 0, 4 * MIB);
+    // The pool has room and holds what is written to it: nothing reaches it
+    // while the flush is answered.
+    let gated = Arc::new(WritesHeld::new(Arc::clone(&pool)));
+    let record = Record::range("pool-a", 0, 64 * MIB, 4 * MIB);
     record.put("v", 8 * MIB, &[], Some("v-0"), None);
     let engine = Engine::new(EngineConfig {
         node: NodeName::from("worker-0"),
         local: dir.path().join("worker-0"),
-        pools: HashMap::from([(PoolName::from("pool-a"), pool as Arc<dyn PoolIo>)]),
+        pools: HashMap::from([(
+            PoolName::from("pool-a"),
+            Arc::clone(&gated) as Arc<dyn PoolIo>,
+        )]),
         chunk: 2 * MIB,
         segment: 4 * MIB,
         cluster: record.view("worker-0"),
@@ -1667,7 +1771,7 @@ fn a_flush_is_answered_while_nothing_has_reached_the_pool() {
     .expect("an engine");
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     let mut model = Model::new(8 * MIB);
-    scribble(&mut model, &disk, 41, 100);
+    scribble(&mut model, &disk, 41, 12);
     disk.flush().expect("a flush");
     model.check(&disk);
     assert!(
@@ -1677,6 +1781,7 @@ fn a_flush_is_answered_while_nothing_has_reached_the_pool() {
             .any(|told| matches!(told, Told::Pushed { .. }))
     );
     assert_eq!(engine.left_to_push(), vec![LayerName::from("v-0")]);
+    gated.let_go();
 }
 
 #[test]
@@ -3145,12 +3250,15 @@ fn a_worker_s_disk_counts_what_is_not_in_the_pool_yet_and_what_is_kept_only_to_b
     let dir = tempfile::tempdir().expect("a temporary directory");
     let pool =
         Arc::new(FilePool::create(&dir.path().join("pool"), 512 * MIB, 512).expect("a pool"));
-    let record = Record::range("pool-a", 0, 0, 4 * MIB);
+    let record = Record::range("pool-a", 0, 512 * MIB, 4 * MIB);
     record.put("v", 16 * MIB, &[], Some("v-0"), None);
     let engine = Engine::new(EngineConfig {
         node: NodeName::from("worker-0"),
         local: dir.path().join("worker-0"),
-        pools: HashMap::from([(PoolName::from("pool-a"), pool as Arc<dyn PoolIo>)]),
+        pools: HashMap::from([(
+            PoolName::from("pool-a"),
+            Arc::clone(&pool) as Arc<dyn PoolIo>,
+        )]),
         chunk: 2 * MIB,
         segment: 4 * MIB,
         cluster: record.view("worker-0"),
@@ -3167,15 +3275,17 @@ fn a_worker_s_disk_counts_what_is_not_in_the_pool_yet_and_what_is_kept_only_to_b
     assert_eq!(empty.unpushed, 0, "{empty:?}");
 
     let mut model = Model::new(16 * MIB);
+    // The pool answers late: what is written waits on this worker's disk.
+    pool.set_delay(Duration::from_secs(1));
     scribble(&mut model, &disk, 71, 100);
     disk.flush().expect("a flush");
     let written = engine.disk_usage();
     assert!(
         written.unpushed >= 4 * MIB,
-        "what was written and has nowhere to go in the pool is unpushed: {written:?}"
+        "what was written and is not in the pool yet is unpushed: {written:?}"
     );
 
-    record.free("pool-a", 0, 512 * MIB, 4 * MIB);
+    pool.set_delay(Duration::ZERO);
     let pushed = usage_once_pushed(&engine);
     assert_eq!(pushed.unpushed, 0, "{pushed:?}");
     let reached: u64 = stats(&engine, "v-0").live.values().sum();
@@ -3445,6 +3555,9 @@ mod follow;
 #[path = "engine/warm_ahead.rs"]
 mod warm_ahead;
 
+#[path = "engine/short_pool.rs"]
+mod short_pool;
+
 struct LosingGivenBack {
     inner: Arc<View>,
     losing: Arc<AtomicBool>,
@@ -3458,6 +3571,10 @@ impl Cluster for LosingGivenBack {
 
     fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
         self.inner.segment(layer)
+    }
+
+    fn lend(&self, layer: AnyLayer, count: u32, returns: u32) -> Vec<Segment> {
+        self.inner.lend(layer, count, returns)
     }
 
     fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {

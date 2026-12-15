@@ -402,6 +402,10 @@ pub enum Refused {
         "the pool has {free} segments free and keeps {kept} for what is new: a disk that exists already waits for room"
     )]
     Reserved { free: u64, kept: u64 },
+    #[error(
+        "a loan of {count} segments to a layer that would give back {returns} is not lent: a layer is lent at most what it gives back"
+    )]
+    NotLent { count: u32, returns: u32 },
     #[error("{0}")]
     Wrong(String),
 }
@@ -775,7 +779,8 @@ impl State {
     /// to be taken, and its position. `free` is how many places `taken` does
     /// not hold: the writes of a disk that exists already are refused while
     /// they are down to what is kept for what is new. Nothing in the state
-    /// changes.
+    /// changes. `lending`, a place lent to a live layer at a short pool (see
+    /// [`may_lend`]), may come out of what is kept for what is new.
     pub fn place_for(
         &self,
         layer: &AnyLayer,
@@ -783,8 +788,9 @@ impl State {
         from: usize,
         free: u64,
         taken: &dyn Fn(&PoolVolumeName, u64) -> bool,
+        lending: bool,
     ) -> Result<((PoolVolumeName, u64), usize), Refused> {
-        if self.writes_of_an_existing_disk(layer) {
+        if self.writes_of_an_existing_disk(layer) && !lending {
             let (free, kept) = (free + self.unhanded(), self.kept(node));
             if free <= kept {
                 return Err(Refused::Reserved { free, kept });
@@ -1048,13 +1054,46 @@ impl State {
         self.grant_avoiding(layer, by, &BTreeSet::new())
     }
 
+    /// Lends live layer `layer`, at a short pool, `count` places out of what
+    /// is kept for what is new, as [`may_lend`] allows: all of them, or none.
+    pub fn lend(
+        &mut self,
+        layer: &AnyLayer,
+        by: &NodeName,
+        count: u32,
+        returns: u32,
+    ) -> Result<Vec<Placed>, Refused> {
+        if !may_lend(self.writes_of_an_existing_disk(layer), count, returns) {
+            return Err(Refused::NotLent { count, returns });
+        }
+        let free = self.free_count(&BTreeSet::new(), by);
+        if free < u64::from(count) {
+            return Err(Refused::PoolFull);
+        }
+        let mut lent = Vec::new();
+        for _ in 0..count {
+            lent.push(self.grant_as(layer, by, &BTreeSet::new(), true)?);
+        }
+        Ok(lent)
+    }
+
     pub fn grant_avoiding(
         &mut self,
         layer: &AnyLayer,
         by: &NodeName,
         also: &BTreeSet<(PoolVolumeName, u64)>,
     ) -> Result<Placed, Refused> {
-        if self.writes_of_an_existing_disk(layer) {
+        self.grant_as(layer, by, also, false)
+    }
+
+    fn grant_as(
+        &mut self,
+        layer: &AnyLayer,
+        by: &NodeName,
+        also: &BTreeSet<(PoolVolumeName, u64)>,
+        lending: bool,
+    ) -> Result<Placed, Refused> {
+        if self.writes_of_an_existing_disk(layer) && !lending {
             let (free, kept) = (self.free_count(also, by), self.kept(by));
             if free <= kept {
                 return Err(Refused::Reserved { free, kept });
@@ -2342,4 +2381,15 @@ mod tests {
             Some(node())
         );
     }
+}
+
+/// Whether a live layer of a disk that exists already may be lent `count`
+/// segments out of what its worker keeps for what is new: the segments its
+/// log lacks up to its end, at most as many as the `returns` it holds that
+/// its map no longer reaches, which go back once they are pushed and a
+/// checkpoint follows. So a loan never leaves the worker with less kept than
+/// before it, once repaid; a layer that only grows holds nothing it would
+/// give back, and is lent nothing.
+pub fn may_lend(existing_disk: bool, count: u32, returns: u32) -> bool {
+    existing_disk && count > 0 && count <= returns
 }

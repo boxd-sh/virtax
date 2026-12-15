@@ -256,6 +256,19 @@ pub trait Cluster: Send + Sync + 'static {
 
     fn grant(&self, layer: &AnyLayer) -> impl Future<Output = Result<Placed, Refused>> + Send;
 
+    /// Lends live layer `layer`, at a short pool, up to `count` places out of
+    /// what is kept for what is new, as [`crate::state::may_lend`] allows,
+    /// stopping at the first refused: those granted. The storage server gives
+    /// them back unless they are all it asked for.
+    fn lend(
+        &self,
+        _layer: &AnyLayer,
+        _count: u32,
+        _returns: u32,
+    ) -> impl Future<Output = Vec<Placed>> + Send {
+        async { Vec::new() }
+    }
+
     /// Tells the control nodes `usage`: the leader alone while this worker
     /// knows one, every control node while it knows none, so that whichever
     /// leads hears it.
@@ -608,6 +621,19 @@ impl Cluster for Local {
                 "cannot keep the state: {error:#}"
             ))),
         }
+    }
+
+    async fn lend(&self, layer: &AnyLayer, count: u32, returns: u32) -> Vec<Placed> {
+        let node = self.node.clone();
+        let lent = self
+            .change(|state| state.lend(layer, &node, count, returns))
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        for placed in &lent {
+            proposing(&reported::granted(placed, layer));
+        }
+        lent
     }
 
     async fn grant(&self, layer: &AnyLayer) -> Result<Placed, Refused> {

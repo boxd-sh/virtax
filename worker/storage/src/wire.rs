@@ -145,7 +145,9 @@ pub fn asked_kind(ask: &crate::asked::Ask) -> Kind {
 pub fn answered_kind(to: &crate::answered::To) -> Kind {
     match to {
         crate::answered::To::Volume(_) | crate::answered::To::Missing(_) => Kind::Volume,
-        crate::answered::To::Segment(_) | crate::answered::To::None(_) => Kind::Segment,
+        crate::answered::To::Segment(_)
+        | crate::answered::To::None(_)
+        | crate::answered::To::Lent(_) => Kind::Segment,
         crate::answered::To::Layer(_) | crate::answered::To::MissingLayer(_) => Kind::Layer,
         crate::answered::To::State(_) | crate::answered::To::MissingPoint(_) => Kind::State,
     }
@@ -178,6 +180,21 @@ pub fn segment_answer(to: crate::answered::To) -> Result<Result<Segment, PoolFul
             ))?)?))
         }
         crate::answered::To::None(_) => Ok(Err(PoolFull)),
+        _ => Err(Unreadable("not an answer about a segment")),
+    }
+}
+
+/// The segments lent for a loan: those answered, one for an ordinary grant
+/// from a worker of a build before, none for a refusal.
+pub fn lent_answer(to: crate::answered::To) -> Result<Result<Vec<Segment>, PoolFull>, Unreadable> {
+    match to {
+        crate::answered::To::Lent(answer) => Ok(Ok(segments(answer.segments)?)),
+        crate::answered::To::Segment(answer) => {
+            Ok(Ok(vec![segment(answer.segment.ok_or(Unreadable(
+                "a segment answer without a segment",
+            ))?)?]))
+        }
+        crate::answered::To::None(_) => Ok(Ok(Vec::new())),
         _ => Err(Unreadable("not an answer about a segment")),
     }
 }

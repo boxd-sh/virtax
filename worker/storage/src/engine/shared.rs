@@ -23,6 +23,9 @@ pub struct Shared {
     threads: Mutex<Vec<JoinHandle<()>>>,
     whole: Mutex<std::collections::BTreeSet<super::cluster::LayerName>>,
     droppable: Droppable,
+    /// Whether no live layer is cleaned, for a test that builds a log over
+    /// its bound.
+    pub cleaning_held: AtomicBool,
 }
 
 /// Counts the moments a local copy may have become droppable (something
@@ -61,6 +64,7 @@ impl Shared {
             stopped: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
             whole: Mutex::new(std::collections::BTreeSet::new()),
+            cleaning_held: AtomicBool::new(false),
             droppable: writer.droppable,
         }
     }

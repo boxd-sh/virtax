@@ -1,10 +1,11 @@
 use super::*;
 
-/// A pool with no free segment holds back only the push: the guest's writes
-/// go on to this worker's disk without waiting out the bound's longest
-/// wait, and the push goes on as soon as a segment is free.
+/// A pool with no free segment: the guest's writes wait as soon as they
+/// reach past what the layer holds in the pool (here, nothing), not at the
+/// bound of what is not pushed yet, and the volume says it is waiting; once
+/// segments are free the writes go on and are pushed.
 #[test]
-fn writes_to_a_pool_with_no_free_segment_wait_for_no_bound_and_are_pushed_once_one_is_freed() {
+fn writes_to_a_pool_with_no_free_segment_wait_say_so_and_go_on_once_one_is_freed() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let pool =
         Arc::new(FilePool::create(&dir.path().join("pool"), 512 * MIB, 512).expect("a pool"));
@@ -23,38 +24,54 @@ fn writes_to_a_pool_with_no_free_segment_wait_for_no_bound_and_are_pushed_once_o
     .expect("an engine");
     let volume = VolumeName::from("v");
     let disk = engine.warm(&volume).expect("warm");
-    let mut model = Model::new(size);
-    let started = Instant::now();
-    let mut state = 5u64;
-    for _ in 0..256 {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let at = (state >> 33) % (size / (256 << 10)) * (256 << 10);
-        model.write(&disk, at, &pattern(state, 256 << 10));
+    let written = Arc::new(AtomicU64::new(0));
+    let writing = {
+        let (disk, written) = (Arc::clone(&disk), Arc::clone(&written));
+        thread::spawn(move || {
+            let mut model = Model::new(size);
+            let mut state = 5u64;
+            for _ in 0..256 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let at = (state >> 33) % (size / (256 << 10)) * (256 << 10);
+                model.write(&disk, at, &pattern(state, 256 << 10));
+                written.fetch_add(1, Ordering::SeqCst);
+            }
+            disk.flush().expect("a flush");
+            model
+        })
+    };
+    let since = Instant::now();
+    while engine.waiting_volumes(Duration::from_secs(1)).is_empty() {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the volume says it is waiting"
+        );
+        thread::sleep(Duration::from_millis(50));
     }
-    disk.flush().expect("a flush");
-    let took = started.elapsed();
-    let written = stats(&engine, "v-0");
+    let waiting = stats(&engine, "v-0");
+    assert!(waiting.short, "the pool is known short: {waiting:?}");
     assert!(
-        written.end - written.pushed.min(written.end) >= 4 * size,
-        "the writes, four times the volume over, wait in the unpushed log: {written:?}"
-    );
-    assert_eq!(
-        written.escapes, 0,
-        "no write waited the bound's longest wait"
+        waiting.end - waiting.pushed.min(waiting.end) <= 4 * MIB,
+        "the writes wait before they reach past what the layer holds, not at the bound: {waiting:?}"
     );
     assert!(
-        took < Duration::from_secs(5),
-        "64 MiB written to a pool with no free segment took {took:?}"
+        written.load(Ordering::SeqCst) < 256,
+        "the guest's writes wait"
     );
 
     record.free("pool-a", 0, 512 * MIB, 4 * MIB);
+    let model = writing
+        .join()
+        .expect("the writes go on once segments are free");
     settle(&engine);
     let pushed = stats(&engine, "v-0");
     assert!(
         pushed.pushed >= pushed.end,
         "the push went on once segments were free: {pushed:?}"
     );
+    assert!(!pushed.short, "{pushed:?}");
+    assert!(engine.waiting_volumes(Duration::ZERO).is_empty());
     model.check(&disk);
 }

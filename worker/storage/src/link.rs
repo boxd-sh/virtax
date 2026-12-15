@@ -529,9 +529,23 @@ impl Cluster for Link {
         self.ask_until_read(
             crate::asked::Ask::Segment(crate::AskSegment {
                 layer: Some(wire::any_layer_out(&layer)),
+                lend: 0,
+                returns: 0,
             }),
             wire::segment_answer,
         )
+    }
+
+    fn lend(&self, layer: AnyLayer, count: u32, returns: u32) -> Vec<Segment> {
+        self.ask_until_read(
+            crate::asked::Ask::Segment(crate::AskSegment {
+                layer: Some(wire::any_layer_out(&layer)),
+                lend: count,
+                returns,
+            }),
+            wire::lent_answer,
+        )
+        .unwrap_or_default()
     }
 
     fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {

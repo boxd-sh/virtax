@@ -803,6 +803,15 @@ impl Engine {
         names
     }
 
+    /// Holds every live layer's cleaning, or lets it go on, for a test that
+    /// builds a log over its bound while the pool has room.
+    #[cfg(feature = "testing")]
+    pub fn hold_cleaning(&self, held: bool) {
+        self.shared
+            .cleaning_held
+            .store(held, std::sync::atomic::Ordering::Release);
+    }
+
     fn frozen_layer(
         &self,
         name: &LayerName,

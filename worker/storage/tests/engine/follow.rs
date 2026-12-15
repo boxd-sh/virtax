@@ -352,22 +352,28 @@ fn a_disk_refused_for_less_than_was_left_leaves_nothing_behind_and_stays_refused
     let segment = 4 * MIB;
     let size = 16 * MIB;
     let place = Place::new(128 * MIB, segment, 2 * MIB);
-    place.record.state.lock().expect("record").segments.clear();
     let volume = VolumeName::from("v");
     place
         .record
         .put("v", size, &[], Some("v-0"), Some("worker-0"));
     let mut model = Model::new(size);
     let source = place.worker("worker-0");
+    // Nothing is cleaned: the log grows past its bound, though the pool has
+    // room, and the writes stop as soon as it has.
+    source.hold_cleaning(true);
     let disk = source.warm(&volume).expect("warm");
     let mut state = 13u64;
-    for _ in 0..256 {
+    for _ in 0..1024 {
         state = next(state);
         let at = (state >> 33) % (size / (256 << 10)) * (256 << 10);
         model.write(&disk, at, &pattern(state, 256 << 10));
+        let log = stats(&source, "v-0");
+        let reached: u64 = log.live.values().sum();
+        if log.live.len() as u64 * segment > reached / 100 * LOG_BOUND_PERCENT + 2 * segment {
+            break;
+        }
     }
     disk.flush().expect("a flush");
-    place.record.free("pool-a", 0, 128 * MIB, segment);
     let released = source
         .release(&volume, Duration::from_secs(30))
         .expect("a release");
@@ -596,16 +602,11 @@ fn a_copy_a_crashed_open_held_aside_never_replaces_what_was_written_after_it() {
         .take_over(&volume, &released.tail, false)
         .expect("a take over");
     source.give_up_volume(&volume).expect("given up");
-    place
-        .record
-        .state
-        .lock()
-        .expect("record")
-        .segments
-        .retain(|segment| segment.usage != Use::Free);
+    place.pool.set_delay(Duration::from_millis(200));
     scribble(&mut model, &taken, 15, 300);
     taken.flush().expect("a flush");
     destination.stop();
+    place.pool.set_delay(Duration::ZERO);
     let again = place.worker("worker-1");
     model.check(&again.warm(&volume).expect("warm again after a restart"));
     assert!(
@@ -638,16 +639,12 @@ fn written_and_stopped(place: &Place, model: &mut Model, engine: &Arc<Engine>, d
     scribble(model, disk, 17, 50);
     disk.flush().expect("a flush");
     settle(engine);
-    place
-        .record
-        .state
-        .lock()
-        .expect("record")
-        .segments
-        .retain(|segment| segment.usage != Use::Free);
+    // The pool answers late: what is written next is not in it at the stop.
+    place.pool.set_delay(Duration::from_millis(200));
     scribble(model, disk, 18, 300);
     disk.flush().expect("a flush");
     engine.stop();
+    place.pool.set_delay(Duration::ZERO);
 }
 
 #[test]
@@ -1540,7 +1537,6 @@ fn a_held_open_pushes_nothing_further_until_it_is_resumed() {
     let engine = place.worker("worker-1");
     let disk = engine.warm(&volume).expect("warm");
     written_and_stopped(&place, &mut model, &engine, &disk);
-    place.record.free("pool-a", 0, 512 * MIB, place.segment);
     let again = place.worker("worker-1");
     let held = again.warm_until_resumed(&volume).expect("a held open");
     assert!(held.held());
