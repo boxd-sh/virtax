@@ -756,6 +756,15 @@ fn take_records(state: &mut State, gone: impl Fn(&proto::DnsRecord) -> bool) {
 /// Whether putting `records` in place of those of `zone` that `ours` picks
 /// would leave the zone as it is: its records as [`change_zone`] would
 /// write them, in the order of their keys, are already its records.
+///
+/// An invariant two builds' agreement rests on: this is decided as a change
+/// is applied, on every node. Where 0.1.10 made the update and this build
+/// skips it, 0.1.10 wrote the identical row (the same bytes, and a replaced
+/// row keeps its number), so the agreed state is the same; its only trace
+/// is the zone marked touched, after which settling looks at the zone's
+/// hosts again and, the state being settled, changes nothing. It holds
+/// because from the fifth rules no path leaves a zone's records out of key
+/// order (same_state's `from_the_fifth_rules_every_zone_s_records_...`).
 fn records_stand(
     zone: &proto::Zone,
     ours: impl Fn(&proto::DnsRecord) -> bool,

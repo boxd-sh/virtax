@@ -1049,3 +1049,43 @@ fn two_rows_of_one_key_are_refused_at_load_where_a_build_before_tables_took_them
         }
     }
 }
+
+/// From the fifth rules every zone's records stand in the order of their
+/// keys after every change applied, whatever the change: apply skips the
+/// write of a zone that would come out the same by this order alone, so
+/// the agreement of two builds rests on it.
+#[test]
+fn from_the_fifth_rules_every_zone_s_records_stand_in_the_order_of_their_keys() {
+    let key = |record: &proto::DnsRecord| {
+        (
+            record.name.clone(),
+            record.kind,
+            record.values.clone(),
+            record.ttl,
+            record.by,
+        )
+    };
+    let mut zoned = 0;
+    for rules in [5, 6] {
+        for seed in SEEDS {
+            let mut state = adapter::hold_whole(&generator::start(rules, seed));
+            for (at, change) in generator::generated(seed, steps(seed), rules)
+                .into_iter()
+                .enumerate()
+            {
+                let _ = adapter::apply(&mut state, change);
+                for zone in state.table::<virtax_cluster::state::Zones>().in_order() {
+                    zoned += usize::from(zone.records.len() > 1);
+                    assert!(
+                        zone.records
+                            .windows(2)
+                            .all(|two| key(&two[0]) <= key(&two[1])),
+                        "rules {rules} seed {seed} change {at}: zone {} out of key order",
+                        zone.id
+                    );
+                }
+            }
+        }
+    }
+    assert!(zoned > 0, "the logs make zones of several records");
+}
