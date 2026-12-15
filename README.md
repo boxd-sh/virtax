@@ -221,6 +221,31 @@ The documentation at [docs.virtax.dev](https://docs.virtax.dev) explains each pa
 - [Monitoring](https://docs.virtax.dev/setup/monitoring)
 - [How it works inside](https://docs.virtax.dev/internals/cluster-state)
 
+## What we are working on next
+
+**Making Virtax easier to self-host**
+
+- A single-node evaluation mode, to run a whole cluster on your own computer
+- More storage integrations: S3-compatible buckets, and our own simple distributed block storage with RDMA support (source coming soon)
+- More networking integrations, starting with BGP EVPN
+
+**Making Virtax easier to extend**
+
+- Simpler configuration for custom Linux kernels and inits on OCI machines
+- More examples of how the SDK and the host and guest services work
+- More integration points: eBPF programs, plugins for placement, custom API endpoints, metering, and many other places
+- RBAC and identity management
+- Virtax Apps: install them in a cluster and let your team use higher abstractions on top of the same compute layer, such as managed databases, managed Kubernetes and AI sandboxes
+
+**Making Virtax faster**
+
+- Performance work is always ongoing
+
+**Making Virtax available to everyone**
+
+- Windows support for the `vx` CLI
+- A Python SDK
+
 ## License
 
 Virtax uses three licenses.
