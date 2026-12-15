@@ -108,7 +108,14 @@ impl Shared {
             .lock()
             .map(|mut threads| std::mem::take(&mut *threads))
             .unwrap_or_default();
+        // An engine let go of on one of its own threads (the last to hold it
+        // was that thread) does not wait for that thread: it ends as it
+        // returns.
+        let current = thread::current().id();
         for thread in threads {
+            if thread.thread().id() == current {
+                continue;
+            }
             if thread.join().is_err() {
                 tracing::error!("an engine thread panicked");
             }

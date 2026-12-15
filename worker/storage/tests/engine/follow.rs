@@ -2861,6 +2861,12 @@ fn a_short_pool_gives_the_log_kept_for_a_follower_back_before_writes_wait() {
     let mut model = Model::new(8 * MIB);
     let source = place.worker("worker-0");
     let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "the kept log at a short pool",
+        Duration::from_secs(150),
+        &place,
+        &[(&source, "v-0")],
+    );
     scribble(&mut model, &disk, 6, 50);
     disk.flush().expect("a flush");
     settle(&source);

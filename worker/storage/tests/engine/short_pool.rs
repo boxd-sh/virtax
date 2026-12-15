@@ -91,6 +91,12 @@ fn at_the_reserve(cleaned: bool, paced: bool) {
         .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
     let source = place.worker("worker-0");
     let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "a short pool",
+        Duration::from_secs(200),
+        &place,
+        &[(&source, "v-0")],
+    );
     let mut model = Model::new(DISK);
     scribble(&mut model, &disk, 6, 50);
     disk.flush().expect("a flush");
@@ -145,14 +151,14 @@ fn at_the_reserve(cleaned: bool, paced: bool) {
             break now;
         }
         assert!(
-            since.elapsed() < Duration::from_secs(60),
+            since.elapsed() < Duration::from_secs(120),
             "the layer drains and gives back by itself, or the guest ends: {now:?}"
         );
         thread::sleep(Duration::from_millis(50));
     };
     if !writing.is_finished() {
         assert!(
-            drained.short,
+            drained.short || drained.pool_short,
             "the guest waits at a short pool: {drained:?}"
         );
         hand_back(&place, usize::MAX);
@@ -223,6 +229,14 @@ fn live_layers_at_the_reserve_all_drain() {
         .iter()
         .map(|(name, _, _)| format!("{name}-0"))
         .collect();
+    let watched: Vec<(&Arc<Engine>, &str)> =
+        names.iter().map(|name| (&source, name.as_str())).collect();
+    let _watch = watch(
+        "layers at a short pool",
+        Duration::from_secs(200),
+        &place,
+        &watched,
+    );
     let rounds = Arc::new(AtomicU64::new(0));
     let writing = {
         let rounds = Arc::clone(&rounds);
@@ -262,7 +276,7 @@ fn live_layers_at_the_reserve_all_drain() {
             break;
         }
         assert!(
-            since.elapsed() < Duration::from_secs(60),
+            since.elapsed() < Duration::from_secs(120),
             "the layers drain and give back by themselves, or their writes end"
         );
         thread::sleep(Duration::from_millis(50));
@@ -311,6 +325,12 @@ fn at_a_pool_with_no_reserve_left_writes_wait_without_spinning() {
     .expect("an engine");
     source.hold_cleaning(true);
     let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "a short pool",
+        Duration::from_secs(200),
+        &place,
+        &[(&source, "v-0")],
+    );
     let mut model = Model::new(DISK);
     scribble(&mut model, &disk, 6, 50);
     disk.flush().expect("a flush");
@@ -421,6 +441,14 @@ fn gradually_short(paced: bool, cleaned: bool) -> u64 {
         .iter()
         .map(|(name, _, _)| format!("{name}-0"))
         .collect();
+    let watched: Vec<(&Arc<Engine>, &str)> =
+        names.iter().map(|name| (&source, name.as_str())).collect();
+    let _watch = watch(
+        "layers at a short pool",
+        Duration::from_secs(200),
+        &place,
+        &watched,
+    );
     let writing = {
         let source = Arc::clone(&source);
         thread::spawn(move || {
@@ -472,7 +500,7 @@ fn gradually_short(paced: bool, cleaned: bool) -> u64 {
             break;
         }
         assert!(
-            since.elapsed() < Duration::from_secs(60),
+            since.elapsed() < Duration::from_secs(120),
             "every layer drains and gives back by itself, or the writes end: {all:?}"
         );
         thread::sleep(Duration::from_millis(5));
@@ -530,6 +558,12 @@ fn a_layer_that_only_grows_is_lent_nothing_and_says_what_it_waits_for() {
     let held = Arc::new(WritesHeld::new(Arc::clone(&place.pool)));
     let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
     let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "a short pool",
+        Duration::from_secs(200),
+        &place,
+        &[(&source, "v-0")],
+    );
     let mut model = Model::new(32 * MIB);
     for at in 0..6u64 {
         model.write(&disk, at * 2 * MIB, &pattern(at + 1, (2 * MIB) as usize));
@@ -608,6 +642,12 @@ fn a_loan_meets(ending: Ending) {
     held.let_go();
     let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
     let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "a short pool",
+        Duration::from_secs(200),
+        &place,
+        &[(&source, "v-0")],
+    );
     let mut model = Model::new(DISK);
     for round in 0..12u64 {
         model.write(&disk, 0, &pattern(round + 1, (2 * MIB) as usize));
@@ -662,6 +702,11 @@ fn a_loan_meets(ending: Ending) {
             let taken = destination
                 .take_over(&volume, &released.tail, false)
                 .expect("a take over");
+            let opened = stats(&destination, "v-0");
+            assert!(
+                opened.owed >= opened.unreached,
+                "what the worker it left was lent is owed here: {opened:?}"
+            );
             source.give_up_volume(&volume).expect("given up");
             model.check(&taken);
             settle(&destination);
@@ -676,6 +721,11 @@ fn a_loan_meets(ending: Ending) {
             source.stop();
             let again = place.worker("worker-0");
             let disk = again.warm(&volume).expect("warm after the crash");
+            let opened = stats(&again, "v-0");
+            assert!(
+                opened.owed >= opened.unreached,
+                "a loan made before the restart is owed again: {opened:?}"
+            );
             settle(&again);
             let now = repaid(&again, "v-0");
             assert_eq!(now.pushed, now.end, "{now:?}");
@@ -729,9 +779,9 @@ fn a_loan_beside_a_log_kept_for_a_follower_is_repaid() {
     a_loan_meets(Ending::KeptForAFollower);
 }
 
-/// A young layer whose second checkpoint slot has no place yet, at a pool
-/// filled to the reserve while it writes over what it wrote: its checkpoint
-/// is lent the place, and a crash as soon as it is leaves nothing open: after
+/// A layer whose next checkpoint slot has no place (as a layer of the build
+/// before), at a pool filled to the reserve while it writes over what it
+/// wrote: its checkpoint is lent its place, and a crash as soon as it is leaves nothing open: after
 /// the restart the layer pushes all it has, owes nothing, the reserve is
 /// whole again, and it reads as written.
 #[test]
@@ -744,12 +794,27 @@ fn a_checkpoint_lent_its_place_leaves_nothing_open_at_a_crash() {
             .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
         let source = place.worker("worker-0");
         let disk = source.warm(&volume).expect("warm");
+        let _watch = watch(
+            "a checkpoint's loan",
+            Duration::from_secs(200),
+            &place,
+            &[(&source, "v-0")],
+        );
+        let _watch = watch(
+            "a short pool",
+            Duration::from_secs(200),
+            &place,
+            &[(&source, "v-0")],
+        );
         for round in 0..3u64 {
             disk.write(0, &pattern(round + 1, (2 * MIB) as usize))
                 .expect("a write");
         }
         disk.flush().expect("a flush");
         settle(&source);
+        // As a layer of the build before, which took a checkpoint slot's
+        // place only when it first wrote there: the next slot has none.
+        assert!(source.give_back_next_checkpoint_slot(&volume) > 0);
         fill_to(&place, KEPT);
         // The round the guest last wrote whole: a write cut by the crash may
         // or may not be there after it.

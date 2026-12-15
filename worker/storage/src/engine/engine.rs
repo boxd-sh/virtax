@@ -144,6 +144,9 @@ pub struct Engine {
     followers: Mutex<HashMap<VolumeName, Arc<follow::Follower>>>,
     doors: Mutex<HashMap<LayerName, Arc<Mutex<()>>>>,
     pushing: Mutex<Vec<Arc<Layer>>>,
+    /// The worker's room as last answered: free, kept, the band then, and
+    /// when.
+    last_room: Mutex<Option<(u64, u64, u64, Instant)>>,
     /// The places granted to a held live layer that hold no header of it, by
     /// volume: given back once it is resumed, as the worker it came from may
     /// still write them until then.
@@ -228,6 +231,7 @@ impl Engine {
             followers: Mutex::new(HashMap::new()),
             doors: Mutex::new(HashMap::new()),
             pushing: Mutex::new(Vec::new()),
+            last_room: Mutex::new(None),
             held_strays: Mutex::default(),
             forgetting: RwLock::new(()),
             forgot: std::sync::atomic::AtomicU64::new(0),
@@ -300,6 +304,9 @@ impl Engine {
         let was = layers
             .iter()
             .any(|layer| layer.pool_short.load(std::sync::atomic::Ordering::Acquire));
+        if let Ok(mut seen) = self.last_room.lock() {
+            *seen = Some((free, kept, band, Instant::now()));
+        }
         let short = match was {
             false => free <= kept + band,
             true => free <= kept + band + (band / 2).max(2),
@@ -317,7 +324,9 @@ impl Engine {
             layer
                 .pool_short
                 .store(short, std::sync::atomic::Ordering::Release);
-            if !short {
+            // A write waiting for room is looked at again once the pool is
+            // no longer short, not every look.
+            if was && !short {
                 layer.wake();
             }
         }
@@ -517,6 +526,7 @@ impl Engine {
     }
 
     fn start_pushing(&self, layer: &Arc<Layer>) {
+        layer.owe_what_it_would_give_back();
         let before = self
             .pushing
             .lock()
@@ -862,6 +872,27 @@ impl Engine {
             .collect();
         names.sort();
         names
+    }
+
+    /// Gives back the places of the checkpoint slot `volume`'s live layer
+    /// writes next, as a layer of the build before had none there until it
+    /// first wrote that slot: how many.
+    #[cfg(feature = "testing")]
+    pub fn give_back_next_checkpoint_slot(&self, volume: &VolumeName) -> usize {
+        let Some(live) = self.disk(volume).and_then(|disk| disk.chain().live.clone()) else {
+            return 0;
+        };
+        super::layer::give_back_next_checkpoint_slot(&self.shared, &live)
+    }
+
+    /// The worker's room as last answered: free, kept, the band then, and
+    /// how long ago.
+    pub fn last_room(&self) -> Option<(u64, u64, u64, Duration)> {
+        self.last_room
+            .lock()
+            .ok()
+            .and_then(|seen| *seen)
+            .map(|(free, kept, band, at)| (free, kept, band, at.elapsed()))
     }
 
     /// Holds every live layer's cleaning, or lets it go on, for a test that

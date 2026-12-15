@@ -526,6 +526,60 @@ impl PoolIo for WritesHeld {
     }
 }
 
+/// Fails the run, with every watched layer's state and the pool's, when a
+/// test has not ended by its limit: a stall shows what waits on what.
+struct Watch {
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+    }
+}
+
+fn watch(what: &str, limit: Duration, place: &Place, layers: &[(&Arc<Engine>, &str)]) -> Watch {
+    let done = Arc::new(AtomicBool::new(false));
+    let watched: Vec<(Arc<Engine>, String)> = layers
+        .iter()
+        .map(|(engine, layer)| (Arc::clone(engine), (*layer).to_owned()))
+        .collect();
+    let record = Arc::clone(&place.record.state);
+    let (what, ended) = (what.to_owned(), Arc::clone(&done));
+    thread::spawn(move || {
+        let since = Instant::now();
+        while since.elapsed() < limit {
+            if ended.load(Ordering::SeqCst) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let (free, kept) = {
+            let state = record
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (state.free(), state.kept)
+        };
+        // Past the harness's capture of what a test says: it exits next.
+        use std::io::Write;
+        let mut err = std::io::stderr();
+        let _ = writeln!(
+            err,
+            "WATCH {what}: not ended within {limit:?}; the pool: {free} free, {kept} kept"
+        );
+        for (engine, layer) in &watched {
+            let _ = writeln!(
+                err,
+                "WATCH {what}: {layer}: room seen {:?}; {:?}",
+                engine.last_room(),
+                engine.log_stats(&LayerName::from(layer.as_str()))
+            );
+        }
+        std::process::exit(101);
+    });
+    Watch { done }
+}
+
 struct Model {
     bytes: Vec<u8>,
 }
