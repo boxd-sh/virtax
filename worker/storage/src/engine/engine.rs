@@ -371,9 +371,14 @@ impl Engine {
             }
         }
         for layer in &layers {
-            layer
+            let before = layer
                 .pool_short
-                .store(short, std::sync::atomic::Ordering::Release);
+                .swap(short, std::sync::atomic::Ordering::AcqRel);
+            if short && !before {
+                layer
+                    .short_spells
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
             // A write waiting for room is looked at again once the pool is
             // no longer short, not every look.
             if was && !short {

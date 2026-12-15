@@ -91,6 +91,14 @@ pub struct Layer {
     /// room before grants are refused, so that no tail outruns what the
     /// layer could borrow.
     pub(super) pool_short: std::sync::atomic::AtomicBool,
+    /// How many times a look has found the pool short for this layer.
+    pub(super) short_spells: std::sync::atomic::AtomicU64,
+    /// Segments with no place a guest's append began while the layer saw
+    /// the pool short: C keeps this at none.
+    guest_begun_while_short: std::sync::atomic::AtomicU64,
+    /// Segments with no place the cleaner began while the layer saw the
+    /// pool short, moving what it empties.
+    cleaner_begun_while_short: std::sync::atomic::AtomicU64,
     /// How many segments with no place yet the guest's writes may begin
     /// before the worker's room is looked at again (Engine::look_at_room):
     /// the band holds between looks, whatever the load. u64::MAX while the
@@ -344,6 +352,15 @@ pub struct LogStats {
     pub room_wanted: u64,
     /// Whether the worker's room is within the band over what it keeps.
     pub pool_short: bool,
+    /// How many times a look has found the pool short: a spell of being
+    /// short is the same while this does not change.
+    pub short_spells: u64,
+    /// Segments with no place a guest's append began while the layer saw
+    /// the pool short.
+    pub guest_begun_while_short: u64,
+    /// Segments with no place the cleaner began while the layer saw the
+    /// pool short.
+    pub cleaner_begun_while_short: u64,
     /// Whether the push waits for a segment the pool has none of.
     pub starved: bool,
     /// Segments the log has written into, past what is pushed, that hold
@@ -433,6 +450,9 @@ impl Layer {
             starved: std::sync::atomic::AtomicBool::new(false),
             short: std::sync::atomic::AtomicBool::new(false),
             pool_short: std::sync::atomic::AtomicBool::new(false),
+            short_spells: std::sync::atomic::AtomicU64::new(0),
+            guest_begun_while_short: std::sync::atomic::AtomicU64::new(0),
+            cleaner_begun_while_short: std::sync::atomic::AtomicU64::new(0),
             may_begin: std::sync::atomic::AtomicU64::new(u64::MAX),
             begun_since_look: std::sync::atomic::AtomicU64::new(0),
             unlent: Mutex::new(None),
@@ -574,16 +594,21 @@ impl Layer {
         }
         // While the pool is short the guest's writes are appended only by
         // their own, which wait for room (Layer::wait_for_room).
-        let drained =
-            match self.throttled.load(std::sync::atomic::Ordering::Acquire) || self.is_short() {
-                true => Vec::new(),
-                false => self.drained(),
-            };
+        let short = self.is_short();
+        let drained = match self.throttled.load(std::sync::atomic::Ordering::Acquire) || short {
+            true => Vec::new(),
+            false => self.drained(),
+        };
         writes.extend(
             drained
                 .iter()
                 .flat_map(|queued| queued.writes.iter().map(Owned::write)),
         );
+        if short {
+            let (_, begun) = self.reach(&log, &writes);
+            self.cleaner_begun_while_short
+                .fetch_add(begun, std::sync::atomic::Ordering::AcqRel);
+        }
         let appended = self.append_locked(&mut log, &writes);
         Self::answer(&drained, &appended);
         drop(log);
@@ -861,6 +886,13 @@ impl Layer {
             unreached,
             room_wanted: self.room_wanted.load(std::sync::atomic::Ordering::Acquire),
             pool_short: self.pool_short.load(std::sync::atomic::Ordering::Acquire),
+            short_spells: self.short_spells.load(std::sync::atomic::Ordering::Acquire),
+            guest_begun_while_short: self
+                .guest_begun_while_short
+                .load(std::sync::atomic::Ordering::Acquire),
+            cleaner_begun_while_short: self
+                .cleaner_begun_while_short
+                .load(std::sync::atomic::Ordering::Acquire),
             starved: self.starved.load(std::sync::atomic::Ordering::Acquire),
             unplaced,
             waiting_since: self
@@ -1030,10 +1062,10 @@ impl Layer {
         for queued in &drained {
             all.extend(queued.writes.iter().map(Owned::write));
         }
-        let mut log = self.wait_for_room(log, &all);
+        let (mut log, saw_short) = self.wait_for_room(log, &all);
         self.waiting_since
             .store(0, std::sync::atomic::Ordering::Relaxed);
-        self.spend_begun(&log, &all);
+        self.spend_begun(&log, &all, saw_short);
         let appended = if log.phase == Phase::Live && !log.released {
             let before = log.end;
             let appended = self.append_locked(&mut log, &all);
@@ -1224,26 +1256,32 @@ impl Layer {
     /// when they would begin a segment with no place and the layer has spent
     /// what it may begin before the worker's room is looked at again. With room, none:
     /// the guest's writes never wait for the pool.
-    fn guest_waits_through(&self, log: &Log, writes: &[Write<'_>]) -> Option<u32> {
+    /// Also answers whether the layer saw the pool short.
+    fn guest_waits_through(&self, log: &Log, writes: &[Write<'_>]) -> (Option<u32>, bool) {
         let short = self.is_short();
         let budget = self.may_begin.load(std::sync::atomic::Ordering::Acquire);
         if !short && budget == u64::MAX {
-            return None;
+            return (None, short);
         }
         let (unheld, begun) = self.reach(log, writes);
-        match short {
+        let through = match short {
             true => unheld,
             // A budget not yet spent lets a write begin what it begins: a
             // write that begins more than is left would else wait at every
             // look for a share it never gets.
             false => unheld.filter(|_| begun > 0 && budget == 0),
-        }
+        };
+        (through, short)
     }
 
     /// Counts against the layer's budget the segments with no place that
     /// `writes`, about to be appended, begin.
-    fn spend_begun(&self, log: &Log, writes: &[Write<'_>]) {
+    fn spend_begun(&self, log: &Log, writes: &[Write<'_>], saw_short: bool) {
         let (_, begun) = self.reach(log, writes);
+        if saw_short {
+            self.guest_begun_while_short
+                .fetch_add(begun, std::sync::atomic::Ordering::AcqRel);
+        }
         self.begun_since_look
             .fetch_add(begun, std::sync::atomic::Ordering::AcqRel);
         if self.may_begin.load(std::sync::atomic::Ordering::Acquire) == u64::MAX {
@@ -1268,15 +1306,19 @@ impl Layer {
     /// reach past what the layer holds in the pool: the unpushed tail stays a
     /// segment or two, and a loan with it. The push asks for room again as
     /// the layer gives some back. The wait is said as the bound's is (the
-    /// volume is waiting), and in the log every ROOM_SAID_EVERY.
+    /// volume is waiting), and in the log every ROOM_SAID_EVERY. Also answers
+    /// whether the layer saw the pool short when the write went on.
     fn wait_for_room<'g>(
         &self,
         mut log: MutexGuard<'g, Log>,
         writes: &[Write<'_>],
-    ) -> MutexGuard<'g, Log> {
+    ) -> (MutexGuard<'g, Log>, bool) {
         let mut since: Option<(Instant, Instant)> = None;
+        let mut saw_short = false;
         while log.phase == Phase::Live && !log.dropped && !log.released {
-            let Some(through) = self.guest_waits_through(&log, writes) else {
+            let (through, short) = self.guest_waits_through(&log, writes);
+            saw_short = short;
+            let Some(through) = through else {
                 break;
             };
             let (began, said) = since.get_or_insert_with(|| {
@@ -1302,7 +1344,7 @@ impl Layer {
         {
             tracing::info!(layer = %self.name, waited_ms = began.elapsed().as_millis(), "a write that waited for room in the pool is written");
         }
-        log
+        (log, saw_short)
     }
 
     fn append_batch(&self, log: &mut Log, writes: &[Write<'_>]) -> Result<(), AppendError> {

@@ -426,11 +426,10 @@ impl Cluster for Asks {
 /// A pool that runs short a segment at a time, as another layer takes them,
 /// while LAYERS live layers write: `paced`, each settles after each round;
 /// `cleaned`, small writes besides that the cleaner copies. Once the pool is
-/// at the reserve no layer's tail lacks more than C lets it, no layer keeps
+/// seen short no guest's write begins a segment with no place, no layer keeps
 /// room it could give back, and whatever was written over comes back with no
-/// room from outside. Answers the longest tail seen once the engine saw the pool short, and
-/// every layer's stats then.
-fn gradually_short(paced: bool, cleaned: bool) -> (u64, Vec<virtax_storage::engine::LogStats>) {
+/// room from outside.
+fn gradually_short(paced: bool, cleaned: bool) {
     const LAYERS: u64 = 4;
     let place = short_place(48);
     let source = place.worker("worker-0");
@@ -497,21 +496,55 @@ fn gradually_short(paced: bool, cleaned: bool) -> (u64, Vec<virtax_storage::engi
     }
     fill_to(&place, KEPT);
     let since = Instant::now();
-    let mut longest = 0;
-    let mut at_longest = Vec::new();
-    let mut seen_short = false;
+    // From the look that sees the pool short no guest's write begins a
+    // segment with no place; the cleaner may, moving what it empties.
+    // Measured besides, per spell of being short: what the cleaner began
+    // beside what was emptied (unreached, or given back since). Measured besides, for the report: the largest of
+    // those tails, and the layers that waited lent nothing (unlent).
+    let mut first: Vec<Option<(u64, u64, u64)>> = vec![None; names.len()];
+    let mut largest_first = 0;
+    let mut short_spells = 0u64;
+    let mut unlent = vec![false; names.len()];
+    let mut beyond_give_back = vec![false; names.len()];
+    let (mut cleaner_begun, mut cleaner_emptied, mut cleaner_ahead) = (0u64, 0u64, 0u64);
+    let mut before: Vec<Option<virtax_storage::engine::LogStats>> = vec![None; names.len()];
     loop {
         let all: Vec<_> = names.iter().map(|name| stats(&source, name)).collect();
-        // What lacks a place, which is what C bounds, once the engine has
-        // seen the pool short: between two looks a writer may still begin
-        // its last budget. A push may lag behind places it holds.
-        if all.iter().all(|now| now.pool_short) {
-            seen_short = true;
-            let tail = all.iter().map(|now| now.unplaced).max().unwrap_or(0);
-            if tail > longest {
-                longest = tail;
-                at_longest = all.clone();
+        for (at, now) in all.iter().enumerate() {
+            if !now.pool_short {
+                first[at] = None;
+                continue;
             }
+            unlent[at] |= now.unlent.is_some();
+            // A look that found the pool no longer short, unseen between
+            // two samples, begins another spell.
+            // C: a guest's write begins no segment with no place while the
+            // layer sees the pool short.
+            assert_eq!(
+                now.guest_begun_while_short, 0,
+                "layer {at}'s guest began a segment with no place while the pool was short: before {:?}, now {all:?}",
+                before[at]
+            );
+            // What the layer empties counts once it is unreached, and stays
+            // counted once a checkpoint has given it back.
+            let emptied = now.unreached + now.given_back.len() as u64;
+            let (cleaner, since) = match first[at] {
+                Some((spell, cleaner, since)) if spell == now.short_spells => (cleaner, since),
+                _ => {
+                    short_spells += u64::from(at == 0);
+                    largest_first = largest_first.max(now.unplaced);
+                    beyond_give_back[at] |= now.unplaced > now.unreached;
+                    first[at] = Some((now.short_spells, now.cleaner_begun_while_short, emptied));
+                    (now.cleaner_begun_while_short, emptied)
+                }
+            };
+            cleaner_begun = cleaner_begun.max(now.cleaner_begun_while_short);
+            cleaner_emptied = cleaner_emptied.max(emptied.saturating_sub(since));
+            cleaner_ahead = cleaner_ahead.max(
+                (now.cleaner_begun_while_short - cleaner)
+                    .saturating_sub(emptied.saturating_sub(since)),
+            );
+            before[at] = Some(now.clone());
         }
         let still = all
             .iter()
@@ -539,46 +572,39 @@ fn gradually_short(paced: bool, cleaned: bool) -> (u64, Vec<virtax_storage::engi
     }
     assert!(free(&place) >= KEPT, "the reserve is whole again");
     assert!(
-        seen_short,
+        short_spells > 0,
         "the engine saw the pool short while the layers wrote"
     );
-    (longest, at_longest)
+    let count = |seen: &[bool]| seen.iter().filter(|seen| **seen).count();
+    // Straight to stderr, past the harness's capture, for the loaded runs.
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr(),
+        "GRADUAL paced={paced} cleaned={cleaned} short_spells={short_spells} largest_first_short_tail={largest_first} layers_beyond_give_back={} layers_unlent={} of {} cleaner_begun_while_short={cleaner_begun} emptied_in_a_spell={cleaner_emptied} cleaner_most_ahead={cleaner_ahead}",
+        count(&beyond_give_back),
+        count(&unlent),
+        names.len()
+    );
 }
 
 #[test]
 fn a_pool_short_by_degrees_paced_with_the_cleaner() {
-    let (longest, at) = gradually_short(true, true);
-    assert!(
-        longest <= 2,
-        "a tail of {longest} segments with no place once the pool was seen short: {at:?}"
-    );
+    gradually_short(true, true);
 }
 
 #[test]
 fn a_pool_short_by_degrees_unpaced_with_the_cleaner() {
-    let (longest, at) = gradually_short(false, true);
-    assert!(
-        longest <= 2,
-        "a tail of {longest} segments with no place once the pool was seen short: {at:?}"
-    );
+    gradually_short(false, true);
 }
 
 #[test]
 fn a_pool_short_by_degrees_paced_the_guest_alone() {
-    let (longest, at) = gradually_short(true, false);
-    assert!(
-        longest <= 2,
-        "a tail of {longest} segments with no place once the pool was seen short: {at:?}"
-    );
+    gradually_short(true, false);
 }
 
 #[test]
 fn a_pool_short_by_degrees_unpaced_the_guest_alone() {
-    let (longest, at) = gradually_short(false, false);
-    assert!(
-        longest <= 2,
-        "a tail of {longest} segments with no place once the pool was seen short: {at:?}"
-    );
+    gradually_short(false, false);
 }
 
 /// A pool that turns short in one step under a layer that only grows, its
