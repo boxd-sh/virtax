@@ -43,12 +43,13 @@ fn reads_its_first_block(disk: &Disk, frozen: usize) {
 /// A warm of a chain with a layer this engine has open already (another
 /// volume's chain shares it), a layer with a stray place held for it, and a
 /// layer the pool has nothing of: what it tells and keeps, and how it fails,
-/// read ahead or not.
-fn warm_of_a_mixed_chain(read_ahead: usize) -> (Vec<Told>, String, bool) {
+/// read ahead or not. The layer the pool lacks is in the second chunk, so
+/// it fails after a whole chunk is opened.
+fn warm_of_a_mixed_chain(read_ahead: usize) -> (Vec<Told>, String, bool, Vec<LayerName>) {
     let place = Place::small();
     let engine = place.worker("worker-0");
     engine.read_ahead_at_most(read_ahead);
-    dropped_chain(&place, &engine, "v", 6);
+    dropped_chain(&place, &engine, "v", 20);
     place
         .record
         .put("w", SIZE, &["v-0"], Some("w-0"), Some("worker-0"));
@@ -67,7 +68,7 @@ fn warm_of_a_mixed_chain(read_ahead: usize) -> (Vec<Told>, String, bool) {
             by: NodeName::from("worker-0"),
             layer: AnyLayer::Disk(LayerName::from("v-2")),
         };
-        let missing = AnyLayer::Disk(LayerName::from("v-4"));
+        let missing = AnyLayer::Disk(LayerName::from("v-18"));
         state
             .segments
             .retain(|segment| segment.layer() != Some(&missing));
@@ -79,7 +80,12 @@ fn warm_of_a_mixed_chain(read_ahead: usize) -> (Vec<Told>, String, bool) {
         Err(error) => error.to_string(),
     };
     let told = place.record.told()[since..].to_vec();
-    (told, failed, engine.disk(&VolumeName::from("v")).is_some())
+    (
+        told,
+        failed,
+        engine.disk(&VolumeName::from("v")).is_some(),
+        engine.known_layers(),
+    )
 }
 
 /// Reading a chain's layers ahead of opening them changes nothing a warm
@@ -101,10 +107,16 @@ fn a_warm_read_ahead_tells_keeps_and_fails_as_one_read_at_each_turn() {
         "the stray is given back: {:?}",
         at_each_turn.0
     );
+    assert!(
+        at_each_turn.3.contains(&LayerName::from("v-15")),
+        "the first chunk is opened before the failure: {:?}",
+        at_each_turn.3
+    );
     assert_eq!(read_ahead, at_each_turn);
 }
 
-/// A warm of a long chain holds at most one chunk of layers read ahead.
+/// A warm of a long chain holds one chunk of layers read ahead at a time:
+/// all 16 of the first, and each later chunk its own, given back between.
 #[test]
 fn a_long_chain_is_read_ahead_a_chunk_at_a_time() {
     let place = Place::small();
@@ -112,10 +124,10 @@ fn a_long_chain_is_read_ahead_a_chunk_at_a_time() {
     dropped_chain(&place, &engine, "v", 40);
     let disk = engine.warm(&VolumeName::from("v")).expect("a warm");
     reads_its_first_block(&disk, 40);
-    let held = engine.read_ahead_held_most();
-    assert!(
-        (1..=16).contains(&held),
-        "{held} layers held read ahead at once"
+    assert_eq!(
+        engine.read_ahead_held_most_and_given(),
+        (16, 40),
+        "the most held at once, and the leaves given over the three chunks"
     );
 }
 
@@ -142,7 +154,7 @@ fn warms_at_once_never_read_ahead_more_than_the_engine_gives_leave_to() {
             });
         }
     });
-    let held = engine.read_ahead_held_most();
+    let (held, _) = engine.read_ahead_held_most_and_given();
     assert!(
         (1..=8).contains(&held),
         "{held} layers held read ahead at once"

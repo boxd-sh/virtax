@@ -59,29 +59,37 @@ const AHEAD_BODY: u64 = 1 << 20;
 /// before reading ahead.
 const READ_AHEAD: usize = 16;
 
-/// The engine's leave to read layers ahead of opening them: how many are free.
+/// The engine's leave to read layers ahead of opening them: how many are
+/// held now, the most held at once, and how many were ever given.
 #[derive(Debug)]
 struct ReadingAhead {
-    free: Mutex<(usize, usize)>,
+    held: Mutex<Held>,
     limit: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Debug, Default)]
+struct Held {
+    now: usize,
+    most: usize,
+    given: usize,
 }
 
 impl ReadingAhead {
     fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
-            free: Mutex::new((limit, 0)),
+            held: Mutex::new(Held::default()),
             limit: std::sync::atomic::AtomicUsize::new(limit),
         })
     }
 
     /// As many of `wanted` leaves as are free, never waiting.
     fn take(self: &Arc<Self>, wanted: usize) -> Vec<Ahead> {
-        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         let limit = self.limit.load(std::sync::atomic::Ordering::Relaxed);
-        let held = limit.saturating_sub(free.0);
-        let given = wanted.min(free.0);
-        free.0 -= given;
-        free.1 = free.1.max(held + given);
+        let given = wanted.min(limit.saturating_sub(held.now));
+        held.now += given;
+        held.most = held.most.max(held.now);
+        held.given += given;
         (0..given).map(|_| Ahead(Arc::clone(self))).collect()
     }
 }
@@ -92,8 +100,8 @@ struct Ahead(Arc<ReadingAhead>);
 
 impl Drop for Ahead {
     fn drop(&mut self) {
-        let mut free = self.0.free.lock().unwrap_or_else(PoisonError::into_inner);
-        free.0 += 1;
+        let mut held = self.0.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.now -= 1;
     }
 }
 
@@ -762,28 +770,37 @@ impl Engine {
 
     /// Sets how many frozen layers this engine reads ahead of opening them
     /// (0: each at its turn), for the tests that compare a warm both ways.
-    #[doc(hidden)]
+    #[cfg(feature = "testing")]
     pub fn read_ahead_at_most(&self, layers: usize) {
-        let mut free = self
-            .reading_ahead
-            .free
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let limit = self
-            .reading_ahead
+        self.reading_ahead
             .limit
-            .swap(layers, std::sync::atomic::Ordering::Relaxed);
-        free.0 = (free.0 + layers).saturating_sub(limit);
+            .store(layers, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The most frozen layers this engine has held read ahead at once.
-    #[doc(hidden)]
-    pub fn read_ahead_held_most(&self) -> usize {
-        self.reading_ahead
-            .free
+    /// The most frozen layers this engine has held read ahead at once, and
+    /// how many leaves to read one ahead it has given in all.
+    #[cfg(feature = "testing")]
+    pub fn read_ahead_held_most_and_given(&self) -> (usize, usize) {
+        let held = self
+            .reading_ahead
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (held.most, held.given)
+    }
+
+    /// The layers this engine has open, by name.
+    #[cfg(feature = "testing")]
+    pub fn known_layers(&self) -> Vec<LayerName> {
+        let mut names: Vec<LayerName> = self
+            .layers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .1
+            .keys()
+            .cloned()
+            .collect();
+        names.sort();
+        names
     }
 
     fn frozen_layer(

@@ -5642,6 +5642,7 @@ dependencies = [
  "virtax-machine",
  "virtax-pool",
  "virtax-program",
+ "virtax-storage",
  "virtio-queue",
  "vm-memory",
  "vmm-sys-util",

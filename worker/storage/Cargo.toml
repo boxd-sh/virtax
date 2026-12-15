@@ -37,9 +37,13 @@ protox.workspace = true
 tonic-prost-build.workspace = true
 
 [dev-dependencies]
+virtax-storage = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 vhost = { workspace = true, features = ["vhost-user-frontend"] }
 tokio = { workspace = true, features = ["sync"] }
+
+[features]
+testing = []
 
 [lints]
 workspace = true
