@@ -428,8 +428,9 @@ impl Cluster for Asks {
 /// `cleaned`, small writes besides that the cleaner copies. Once the pool is
 /// at the reserve no layer's tail lacks more than C lets it, no layer keeps
 /// room it could give back, and whatever was written over comes back with no
-/// room from outside. Answers the longest tail seen at the reserve.
-fn gradually_short(paced: bool, cleaned: bool) -> u64 {
+/// room from outside. Answers the longest tail seen once the engine saw the pool short, and
+/// every layer's stats then.
+fn gradually_short(paced: bool, cleaned: bool) -> (u64, Vec<virtax_storage::engine::LogStats>) {
     const LAYERS: u64 = 4;
     let place = short_place(48);
     let source = place.worker("worker-0");
@@ -497,12 +498,20 @@ fn gradually_short(paced: bool, cleaned: bool) -> u64 {
     fill_to(&place, KEPT);
     let since = Instant::now();
     let mut longest = 0;
+    let mut at_longest = Vec::new();
+    let mut seen_short = false;
     loop {
         let all: Vec<_> = names.iter().map(|name| stats(&source, name)).collect();
-        // What lacks a place, which is what C bounds; a push may lag behind
-        // places it holds on a loaded machine.
-        if free(&place) <= KEPT {
-            longest = longest.max(all.iter().map(|now| now.unplaced).max().unwrap_or(0));
+        // What lacks a place, which is what C bounds, once the engine has
+        // seen the pool short: between two looks a writer may still begin
+        // its last budget. A push may lag behind places it holds.
+        if all.iter().all(|now| now.pool_short) {
+            seen_short = true;
+            let tail = all.iter().map(|now| now.unplaced).max().unwrap_or(0);
+            if tail > longest {
+                longest = tail;
+                at_longest = all.clone();
+            }
         }
         let still = all
             .iter()
@@ -529,42 +538,46 @@ fn gradually_short(paced: bool, cleaned: bool) -> u64 {
         model.check(disk);
     }
     assert!(free(&place) >= KEPT, "the reserve is whole again");
-    longest
+    assert!(
+        seen_short,
+        "the engine saw the pool short while the layers wrote"
+    );
+    (longest, at_longest)
 }
 
 #[test]
 fn a_pool_short_by_degrees_paced_with_the_cleaner() {
-    let longest = gradually_short(true, true);
+    let (longest, at) = gradually_short(true, true);
     assert!(
         longest <= 2,
-        "a tail of {longest} segments with no place at the reserve"
+        "a tail of {longest} segments with no place once the pool was seen short: {at:?}"
     );
 }
 
 #[test]
 fn a_pool_short_by_degrees_unpaced_with_the_cleaner() {
-    let longest = gradually_short(false, true);
+    let (longest, at) = gradually_short(false, true);
     assert!(
         longest <= 2,
-        "a tail of {longest} segments with no place at the reserve"
+        "a tail of {longest} segments with no place once the pool was seen short: {at:?}"
     );
 }
 
 #[test]
 fn a_pool_short_by_degrees_paced_the_guest_alone() {
-    let longest = gradually_short(true, false);
+    let (longest, at) = gradually_short(true, false);
     assert!(
         longest <= 2,
-        "a tail of {longest} segments with no place at the reserve"
+        "a tail of {longest} segments with no place once the pool was seen short: {at:?}"
     );
 }
 
 #[test]
 fn a_pool_short_by_degrees_unpaced_the_guest_alone() {
-    let longest = gradually_short(false, false);
+    let (longest, at) = gradually_short(false, false);
     assert!(
         longest <= 2,
-        "a tail of {longest} segments with no place at the reserve"
+        "a tail of {longest} segments with no place once the pool was seen short: {at:?}"
     );
 }
 
