@@ -226,6 +226,7 @@ The documentation at [docs.virtax.dev](https://docs.virtax.dev) explains each pa
 **Making Virtax easier to self-host**
 
 - A single-node evaluation mode, to run a whole cluster on your own computer
+- Installer support for cloud providers, starting with GCP and AWS
 - More storage integrations: S3-compatible buckets, and our own simple distributed block storage with RDMA support (source coming soon)
 - More networking integrations, starting with BGP EVPN
 - IPv6 for machines
