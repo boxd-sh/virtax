@@ -2311,6 +2311,8 @@ worker_up() {
         diff <(tr ' ' '\n' <<<"$(cat "$keep/argv-worker")") <(tr ' ' '\n' <<<"$worker") | sed 's/^/  argv: /' || :
     fi
     echo "$host is up ($which programs): storage and worker run, the worker listens, its stop timeout is 60 s, virtax-net0 has $(ip -4 -o addr show virtax-net0 | awk '{print $4}' | tr '\n' ' ')"
+    # Up again: the mark of the drained down no longer tells of this worker's state, and rollout return goes by it.
+    rm -f "$keep/down-drained"
 }
 
 # Puts back what worker_swap replaced (the programs, and the module when it

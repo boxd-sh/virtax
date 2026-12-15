@@ -373,6 +373,10 @@ result "return refuses a worker with no command lines kept, and says how to keep
 setup downmark; look "$nothing" "$node/bin"; export VIRTAX_BOOT_ID_FILE=$root/boot; echo boot-one > "$VIRTAX_BOOT_ID_FILE"
 ( eval "$(sed -n '/^worker_down() {/,/^}/p' "$tool")"; pids_named() { :; }; worker_down worker-9 "$node" "$sha" drained ) > "$root/out" 2>&1; status=$?; unset VIRTAX_BOOT_ID_FILE
 result "worker_down of a drained worker leaves the mark rollout return reads: the build and the boot" '[ $status = 0 ] && grep -qx "sha=$sha" "$new/before-worker-9/down-drained" && grep -qx "boot=boot-one" "$new/before-worker-9/down-drained"'
+# worker_up, once both units run, takes the mark away: a worker up again after its drained down is not one rollout
+# return may undrain after a later restart (the unmarked case above).
+up_body=$(sed -n '/^worker_up() {/,/^}/p' "$tool")
+result "worker_up takes the drained down's mark away once the worker is up, as its last step" '[ "$(grep -v "^ *#" <<<"$up_body" | tail -n 2 | head -n 1 | tr -s " ")" = " rm -f \"\$keep/down-drained\"" ] && grep -q "is up (\$which programs)" <<<"$up_body"'
 
 # A roll one by one rolls with the module: a worker on the tree kernel and a build without its module is refused
 # by the build before the drain.
