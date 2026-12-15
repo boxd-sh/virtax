@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { connect, VirtaxError, type Client } from "virtax";
+import { waitForLeaderUpTo } from "../src/internal/wire.js";
 import { control, type Control } from "../src/testing/control.js";
 import type { Handlers } from "../src/testing/fake.js";
 
@@ -7,6 +8,7 @@ let cluster: Control | undefined;
 let client: Client | undefined;
 
 afterEach(async () => {
+  waitForLeaderUpTo(undefined);
   await client?.close();
   await cluster?.close();
   cluster = undefined;
@@ -162,6 +164,7 @@ test("a license's text is never in an error, nor written anywhere, whatever the 
     errors.push(await refusal(c.license.install({ text })));
     errors.push(await refusal(c.license.install({ text: `  ${text.replace("virtax-lic1_", "")}  ` })));
     await cluster!.close();
+    waitForLeaderUpTo(300);
     errors.push(await refusal(c.license.install({ text })));
   } finally {
     process.stdout.write = writes[0];
