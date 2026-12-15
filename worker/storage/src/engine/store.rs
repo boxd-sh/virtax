@@ -116,6 +116,14 @@ pub enum Came {
     Joined,
 }
 
+/// Whether a layer's local record is put on the disk before it is used, or
+/// is only a cache's: a whole layer opened from the pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Record {
+    Synced,
+    Cache,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Opening {
     Fresh { local_from: u64 },
@@ -189,17 +197,27 @@ impl LayerStore {
             .filter(|state| {
                 state.layer == name && state.segment == segment && state.chunk == chunk
             });
-        let (local_from, pooled_end, keep) = match (opening, &found) {
-            (Opening::Fresh { local_from }, _) => (local_from, local_from, false),
-            (Opening::Pooled { end }, Some(state)) => (state.local_from, end, true),
-            (Opening::Pooled { end }, None) => (u64::MAX, end, false),
-            (Opening::Recover, Some(state)) => (state.local_from, state.local_from, true),
+        let (local_from, pooled_end, keep, record) = match (opening, &found) {
+            (Opening::Fresh { local_from }, _) => (local_from, local_from, false, Record::Synced),
+            (Opening::Pooled { end }, Some(state)) => (state.local_from, end, true, Record::Synced),
+            (Opening::Pooled { end }, None) => (u64::MAX, end, false, Record::Cache),
+            (Opening::Recover, Some(state)) => {
+                (state.local_from, state.local_from, true, Record::Synced)
+            }
             (Opening::Recover, None) => return Ok(None),
         };
-        if !keep && dir.exists() {
+        let cleared = !keep && dir.exists();
+        if cleared {
             fs::remove_dir_all(&dir).map_err(io(format!("clearing {}", dir.display())))?;
         }
         fs::create_dir_all(&dir).map_err(io(format!("creating {}", dir.display())))?;
+        if cleared && record == Record::Cache {
+            fs::File::open(root)
+                .and_then(|parent| parent.sync_all())
+                .map_err(io(format!("syncing {}", root.display())))?;
+            #[cfg(test)]
+            tests::synced();
+        }
         let state = LayerState {
             layer: name.to_owned(),
             segment,
@@ -229,7 +247,7 @@ impl LayerStore {
             store.remove_strays();
         }
         if !keep || found.as_ref() != Some(&state) {
-            store.save_state(&state)?;
+            store.save_state(&state, record)?;
         }
         Ok(Some(store))
     }
@@ -247,20 +265,28 @@ impl LayerStore {
     }
 
     /// Puts the layer's record in place whole: written aside and renamed over
-    /// the record. A layer with anything of its own (`local_from` below
-    /// `u64::MAX`) has the record and the directory synced, so that a power
-    /// loss leaves the record before or the one after, never an empty one that
-    /// names no layer. A whole layer opened from the pool keeps only copies of
-    /// what the pool has: a record lost or torn decodes as none, and the next
-    /// open clears the directory and reads from the pool again.
-    fn save_state(&self, state: &LayerState) -> Result<(), StoreError> {
+    /// the record. A [`Record::Synced`] has the record and the directory
+    /// synced, so that a power loss leaves the record before or the one after,
+    /// never an empty one that names no layer. A [`Record::Cache`], a whole
+    /// layer opened from the pool, keeps only copies of what the pool has: a
+    /// record lost or torn decodes as none, and the next open clears the
+    /// directory and reads from the pool again. A directory such an open
+    /// cleared was synced away before the record is written.
+    fn save_state(&self, state: &LayerState, record: Record) -> Result<(), StoreError> {
         let path = self.dir.join("layer");
         let temporary = self.dir.join("layer.new");
         let mut file =
             fs::File::create(&temporary).map_err(io(format!("writing {}", temporary.display())))?;
         std::io::Write::write_all(&mut file, &state.encode())
             .map_err(io(format!("writing {}", temporary.display())))?;
-        if state.local_from == u64::MAX {
+        if record == Record::Cache {
+            debug_assert_eq!(
+                state.local_from,
+                u64::MAX,
+                "only a whole layer's record is a cache"
+            );
+            #[cfg(test)]
+            tests::cached();
             drop(file);
             return fs::rename(&temporary, &path)
                 .map_err(io(format!("renaming {}", path.display())));
@@ -385,12 +411,15 @@ impl LayerStore {
         let from = self.local_from();
         let local_from = if from == u64::MAX { from } else { from.max(to) };
         if local_from != from {
-            self.save_state(&LayerState {
-                layer: self.name.clone(),
-                segment: self.segment,
-                chunk: self.chunk,
-                local_from,
-            })?;
+            self.save_state(
+                &LayerState {
+                    layer: self.name.clone(),
+                    segment: self.segment,
+                    chunk: self.chunk,
+                    local_from,
+                },
+                Record::Synced,
+            )?;
         }
         {
             let mut have_file = self.have_file.lock().map_err(|_| StoreError::Stopped)?;
@@ -846,18 +875,35 @@ impl LayerStore {
 mod tests {
     use super::*;
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Event {
+        Synced,
+        Cached,
+    }
+
     thread_local! {
-        static SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        static EVENTS: std::cell::RefCell<Vec<Event>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     pub(super) fn synced() {
-        SYNCS.with(|syncs| syncs.set(syncs.get() + 1));
+        EVENTS.with(|events| events.borrow_mut().push(Event::Synced));
     }
 
-    fn syncs_of(work: impl FnOnce()) -> u32 {
-        let before = SYNCS.with(std::cell::Cell::get);
+    pub(super) fn cached() {
+        EVENTS.with(|events| events.borrow_mut().push(Event::Cached));
+    }
+
+    fn events_of(work: impl FnOnce()) -> Vec<Event> {
+        let before = EVENTS.with(|events| events.borrow().len());
         work();
-        SYNCS.with(std::cell::Cell::get) - before
+        EVENTS.with(|events| events.borrow()[before..].to_vec())
+    }
+
+    fn syncs_of(work: impl FnOnce()) -> usize {
+        events_of(work)
+            .iter()
+            .filter(|event| **event == Event::Synced)
+            .count()
     }
 
     const RECORDED_SEGMENT: u64 = 1 << 20;
@@ -915,6 +961,96 @@ mod tests {
             opened(root.path(), "v-1", pooled);
         });
         assert_eq!(reopened, 0, "and opened again over its record");
+    }
+
+    /// A directory of an older use of the layer (another chunk size), with
+    /// its chunks and `have`, is cleared by a whole layer's open, and the
+    /// clearing is synced, through the directory's parent, before the new
+    /// record is written: no crash leaves the new record beside the old
+    /// `have`. A directory just made is not synced.
+    #[test]
+    fn a_whole_layers_open_syncs_the_clearing_of_an_older_use_before_its_record() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let pooled = Opening::Pooled {
+            end: 2 * RECORDED_SEGMENT,
+        };
+        let dir = {
+            let older = LayerStore::open(
+                root.path(),
+                "v-1",
+                RECORDED_SEGMENT,
+                RECORDED_CHUNK / 2,
+                pooled,
+                chunk_writer(Arc::default()).chunks,
+            )
+            .expect("the store opens")
+            .expect("the store is there");
+            fs::write(older.dir().join("0"), vec![7; RECORDED_CHUNK as usize])
+                .expect("an older use's chunks");
+            fs::write(
+                older.dir().join("have"),
+                [encode_have(0), encode_have(1)].concat(),
+            )
+            .expect("their record");
+            older.dir().to_owned()
+        };
+        let mut store = None;
+        let events = events_of(|| store = Some(opened(root.path(), "v-1", pooled)));
+        assert_eq!(
+            events,
+            [Event::Synced, Event::Cached],
+            "the clearing is synced before the record is written"
+        );
+        let store = store.expect("the store");
+        assert!(!store.has(0) && !store.has(1), "no older chunk is had");
+        let left: Vec<String> = fs::read_dir(&dir)
+            .expect("the directory")
+            .map(|entry| {
+                entry
+                    .expect("an entry")
+                    .file_name()
+                    .into_string()
+                    .expect("a name")
+            })
+            .collect();
+        assert_eq!(left, ["layer"], "the older use is cleared");
+        let made = events_of(|| {
+            opened(root.path(), "v-2", pooled);
+        });
+        assert_eq!(made, [Event::Cached], "a directory just made is not synced");
+    }
+
+    /// A whole layer's chunk recorded in `have` whose file a crash lost (its
+    /// directory entry was not on the disk) is not had when the layer opens
+    /// again, and the record forgets it; the chunk whose file is there is.
+    #[test]
+    fn a_whole_layers_chunk_whose_file_a_crash_lost_is_dropped_from_have() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let pooled = Opening::Pooled {
+            end: 2 * RECORDED_SEGMENT,
+        };
+        let dir = {
+            let store = opened(root.path(), "v-1", pooled);
+            fs::write(store.dir().join("0"), vec![7; RECORDED_CHUNK as usize])
+                .expect("a fetched chunk");
+            fs::write(
+                store.dir().join("have"),
+                [encode_have(0), encode_have(2)].concat(),
+            )
+            .expect("two chunks recorded, the second in segment 1, whose file is lost");
+            store.dir().to_owned()
+        };
+        let store = opened(root.path(), "v-1", pooled);
+        assert!(store.has(0), "the chunk whose file is there is had");
+        assert!(!store.has(2), "the chunk whose file is lost is not");
+        let records = fs::read(dir.join("have")).expect("the have record");
+        let left: Vec<u64> = records
+            .as_chunks::<HAVE_BYTES>()
+            .0
+            .iter()
+            .map_while(|record| decode_have(record))
+            .collect();
+        assert_eq!(left, vec![0], "the record forgets it");
     }
 
     fn garbage(seed: u64, len: usize) -> Vec<u8> {
