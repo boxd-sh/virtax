@@ -299,11 +299,32 @@ impl Engine {
             }
             return;
         };
-        let band: u64 = layers
-            .iter()
-            .filter(|layer| layer.is_live())
-            .map(|layer| layer.unplaced_tail() + 1)
-            .sum();
+        // The layers that write: they began a segment since the last look,
+        // have a tail with no place, or a write waits for room. Only they
+        // count in the band, a segment each beside their tails, and share
+        // the room above it: a hot disk among many idle ones is not held to
+        // a share of all of them, and idle disks do not make the pool short.
+        let mut band = 0u64;
+        let (mut writing, mut idle) = (0u64, 0u64);
+        let mut writes: Vec<(&Arc<Layer>, bool)> = Vec::new();
+        for layer in layers.iter().filter(|layer| layer.is_live()) {
+            let begun = layer
+                .begun_since_look
+                .swap(0, std::sync::atomic::Ordering::AcqRel);
+            let tail = layer.unplaced_tail();
+            let writes_now = begun > 0 || tail > 0 || layer.wants_room();
+            match writes_now {
+                true => {
+                    band += tail + 1;
+                    writing += 1;
+                }
+                false => {
+                    band += tail;
+                    idle += 1;
+                }
+            }
+            writes.push((layer, writes_now));
+        }
         let was = layers
             .iter()
             .any(|layer| layer.pool_short.load(std::sync::atomic::Ordering::Acquire));
@@ -325,9 +346,16 @@ impl Engine {
         }
         // Until the next look each live layer may begin its share of the
         // room above the band in new segments: the band holds between looks.
-        let live = layers.iter().filter(|layer| layer.is_live()).count().max(1) as u64;
-        let share = free.saturating_sub(kept + band) / live;
-        for layer in &layers {
+        // An idle layer may begin one, when the room has one for each, so
+        // that a write after a quiet while does not wait for a look.
+        let room = free.saturating_sub(kept + band);
+        let idle_share = u64::from(room > writing + idle);
+        let writer_share = room.saturating_sub(idle * idle_share) / writing.max(1);
+        for (layer, writes_now) in &writes {
+            let share = match writes_now {
+                true => writer_share,
+                false => idle_share,
+            };
             let before = layer
                 .may_begin
                 .swap(share, std::sync::atomic::Ordering::AcqRel);

@@ -96,6 +96,9 @@ pub struct Layer {
     /// the band holds between looks, whatever the load. u64::MAX while the
     /// worker does not say its room.
     pub(super) may_begin: std::sync::atomic::AtomicU64,
+    /// Segments with no place the guest's writes began since the room was
+    /// last looked at: whether the layer is writing.
+    pub(super) begun_since_look: std::sync::atomic::AtomicU64,
     /// What the push last needed and the layer would have given back when
     /// it was lent nothing: (needed, would give back).
     unlent: Mutex<Option<(u32, u32)>>,
@@ -428,6 +431,7 @@ impl Layer {
             short: std::sync::atomic::AtomicBool::new(false),
             pool_short: std::sync::atomic::AtomicBool::new(false),
             may_begin: std::sync::atomic::AtomicU64::new(u64::MAX),
+            begun_since_look: std::sync::atomic::AtomicU64::new(0),
             unlent: Mutex::new(None),
             room_wanted: std::sync::atomic::AtomicU64::new(0),
             room_asked: Mutex::new((Instant::now(), ROOM_ASKED_FIRST)),
@@ -1139,6 +1143,11 @@ impl Layer {
             .fetch_max(unreached, std::sync::atomic::Ordering::AcqRel);
     }
 
+    /// Whether a guest's write waits for room the layer holds no place for.
+    pub(super) fn wants_room(&self) -> bool {
+        self.room_wanted.load(std::sync::atomic::Ordering::Acquire) != 0
+    }
+
     /// Whether the layer takes the guest's writes here.
     pub(super) fn is_live(&self) -> bool {
         let log = self.log();
@@ -1149,7 +1158,9 @@ impl Layer {
     /// hold no place in the pool yet.
     pub(super) fn unplaced_tail(&self) -> u64 {
         let log = self.log();
-        if log.phase != Phase::Live || log.released || log.dropped {
+        // Nothing written past what is pushed: no tail, even in a segment
+        // the log has not been given a place for yet.
+        if log.phase != Phase::Live || log.released || log.dropped || log.pushed >= log.end {
             return 0;
         }
         let first = self.store.ordinal(log.pushed.min(log.end));
@@ -1224,10 +1235,12 @@ impl Layer {
     /// Counts against the layer's budget the segments with no place that
     /// `writes`, about to be appended, begin.
     fn spend_begun(&self, log: &Log, writes: &[Write<'_>]) {
+        let (_, begun) = self.reach(log, writes);
+        self.begun_since_look
+            .fetch_add(begun, std::sync::atomic::Ordering::AcqRel);
         if self.may_begin.load(std::sync::atomic::Ordering::Acquire) == u64::MAX {
             return;
         }
-        let (_, begun) = self.reach(log, writes);
         if begun > 0 {
             let _ = self.may_begin.try_update(
                 std::sync::atomic::Ordering::AcqRel,
@@ -1864,8 +1877,10 @@ fn checkpoint(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: u64) {
         // guest's writes wait for, and what repays a loan: due at once.
         // So is one that repays what the layer was lent.
         let short = layer.is_short() || layer.owed.load(std::sync::atomic::Ordering::Acquire) > 0;
-        let due =
-            log.end.saturating_sub(held.at) >= gap || ((throttled || short) && log.end > held.at);
+        // Only a layer that wrote since: a fresh one that wrote nothing has
+        // nothing to give back.
+        let due = log.end.saturating_sub(held.at) >= gap
+            || ((throttled || short) && log.end > held.at.max(BLOCK_U64));
         match (held.pending.is_none() && due, throttled) {
             (true, true) => {
                 held.pending = Some(Snapshot {

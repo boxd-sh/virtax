@@ -911,3 +911,56 @@ fn a_checkpoint_lent_its_place_leaves_nothing_open_at_a_crash() {
     }
     panic!("no checkpoint was lent its place in ten attempts");
 }
+
+/// Idle live layers beside one that writes, at a pool near the reserve:
+/// they add nothing to the band, take no place in the pool, and the one
+/// that writes is not held to a share of them all.
+#[test]
+fn idle_layers_neither_make_the_pool_short_nor_take_its_room() {
+    const IDLE: usize = 200;
+    let place = short_place(48);
+    let source = place.worker("worker-0");
+    for at in 0..IDLE {
+        let name = format!("i{at}");
+        place.record.put(
+            &name,
+            MIB,
+            &[],
+            Some(&format!("{name}-0")),
+            Some("worker-0"),
+        );
+        source.warm(&VolumeName::from(name.as_str())).expect("warm");
+    }
+    place
+        .record
+        .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
+    let disk = source.warm(&VolumeName::from("v")).expect("warm");
+    let _watch = watch(
+        "idle layers beside a writer",
+        Duration::from_secs(200),
+        &place,
+        &[(&source, "v-0")],
+    );
+    let mut model = Model::new(DISK);
+    for round in 0..20u64 {
+        model.write(
+            &disk,
+            (round % 4) * MIB,
+            &pattern(round + 1, (2 * MIB) as usize),
+        );
+    }
+    disk.flush().expect("a flush");
+    settle(&source);
+    let (_, _, band, _) = source.last_room().expect("the room was looked at");
+    assert!(band <= 3, "the band counts the writer alone: {band}");
+    for at in 0..IDLE {
+        let idle = stats(&source, &format!("i{at}-0"));
+        assert_eq!(
+            idle.checkpoint_segments, 0,
+            "an idle layer takes no place: {idle:?}"
+        );
+        assert!(!idle.short, "{idle:?}");
+    }
+    assert!(free(&place) >= KEPT);
+    model.check(&disk);
+}
