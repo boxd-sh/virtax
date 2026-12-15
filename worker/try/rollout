@@ -7,7 +7,10 @@
 # built from the same place (the vmm and libvirtax_init.so embed OUT_DIR
 # paths; two places give other bytes and every move falls to the slow path).
 #
-#   rollout build SHA            build SHA, detached; its log under logs/
+#   rollout build SHA            build SHA, detached; its log under logs/;
+#                                with --tree-module also the tree kernel's
+#                                module (needs docker, the prepared tree and
+#                                gcc 12), for a worker still on that kernel
 #   rollout stage SHA            copy SHA's build to every host, verified
 #   rollout status [SHA]         what runs on every node, against SHA's manifest
 #   rollout roll SHA NODE...     roll nodes onto SHA (worker-0, worker-1,
@@ -188,7 +191,7 @@ firmware_sha256=dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624
 releases_url=${VIRTAX_RELEASES_URL:-https://storage.googleapis.com/virtax-releases}
 programs=(virtax-worker virtax-vmm virtax-control virtax-console virtax-ingress vx)
 
-dry_run="" module="" beside="" one_by_one="" through_points="" put_away="" reuse_file="" cross_build="" keep_replay=""
+dry_run="" module="" beside="" one_by_one="" through_points="" put_away="" reuse_file="" cross_build="" keep_replay="" tree_module=""
 own_keys=()
 given=()
 for argument in "$@"; do
@@ -202,6 +205,7 @@ for argument in "$@"; do
     --put-away) put_away=1 ;;
     --reuse-file) reuse_file=1 ;;
     --keep-replay) keep_replay=1 ;;
+    --tree-module) tree_module=1 ;;
     --unset=*) own_keys+=("${argument#--unset=}=") ;;
     --own=*) own_keys+=("${argument#--own=}") ;;
     --*) echo "rollout: no flag $argument" >&2; exit 2 ;;
@@ -362,26 +366,37 @@ print(",".join(known))
 PYTHON
 ) || fail "the worker's KNOWN_ABIS cannot be read"
     { [ -z "$abi" ] && [ -z "$abis" ]; } || { [ -n "$abi" ] && [ -n "$abis" ]; } || fail "the build names its module's ABI ($abi) or its known ABIs ($abis), not both"
-    read -r headers release < <(kernel_tree) || :
-    [ -n "${headers:-}" ] && [ -n "${release:-}" ] || fail "no prepared kernel tree for the host module"
-    # The tree kernel's module, for a worker still on that kernel (the workers move to a distribution's kernel one at
-    # a time): built as the tree was, in the pinned debian:12 by the compiler that built the tree, with this machine's
-    # zig and rust toolchain mounted (worker/try/tree-module; release/tree-module in a checkout from before it moved).
-    local tree_module=$src/worker/try/tree-module
-    [ -x "$tree_module" ] || tree_module=$src/release/tree-module
-    if [ -x "$tree_module" ]; then
-        local built
-        rm -rf "$home/tree-module"
-        built=$("$tree_module" "$headers" "$home/tree-module") ||
-            fail "the host module for $release was not built (above)"
-        install -m 0644 "$built" "$out.part/virtax_host.ko"
-        # The module's look, which the container's build does not leave here.
-        (cd "$src" && env -u VIRTAX_MODULE_TEST_HOOKS cargo build --release --package virtax-host-module --bin virtax-module-look)
+    # The tree kernel's module only when asked for (build --tree-module): every worker runs a distribution's kernel and
+    # gets the module from the package below. Its kernel's name is said in the manifest all the same (tree=), so that a
+    # roll with --module refuses, in words, a worker still on it when the build has no module for it.
+    local tree_release=""
+    [ ! -f "$src/worker/kernel/try/headers" ] || tree_release=$(sed -n 's/^release=//p' "$src/worker/kernel/try/headers")
+    release=""
+    if [ -n "$tree_module" ]; then
+        command -v gcc-12 >/dev/null ||
+            fail "--tree-module builds the module's look against the tree, whose compiler is gcc 12, and gcc-12 is not here (apt-get install gcc-12)"
+        read -r headers release < <(kernel_tree) || :
+        [ -n "${headers:-}" ] && [ -n "${release:-}" ] || fail "no prepared kernel tree for the host module"
+        # Built as the tree was, in the pinned debian:12 by the compiler that built the tree, with this machine's zig
+        # and rust toolchain mounted (worker/try/tree-module; release/tree-module in a checkout from before it moved).
+        local tree_builder=$src/worker/try/tree-module
+        [ -x "$tree_builder" ] || tree_builder=$src/release/tree-module
+        if [ -x "$tree_builder" ]; then
+            local built
+            rm -rf "$home/tree-module"
+            built=$("$tree_builder" "$headers" "$home/tree-module") ||
+                fail "the host module for $release was not built (above)"
+            install -m 0644 "$built" "$out.part/virtax_host.ko"
+            # The module's look, which the container's build does not leave here, built against the same tree.
+            (cd "$src" && env -u VIRTAX_MODULE_TEST_HOOKS VIRTAX_KERNEL_HEADERS="$headers" cargo build --release --package virtax-host-module --bin virtax-module-look)
+        else
+            local module_dir
+            module_dir=$(cd "$src" && env -u VIRTAX_MODULE_TEST_HOOKS VIRTAX_KERNEL_HEADERS=$headers cargo build --release --package virtax-host-module --message-format=json |
+                sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' | tail -n 1)
+            install -m 0644 "$module_dir/module/virtax_host.ko" "$out.part/virtax_host.ko"
+        fi
     else
-        local module_dir
-        module_dir=$(cd "$src" && env -u VIRTAX_MODULE_TEST_HOOKS VIRTAX_KERNEL_HEADERS=$headers cargo build --release --package virtax-host-module --message-format=json |
-            sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' | tail -n 1)
-        install -m 0644 "$module_dir/module/virtax_host.ko" "$out.part/virtax_host.ko"
+        say "no module for the tree kernel${tree_release:+ $tree_release} (rollout build --tree-module builds one): a roll with --module refuses a worker that still runs it"
     fi
     # The release's package of the module's source, for a worker on a distribution's kernel: built here as a release
     # builds it (release/build-host-dkms), and built on the worker by DKMS when a roll with --module reaches it. A
@@ -414,6 +429,7 @@ PYTHON
         [ -n "$passed" ] || fail "the host module's package ($kept_by) has no pass in release/module-passed: run its gate (worker/kernel/try/gate) and commit what it writes; it is not rolled"
         say "the host module's package passed the gate: $passed"
     elif [ -x "$src/release/gated" ]; then
+        [ -f "$out.part/virtax_host.ko" ] || fail "this checkout gates the tree kernel's module itself (release/gated): build it with rollout build --tree-module"
         local gated
         gated=$("$src/release/gated" "$release" "$out.part/virtax_host.ko") ||
             fail "the host module built for $release is not the one the module's gate ran (above): it is not rolled"
@@ -421,15 +437,18 @@ PYTHON
     else
         fail "the checkout has neither release/module-passed nor release/gated: nothing says its host module passed a gate, and it is not rolled"
     fi
-    # The module's read-only look (held, regions), built with it.
-    [ ! -x "$target/release/virtax-module-look" ] || install -m 0755 "$target/release/virtax-module-look" "$out.part/virtax-module-look"
-    [ "$(modinfo -F vermagic "$out.part/virtax_host.ko" | cut -d' ' -f1)" = "$release" ] || fail "virtax_host.ko is not for $release"
-    # A module with the module's test hooks (parameters "for tests:") is never rolled.
-    local parameters
-    parameters=$(modinfo -F parm "$out.part/virtax_host.ko")
-    say "virtax_host.ko's parameters (modinfo -F parm), none of them for tests:"
-    sed 's/^/  /' <<<"$parameters"
-    ! grep -q ':for tests:' <<<"$parameters" || fail "virtax_host.ko has the module's test hooks"
+    if [ -f "$out.part/virtax_host.ko" ]; then
+        # The module's read-only look (held, regions), built with it; without it a worker reads what its module holds
+        # itself (module_holds).
+        [ ! -x "$target/release/virtax-module-look" ] || install -m 0755 "$target/release/virtax-module-look" "$out.part/virtax-module-look"
+        [ "$(modinfo -F vermagic "$out.part/virtax_host.ko" | cut -d' ' -f1)" = "$release" ] || fail "virtax_host.ko is not for $release"
+        # A module with the module's test hooks (parameters "for tests:") is never rolled.
+        local parameters
+        parameters=$(modinfo -F parm "$out.part/virtax_host.ko")
+        say "virtax_host.ko's parameters (modinfo -F parm), none of them for tests:"
+        sed 's/^/  /' <<<"$parameters"
+        ! grep -q ':for tests:' <<<"$parameters" || fail "virtax_host.ko has the module's test hooks"
+    fi
     local version
     version=$(sed -n 's/^version=//p' "$src/guest/linux/build")
     "$src/guest/linux/build" "$guestlinux"
@@ -459,8 +478,9 @@ PYTHON
         echo "sha=$sha"
         echo "built=$(date -u +%FT%TZ)"
         echo "at=$src"
-        echo "kernel=$release"
-        echo "srcversion=$(modinfo -F srcversion "$out.part/virtax_host.ko")"
+        [ -z "$release" ] || echo "kernel=$release"
+        [ ! -f "$out.part/virtax_host.ko" ] || echo "srcversion=$(modinfo -F srcversion "$out.part/virtax_host.ko")"
+        [ -z "$tree_release" ] || echo "tree=$tree_release"
         [ -z "$package" ] || echo "package=$package"
         [ -z "$package_source" ] || echo "package_source=$package_source"
         echo "library=$library"
@@ -485,7 +505,7 @@ build() {
     mkdir -p "$logs"
     if [ -f "$home/building" ]; then fail "a build is in progress: $(cat "$home/building")"; fi
     local log=$logs/build-$sha.log
-    setsid nohup "$0" build-now "$sha" >"$log" 2>&1 </dev/null &
+    setsid nohup "$0" ${tree_module:+--tree-module} build-now "$sha" >"$log" 2>&1 </dev/null &
     say "building $sha detached (pid $!); its log: $log; 'rollout status' shows it"
 }
 
@@ -1642,6 +1662,9 @@ module_way() {
     local new=$1
     if [ -f "$new/virtax_host.ko" ] && [ "$(uname -r)" = "$(sed -n 's/^kernel=//p' "$new/manifest")" ]; then
         echo tree
+    elif [ "$(uname -r)" = "$(sed -n 's/^tree=//p' "$new/manifest")" ]; then
+        # The tree kernel, and a build made without its module (no build --tree-module): none.
+        echo none
     elif [ -n "$(sed -n 's/^package=//p' "$new/manifest")" ]; then
         echo package
     else
@@ -1835,7 +1858,14 @@ worker_preflight() {
     # build's). Refused here, nothing has changed.
     if [ -n "$module" ] && module_differs "$new" "$node_dir/bin"; then
         case "$(module_way "$new")" in
-        none) { echo "REFUSED on $host: it runs kernel $(uname -r), ${sha:0:12}'s module is built for $(sed -n 's/^kernel=//p' "$new/manifest"), and the build has no package of the module's source; nothing is changed" >&2; exit 1; } ;;
+        none)
+            if [ "$(uname -r)" = "$(sed -n 's/^tree=//p' "$new/manifest")" ]; then
+                echo "REFUSED on $host: it runs the tree kernel $(uname -r), and ${sha:0:12} was built without its module (rollout build --tree-module ${sha:0:12}); nothing is changed" >&2
+            else
+                echo "REFUSED on $host: it runs kernel $(uname -r), ${sha:0:12}'s module is built for $(sed -n 's/^kernel=//p' "$new/manifest"), and the build has no package of the module's source; nothing is changed" >&2
+            fi
+            exit 1
+            ;;
         package) package_needs >/dev/null || { echo "REFUSED on $host: the host module cannot be built here from ${sha:0:12}'s package (above); nothing is changed" >&2; exit 1; } ;;
         esac
         local look=$node_dir/bin/virtax-module-look

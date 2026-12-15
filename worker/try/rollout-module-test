@@ -302,6 +302,11 @@ package_case nounits; rm -rf "$VIRTAX_MODULE_SYS"; : > "$VIRTAX_PROC_MODULES"; e
 result "a worker with no units passes the preflight, says its files are not checked, and its module is built" '[ $status = 0 ] && grep -q "virtax-worker-worker-9 is not loaded" "$root/out" && grep -q "virtax-storage-worker-9 is not loaded" "$root/out" && ! grep -q "^config_checked" "$CALLS" && [ "$(cat "$node/bin/staged/virtax_host.ko")" = pkg-module ] && grep -q "preflight on worker-9" "$root/out"'
 result "the stand-in modinfo refuses a path that is no module's name, as the real one does" '! modinfo -F vermagic "$node/bin/virtax_host.ko.new" 2>/dev/null && modinfo -F vermagic "$node/bin/staged/virtax_host.ko" >/dev/null'
 
+# A build made without the tree kernel's module (no build --tree-module), and a worker still on that kernel.
+setup notree; look "$nothing" "$node/bin"; sed -i "s/^kernel=.*/tree=$(uname -r)/" "$new/manifest"; rm -f "$new/virtax_host.ko"; (cd "$new" && sha256sum virtax-worker virtax-vmm guest-bzImage firmware.fd > SHA256SUMS)
+( worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a worker on the tree kernel is refused, in words, by a build without its module" '[ $status = 1 ] && grep -q "runs the tree kernel .*, and .* was built without its module (rollout build --tree-module" "$root/out" && ! grep -qE "^(dpkg|rmmod|insmod|systemctl stop)" "$CALLS"'
+
 # package_needs, on a host laid out under VIRTAX_HOST_ROOT: kernel KERNEL, its configuration in its headers or in
 # /boot (CONFIG_GCC_VERSION 990000 is a gcc 99 no machine has).
 needs_case() {
