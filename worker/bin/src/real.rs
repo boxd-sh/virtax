@@ -2353,6 +2353,17 @@ impl Cluster for Real {
         self.grant_as(layer, false).await
     }
 
+    async fn pool_room(&self) -> Option<(u64, u64)> {
+        let free = self.free();
+        let unagreed = self
+            .granted
+            .lock()
+            .map(|granted| granted.unagreed)
+            .unwrap_or(0);
+        let left = free.free.saturating_sub(unagreed) + free.view.unhanded();
+        Some((left, free.view.kept(&self.node)))
+    }
+
 
     fn worker_at(&self, worker: &NodeName) -> Option<std::net::Ipv4Addr> {
         self.cluster

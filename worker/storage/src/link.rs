@@ -536,6 +536,15 @@ impl Cluster for Link {
         )
     }
 
+    fn room(&self) -> Option<(u64, u64)> {
+        self.ask_until_read(
+            crate::asked::Ask::Room(crate::AskRoom {}),
+            wire::room_answer,
+        )
+        .ok()
+        .flatten()
+    }
+
     fn lend(&self, layer: AnyLayer, count: u32, returns: u32) -> Vec<Segment> {
         self.ask_until_read(
             crate::asked::Ask::Segment(crate::AskSegment {

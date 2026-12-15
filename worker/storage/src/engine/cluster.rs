@@ -271,6 +271,11 @@ pub trait Cluster: Send + Sync {
     fn lend(&self, _layer: AnyLayer, _count: u32, _returns: u32) -> Vec<Segment> {
         Vec::new()
     }
+    /// The worker's room for live layers: its free segments, and those it
+    /// keeps for what is new; none when it does not say.
+    fn room(&self) -> Option<(u64, u64)> {
+        None
+    }
     fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>>;
     fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>>;
     /// As [`Cluster::layer`], for a save of the layer: answered from a view

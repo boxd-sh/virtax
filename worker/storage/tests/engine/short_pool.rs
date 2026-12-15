@@ -55,7 +55,7 @@ fn repaid(engine: &Engine, layer: &str) -> virtax_storage::engine::LogStats {
     let since = Instant::now();
     loop {
         let now = stats(engine, layer);
-        if now.owed == 0 || since.elapsed() > Duration::from_secs(10) {
+        if (now.owed == 0 && now.pushed >= now.end) || since.elapsed() > Duration::from_secs(10) {
             return now;
         }
         thread::sleep(Duration::from_millis(20));
@@ -388,4 +388,184 @@ impl Cluster for Asks {
     fn tell(&self, told: Told) {
         self.inner.tell(told);
     }
+}
+
+/// A pool that runs short a segment at a time, as another layer takes them,
+/// while LAYERS live layers write: `paced`, each settles after each round;
+/// `cleaned`, small writes besides that the cleaner copies. Once the pool is
+/// at the reserve no layer's tail lacks more than C lets it, no layer keeps
+/// room it could give back, and whatever was written over comes back with no
+/// room from outside. Answers the longest tail seen at the reserve.
+fn gradually_short(paced: bool, cleaned: bool) -> u64 {
+    const LAYERS: u64 = 4;
+    let place = short_place(48);
+    let source = place.worker("worker-0");
+    let mut disks = Vec::new();
+    for at in 0..LAYERS {
+        let name = format!("v{at}");
+        place.record.put(
+            &name,
+            4 * MIB,
+            &[],
+            Some(&format!("{name}-0")),
+            Some("worker-0"),
+        );
+        let disk = source.warm(&VolumeName::from(name.as_str())).expect("warm");
+        let mut model = Model::new(4 * MIB);
+        scribble(&mut model, &disk, at + 1, 30);
+        disk.flush().expect("a flush");
+        disks.push((name, disk, model));
+    }
+    settle(&source);
+    let names: Vec<String> = disks
+        .iter()
+        .map(|(name, _, _)| format!("{name}-0"))
+        .collect();
+    let writing = {
+        let source = Arc::clone(&source);
+        thread::spawn(move || {
+            thread::scope(|scope| {
+                for (_, disk, model) in &mut disks {
+                    let source = &source;
+                    scope.spawn(move || {
+                        for round in 0..30u64 {
+                            overwrite(model, disk, 1, MIB);
+                            if cleaned {
+                                model.write(
+                                    disk,
+                                    (round % 3) * MIB,
+                                    &pattern(round + 9, (128 << 10) as usize),
+                                );
+                            }
+                            disk.flush().expect("a flush");
+                            if paced {
+                                settle(source);
+                            }
+                        }
+                    });
+                }
+            });
+            disks
+        })
+    };
+    // Another layer takes one free segment at a time, down to the reserve.
+    while free(&place) > KEPT && !writing.is_finished() {
+        fill_to(&place, free(&place) - 1);
+        thread::sleep(Duration::from_millis(10));
+    }
+    fill_to(&place, KEPT);
+    let since = Instant::now();
+    let mut longest = 0;
+    loop {
+        let all: Vec<_> = names.iter().map(|name| stats(&source, name)).collect();
+        longest = longest.max(
+            all.iter()
+                .map(|now| now.end.saturating_sub(now.pushed) / SEGMENT)
+                .max()
+                .unwrap_or(0),
+        );
+        let still = all
+            .iter()
+            .all(|now| now.owed == 0 && now.unreached == 0 && now.pinned.is_empty());
+        let waits = !source.waiting_volumes(Duration::from_secs(1)).is_empty();
+        if writing.is_finished() || (still && waits) {
+            break;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "every layer drains and gives back by itself, or the writes end: {all:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    hand_back(&place, usize::MAX);
+    let disks = within_a_minute("the writes once room came", move || {
+        writing.join().expect("the writes")
+    });
+    settle(&source);
+    for (name, disk, model) in &disks {
+        let now = repaid(&source, &format!("{name}-0"));
+        assert_eq!(now.pushed, now.end, "{name} pushes all it writes: {now:?}");
+        assert_eq!(now.owed, 0, "{name} gave back what it borrowed: {now:?}");
+        model.check(disk);
+    }
+    assert!(free(&place) >= KEPT, "the reserve is whole again");
+    longest
+}
+
+#[test]
+fn a_pool_short_by_degrees_paced_with_the_cleaner() {
+    let longest = gradually_short(true, true);
+    assert!(longest <= 3, "a tail of {longest} segments at the reserve");
+}
+
+#[test]
+fn a_pool_short_by_degrees_unpaced_with_the_cleaner() {
+    let longest = gradually_short(false, true);
+    assert!(longest <= 3, "a tail of {longest} segments at the reserve");
+}
+
+#[test]
+fn a_pool_short_by_degrees_paced_the_guest_alone() {
+    let longest = gradually_short(true, false);
+    assert!(longest <= 3, "a tail of {longest} segments at the reserve");
+}
+
+#[test]
+fn a_pool_short_by_degrees_unpaced_the_guest_alone() {
+    let longest = gradually_short(false, false);
+    assert!(longest <= 3, "a tail of {longest} segments at the reserve");
+}
+
+/// A pool that turns short in one step under a layer that only grows, its
+/// tail unplaced: it is lent nothing, ever; it waits, saying how many
+/// segments it needs and that it would give back none; nothing spins; room
+/// from outside lets it go on.
+#[test]
+fn a_layer_that_only_grows_is_lent_nothing_and_says_what_it_waits_for() {
+    let place = short_place(32);
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", 32 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let held = Arc::new(WritesHeld::new(Arc::clone(&place.pool)));
+    let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
+    let disk = source.warm(&volume).expect("warm");
+    let mut model = Model::new(32 * MIB);
+    for at in 0..6u64 {
+        model.write(&disk, at * 2 * MIB, &pattern(at + 1, (2 * MIB) as usize));
+    }
+    disk.flush().expect("a flush");
+    fill_to(&place, KEPT);
+    held.let_go();
+    let since = Instant::now();
+    let waiting = loop {
+        let now = stats(&source, "v-0");
+        if now.unlent.is_some() {
+            break now;
+        }
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the layer says what it waits for: {now:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    let (needed, returns) = waiting.unlent.expect("what it waits for");
+    assert!(
+        needed > 0 && returns == 0,
+        "it needs {needed} and would give back {returns}"
+    );
+    assert_eq!(
+        waiting.borrowed, 0,
+        "a layer that only grows is lent nothing: {waiting:?}"
+    );
+    thread::sleep(Duration::from_secs(2));
+    let still = stats(&source, "v-0");
+    assert_eq!(still.borrowed, 0, "{still:?}");
+    assert!(still.pushed < still.end, "it waits: {still:?}");
+    hand_back(&place, usize::MAX);
+    settle(&source);
+    let done = stats(&source, "v-0");
+    assert_eq!(done.pushed, done.end, "{done:?}");
+    assert_eq!(done.borrowed, 0, "{done:?}");
+    model.check(&disk);
 }

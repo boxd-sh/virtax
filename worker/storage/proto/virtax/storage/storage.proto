@@ -123,6 +123,16 @@ message AskState {
   bool writing = 2;
 }
 
+// How much room the worker has in the pool for live layers: its free
+// segments, and those it keeps for what is new. A worker of a build before
+// answers PoolFull: no answer, and the storage server goes on as before.
+message AskRoom {}
+
+message RoomAnswer {
+  uint64 free = 1;
+  uint64 kept = 2;
+}
+
 message Asked {
   uint64 question = 1;
   oneof ask {
@@ -130,6 +140,7 @@ message Asked {
     AskSegment segment = 3;
     AskLayer layer = 4;
     AskState state = 5;
+    AskRoom room = 6;
   }
 }
 
@@ -343,6 +354,7 @@ message Answered {
     StateAnswer state = 8;
     NoSuchPoint missing_point = 9;
     SegmentsAnswer lent = 10;
+    RoomAnswer room = 11;
   }
 }
 

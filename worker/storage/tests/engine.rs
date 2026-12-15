@@ -230,6 +230,11 @@ impl Cluster for View {
         Ok(state.grant(&self.node, layer).ok_or(Asking::No(PoolFull))?)
     }
 
+    fn room(&self) -> Option<(u64, u64)> {
+        let state = self.record.state.lock().expect("record");
+        Some((state.free() as u64, state.kept as u64))
+    }
+
     fn lend(&self, layer: AnyLayer, count: u32, returns: u32) -> Vec<Segment> {
         let mut state = self.record.state.lock().expect("record");
         let lendable = state.writes_of_an_existing_disk(&layer) && count > 0 && count <= returns;

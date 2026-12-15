@@ -136,7 +136,9 @@ pub enum Kind {
 pub fn asked_kind(ask: &crate::asked::Ask) -> Kind {
     match ask {
         crate::asked::Ask::Volume(_) => Kind::Volume,
-        crate::asked::Ask::Segment(_) => Kind::Segment,
+        // Answered as a segment is: with room, or with none by a worker of a
+        // build before.
+        crate::asked::Ask::Segment(_) | crate::asked::Ask::Room(_) => Kind::Segment,
         crate::asked::Ask::Layer(_) => Kind::Layer,
         crate::asked::Ask::State(_) => Kind::State,
     }
@@ -147,7 +149,8 @@ pub fn answered_kind(to: &crate::answered::To) -> Kind {
         crate::answered::To::Volume(_) | crate::answered::To::Missing(_) => Kind::Volume,
         crate::answered::To::Segment(_)
         | crate::answered::To::None(_)
-        | crate::answered::To::Lent(_) => Kind::Segment,
+        | crate::answered::To::Lent(_)
+        | crate::answered::To::Room(_) => Kind::Segment,
         crate::answered::To::Layer(_) | crate::answered::To::MissingLayer(_) => Kind::Layer,
         crate::answered::To::State(_) | crate::answered::To::MissingPoint(_) => Kind::State,
     }
@@ -181,6 +184,18 @@ pub fn segment_answer(to: crate::answered::To) -> Result<Result<Segment, PoolFul
         }
         crate::answered::To::None(_) => Ok(Err(PoolFull)),
         _ => Err(Unreadable("not an answer about a segment")),
+    }
+}
+
+/// The worker's room for live layers: its free segments and those it keeps
+/// for what is new; none from a worker of a build before.
+pub fn room_answer(
+    to: crate::answered::To,
+) -> Result<Result<Option<(u64, u64)>, PoolFull>, Unreadable> {
+    match to {
+        crate::answered::To::Room(room) => Ok(Ok(Some((room.free, room.kept)))),
+        crate::answered::To::None(_) => Ok(Ok(None)),
+        _ => Err(Unreadable("not an answer about the pool's room")),
     }
 }
 

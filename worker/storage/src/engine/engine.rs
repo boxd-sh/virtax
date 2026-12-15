@@ -259,7 +259,68 @@ impl Engine {
         engine.clear_dropped();
         engine.put_back_held()?;
         Engine::keep_room(&engine);
+        let weak = Arc::downgrade(&engine);
+        engine
+            .shared
+            .spawn("virtax-room".to_owned(), move || watch_room(&weak));
         Ok(engine)
+    }
+
+    /// Looks at the worker's room for live layers, and says the pool short
+    /// to every live layer here while it is within a band over what the
+    /// worker keeps for what is new: what the layers' tails still need, and
+    /// a segment each. Grants go on until the reserve itself, so the tails
+    /// that exist are placed by ordinary grants while the guest's writes wait
+    /// to run ahead (Layer::wait_for_room). It is said no longer once the
+    /// room passes the band by half as much again, and at least two
+    /// segments: a pool that hovers at the line does not flap. A worker that
+    /// does not say its room leaves it unsaid, as before.
+    fn look_at_room(&self) {
+        let layers: Vec<Arc<Layer>> = self
+            .pushing
+            .lock()
+            .map(|pushing| pushing.clone())
+            .unwrap_or_default();
+        if layers.is_empty() {
+            return;
+        }
+        let Some((free, kept)) = self.shared.cluster.room() else {
+            for layer in &layers {
+                layer
+                    .pool_short
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+            return;
+        };
+        let band: u64 = layers
+            .iter()
+            .filter(|layer| layer.is_live())
+            .map(|layer| layer.unplaced_tail() + 1)
+            .sum();
+        let was = layers
+            .iter()
+            .any(|layer| layer.pool_short.load(std::sync::atomic::Ordering::Acquire));
+        let short = match was {
+            false => free <= kept + band,
+            true => free <= kept + band + (band / 2).max(2),
+        };
+        if short != was {
+            tracing::info!(
+                free,
+                kept,
+                band,
+                short,
+                "the worker's room for live layers is within the band over what it keeps, or no longer"
+            );
+        }
+        for layer in &layers {
+            layer
+                .pool_short
+                .store(short, std::sync::atomic::Ordering::Release);
+            if !short {
+                layer.wake();
+            }
+        }
     }
 
     fn slot(&self, volume: &VolumeName) -> Result<Slot, EngineError> {
@@ -2037,3 +2098,25 @@ fn found_places(found: &Found) -> Vec<(PoolName, u64)> {
     places.dedup();
     places
 }
+
+/// Looks at the worker's room every ROOM_EVERY for as long as the engine
+/// runs.
+fn watch_room(engine: &std::sync::Weak<Engine>) {
+    loop {
+        let Some(running) = engine.upgrade() else {
+            return;
+        };
+        if running.shared.is_stopped() {
+            return;
+        }
+        running.look_at_room();
+        let shared = Arc::clone(&running.shared);
+        drop(running);
+        if shared.pause(ROOM_EVERY) {
+            return;
+        }
+    }
+}
+
+/// How often the worker's room for live layers is looked at.
+const ROOM_EVERY: Duration = Duration::from_millis(50);

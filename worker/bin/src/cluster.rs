@@ -269,6 +269,12 @@ pub trait Cluster: Send + Sync + 'static {
         async { Vec::new() }
     }
 
+    /// This worker's room for live layers: the places free to grant, and
+    /// those kept for what is new; none when it cannot say.
+    fn pool_room(&self) -> impl Future<Output = Option<(u64, u64)>> + Send {
+        async { None }
+    }
+
     /// Tells the control nodes `usage`: the leader alone while this worker
     /// knows one, every control node while it knows none, so that whichever
     /// leads hears it.
