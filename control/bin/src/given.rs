@@ -850,6 +850,9 @@ impl Given for cluster::JoinRequest {
             learner::Kind::Worker(worker) => (&worker.name, &worker.at, "worker"),
         };
         filled(name, &of("node").then(which).then("name"))?;
+        if name.len() > crate::failure::LONGEST_NODE_NAME {
+            return Err(crate::failure::node_name_too_long(name.len()));
+        }
         filled(at, &of("node").then(which).then("at"))?;
         if let Some(applies) = &self.applies {
             more_than_nothing(applies.from.into(), &of("applies").then("from"))?;

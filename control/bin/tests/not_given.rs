@@ -2051,3 +2051,28 @@ async fn a_lawful_request_that_leaves_out_only_what_it_may_gets_past_what_must_b
         refused.join("\n")
     );
 }
+
+#[tokio::test]
+async fn a_join_under_a_name_longer_than_a_name_in_dns_is_refused_in_words() {
+    use cluster::cluster_client::ClusterClient;
+    let bench = bench().await;
+    let mut cs = ClusterClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+    let refused = cs
+        .join(cluster::JoinRequest {
+            node: Some(cl::Learner {
+                kind: Some(cl::learner::Kind::Worker(cl::Worker {
+                    name: "w".repeat(254),
+                    at: s("10.0.0.9"),
+                })),
+            }),
+            applies: None,
+        })
+        .await
+        .expect_err("a name of 254 bytes is refused");
+    assert_eq!(refused.code(), Code::InvalidArgument);
+    assert_eq!(refused.message(), "a node's name is at most 253 bytes");
+    let detail: cl::NodeNameTooLong =
+        virtax_program::failure_detail(&refused, "virtax.cluster.NodeNameTooLong")
+            .expect("the refusal says the length");
+    assert_eq!((detail.length, detail.most), (254, 253));
+}
