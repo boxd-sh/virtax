@@ -1290,10 +1290,9 @@ impl RaftStateMachine<Types> for Machine {
             && !self.store_anew
             && (self.since_kept >= self.keep_after_entries
                 || self.kept_when.elapsed() >= KEEP_AFTER)
+            && let Err(error) = self.keep()
         {
-            if let Err(error) = self.keep() {
-                tracing::warn!(%error, "the state could not be kept: the node goes on applying, and its log is kept from its last keep");
-            }
+            tracing::warn!(%error, "the state could not be kept: the node goes on applying, and its log is kept from its last keep");
         }
         Ok(())
     }
