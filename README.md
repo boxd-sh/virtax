@@ -89,7 +89,7 @@ To run Virtax on your own servers, `virtax-install` sets up the whole cluster ov
 
 **`virtax-install`** sets up a cluster on your servers over SSH from one file that describes it, and upgrades it one node at a time.
 
-**The SDKs** are a TypeScript library (`@virtax/sdk`) and a Rust crate (`virtax-sdk`), for programs that make and manage machines.
+**The SDKs** are a TypeScript library, the npm package `virtax`, and a Rust crate, the crate `virtax` on crates.io, for programs that make and manage machines.
 
 ## An example
 
@@ -200,8 +200,8 @@ The SDKs come with short programs for the things people build most:
 | `virtax-init` | inside every oci machine, on virtax's own kernel | `guest/` |
 | `vx` | your computer | `cli/` |
 | `virtax-install` | your computer | `installer/` |
-| `@virtax/sdk` | your programs | `sdk/typescript/` |
-| `virtax-sdk` | your Rust programs | `sdk/rust/` |
+| `virtax` on npm | your programs | `sdk/typescript/` |
+| `virtax` on crates.io | your Rust programs | `sdk/rust/` |
 
 Every node runs Linux on x86-64, and workers need KVM and a kernel the release has virtax's host module for. [Install a cluster](https://docs.virtax.dev/setup/install) says how to set up a cluster from a release. To build everything from this repository on Ubuntu 24.04, run `./setup` once to install what the build needs, then `./check`, which builds every program and runs its tests.
 

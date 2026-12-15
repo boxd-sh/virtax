@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import * as grpc from "@grpc/grpc-js";
 import { join } from "node:path";
 import protobuf from "protobufjs";
-import { connect, VirtaxError, type Client, type Disk } from "@virtax/sdk";
+import { connect, VirtaxError, type Client, type Disk } from "virtax";
 import { fake, type Fake } from "../src/testing/fake.js";
 
 const open: Fake[] = [];

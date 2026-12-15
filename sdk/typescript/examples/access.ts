@@ -1,4 +1,4 @@
-import { connect, signIn } from "@virtax/sdk";
+import { connect, signIn } from "virtax";
 
 export async function program(): Promise<void> {
   const client = await connect({ endpoint: "api.virtax.example", apiKey: "the key's secret, from wherever the program keeps secrets" });

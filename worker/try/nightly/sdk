@@ -6,7 +6,7 @@ Two programs, built here from the checkout under test and run on the control hos
 there gives them the API and its key (~/virtax-env: VIRTAX_API, VIRTAX_API_KEY; the key never leaves ctl-0), and
 NIGHTLY_LICENSE_FILE, a file on ctl-0 with a license boxd signed, which license.install is given (it never leaves
 ctl-0 either, and no program prints it):
-  - worker/try/nightly/sdk-programs/ts/all.ts, with @virtax/sdk installed from the tarball `npm pack` makes of
+  - worker/try/nightly/sdk-programs/ts/all.ts, with the package virtax installed from the tarball `npm pack` makes of
     sdk/typescript, type-checked against its declarations and run by node (the package's dist, as npm gives it);
   - worker/try/nightly/sdk-programs/rust, a package of its own outside the repository's workspace (its own
     Cargo.lock, so nothing of it unifies with what ships), on sdk/rust by path.
@@ -288,7 +288,7 @@ def main():
         stage.check("the Rust program builds", rust is not None)
         typescript_offered = []
         if typescript_built:
-            done = subprocess.run(["node", "-e", SURFACE, str(work / "ts/node_modules/@virtax/sdk/dist")],
+            done = subprocess.run(["node", "-e", SURFACE, str(work / "ts/node_modules/virtax/dist")],
                                   capture_output=True, text=True)
             typescript_offered = sorted(done.stdout.split())
         rust_offered = rust_surface()

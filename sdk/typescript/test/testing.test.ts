@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
-import { connect, GiB, type Client, type OciMachine } from "@virtax/sdk";
-import { control, type Control } from "@virtax/sdk/testing";
+import { connect, GiB, type Client, type OciMachine } from "virtax";
+import { control, type Control } from "virtax/testing";
 
 let cluster: Control | undefined;
 let client: Client | undefined;

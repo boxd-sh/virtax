@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { connect, VirtaxError, type Client, type Failure } from "@virtax/sdk";
+import { connect, VirtaxError, type Client, type Failure } from "virtax";
 import { known } from "../src/internal/failures.js";
 import { waitForLeaderUpTo } from "../src/internal/wire.js";
 import { fake, Failed, type Fake } from "../src/testing/fake.js";

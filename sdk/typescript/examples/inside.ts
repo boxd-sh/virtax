@@ -1,4 +1,4 @@
-import type { Client, OciMachine } from "@virtax/sdk";
+import type { Client, OciMachine } from "virtax";
 
 export async function lookInside(client: Client, machine: OciMachine): Promise<void> {
   const main = await client.machine.net(machine, "main");

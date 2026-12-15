@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { connect, type Client, type OciPoint } from "@virtax/sdk";
+import { connect, type Client, type OciPoint } from "virtax";
 import { fake, type Fake } from "../src/testing/fake.js";
 
 const open: Fake[] = [];

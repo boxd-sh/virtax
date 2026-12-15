@@ -1,6 +1,6 @@
 import * as grpc from "@grpc/grpc-js";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { VirtaxError, type Client } from "@virtax/sdk";
+import { VirtaxError, type Client } from "virtax";
 import { outward } from "../src/internal/ids.js";
 import { describeFailure, type Calls } from "./reach.js";
 

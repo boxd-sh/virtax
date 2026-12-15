@@ -37,7 +37,7 @@ trap 'rm -rf "$scratch"' EXIT
 
 mkdir -p "$out"
 
-printf 'release: building @virtax/sdk for %s\n' "$version"
+printf 'release: building virtax (TypeScript) for %s\n' "$version"
 (
     cd "$sdk"
     bun install --frozen-lockfile
@@ -109,11 +109,11 @@ for file in "$stage/src/version.ts" "$stage/dist/version.js"; do
 done
 [ "$stamped" -gt 0 ] || { echo "release: the SDK has no version.ts or version.js to say its version" >&2; exit 1; }
 
-tarball_name="virtax-sdk-${sdk_version}.tgz"
+tarball_name="virtax-${sdk_version}.tgz"
 tarball_path="$out/$tarball_name"
 COPYFILE_DISABLE=1 tar -C "$scratch" -czf "$tarball_path" package
 
-python3 - "$stage/package.json" "$tarball_path" "$tarball_name" "$out/virtax-sdk.meta.json" <<'PY'
+python3 - "$stage/package.json" "$tarball_path" "$tarball_name" "$out/virtax-typescript-sdk.meta.json" <<'PY'
 import base64
 import hashlib
 import json

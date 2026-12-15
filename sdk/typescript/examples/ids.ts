@@ -1,4 +1,4 @@
-import { GiB, VirtaxError, id, type Client, type MachineId, type Network, type Ref } from "@virtax/sdk";
+import { GiB, VirtaxError, id, type Client, type MachineId, type Network, type Ref } from "virtax";
 
 export async function byId(client: Client, network: Ref<Network>): Promise<string> {
   const disk = await client.disk.create({ name: "kept by id", size: GiB(1) });

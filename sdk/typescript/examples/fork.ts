@@ -1,4 +1,4 @@
-import type { Client, Device, Machine, Network, OciMachine } from "@virtax/sdk";
+import type { Client, Device, Machine, Network, OciMachine } from "virtax";
 
 export async function fork(client: Client, source: OciMachine, network: Network): Promise<OciMachine> {
   const { device } = client.machine;

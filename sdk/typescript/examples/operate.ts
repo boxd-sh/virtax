@@ -1,4 +1,4 @@
-import { GiB, VirtaxError, type Client, type Machine, type Network, type NodeName, type Ref } from "@virtax/sdk";
+import { GiB, VirtaxError, type Client, type Machine, type Network, type NodeName, type Ref } from "virtax";
 
 export async function operate(
   client: Client,

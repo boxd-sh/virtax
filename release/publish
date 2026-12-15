@@ -67,9 +67,9 @@ gcloud storage cp --cache-control="no-cache, max-age=0" --content-type="text/x-s
     "$scratch/install-vx.sh" "$gcs_base/install-vx.sh"
 
 sdk_published=""
-if [ -f "$src/virtax-sdk.meta.json" ]; then
+if [ -f "$src/virtax-typescript-sdk.meta.json" ]; then
     sdk_info=$(
-        python3 - "$src/virtax-sdk.meta.json" <<'PY'
+        python3 - "$src/virtax-typescript-sdk.meta.json" <<'PY'
 import json
 import sys
 
@@ -87,7 +87,7 @@ PY
     sdk_packument_gcs="$gcs_base/npm/$sdk_name"
 
     packument_args=(
-        --meta "$src/virtax-sdk.meta.json"
+        --meta "$src/virtax-typescript-sdk.meta.json"
         --tarball-url "$sdk_tarball_url"
         --output "$scratch/packument.json"
     )
@@ -174,8 +174,7 @@ if [ -n "$sdk_published" ]; then
     cat <<SDK
 
 TypeScript SDK ($sdk_published):
-  echo "@virtax:registry=$public_base/npm/" >> .npmrc
-  bun add @virtax/sdk   # or: npm install @virtax/sdk
+  npm install $sdk_tarball_url   # or: bun add $sdk_tarball_url
 SDK
 fi
 if [ -n "$rust_sdk_version" ]; then

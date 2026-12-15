@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { connect, GiB, VirtaxError, type Client, type OciMachine } from "@virtax/sdk";
+import { connect, GiB, VirtaxError, type Client, type OciMachine } from "virtax";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import protobuf from "protobufjs";

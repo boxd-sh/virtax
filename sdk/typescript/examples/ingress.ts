@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import type { Certificate, Client, IssuerName, Machine, PublicPort, PublicRange } from "@virtax/sdk";
+import type { Certificate, Client, IssuerName, Machine, PublicPort, PublicRange } from "virtax";
 
 export async function ranges(client: Client): Promise<{ hosts: PublicRange; ports: PublicRange }> {
   const all = await client.range.list();

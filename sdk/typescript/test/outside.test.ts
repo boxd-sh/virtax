@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { connect as tcp, type AddressInfo, type Server as TcpServer } from "node:net";
 import { createServer } from "node:tls";
-import { connect, failed, VirtaxError, type Client } from "@virtax/sdk";
+import { connect, failed, VirtaxError, type Client } from "virtax";
 import { outsideWith } from "../src/internal/wire.js";
 import { fake, type Fake } from "../src/testing/fake.js";
 

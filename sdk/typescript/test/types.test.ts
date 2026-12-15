@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { Client, OciResume } from "@virtax/sdk";
+import type { Client, OciResume } from "virtax";
 
 function made(client: Client, from: OciResume) {
   // @ts-expect-error a machine from a point takes no size

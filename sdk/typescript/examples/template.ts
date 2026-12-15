@@ -1,4 +1,4 @@
-import { GiB, type Client, type Machine, type Network, type OciMachine, type OciPoint } from "@virtax/sdk";
+import { GiB, type Client, type Machine, type Network, type OciMachine, type OciPoint } from "virtax";
 
 export async function makeTemplate(client: Client, image: string, network: Network): Promise<OciPoint> {
   const { device } = client.machine;

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { connect, failed, VirtaxError, type Client } from "@virtax/sdk";
+import { connect, failed, VirtaxError, type Client } from "virtax";
 import { fake, Failed, type Fake } from "../src/testing/fake.js";
 
 const open: Fake[] = [];
@@ -213,7 +213,7 @@ test("the cluster says its build and which nodes run another; a node and a range
 });
 
 test("the SDK says its own version, the one in its package.json", async () => {
-  const { sdkVersion } = await import("@virtax/sdk");
+  const { sdkVersion } = await import("virtax");
   const manifest = await Bun.file(new URL("../package.json", import.meta.url)).json();
   expect(sdkVersion).toBe(manifest.version);
 });

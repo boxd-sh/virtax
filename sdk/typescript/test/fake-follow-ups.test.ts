@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { connect, GiB, VirtaxError, type Client } from "@virtax/sdk";
+import { connect, GiB, VirtaxError, type Client } from "virtax";
 import { outsideNow, outsideWith } from "../src/internal/wire.js";
 import { control, type Control } from "../src/testing/control.js";
 import { fake } from "../src/testing/fake.js";

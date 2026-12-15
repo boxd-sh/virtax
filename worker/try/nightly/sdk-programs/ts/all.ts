@@ -1,4 +1,4 @@
-// The nightly's sdk stage, TypeScript: every operation of @virtax/sdk, as installed from the tarball `npm pack` made
+// The nightly's sdk stage, TypeScript: every operation of virtax, as installed from the tarball `npm pack` made
 // of sdk/typescript at the commit under test, called against the cluster VIRTAX_API names, each answer checked.
 //
 //   node all.ts OUT.json
@@ -15,7 +15,7 @@
 // compares them with what the package's own declarations offer. Nothing is printed of a secret: only names, ids
 // and the checks' words.
 import { readFileSync, writeFileSync } from "node:fs";
-import { GiB, VirtaxError, connect, type Client, type LicenseSeen, type Machine, type OciMachine } from "@virtax/sdk";
+import { GiB, VirtaxError, connect, type Client, type LicenseSeen, type Machine, type OciMachine } from "virtax";
 
 type Check = { name: string; ok: boolean; detail: string; seconds: number };
 

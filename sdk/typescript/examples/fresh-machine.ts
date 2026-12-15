@@ -1,4 +1,4 @@
-import { GiB, connect } from "@virtax/sdk";
+import { GiB, connect } from "virtax";
 
 const client = await connect({ endpoint: "api.virtax.example" });
 const { device } = client.machine;

@@ -1,4 +1,4 @@
-import { GiB, VirtaxError, type Machine, type Network, type OciMachine, type OciPoint, type PublicPort, type PublicRange } from "@virtax/sdk";
+import { GiB, VirtaxError, type Machine, type Network, type OciMachine, type OciPoint, type PublicPort, type PublicRange } from "virtax";
 import { Made, onInterrupt } from "./made.js";
 import { api, describeFailure, reach, shown, watchCalls } from "./reach.js";
 

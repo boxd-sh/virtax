@@ -1,4 +1,4 @@
-import { serveGuestService, type Client, type GuestServiceContract, type OciMachine } from "@virtax/sdk";
+import { serveGuestService, type Client, type GuestServiceContract, type OciMachine } from "virtax";
 
 export async function withMetrics(client: Client, machine: OciMachine): Promise<void> {
   console.log(await client.guestService.get("metrics"));

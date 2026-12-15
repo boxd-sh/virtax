@@ -1,4 +1,4 @@
-import { GiB, type Client, type EfiMachine, type Network } from "@virtax/sdk";
+import { GiB, type Client, type EfiMachine, type Network } from "virtax";
 
 export async function windows(client: Client, network: Network): Promise<EfiMachine> {
   const { device } = client.machine;

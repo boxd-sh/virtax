@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { connect, VirtaxError, type Client, type Zone } from "@virtax/sdk";
+import { connect, VirtaxError, type Client, type Zone } from "virtax";
 import { control, type Control } from "../src/testing/control.js";
 
 let cluster: Control;

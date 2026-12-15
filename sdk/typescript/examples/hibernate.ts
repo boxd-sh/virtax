@@ -1,4 +1,4 @@
-import { failed, type Client, type Machine } from "@virtax/sdk";
+import { failed, type Client, type Machine } from "virtax";
 
 export async function sleepAndWake(client: Client, machine: Machine): Promise<Machine> {
   const slept = await client.machine.hibernate(machine, { wait: true });

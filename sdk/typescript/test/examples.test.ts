@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { connect, failed, GiB, VirtaxError, type Client, type DiskId, type Network, type OciMachine, type OciPoint } from "@virtax/sdk";
+import { connect, failed, GiB, VirtaxError, type Client, type DiskId, type Network, type OciMachine, type OciPoint } from "virtax";
 import { control, type Control } from "../src/testing/control.js";
 import { program, tool } from "../examples/access.js";
 import { windows } from "../examples/efi.js";

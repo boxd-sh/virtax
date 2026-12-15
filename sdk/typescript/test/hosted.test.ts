@@ -3,7 +3,7 @@ import * as grpc from "@grpc/grpc-js";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { hostServiceRuntime, serveGuestService, VirtaxError, type Hook, type HostServiceRuntime, type Json } from "@virtax/sdk";
+import { hostServiceRuntime, serveGuestService, VirtaxError, type Hook, type HostServiceRuntime, type Json } from "virtax";
 import { serviceIn } from "../src/internal/wire.js";
 
 type W = Record<string, any>;

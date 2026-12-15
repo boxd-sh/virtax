@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import * as grpc from "@grpc/grpc-js";
-import { connect, type Client } from "@virtax/sdk";
+import { connect, type Client } from "virtax";
 import { control, type Control } from "../src/testing/control.js";
 
 let cluster: Control | undefined;

@@ -10,7 +10,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Merge a packaged SDK release into a static npm registry packument."
     )
-    parser.add_argument("--meta", required=True, help="Path to virtax-sdk.meta.json")
+    parser.add_argument("--meta", required=True, help="Path to virtax-typescript-sdk.meta.json")
     parser.add_argument("--tarball-url", required=True, help="Public HTTPS URL of the tarball")
     parser.add_argument("--input", help="Existing packument JSON path (optional)")
     parser.add_argument("--output", required=True, help="Output packument JSON path")

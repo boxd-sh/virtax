@@ -1,4 +1,4 @@
-import type { Client, Device, OciMachine, OciPoint } from "@virtax/sdk";
+import type { Client, Device, OciMachine, OciPoint } from "virtax";
 
 export async function rollback(client: Client, current: OciMachine, point: OciPoint): Promise<OciMachine> {
   const { device } = client.machine;

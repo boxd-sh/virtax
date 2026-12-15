@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { connect, GiB, type Client, type OciMachine } from "@virtax/sdk";
+import { connect, GiB, type Client, type OciMachine } from "virtax";
 import protobuf from "protobufjs";
 import { asGiven } from "../src/internal/given.js";
 import { Wire } from "../src/internal/wire.js";

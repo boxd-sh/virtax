@@ -11,8 +11,8 @@
     "noUnusedLocals": true,
     "types": ["bun"],
     "paths": {
-      "@virtax/sdk": ["./src/index.ts"],
-      "@virtax/sdk/testing": ["./src/testing/index.ts"]
+      "virtax": ["./src/index.ts"],
+      "virtax/testing": ["./src/testing/index.ts"]
     }
   },
   "include": ["src/**/*.ts", "examples/**/*.ts", "test/**/*.ts", "try/**/*.ts"]

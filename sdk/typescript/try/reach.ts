@@ -1,7 +1,7 @@
 import type * as grpc from "@grpc/grpc-js";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
-import { connect, VirtaxError, type Client } from "@virtax/sdk";
+import { connect, VirtaxError, type Client } from "virtax";
 import { apiPort, dialWith, outsidePort, proveWith, watchWith } from "../src/internal/wire.js";
 
 export const examplesEndpoint = "api.virtax.example";

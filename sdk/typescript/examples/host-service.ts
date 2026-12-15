@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { hostServiceRuntime, type Client, type HostServiceRuntime } from "@virtax/sdk";
+import { hostServiceRuntime, type Client, type HostServiceRuntime } from "virtax";
 
 export async function metadataService(client: Client): Promise<void> {
   const service = await client.hostService.get("metadata");
