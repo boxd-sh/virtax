@@ -430,6 +430,7 @@ impl Cluster for Asks {
 /// room it could give back, and whatever was written over comes back with no
 /// room from outside.
 fn gradually_short(paced: bool, cleaned: bool) {
+    use std::io::Write;
     const LAYERS: u64 = 4;
     let place = short_place(48);
     let source = place.worker("worker-0");
@@ -464,10 +465,12 @@ fn gradually_short(paced: bool, cleaned: bool) {
     );
     let writing = {
         let source = Arc::clone(&source);
+        let names = names.clone();
+        let dumped = AtomicBool::new(false);
         thread::spawn(move || {
             thread::scope(|scope| {
                 for (_, disk, model) in &mut disks {
-                    let source = &source;
+                    let (source, names, dumped) = (&source, &names, &dumped);
                     scope.spawn(move || {
                         for round in 0..30u64 {
                             overwrite(model, disk, 1, MIB);
@@ -479,8 +482,17 @@ fn gradually_short(paced: bool, cleaned: bool) {
                                 );
                             }
                             disk.flush().expect("a flush");
-                            if paced {
-                                settle(source);
+                            if paced && !source.settle(Duration::from_secs(60)) {
+                                // One dump for the writers that wait alike.
+                                if !dumped.swap(true, Ordering::AcqRel) {
+                                    let all: Vec<_> =
+                                        names.iter().map(|name| stats(source, name)).collect();
+                                    let _ = writeln!(
+                                        std::io::stderr(),
+                                        "the engine did not settle within a minute: {all:?}"
+                                    );
+                                }
+                                panic!("the engine did not settle");
                             }
                         }
                     });
@@ -507,6 +519,8 @@ fn gradually_short(paced: bool, cleaned: bool) {
     let mut unlent = vec![false; names.len()];
     let mut beyond_give_back = vec![false; names.len()];
     let (mut cleaner_begun, mut cleaner_emptied, mut cleaner_ahead) = (0u64, 0u64, 0u64);
+    let mut silent: Vec<Option<Instant>> = vec![None; names.len()];
+    let mut said: Option<&str> = None;
     let mut before: Vec<Option<virtax_storage::engine::LogStats>> = vec![None; names.len()];
     loop {
         let all: Vec<_> = names.iter().map(|name| stats(&source, name)).collect();
@@ -546,11 +560,39 @@ fn gradually_short(paced: bool, cleaned: bool) {
             );
             before[at] = Some(now.clone());
         }
+        // A push that waits for a segment and says nothing of a loan it was
+        // refused is a stall.
+        for (at, now) in all.iter().enumerate() {
+            match now.starved && now.unlent.is_none() {
+                true => {
+                    let began = *silent[at].get_or_insert_with(Instant::now);
+                    assert!(
+                        began.elapsed() < Duration::from_secs(10),
+                        "layer {at}'s push has waited for a segment for 10 s and says no loan was refused it: {all:?}"
+                    );
+                }
+                false => silent[at] = None,
+            }
+        }
         let still = all
             .iter()
             .all(|now| now.owed == 0 && now.unreached == 0 && now.pinned.is_empty());
+        // Every layer has given back what it could, and one waits and says
+        // so: a write waiting, or a push lent nothing (unlent).
         let waits = !source.waiting_volumes(Duration::from_secs(1)).is_empty();
-        if writing.is_finished() || (still && waits) {
+        let starved_unlent = all.iter().any(|now| now.starved && now.unlent.is_some());
+        if writing.is_finished() {
+            break;
+        }
+        if still && (waits || starved_unlent) {
+            said = Some(match (waits, starved_unlent) {
+                (true, false) => "a-write-waiting",
+                (false, true) => "a-push-lent-nothing",
+                _ => "both",
+            });
+            if starved_unlent {
+                let _ = writeln!(std::io::stderr(), "GIVEN for a push lent nothing: {all:?}");
+            }
             break;
         }
         assert!(
@@ -577,13 +619,13 @@ fn gradually_short(paced: bool, cleaned: bool) {
     );
     let count = |seen: &[bool]| seen.iter().filter(|seen| **seen).count();
     // Straight to stderr, past the harness's capture, for the loaded runs.
-    use std::io::Write;
     let _ = writeln!(
         std::io::stderr(),
-        "GRADUAL paced={paced} cleaned={cleaned} short_spells={short_spells} largest_first_short_tail={largest_first} layers_beyond_give_back={} layers_unlent={} of {} cleaner_begun_while_short={cleaner_begun} emptied_in_a_spell={cleaner_emptied} cleaner_most_ahead={cleaner_ahead}",
+        "GRADUAL paced={paced} cleaned={cleaned} short_spells={short_spells} largest_first_short_tail={largest_first} layers_beyond_give_back={} layers_unlent={} of {} cleaner_begun_while_short={cleaner_begun} emptied_in_a_spell={cleaner_emptied} cleaner_most_ahead={cleaner_ahead} room_given_for={}",
         count(&beyond_give_back),
         count(&unlent),
-        names.len()
+        names.len(),
+        said.unwrap_or("the-writes-ended")
     );
 }
 
