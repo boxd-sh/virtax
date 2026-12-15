@@ -274,6 +274,11 @@ def render_manifest(member: dict, ws_pkg: dict, ws_deps: dict, crate_version: st
     if repository is not None:
         lines.append(f"repository = {toml_value(repository)}")
 
+    for field in ("homepage", "keywords", "categories"):
+        value = resolve_pkg_field(field)
+        if value is not None:
+            lines.append(f"{field} = {toml_value(value)}")
+
     if has_readme:
         lines.append('readme = "README.md"')
 

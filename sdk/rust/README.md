@@ -1,140 +1,72 @@
 # virtax
 
-The Rust SDK of virtax's control API. Every call is a future on tokio, every stream is a `Stream`, and nothing
-blocks the thread it runs on. One SDK call is one call of the control API, except for the few conveniences marked
-as such, which say what they call.
+The Rust SDK for Virtax, a virtualization platform for fast microVMs.
 
-## Installing
+[![crates.io](https://img.shields.io/crates/v/virtax.svg)](https://crates.io/crates/virtax)
+[![docs.rs](https://img.shields.io/docsrs/virtax)](https://docs.rs/virtax)
+[![Docs](https://img.shields.io/badge/docs-docs.virtax.dev-blue)](https://docs.virtax.dev/reference/rust-sdk)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/boxd-sh/virtax/blob/main/sdk/LICENSE)
+
+[Docs](https://docs.virtax.dev) · [Website](https://virtax.dev) · [Repository](https://github.com/boxd-sh/virtax)
+
+## Install
 
 ```sh
 cargo add virtax
 ```
 
-It needs Rust 1.100 or later.
+It needs Rust 1.100 or later. The quick start below also uses tokio and tokio-stream:
+`cargo add tokio -F macros,rt-multi-thread` and `cargo add tokio-stream`.
 
-## A five-minute tour
-
-Connect with the API and the key vx reads, `VIRTAX_API` and `VIRTAX_API_KEY`, make a disk from an image and a machine that boots from it, wait until
-the machine runs, and remove it again.
+## Quick start
 
 ```rust,no_run
-use virtax::{Arrival, Bytes, Client, Net, Size};
+use tokio_stream::StreamExt;
+use virtax::{Arrival, Client, Exec, RemoveDisks, Size, Written};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // VIRTAX_API: a bare name or address is the cluster's own API, whose control nodes are followed to the leader;
-    // https:// and a name is the API as the outside reaches it. Client::builder().api(…) or .proof(…) gives either
-    // in the program instead.
+    // Connect to the API that VIRTAX_API names, with the key in VIRTAX_API_KEY.
     let client = Client::from_env().await?;
 
-    let network = client.networks().create().name("tour").await?;
+    // A disk from an image; wait() answers once it is ready.
+    let disk = client.disks().from_image("docker.io/library/nginx:1.29").wait().await?;
 
-    // A disk is made in the background; wait() makes it and answers once it is ready.
-    let boot = client.disks().from_image("docker.io/library/nginx:1.29").name("tour").wait().await?;
-
-    // Required things are arguments, optional ones are methods; awaiting the builder sends it.
-    // wait() makes the machine, then waits until it runs.
-    let arrival = client
-        .machines()
-        .create_oci(&boot.id, Size::new(1, Bytes::gib(1)))
-        .name("tour")
-        .net(Net::new("main", &network.id))
-        .wait()
-        .await?;
-    let machine = match arrival {
-        Arrival::Arrived(machine) => machine,
-        Arrival::CalledOff { why, .. } => return Err(format!("the start was called off: {why}").into()),
-        Arrival::Overtaken(machine) => return Err(format!("someone wanted it {} meanwhile", machine.wanted).into()),
+    // A machine on it; wait() answers once it runs.
+    let Arrival::Arrived(machine) = client.machines().create_oci(&disk.id, Size::default()).wait().await? else {
+        return Err("the machine did not start".into());
     };
-    println!("{} runs on {:?}", machine.id, machine.on);
 
-    // Every failure is one of six classes with the API's own failure inside: match what you can act on.
-    client.machine(&machine.id).stop().force().wait().await?;
-    client.machine(&machine.id).remove().await?;
-    client.disk(&boot.id).remove().await?;
-    client.network(&network.id).remove().await?;
+    // Run a command in it and print what it writes.
+    let mut written = client.machine(&machine).exec(Exec::new(["uname", "-a"]), tokio_stream::empty()).await?;
+    while let Some(next) = written.next().await {
+        if let Written::Output(bytes) = next? {
+            print!("{}", String::from_utf8_lossy(&bytes));
+        }
+    }
+
+    // Remove it, and its disk with it.
+    client.machine(&machine).stop().force().wait().await?;
+    client.machine(&machine).remove().disks(RemoveDisks::All).await?;
     Ok(())
 }
 ```
 
-## What is where
+## What you can do
 
-- [`Client`] connects, with an API key or a person's session token ([`Proof`]). An [`Api`] is `https://` and a name, the
-  API as the outside reaches it on port 443, or a name in DNS or a control node's IP address, the cluster's own API on
-  port 7400.
-- One accessor per service, in the plural, makes and finds things: [`Client::machines`], [`Client::disks`],
-  [`Client::networks`], [`Client::points`], [`Client::ranges`], [`Client::ports`], [`Client::gateways`],
-  [`Client::hosts`], [`Client::zones`], [`Client::issuers`], [`Client::certificates`], [`Client::secrets`],
-  [`Client::registry_credentials`], [`Client::guest_services`] and [`Client::host_services`]. One thing is a handle,
-  in the singular, with a method for each operation on it: [`Client::machine`], [`Client::disk`],
-  [`Client::network`], [`Client::point`], [`Client::port`], [`Client::gateway`], [`Client::host`], [`Client::zone`],
-  [`Client::certificate`], [`Client::store`] and [`Client::registry_credential`].
-- The files inside an oci machine are [`MachineHandle::fs`]: read, write, stat, list, mkdir, remove, rename and
-  realpath, as the machine's user or as [`Fs::user`] names one. Paths are bytes, so any name works. A read and a list
-  are streams, and a write takes one.
-- Inside a running oci machine: [`MachineHandle::exec`] runs a command, [`MachineHandle::tunnel`] reaches a port or a
-  socket, [`MachineHandle::logs`] reads its command's lines and [`MachineHandle::call`] calls one of its guest
-  services. Each takes a stream of what goes in, where something does, and answers a stream of what comes back.
-- [`MachineHandle::moving`] follows a machine's move step by step ([`MoveProgress`]), as the worker it leaves tells it.
-- [`MachineHandle::console`] is a running machine's serial port: it takes a stream of what is typed and answers a
-  stream of what the machine writes.
-  [`Client::version`] says which build the cluster runs and which rules it applies changes by; [`Client::nodes`],
-  [`Client::node`], [`Client::join`], [`Client::pool`], [`Client::totals`] and [`Client::leadership`] are the rest of
-  the cluster's own calls. [`Client::access`] signs a person in (at a browser, or by pairing a program) and keeps
-  their API keys: a key's record is a [`Key`], its secret an [`ApiKey`].
-- Ids are their own types ([`MachineId`], [`DiskId`], …) that parse from and print as the cluster's own ids. Every
-  choice of the API is an enum ([`Phase`], [`Kind`], [`WhenItEnds`], …), written in kebab-case by `Display` and
-  `FromStr`.
-- Every failure is an [`Error`]: [`Error::Invalid`], [`Error::Missing`], [`Error::Conflict`], [`Error::Exhausted`],
-  [`Error::Forbidden`] and [`Error::Unavailable`] carry the API's own failure with its fields, and
-  [`Error::Transport`] says the API gave no answer. A change of leader is waited out for up to ten seconds before a
-  call fails with [`Unavailable::NoLeader`].
+- Make and change [machines](https://docs.virtax.dev/concepts/machines), [disks](https://docs.virtax.dev/concepts/disks), [networks](https://docs.virtax.dev/concepts/networks) and [points](https://docs.virtax.dev/concepts/points).
+- Run commands and open shells inside a machine, and read and write its files.
+- [Hibernate a machine and wake it](https://docs.virtax.dev/build/hibernate).
+- [Move a running machine to another worker](https://docs.virtax.dev/build/move).
+- Capture a point and [start machines from it](https://docs.virtax.dev/build/fork).
+- [Public ports and hosts](https://docs.virtax.dev/concepts/reaching-machines).
 
-## Conveniences
+## How it maps to the API
 
-These are beyond the control API's own operations. Each says what it calls:
+One SDK call is one call of the control API, except for a few conveniences, such as `wait()`, which say what they
+call. Every call is a future on tokio and nothing blocks the thread it runs on. Every failure is a typed `Error`
+that carries the API's own failure with its fields.
 
-- `wait()` on a call that makes a disk: it makes the disk, then asks the API's own `ready`, two calls.
-- `wait()` on [`Capture`]: it takes the point, then asks the API's own `ready`, two calls; a point that could not be
-  kept comes back failed, with why.
-- `wait()` on a call that starts, stops, pauses, resumes, hibernates, wakes, moves or makes a machine: it follows the
-  cluster's events from before the call and reads the machine until it is there, and ends with an [`Arrival`]. It
-  has no time limit of its own; dropping it gives up the wait, never what was asked.
-- [`Drain::wait`]: a worker asked to drain, once it is drained, following the cluster's events about it.
-- [`MachineHandle::watch`]: the machine each time something of it changes, until it is removed.
-- [`MachineHandle::until`]: the machine once it is in a phase, without asking anything of it; it follows the cluster's
-  events and reads the machine, and a machine removed meanwhile ends it with `NoSuchMachine`.
-- [`Size::default`]: 1 processor and 1 GiB of memory, as `vx machine create` gives a machine; set either with
-  [`Size::cpus`] or [`Size::memory`] and the other keeps its default.
-- A boot disk made and waited for in one call: `wait()` on [`Disks::from_image`] and [`Disks::from_url`], and
-  [`PointHandle::boot_disk`], which waits for the point, copies its boot disk and waits for the copy.
-- Changes by how much: [`MachineHandle::add_cpus`], [`MachineHandle::add_memory`], [`MachineHandle::set_env`],
-  [`MachineHandle::add_service`], [`MachineHandle::remove_service`], [`MachineHandle::add_block`] and
-  [`MachineHandle::add_net`]. Each reads the machine and then asks for the result, so two callers changing the same
-  machine at once can undo one another; each names the plain call to use where that matters.
+## License
 
-## Good to know
-
-- Wherever a call takes the id of a thing, to change it, read it or narrow a list by it, it takes the thing too:
-  `client.machine(&machine)` is `client.machine(&machine.id)`.
-- Every disk is made in the background, an empty one from `disks().create(…)` too: wait for it with
-  `client.disk(&id).ready()` before a machine has it, or the call fails with `Conflict::NotReady`.
-- A `main` that returns `Result<(), Box<dyn Error>>` prints a failure with `Debug`, which is the whole failure for
-  someone looking for a fault. To show a person the API's sentence, print it with `Display`: `eprintln!("{error}")`.
-
-## Features
-
-- `serde`: every answer and failure serialises as the API's own JSON, the same as vx's `--json` prints and the
-  API's JSON endpoints give.
-- `tool`: for a tool that talks to a person, such as vx: whether calls are waiting for a leader just now, and a
-  connection that trusts a private certificate authority.
-
-## Examples
-
-The crate's `examples/` has programs that run against a cluster with only `VIRTAX_API` and `VIRTAX_API_KEY` set:
-`fresh_machine`, `fork`, `hibernate`, `operate` (grow a machine, plug a disk in and out, and move it), `ingress` (a
-public port and a host) and `ids`. From a checkout of the virtax repository:
-
-```sh
-VIRTAX_API=https://api.example.com VIRTAX_API_KEY=… cargo run -p virtax --example fresh_machine
-```
+Apache-2.0.
