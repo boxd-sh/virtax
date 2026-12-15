@@ -9,7 +9,9 @@ fi
 version=$1
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
-out="$repo/dist/$version"
+# VIRTAX_RUST_SDK_OUT puts the crates elsewhere, and VIRTAX_RUST_SDK_SOURCES writes, as JSON, the path in the repository
+# each file of each crate is made from: release/published-files builds them so to hold every file to REUSE.toml.
+out="${VIRTAX_RUST_SDK_OUT:-$repo/dist/$version}"
 
 if ! command -v python3 >/dev/null 2>&1; then
     echo "python3 is required to package the Rust SDK" >&2
@@ -345,7 +347,7 @@ def render_manifest(member: dict, ws_pkg: dict, ws_deps: dict, crate_version: st
     return manifest_text, index_entry
 
 
-def collect_tree(src_root: str, dest_prefix: str, files: dict):
+def collect_tree(src_root: str, dest_prefix: str, files: dict, sources: dict):
     for dirpath, dirnames, filenames in os.walk(src_root):
         dirnames.sort()
         filenames.sort()
@@ -358,6 +360,7 @@ def collect_tree(src_root: str, dest_prefix: str, files: dict):
             arc_rel = os.path.join(dest_prefix, rel).replace(os.sep, "/")
             with open(full, "rb") as f:
                 files[arc_rel] = f.read()
+            sources[arc_rel] = os.path.relpath(full, repo)
 
 
 def write_crate_tarball(tarball_path: str, top_dir: str, files: dict) -> str:
@@ -389,6 +392,7 @@ ws_deps = root_toml.get("workspace", {}).get("dependencies", {})
 crate_version = derive_semver(raw_version)
 
 meta_crates = []
+crate_sources = {}
 
 for spec in CRATES:
     crate_dir = os.path.join(repo, spec["dir"])
@@ -400,12 +404,14 @@ for spec in CRATES:
         raise SystemExit(f"expected crate {spec['name']} in {spec['dir']}, found {name}")
 
     files: dict[str, bytes] = {}
-    collect_tree(os.path.join(crate_dir, "src"), "src", files)
+    sources: dict[str, str] = {}
+    collect_tree(os.path.join(crate_dir, "src"), "src", files, sources)
 
     build_rs = os.path.join(crate_dir, "build.rs")
     if os.path.isfile(build_rs):
         with open(build_rs, "rb") as f:
             files["build.rs"] = f.read()
+        sources["build.rs"] = os.path.relpath(build_rs, repo)
 
     # The crate's license text: its own, or that of the directory it sits in (sdk/LICENSE for the SDK); never the
     # repository's, which says which of three licenses each part is under.
@@ -416,26 +422,30 @@ for spec in CRATES:
     if os.path.isfile(license_path):
         with open(license_path, "rb") as f:
             files["LICENSE"] = f.read()
+        sources["LICENSE"] = os.path.relpath(license_path, repo)
 
     readme_path = os.path.join(crate_dir, "README.md")
     has_readme = os.path.isfile(readme_path)
     if has_readme:
         with open(readme_path, "rb") as f:
             files["README.md"] = f.read()
+        sources["README.md"] = os.path.relpath(readme_path, repo)
 
     own_proto = os.path.join(crate_dir, "proto")
     if os.path.isdir(own_proto):
-        collect_tree(own_proto, "proto", files)
+        collect_tree(own_proto, "proto", files, sources)
 
     for extra in spec["extra_protos"]:
-        collect_tree(os.path.join(repo, extra), "proto", files)
+        collect_tree(os.path.join(repo, extra), "proto", files, sources)
 
     manifest_text, index_entry = render_manifest(
         member_toml, ws_pkg, ws_deps, crate_version, has_readme
     )
     files["Cargo.toml"] = manifest_text.encode("utf-8")
+    sources["Cargo.toml"] = os.path.relpath(os.path.join(crate_dir, "Cargo.toml"), repo)
 
     crate_file = f"{name}-{crate_version}.crate"
+    crate_sources[crate_file] = sources
     tarball_path = os.path.join(out_dir, crate_file)
     cksum = write_crate_tarball(tarball_path, f"{name}-{crate_version}", files)
     index_entry["cksum"] = cksum
@@ -454,6 +464,11 @@ meta = {
     "version": crate_version,
     "crates": meta_crates,
 }
+if os.environ.get("VIRTAX_RUST_SDK_SOURCES"):
+    with open(os.environ["VIRTAX_RUST_SDK_SOURCES"], "w", encoding="utf-8") as f:
+        json.dump(crate_sources, f, indent=2)
+        f.write("\n")
+
 meta_path = os.path.join(out_dir, "virtax-rust-sdk.meta.json")
 with open(meta_path, "w", encoding="utf-8") as f:
     json.dump(meta, f, indent=2)

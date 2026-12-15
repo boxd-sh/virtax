@@ -83,6 +83,10 @@ refused "an open crate whose manifest does not say its license" "open-b (open/b)
 
 workspace '' ''
 crate core/c core-c Apache-2.0
-refused "a crate of the core whose manifest says Apache-2.0" "core-c (core/c) is of the core by REUSE.toml, but its manifest says license = \"Apache-2.0\""
+refused "a crate of the core whose manifest says Apache-2.0" "core-c (core/c) is under PolyForm-Noncommercial-1.0.0 by REUSE.toml, but its manifest says license = \"Apache-2.0\""
 
-echo "open-all-the-way-test: passed: a crate under Apache-2.0 built from the core is refused, directly, through a build, for one target and behind a feature; one only its tests take it in is not; and a manifest's license must agree with REUSE.toml"
+workspace '' ''
+crate core/c core-c GPL-2.0-only
+refused "a crate whose manifest says another license than REUSE.toml gives its directory" "core-c (core/c) is under PolyForm-Noncommercial-1.0.0 by REUSE.toml, but its manifest says license = \"GPL-2.0-only\""
+
+echo "open-all-the-way-test: passed: a crate under Apache-2.0 built from the core is refused, directly, through a build, for one target and behind a feature; one only its tests take it in is not; and a manifest's license, where it says one, must agree with REUSE.toml"

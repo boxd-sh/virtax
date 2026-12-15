@@ -25,6 +25,7 @@ path = [
   "control/api/**",
   "cluster/protocol/**",
   "cluster/proto/**",
+  "guest/init/proto/**",
   "machine/**",
   "program/**",
   "guest/program/**",

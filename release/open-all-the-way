@@ -3,7 +3,8 @@
 # another crate: REUSE.toml says which directories are which, and cargo metadata says what each crate is built from,
 # its normal and build dependencies with every feature on and for every target. A dev-dependency is not followed:
 # what only a crate's tests use is not what it is built from. It also holds every crate under an Apache-2.0
-# directory to license = "Apache-2.0" in its manifest, and every crate of the core to not saying so.
+# directory to license = "Apache-2.0" in its manifest, and any other crate that says a license to the one REUSE.toml
+# gives its manifest's directory.
 #
 # usage: release/open-all-the-way [workspace]    (the repository's own by default)
 
@@ -91,8 +92,8 @@ def main() -> int:
         where = os.path.relpath(os.path.dirname(packages[pid]["manifest_path"]), root)
         if part[pid] == APACHE and declared != APACHE:
             faults.append(f"{name[pid]} ({where}) is under {APACHE} by REUSE.toml, but its manifest says license = {json.dumps(declared)}")
-        if part[pid] == core and declared == APACHE:
-            faults.append(f"{name[pid]} ({where}) is of the core by REUSE.toml, but its manifest says license = \"{APACHE}\"")
+        elif declared is not None and declared != part[pid]:
+            faults.append(f"{name[pid]} ({where}) is under {part[pid]} by REUSE.toml, but its manifest says license = {json.dumps(declared)}")
 
     for pid in sorted(members, key=lambda p: name[p]):
         if part[pid] != APACHE:

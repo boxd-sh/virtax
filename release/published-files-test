@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# release/published-files on a made-up repository: a package that carries a file of a directory under the core's
+# license is refused, naming the package, the file and where it came from; so is one that carries a file traced to
+# nothing; one whose files all come from directories under the Apache license passes.
+set -euo pipefail
+
+check="$(cd "$(dirname "$0")" && pwd)/published-files"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+mkdir -p "$work/repo/open/proto" "$work/repo/core/proto"
+cat >"$work/repo/REUSE.toml" <<'TOML'
+version = 1
+
+[[annotations]]
+path = "**"
+SPDX-License-Identifier = "PolyForm-Noncommercial-1.0.0"
+
+[[annotations]]
+path = ["open/**"]
+SPDX-License-Identifier = "Apache-2.0"
+TOML
+
+run() { # what is said, the packages' JSON, what the check must say (none: it passes)
+    printf '%s\n' "$2" >"$work/packages.json"
+    if "$check" --root "$work/repo" --packages "$work/packages.json" >"$work/out" 2>&1; then
+        if [ -n "$3" ]; then
+            echo "published-files-test: FAILED: $1, but the check passed it" >&2
+            exit 1
+        fi
+    elif [ -z "$3" ]; then
+        echo "published-files-test: FAILED: $1, but the check refused it:" >&2
+        cat "$work/out" >&2
+        exit 1
+    elif ! grep -qF -- "$3" "$work/out"; then
+        echo "published-files-test: FAILED: $1; the check refused it but did not say: $3" >&2
+        cat "$work/out" >&2
+        exit 1
+    fi
+}
+
+run "a package whose files all come from open directories" \
+    '{"pkg": {"package.json": "open/package.json", "proto/a.proto": "open/proto/a.proto"}}' ""
+run "a made-up package that carries a file of a core directory" \
+    '{"pkg": {"package.json": "open/package.json", "proto/b.proto": "core/proto/b.proto"}}' \
+    "pkg carries proto/b.proto, from core/proto/b.proto, which is under PolyForm-Noncommercial-1.0.0 by REUSE.toml, not Apache-2.0"
+run "a package that carries a file traced to nothing" \
+    '{"pkg": {"package.json": "open/package.json", "stray": null}}' \
+    "pkg carries stray, which comes from no file of the repository it can be traced to"
+
+echo "published-files-test: passed: a package carrying a file of the core, or one traced to nothing, is refused; one of open files alone is not"

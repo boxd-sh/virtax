@@ -1,9 +1,23 @@
 #!/bin/sh
+# The protocol definitions the package carries in proto/: the .proto files alone of each source's virtax/ tree, so
+# that nothing else of those directories (a crate's manifest, its build script, its sources, its LICENSE) is
+# published with the package. With --sources it says which directories those are, as release/published-files
+# traces the package's files to them.
 set -eu
 cd "$(dirname "$0")"
 repository=../..
-sources="$repository/control/api/proto $repository/machine/proto $repository/cluster/proto $repository/guest/init/proto"
+sources="control/api/proto machine/proto cluster/proto guest/init/proto"
+
+if [ "${1:-}" = --sources ]; then
+    printf '%s\n' $sources
+    exit 0
+fi
 
 rm -rf proto
 mkdir proto
-for source in $sources; do cp -R "$source/." proto; done
+for source in $sources; do
+    (cd "$repository/$source" && find virtax -name '*.proto') | while read -r file; do
+        mkdir -p "proto/$(dirname "$file")"
+        cp "$repository/$source/$file" "proto/$file"
+    done
+done

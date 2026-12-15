@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+# Every file a published package carries comes from a directory under the Apache license by REUSE.toml: each file of
+# the TypeScript SDK's packed tarball, the protocol definitions it copies traced to the directories they are copied
+# from, and each file of the five crates release/build-rust-sdk makes, by the path in the repository it says each is
+# made from. A file traced to nothing is refused as well.
+#
+# usage: release/published-files
+#        release/published-files --root DIR --packages FILE   (a made-up repository and its packages, for the test:
+#                                                              {"package": {"file in it": "its path in DIR" or null}})
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+sys.dont_write_bytecode = True
+here = os.path.dirname(os.path.abspath(__file__))
+loader = importlib.machinery.SourceFileLoader("open_all_the_way", os.path.join(here, "open-all-the-way"))
+spec = importlib.util.spec_from_loader("open_all_the_way", loader)
+open_all_the_way = importlib.util.module_from_spec(spec)
+loader.exec_module(open_all_the_way)
+APACHE = open_all_the_way.APACHE
+
+
+def typescript(root: str) -> dict:
+    package = os.path.join(root, "sdk", "typescript")
+    packed = subprocess.run(
+        ["npm", "pack", "--dry-run", "--json"], cwd=package, check=True, stdout=subprocess.PIPE, text=True
+    ).stdout
+    files = [entry["path"] for entry in json.loads(packed[packed.index("[") :])[0]["files"]]
+    copied_from = subprocess.run(
+        [os.path.join(package, "protos"), "--sources"], check=True, stdout=subprocess.PIPE, text=True
+    ).stdout.split()
+    traced = {}
+    for file in files:
+        if not file.startswith("proto/"):
+            traced[file] = [os.path.join("sdk", "typescript", file)]
+            continue
+        with open(os.path.join(package, file), "rb") as f:
+            carried = f.read()
+        same = []
+        for source in copied_from:
+            candidate = os.path.join(source, file[len("proto/") :])
+            path = os.path.join(root, candidate)
+            if os.path.isfile(path):
+                with open(path, "rb") as f:
+                    if f.read() == carried:
+                        same.append(candidate)
+        traced[file] = same
+    return {"the TypeScript SDK's package": traced}
+
+
+def crates(root: str) -> dict:
+    with tempfile.TemporaryDirectory() as out:
+        sources_file = os.path.join(out, "sources.json")
+        subprocess.run(
+            [os.path.join(root, "release", "build-rust-sdk"), "0.0.0"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            env={**os.environ, "VIRTAX_RUST_SDK_OUT": out, "VIRTAX_RUST_SDK_SOURCES": sources_file},
+        )
+        with open(sources_file, encoding="utf-8") as f:
+            sources = json.load(f)
+        packages = {}
+        for crate in sorted(name for name in os.listdir(out) if name.endswith(".crate")):
+            with tarfile.open(os.path.join(out, crate)) as tar:
+                files = [member.name.split("/", 1)[1] for member in tar.getmembers() if member.isfile()]
+            said = sources.get(crate, {})
+            packages[crate] = {file: [said[file]] if file in said else [] for file in files}
+        return packages
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if args[:1] == ["--root"] and len(args) == 4 and args[2] == "--packages":
+        root = os.path.abspath(args[1])
+        with open(args[3], encoding="utf-8") as f:
+            packages = {
+                name: {file: [] if source is None else [source] for file, source in files.items()}
+                for name, files in json.load(f).items()
+            }
+    elif not args:
+        root = os.path.abspath(os.path.join(here, ".."))
+        packages = {**typescript(root), **crates(root)}
+    else:
+        print(__doc__ if __doc__ else "usage: release/published-files [--root DIR --packages FILE]", file=sys.stderr)
+        return 2
+
+    license_of, _ = open_all_the_way.licenses(root)
+    faults = []
+    counted = 0
+    for package, files in packages.items():
+        for file, sources in sorted(files.items()):
+            counted += 1
+            if not sources:
+                faults.append(f"{package} carries {file}, which comes from no file of the repository it can be traced to")
+                continue
+            for source in sources:
+                license = license_of(source)
+                if license != APACHE:
+                    faults.append(f"{package} carries {file}, from {source}, which is under {license} by REUSE.toml, not {APACHE}")
+    for fault in faults:
+        print(f"published-files: {fault}", file=sys.stderr)
+    if faults:
+        return 1
+    print(f"published-files: {len(packages)} packages, {counted} files, every one from a directory under {APACHE}: {', '.join(packages)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
