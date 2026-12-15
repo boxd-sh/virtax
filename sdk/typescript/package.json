@@ -1,9 +1,26 @@
 {
   "name": "virtax",
   "version": "0.1.1",
-  "description": "The TypeScript client of virtax's control API, for Node 22+ and Bun. Build it from a commit of the virtax repository with `npm pack` in sdk/typescript and install the tarball. virtax/testing is a fake control plane that answers at the wire, for tests.",
+  "description": "The TypeScript SDK of virtax's control API: make and manage virtual machines on a virtax cluster, from Node and Bun.",
   "private": true,
   "license": "Apache-2.0",
+  "homepage": "https://docs.virtax.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/boxd-sh/virtax",
+    "directory": "sdk/typescript"
+  },
+  "bugs": "https://github.com/boxd-sh/virtax/issues",
+  "keywords": [
+    "virtax",
+    "virtualization",
+    "microvm",
+    "kvm",
+    "sdk"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

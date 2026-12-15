@@ -48,9 +48,11 @@ stage="$scratch/package"
 mkdir -p "$stage"
 cp -R "$sdk/src" "$sdk/dist" "$sdk/proto" "$stage/"
 cp "$sdk/package.json" "$stage/package.json"
-if [ -f "$sdk/README.md" ]; then
-    cp "$sdk/README.md" "$stage/README.md"
-fi
+# npm shows the README as the package's page, and the license goes with the package.
+for file in README.md LICENSE; do
+    [ -f "$sdk/$file" ] || { echo "release: sdk/typescript/$file is missing" >&2; exit 1; }
+    cp "$sdk/$file" "$stage/$file"
+done
 
 sdk_version=$(
     python3 - "$stage/package.json" "$version" <<'PY'
