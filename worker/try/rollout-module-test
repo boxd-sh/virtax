@@ -50,6 +50,10 @@ cat > "$stubs/modinfo" <<'STUB'
 echo "modinfo $*" >> "$CALLS"
 [ "${MODINFO_FAILS:-}" != 1 ] || { echo "modinfo: ERROR: could not get modinfo" >&2; exit 1; }
 file=${*: -1}
+# As the real modinfo (kmod): a path it reads ends .ko or a compressed .ko; any other path is "not found".
+case "$file" in
+*/*) case "$file" in *.ko | *.ko.xz | *.ko.zst | *.ko.gz) ;; *) echo "modinfo: ERROR: Module $file not found." >&2; exit 1 ;; esac ;;
+esac
 read_file() { case "$1" in *.zst) zstd -qdc "$1" ;; *) cat "$1" ;; esac; }
 case "$*" in
 *" -n virtax_host"*) [ -n "${DKMS_BUILT:-}" ] && [ -f "$DKMS_BUILT" ] && echo "$DKMS_BUILT" ;;
@@ -100,7 +104,7 @@ worker_up() { echo "worker_up $*" >> "$CALLS"; [ "${UP_FAILS:-}" != "$4" ]; }
 # systemctl only logs, and shows a worker's command line as a host has it.
 systemctl() {
     echo "systemctl $*" >> "$CALLS"
-    [ "${1:-}" != show ] || echo "argv[]=/node/bin/virtax-worker --config /node/node.toml --pools /node/storage.toml ; ignore_errors=no"
+    [ "${1:-}" != show ] || [ -n "${NO_UNITS:-}" ] || echo "argv[]=/node/bin/virtax-worker --config /node/node.toml --pools /node/storage.toml ; ignore_errors=no"
 }
 config_checked() { echo "config_checked $1" >> "$CALLS"; }
 # A vmm always seems to run, and kill only logs: a signal sent shows.
@@ -126,7 +130,7 @@ setup() {
     mkdir -p "$VIRTAX_MODULE_SYS/parameters" && echo sv-old-module > "$VIRTAX_MODULE_SYS/srcversion"
     echo "virtax_host 253952 0 - Live 0x0 (OE)" > "$VIRTAX_PROC_MODULES"
     export DKMS_BUILT=$root/lib/modules/updates/dkms/virtax_host.ko
-    unset RMMOD_FAILS INSMOD_FAILS LOADS_AS UP_FAILS MODINFO_FAILS DPKG_FAILS PKG_SAYS NEEDS
+    unset RMMOD_FAILS INSMOD_FAILS LOADS_AS UP_FAILS MODINFO_FAILS DPKG_FAILS PKG_SAYS NEEDS NO_UNITS
 }
 look() { printf '#!/bin/bash\necho %q\n' "$1" > "$2/virtax-module-look"; chmod +x "$2/virtax-module-look"; }
 result() { local name=$1 want=$2; if eval "$want"; then echo "PASS $name"; else echo "FAIL $name"; echo "  calls: $(tr '\n' ';' < "$CALLS")"; failed=1; fi; }
@@ -240,13 +244,13 @@ package_case() { setup "$1"; look "$nothing" "$node/bin"; sed -i 's/^kernel=.*/k
 
 package_case pkgbuild; export NEEDS="gcc-15 dkms"
 ( worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
-result "the package's module is built in the preflight, the module loaded untouched" '[ $status = 0 ] && grep -q "^apt-get install -y -qq --no-install-recommends gcc-15 dkms" "$CALLS" && grep -q "^dpkg -i .*virtax-host-dkms_1_all.deb" "$CALLS" && [ "$(cat "$node/bin/virtax_host.ko.new")" = pkg-module ] && ! grep -qE "^(rmmod|insmod|systemctl stop)" "$CALLS" && [ "$(cat "$VIRTAX_MODULE_SYS/srcversion")" = sv-old-module ]'
+result "the package's module is built in the preflight, the module loaded untouched" '[ $status = 0 ] && grep -q "^apt-get install -y -qq --no-install-recommends gcc-15 dkms" "$CALLS" && grep -q "^dpkg -i .*virtax-host-dkms_1_all.deb" "$CALLS" && [ "$(cat "$node/bin/staged/virtax_host.ko")" = pkg-module ] && ! grep -qE "^(rmmod|insmod|systemctl stop)" "$CALLS" && [ "$(cat "$VIRTAX_MODULE_SYS/srcversion")" = sv-old-module ]'
 ( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
 result "the swap then loads the package's module, built once" '[ $status = 0 ] && [ "$(cat "$VIRTAX_MODULE_SYS/srcversion")" = sv-pkg-module ] && [ "$(cat "$node/bin/virtax_host.ko")" = pkg-module ] && [ "$(grep -c "^dpkg" "$CALLS")" = 1 ] && grep -q "source the-package-source" "$root/out"'
 
 package_case pkgdpkg; export DPKG_FAILS=1
 ( worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
-result "a dpkg that fails refuses in the preflight, says what the next run does, changes no module" '[ $status = 1 ] && grep -q "REFUSED on worker-9: the host module was not built here" "$root/out" && grep -q "half-configured" "$root/out" && grep -q "next roll" "$root/out" && ! grep -qE "^(rmmod|insmod|systemctl stop)" "$CALLS" && [ ! -e "$node/bin/virtax_host.ko.new" ] && [ "$(cat "$node/bin/virtax_host.ko")" = old-module ]'
+result "a dpkg that fails refuses in the preflight, says what the next run does, changes no module" '[ $status = 1 ] && grep -q "REFUSED on worker-9: the host module was not built here" "$root/out" && grep -q "half-configured" "$root/out" && grep -q "next roll" "$root/out" && ! grep -qE "^(rmmod|insmod|systemctl stop)" "$CALLS" && [ ! -e "$node/bin/staged/virtax_host.ko" ] && [ "$(cat "$node/bin/virtax_host.ko")" = old-module ]'
 
 package_case pkgsource; export PKG_SAYS=another-source
 ( worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
@@ -275,7 +279,7 @@ result "back refuses a kept module built for another kernel before it changes an
 
 package_case early; export NEEDS=""
 ( worker_module_build worker-9 "$node" "$sha" && worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
-result "a roll one by one builds the package's module before the drain, and the preflight does not build it again" '[ $status = 0 ] && [ "$(grep -c "^dpkg -i" "$CALLS")" = 1 ] && [ "$(cat "$node/bin/virtax_host.ko.new")" = pkg-module ] && ! grep -qE "^(rmmod|insmod|systemctl stop)" "$CALLS"'
+result "a roll one by one builds the package's module before the drain, and the preflight does not build it again" '[ $status = 0 ] && [ "$(grep -c "^dpkg -i" "$CALLS")" = 1 ] && [ "$(cat "$node/bin/staged/virtax_host.ko")" = pkg-module ] && ! grep -qE "^(rmmod|insmod|systemctl stop)" "$CALLS"'
 package_case earlyfails; export DPKG_FAILS=1
 ( worker_module_build worker-9 "$node" "$sha" ) > "$root/out" 2>&1; status=$?
 result "a build that fails before the drain refuses with the worker undrained and untouched" '[ $status = 1 ] && grep -q "it is not drained" "$root/out" && ! grep -qE "^(rmmod|insmod|systemctl)" "$CALLS" && [ "$(cat "$node/bin/virtax_host.ko")" = old-module ]'
@@ -286,10 +290,17 @@ result "a worker on the tree kernel builds nothing before its drain" '[ $status 
 # A roll built the package's module on the old kernel and stopped; the worker restarted into the stock kernel: the
 # next roll builds it again, and never reuses the one built for the other kernel.
 package_case reboot; rm -rf "$VIRTAX_MODULE_SYS"; : > "$VIRTAX_PROC_MODULES"; export NEEDS=""
-echo pkg-module-for-old-kernel > "$node/bin/virtax_host.ko.new"
+mkdir -p "$node/bin/staged"; echo pkg-module-for-old-kernel > "$node/bin/staged/virtax_host.ko"
 ( worker_module_build worker-9 "$node" "$sha" && worker_preflight worker-9 "$node" "$sha" module && worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
 result "a module built before a restart into another kernel is built again, once, and the swap loads the new one" '[ $status = 0 ] && [ "$(grep -c "^dpkg -i" "$CALLS")" = 1 ] && [ "$(cat "$node/bin/virtax_host.ko")" = pkg-module ] && [ "$(cat "$VIRTAX_MODULE_SYS/srcversion")" = sv-pkg-module ]'
 result "kill is the logging stand-in in every case, not the shell's own" '[ "$(type -t kill)" = function ] && ( setup killcheck; kill -TERM 4242; grep -qx "kill -TERM 4242" "$CALLS" )'
+
+# A worker whose host restarted: its transient units are gone. The preflight says it checks no file of theirs, and goes
+# on to build the package's module.
+package_case nounits; rm -rf "$VIRTAX_MODULE_SYS"; : > "$VIRTAX_PROC_MODULES"; export NO_UNITS=1
+( worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a worker with no units passes the preflight, says its files are not checked, and its module is built" '[ $status = 0 ] && grep -q "virtax-worker-worker-9 is not loaded" "$root/out" && grep -q "virtax-storage-worker-9 is not loaded" "$root/out" && ! grep -q "^config_checked" "$CALLS" && [ "$(cat "$node/bin/staged/virtax_host.ko")" = pkg-module ] && grep -q "preflight on worker-9" "$root/out"'
+result "the stand-in modinfo refuses a path that is no module's name, as the real one does" '! modinfo -F vermagic "$node/bin/virtax_host.ko.new" 2>/dev/null && modinfo -F vermagic "$node/bin/staged/virtax_host.ko" >/dev/null'
 
 # package_needs, on a host laid out under VIRTAX_HOST_ROOT: kernel KERNEL, its configuration in its headers or in
 # /boot (CONFIG_GCC_VERSION 990000 is a gcc 99 no machine has).

@@ -1739,8 +1739,8 @@ package_needs() {
 }
 
 # On a worker, in a swap: the release's package installed (what package_needs names from the archive first), DKMS's
-# build of the module for the running kernel checked to say the package's source, and that module put beside bin/'s as
-# virtax_host.ko.new, not loaded. The module loaded before stays loaded throughout; a failure says why and returns 1.
+# build of the module for the running kernel checked to say the package's source, and that module put in bin/staged/
+# virtax_host.ko, not loaded. The module loaded before stays loaded throughout; a failure says why and returns 1.
 package_module_ready() {
     local new=$1 bin=$2 package source needs built running
     package=$(sed -n 's/^package=//p' "$new/manifest")
@@ -1761,23 +1761,25 @@ package_module_ready() {
     [ -n "$built" ] && [ -f "$built" ] || { echo "after $package, kernel $running has no virtax_host modprobe resolves" >&2; return 1; }
     [ "$(modinfo -F virtax_source "$built" 2>/dev/null)" = "$source" ] ||
         { echo "$built, the module modprobe resolves for $running, says source $(modinfo -F virtax_source "$built" 2>/dev/null || echo none), not the package's $source" >&2; return 1; }
+    # A name modinfo reads (a path ending .ko), in a directory of its own beside bin/'s module.
+    mkdir -p "$bin/staged"
     case "$built" in
-    *.zst) zstd -qdc "$built" >"$bin/virtax_host.ko.new" ;;
-    *.xz) xz -dc "$built" >"$bin/virtax_host.ko.new" ;;
-    *) cp "$built" "$bin/virtax_host.ko.new" ;;
+    *.zst) zstd -qdc "$built" >"$bin/staged/virtax_host.ko" ;;
+    *.xz) xz -dc "$built" >"$bin/staged/virtax_host.ko" ;;
+    *) cp "$built" "$bin/staged/virtax_host.ko" ;;
     esac || { echo "$built could not be copied into bin/" >&2; return 1; }
-    chmod 0644 "$bin/virtax_host.ko.new"
+    chmod 0644 "$bin/staged/virtax_host.ko"
     echo "the package's module for $running: $built (source $source), into bin/ as the module to load"
 }
 
-# On a worker, read only: whether bin/virtax_host.ko.new is the package's module built here already for the kernel
+# On a worker, read only: whether bin/staged/virtax_host.ko is the package's module built here already for the kernel
 # that runs (it says the package's source, and its vermagic this kernel), so that a later step does not build it
 # again. bin/ outlives a restart: one built before the worker restarted into another kernel is built again.
 package_module_built() {
     local new=$1 bin=$2
-    [ -f "$bin/virtax_host.ko.new" ] &&
-        [ "$(modinfo -F virtax_source "$bin/virtax_host.ko.new" 2>/dev/null)" = "$(sed -n 's/^package_source=//p' "$new/manifest")" ] &&
-        [ "$(modinfo -F vermagic "$bin/virtax_host.ko.new" 2>/dev/null | cut -d' ' -f1)" = "$(uname -r)" ]
+    [ -f "$bin/staged/virtax_host.ko" ] &&
+        [ "$(modinfo -F virtax_source "$bin/staged/virtax_host.ko" 2>/dev/null)" = "$(sed -n 's/^package_source=//p' "$new/manifest")" ] &&
+        [ "$(modinfo -F vermagic "$bin/staged/virtax_host.ko" 2>/dev/null | cut -d' ' -f1)" = "$(uname -r)" ]
 }
 
 # On a worker, before its drain in a roll one by one: the package's module built here when the roll changes it
@@ -1806,8 +1808,11 @@ worker_preflight() {
     local new=/var/tmp/virtax-$sha
     (cd "$new" && sha256sum --check --quiet SHA256SUMS) || { echo "$new does not verify" >&2; exit 1; }
     local argv file pools trial
-    argv=$(systemctl show -p ExecStart --value "virtax-worker-$host" | sed 's/.*argv\[\]=//; s/ ; ignore_errors.*//')
-    file=$(grep -o -- '--config [^ ]*' <<<"$argv" | cut -d' ' -f2)
+    # A worker's units are transient: a restart of its host removes them, and worker_up starts them again with the
+    # command lines worker_down kept. With no unit, its files cannot be found here: that is said, and the rest goes on.
+    argv=$(systemctl show -p ExecStart --value "virtax-worker-$host" 2>/dev/null | sed 's/.*argv\[\]=//; s/ ; ignore_errors.*//') || argv=""
+    [ -n "$argv" ] || echo "virtax-worker-$host is not loaded (its host restarted, or it never ran): its --config and --pools are not checked here; worker_up starts it with the command line worker_down kept"
+    file=$(grep -o -- '--config [^ ]*' <<<"$argv" | cut -d' ' -f2) || file=""
     if [ -n "$file" ]; then
         if [ $# -gt 0 ]; then
             trial=$(mktemp)
@@ -1819,10 +1824,11 @@ worker_preflight() {
             config_checked "$host worker $file" "$new/virtax-worker" check-config --config "$file" || exit 1
         fi
     fi
-    pools=$(grep -o -- '--pools [^ ]*' <<<"$argv" | cut -d' ' -f2)
+    pools=$(grep -o -- '--pools [^ ]*' <<<"$argv" | cut -d' ' -f2) || pools=""
     [ -z "$pools" ] || config_checked "$host worker --pools $pools" "$new/virtax-worker" check-config --config "$pools" --as storage || exit 1
-    argv=$(systemctl show -p ExecStart --value "virtax-storage-$host" | sed 's/.*argv\[\]=//; s/ ; ignore_errors.*//')
-    file=$(grep -o -- '--config [^ ]*' <<<"$argv" | cut -d' ' -f2)
+    argv=$(systemctl show -p ExecStart --value "virtax-storage-$host" 2>/dev/null | sed 's/.*argv\[\]=//; s/ ; ignore_errors.*//') || argv=""
+    [ -n "$argv" ] || echo "virtax-storage-$host is not loaded: its --config is not checked here"
+    file=$(grep -o -- '--config [^ ]*' <<<"$argv" | cut -d' ' -f2) || file=""
     [ -z "$file" ] || config_checked "$host storage server $file" "$new/virtax-worker" check-config --config "$file" --as storage || exit 1
     # A module change unloads the module: before anything is stopped or
     # replaced, it must hold nothing (the look on the host, else the
@@ -1836,7 +1842,7 @@ worker_preflight() {
         [ -x "$look" ] || look=$new/virtax-module-look
         module_holds "$look" || { echo "REFUSED on $host: its host module would be unloaded and holds what is above; nothing is changed" >&2; exit 1; }
         # The package's module is built here now, with the worker up and its module loaded and untouched (the
-        # archive's packages, then dpkg -i, DKMS's build put beside bin/'s as virtax_host.ko.new): a build that fails
+        # archive's packages, then dpkg -i, DKMS's build put in bin/staged/): a build that fails
         # refuses the roll before the worker goes down, and the swap holds no compile.
         if [ "$(module_way "$new")" = package ]; then
             package_module_built "$new" "$node_dir/bin" || package_module_ready "$new" "$node_dir/bin" || { echo "REFUSED on $host: the host module was not built here from ${sha:0:12}'s package (above); the worker is not changed" >&2; exit 1; }
@@ -1942,7 +1948,7 @@ worker_down() {
         # vmms hold no machine and are ended below as always.
         local argv held regions
         argv=$(systemctl show -p ExecStart --value "virtax-worker-$host" | sed 's/.*argv\[\]=//; s/ ; ignore_errors.*//')
-        held=$(grep -o -- '--held [^ ]*' <<<"$argv" | cut -d' ' -f2)
+        held=$(grep -o -- '--held [^ ]*' <<<"$argv" | cut -d' ' -f2) || held=""
         held=${held:-/var/lib/virtax/worker/held.json}
         regions=$(python3 -c '
 import fcntl, os, struct
@@ -2075,7 +2081,7 @@ worker_swap() {
         # The module to load, beside bin/'s: the tree kernel's from the build, or the one DKMS builds here from the
         # release's package (which stays installed if the swap is put back).
         case "$(module_way "$new")" in
-        tree) install -m 0644 "$new/virtax_host.ko" "$bin/virtax_host.ko.new" || put_back "SWAP FAILED on $host: ${sha:0:12}'s module could not be copied into bin/ (above), so the module before stays loaded" ;;
+        tree) install -D -m 0644 "$new/virtax_host.ko" "$bin/staged/virtax_host.ko" || put_back "SWAP FAILED on $host: ${sha:0:12}'s module could not be copied into bin/ (above), so the module before stays loaded" ;;
         package)
             # Built before the drain or in the preflight; built now only when neither left it.
             if ! package_module_built "$new" "$bin"; then
@@ -2087,7 +2093,7 @@ worker_swap() {
         if grep -q '^virtax_host ' "${VIRTAX_PROC_MODULES:-/proc/modules}"; then
             rmmod virtax_host || put_back "SWAP FAILED on $host: rmmod virtax_host failed (above), so the module before stays loaded"
         fi
-        mv -f "$bin/virtax_host.ko.new" "$bin/virtax_host.ko" || put_back "SWAP FAILED on $host: ${sha:0:12}'s module could not be put in bin/ (above), and no host module is loaded"
+        mv -f "$bin/staged/virtax_host.ko" "$bin/virtax_host.ko" || put_back "SWAP FAILED on $host: ${sha:0:12}'s module could not be put in bin/ (above), and no host module is loaded"
         insmod "$bin/virtax_host.ko" || put_back "SWAP FAILED on $host: insmod of ${sha:0:12}'s module failed (above), and no host module is loaded"
         local wanted described
         wanted=$(modinfo -F srcversion "$bin/virtax_host.ko") && described=$(modinfo -F parm "$bin/virtax_host.ko") ||
