@@ -29,10 +29,12 @@ pub use follow::{Followed, Released, Tail};
 type Slot = Arc<Mutex<Option<Arc<Disk>>>>;
 
 const CHUNKS_EVERY: Duration = Duration::from_secs(10);
-/// What a warm read of a frozen layer from the pool before opening it.
+/// What a warm read of a frozen layer from the pool before opening it, with
+/// the engine's leave to hold it until the layer is opened.
 struct Read {
     found: Found,
     map: Option<MapRead>,
+    _ahead: Ahead,
 }
 
 /// A frozen layer's map as read from the pool: its head, and its body when
@@ -43,13 +45,57 @@ struct MapRead {
 }
 
 /// The largest map body a warm reads ahead of opening its layer: a larger
-/// one is read as its layer is opened, so that reading ahead never holds
-/// more than this for each layer read together.
+/// one is read as its layer is opened, so that a layer read ahead holds at
+/// most this.
 const AHEAD_BODY: u64 = 1 << 20;
 
-/// How many of a chain's frozen layers a warm reads from the pool together
-/// before it opens them.
-const OPENED_TOGETHER: usize = 16;
+/// How many frozen layers this engine reads ahead of opening them, across
+/// every warm at once. A layer read ahead has at most its segment headers,
+/// then its map, in flight in the pool's queues, and holds at most
+/// [`AHEAD_BODY`]: 16 keeps the read-ahead to a quarter of a controller's
+/// 2 queues of depth 32 for layers of one segment, so running machines'
+/// reads keep most of them, and to about 16 MiB of maps for the engine. A
+/// warm that finds none free reads its layers at their turns, as one did
+/// before reading ahead.
+const READ_AHEAD: usize = 16;
+
+/// The engine's leave to read layers ahead of opening them: how many are free.
+#[derive(Debug)]
+struct ReadingAhead {
+    free: Mutex<(usize, usize)>,
+    limit: std::sync::atomic::AtomicUsize,
+}
+
+impl ReadingAhead {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            free: Mutex::new((limit, 0)),
+            limit: std::sync::atomic::AtomicUsize::new(limit),
+        })
+    }
+
+    /// As many of `wanted` leaves as are free, never waiting.
+    fn take(self: &Arc<Self>, wanted: usize) -> Vec<Ahead> {
+        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        let limit = self.limit.load(std::sync::atomic::Ordering::Relaxed);
+        let held = limit.saturating_sub(free.0);
+        let given = wanted.min(free.0);
+        free.0 -= given;
+        free.1 = free.1.max(held + given);
+        (0..given).map(|_| Ahead(Arc::clone(self))).collect()
+    }
+}
+
+/// One layer's leave to be read ahead, given back when it is let go.
+#[derive(Debug)]
+struct Ahead(Arc<ReadingAhead>);
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        let mut free = self.0.free.lock().unwrap_or_else(PoisonError::into_inner);
+        free.0 += 1;
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InUse {
@@ -105,6 +151,9 @@ pub struct Engine {
     pub(super) tight: Arc<std::sync::atomic::AtomicBool>,
     pub(super) wanted: Arc<(Mutex<u64>, std::sync::Condvar)>,
     pub(super) kept_room: Arc<super::room::KeptRoom>,
+    /// The leave to read frozen layers ahead of opening them, shared by every
+    /// warm of this engine.
+    reading_ahead: Arc<ReadingAhead>,
 }
 
 impl From<StoreError> for EngineError {
@@ -180,6 +229,7 @@ impl Engine {
             tight,
             wanted: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
             kept_room: Arc::default(),
+            reading_ahead: ReadingAhead::new(READ_AHEAD),
         });
         let shared = Arc::clone(&engine.shared);
         engine
@@ -337,10 +387,12 @@ impl Engine {
             chain.frozen.push(live.clone());
             chain.live = Some(fresh);
         }
-        let mut read = self.read_ahead_of_opening(&chain.frozen, &segments);
         let mut frozen = Vec::with_capacity(chain.frozen.len());
-        for name in &chain.frozen {
-            frozen.push(self.frozen_layer(name, &segments, read.remove(name))?);
+        for together in chain.frozen.chunks(READ_AHEAD) {
+            let mut read = self.read_ahead_of_opening(together, &segments);
+            for name in together {
+                frozen.push(self.frozen_layer(name, &segments, read.remove(name))?);
+            }
         }
         let live = match &chain.live {
             Some(name) => Some(self.live_layer(
@@ -659,11 +711,13 @@ impl Engine {
     }
 
     /// What the pool holds of each of `names` that this engine has not open,
-    /// read together: a chain's frozen layers are then opened one after
+    /// read together, for as many of them as the engine gives leave to (the
+    /// rest are read at their turns): the warm then opens `names` one after
     /// another as before, each from what was read for it, so that a long
-    /// chain waits for the pool about once, not once a layer. Only reads are
-    /// made here; what each layer's opening tells and keeps happens there,
-    /// in the chain's order.
+    /// chain waits for the pool about once a chunk, not once a layer. Only
+    /// reads are made here; what each layer's opening tells and keeps happens
+    /// there, in the chain's order. Each layer read holds its leave until it
+    /// is opened, or dropped unopened.
     fn read_ahead_of_opening(
         &self,
         names: &[LayerName],
@@ -673,29 +727,63 @@ impl Engine {
             .iter()
             .filter(|name| self.known(name).is_none())
             .collect();
-        let mut read = HashMap::with_capacity(unknown.len());
-        for together in unknown.chunks(OPENED_TOGETHER) {
-            std::thread::scope(|scope| {
-                let reading: Vec<_> = together
-                    .iter()
-                    .map(|name| {
-                        let any = AnyLayer::Disk((*name).clone());
-                        scope.spawn(move || {
-                            let found = self.shared.pools.find_all(&any, segments)?;
-                            let map = (!found.map.is_empty())
-                                .then(|| self.read_map(name, &found, AHEAD_BODY));
-                            Ok(Read { found, map })
-                        })
-                    })
-                    .collect();
-                for (name, reading) in together.iter().zip(reading) {
-                    if let Ok(found) = reading.join() {
-                        read.insert((*name).clone(), found);
-                    }
+        let leaves = self.reading_ahead.take(unknown.len());
+        let mut read = HashMap::with_capacity(leaves.len());
+        std::thread::scope(|scope| {
+            let reading: Vec<_> = unknown
+                .iter()
+                .zip(leaves)
+                .map(|(name, ahead)| {
+                    let any = AnyLayer::Disk((*name).clone());
+                    let reading = scope.spawn(move || {
+                        let found = self.shared.pools.find_all(&any, segments)?;
+                        let map = (!found.map.is_empty())
+                            .then(|| self.read_map(name, &found, AHEAD_BODY));
+                        Ok((found, map))
+                    });
+                    (name, ahead, reading)
+                })
+                .collect();
+            for (name, ahead, reading) in reading {
+                if let Ok(found) = reading.join() {
+                    read.insert(
+                        (*name).clone(),
+                        found.map(|(found, map)| Read {
+                            found,
+                            map,
+                            _ahead: ahead,
+                        }),
+                    );
                 }
-            });
-        }
+            }
+        });
         read
+    }
+
+    /// Sets how many frozen layers this engine reads ahead of opening them
+    /// (0: each at its turn), for the tests that compare a warm both ways.
+    #[doc(hidden)]
+    pub fn read_ahead_at_most(&self, layers: usize) {
+        let mut free = self
+            .reading_ahead
+            .free
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let limit = self
+            .reading_ahead
+            .limit
+            .swap(layers, std::sync::atomic::Ordering::Relaxed);
+        free.0 = (free.0 + layers).saturating_sub(limit);
+    }
+
+    /// The most frozen layers this engine has held read ahead at once.
+    #[doc(hidden)]
+    pub fn read_ahead_held_most(&self) -> usize {
+        self.reading_ahead
+            .free
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
     }
 
     fn frozen_layer(
@@ -725,12 +813,13 @@ impl Engine {
             return Ok(layer);
         }
         let any = AnyLayer::Disk(name.clone());
-        let (found, map) = match read {
+        // The leave a layer read ahead holds goes back once it is opened.
+        let (found, map, _ahead) = match read {
             Some(read) => {
-                let Read { found, map } = read?;
-                (found, map)
+                let Read { found, map, _ahead } = read?;
+                (found, map, Some(_ahead))
             }
-            None => (self.shared.pools.find_all(&any, segments)?, None),
+            None => (self.shared.pools.find_all(&any, segments)?, None, None),
         };
         self.give_back_strays(name, &found);
         let end = found

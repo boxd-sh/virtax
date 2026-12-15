@@ -3442,6 +3442,9 @@ mod shared_layer;
 #[path = "engine/follow.rs"]
 mod follow;
 
+#[path = "engine/warm_ahead.rs"]
+mod warm_ahead;
+
 struct LosingGivenBack {
     inner: Arc<View>,
     losing: Arc<AtomicBool>,
