@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -24,11 +25,13 @@ type reachJSON struct {
 }
 
 type reach struct {
+	// key is what the policy was read from, with the kind of fetch it is
+	// for: fetches under the very same policy share their connections.
+	key      string
 	anywhere bool
 	known    map[string]bool
 	denied   []netip.Prefix
 	names    []string
-	own      []netip.Prefix
 	public   map[netip.Addr]bool
 }
 
@@ -192,6 +195,7 @@ func urlReach(text string) (*reach, error) {
 		return nil, err
 	}
 	r.known = map[string]bool{}
+	r.key = "url\n" + r.key
 	return r, nil
 }
 
@@ -201,16 +205,15 @@ func reachOf(text string) (*reach, error) {
 		return nil, fmt.Errorf("what the fetch may reach does not read: %w", err)
 	}
 	if said.Anywhere {
-		return &reach{anywhere: true}, nil
+		return &reach{key: "anywhere", anywhere: true}, nil
 	}
-	r := &reach{known: map[string]bool{}, public: map[netip.Addr]bool{}}
+	r := &reach{key: "image\n" + text, known: map[string]bool{}, public: map[netip.Addr]bool{}}
 	for _, registry := range said.Registries {
 		for _, key := range registryKeys(registry) {
 			r.known[key] = true
 		}
 	}
 	r.denied, r.names = deniedPrefixes(said.Denied)
-	r.own = ownPrefixes()
 	for _, text := range said.Public {
 		if addr, err := netip.ParseAddr(text); err == nil {
 			r.public[bare(addr)] = true
@@ -250,7 +253,7 @@ func (r *reach) allowed(addr netip.Addr, known bool) error {
 	if r.public[addr] {
 		return nil
 	}
-	for _, prefix := range r.own {
+	for _, prefix := range ownPrefixes() {
 		if prefix.Contains(addr) {
 			return &notPublic{addr: addr}
 		}
@@ -274,11 +277,45 @@ func (r *reach) control(known bool) func(network, address string, _ syscall.RawC
 	}
 }
 
-// transport is the HTTP transport a fetch dials through: as Go's own when it
-// may reach anywhere; otherwise without a proxy, each connection judged on
-// its address in the dial hook, a registry the cluster keeps a credential for
-// too, by the rules for a known registry.
+// transports holds the transports of the last policies fetched under, by
+// policy, so that a fetch reuses the connections an earlier one under the
+// very same policy left open, as the shared transport did before every dial
+// was judged: each was dialed, and judged, under that policy, and a new dial
+// is judged as ever.
+var transports = struct {
+	sync.Mutex
+	kept  map[string]*http.Transport
+	order []string
+}{kept: map[string]*http.Transport{}}
+
+// keptPolicies is how many policies keep their transport: a policy changes
+// with the cluster's addresses and credentials, rarely.
+const keptPolicies = 32
+
+// transport is the HTTP transport a fetch dials through, shared by every
+// fetch under the very same policy: as Go's own when it may reach anywhere;
+// otherwise without a proxy, each connection judged on its address in the
+// dial hook, a registry the cluster keeps a credential for too, by the rules
+// for a known registry.
 func (r *reach) transport() http.RoundTripper {
+	transports.Lock()
+	defer transports.Unlock()
+	if kept, ok := transports.kept[r.key]; ok {
+		return kept
+	}
+	made := r.made()
+	transports.kept[r.key] = made
+	transports.order = append(transports.order, r.key)
+	for len(transports.order) > keptPolicies {
+		oldest := transports.order[0]
+		transports.order = transports.order[1:]
+		transports.kept[oldest].CloseIdleConnections()
+		delete(transports.kept, oldest)
+	}
+	return made
+}
+
+func (r *reach) made() *http.Transport {
 	base := http.DefaultTransport.(*http.Transport).Clone()
 	if r.anywhere {
 		return base
