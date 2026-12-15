@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # What a runner holds before a release's build, said in its log: the cargo home's registry and git checkouts, the
-# target directories, the release's output, the Go module cache, and the tool cache. With --refuse-leftovers it fails
-# when any of the first five holds anything: a release's build reads nothing a run before it could have left, which
-# holds only on a runner that keeps nothing between runs. Runs under macOS's bash 3.2 too.
+# target directories, the release's output, the Go module cache, what the image ships in ~/.rustup, ~/.cargo/bin,
+# ~/.bun and /usr/local, and the tool cache. With --refuse-leftovers it fails when the registry, the git checkouts, a
+# target directory, the release's output or the Go module cache holds anything: a release's build reads nothing a run
+# before it could have left, which holds only on a runner that keeps nothing between runs. Runs under macOS's bash 3.2
+# too.
 #
 #   release/fresh-runner [--refuse-leftovers]
 set -euo pipefail
@@ -29,6 +31,16 @@ for path in "$cargo_home/registry" "$cargo_home/git" target "${CARGO_TARGET_DIR:
         left="$left $path"
     else
         printf '%s: empty or absent\n' "$path"
+    fi
+done
+
+# These the runner's image ships, and they are listed for the log, not judged: what the image put there cannot be told
+# from a run's leftovers by looking, and a release leans on its runner being new instead (the workflow's header).
+for path in "$HOME/.rustup" "$cargo_home/bin" "$HOME/.bun" /usr/local; do
+    if [ -d "$path" ]; then
+        printf '%s (the image'"'"'s): %s\n' "$path" "$(ls "$path" | tr '\n' ' ')"
+    else
+        printf '%s (the image'"'"'s): absent\n' "$path"
     fi
 done
 

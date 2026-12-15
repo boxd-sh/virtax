@@ -15,10 +15,17 @@
 #   publishes the SDKs to crates.io and npm;
 # - nothing a run off main can write is read by a release's build: a run on
 #   main mounts no sticky disk and restores no cache, and builds from nothing.
-#   That leans on what is outside this file: that a runner, Blacksmith's
-#   Linux and macOS ones both, keeps nothing between runs. Each build job
-#   says what its runner holds before it builds, and on main refuses a runner
-#   that holds a build's output (release/fresh-runner);
+#   That rests on what is outside this file: that each job's runner is
+#   ephemeral, and keeps nothing from a run before it. GitHub says
+#   "GitHub-hosted runners execute code within ephemeral and clean isolated
+#   virtual machines" (registries runs on one). Blacksmith says "Blacksmith
+#   runs Linux and Windows jobs in ephemeral Firecracker microVMs" and "After
+#   a job completes, the microVM is destroyed, along with any of its state"
+#   (sticky disks, opt-in, are the exception); its docs say nothing of the
+#   kind for its macOS runners, on which build-macos runs. Each build job
+#   says what its runner holds before it builds, and on main refuses one that
+#   holds a build's output (release/fresh-runner): a check of what is
+#   visible, not a proof the runner is fresh;
 # - each read token is written to a file in the step right before its one
 #   user, which reads and removes it, and the job fails if the file is left.
 name: Release
@@ -479,11 +486,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download Linux artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: release-linux
-          path: dist/release
+      # From the bucket, which keeps them, and not the run's artifacts, which
+      # last a day: running this job again later still finishes the release.
+      - name: Fetch the SDKs' files from the bucket
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: release/publish-registries fetch "$VERSION" dist/release
 
       - name: Install Rust toolchain
         run: |
@@ -510,13 +518,20 @@ jobs:
         continue-on-error: true
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
+      # The stored token is here only when the trusted exchange gave none.
       - name: Publish the crates
         env:
           CRATES_TRUSTED_TOKEN: ${{ steps.crates-io.outputs.token }}
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io.outputs.token == '' && secrets.CARGO_REGISTRY_TOKEN || '' }}
         run: release/publish-registries crates dist/release
 
-      - name: Publish the npm package
+      - name: Publish the npm package by trusted publishing
+        id: npm
+        run: release/publish-registries npm dist/release
+
+      # Only when npm refused trusted publishing for want of a credential.
+      - name: Stage the npm package with the stored token
+        if: steps.npm.outputs.fallback == 'true'
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: release/publish-registries npm dist/release
+        run: release/publish-registries npm-staged dist/release

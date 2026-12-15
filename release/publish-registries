@@ -1,26 +1,28 @@
 #!/usr/bin/env bash
-# Publishes a release's SDKs to the public registries, from the files release/build made for it: the five crates to
-# crates.io in dependency order, each from its .crate's own sources, and the npm package from its tarball. Each file is
-# checked against the release's SHA256SUMS first. A version a registry has already is skipped, so that a run after a
-# half state publishes the rest.
+# Publishes a release's SDKs to the public registries, from the files release/build made for it and the bucket serves:
+# the five crates to crates.io in dependency order, and the npm package from its tarball. A version a registry has
+# already is skipped, so that a run after a half state publishes the rest.
 #
-#   release/publish-registries crates <release directory>
-#   release/publish-registries npm <release directory>
+#   release/publish-registries fetch <version> <directory>   the SDKs' files from the bucket, each checked against
+#                                                            the bucket's SHA256SUMS
+#   release/publish-registries crates <directory>            CRATES_TRUSTED_TOKEN (crates.io's trusted publishing) or
+#                                                            else CARGO_REGISTRY_TOKEN; with neither, skipped
+#   release/publish-registries npm <directory>               trusted publishing; when npm refuses it for want of a
+#                                                            credential, says fallback=true in $GITHUB_OUTPUT
+#   release/publish-registries npm-staged <directory>        NPM_TOKEN stages the version (npm stage publish) for a
+#                                                            maintainer's approval; without it, skipped
 #
-# crates: CRATES_TRUSTED_TOKEN (crates.io's trusted publishing) is used if given, else CARGO_REGISTRY_TOKEN; with
-# neither, nothing is published and the summary says how to publish by hand.
-# npm: trusted publishing is tried first (npm reads the job's OIDC token itself). If npm says it is not allowed and
-# NPM_TOKEN is given, the version is staged with it instead (npm stage publish), to wait for a maintainer's approval.
-# What each did goes to $GITHUB_STEP_SUMMARY when it is set, and to the log.
+# Each token is read into this shell and taken out of its environment at once: only the one command that sends it gets
+# it. What each did goes to $GITHUB_STEP_SUMMARY when it is set, and to the log.
 set -euo pipefail
 
-if [ $# -ne 2 ] || [ ! -d "$2" ]; then
-    echo "usage: release/publish-registries crates|npm <release directory>" >&2
+usage() {
+    echo "usage: release/publish-registries fetch <version> <directory> | crates|npm|npm-staged <directory>" >&2
     exit 2
-fi
-what=$1
-dir=$(cd "$2" && pwd)
+}
+
 summary=${GITHUB_STEP_SUMMARY:-/dev/null}
+releases=${VIRTAX_RELEASES_URL:-https://storage.googleapis.com/virtax-releases}
 
 said() {
     printf '%s\n' "$*"
@@ -37,23 +39,54 @@ checked() {
     fi
 }
 
+sdk_files() {
+    python3 -c '
+import json, sys
+for crate in json.load(open(sys.argv[1]))["crates"]:
+    print(crate["crate_file"])
+print(json.load(open(sys.argv[2]))["tarball"])
+' "$dir/virtax-rust-sdk.meta.json" "$dir/virtax-typescript-sdk.meta.json"
+}
+
+# From the bucket, not the run's artifacts, which last a day: a run of the job long after the release still finishes
+# it, from the very files the release published, anchored by the bucket's SHA256SUMS.
+fetch() {
+    local file
+    curl -fsSL --retry 3 -o "$dir/SHA256SUMS" "$releases/releases/$version/SHA256SUMS"
+    for file in virtax-rust-sdk.meta.json virtax-typescript-sdk.meta.json; do
+        curl -fsSL --retry 3 -o "$dir/$file" "$releases/releases/$version/$file"
+        checked "$file"
+    done
+    while read -r file; do
+        curl -fsSL --retry 3 -o "$dir/$file" "$releases/releases/$version/$file"
+        checked "$file"
+    done < <(sdk_files)
+    echo "fetched and checked: $(sdk_files | tr '\n' ' ')"
+}
+
+# crates.io does not hold the release's .crate files byte for byte: cargo cannot upload a .crate it did not make, so
+# each is unpacked and `cargo publish --no-verify` packs its sources again (the manifest normalised once more, with a
+# Cargo.toml.orig and a Cargo.lock beside it, and no .cargo_vcs_info.json, there being no git around them). What
+# crates.io holds is cargo's packing of exactly those sources.
 crates() {
-    local meta="$dir/virtax-rust-sdk.meta.json" token via list name version file index_path scratch
-    if [ -n "${CRATES_TRUSTED_TOKEN:-}" ]; then
-        token=$CRATES_TRUSTED_TOKEN via="trusted publishing"
-    elif [ -n "${CARGO_REGISTRY_TOKEN:-}" ]; then
-        token=$CARGO_REGISTRY_TOKEN via="the environment's CARGO_REGISTRY_TOKEN"
-    else
+    local token via list name version file index_path scratch
+    token=${CRATES_TRUSTED_TOKEN:-} via="trusted publishing"
+    if [ -z "$token" ]; then
+        token=${CARGO_REGISTRY_TOKEN:-} via="the environment's CARGO_REGISTRY_TOKEN"
+    fi
+    unset CRATES_TRUSTED_TOKEN CARGO_REGISTRY_TOKEN
+    if [ -z "$token" ]; then
         said "### crates.io: skipped"
-        said "Neither trusted publishing nor CARGO_REGISTRY_TOKEN is set up. To publish by hand, from the release's files in the bucket, in this order: for each of $(python3 -c 'import json,sys; print(", ".join(c["crate_file"] for c in json.load(open(sys.argv[1]))["crates"]))' "$meta"), unpack it (tar -xzf) outside any Cargo workspace and run \`cargo publish --no-verify\` in its directory."
+        said "Neither trusted publishing nor CARGO_REGISTRY_TOKEN is set up. To publish by hand, from the release's files in the bucket, in this order: for each of $(python3 -c 'import json,sys; print(", ".join(c["crate_file"] for c in json.load(open(sys.argv[1]))["crates"]))' "$dir/virtax-rust-sdk.meta.json"), unpack it (tar -xzf) outside any Cargo workspace and run \`cargo publish --no-verify\` in its directory."
         return 0
     fi
     list=$(python3 -c '
 import json, sys
 for crate in json.load(open(sys.argv[1]))["crates"]:
     print(crate["name"], crate["version"], crate["crate_file"], crate["index_path"])
-' "$meta")
+' "$dir/virtax-rust-sdk.meta.json")
     said "### crates.io, through $via"
+    said "crates.io gets cargo's packing of each .crate's sources, not the .crate's own bytes: cargo publish packs them again."
     scratch=$(mktemp -d)
     while read -r name version file index_path; do
         checked "$file"
@@ -69,27 +102,38 @@ for crate in json.load(open(sys.argv[1]))["crates"]:
     rm -rf "$scratch"
 }
 
-npm_() {
-    local meta="$dir/virtax-typescript-sdk.meta.json" name version tarball code out config
+npm_package() {
     read -r name version tarball < <(python3 -c '
 import json, sys
 meta = json.load(open(sys.argv[1]))
 print(meta["name"], meta["version"], meta["tarball"])
-' "$meta")
+' "$dir/virtax-typescript-sdk.meta.json")
     checked "$tarball"
+}
+
+# Whether npm has the version already: 200 yes, 404 no, anything else stops.
+npm_has() {
+    local code
     code=$(curl -s -o /dev/null -w '%{http_code}' --retry 3 "https://registry.npmjs.org/$name/$version")
     case "$code" in
-    200)
-        said "### npm: $name $version is on npm already, skipped"
-        return 0
-        ;;
-    404) ;;
+    200) return 0 ;;
+    404) return 1 ;;
     *)
         echo "release/publish-registries: npm's registry answered $code when asked for $name $version" >&2
         exit 1
         ;;
     esac
-    if out=$(cd "$dir" && env -u NPM_TOKEN -u NODE_AUTH_TOKEN npm publish "./$tarball" --access public 2>&1); then
+}
+
+npm_trusted() {
+    local name version tarball out
+    npm_package
+    if npm_has; then
+        said "### npm: $name $version is on npm already, skipped"
+        return 0
+    fi
+    # The package runs nothing when published; --ignore-scripts says so.
+    if out=$(cd "$dir" && env -u NPM_TOKEN -u NODE_AUTH_TOKEN npm publish "./$tarball" --ignore-scripts 2>&1); then
         printf '%s\n' "$out"
         said "### npm: $name $version published through trusted publishing, with provenance"
         return 0
@@ -99,32 +143,50 @@ print(meta["name"], meta["version"], meta["tarball"])
         echo "release/publish-registries: npm publish failed, and not for want of a credential" >&2
         exit 1
     fi
-    if [ -z "${NPM_TOKEN:-}" ]; then
+    echo "fallback=true" >>"${GITHUB_OUTPUT:-/dev/null}"
+    said "### npm: trusted publishing is not set up for $name"
+}
+
+npm_staged() {
+    local name version tarball token config
+    token=${NPM_TOKEN:-}
+    unset NPM_TOKEN NODE_AUTH_TOKEN
+    npm_package
+    if [ -z "$token" ]; then
         said "### npm: skipped"
-        said "Trusted publishing is not set up for $name and there is no NPM_TOKEN. To publish by hand, from the release's $tarball in the bucket: \`npm publish ./$tarball\` (or \`npm stage publish ./$tarball\`, then approve it)."
+        said "There is no NPM_TOKEN either. To publish by hand, from the release's $tarball in the bucket: \`npm publish ./$tarball\` (or \`npm stage publish ./$tarball\`, then approve it)."
         return 0
     fi
+    # npm reads the token from this file alone: it is in no process's environment.
     config=$(mktemp)
-    printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" >"$config"
+    trap 'rm -f "$config"' RETURN
+    printf '//registry.npmjs.org/:_authToken=%s\n' "$token" >"$config"
+    unset token
     if NPM_CONFIG_USERCONFIG=$config npm stage list "$name" 2>/dev/null | grep -qF "$version"; then
-        rm -f "$config"
         said "### npm: $name $version is staged already, and waits for a maintainer's approval"
         return 0
     fi
-    (cd "$dir" && env -u NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG="$config" npm stage publish "./$tarball") || {
-        rm -f "$config"
-        exit 1
-    }
-    rm -f "$config"
+    (cd "$dir" && NPM_CONFIG_USERCONFIG=$config npm stage publish "./$tarball" --ignore-scripts)
     said "### npm: $name $version is staged, and waits for a maintainer's approval"
     said "A maintainer approves it with 2FA: \`npm stage list $name\`, then \`npm stage approve <stage-id>\`, or on npmjs.com under Staged Packages."
 }
 
-case "$what" in
-crates) crates ;;
-npm) npm_ ;;
-*)
-    echo "usage: release/publish-registries crates|npm <release directory>" >&2
-    exit 2
+case "${1:-}" in
+fetch)
+    [ $# -eq 3 ] || usage
+    version=$2
+    mkdir -p "$3"
+    dir=$(cd "$3" && pwd)
+    fetch
     ;;
+crates | npm | npm-staged)
+    [ $# -eq 2 ] && [ -d "$2" ] || usage
+    dir=$(cd "$2" && pwd)
+    case "$1" in
+    crates) crates ;;
+    npm) npm_trusted ;;
+    npm-staged) npm_staged ;;
+    esac
+    ;;
+*) usage ;;
 esac
