@@ -12,13 +12,25 @@ In addition to the permitted purposes in the PolyForm Noncommercial License 1.0.
 
 In addition to the permitted purposes in the PolyForm Noncommercial License 1.0.0, use of the software for the benefit of your company to evaluate whether the software suits it is use for a permitted purpose, for no more than 30 consecutive calendar days and not in production.
 
+## Growing Past the Limits
+
+If your company has used the software for a permitted purpose under Small Companies and stops qualifying under it, use of the software for the benefit of your company remains use for a permitted purpose for 6 months from the day your company first stops qualifying.
+
 ## Terms
 
-All the terms of the PolyForm Noncommercial License 1.0.0 apply to use under the two permitted purposes of this exception, as they apply to any other permitted purpose.
+All the terms of the PolyForm Noncommercial License 1.0.0 apply to use under the permitted purposes of this exception, as they apply to any other permitted purpose.
 
 ## This Release
 
 This exception applies to the release of the software it comes with. The licensor cannot withdraw it for that release. The licensor may change or drop it for later releases.
+
+## Changes
+
+The licensor will publicly announce any change to the license of the software, or to this exception, at least 6 months before the first release it applies to. A change never applies to a release published before the change.
+
+## Discontinuation
+
+If, for 9 consecutive months, the licensor publishes no new release of the software, or offers no license for other uses, the last release of the software the licensor published is also licensed to everyone under the Apache License 2.0 (<https://www.apache.org/licenses/LICENSE-2.0>).
 
 ## Governing Law
 
