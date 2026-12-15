@@ -455,11 +455,31 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
             on: None,
         };
         let mut machines = MachineClient::with_interceptor(api.clone(), proof.clone());
-        let placed = machines
-            .create(creating(&made.id))
-            .await
-            .unwrap()
-            .into_inner();
+        // The held said above is agreed by a change the leader proposes on its
+        // own: one said not held before the held is agreed is seen as
+        // nothing to change, and a worker heals so only at its next report.
+        // So the worker says it again until the cluster's state places on it.
+        let placed = tokio::time::timeout(PATIENCE, async {
+            loop {
+                match machines.create(creating(&made.id)).await {
+                    Ok(placed) => return placed.into_inner(),
+                    Err(refused) if refused.code() == Code::ResourceExhausted => {
+                        up.usage(UsageRequest {
+                            from: "worker-0".to_owned(),
+                            build: virtax_cluster::BUILD.to_owned(),
+                            held: None,
+                            ..Default::default()
+                        })
+                        .await
+                        .unwrap();
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    Err(refused) => panic!("{refused:?}"),
+                }
+            }
+        })
+        .await
+        .expect("worker-0 takes the machine once it is not held");
         assert_eq!(placed.on.as_deref(), Some("worker-0"));
         assert_eq!(placed.wanted, Phase::Running as i32);
         let shape = placed.shape.clone().unwrap();
