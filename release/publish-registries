@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Publishes a release's SDKs to the public registries, from the files release/build made for it: the five crates to
+# crates.io in dependency order, each from its .crate's own sources, and the npm package from its tarball. Each file is
+# checked against the release's SHA256SUMS first. A version a registry has already is skipped, so that a run after a
+# half state publishes the rest.
+#
+#   release/publish-registries crates <release directory>
+#   release/publish-registries npm <release directory>
+#
+# crates: CRATES_TRUSTED_TOKEN (crates.io's trusted publishing) is used if given, else CARGO_REGISTRY_TOKEN; with
+# neither, nothing is published and the summary says how to publish by hand.
+# npm: trusted publishing is tried first (npm reads the job's OIDC token itself). If npm says it is not allowed and
+# NPM_TOKEN is given, the version is staged with it instead (npm stage publish), to wait for a maintainer's approval.
+# What each did goes to $GITHUB_STEP_SUMMARY when it is set, and to the log.
+set -euo pipefail
+
+if [ $# -ne 2 ] || [ ! -d "$2" ]; then
+    echo "usage: release/publish-registries crates|npm <release directory>" >&2
+    exit 2
+fi
+what=$1
+dir=$(cd "$2" && pwd)
+summary=${GITHUB_STEP_SUMMARY:-/dev/null}
+
+said() {
+    printf '%s\n' "$*"
+    printf '%s\n' "$*" >>"$summary"
+}
+
+# The file's sha256 must be the one the release's SHA256SUMS lists for it.
+checked() {
+    local file=$1 expected
+    expected=$(awk -v file="$file" '$2 == file { print $1; exit }' "$dir/SHA256SUMS")
+    if [ -z "$expected" ] || [ "$(sha256sum "$dir/$file" | cut -d' ' -f1)" != "$expected" ]; then
+        echo "release/publish-registries: $file is not the file the release's SHA256SUMS lists" >&2
+        exit 1
+    fi
+}
+
+crates() {
+    local meta="$dir/virtax-rust-sdk.meta.json" token via list name version file index_path scratch
+    if [ -n "${CRATES_TRUSTED_TOKEN:-}" ]; then
+        token=$CRATES_TRUSTED_TOKEN via="trusted publishing"
+    elif [ -n "${CARGO_REGISTRY_TOKEN:-}" ]; then
+        token=$CARGO_REGISTRY_TOKEN via="the environment's CARGO_REGISTRY_TOKEN"
+    else
+        said "### crates.io: skipped"
+        said "Neither trusted publishing nor CARGO_REGISTRY_TOKEN is set up. To publish by hand, from the release's files in the bucket, in this order: for each of $(python3 -c 'import json,sys; print(", ".join(c["crate_file"] for c in json.load(open(sys.argv[1]))["crates"]))' "$meta"), unpack it (tar -xzf) outside any Cargo workspace and run \`cargo publish --no-verify\` in its directory."
+        return 0
+    fi
+    list=$(python3 -c '
+import json, sys
+for crate in json.load(open(sys.argv[1]))["crates"]:
+    print(crate["name"], crate["version"], crate["crate_file"], crate["index_path"])
+' "$meta")
+    said "### crates.io, through $via"
+    scratch=$(mktemp -d)
+    while read -r name version file index_path; do
+        checked "$file"
+        if curl -fsS --retry 3 "https://index.crates.io/$index_path" 2>/dev/null | grep -qF "\"vers\":\"$version\""; then
+            said "- $name $version: on crates.io already, skipped"
+            continue
+        fi
+        tar -xzf "$dir/$file" -C "$scratch"
+        # cargo publish waits until crates.io serves the version, so the next crate resolves it.
+        (cd "$scratch/$name-$version" && CARGO_REGISTRY_TOKEN=$token cargo publish --no-verify)
+        said "- $name $version: published"
+    done <<<"$list"
+    rm -rf "$scratch"
+}
+
+npm_() {
+    local meta="$dir/virtax-typescript-sdk.meta.json" name version tarball code out config
+    read -r name version tarball < <(python3 -c '
+import json, sys
+meta = json.load(open(sys.argv[1]))
+print(meta["name"], meta["version"], meta["tarball"])
+' "$meta")
+    checked "$tarball"
+    code=$(curl -s -o /dev/null -w '%{http_code}' --retry 3 "https://registry.npmjs.org/$name/$version")
+    case "$code" in
+    200)
+        said "### npm: $name $version is on npm already, skipped"
+        return 0
+        ;;
+    404) ;;
+    *)
+        echo "release/publish-registries: npm's registry answered $code when asked for $name $version" >&2
+        exit 1
+        ;;
+    esac
+    if out=$(cd "$dir" && env -u NPM_TOKEN -u NODE_AUTH_TOKEN npm publish "./$tarball" --access public 2>&1); then
+        printf '%s\n' "$out"
+        said "### npm: $name $version published through trusted publishing, with provenance"
+        return 0
+    fi
+    printf '%s\n' "$out"
+    if ! grep -qE 'ENEEDAUTH|E401|E403|E404' <<<"$out"; then
+        echo "release/publish-registries: npm publish failed, and not for want of a credential" >&2
+        exit 1
+    fi
+    if [ -z "${NPM_TOKEN:-}" ]; then
+        said "### npm: skipped"
+        said "Trusted publishing is not set up for $name and there is no NPM_TOKEN. To publish by hand, from the release's $tarball in the bucket: \`npm publish ./$tarball\` (or \`npm stage publish ./$tarball\`, then approve it)."
+        return 0
+    fi
+    config=$(mktemp)
+    printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" >"$config"
+    if NPM_CONFIG_USERCONFIG=$config npm stage list "$name" 2>/dev/null | grep -qF "$version"; then
+        rm -f "$config"
+        said "### npm: $name $version is staged already, and waits for a maintainer's approval"
+        return 0
+    fi
+    (cd "$dir" && env -u NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG="$config" npm stage publish "./$tarball") || {
+        rm -f "$config"
+        exit 1
+    }
+    rm -f "$config"
+    said "### npm: $name $version is staged, and waits for a maintainer's approval"
+    said "A maintainer approves it with 2FA: \`npm stage list $name\`, then \`npm stage approve <stage-id>\`, or on npmjs.com under Staged Packages."
+}
+
+case "$what" in
+crates) crates ;;
+npm) npm_ ;;
+*)
+    echo "usage: release/publish-registries crates|npm <release directory>" >&2
+    exit 2
+    ;;
+esac

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# What a runner holds before a release's build, said in its log: the cargo home's registry and git checkouts, the
+# target directories, the release's output, the Go module cache, and the tool cache. With --refuse-leftovers it fails
+# when any of the first five holds anything: a release's build reads nothing a run before it could have left, which
+# holds only on a runner that keeps nothing between runs. Runs under macOS's bash 3.2 too.
+#
+#   release/fresh-runner [--refuse-leftovers]
+set -euo pipefail
+
+refuse=no
+case "${1:-}" in
+'') ;;
+--refuse-leftovers) refuse=yes ;;
+*)
+    echo "usage: release/fresh-runner [--refuse-leftovers]" >&2
+    exit 2
+    ;;
+esac
+
+cd "$(dirname "$0")/.."
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+
+left=""
+for path in "$cargo_home/registry" "$cargo_home/git" target "${CARGO_TARGET_DIR:-}" /home/runner/cargo-target dist \
+    "$HOME/go/pkg/mod"; do
+    [ -n "$path" ] || continue
+    if [ -e "$path" ] && [ -n "$(ls -A "$path" 2>/dev/null)" ]; then
+        printf '%s: %s\n' "$path" "$(du -sh "$path" 2>/dev/null | cut -f1)"
+        left="$left $path"
+    else
+        printf '%s: empty or absent\n' "$path"
+    fi
+done
+
+tools=${RUNNER_TOOL_CACHE:-}
+if [ -n "$tools" ] && [ -d "$tools" ]; then
+    printf 'tool cache %s: %s\n' "$tools" "$(ls "$tools" | tr '\n' ' ')"
+else
+    printf 'tool cache: none\n'
+fi
+
+if [ "$refuse" = yes ] && [ -n "$left" ]; then
+    echo "::error::this runner holds what a run before it may have left:$left; a release builds only on a runner that keeps nothing between runs" >&2
+    exit 1
+fi

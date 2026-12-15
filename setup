@@ -36,6 +36,36 @@ trap 'rm -rf "$scratch"' EXIT
 
 export DEBIAN_FRONTEND=noninteractive
 
+# The Go modules of worker/images, its private ones among them. A read token for them may be given as a file, which is
+# read and removed here and given to this one command alone, never to git's configuration; without one, git's own
+# credentials are used. `./setup --without-go-modules` leaves them out, and `./setup --go-modules` fetches them alone,
+# once the rest is set up: a release's build gives the token to that run only.
+go_modules() {
+    say "the Go modules of worker/images"
+    local auth=() header
+    if [ -n "${VIRTAX_MODULES_TOKEN_FILE:-}" ]; then
+        header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$(cat "$VIRTAX_MODULES_TOKEN_FILE")" | base64 -w0)"
+        rm -f "$VIRTAX_MODULES_TOKEN_FILE"
+        auth=(GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/boxd-sh/.extraheader "GIT_CONFIG_VALUE_0=$header")
+    fi
+    (cd worker/images && env "${auth[@]}" GOTOOLCHAIN=local GOPRIVATE='github.com/boxd-sh/*' go mod download)
+}
+
+go_modules=yes
+case "${1:-}" in
+'') ;;
+--without-go-modules) go_modules=no ;;
+--go-modules)
+    go_modules
+    exit 0
+    ;;
+*)
+    echo "usage: ./setup [--without-go-modules | --go-modules]" >&2
+    exit 2
+    ;;
+esac
+
+
 say "packages from Ubuntu"
 as_root apt-get update -qq
 as_root apt-get install -y -qq --no-install-recommends \
@@ -117,17 +147,7 @@ if ! pebble -version 2>/dev/null | grep -qF "$pebble_version"; then
     as_root install -m 755 "$scratch/pebble-linux-amd64/linux/amd64/pebble" /usr/local/bin/pebble
 fi
 
-say "the Go modules of worker/images"
-# A read token for boxd-sh's private modules may be given as a file, which is read and removed here, and given to this
-# one command alone, never to git's configuration; without one, git's own credentials are used.
-modules_auth=()
-if [ -n "${VIRTAX_MODULES_TOKEN_FILE:-}" ]; then
-    modules_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$(cat "$VIRTAX_MODULES_TOKEN_FILE")" | base64 -w0)"
-    rm -f "$VIRTAX_MODULES_TOKEN_FILE"
-    modules_auth=(GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/boxd-sh/.extraheader "GIT_CONFIG_VALUE_0=$modules_header")
-fi
-(cd worker/images && env "${modules_auth[@]}" GOTOOLCHAIN=local GOPRIVATE='github.com/boxd-sh/*' go mod download)
-unset modules_header modules_auth
+[ "$go_modules" = no ] || go_modules
 
 profile_line='export PATH="$HOME/.cargo/bin:$PATH"'
 if ! grep -qxF "$profile_line" "$HOME/.profile" 2>/dev/null; then

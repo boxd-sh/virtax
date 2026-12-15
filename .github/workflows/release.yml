@@ -11,8 +11,16 @@
 # - only this workflow, on main, in the environment release, can publish;
 # - only its publish job, on main, attests, tags and makes a GitHub release,
 #   and only for a version N.N.N that has been released nowhere before;
+# - only its registries job, after publish, for that same version N.N.N,
+#   publishes the SDKs to crates.io and npm;
 # - nothing a run off main can write is read by a release's build: a run on
 #   main mounts no sticky disk and restores no cache, and builds from nothing.
+#   That leans on what is outside this file: that a runner, Blacksmith's
+#   Linux and macOS ones both, keeps nothing between runs. Each build job
+#   says what its runner holds before it builds, and on main refuses a runner
+#   that holds a build's output (release/fresh-runner);
+# - each read token is written to a file in the step right before its one
+#   user, which reads and removes it, and the job fails if the file is left.
 name: Release
 
 on:
@@ -116,34 +124,47 @@ jobs:
         with:
           persist-credentials: false
 
-      # Each read token is put in a file that only the one fetch needing it
-      # reads, and removes: ./setup's download of boxd-sh's Go modules, and
-      # release/build's fetch of the host kernel's tree, before it builds
-      # anything. Neither is in git's configuration or the build's
-      # environment, where a build script could read it.
-      - name: Keep the read tokens for the fetches that need them
+      - name: Say what the runner holds before the build
+        env:
+          ON_MAIN: ${{ github.ref == 'refs/heads/main' }}
+        run: |
+          set -euo pipefail
+          if [ "$ON_MAIN" = true ]; then
+            release/fresh-runner --refuse-leftovers
+          else
+            release/fresh-runner
+          fi
+
+      # Everything but the Go modules: their read token is not here while
+      # rustup's, bun's and apt's scripts run.
+      - name: Install build toolchain
+        run: ./setup --without-go-modules
+
+      - name: Keep the read token for boxd-sh's Go modules
         env:
           MODULES_TOKEN: ${{ secrets.BOXD_SH_READ_TOKEN }}
-          TREE_TOKEN: ${{ secrets.HOST_LINUX_READ_TOKEN }}
         run: |
           set -euo pipefail
           if [ -z "$MODULES_TOKEN" ]; then
             echo "::error::the secret BOXD_SH_READ_TOKEN is not set: the build fetches boxd-sh's private Go modules with it" >&2
             exit 1
           fi
-          if [ -z "$TREE_TOKEN" ]; then
-            echo "::error::the secret HOST_LINUX_READ_TOKEN is not set: the build fetches the host kernel's tree (release/kernels) with it" >&2
-            exit 1
-          fi
           umask 077
           mkdir -p "$RUNNER_TEMP/read"
           printf '%s' "$MODULES_TOKEN" >"$RUNNER_TEMP/read/modules"
-          printf '%s' "$TREE_TOKEN" >"$RUNNER_TEMP/read/tree"
           echo "VIRTAX_MODULES_TOKEN_FILE=$RUNNER_TEMP/read/modules" >> "$GITHUB_ENV"
-          echo "VIRTAX_TREE_TOKEN_FILE=$RUNNER_TEMP/read/tree" >> "$GITHUB_ENV"
 
-      - name: Install build toolchain
-        run: ./setup
+      - name: Fetch the Go modules
+        run: ./setup --go-modules
+
+      - name: Check the Go modules' token is gone
+        run: |
+          set -euo pipefail
+          if [ -e "$VIRTAX_MODULES_TOKEN_FILE" ]; then
+            rm -f "$VIRTAX_MODULES_TOKEN_FILE"
+            echo "::error::./setup --go-modules left the read token's file behind" >&2
+            exit 1
+          fi
 
       # Sticky disks keep the whole target directory between runs (the
       # workspace's crates, and release/build's guest kernel, host kernel tree
@@ -172,11 +193,21 @@ jobs:
           echo "CARGO_TARGET_DIR=/home/runner/cargo-target" >> "$GITHUB_ENV"
           du -sh /home/runner/cargo-target 2>/dev/null || echo "(empty on first run)"
 
-      - name: Say that the build starts from nothing
-        if: github.ref == 'refs/heads/main' || inputs.fresh
+      # release/build reads it and removes it before it builds anything, and
+      # gives it to each fetch of a kernel tree alone.
+      - name: Keep the read token for the host kernel's tree
+        env:
+          TREE_TOKEN: ${{ secrets.HOST_LINUX_READ_TOKEN }}
         run: |
           set -euo pipefail
-          echo "no sticky disk, no cache: target $(du -sh target 2>/dev/null | cut -f1 || echo absent), registry $(du -sh ~/.cargo/registry 2>/dev/null | cut -f1 || echo absent)"
+          if [ -z "$TREE_TOKEN" ]; then
+            echo "::error::the secret HOST_LINUX_READ_TOKEN is not set: the build fetches the host kernel's tree (release/kernels) with it" >&2
+            exit 1
+          fi
+          umask 077
+          mkdir -p "$RUNNER_TEMP/read"
+          printf '%s' "$TREE_TOKEN" >"$RUNNER_TEMP/read/tree"
+          echo "VIRTAX_TREE_TOKEN_FILE=$RUNNER_TEMP/read/tree" >> "$GITHUB_ENV"
 
       - name: Build Linux server, guest, and CLI release artifacts
         env:
@@ -184,6 +215,16 @@ jobs:
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           ./release/build "$VERSION"
+
+      - name: Check the tree's token is gone
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -n "${VIRTAX_TREE_TOKEN_FILE:-}" ] && [ -e "$VIRTAX_TREE_TOKEN_FILE" ]; then
+            rm -f "$VIRTAX_TREE_TOKEN_FILE"
+            echo "::error::release/build left the read token's file behind" >&2
+            exit 1
+          fi
 
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -204,6 +245,17 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+
+      - name: Say what the runner holds before the build
+        env:
+          ON_MAIN: ${{ github.ref == 'refs/heads/main' }}
+        run: |
+          set -euo pipefail
+          if [ "$ON_MAIN" = true ]; then
+            release/fresh-runner --refuse-leftovers
+          else
+            release/fresh-runner
+          fi
 
       - name: Install Rust toolchain
         run: |
@@ -404,3 +456,67 @@ jobs:
           else
             ./release/publish "$VERSION" gs://virtax-releases --no-latest
           fi
+
+  # Last, once the bucket and the GitHub release are out: the SDKs to
+  # crates.io and npm, from the files release/build made, for a version N.N.N
+  # from main only. It is a job of its own because npm's trusted publishing
+  # takes GitHub-hosted runners only; and so a registry's failure leaves the
+  # bucket and the GitHub release whole. A version a registry has already is
+  # skipped, so running this job again finishes what a run before left.
+  registries:
+    needs:
+      - version
+      - publish
+    if: github.ref == 'refs/heads/main' && needs.version.outputs.tagged == 'true'
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      # crates.io's and npm's trusted publishing.
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-linux
+          path: dist/release
+
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+
+      # Trusted publishing needs npm 11.5.1 and Node 22.14.0 or later, and
+      # npm stage publish npm 11.15.0.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.2
+          # No cache: nothing a run off main wrote is read here either.
+          package-manager-cache: false
+
+      - name: Install npm
+        run: npm install --global npm@12.2.3
+
+      # Fails, without failing the job, where crates.io has no trusted
+      # publisher for this workflow and environment.
+      - name: Ask crates.io for a token by trusted publishing
+        id: crates-io
+        continue-on-error: true
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish the crates
+        env:
+          CRATES_TRUSTED_TOKEN: ${{ steps.crates-io.outputs.token }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: release/publish-registries crates dist/release
+
+      - name: Publish the npm package
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: release/publish-registries npm dist/release
