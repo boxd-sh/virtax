@@ -246,10 +246,13 @@ impl LayerStore {
         self.local_from.load(Ordering::Acquire)
     }
 
-    /// Puts the layer's record in place whole and on disk: written aside and
-    /// synced, renamed over the record, and the directory synced, so that a
-    /// power loss leaves the record before or the one after, never an empty
-    /// one that names no layer.
+    /// Puts the layer's record in place whole: written aside and renamed over
+    /// the record. A layer with anything of its own (`local_from` below
+    /// `u64::MAX`) has the record and the directory synced, so that a power
+    /// loss leaves the record before or the one after, never an empty one that
+    /// names no layer. A whole layer opened from the pool keeps only copies of
+    /// what the pool has: a record lost or torn decodes as none, and the next
+    /// open clears the directory and reads from the pool again.
     fn save_state(&self, state: &LayerState) -> Result<(), StoreError> {
         let path = self.dir.join("layer");
         let temporary = self.dir.join("layer.new");
@@ -257,13 +260,23 @@ impl LayerStore {
             fs::File::create(&temporary).map_err(io(format!("writing {}", temporary.display())))?;
         std::io::Write::write_all(&mut file, &state.encode())
             .map_err(io(format!("writing {}", temporary.display())))?;
+        if state.local_from == u64::MAX {
+            drop(file);
+            return fs::rename(&temporary, &path)
+                .map_err(io(format!("renaming {}", path.display())));
+        }
         file.sync_all()
             .map_err(io(format!("syncing {}", temporary.display())))?;
+        #[cfg(test)]
+        tests::synced();
         drop(file);
         fs::rename(&temporary, &path).map_err(io(format!("renaming {}", path.display())))?;
         fs::File::open(&self.dir)
             .and_then(|directory| directory.sync_all())
-            .map_err(io(format!("syncing {}", self.dir.display())))
+            .map_err(io(format!("syncing {}", self.dir.display())))?;
+        #[cfg(test)]
+        tests::synced();
+        Ok(())
     }
 
     fn load_have(&self) -> Result<(), StoreError> {
@@ -832,6 +845,228 @@ impl LayerStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn synced() {
+        SYNCS.with(|syncs| syncs.set(syncs.get() + 1));
+    }
+
+    fn syncs_of(work: impl FnOnce()) -> u32 {
+        let before = SYNCS.with(std::cell::Cell::get);
+        work();
+        SYNCS.with(std::cell::Cell::get) - before
+    }
+
+    const RECORDED_SEGMENT: u64 = 1 << 20;
+    const RECORDED_CHUNK: u64 = RECORDED_SEGMENT / 2;
+
+    fn opened(root: &Path, name: &str, opening: Opening) -> Arc<LayerStore> {
+        LayerStore::open(
+            root,
+            name,
+            RECORDED_SEGMENT,
+            RECORDED_CHUNK,
+            opening,
+            chunk_writer(Arc::default()).chunks,
+        )
+        .expect("the store opens")
+        .expect("the store is there")
+    }
+
+    /// A live layer's record is synced, file and directory, as it always
+    /// was; a whole layer's record opened from the pool is not.
+    #[test]
+    fn a_live_layers_record_is_synced_and_a_whole_layers_from_the_pool_is_not() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let pooled = Opening::Pooled {
+            end: 2 * RECORDED_SEGMENT,
+        };
+        let mut live = None;
+        let fresh =
+            syncs_of(|| live = Some(opened(root.path(), "v-0", Opening::Fresh { local_from: 0 })));
+        assert_eq!(fresh, 2, "a fresh layer's record and its directory");
+        let live = live.expect("the live layer");
+        live.write_local(4096, &[7; 4096]).expect("a local write");
+        let dropped = syncs_of(|| {
+            live.drop_below(RECORDED_SEGMENT)
+                .expect("the drop is recorded");
+        });
+        assert_eq!(dropped, 2, "a drop's record and its directory");
+        drop(live);
+        let recovered = syncs_of(|| {
+            assert_eq!(
+                opened(root.path(), "v-0", Opening::Recover).local_from(),
+                RECORDED_SEGMENT
+            );
+        });
+        assert_eq!(recovered, 0, "a recovered layer's record is as it was");
+        let again = syncs_of(|| {
+            opened(root.path(), "v-0", Opening::Fresh { local_from: 0 });
+        });
+        assert_eq!(again, 2, "a fresh layer over an old directory");
+        let whole = syncs_of(|| {
+            opened(root.path(), "v-1", pooled);
+        });
+        assert_eq!(whole, 0, "a whole layer opened from the pool");
+        let reopened = syncs_of(|| {
+            opened(root.path(), "v-1", pooled);
+        });
+        assert_eq!(reopened, 0, "and opened again over its record");
+    }
+
+    fn garbage(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    /// What a crash can leave of a whole layer's record written without a
+    /// sync: none, empty, any prefix, the new bytes over an older record's or
+    /// the older under the new (a record of one layer has one length), an
+    /// older record whole, and garbage. Each is read as one of the records
+    /// written whole, or as none.
+    fn crash_states(new: &LayerState, older: &[LayerState]) -> Vec<Option<Vec<u8>>> {
+        let bytes = new.encode();
+        let mut states = vec![None, Some(Vec::new()), Some(bytes.clone())];
+        states.extend((1..bytes.len()).map(|len| Some(bytes[..len].to_vec())));
+        for old in older {
+            let old = old.encode();
+            assert_eq!(
+                old.len(),
+                bytes.len(),
+                "one layer's records have one length"
+            );
+            states.push(Some(old.clone()));
+            for at in 1..bytes.len() {
+                states.push(Some([&bytes[..at], &old[at..]].concat()));
+                states.push(Some([&old[..at], &bytes[at..]].concat()));
+            }
+        }
+        for seed in 0..64 {
+            states.push(Some(garbage(seed, seed as usize % (bytes.len() + 8))));
+            states.push(Some(garbage(seed, bytes.len())));
+        }
+        states
+    }
+
+    /// No prefix of a record, and no mix of a record and an older one, is read
+    /// as a record: the length it names counts the whole record, and the CRC
+    /// covers every byte but its own. Garbage is refused as well.
+    #[test]
+    fn a_torn_or_mixed_record_never_decodes_as_a_record_it_is_not() {
+        let new = LayerState {
+            layer: "v-1".to_owned(),
+            segment: RECORDED_SEGMENT,
+            chunk: RECORDED_CHUNK,
+            local_from: u64::MAX,
+        };
+        let older = [
+            LayerState {
+                local_from: 0,
+                ..new.clone()
+            },
+            LayerState {
+                local_from: RECORDED_SEGMENT,
+                ..new.clone()
+            },
+            LayerState {
+                chunk: RECORDED_CHUNK / 2,
+                ..new.clone()
+            },
+        ];
+        for state in crash_states(&new, &older).into_iter().flatten() {
+            if let Ok(decoded) = LayerState::decode(&state) {
+                assert!(
+                    state == new.encode() && decoded == new
+                        || older
+                            .iter()
+                            .any(|old| state == old.encode() && decoded == *old),
+                    "{state:?} decodes as {decoded:?}"
+                );
+            }
+        }
+        for seed in 0..100_000 {
+            let bytes = garbage(seed, 39);
+            assert!(LayerState::decode(&bytes).is_err(), "{bytes:?}");
+        }
+    }
+
+    /// A whole layer's directory, with a chunk fetched and recorded kept,
+    /// whose record a crash left in each state it can: the next open either
+    /// reads the record, which is then true of the directory, and keeps the
+    /// chunk, or reads none and clears the directory before it is used.
+    #[test]
+    fn a_whole_layers_record_left_by_a_crash_is_true_or_the_directory_is_cleared() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let pooled = Opening::Pooled {
+            end: 2 * RECORDED_SEGMENT,
+        };
+        let new = LayerState {
+            layer: "v-1".to_owned(),
+            segment: RECORDED_SEGMENT,
+            chunk: RECORDED_CHUNK,
+            local_from: u64::MAX,
+        };
+        let older = [
+            LayerState {
+                chunk: RECORDED_CHUNK / 2,
+                ..new.clone()
+            },
+            LayerState {
+                segment: 2 * RECORDED_SEGMENT,
+                ..new.clone()
+            },
+        ];
+        for state in crash_states(&new, &older) {
+            let dir = {
+                let store = opened(root.path(), "v-1", pooled);
+                fs::write(store.dir().join("0"), vec![7; RECORDED_CHUNK as usize])
+                    .expect("a fetched chunk");
+                fs::write(store.dir().join("have"), encode_have(0)).expect("its record");
+                store.dir().to_owned()
+            };
+            match &state {
+                None => fs::remove_file(dir.join("layer")).expect("no record"),
+                Some(bytes) => fs::write(dir.join("layer"), bytes).expect("a record"),
+            }
+            let store = opened(root.path(), "v-1", pooled);
+            let read = state.as_deref().map(LayerState::decode);
+            let mut left: Vec<String> = fs::read_dir(&dir)
+                .expect("the directory")
+                .map(|entry| {
+                    entry
+                        .expect("an entry")
+                        .file_name()
+                        .into_string()
+                        .expect("a name")
+                })
+                .collect();
+            left.sort();
+            if read == Some(Ok(new.clone())) {
+                assert!(store.has(0), "the chunk under a true record is kept");
+                assert_eq!(left, ["0", "have", "layer"]);
+            } else {
+                assert!(!store.has(0), "{state:?}: no chunk is had");
+                assert_eq!(left, ["layer"], "{state:?}: the directory is cleared");
+            }
+            assert_eq!(store.local_from(), u64::MAX);
+            assert_eq!(
+                LayerState::decode(&fs::read(dir.join("layer")).expect("the record")),
+                Ok(new.clone()),
+                "{state:?}: the record is the open's"
+            );
+            fs::remove_dir_all(&dir).expect("the next state starts clean");
+        }
+    }
 
     #[test]
     fn a_name_comes_back_from_its_escaped_file_name_and_nothing_else_does() {
