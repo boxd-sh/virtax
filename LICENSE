@@ -23,7 +23,7 @@ own LICENSE file. The full text of the core license follows this summary.
    The source is public, but the core is not open source. It may be used for
    any noncommercial purpose. The Virtax Small Company Exception adds two more
    permitted purposes: use for the benefit of a company with fewer than 25
-   employees and independent contractors and less than 5,000,000 USD revenue
+   employees and independent contractors and less than 10,000,000 USD revenue
    in the prior tax year, counting the whole group of companies it belongs to;
    and evaluation by any company for up to 30 consecutive days, not in
    production. A company that grows past those limits keeps that use for 6
@@ -154,7 +154,7 @@ Azin Tech Operating Company B.V., the licensor, makes the software available und
 
 ## Small Companies
 
-In addition to the permitted purposes in the PolyForm Noncommercial License 1.0.0, use of the software for the benefit of your company is use for a permitted purpose if your company has fewer than 25 total individuals working as employees and independent contractors, and less than 5,000,000 USD total revenue in the prior tax year.
+In addition to the permitted purposes in the PolyForm Noncommercial License 1.0.0, use of the software for the benefit of your company is use for a permitted purpose if your company has fewer than 25 total individuals working as employees and independent contractors, and less than 10,000,000 USD total revenue in the prior tax year.
 
 ## Evaluation
 

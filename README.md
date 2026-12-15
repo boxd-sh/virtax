@@ -270,7 +270,7 @@ Virtax uses three licenses.
 
 - Anyone, for personal, hobby or research use with no commercial application in view
 - Charities, schools and universities, public research institutions, public health and safety organizations, and government institutions
-- Companies with fewer than 25 employees and contractors and less than $5M revenue in the prior tax year, counting parent and subsidiary companies together
+- Companies with fewer than 25 employees and contractors and less than $10M revenue in the prior tax year, counting parent and subsidiary companies together
 - Any company evaluating Virtax, for up to 30 days and not in production
 
 Everyone else needs a commercial license. You can get one [here](https://virtax.dev/register).
@@ -280,7 +280,7 @@ Everyone else needs a commercial license. You can get one [here](https://virtax.
 - Your cluster runs without a license key, and never stops for lack of one.
 - Once a release is out, its license stays, as long as you keep to its terms. A license change only applies to later releases.
 - License changes are announced at least 6 months in advance.
-- If your company grows past 25 people or $5M revenue, you have 6 months to get a commercial license.
+- If your company grows past 25 people or $10M revenue, you have 6 months to get a commercial license.
 - If Boxd publishes no new release, or sells no commercial license, for 9 months in a row, the core of the last release also becomes Apache-2.0. The kernel modules and eBPF programs stay GPL-2.0-only.
 
 This is a summary. The license texts in [LICENSES](LICENSES/) are what apply, and [LICENSE](LICENSE) says which part of the repository is under which.
