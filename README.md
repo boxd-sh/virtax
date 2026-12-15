@@ -228,23 +228,35 @@ The documentation at [docs.virtax.dev](https://docs.virtax.dev) explains each pa
 - A single-node evaluation mode, to run a whole cluster on your own computer
 - More storage integrations: S3-compatible buckets, and our own simple distributed block storage with RDMA support (source coming soon)
 - More networking integrations, starting with BGP EVPN
+- IPv6 for machines
+- More host distributions: RPM-based hosts, Secure Boot, and kernels built with clang
 
 **Making Virtax easier to extend**
 
 - Simpler configuration for custom Linux kernels and inits on OCI machines
 - More examples of how the SDK and the host and guest services work
 - More integration points: eBPF programs, plugins for placement, custom API endpoints, metering, and many other places
-- RBAC and identity management
 - Virtax Apps: install them in a cluster and let your team use higher abstractions on top of the same compute layer, such as managed databases, managed Kubernetes and AI sandboxes
+
+**Making Virtax safer**
+
+- Hardening: a sandbox around each machine's VMM and an identity for every node
+- RBAC and identity management
+
+**Making Virtax run on more hardware**
+
+- GPU virtualization with live migration support
+- arm64 hosts
 
 **Making Virtax faster**
 
-- Performance work is always ongoing
+- Performance work is always ongoing: faster wakes and moves, and larger clusters
 
 **Making Virtax available to everyone**
 
 - Windows support for the `vx` CLI
 - A Python SDK
+- The SDKs on npm and crates.io, and signed, attested releases
 
 ## License
 
