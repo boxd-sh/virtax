@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
-shopt -s inherit_errexit
 
 if [ $# -eq 0 ]; then
     echo "usage: release/takes-no-development-license <program>..." >&2
