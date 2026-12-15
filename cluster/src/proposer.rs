@@ -503,6 +503,7 @@ pub struct Nodes {
     raise_due: crate::RaiseDue,
     raise_answer: crate::RaiseAnswer,
     reports_answer: crate::ReportsAnswer,
+    fabric: Arc<crate::fabric::Fabric>,
 }
 
 fn parse_v4(text: &str) -> Option<(u32, u32)> {
@@ -1111,7 +1112,22 @@ impl nodes_server::Nodes for Nodes {
             );
         }
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
+        if let Some(raft) = self.proposer.raft.as_ref().filter(|_| leading) {
+            let term = raft.metrics().borrow_watched().current_term;
+            self.fabric
+                .heard(&request.from, term, usage.networks.clone());
+        }
         let agreed = self.repository.agreed().1;
+        let endpoint = agreed
+            .table::<crate::state::Members>()
+            .get(&request.from)
+            .filter(|member| crate::state::is_worker(member))
+            .filter(|_| leading && crate::rules::seventh(&agreed))
+            .filter(|member| member.endpoint != usage.endpoint)
+            .map(|_| crate::proto::EndpointSaid {
+                node: request.from.clone(),
+                endpoint: usage.endpoint.clone(),
+            });
         let kept = agreed
             .table::<crate::state::Pools>()
             .get(&request.from)
@@ -1138,6 +1154,14 @@ impl nodes_server::Nodes for Nodes {
                 tracing::warn!(%error, node = request.from, "the worker's size is not recorded");
             }
         }
+        if let Some(said) = endpoint {
+            let change = Change {
+                change: Some(crate::proto::change::Change::EndpointSaid(said)),
+            };
+            if let Err(error) = self.proposer.propose(change).await {
+                tracing::warn!(%error, node = request.from, "the worker's endpoint is not recorded");
+            }
+        }
         Ok(Response::new(UsageAnswer {}))
     }
 
@@ -1160,6 +1184,19 @@ impl nodes_server::Nodes for Nodes {
                     .and_then(|since| u64::try_from(since.as_nanos()).ok())
             }),
         }))
+    }
+
+    async fn seen(
+        &self,
+        _request: Request<crate::proto::SeenRequest>,
+    ) -> Result<Response<crate::proto::SeenAnswer>, Status> {
+        let Some(raft) = self.proposer.raft.as_ref().filter(|raft| raft.is_leader()) else {
+            return Err(Status::unavailable("the control node asked does not lead"));
+        };
+        let term = raft.metrics().borrow_watched().current_term;
+        Ok(Response::new(crate::fabric::answer(
+            &self.fabric.figures(term),
+        )))
     }
 
     async fn usage_reports(
@@ -1298,6 +1335,7 @@ pub(crate) fn nodes(cluster: &crate::Cluster) -> Nodes {
         raise_due: Arc::clone(&cluster.raise_due),
         raise_answer: Arc::clone(&cluster.raise_answer),
         reports_answer: Arc::clone(&cluster.reports_answer),
+        fabric: Arc::clone(&cluster.fabric),
     }
 }
 

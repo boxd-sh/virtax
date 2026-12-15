@@ -10,7 +10,7 @@ fn networks_are_listed_in_the_order_they_were_made_not_by_id() {
             ..Default::default()
         });
     }
-    let ids: Vec<String> = listed(&state, &ListRequest::default())
+    let ids: Vec<String> = listed(&state, &ListRequest::default(), &Figures::default())
         .into_iter()
         .map(|network| network.id)
         .collect();

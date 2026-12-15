@@ -78,7 +78,7 @@ pub fn is_target(target: &str) -> bool {
     (before <= short && after <= long) || (before <= long && after <= short)
 }
 
-fn targets(given: &[String], missing: model::no_targets::Missing) -> Result<(), Refusal> {
+pub fn targets(given: &[String], missing: model::no_targets::Missing) -> Result<(), Refusal> {
     if given.is_empty() {
         return Err(model::NoTargets {
             missing: missing as i32,
