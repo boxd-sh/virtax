@@ -2239,7 +2239,7 @@ unit_started() {
 # later rollout return of that build could go by.
 marks_cleared() {
     local host=$1 sha=$2 all=${3:-} mark
-    for mark in /var/tmp/virtax-*/before-"$host"*/down-drained; do
+    for mark in /var/tmp/virtax-*/before-"$host"/down-drained /var/tmp/virtax-*/before-"$host"-*/down-drained; do
         [ -e "$mark" ] || continue
         [ -n "$all" ] || case "$mark" in /var/tmp/virtax-"$sha"/*) continue ;; esac
         rm -f "$mark" && echo "the mark of an earlier drained down is taken away: $mark"
@@ -2258,7 +2258,9 @@ worker_up() {
     local host=$1 node_dir=$2 sha=$3 which=${4:-new}
     set -euo pipefail
     local keep=/var/tmp/virtax-$sha/before-$host run=$node_dir/run/$host
-    # Other builds' marks go now; this build's own once the worker is up (a failed start keeps it, for a return again).
+    # Other builds' marks go now; this build's own once the worker is up. A start that fails keeps it, but rollout
+    # return goes by it again only when the worker wrote nothing since (a unit that never started); one whose worker
+    # ran is brought up by a person, as return's failure says.
     marks_cleared "$host" "$sha"
     local storage worker library
     storage=$(cat "$keep/argv-storage") || return 1
@@ -4079,7 +4081,7 @@ return_worker() {
     ( put_away_check "$sha" "" "$worker" ) ||
         fail "$worker is not started: its put_away is refused (above); it stays drained and down on ${sha:0:12}'s programs; once it is looked at: rollout step $sha $worker 'worker_up $worker $node_dir $sha new'"
     on "$worker" "worker_up $worker $node_dir $sha new || { worker_restore $worker $node_dir $sha; exit 1; }" ||
-        after_failure "$sha" "$worker" "it did not come up on ${sha:0:12}" "it STAYS DRAINED; once it is looked at: vx node undrain $worker"
+        after_failure "$sha" "$worker" "it did not come up on ${sha:0:12}" "it STAYS DRAINED, and rollout return is not for it again once its worker ran (its log is then newer than the mark); once it is looked at, a person brings it up: rollout step $sha $worker 'worker_up $worker $node_dir $sha new', then vx node undrain $worker"
     reported "$sha" "$worker" "" || fail "$worker runs ${sha:0:12} but control has not heard from it: it stays drained"
     if [ -n "$dry_run" ]; then
         printf '  vx node undrain %s; until control records it serving\n' "$worker"

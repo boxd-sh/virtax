@@ -353,10 +353,11 @@ return_case() {
         }
         say() { echo "say $*" >> "$CALLS"; }
         fail() { echo "fail $*" >> "$CALLS"; exit 1; }
-        on() { echo "on $1 ${2%% *}" >> "$CALLS"; }
+        on() { echo "on $1 ${2%% *}" >> "$CALLS"; [ "${ON_FAILS:-}" != "${2%% *}" ]; }
         own_args() { :; }
         sleep() { :; }
-        for f in find_control_vx lock_staging reported first_check end_check verify after_failure abi_check put_away_check; do eval "$f() { echo \"$f \$*\" >> \"\$CALLS\"; }"; done
+        for f in find_control_vx lock_staging reported first_check end_check verify abi_check put_away_check; do eval "$f() { echo \"$f \$*\" >> \"\$CALLS\"; }"; done
+        after_failure() { echo "after_failure $*" >> "$CALLS"; exit 1; }
         return_worker "$sha" worker-1
     )
 }
@@ -374,6 +375,8 @@ setup retserving; return_down; export MEMBERSHIP=serving; return_case > "$root/o
 result "return on a down worker that control does not record as drained is refused, nothing changed" '[ $status = 1 ] && grep -q "control records worker-1 as serving, not drained" "$CALLS" && ! grep -qE "^(on |vx node undrain)" "$CALLS"'
 setup retunmarked; return_down unmarked; return_case > "$root/out" 2>&1; status=$?
 result "return on a worker this tool did not take down drained (no mark) is refused, nothing changed" '[ $status = 1 ] && grep -q "nothing says this tool took it down drained" "$root/out" && ! grep -qE "^(on |vx node undrain)" "$CALLS"'
+setup retupfails; return_down; export ON_FAILS=worker_up; return_case > "$root/out" 2>&1; status=$?; unset ON_FAILS
+result "return whose start fails says a person brings the worker up, with the command, and does not undrain it" '[ $status = 1 ] && grep -q "^after_failure $sha worker-1 it did not come up on .* rollout return is not for it again once its worker ran .* a person brings it up: rollout step $sha worker-1 .worker_up worker-1 /node $sha new., then vx node undrain worker-1" "$CALLS" && ! grep -q "^vx node undrain" "$CALLS" && [ "$(cat "$root/membership")" = drained ]'
 setup retnokept; return_case > "$root/out" 2>&1; status=$?
 result "return refuses a worker with no command lines kept, and says how to keep them" '[ $status = 1 ] && grep -q "no command lines are kept" "$root/out" && ! grep -q "^on " "$CALLS"'
 
@@ -404,8 +407,16 @@ up_case() {
 setup upmark; up_case > "$root/out" 2>&1; status=$?
 result "worker_up, once the worker is up, takes its build's mark away, and another build's at its start" '[ $status = 0 ] && grep -q "worker-9 is up (new programs)" "$root/out" && [ ! -e "$new/before-worker-9/down-drained" ] && [ ! -e "/var/tmp/virtax-$sha-other/before-worker-9/down-drained" ]'
 setup upfails; export START_FAILS=virtax-worker-worker-9; up_case > "$root/out" 2>&1; status=$?; unset START_FAILS
-result "a worker_up that fails keeps its own build's mark, for a return again, and another build's still goes" '[ $status != 0 ] && [ -e "$new/before-worker-9/down-drained" ] && [ ! -e "/var/tmp/virtax-$sha-other/before-worker-9/down-drained" ]'
+result "a worker_up that fails keeps its own build's mark (return goes by it again only if the worker wrote nothing since), and another build's still goes" '[ $status != 0 ] && [ -e "$new/before-worker-9/down-drained" ] && [ ! -e "/var/tmp/virtax-$sha-other/before-worker-9/down-drained" ]'
 rm -rf /var/tmp/virtax-test-$$-*-other
+
+# marks_cleared takes a host's marks only: worker-71's never takes worker-710's.
+for d in before-worker-71 before-worker-71-20261215T100000Z before-worker-710; do
+    mkdir -p "/var/tmp/virtax-$sha-names/$d" && echo mark > "/var/tmp/virtax-$sha-names/$d/down-drained"
+done
+( eval "$(sed -n '/^marks_cleared() {/,/^}/p' "$tool")"; marks_cleared worker-71 "$sha" all ) > "$root/out" 2>&1
+result "marks_cleared takes the host's own marks and none of a host whose name begins the same" '[ ! -e "/var/tmp/virtax-$sha-names/before-worker-71/down-drained" ] && [ ! -e "/var/tmp/virtax-$sha-names/before-worker-71-20261215T100000Z/down-drained" ] && [ -e "/var/tmp/virtax-$sha-names/before-worker-710/down-drained" ]'
+rm -rf "/var/tmp/virtax-$sha-names"
 
 # return refuses a host that has not restarted, and a worker that ran since its mark.
 setup retsameboot; return_down
