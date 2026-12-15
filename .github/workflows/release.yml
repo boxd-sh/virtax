@@ -12,7 +12,9 @@
 # - only its publish job, on main, attests, tags and makes a GitHub release,
 #   and only for a version N.N.N that has been released nowhere before;
 # - only its registries job, after publish, for that same version N.N.N,
-#   publishes the SDKs to crates.io and npm;
+#   publishes the SDKs: to crates.io, and to npm always staged, for a
+#   maintainer to approve with 2FA; both by trusted publishing alone, with no
+#   stored token;
 # - nothing a run off main can write is read by a release's build: a run on
 #   main mounts no sticky disk and restores no cache, and builds from nothing.
 #   That rests on what is outside this file: that each job's runner is
@@ -518,20 +520,14 @@ jobs:
         continue-on-error: true
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
-      # The stored token is here only when the trusted exchange gave none.
+      # Without a token from the exchange, the step says so and how to publish
+      # by hand, and the release does not fail for it.
       - name: Publish the crates
         env:
           CRATES_TRUSTED_TOKEN: ${{ steps.crates-io.outputs.token }}
-          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io.outputs.token == '' && secrets.CARGO_REGISTRY_TOKEN || '' }}
         run: release/publish-registries crates dist/release
 
-      - name: Publish the npm package by trusted publishing
-        id: npm
+      # Always staged, by trusted publishing: the version waits on npm for a
+      # maintainer's approval with 2FA.
+      - name: Stage the npm package
         run: release/publish-registries npm dist/release
-
-      # Only when npm refused trusted publishing for want of a credential.
-      - name: Stage the npm package with the stored token
-        if: steps.npm.outputs.fallback == 'true'
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: release/publish-registries npm-staged dist/release
