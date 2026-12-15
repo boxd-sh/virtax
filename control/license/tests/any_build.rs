@@ -1,12 +1,13 @@
 use virtax_license::{ClusterId, Feature, Keys, Rejection, Terms};
 
-const ALL: [&str; 8] = [
+const ALL: [&str; 9] = [
     include_str!("vectors/opt-out.txt"),
     include_str!("vectors/no-features.txt"),
     include_str!("vectors/noncommercial.txt"),
     include_str!("vectors/unknown-feature.txt"),
     include_str!("vectors/bound-cluster.txt"),
     include_str!("vectors/expired.txt"),
+    include_str!("vectors/expired-bound.txt"),
     include_str!("vectors/unknown-terms.txt"),
     include_str!("vectors/no-terms.txt"),
 ];
