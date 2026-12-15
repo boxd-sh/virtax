@@ -13,7 +13,11 @@ What it times, in this order (a part is left out when the budget has no room for
   exec_first_ms, exec_ms     the first exec on a machine that runs and has had none, and the next ones
   pause_ms, resume_ms
   stop_seconds, start_seconds
-  hibernate_seconds, wake_seconds            a 2 GiB machine; its memory is checked after each wake
+  hibernate_seconds, wake_answer_ms, wake_worker_ms
+                             a 2 GiB machine; its memory is checked after each wake. wake_answer_ms is from the
+                             call until its guest answers an exec, asked again every 2 ms (wake_seconds, which it
+                             replaces, asked every 20 ms and moved in steps of a poll); wake_worker_ms is the
+                             worker's own part, from its first line of the wake to its "the machine runs" line
   capture_seconds, start_from_point_seconds  a point of a running machine until it is ready; a machine from a copy
                                              of its boot disk, checked to hold the point's file and memory
   move_seconds               a live move of an idle 2 GiB machine, call to done; beside it move_held_ms, how long the
@@ -47,6 +51,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -83,6 +88,14 @@ TICKER = (
     "        noted.write(f'{n} {(now - last) // 1000}\\n')\n"
     "    last = now\n"
 )
+
+
+def logged_at(line):
+    """The time a worker's log LINE begins with, in seconds since the epoch, or None."""
+    try:
+        return datetime.fromisoformat(line.split(None, 1)[0].replace("Z", "+00:00")).timestamp()
+    except (ValueError, IndexError):
+        return None
 
 
 class Gave(Exception):
@@ -135,17 +148,18 @@ class Operations:
                                    timeout=timeout, as_json=False)
         return ok, said.strip()
 
-    def through(self, call, until, kind=None, timeout=PATIENCE):
-        """vx CALL, then the shell test UNTIL again and again until it holds, in one go on the control host, so
-        that no ssh from here falls between them: (answer, seconds from the call until UNTIL held). UNTIL may use
-        $V (vx) and $id (the id in CALL's answer). The id is kept as a KIND when KIND is given."""
+    def through(self, call, until, kind=None, timeout=PATIENCE, poll=0.02):
+        """vx CALL, then the shell test UNTIL again and again, POLL seconds apart, until it holds, in one go on the
+        control host, so that no ssh from here falls between them: (answer, seconds from the call until UNTIL
+        held). UNTIL may use $V (vx) and $id (the id in CALL's answer). The id is kept as a KIND when KIND is
+        given."""
         words = " ".join(shlex.quote(str(word)) for word in call)
         script = (
             f"source ~/virtax-env; V={shlex.quote(self.stage.vx_path)}; b=$(date +%s.%N); "
             f"out=$($V --json {words}); rc=$?; printf '%s\\n' \"$out\"; [ $rc -eq 0 ] || exit $rc; "
             f"id=$(printf '%s' \"$out\" | jq -r '.id // empty'); end=$((SECONDS + {timeout})); "
             f"until ( {until} ) >/dev/null 2>&1; do "
-            f"[ $SECONDS -lt $end ] || {{ echo 'nightly-clock timeout' >&2; exit 124; }}; sleep 0.02; done; "
+            f"[ $SECONDS -lt $end ] || {{ echo 'nightly-clock timeout' >&2; exit 124; }}; sleep {poll}; done; "
             f"echo \"nightly-clock $b $(date +%s.%N)\" >&2"
         )
         status, out, err = nightly.ssh(nightly.CONTROL, script, timeout=timeout + 120)
@@ -348,17 +362,40 @@ class Operations:
                                         "systemd-timesyn|openntpd)' | tr '\\n' ',')")
         return said if ok else "unknown"
 
+    def worker_wake(self, machine, logs, sizes):
+        """The worker's own part of a wake of MACHINE, in seconds: from its first line of the wake (it orders its
+        storage server for the machine carried on) to its "the machine runs" line, read from the worker logs LOGS
+        from the bytes SIZES on; None when no worker says both."""
+        for worker, path in logs.items():
+            if not path or sizes.get(worker) is None:
+                continue
+            lines = nightly.log_lines(worker, path, sizes[worker], machine)
+            began = next((logged_at(line) for line in lines
+                          if "carry_on" in line and "ordering the storage server" in line), None)
+            ran = next((logged_at(line) for line in lines if "the machine runs" in line), None)
+            if began is not None and ran is not None and ran >= began:
+                return ran - began
+        return None
+
     def hibernate_2g(self):
         machine = self.idle[0]
         marker = self.marked(machine)
-        slept, woke, kept = [], [], 0
+        logs = {worker: nightly.worker_log(worker) for worker in nightly.WORKERS}
+        slept, woke, worked, kept = [], [], [], 0
         for _ in range(5):
             _, b, e = self.must("machine", "hibernate", machine, "--wait")
             slept.append(e - b)
-            woke.append(self.through(["machine", "wake", machine], self.answering(machine))[1])
+            sizes = {worker: nightly.log_size(worker, path) for worker, path in logs.items() if path}
+            woke.append(self.through(["machine", "wake", machine], self.answering(machine), poll=0.002)[1])
             kept += self.holds(machine, marker)
+            took = self.worker_wake(machine, logs, sizes)
+            if took is not None:
+                worked.append(took)
         put(self.stage, "hibernate_seconds", slept, "s")
-        put(self.stage, "wake_seconds", woke, "s")
+        put(self.stage, "wake_answer_ms", woke, "ms")
+        put(self.stage, "wake_worker_ms", worked, "ms")
+        self.stage.check("the worker says its own part of each wake", len(worked) == 5,
+                         f"{len(worked)} of 5 wakes" + ("" if all(logs.values()) else "; a worker's log is not found"))
         self.stage.check("a woken machine holds its memory", kept == 5, f"{kept} of 5 wakes")
         self.stage.notes.append(f"The alpine guests keep time with {self.what_keeps_time(machine)} (nothing syncs "
                                 f"their clocks: what the guest_clock figures show is what virtax does to the clock).")
