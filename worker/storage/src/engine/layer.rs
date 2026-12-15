@@ -100,6 +100,8 @@ pub struct Layer {
     owed: std::sync::atomic::AtomicU64,
     /// Segments ever lent to the layer here.
     borrowed: std::sync::atomic::AtomicU64,
+    /// Of those, lent to a checkpoint for its place.
+    borrowed_for_checkpoints: std::sync::atomic::AtomicU64,
     escapes: std::sync::atomic::AtomicU64,
     waiting_since: std::sync::atomic::AtomicU64,
     queued: Mutex<Vec<Arc<Queued>>>,
@@ -320,6 +322,8 @@ pub struct LogStats {
     pub owed: u64,
     /// Segments ever lent to the layer here.
     pub borrowed: u64,
+    /// Of those, lent to a checkpoint for its place.
+    pub borrowed_for_checkpoints: u64,
     /// Segments of the log the layer holds below what is pushed that its map
     /// no longer reaches: room a checkpoint gives back.
     pub unreached: u64,
@@ -413,6 +417,7 @@ impl Layer {
             room_wanted: std::sync::atomic::AtomicU64::new(0),
             owed: std::sync::atomic::AtomicU64::new(0),
             borrowed: std::sync::atomic::AtomicU64::new(0),
+            borrowed_for_checkpoints: std::sync::atomic::AtomicU64::new(0),
             escapes: std::sync::atomic::AtomicU64::new(0),
             waiting_since: std::sync::atomic::AtomicU64::new(0),
             queued: Mutex::new(Vec::new()),
@@ -826,6 +831,9 @@ impl Layer {
             short: self.short.load(std::sync::atomic::Ordering::Acquire),
             owed: self.owed.load(std::sync::atomic::Ordering::Acquire),
             borrowed: self.borrowed.load(std::sync::atomic::Ordering::Acquire),
+            borrowed_for_checkpoints: self
+                .borrowed_for_checkpoints
+                .load(std::sync::atomic::Ordering::Acquire),
             unreached,
             room_wanted: self.room_wanted.load(std::sync::atomic::Ordering::Acquire),
             pool_short: self.pool_short.load(std::sync::atomic::Ordering::Acquire),
@@ -2588,9 +2596,17 @@ fn log_place(
 }
 
 /// A place for a checkpoint: a grant without waiting. At a short pool a
-/// checkpoint is what gives room back, so it is lent its place when the layer
-/// holds more segments its map no longer reaches than it owes already. Else
-/// the checkpoint waits for its next turn: it never holds up the push.
+/// checkpoint is what gives room back, so it is a second kind of loan, under
+/// the same rule as the push's: lent its place only when the layer holds
+/// more segments its map no longer reaches than it owes already, and counted
+/// as owed until what the checkpoint frees is given back. It is never left
+/// open: let go for a switch, the place is the layer's like any of its
+/// checkpoint places and goes with it; dropped, the layer is made whole and
+/// gives back what its map no longer reaches; at a crash before the
+/// checkpoint is written, the place is found at the next open as the
+/// layer's checkpoint place (its header written) or as a stray given back
+/// (not). Lent nothing, the checkpoint waits for its next turn: it never
+/// holds up the push.
 fn checkpoint_segment(
     shared: &Shared,
     layer: &Layer,
@@ -2614,6 +2630,9 @@ fn checkpoint_segment(
             layer.owed.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             layer
                 .borrowed
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            layer
+                .borrowed_for_checkpoints
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             tracing::info!(layer = %layer.name, returns, "the pool is short: a checkpoint is lent its place, and repays it with what it gives back");
             return Ok(lent.remove(0));

@@ -728,3 +728,74 @@ fn a_loan_open_at_a_crash_is_repaid_after_the_restart() {
 fn a_loan_beside_a_log_kept_for_a_follower_is_repaid() {
     a_loan_meets(Ending::KeptForAFollower);
 }
+
+/// A young layer whose second checkpoint slot has no place yet, at a pool
+/// filled to the reserve while it writes over what it wrote: its checkpoint
+/// is lent the place, and a crash as soon as it is leaves nothing open: after
+/// the restart the layer pushes all it has, owes nothing, the reserve is
+/// whole again, and it reads as written.
+#[test]
+fn a_checkpoint_lent_its_place_leaves_nothing_open_at_a_crash() {
+    for attempt in 0..10 {
+        let place = short_place(32);
+        let volume = VolumeName::from("v");
+        place
+            .record
+            .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
+        let source = place.worker("worker-0");
+        let disk = source.warm(&volume).expect("warm");
+        for round in 0..3u64 {
+            disk.write(0, &pattern(round + 1, (2 * MIB) as usize))
+                .expect("a write");
+        }
+        disk.flush().expect("a flush");
+        settle(&source);
+        fill_to(&place, KEPT);
+        // The round the guest last wrote whole: a write cut by the crash may
+        // or may not be there after it.
+        let done = Arc::new(AtomicU64::new(2));
+        {
+            let (disk, done) = (Arc::clone(&disk), Arc::clone(&done));
+            thread::spawn(move || {
+                for round in 3..40u64 {
+                    if disk
+                        .write(0, &pattern(round + 1, (2 * MIB) as usize))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    done.store(round, Ordering::SeqCst);
+                }
+            });
+        }
+        let since = Instant::now();
+        while stats(&source, "v-0").borrowed_for_checkpoints == 0
+            && since.elapsed() < Duration::from_secs(10)
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let lent = stats(&source, "v-0").borrowed_for_checkpoints > 0;
+        source.stop();
+        let written = done.load(Ordering::SeqCst);
+        hand_back(&place, usize::MAX);
+        let again = place.worker("worker-0");
+        let disk = again.warm(&volume).expect("warm after the crash");
+        settle(&again);
+        let now = repaid(&again, "v-0");
+        assert_eq!(now.pushed, now.end, "{now:?}");
+        assert_eq!(now.owed, 0, "{now:?}");
+        assert!(free(&place) >= KEPT, "the reserve is whole again");
+        let mut read = vec![0; (2 * MIB) as usize];
+        disk.read(0, &mut read).expect("a read");
+        assert!(
+            read == pattern(written + 1, (2 * MIB) as usize)
+                || read == pattern(written + 2, (2 * MIB) as usize),
+            "the disk reads as the guest last wrote it"
+        );
+        if lent {
+            return;
+        }
+        eprintln!("attempt {attempt}: no checkpoint was lent its place; again");
+    }
+    panic!("no checkpoint was lent its place in ten attempts");
+}
