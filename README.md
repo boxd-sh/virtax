@@ -1,9 +1,4 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/virtax-logo-dark.png">
-    <img alt="Virtax" src=".github/assets/virtax-logo-light.png" width="340">
-  </picture>
-</p>
+![Virtax](.github/assets/virtax-banner.png)
 
 <p align="center">
   Virtax is a source-available, fully integrated, and performance focused virtualization platform.<br>
@@ -54,10 +49,7 @@ Measured on build `e446862e` in December 2026, on two workers with AMD EPYC proc
 
 Everything on Virtax is made from four components, we like to call the virtax primitives. Understand them and you understand the whole system.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/primitives-dark.png">
-  <img alt="The four primitives of Virtax: machine, disk, network and point" src=".github/assets/primitives-light.png" width="100%">
-</picture>
+![The four primitives of Virtax: machine, disk, network and point](.github/assets/primitives.png)
 
 | Primitive | What it is | What you do with it |
 |---|---|---|
@@ -80,10 +72,7 @@ To run Virtax on your own servers, `virtax-install` sets up the whole cluster ov
 
 ## The parts
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/parts-dark.png">
-  <img alt="How the parts of Virtax fit together: control nodes, workers with their machines, ingress, and the shared storage pool" src=".github/assets/parts-light.png" width="100%">
-</picture>
+![How the parts of Virtax fit together: control nodes, workers with their machines, ingress, and the shared storage pool](.github/assets/parts.png)
 
 **Control nodes** hold the cluster's state and serve the API. They agree on every change before anything acts on it. With three of them the cluster keeps working while one is down, and with five while two are.
 
