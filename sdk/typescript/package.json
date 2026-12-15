@@ -1,16 +1,18 @@
 {
   "name": "virtax",
   "version": "0.1.1",
-  "description": "The TypeScript SDK of virtax's control API: make and manage virtual machines on a virtax cluster, from Node and Bun.",
+  "description": "The TypeScript SDK for Virtax, a virtualization platform for fast microVMs.",
   "private": true,
   "license": "Apache-2.0",
-  "homepage": "https://docs.virtax.dev",
+  "homepage": "https://virtax.dev",
   "repository": {
     "type": "git",
-    "url": "https://github.com/boxd-sh/virtax",
+    "url": "git+https://github.com/boxd-sh/virtax.git",
     "directory": "sdk/typescript"
   },
-  "bugs": "https://github.com/boxd-sh/virtax/issues",
+  "bugs": {
+    "url": "https://github.com/boxd-sh/virtax/issues"
+  },
   "keywords": [
     "virtax",
     "virtualization",

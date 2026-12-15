@@ -1,67 +1,63 @@
 # virtax
 
-The TypeScript SDK of virtax's control API. Every call returns a promise, every stream is an async iterable, and
-the types say every answer and every failure the API has. One SDK call is one call of the control API, except for the
-few conveniences that say what they call.
+The TypeScript SDK for Virtax, a virtualization platform for fast microVMs.
 
-## Installing
+[![npm](https://img.shields.io/npm/v/virtax)](https://www.npmjs.com/package/virtax)
+[![docs](https://img.shields.io/badge/docs-docs.virtax.dev-blue)](https://docs.virtax.dev/reference/typescript-sdk)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/boxd-sh/virtax/blob/main/sdk/typescript/LICENSE)
+
+[Docs](https://docs.virtax.dev) · [Website](https://virtax.dev) · [Repository](https://github.com/boxd-sh/virtax)
+
+## Install
 
 ```sh
 npm install virtax
 ```
 
-or `bun add virtax`. It runs on Node 22 or later and on Bun.
+or `bun add virtax`. It needs Node 22 or later, or Bun.
 
-## A five-minute tour
-
-Connect with the API and the key vx reads, `VIRTAX_API` and `VIRTAX_API_KEY`, make a disk from an image and a machine
-that boots from it, wait until the machine runs, and remove it again.
+## Quick start
 
 ```ts
-import { GiB, VirtaxError, connect } from "virtax";
+import { connect } from "virtax";
 
-// VIRTAX_API: a bare name or address is the cluster's own API; https:// and a name is the API as the outside
-// reaches it. connect({ endpoint, apiKey }) gives either in the program instead.
+// VIRTAX_API names the cluster's API and VIRTAX_API_KEY proves who calls, as vx reads them.
 const client = await connect();
 
-const network = await client.network.create({ name: "tour" });
+// A disk from an image: it answers once the disk is ready.
+const image = await client.image.oci("docker.io/library/nginx:1.29");
 
-// image.oci makes a disk from the image and answers once the disk is ready.
-const from = await client.image.oci("docker.io/library/nginx:1.29", { name: "tour" });
+// A machine that boots from it; wait until it runs.
+const machine = await client.machine.create({ name: "quick-start", from: image });
+await client.machine.until(machine, "running");
 
-const machine = await client.machine.create({
-  name: "tour",
-  cpus: 1,
-  memory: GiB(1),
-  from,
-  devices: [client.machine.device.net({ name: "main", network })],
-});
-const running = await client.machine.until(machine, "running");
-console.log(`${running.id} runs on ${running.on}`);
+// Run a command inside it.
+const ran = await client.machine.exec(machine, ["uname", "-a"]);
+console.log(new TextDecoder().decode(ran.output));
 
-try {
-  await client.machine.stop(machine, { force: true, wait: true });
-  await client.machine.remove(machine, { disks: "boot" });
-  await client.network.remove(network);
-} catch (error) {
-  // Every failure is a VirtaxError: one of six classes, with the API's own failure and its fields.
-  if (error instanceof VirtaxError && error.failure.code === "wrong-phase") console.error(error.message);
-  else throw error;
-} finally {
-  await client.close();
-}
+// Stop it, and remove it with its boot disk.
+await client.machine.stop(machine, { force: true, wait: true });
+await client.machine.remove(machine, { disks: "boot" });
+await client.close();
 ```
 
-## Testing
+## What you can do
 
-`virtax/testing` is a fake control plane that answers at the wire, for a program's own tests:
+- [Machines](https://docs.virtax.dev/concepts/machines), [disks](https://docs.virtax.dev/concepts/disks), [networks](https://docs.virtax.dev/concepts/networks) and [points](https://docs.virtax.dev/concepts/points)
+- Run commands, open shells, reach ports and read files inside a machine
+- [Hibernate and wake](https://docs.virtax.dev/build/hibernate) a machine
+- [Move a running machine](https://docs.virtax.dev/build/move) to another worker
+- Capture a point and [start machines from it](https://docs.virtax.dev/build/fork)
+- [Public ports and hosts](https://docs.virtax.dev/concepts/reaching-machines)
+- `virtax/testing`, a fake control plane that answers at the wire, for your program's own tests
 
-```ts
-import { control } from "virtax/testing";
-const cluster = await control(); // while it runs, every client in the process reaches it; cluster.close() ends it
-```
+## How it maps to the API
 
-## More
+One SDK call is one call of the control API, except for a few conveniences, such as waiting until a machine runs,
+which say what they call. Every failure is a `VirtaxError` of one of six classes that carries the API's own failure
+and its fields, so a program matches on what it can act on. The [reference](https://docs.virtax.dev/reference/typescript-sdk)
+has every call.
 
-- The reference: https://docs.virtax.dev/reference/typescript-sdk
-- The source, and the examples in `sdk/typescript/examples`: https://github.com/boxd-sh/virtax
+## License
+
+Apache-2.0

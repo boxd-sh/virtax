@@ -33,13 +33,13 @@ function written(): string[] {
 
 test("the README's code type-checks against the package, as a program that imports virtax does", () => {
   const files = written();
-  expect(files.length).toBe(2);
+  expect(files.length).toBe(1);
   const checked = spawnSync(join(root, "node_modules/.bin/tsc"), ["-p", join(scratch, "tsconfig.json")], { encoding: "utf8" });
   expect(checked.stdout + checked.stderr).toBe("");
   expect(checked.status).toBe(0);
 });
 
-test("the README's tour runs to its end against the testing fake, with only VIRTAX_API and VIRTAX_API_KEY", async () => {
+test("the README's quick start runs to its end against the testing fake, with only VIRTAX_API and VIRTAX_API_KEY", async () => {
   const [tour] = written();
   cluster = await control();
   const before = { api: process.env["VIRTAX_API"], key: process.env["VIRTAX_API_KEY"] };
@@ -57,7 +57,6 @@ test("the README's tour runs to its end against the testing fake, with only VIRT
     if (before.key === undefined) delete process.env["VIRTAX_API_KEY"];
     else process.env["VIRTAX_API_KEY"] = before.key;
   }
-  expect(said).toHaveLength(1);
-  expect(said[0]).toMatch(/^mch_\S+ runs on \S+$/);
+  expect(said).toEqual(["Linux fake 6.18.0 x86_64 GNU/Linux\n"]);
   expect([...cluster.state.machines.values()]).toEqual([]);
 });
