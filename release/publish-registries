@@ -7,8 +7,9 @@
 #                                                            the bucket's SHA256SUMS
 #   release/publish-registries crates <directory>            CRATES_TRUSTED_TOKEN, crates.io's trusted publishing;
 #                                                            without one, skipped
-#   release/publish-registries npm <directory>               npm stage publish by trusted publishing: the version
-#                                                            waits for a maintainer's approval with 2FA
+#   release/publish-registries npm <directory>               npm publish by trusted publishing; where the trusted
+#                                                            publisher does not allow it, npm stage publish, for a
+#                                                            maintainer to approve with 2FA
 #
 # Neither registry is given a stored token: both publish by trusted publishing alone. Where a registry refuses for want
 # of a credential, nothing fails: the summary says what to set up and how to publish by hand. What each did goes to
@@ -121,9 +122,10 @@ npm_has() {
     esac
 }
 
-# Staged, always: the version waits on npm for a maintainer's approval with 2FA. A trusted publisher on npm always
-# allows npm stage publish, so a refusal for want of a credential means npm has no trusted publisher for this workflow.
-npm_staged() {
+# Published at once by trusted publishing, as the crates are. A trusted publisher on npm always allows npm stage publish
+# and allows npm publish only when it is set to: so a publish refused for want of a credential is tried again as a
+# stage. A stage refused the same way means npm has no trusted publisher for this workflow at all.
+npm_published() {
     local name version tarball out
     npm_package
     if npm_has; then
@@ -131,9 +133,21 @@ npm_staged() {
         return 0
     fi
     # The package runs nothing when it is packed or published; --ignore-scripts says so.
+    if out=$(cd "$dir" && env -u NPM_TOKEN -u NODE_AUTH_TOKEN npm publish "./$tarball" --ignore-scripts 2>&1); then
+        printf '%s\n' "$out"
+        said "### npm: $name@$version is published"
+        return 0
+    fi
+    printf '%s\n' "$out"
+    if ! refused_credential <<<"$out"; then
+        echo "release/publish-registries: npm publish failed, and not for want of a credential" >&2
+        exit 1
+    fi
+    echo "release/publish-registries: npm refused to publish by trusted publishing; staging instead"
     if out=$(cd "$dir" && env -u NPM_TOKEN -u NODE_AUTH_TOKEN npm stage publish "./$tarball" --ignore-scripts 2>&1); then
         printf '%s\n' "$out"
         said "### npm: $name@$version is staged on npm and waits for approval: npm stage list $name, then npm stage approve <stage-id>, or npmjs.com under Staged Packages"
+        said "npm took a stage but not a publish: allowing npm publish on the package's trusted publisher (npmjs.com, Settings, Trusted Publisher) makes the next release publish directly."
         return 0
     fi
     printf '%s\n' "$out"
@@ -143,13 +157,18 @@ npm_staged() {
         said "### npm: $name@$version is staged on npm already and waits for approval: npm stage list $name, then npm stage approve <stage-id>, or npmjs.com under Staged Packages"
         return 0
     fi
-    if grep -qE 'ENEEDAUTH|E401|E403|E404' <<<"$out"; then
+    if refused_credential <<<"$out"; then
         said "### npm: skipped"
-        said "npm refused to stage $name@$version by trusted publishing: the package needs a trusted publisher on npmjs.com (Settings, Trusted Publisher, GitHub Actions: organization boxd-sh, repository virtax, workflow release.yml, environment release; npm stage publish is always allowed). To stage it by hand, from the release's $tarball in the bucket: \`npm stage publish ./$tarball\`, then approve it."
+        said "npm refused both to publish and to stage $name@$version by trusted publishing: the package needs a trusted publisher on npmjs.com (Settings, Trusted Publisher, GitHub Actions: organization boxd-sh, repository virtax, workflow release.yml, environment release; allow npm publish). To publish by hand, from the release's $tarball in the bucket: \`npm publish ./$tarball\`."
         return 0
     fi
     echo "release/publish-registries: npm stage publish failed, and not for want of a credential" >&2
     exit 1
+}
+
+# Whether npm's words on standard input refuse for want of a credential, or for one that may not do this.
+refused_credential() {
+    grep -qE 'ENEEDAUTH|E401|E403|E404'
 }
 
 case "${1:-}" in
@@ -165,7 +184,7 @@ crates | npm)
     dir=$(cd "$2" && pwd)
     case "$1" in
     crates) crates ;;
-    npm) npm_staged ;;
+    npm) npm_published ;;
     esac
     ;;
 *) usage ;;
