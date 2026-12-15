@@ -315,6 +315,11 @@ func (r *reach) transport() http.RoundTripper {
 	return made
 }
 
+// made makes the transport the policy's fetches share. The cache rests on one
+// invariant: every input of the judge that is not in the policy text (the
+// host's own addresses, the addresses of nodes given by a name) is read at
+// each dial, in the hook; a field added to reach later must be read there
+// too, never captured once here when the transport is made.
 func (r *reach) made() *http.Transport {
 	base := http.DefaultTransport.(*http.Transport).Clone()
 	if r.anywhere {
