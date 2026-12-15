@@ -165,12 +165,11 @@ impl<'a> Pooled<'a> {
     }
 }
 
-impl LogBytes for Pooled<'_> {
-    fn has(&self, ordinal: u32) -> bool {
-        self.places.contains_key(&ordinal)
-    }
-
-    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), StoreError> {
+impl Pooled<'_> {
+    /// Reads `into` at `at`, from the bytes read ahead when they hold it;
+    /// otherwise from the pool, and when `ahead`, on ahead up to what the pool
+    /// has and the segment's end.
+    fn read_from(&self, at: u64, into: &mut [u8], ahead: bool) -> Result<(), StoreError> {
         let len = into.len() as u64;
         if let Some((from, bytes)) = self.ahead.borrow().as_ref()
             && at >= *from
@@ -183,14 +182,17 @@ impl LogBytes for Pooled<'_> {
         let ordinal = u32::try_from(at / self.segment).unwrap_or(u32::MAX);
         let place = self.places.get(&ordinal).ok_or(StoreError::NoSegment(at))?;
         let segment_end = (u64::from(ordinal) + 1) * self.segment;
-        let ahead = self.through.map_or(0, |through| {
-            through
-                .min(segment_end)
-                .min(at + READ_AHEAD)
-                .saturating_sub(at)
-                / BLOCK_U64
-                * BLOCK_U64
-        });
+        let ahead = match (ahead, self.through) {
+            (true, Some(through)) => {
+                through
+                    .min(segment_end)
+                    .min(at + READ_AHEAD)
+                    .saturating_sub(at)
+                    / BLOCK_U64
+                    * BLOCK_U64
+            }
+            _ => 0,
+        };
         if ahead <= len {
             return Ok(place.pool.read(place.at + at % self.segment, into)?);
         }
@@ -203,6 +205,24 @@ impl LogBytes for Pooled<'_> {
         into.copy_from_slice(&bytes[..into.len()]);
         *kept = Some((at, bytes));
         Ok(())
+    }
+}
+
+/// A batch's descriptor is read alone, unless read ahead already: where a
+/// segment's batches end it finds none, and reading on there would read the
+/// rest of the segment for nothing. Once it is a batch, its payload is read
+/// with the batches after it.
+impl LogBytes for Pooled<'_> {
+    fn has(&self, ordinal: u32) -> bool {
+        self.places.contains_key(&ordinal)
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), StoreError> {
+        self.read_from(at, into, false)
+    }
+
+    fn read_payload(&self, at: u64, into: &mut [u8]) -> Result<(), StoreError> {
+        self.read_from(at, into, true)
     }
 }
 
@@ -845,6 +865,15 @@ impl Engine {
             layer.hold_released();
         }
         self.remember(&layer);
+        // The pool has the log up to where this worker writes it on: told as
+        // a push would tell it, so that what this worker tells of the layer
+        // is where it is, not where it was when it last wrote it.
+        let (through, end) = layer.pushed_and_end();
+        self.shared.tell(super::super::cluster::Told::Pushed {
+            layer: live.clone(),
+            through,
+            end,
+        });
         self.start_pushing(&layer);
         Ok(layer)
     }

@@ -1236,6 +1236,12 @@ impl Layer {
         log.end.saturating_sub(log.pushed)
     }
 
+    /// How far the pool has the log, and the log's end.
+    pub fn pushed_and_end(&self) -> (u64, u64) {
+        let log = self.log();
+        (log.pushed, log.end)
+    }
+
     /// The sequence of the next batch of the log.
     pub fn next_seq(&self) -> u64 {
         self.log().seq
@@ -1264,6 +1270,11 @@ impl Layer {
 pub trait LogBytes {
     fn has(&self, ordinal: u32) -> bool;
     fn read(&self, at: u64, into: &mut [u8]) -> Result<(), StoreError>;
+    /// Reads the payload of a batch whose descriptor read back whole: where
+    /// a reader may read on ahead, as more batches likely follow.
+    fn read_payload(&self, at: u64, into: &mut [u8]) -> Result<(), StoreError> {
+        self.read(at, into)
+    }
 }
 
 impl LogBytes for Arc<LayerStore> {
@@ -1351,7 +1362,7 @@ impl Replay {
             return Ok(Batch::Unpushed);
         }
         let mut payload = vec![0; descriptor.payload_blocks as usize * BLOCK];
-        log.read(self.at + BLOCK_U64, &mut payload)?;
+        log.read_payload(self.at + BLOCK_U64, &mut payload)?;
         let mut offset = 0usize;
         let sound = descriptor.entries.iter().all(|entry| match entry.kind {
             EntryKind::Data { crc } => {
