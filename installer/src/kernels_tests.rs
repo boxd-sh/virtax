@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::process::Command;
 
 use tempfile::TempDir;
@@ -7,110 +6,28 @@ use crate::up::{ReleaseManifest, kernel_check};
 
 const INSTALL_NODE: &str = include_str!("../node/install-node.sh");
 
-/// install-node.sh's `host_module_for`, as it stands in the script, run on its own.
-pub(crate) fn host_module_for(unpack: &Path, running: &str) -> (bool, String, String) {
-    let start = INSTALL_NODE
-        .find("host_module_for() {")
-        .expect("install-node.sh has host_module_for");
-    let end = start
-        + INSTALL_NODE[start..]
-            .find("\n}\n")
-            .expect("host_module_for ends")
-        + 3;
-    let script = format!(
-        "set -euo pipefail\nversion=r1\n{}\nhost_module_for \"$1\" \"$2\"\n",
-        &INSTALL_NODE[start..end]
-    );
-    let output = Command::new("bash")
-        .arg("-c")
-        .arg(script)
-        .arg("bash")
-        .arg(unpack)
-        .arg(running)
-        .output()
-        .expect("bash runs");
-    (
-        output.status.success(),
-        String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-    )
-}
-
-pub(crate) fn module(unpack: &Path, kernel: &str) {
-    let dir = unpack.join("modules").join(kernel);
-    std::fs::create_dir_all(&dir).expect("a module directory");
-    std::fs::write(dir.join("virtax_host.ko"), b"ko").expect("a module");
-}
-
 #[test]
-fn the_installer_picks_the_module_built_for_the_running_kernel() {
-    let unpack = TempDir::new().expect("a directory");
-    module(unpack.path(), "6.17.0-42-generic");
-    module(unpack.path(), "6.17.0-41-generic");
-    let (ok, chosen, _) = host_module_for(unpack.path(), "6.17.0-41-generic");
-    assert!(ok);
-    assert_eq!(
-        chosen,
-        unpack
-            .path()
-            .join("modules/6.17.0-41-generic/virtax_host.ko")
-            .display()
-            .to_string()
-    );
-}
-
-#[test]
-fn a_kernel_without_a_module_is_refused_in_one_sentence() {
-    let unpack = TempDir::new().expect("a directory");
-    module(unpack.path(), "6.17.0-42-generic");
-    module(unpack.path(), "6.17.0-41-generic");
-    let (ok, chosen, said) = host_module_for(unpack.path(), "6.8.0-151-generic");
-    assert!(!ok);
-    assert!(chosen.is_empty());
-    assert_eq!(
-        said,
-        "this host runs kernel 6.8.0-151-generic, and release r1 has the host module only for kernels 6.17.0-41-generic, 6.17.0-42-generic"
-    );
-}
-
-#[test]
-fn a_release_from_before_modules_keeps_its_one_module() {
-    let unpack = TempDir::new().expect("a directory");
-    std::fs::write(unpack.path().join("virtax_host.ko"), b"ko").expect("a module");
-    let (ok, chosen, _) = host_module_for(unpack.path(), "6.17.0-42-generic");
-    assert!(ok);
-    assert_eq!(
-        chosen,
-        unpack.path().join("virtax_host.ko").display().to_string()
-    );
-}
-
-#[test]
-fn the_manifest_lists_kernels_and_still_reads_an_older_one() {
+fn the_manifest_reads_without_kernels_and_still_reads_an_older_one() {
     let new: ReleaseManifest = serde_json::from_str(
-        r#"{"version":"r2","kernel_release":"6.17.0-41-generic","kernel_releases":["6.17.0-41-generic","6.17.0-42-generic"],"guest_library":"g"}"#,
+        r#"{"version":"r2","host_module_source":"5ce5","host_module_deb":"virtax-host-dkms_r2_all.deb","guest_library":"g"}"#,
     )
-    .expect("a manifest with a list");
-    assert_eq!(new.kernels(), ["6.17.0-41-generic", "6.17.0-42-generic"]);
+    .expect("a manifest of a release that carries the module only as its source");
+    assert_eq!(new.version, "r2");
     let old: ReleaseManifest = serde_json::from_str(
-        r#"{"version":"r1","kernel_release":"6.17.0-42-generic","guest_library":"g"}"#,
+        r#"{"version":"r1","kernel_release":"6.17.0-42-generic","kernel_releases":["6.17.0-42-generic"],"kernel_compilers":{"6.17.0-42-generic":"gcc-13"},"guest_library":"g"}"#,
     )
-    .expect("an older manifest");
-    assert_eq!(old.kernels(), ["6.17.0-42-generic"]);
+    .expect("an older manifest, with the kernels it built the module for");
+    assert_eq!(old.version, "r1");
 }
 
-/// The worker preflight's kernel check, run with a stand-in `uname` that answers `running`.
-/// What the release's kernel check says on a host that runs `running`. The
-/// host's `uname` is a shell function, not a file written and then run: a
-/// file just written can be refused as busy (ETXTBSY) while a test running
-/// beside this one forks a child that still holds it open for writing.
-pub(crate) fn checked(running: &str, kernels: &[&str]) -> (bool, String) {
-    let kernels: Vec<String> = kernels.iter().map(|kernel| (*kernel).to_owned()).collect();
+/// What the worker preflight says on a host that runs `running` for a release
+/// that carries no package of the module's source.
+pub(crate) fn checked_without_package(running: &str) -> (bool, String) {
     let output = Command::new("sh")
         .arg("-c")
         .arg(format!(
             "uname() {{ echo {running}; }}\n{}",
-            kernel_check("r2", &kernels, &std::collections::BTreeMap::new(), false)
+            kernel_check("r2", false)
         ))
         .output()
         .expect("sh runs");
@@ -121,38 +38,36 @@ pub(crate) fn checked(running: &str, kernels: &[&str]) -> (bool, String) {
 }
 
 #[test]
-fn the_preflight_accepts_a_listed_kernel_and_refuses_another_in_the_same_words() {
-    let kernels = ["6.17.0-41-generic", "6.17.0-42-generic"];
-    assert_eq!(
-        checked("6.17.0-42-generic", &kernels),
-        (true, String::new())
-    );
-    assert_eq!(
-        checked("6.8.0-151-generic", &kernels),
-        (
-            false,
-            "this host runs kernel 6.8.0-151-generic, and release r2 has the host module only for kernels 6.17.0-41-generic, 6.17.0-42-generic".to_owned()
-        )
-    );
+fn the_preflight_refuses_a_release_without_the_modules_package_whatever_the_kernel() {
+    for running in ["7.0.0-44-generic", "6.17.0-boxd+"] {
+        assert_eq!(
+            checked_without_package(running),
+            (
+                false,
+                "release r2 carries no package of the host module's source, and this installer installs the module only from that package: install release r2 with its own virtax-install".to_owned()
+            )
+        );
+    }
 }
 
 /// Runs install-node.sh as a worker with stand-in commands: `uname` answers `running`, `curl` serves a release whose
-/// manifest lists `listed`, and every command that changes a host only records that it was called.
-pub(crate) fn install_node_as_worker(running: &str, listed: &[&str]) -> (i32, String, Vec<String>) {
+/// manifest names the module's package `package` (none: a release from before packages), and every command that
+/// changes a host only records that it was called.
+pub(crate) fn install_node_as_worker(
+    running: &str,
+    package: Option<&str>,
+) -> (i32, String, Vec<String>) {
     let dir = TempDir::new().expect("a directory");
     let bin = dir.path().join("bin");
     let served = dir.path().join("served");
     let called = dir.path().join("called");
     std::fs::create_dir_all(&bin).expect("a bin");
     std::fs::create_dir_all(&served).expect("a release");
-    let kernels = listed
-        .iter()
-        .map(|kernel| format!("\"{kernel}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
     let manifest = format!(
-        "{{\n  \"version\": \"r1\",\n  \"kernel_release\": \"{}\",\n  \"kernel_releases\": [{kernels}],\n  \"guest_library\": \"g\"\n}}\n",
-        listed.first().copied().unwrap_or("")
+        "{{\n  \"version\": \"r1\",\n{}  \"guest_library\": \"g\"\n}}\n",
+        package.map_or(String::new(), |deb| format!(
+            "  \"host_module_source\": \"5ce5\",\n  \"host_module_deb\": \"{deb}\",\n"
+        ))
     );
     std::fs::write(served.join("manifest.json"), &manifest).expect("a manifest");
     let sum = Command::new("sha256sum")
@@ -232,10 +147,8 @@ pub(crate) fn changed(calls: &[String]) -> Vec<&String> {
 
 #[test]
 fn a_worker_below_6_17_is_refused_before_anything_is_fetched_or_changed() {
-    let (code, said, calls) = install_node_as_worker(
-        "6.8.0-149-generic",
-        &["6.17.0-41-generic", "6.17.0-42-generic"],
-    );
+    let (code, said, calls) =
+        install_node_as_worker("6.8.0-149-generic", Some("virtax-host-dkms_r1_all.deb"));
     assert_eq!(code, 1);
     assert_eq!(
         said,
@@ -245,15 +158,12 @@ fn a_worker_below_6_17_is_refused_before_anything_is_fetched_or_changed() {
 }
 
 #[test]
-fn a_worker_off_the_release_list_is_refused_before_anything_is_changed() {
-    let (code, said, calls) = install_node_as_worker(
-        "6.17.0-99-generic",
-        &["6.17.0-42-generic", "6.17.0-41-generic"],
-    );
+fn a_worker_given_a_release_without_the_modules_package_is_refused_before_anything_is_changed() {
+    let (code, said, calls) = install_node_as_worker("7.0.0-44-generic", None);
     assert_eq!(code, 1);
     assert!(
         said.ends_with(
-            "this host runs kernel 6.17.0-99-generic, and release r1 has the host module only for kernels 6.17.0-41-generic, 6.17.0-42-generic"
+            "release r1 carries no package of the host module's source, and this installer installs the module only from that package: install release r1 with its own virtax-install"
         ),
         "{said}"
     );
@@ -265,17 +175,19 @@ fn a_worker_off_the_release_list_is_refused_before_anything_is_changed() {
 }
 
 #[test]
-fn a_worker_on_a_listed_kernel_goes_on_to_change_the_host() {
-    let (_, _, calls) = install_node_as_worker(
-        "6.17.0-42-generic",
-        &["6.17.0-41-generic", "6.17.0-42-generic"],
-    );
+fn a_worker_the_module_cannot_be_built_on_is_refused_before_anything_is_changed() {
+    // No configuration of the kernel here (neither its build directory nor
+    // /boot has one): the package could not build the module.
+    let (code, said, calls) =
+        install_node_as_worker("7.0.0-999-nowhere", Some("virtax-host-dkms_r1_all.deb"));
+    assert_eq!(code, 1);
     assert!(
-        changed(&calls)
-            .first()
-            .is_some_and(|call| call.starts_with("mkdir ")),
-        "{calls:?}"
+        said.ends_with(
+            "this host runs kernel 7.0.0-999-nowhere, and the host module cannot be built for it: its configuration is in neither /lib/modules/7.0.0-999-nowhere/build nor /boot/config-7.0.0-999-nowhere"
+        ),
+        "{said}"
     );
+    assert!(changed(&calls).is_empty(), "{calls:?}");
 }
 
 #[test]

@@ -1,7 +1,5 @@
 #[cfg(test)]
 mod answers_tests;
-#[cfg(test)]
-mod boxd_kernel_tests;
 mod control_api;
 mod failure;
 #[cfg(test)]

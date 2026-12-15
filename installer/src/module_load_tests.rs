@@ -34,13 +34,15 @@ fn sha256(text: &str) -> String {
 /// A host, as the run finds it. A module file is its bytes, short text here.
 #[derive(Clone, Copy)]
 struct Host {
-    /// extra/virtax_host.ko, a module built ahead of time by a release.
+    /// extra/virtax_host.ko, a module a release before 0.1.11 built ahead of
+    /// time and installed.
     extra: Option<&'static str>,
     /// DKMS's module in updates/dkms, and the source it says.
     dkms: Option<(&'static str, &'static str)>,
     /// The bytes of the module loaded.
     loaded: Option<&'static str>,
-    /// A line of the installer's record: a file's bytes and their source.
+    /// A line of the record a release before 0.1.11 kept: a file's bytes and
+    /// their source.
     recorded: Option<(&'static str, &'static str)>,
     /// virtax-host-dkms is installed, at this version and status.
     package: Option<(&'static str, &'static str)>,
@@ -57,6 +59,8 @@ struct Host {
     /// Asked again once the worker's programs are stopped, the loaded module
     /// holds a memory layer (an undrain between the wait and the stop).
     holds_after_stop: bool,
+    /// rmmod cannot unload the module.
+    rmmod_fails: bool,
 }
 
 const BARE: Host = Host {
@@ -71,6 +75,7 @@ const BARE: Host = Host {
     build_fails: false,
     purge_fails: false,
     holds_after_stop: false,
+    rmmod_fails: false,
 };
 
 /// What a run came to.
@@ -83,6 +88,8 @@ struct Ran {
     original_kept: bool,
     extra: Option<String>,
     dkms_left: bool,
+    /// The worker's program and unit after the run (both "old" before it).
+    programs: (String, String),
     said: String,
 }
 
@@ -100,11 +107,14 @@ impl Ran {
     }
 }
 
-/// Runs `call` (a call of install_host_module or install_package_module) on
-/// `host`, with the release's module built ahead of time `b"new"` of source
-/// SOURCE at `$scratch/new.ko`, and the package's build making DKMS's module
-/// `rebuilt` of source SOURCE.
-fn run(host: Host, call: &str) -> Ran {
+/// Runs install_package_module on `host`, the package's build making DKMS's
+/// module `rebuilt` of source SOURCE, the release's.
+fn package(host: Host) -> Ran {
+    package_then(host, "")
+}
+
+/// As [`package`], then `then`, as the rest of a run would go on.
+fn package_then(host: Host, then: &str) -> Ran {
     let dir = TempDir::new().expect("temp dir");
     let path = |name: &str| dir.path().join(name);
     let bin = path("bin");
@@ -112,7 +122,6 @@ fn run(host: Host, call: &str) -> Ran {
         std::fs::create_dir_all(path(made)).expect("a directory");
     }
     let write = |name: &str, text: &str| std::fs::write(path(name), text).expect("a file");
-    write("new.ko", "new");
     write("auto.conf", "CONFIG_CC_IS_GCC=y\n");
     write("programs/virtax-worker", "old");
     write("programs/virtax-worker.service", "old");
@@ -182,7 +191,10 @@ fn run(host: Host, call: &str) -> Ran {
         ("depmod", format!("echo \"depmod $*\" >> {calls}\n")),
         (
             "rmmod",
-            format!("echo \"rmmod $*\" >> {calls}\n: > {d}/modules; rm -f {d}/srcversion\n"),
+            format!(
+                "echo \"rmmod $*\" >> {calls}\n{}: > {d}/modules; rm -f {d}/srcversion\n",
+                if host.rmmod_fails { "exit 1\n" } else { "" }
+            ),
         ),
         (
             "modprobe",
@@ -289,18 +301,14 @@ fn run(host: Host, call: &str) -> Ran {
         "put_back_worker_programs",
         "put_whole",
         "put_text",
-        "modules_whole",
         "swap_put_back",
         "loaded_module_source",
         "module_kept_for_source",
-        "note_module_source",
         "module_swap_holds",
         "module_swap_refused",
         "loaded_module_is",
         "keep_loaded_module",
-        "drop_dkms_modules",
         "drop_prebuilt_module",
-        "install_host_module",
         "install_package_module",
     ]
     .map(|name| here(install_node_function(name)))
@@ -311,7 +319,7 @@ fn run(host: Host, call: &str) -> Ran {
         "0 0 0"
     };
     let script = format!(
-        "set -euo pipefail\nversion=r2\nscratch='{d}'\nmodule_sources='{d}/sources'\nrestart_storage=0\nrestart_worker=0\ndaemon_reload=0\nswap_armed=0\nswap_dest=''\nswap_before=''\nswap_old_file=''\nswap_dkms_removed=''\nswap_new_loaded=0\nprograms_down=0\nsay() {{ echo \"$*\" >&2; }}\nfetch_verified() {{ : > \"$2\"; }}\nmodule_compiler_package() {{ :; }}\nworker_holds() {{ printf '{NOTHING_HELD}'; }}\nmodule_holds() {{ echo '{holds}'; }}\nvmms_left() {{ return 1; }}\nworker_program_files() {{ printf '%s\\n' \"$scratch/programs/virtax-worker\" \"$scratch/programs/virtax-worker.service\"; }}\n{functions}\ntrap swap_put_back EXIT\n{call}\nswap_armed=0\nprograms_down=0\n"
+        "set -euo pipefail\nversion=r2\nscratch='{d}'\nmodule_sources='{d}/sources'\nrestart_storage=0\nrestart_worker=0\ndaemon_reload=0\nswap_armed=0\nswap_old_file=''\nswap_new_loaded=0\nprograms_down=0\nsay() {{ echo \"$*\" >&2; }}\nfetch_verified() {{ : > \"$2\"; }}\nmodule_compiler_package() {{ :; }}\nworker_holds() {{ printf '{NOTHING_HELD}'; }}\nmodule_holds() {{ echo '{holds}'; }}\nvmms_left() {{ return 1; }}\nworker_program_files() {{ printf '%s\\n' \"$scratch/programs/virtax-worker\" \"$scratch/programs/virtax-worker.service\"; }}\n{functions}\ntrap swap_put_back EXIT\ninstall_package_module virtax-host-dkms_0.2.0_all.deb {SOURCE}\n{then}\nswap_armed=0\nprograms_down=0\n"
     );
     let output = Command::new("bash")
         .arg("-c")
@@ -339,165 +347,12 @@ fn run(host: Host, call: &str) -> Ran {
         extra: read(path("extra.ko")),
         dkms_left: Path::new(&dkms_file).exists(),
         original_kept: path("original_module").exists(),
+        programs: (
+            read(path("programs/virtax-worker")).unwrap_or_default(),
+            read(path("programs/virtax-worker.service")).unwrap_or_default(),
+        ),
         said: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
-}
-
-fn prebuilt(host: Host) -> Ran {
-    run(
-        host,
-        &format!("install_host_module \"$scratch/new.ko\" {SOURCE}"),
-    )
-}
-
-fn package(host: Host) -> Ran {
-    run(
-        host,
-        &format!("install_package_module virtax-host-dkms_0.2.0_all.deb {SOURCE}"),
-    )
-}
-
-#[test]
-fn a_loaded_module_recorded_as_of_the_releases_source_stays_and_the_releases_file_is_put_for_its_next_load()
- {
-    let ran = prebuilt(Host {
-        extra: Some("old"),
-        loaded: Some("old"),
-        recorded: Some(("old", SOURCE)),
-        ..BARE
-    });
-    assert!(ran.ok, "{}", ran.said);
-    assert!(!ran.unloaded(), "{:?}", ran.calls);
-    assert_eq!(ran.loaded.as_deref(), Some("old"));
-    assert_eq!(ran.extra.as_deref(), Some("new"));
-}
-
-#[test]
-fn dkms_s_module_of_the_releases_source_stays_loaded_and_its_file_goes_before_the_releases_is_put()
-{
-    let ran = prebuilt(Host {
-        dkms: Some(("built", SOURCE)),
-        loaded: Some("built"),
-        package: Some(("0.1.9", "install ok installed")),
-        ..BARE
-    });
-    assert!(ran.ok, "{}", ran.said);
-    assert!(!ran.unloaded(), "{:?}", ran.calls);
-    assert_eq!(ran.loaded.as_deref(), Some("built"));
-    assert!(!ran.dkms_left, "DKMS's module no longer shadows extra/'s");
-    assert_eq!(ran.extra.as_deref(), Some("new"));
-    assert!(
-        ran.calls
-            .contains(&"apt-get purge -y -qq virtax-host-dkms".to_owned()),
-        "{:?}",
-        ran.calls
-    );
-}
-
-#[test]
-fn dkms_s_module_of_another_source_goes_once_the_releases_file_is_in_place_and_the_releases_file_is_what_loads()
- {
-    let ran = prebuilt(Host {
-        dkms: Some(("built", OTHER)),
-        loaded: Some("built"),
-        package: Some(("0.1.9", "install ok installed")),
-        ..BARE
-    });
-    assert!(ran.ok, "{}", ran.said);
-    assert_eq!(
-        ran.changed(),
-        vec![
-            "systemctl stop virtax-worker.service virtax-storage.service",
-            "systemctl kill --kill-who=all --signal=SIGTERM virtax-worker.service",
-            "rmmod virtax_host",
-            "apt-get purge -y -qq virtax-host-dkms",
-            "modprobe virtax_host new",
-        ]
-    );
-    assert_eq!(ran.loaded.as_deref(), Some("new"));
-}
-
-#[test]
-fn a_dkms_module_that_still_shadows_the_releases_file_fails_the_run_and_the_module_before_is_loaded_again()
- {
-    let ran = prebuilt(Host {
-        dkms: Some(("built", OTHER)),
-        loaded: Some("built"),
-        package: Some(("0.1.9", "install ok installed")),
-        removal_works: false,
-        ..BARE
-    });
-    assert!(!ran.ok, "the run fails");
-    assert!(
-        ran.said
-            .contains("modprobe loaded another host module than"),
-        "{}",
-        ran.said
-    );
-    assert!(
-        ran.calls.contains(&"modprobe virtax_host built".to_owned()),
-        "{:?}",
-        ran.calls
-    );
-    assert!(
-        ran.calls.contains(&"insmod built".to_owned()),
-        "put back from its kept file: {:?}",
-        ran.calls
-    );
-    assert_eq!(ran.loaded.as_deref(), Some("built"));
-}
-
-#[test]
-fn dkms_s_module_goes_for_this_kernel_alone_when_another_kernel_has_one() {
-    let ran = prebuilt(Host {
-        dkms: Some(("built", SOURCE)),
-        loaded: Some("built"),
-        package: Some(("0.1.9", "install ok installed")),
-        other_kernel: true,
-        ..BARE
-    });
-    assert!(ran.ok, "{}", ran.said);
-    assert!(
-        ran.calls
-            .contains(&format!("dkms remove -m virtax-host -v 0.1.9 -k {KERNEL}")),
-        "{:?}",
-        ran.calls
-    );
-    assert!(
-        !ran.calls.iter().any(|call| call.contains("purge")),
-        "{:?}",
-        ran.calls
-    );
-}
-
-#[test]
-fn a_loaded_module_of_a_source_that_cannot_be_told_is_swapped_for_the_releases() {
-    let ran = prebuilt(Host {
-        extra: Some("old"),
-        loaded: Some("old"),
-        ..BARE
-    });
-    assert!(ran.ok, "{}", ran.said);
-    assert!(ran.unloaded());
-    assert_eq!(ran.loaded.as_deref(), Some("new"));
-}
-
-#[test]
-fn a_loaded_module_whose_file_cannot_be_told_is_not_swapped_and_nothing_is_changed() {
-    let ran = prebuilt(Host {
-        dkms: Some(("built", OTHER)),
-        loaded: Some("something else"),
-        package: Some(("0.1.9", "install ok installed")),
-        ..BARE
-    });
-    assert!(!ran.ok);
-    assert!(ran.calls.is_empty(), "{:?}", ran.calls);
-    assert!(
-        ran.said.contains("nothing on the worker is changed"),
-        "{}",
-        ran.said
-    );
-    assert!(ran.dkms_left);
 }
 
 #[test]
@@ -596,38 +451,6 @@ fn dkms_s_module_takes_the_place_of_a_module_built_ahead_of_time() {
 }
 
 #[test]
-fn a_swap_refused_after_the_stop_leaves_dkms_s_module_on_disk_and_loaded() {
-    let ran = prebuilt(Host {
-        dkms: Some(("built", OTHER)),
-        loaded: Some("built"),
-        package: Some(("0.1.9", "install ok installed")),
-        holds_after_stop: true,
-        ..BARE
-    });
-    assert!(!ran.ok, "the run is refused");
-    assert!(
-        ran.said
-            .contains("nothing on the worker's disk is changed, and its programs are started again on the module loaded"),
-        "{}",
-        ran.said
-    );
-    assert!(
-        ran.dkms_left,
-        "the kernel keeps a module on disk for its next boot"
-    );
-    assert!(ran.extra.is_none(), "extra/ is as it was");
-    assert!(!ran.unloaded(), "{:?}", ran.calls);
-    assert!(
-        !ran.calls
-            .iter()
-            .any(|call| call.contains("purge") || call.starts_with("dkms remove")),
-        "{:?}",
-        ran.calls
-    );
-    assert_eq!(ran.loaded.as_deref(), Some("built"));
-}
-
-#[test]
 fn a_package_swap_refused_after_the_stop_leaves_the_earlier_releases_module_on_disk() {
     let ran = package(Host {
         extra: Some("old"),
@@ -640,38 +463,6 @@ fn a_package_swap_refused_after_the_stop_leaves_the_earlier_releases_module_on_d
     assert_eq!(ran.extra.as_deref(), Some("old"), "extra/ is as it was");
     assert!(!ran.unloaded(), "{:?}", ran.calls);
     assert_eq!(ran.loaded.as_deref(), Some("old"));
-}
-
-#[test]
-fn a_purge_that_fails_after_removing_dkms_s_files_leaves_the_releases_module_on_disk() {
-    let ran = prebuilt(Host {
-        dkms: Some(("built", OTHER)),
-        loaded: Some("built"),
-        package: Some(("0.1.9", "install ok installed")),
-        purge_fails: true,
-        ..BARE
-    });
-    assert!(!ran.ok, "the run stops");
-    assert!(
-        !ran.dkms_left,
-        "the purge took DKMS's files before it failed"
-    );
-    assert_eq!(
-        ran.extra.as_deref(),
-        Some("new"),
-        "the kernel's next boot has the release's module: {}",
-        ran.said
-    );
-    assert!(
-        ran.calls.contains(&"insmod built".to_owned()),
-        "{:?}",
-        ran.calls
-    );
-    assert_eq!(
-        ran.loaded.as_deref(),
-        Some("built"),
-        "the module before runs now"
-    );
 }
 
 #[test]
@@ -688,4 +479,146 @@ fn a_module_dkms_kept_that_is_not_ours_stays_where_dkms_kept_it() {
         "{}",
         ran.said
     );
+}
+
+#[test]
+fn a_module_an_earlier_release_built_ahead_of_time_is_another_source_though_it_recorded_the_releases()
+ {
+    // A worker of 0.1.10 on a kernel that release built the module for: the
+    // module is in extra/, loaded, and that release recorded the very source
+    // the package of this one is of. It counts as another (it says no source
+    // itself): the package is installed, DKMS builds the module, extra/'s and
+    // DKMS's kept copy of it go, and DKMS's module is loaded in its place.
+    let ran = package(Host {
+        extra: Some("old"),
+        loaded: Some("old"),
+        recorded: Some(("old", SOURCE)),
+        ..BARE
+    });
+    assert!(ran.ok, "{}", ran.said);
+    assert!(
+        ran.calls
+            .iter()
+            .any(|call| call.starts_with("apt-get install") && call.ends_with(".deb")),
+        "{:?}",
+        ran.calls
+    );
+    assert!(ran.unloaded(), "{:?}", ran.calls);
+    assert!(ran.extra.is_none(), "extra/'s module is gone");
+    assert!(!ran.original_kept, "and so is DKMS's kept copy of it");
+    assert_eq!(ran.loaded.as_deref(), Some("rebuilt"));
+    assert!(
+        ran.said.contains(&format!("source {SOURCE}")),
+        "{}",
+        ran.said
+    );
+}
+
+#[test]
+fn dkms_s_module_of_another_source_is_swapped_with_the_spare_vmms_ended_first_and_loaded_at_once() {
+    let ran = package(Host {
+        dkms: Some(("built", OTHER)),
+        loaded: Some("built"),
+        package: Some(("0.1.9", "install ok installed")),
+        ..BARE
+    });
+    assert!(ran.ok, "{}", ran.said);
+    let after_build: Vec<&str> = ran
+        .changed()
+        .into_iter()
+        .skip_while(|call| !call.ends_with(".deb"))
+        .skip(1)
+        .collect();
+    assert_eq!(
+        after_build,
+        vec![
+            "systemctl stop virtax-worker.service virtax-storage.service",
+            "systemctl kill --kill-who=all --signal=SIGTERM virtax-worker.service",
+            "rmmod virtax_host",
+            "modprobe virtax_host rebuilt",
+        ]
+    );
+    assert_eq!(ran.loaded.as_deref(), Some("rebuilt"));
+}
+
+#[test]
+fn a_host_module_that_cannot_be_unloaded_leaves_the_worker_running_as_it_was() {
+    let ran = package(Host {
+        extra: Some("old"),
+        loaded: Some("old"),
+        rmmod_fails: true,
+        ..BARE
+    });
+    assert!(!ran.ok, "the run stops");
+    assert!(
+        ran.said.contains("could not be unloaded to be replaced"),
+        "{}",
+        ran.said
+    );
+    assert_eq!(ran.loaded.as_deref(), Some("old"));
+    assert_eq!(ran.extra.as_deref(), Some("old"), "extra/ is as it was");
+    assert_eq!(
+        ran.calls.last().map(String::as_str),
+        Some("systemctl start virtax-storage.service virtax-worker.service")
+    );
+}
+
+#[test]
+fn a_failure_before_the_workers_programs_are_installed_puts_the_module_and_the_programs_before_back()
+ {
+    let ran = package_then(
+        Host {
+            dkms: Some(("built", OTHER)),
+            loaded: Some("built"),
+            package: Some(("0.1.9", "install ok installed")),
+            ..BARE
+        },
+        "printf new > \"$scratch/programs/virtax-worker\"; printf new > \"$scratch/programs/virtax-worker.service\"; false",
+    );
+    assert!(!ran.ok, "the run stops");
+    assert_eq!(
+        ran.programs,
+        ("old".to_owned(), "old".to_owned()),
+        "the worker's program and unit before are put back"
+    );
+    let after_load: Vec<&str> = ran
+        .changed()
+        .into_iter()
+        .skip_while(|call| !call.starts_with("modprobe "))
+        .collect();
+    assert_eq!(
+        after_load,
+        vec![
+            "modprobe virtax_host rebuilt",
+            "rmmod virtax_host",
+            "insmod built",
+            "systemctl daemon-reload",
+            "systemctl start virtax-storage.service virtax-worker.service",
+        ],
+        "the new module is unloaded and the very file before loaded before the programs start"
+    );
+    assert_eq!(ran.loaded.as_deref(), Some("built"));
+    assert!(
+        ran.said.contains("the host module before is loaded again"),
+        "{}",
+        ran.said
+    );
+}
+
+#[test]
+fn a_loaded_module_whose_file_cannot_be_told_is_not_swapped_and_nothing_is_changed() {
+    let ran = package(Host {
+        dkms: Some(("built", OTHER)),
+        loaded: Some("something else"),
+        package: Some(("0.1.9", "install ok installed")),
+        ..BARE
+    });
+    assert!(!ran.ok);
+    assert!(ran.calls.is_empty(), "{:?}", ran.calls);
+    assert!(
+        ran.said.contains("nothing on the worker is changed"),
+        "{}",
+        ran.said
+    );
+    assert!(ran.dkms_left);
 }

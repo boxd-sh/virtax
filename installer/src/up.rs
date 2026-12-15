@@ -25,25 +25,16 @@ const HOLDS_POLL: Duration = Duration::from_secs(2);
 #[derive(Debug, Deserialize)]
 pub(crate) struct ReleaseManifest {
     pub(crate) version: String,
-    /// The one kernel a release from before `kernel_releases` was built for.
-    #[serde(default)]
-    kernel_release: Option<String>,
-    #[serde(default)]
-    kernel_releases: Vec<String>,
     #[allow(dead_code)]
     guest_library: String,
     /// The keys of the cluster's configuration the release's nodes know that
     /// a node of an older release refuses.
     #[serde(default)]
     knows: Vec<String>,
-    /// The release's package of the host module's source, for a worker whose
-    /// kernel it carries no module for; none before releases carried one.
+    /// The release's package of the host module's source, which every
+    /// worker gets its module from; none before releases carried one.
     #[serde(default)]
     host_module_deb: Option<String>,
-    /// The compiler that built each kernel the release's modules are built
-    /// against, as its build named it; none before releases said it.
-    #[serde(default)]
-    kernel_compilers: BTreeMap<String, String>,
     /// The rules the release's build applies, as its built program says
     /// them; none before releases said it, taken as from the first rules to
     /// rules not known.
@@ -116,77 +107,31 @@ impl ReleaseManifest {
     pub(crate) fn knows(&self, key: &str) -> bool {
         self.knows.iter().any(|known| known == key)
     }
-
-    /// The kernels this release carries the host module for.
-    pub(crate) fn kernels(&self) -> Vec<String> {
-        if self.kernel_releases.is_empty() {
-            self.kernel_release.iter().cloned().collect()
-        } else {
-            self.kernel_releases.clone()
-        }
-    }
 }
 
-/// The worker's check that the running kernel is one this release carries the
-/// host module for, built against a kernel of that name built by the same
-/// compiler (`compilers`, as each kernel's build named it; a release that names
-/// none is taken at the kernel's name), or, when the release carries the
-/// module's package, one the module can be built for there: install-node.sh's
-/// own `kernel_compiler` and `module_buildable`.
-pub(crate) fn kernel_check(
-    version: &str,
-    kernels: &[String],
-    compilers: &BTreeMap<String, String>,
-    package: bool,
-) -> String {
-    let named = kernels.join(", ");
-    let refusal = shell_quote(&format!(
-        "and release {version} has the host module only for kernels {named}"
-    ));
-    let arms = kernels
-        .iter()
-        .map(|kernel| {
-            format!(
-                "{}) listed=yes; wanted={} ;;\n",
-                shell_quote(kernel),
-                shell_quote(compilers.get(kernel).map_or("", String::as_str))
-            )
-        })
-        .collect::<String>();
-    let mut functions = vec!["kernel_compiler"];
-    if package {
-        functions.extend(["apt_has", "archive_unanswered", "module_buildable"]);
+/// The worker's check that the host module can be built on it from the
+/// release's package, the one way a worker gets its module (install-node.sh's
+/// own `module_buildable`), or, for a release that carries no package, its
+/// refusal: this installer installs no module built ahead of time.
+pub(crate) fn kernel_check(version: &str, package: bool) -> String {
+    let version = shell_quote(version);
+    if !package {
+        return format!(
+            r#"version={version}
+echo "release $version carries no package of the host module's source, and this installer installs the module only from that package: install release $version with its own virtax-install" >&2
+exit 1
+"#
+        );
     }
-    let functions = functions
+    let functions = ["apt_has", "archive_unanswered", "module_buildable"]
         .iter()
         .map(|name| install_node_function(name).unwrap_or_default())
         .collect::<String>();
-    let otherwise = if package {
-        r#"module_buildable "$running" || exit 1"#.to_owned()
-    } else {
-        format!(
-            r#"if [ "$listed" = yes ]; then
-    echo "this host runs kernel $running built by $(kernel_compiler "$running"), and release $version has the host module for $running only as built by $wanted" >&2
-else
-    echo "this host runs kernel $running, "{refusal} >&2
-fi
-exit 1"#
-        )
-    };
     format!(
         r#"running=$(uname -r)
 version={version}
-{functions}listed=no
-wanted=''
-case "$running" in
-{arms}esac
-if [ "$listed" = yes ] && {{ [ -z "$wanted" ] || [ "$wanted" = "$(kernel_compiler "$running")" ]; }}; then
-    :
-else
-{otherwise}
-fi
-"#,
-        version = shell_quote(version)
+{functions}module_buildable "$running" || exit 1
+"#
     )
 }
 
@@ -316,9 +261,12 @@ pub async fn run(
     let base_url = spec.release.url.trim_end_matches('/');
     let manifest = fetch_manifest(base_url, &spec.release.version).await?;
     println!(
-        "virtax-install: target release {} (worker kernels {})",
+        "virtax-install: target release {} (the host module built on each worker from {})",
         manifest.version,
-        manifest.kernels().join(", ")
+        manifest
+            .host_module_deb
+            .as_deref()
+            .unwrap_or("no package: this installer refuses its workers")
     );
 
     let changes_a_running_cluster = preflight(&spec, &manifest, &state).await?;
@@ -519,12 +467,7 @@ async fn preflight(
     for node in &spec.worker {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let kernel = kernel_check(
-            &manifest.version,
-            &manifest.kernels(),
-            &manifest.kernel_compilers,
-            manifest.host_module_deb.is_some(),
-        );
+        let kernel = kernel_check(&manifest.version, manifest.host_module_deb.is_some());
         let check = strict_checks("worker");
         let asked = ask(&name)?;
         checks.spawn(async move {

@@ -796,17 +796,11 @@ fn a_host_without_a_worker_unit_is_never_read_as_holding_nothing() {
     );
 }
 
-/// Runs install-node.sh's `module_swap_refused` for a module whose bytes are
-/// `new`, with `installed` the bytes of the installed one (none: not there),
-/// the module loaded or not, and `module_holds` answering `holds`.
-fn swap_refused(new: &[u8], installed: Option<&[u8]>, loaded: bool, holds: &str) -> (bool, String) {
+/// Runs install-node.sh's `module_swap_refused` for the module of the
+/// release's source, with the module loaded or not, the loaded one of that
+/// source (`kept`) or not, and `module_holds` answering `holds`.
+fn swap_refused(loaded: bool, kept: bool, holds: &str) -> (bool, String) {
     let dir = TempDir::new().expect("temp dir");
-    let module = dir.path().join("new.ko");
-    std::fs::write(&module, new).expect("the new module");
-    let dest = dir.path().join("installed.ko");
-    if let Some(bytes) = installed {
-        std::fs::write(&dest, bytes).expect("the installed module");
-    }
     let modules = dir.path().join("modules");
     std::fs::write(
         &modules,
@@ -822,16 +816,12 @@ fn swap_refused(new: &[u8], installed: Option<&[u8]>, loaded: bool, holds: &str)
         install_node_function("module_swap_holds"),
         install_node_function("module_swap_refused")
     )
-    .replace(
-        "/lib/modules/$(uname -r)/extra/virtax_host.ko",
-        &dest.display().to_string(),
-    )
     .replace("/proc/modules", &modules.display().to_string());
     let output = Command::new("bash")
         .arg("-c")
         .arg(format!(
-            "set -euo pipefail\nmodule_holds() {{ echo '{holds}'; }}\n{function}\nif module_swap_refused '{}'; then echo REFUSED; else echo SWAPS; fi\n",
-            module.display()
+            "set -euo pipefail\nmodule_holds() {{ echo '{holds}'; }}\nmodule_kept_for_source() {{ {}; }}\n{function}\nif module_swap_refused 5ce5; then echo REFUSED; else echo SWAPS; fi\n",
+            if kept { "return 0" } else { "return 1" }
         ))
         .output()
         .expect("bash runs");
@@ -845,34 +835,27 @@ fn swap_refused(new: &[u8], installed: Option<&[u8]>, loaded: bool, holds: &str)
 #[test]
 fn the_host_module_is_replaced_only_when_the_loaded_one_holds_nothing_unloading_destroys() {
     assert!(
-        !swap_refused(b"same", Some(b"same"), true, "3 2 1").0,
-        "the same module is no swap"
+        !swap_refused(true, true, "3 2 1").0,
+        "a loaded module of the release's source stays loaded: no swap"
     );
     assert!(
-        !swap_refused(b"new", Some(b"old"), false, "?").0,
+        !swap_refused(false, false, "?").0,
         "nothing loaded, nothing to destroy"
     );
-    assert!(!swap_refused(b"new", None, false, "?").0, "a first install");
     assert!(
-        !swap_refused(b"new", Some(b"old"), true, "0 0 0").0,
+        !swap_refused(true, false, "0 0 0").0,
         "a loaded module that holds nothing"
     );
-    let (refused, said) = swap_refused(b"new", Some(b"old"), true, "0 1 0");
+    let (refused, said) = swap_refused(true, false, "0 1 0");
     assert!(refused, "a memory layer only the module may have");
     assert!(
         said.contains("0 1 0") && said.contains("nothing on the worker is changed"),
         "{said}"
     );
+    assert!(swap_refused(true, false, "2 0 0").0, "put-away pages");
+    assert!(swap_refused(true, false, "0 0 1").0, "a region");
     assert!(
-        swap_refused(b"new", Some(b"old"), true, "2 0 0").0,
-        "put-away pages"
-    );
-    assert!(
-        swap_refused(b"new", Some(b"old"), true, "0 0 1").0,
-        "a region"
-    );
-    assert!(
-        swap_refused(b"new", Some(b"old"), true, "?").0,
+        swap_refused(true, false, "?").0,
         "a module that cannot say is never swapped"
     );
 }
@@ -884,7 +867,7 @@ fn install_node_decides_on_the_module_swap_before_it_installs_anything_of_the_wo
         .expect("install-node.sh has install_server_bundle");
     let bundle = &INSTALL_NODE[start..];
     let refused = bundle
-        .find("module_swap_waited \"$module\"")
+        .find("module_swap_waited \"$holds_wait\"")
         .expect("the bundle asks whether the module may be swapped");
     let first_worker_binary = bundle
         .find("install_binary \"$unpack/bin/virtax-worker\"")
@@ -895,221 +878,6 @@ fn install_node_decides_on_the_module_swap_before_it_installs_anything_of_the_wo
     );
 }
 
-/// What a run of `install_host_module` came to.
-struct Swapped {
-    ok: bool,
-    calls: Vec<String>,
-    installed: Vec<u8>,
-    /// The worker's program and unit after the run, as `$scratch/programs/`
-    /// holds them (both "old" before it).
-    programs: (String, String),
-    said: String,
-}
-
-/// Runs install-node.sh's `install_host_module` for a module whose bytes are
-/// `new` over an installed and loaded one whose bytes are `old`, with `rmmod`
-/// and the new module's `modprobe` succeeding or not, then `then`; the
-/// worker's program and unit are `$scratch/programs/virtax-worker{,.service}`,
-/// and `$scratch/old-fails` makes the old module's `modprobe` fail.
-fn module_swap(
-    rmmod_works: bool,
-    new_loads: bool,
-    holds_when_stopped: &str,
-    depmod_fails_once: bool,
-    then: &str,
-) -> Swapped {
-    let dir = TempDir::new().expect("temp dir");
-    let bin = dir.path().join("bin");
-    std::fs::create_dir_all(&bin).expect("bin dir");
-    let calls = dir.path().join("calls");
-    let dest = dir.path().join("installed.ko");
-    std::fs::write(&dest, b"old").expect("the installed module");
-    let module = dir.path().join("new.ko");
-    std::fs::write(&module, b"new").expect("the new module");
-    let modules = dir.path().join("modules");
-    std::fs::write(&modules, "virtax_host 1 0 - Live 0x0\n").expect("loaded modules");
-    let programs = dir.path().join("programs");
-    std::fs::create_dir_all(&programs).expect("programs dir");
-    std::fs::write(programs.join("virtax-worker"), "old").expect("the worker's program");
-    std::fs::write(programs.join("virtax-worker.service"), "old").expect("the worker's unit");
-    let log = calls.display().to_string();
-    for (name, body) in [
-        ("systemctl", format!("echo \"systemctl $*\" >> {log}\n")),
-        (
-            "depmod",
-            format!(
-                "echo \"depmod $*\" >> {log}\nif [ -e {once} ]; then rm -f {once}; exit 1; fi\n",
-                once = dir.path().join("depmod-fails").display()
-            ),
-        ),
-        ("modinfo", "uname -r\n".to_owned()),
-        (
-            "rmmod",
-            format!(
-                "echo \"rmmod $*\" >> {log}\n{}",
-                if rmmod_works {
-                    format!(": > {}\n", modules.display())
-                } else {
-                    "exit 1\n".to_owned()
-                }
-            ),
-        ),
-        (
-            "modprobe",
-            format!(
-                "echo \"modprobe $* $(cat {dest})\" >> {log}\nif [ \"$(cat {dest})\" = new ] && [ {new_loads} = false ]; then exit 1; fi\nif [ \"$(cat {dest})\" = old ] && [ -e {old_fails} ]; then exit 1; fi\necho 'virtax_host 1 0 - Live 0x0' > {modules}\n",
-                dest = dest.display(),
-                modules = modules.display(),
-                old_fails = dir.path().join("old-fails").display()
-            ),
-        ),
-    ] {
-        crate::stubs::executable(&bin.join(name), &format!("#!/bin/sh\n{body}"));
-    }
-    let function = install_node_function("install_host_module")
-        .replace("/sbin/", "")
-        .replace(
-            "/lib/modules/$running/extra/virtax_host.ko",
-            &dest.display().to_string(),
-        )
-        .replace("/proc/modules", &modules.display().to_string())
-        .replace(
-            "/etc/modules-load.d/virtax.conf",
-            &dir.path().join("virtax.conf").display().to_string(),
-        );
-    if depmod_fails_once {
-        std::fs::write(dir.path().join("depmod-fails"), "").expect("depmod fails once");
-    }
-    let put_back = format!(
-        "{}\n{}\n{}\n{}",
-        install_node_function("put_whole"),
-        install_node_function("put_text"),
-        install_node_function("modules_whole"),
-        install_node_function("swap_put_back")
-            .replace("/sbin/", "")
-            .replace("/proc/modules", &modules.display().to_string())
-    );
-    let refused = format!(
-        "{}\n{}",
-        install_node_function("module_swap_holds"),
-        install_node_function("module_swap_refused")
-    )
-    .replace(
-        "/lib/modules/$(uname -r)/extra/virtax_host.ko",
-        &dest.display().to_string(),
-    )
-    .replace("/proc/modules", &modules.display().to_string());
-    let script = format!(
-        "set -euo pipefail\nscratch='{}'\nrestart_storage=0\nrestart_worker=0\ndaemon_reload=0\nswap_armed=0\nswap_dest=''\nswap_before=''\nswap_new_loaded=0\nprograms_down=0\nsay() {{ :; }}\nworker_holds() {{ printf '{NOTHING_HELD}'; }}\nmodule_holds() {{ echo '{holds_when_stopped}'; }}\nvmms_left() {{ return 1; }}\nmodule_kept_for_source() {{ return 1; }}\nnote_module_source() {{ :; }}\ndrop_dkms_modules() {{ :; }}\nloaded_module_is() {{ return 0; }}\nkeep_loaded_module() {{ :; }}\nworker_program_files() {{ printf '%s\\n' \"$scratch/programs/virtax-worker\" \"$scratch/programs/virtax-worker.service\"; }}\n{}\n{}\n{}\n{}\n{refused}\n{put_back}\ntrap swap_put_back EXIT\n{function}\ninstall_host_module '{}'\n{then}\n",
-        dir.path().display(),
-        install_node_function("holds_nothing"),
-        install_node_function("end_spare_vmms"),
-        install_node_function("keep_worker_programs"),
-        install_node_function("put_back_worker_programs"),
-        module.display()
-    );
-    let output = Command::new("bash")
-        .arg("-c")
-        .arg(script)
-        .env(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        )
-        .output()
-        .expect("bash runs");
-    let seen = std::fs::read_to_string(&calls)
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    let read = |name: &str| std::fs::read_to_string(programs.join(name)).expect("a program");
-    Swapped {
-        ok: output.status.success(),
-        calls: seen,
-        installed: std::fs::read(&dest).expect("the installed module"),
-        programs: (read("virtax-worker"), read("virtax-worker.service")),
-        said: String::from_utf8_lossy(&output.stderr).into_owned(),
-    }
-}
-
-#[test]
-fn a_host_module_that_cannot_be_unloaded_leaves_the_worker_running_as_it_was() {
-    let Swapped {
-        ok,
-        calls,
-        installed,
-        ..
-    } = module_swap(false, true, "0 0 0", false, "swap_armed=0");
-    assert!(!ok, "the run stops");
-    assert_eq!(installed, b"old", "the module installed is the one before");
-    assert_eq!(
-        calls,
-        vec![
-            "systemctl stop virtax-worker.service virtax-storage.service",
-            "systemctl kill --kill-who=all --signal=SIGTERM virtax-worker.service",
-            "rmmod virtax_host",
-            "systemctl start virtax-storage.service virtax-worker.service",
-        ]
-    );
-}
-
-#[test]
-fn a_new_host_module_that_does_not_load_is_replaced_by_the_one_before_and_the_worker_runs_on() {
-    let Swapped {
-        ok,
-        calls,
-        installed,
-        ..
-    } = module_swap(true, false, "0 0 0", false, "swap_armed=0");
-    assert!(!ok, "the run stops");
-    assert_eq!(installed, b"old", "the module before is put back");
-    let after_rmmod: Vec<&str> = calls
-        .iter()
-        .skip_while(|call| !call.starts_with("rmmod "))
-        .map(String::as_str)
-        .filter(|call| !call.starts_with("depmod "))
-        .collect();
-    assert_eq!(
-        after_rmmod,
-        vec![
-            "rmmod virtax_host",
-            "modprobe virtax_host new",
-            "modprobe virtax_host old",
-            "systemctl start virtax-storage.service virtax-worker.service",
-        ]
-    );
-}
-
-#[test]
-fn a_host_module_is_swapped_with_the_spare_vmms_ended_first_and_loaded_at_once() {
-    let Swapped {
-        ok,
-        calls,
-        installed,
-        ..
-    } = module_swap(true, true, "0 0 0", false, "swap_armed=0; programs_down=0");
-    assert!(ok, "{calls:?}");
-    assert_eq!(installed, b"new");
-    let calls: Vec<&str> = calls
-        .iter()
-        .map(String::as_str)
-        .filter(|call| !call.starts_with("depmod "))
-        .collect();
-    assert_eq!(
-        calls,
-        vec![
-            "systemctl stop virtax-worker.service virtax-storage.service",
-            "systemctl kill --kill-who=all --signal=SIGTERM virtax-worker.service",
-            "rmmod virtax_host",
-            "modprobe virtax_host new",
-        ]
-    );
-}
-
 #[test]
 fn install_node_swaps_the_host_module_before_it_installs_any_program_of_the_worker() {
     let start = INSTALL_NODE
@@ -1117,33 +885,12 @@ fn install_node_swaps_the_host_module_before_it_installs_any_program_of_the_work
         .expect("install-node.sh has install_server_bundle");
     let bundle = &INSTALL_NODE[start..];
     let swap = bundle
-        .find("install_host_module \"$module\"")
+        .find("install_package_module \"$package\"")
         .expect("the bundle swaps the module");
     let first_worker_binary = bundle
         .find("install_binary \"$unpack/bin/virtax-worker\"")
         .expect("the bundle installs the worker");
     assert!(swap < first_worker_binary, "the module is swapped first");
-}
-
-#[test]
-fn a_host_module_that_holds_something_once_the_worker_is_stopped_is_not_unloaded() {
-    let Swapped {
-        ok,
-        calls,
-        installed,
-        ..
-    } = module_swap(true, true, "0 1 0", false, "swap_armed=0");
-    assert!(!ok, "the run stops");
-    assert_eq!(installed, b"old", "the module installed is the one before");
-    assert_eq!(
-        calls,
-        vec![
-            "systemctl stop virtax-worker.service virtax-storage.service",
-            "systemctl kill --kill-who=all --signal=SIGTERM virtax-worker.service",
-            "systemctl start virtax-storage.service virtax-worker.service",
-        ],
-        "asked again right before rmmod, it is refused and the worker runs on"
-    );
 }
 
 /// What install-node.sh's `module_holds` says with the module loaded or not,
@@ -1185,137 +932,6 @@ fn a_loaded_host_module_without_its_device_cannot_say_what_it_holds() {
         module_holds_here(true, &missing),
         "?",
         "loaded, and no device to ask"
-    );
-}
-
-#[test]
-fn a_host_module_swap_that_fails_after_the_unload_puts_the_module_before_back_and_the_worker_runs_on()
- {
-    let Swapped {
-        ok,
-        calls,
-        installed,
-        ..
-    } = module_swap(true, true, "0 0 0", true, "swap_armed=0");
-    assert!(!ok, "the run stops");
-    assert_eq!(installed, b"old", "the module before is put back");
-    assert_eq!(
-        calls,
-        vec![
-            "systemctl stop virtax-worker.service virtax-storage.service",
-            "systemctl kill --kill-who=all --signal=SIGTERM virtax-worker.service",
-            "rmmod virtax_host",
-            format!("depmod -a {}", uname_r()).as_str(),
-            format!("depmod -a {}", uname_r()).as_str(),
-            "modprobe virtax_host old",
-            "systemctl start virtax-storage.service virtax-worker.service",
-        ]
-    );
-}
-
-#[test]
-fn a_failure_before_the_workers_programs_are_installed_puts_the_module_and_the_programs_before_back()
- {
-    let swapped = module_swap(
-        true,
-        true,
-        "0 0 0",
-        false,
-        "printf new > \"$scratch/programs/virtax-worker\"; printf new > \"$scratch/programs/virtax-worker.service\"; false",
-    );
-    assert!(!swapped.ok, "the run stops");
-    assert_eq!(swapped.installed, b"old", "the module before is put back");
-    assert_eq!(
-        swapped.programs,
-        ("old".to_owned(), "old".to_owned()),
-        "the worker's program and unit before are put back"
-    );
-    let calls: Vec<&str> = swapped
-        .calls
-        .iter()
-        .map(String::as_str)
-        .filter(|call| !call.starts_with("depmod "))
-        .collect();
-    assert_eq!(
-        calls,
-        vec![
-            "systemctl stop virtax-worker.service virtax-storage.service",
-            "systemctl kill --kill-who=all --signal=SIGTERM virtax-worker.service",
-            "rmmod virtax_host",
-            "modprobe virtax_host new",
-            "rmmod virtax_host",
-            "modprobe virtax_host old",
-            "systemctl daemon-reload",
-            "systemctl start virtax-storage.service virtax-worker.service",
-        ],
-        "the new module is unloaded and the one before loaded before the programs start"
-    );
-    assert!(
-        swapped
-            .said
-            .contains("the host module before is loaded again"),
-        "{}",
-        swapped.said
-    );
-}
-
-#[test]
-fn a_failure_after_the_workers_programs_are_installed_starts_them_on_the_new_module() {
-    let swapped = module_swap(
-        true,
-        true,
-        "0 0 0",
-        false,
-        "printf new > \"$scratch/programs/virtax-worker\"; swap_armed=0; false",
-    );
-    assert!(!swapped.ok, "the run stops");
-    assert_eq!(swapped.installed, b"new", "the new module stays");
-    assert_eq!(swapped.programs.0, "new", "the new program stays");
-    let calls: Vec<&str> = swapped
-        .calls
-        .iter()
-        .map(String::as_str)
-        .filter(|call| !call.starts_with("depmod "))
-        .collect();
-    assert_eq!(
-        calls,
-        vec![
-            "systemctl stop virtax-worker.service virtax-storage.service",
-            "systemctl kill --kill-who=all --signal=SIGTERM virtax-worker.service",
-            "rmmod virtax_host",
-            "modprobe virtax_host new",
-            "systemctl start virtax-storage.service virtax-worker.service",
-        ],
-        "the programs stopped for the swap are started even after the swap is done"
-    );
-    assert!(
-        swapped.said.contains("the new host module stays"),
-        "{}",
-        swapped.said
-    );
-}
-
-#[test]
-fn a_put_back_whose_module_does_not_load_again_says_so() {
-    let swapped = module_swap(
-        true,
-        true,
-        "0 0 0",
-        false,
-        "touch \"$scratch/old-fails\"; false",
-    );
-    assert!(!swapped.ok, "the run stops");
-    assert!(
-        swapped
-            .said
-            .contains("the host module before did not load again"),
-        "{}",
-        swapped.said
-    );
-    assert!(
-        !swapped.said.contains("is loaded again"),
-        "{}",
-        swapped.said
     );
 }
 
@@ -1453,28 +1069,11 @@ fn a_failure_after_the_worker_is_stopped_to_reload_kvm_starts_it_again() {
     }
 }
 
-fn uname_r() -> String {
-    String::from_utf8(
-        Command::new("uname")
-            .arg("-r")
-            .output()
-            .expect("uname runs")
-            .stdout,
-    )
-    .expect("a kernel release")
-    .trim()
-    .to_owned()
-}
-
 /// Runs install-node.sh's `module_swap_waited` for `seconds`, with the module
 /// loaded or not and `module_holds` answering `holds` in turn (the last one
 /// from then on); answers whether the swap may go on, and what it said.
 fn swap_waited(loaded: bool, holds: &[&str], seconds: u64) -> (bool, String, String) {
     let dir = TempDir::new().expect("temp dir");
-    let module = dir.path().join("new.ko");
-    std::fs::write(&module, b"new").expect("the new module");
-    let dest = dir.path().join("installed.ko");
-    std::fs::write(&dest, b"old").expect("the installed module");
     let modules = dir.path().join("modules");
     std::fs::write(
         &modules,
@@ -1492,17 +1091,12 @@ fn swap_waited(loaded: bool, holds: &[&str], seconds: u64) -> (bool, String, Str
         install_node_function("module_swap_holds"),
         install_node_function("module_swap_waited")
     )
-    .replace(
-        "/lib/modules/$(uname -r)/extra/virtax_host.ko",
-        &dest.display().to_string(),
-    )
     .replace("/proc/modules", &modules.display().to_string())
     .replace("sleep 2", "sleep 0.05");
     let output = Command::new("bash")
         .arg("-c")
         .arg(format!(
-            "set -euo pipefail\nsay() {{ echo \"$*\"; }}\nmodule_holds() {{ if [ \"$(wc -l < {answers})\" -gt 1 ]; then head -n 1 {answers}; sed -i 1d {answers}; else cat {answers}; fi; }}\n{functions}\nif module_swap_waited '{}' {seconds}; then echo SWAPS; else echo REFUSED; fi\n",
-            module.display(),
+            "set -euo pipefail\nsay() {{ echo \"$*\"; }}\nmodule_kept_for_source() {{ return 1; }}\nmodule_holds() {{ if [ \"$(wc -l < {answers})\" -gt 1 ]; then head -n 1 {answers}; sed -i 1d {answers}; else cat {answers}; fi; }}\n{functions}\nif module_swap_waited {seconds} 5ce5; then echo SWAPS; else echo REFUSED; fi\n",
             answers = answers.display()
         ))
         .output()
@@ -1551,7 +1145,7 @@ fn a_drained_worker_is_given_what_is_left_of_the_drain_timeout_to_wait_for_its_h
         .expect("install-node.sh has install_server_bundle");
     let bundle = &INSTALL_NODE[start..];
     let waited = bundle
-        .find("module_swap_waited \"$module\" \"$holds_wait\"")
+        .find("module_swap_waited \"$holds_wait\"")
         .expect("the bundle waits for the module");
     let first_worker_binary = bundle
         .find("install_binary \"$unpack/bin/virtax-worker\"")

@@ -1035,46 +1035,6 @@ fn the_record_is_written_aside_synced_and_put_in_place() {
 }
 
 #[test]
-fn the_module_index_is_synced_with_its_directory() {
-    let dir = TempDir::new().expect("a directory");
-    let (bin, log) = (dir.path().join("bin"), dir.path().join("log"));
-    std::fs::create_dir(&bin).unwrap();
-    logging(&bin, &log, &["sync"]);
-    let index = dir
-        .path()
-        .join("lib")
-        .join("modules")
-        .join("6.17.0-1-generic");
-    std::fs::create_dir_all(index.join("extra")).unwrap();
-    for name in ["modules.dep", "modules.dep.bin", "modules.alias.bin"] {
-        std::fs::write(index.join(name), b"index").unwrap();
-    }
-    let module = index.join("extra").join("virtax_host.ko");
-    let output = Command::new("bash")
-        .arg("-c")
-        .arg(format!(
-            "set -euo pipefail\n{}\nmodules_whole \"$1\"\n",
-            install_node_function("modules_whole")
-        ))
-        .arg("bash")
-        .arg(&module)
-        .env("PATH", path_with(&bin))
-        .output()
-        .expect("bash runs");
-    assert!(output.status.success());
-    let index = index.display();
-    assert_eq!(
-        called(&log),
-        [
-            format!("sync {index}/modules.dep"),
-            format!("sync {index}/modules.dep.bin"),
-            format!("sync {index}/modules.alias.bin"),
-            format!("sync {index}"),
-        ]
-    );
-}
-
-#[test]
 fn the_module_s_load_and_options_files_are_put_whole() {
     for written_in_place in [
         ">/etc/modules-load.d/",
