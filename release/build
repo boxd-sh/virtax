@@ -8,6 +8,15 @@ if [ $# -ne 1 ]; then
 fi
 
 version=$1
+
+# A read token for the trees' repositories may be given as a file: it is read and removed before anything is built,
+# kept in this shell alone (never exported, never in git's configuration) and given to each tree's fetch alone.
+tree_token=
+if [ -n "${VIRTAX_TREE_TOKEN_FILE:-}" ]; then
+    tree_token=$(cat "$VIRTAX_TREE_TOKEN_FILE")
+    rm -f "$VIRTAX_TREE_TOKEN_FILE"
+fi
+
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 out="$repo/dist/$version"
@@ -103,9 +112,14 @@ prepare_tree() {
     rm -rf "$tree"
     mkdir -p "$tree/linux"
     say "fetching $repository at $commit ($branch) for kernel $kernel_release" >&2
+    local auth=()
+    if [ -n "$tree_token" ]; then
+        auth=(GIT_CONFIG_COUNT=1 "GIT_CONFIG_KEY_0=http.$repository.extraheader"
+            "GIT_CONFIG_VALUE_0=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$tree_token" | base64 -w0)")
+    fi
     if ! {
         git -C "$tree/linux" init --quiet &&
-            GIT_TERMINAL_PROMPT=0 git -C "$tree/linux" fetch --quiet --depth 1 "$repository" "$commit" &&
+            env "${auth[@]}" GIT_TERMINAL_PROMPT=0 git -C "$tree/linux" fetch --quiet --depth 1 "$repository" "$commit" &&
             git -C "$tree/linux" checkout --quiet FETCH_HEAD
     } </dev/null >&2; then
         local named=${repository#https://github.com/}

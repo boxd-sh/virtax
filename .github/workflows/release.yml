@@ -10,7 +10,9 @@
 #   environment variable, never pasted into the script;
 # - only this workflow, on main, in the environment release, can publish;
 # - only its publish job, on main, attests, tags and makes a GitHub release,
-#   and only for a version N.N.N that has been released nowhere before.
+#   and only for a version N.N.N that has been released nowhere before;
+# - nothing a run off main can write is read by a release's build: a run on
+#   main mounts no sticky disk and restores no cache, and builds from nothing.
 name: Release
 
 on:
@@ -20,6 +22,11 @@ on:
         description: Optional release version (defaults to YYYYMMDD-<short-sha>)
         required: false
         type: string
+      fresh:
+        description: Build from nothing, with no sticky disk, as a run on main does
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: release-main
@@ -44,11 +51,28 @@ jobs:
         env:
           ASKED: ${{ inputs.version }}
           GH_TOKEN: ${{ github.token }}
+          ON_MAIN: ${{ github.ref == 'refs/heads/main' }}
+          GCP_PROVIDER: ${{ vars.RELEASE_GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_ACCOUNT: ${{ vars.RELEASE_GCP_SERVICE_ACCOUNT }}
         run: |
           set -euo pipefail
+          # A run on main publishes, which needs where to: it stops here, before
+          # anything is built, if a repository variable is missing.
+          if [ "$ON_MAIN" = true ] && [ -z "$GCP_PROVIDER" ]; then
+            echo "::error::the repository variable RELEASE_GCP_WORKLOAD_IDENTITY_PROVIDER is not set, and publishing needs it" >&2
+            exit 1
+          fi
+          if [ "$ON_MAIN" = true ] && [ -z "$GCP_ACCOUNT" ]; then
+            echo "::error::the repository variable RELEASE_GCP_SERVICE_ACCOUNT is not set, and publishing needs it" >&2
+            exit 1
+          fi
           if [ -n "$ASKED" ]; then
             if ! [[ "$ASKED" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]]; then
               echo "::error::a version is letters, digits, dots, dashes and underscores" >&2
+              exit 1
+            fi
+            if [ "$ASKED" = latest ]; then
+              echo "::error::latest names the newest release in the bucket, and is no version" >&2
               exit 1
             fi
             version="$ASKED"
@@ -78,7 +102,7 @@ jobs:
     # The largest Linux size: the guest kernel and the release crates both
     # build in parallel, and a release is run by hand and waited on.
     runs-on: blacksmith-32vcpu-ubuntu-2404
-    timeout-minutes: 90
+    timeout-minutes: 150
     permissions:
       contents: read
     # The two read tokens may be repository secrets or secrets of the
@@ -92,55 +116,67 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Configure git auth for private Go modules
+      # Each read token is put in a file that only the one fetch needing it
+      # reads, and removes: ./setup's download of boxd-sh's Go modules, and
+      # release/build's fetch of the host kernel's tree, before it builds
+      # anything. Neither is in git's configuration or the build's
+      # environment, where a build script could read it.
+      - name: Keep the read tokens for the fetches that need them
         env:
-          BOXD_SH_READ_TOKEN: ${{ secrets.BOXD_SH_READ_TOKEN }}
+          MODULES_TOKEN: ${{ secrets.BOXD_SH_READ_TOKEN }}
+          TREE_TOKEN: ${{ secrets.HOST_LINUX_READ_TOKEN }}
         run: |
-          if [ -z "$BOXD_SH_READ_TOKEN" ]; then
-            echo "BOXD_SH_READ_TOKEN secret is required to fetch private github.com/boxd-sh/* Go modules (e.g. tar2ext4)" >&2
+          set -euo pipefail
+          if [ -z "$MODULES_TOKEN" ]; then
+            echo "::error::the secret BOXD_SH_READ_TOKEN is not set: the build fetches boxd-sh's private Go modules with it" >&2
             exit 1
           fi
-          git config --global "url.https://oauth2:${BOXD_SH_READ_TOKEN}@github.com/boxd-sh/.insteadOf" "https://github.com/boxd-sh/"
-
-      - name: Configure git auth for private host-linux repo
-        env:
-          HOST_LINUX_READ_TOKEN: ${{ secrets.HOST_LINUX_READ_TOKEN }}
-        run: |
-          if [ -z "$HOST_LINUX_READ_TOKEN" ]; then
-            echo "HOST_LINUX_READ_TOKEN secret is required to fetch private github.com/azin-tech/host-linux" >&2
+          if [ -z "$TREE_TOKEN" ]; then
+            echo "::error::the secret HOST_LINUX_READ_TOKEN is not set: the build fetches the host kernel's tree (release/kernels) with it" >&2
             exit 1
           fi
-          git config --global "url.https://oauth2:${HOST_LINUX_READ_TOKEN}@github.com/azin-tech/.insteadOf" "https://github.com/azin-tech/"
+          umask 077
+          mkdir -p "$RUNNER_TEMP/read"
+          printf '%s' "$MODULES_TOKEN" >"$RUNNER_TEMP/read/modules"
+          printf '%s' "$TREE_TOKEN" >"$RUNNER_TEMP/read/tree"
+          echo "VIRTAX_MODULES_TOKEN_FILE=$RUNNER_TEMP/read/modules" >> "$GITHUB_ENV"
+          echo "VIRTAX_TREE_TOKEN_FILE=$RUNNER_TEMP/read/tree" >> "$GITHUB_ENV"
 
       - name: Install build toolchain
         run: ./setup
 
-      # These disks are the release build's alone: their keys are used by no
-      # other workflow, and no workflow that runs code from a pull request may
-      # ever mount them, or what it leaves there ends up in a release.
-      # Sticky disks keep the whole target directory between runs, the
-      # workspace's own crates included, and release/build keeps the guest
-      # kernel (guestlinux/) and the firmware (release-cache/) in it too, so an
-      # unchanged guest kernel is not rebuilt. The registry is its own disk
-      # rather than all of ~/.cargo, which holds the rustup toolchains.
+      # Sticky disks keep the whole target directory between runs (the
+      # workspace's crates, and release/build's guest kernel, host kernel tree
+      # and firmware), and the cargo registry. Any run on a branch can write
+      # them, so only a dry run off main mounts them: a run on main, and a run
+      # asked to be fresh, builds from nothing.
       - name: Sticky disk — cargo target
+        if: github.ref != 'refs/heads/main' && !inputs.fresh
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
         with:
           key: virtax-release-only-cargo-target
           path: /home/runner/cargo-target
 
       - name: Sticky disk — cargo registry
+        if: github.ref != 'refs/heads/main' && !inputs.fresh
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
         with:
           key: virtax-release-only-cargo-registry
           path: /home/runner/.cargo/registry
 
       - name: Point cargo at the sticky disk
+        if: github.ref != 'refs/heads/main' && !inputs.fresh
         run: |
           set -euo pipefail
           sudo chown -R "$USER" /home/runner/cargo-target /home/runner/.cargo/registry
           echo "CARGO_TARGET_DIR=/home/runner/cargo-target" >> "$GITHUB_ENV"
           du -sh /home/runner/cargo-target 2>/dev/null || echo "(empty on first run)"
+
+      - name: Say that the build starts from nothing
+        if: github.ref == 'refs/heads/main' || inputs.fresh
+        run: |
+          set -euo pipefail
+          echo "no sticky disk, no cache: target $(du -sh target 2>/dev/null | cut -f1 || echo absent), registry $(du -sh ~/.cargo/registry 2>/dev/null | cut -f1 || echo absent)"
 
       - name: Build Linux server, guest, and CLI release artifacts
         env:
@@ -189,8 +225,8 @@ jobs:
           retention-days: 1
 
   # On every ref, so that a run on a branch shows what a release would be made
-  # of: the SHA256SUMS of the files that are attested and put on GitHub, kept
-  # as the run's artifact release-sums.
+  # of: the sums of the files that are attested and put on GitHub, kept as the
+  # run's artifact release-sums.
   sums:
     needs:
       - version
@@ -216,7 +252,9 @@ jobs:
           name: release-macos
           path: dist/release
 
-      - name: Write SHA256SUMS of the release's files
+      # Named apart from SHA256SUMS, the list of every file in the bucket,
+      # which the GitHub release carries as it is.
+      - name: List the sums of the files that are attested
         run: |
           set -euo pipefail
           mkdir released
@@ -226,20 +264,20 @@ jobs:
             while IFS= read -r file; do
               sha256sum "$file"
             done
-          ) <released/files | LC_ALL=C sort -k2 >released/SHA256SUMS
-          cat released/SHA256SUMS
+          ) <released/files | LC_ALL=C sort -k2 >released/attested.sha256
+          cat released/attested.sha256
 
-      - name: Upload SHA256SUMS
+      - name: Upload the list
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-sums
-          path: released/SHA256SUMS
+          path: released/attested.sha256
           retention-days: 30
 
-  # The only job that writes anything outside the run: the bucket, and for a
-  # version N.N.N the attestation, the tag and a draft GitHub release, which
-  # the lead publishes by hand once its notes are written
-  # (gh release edit v<version> --draft=false).
+  # The only job that writes anything outside the run: for a version N.N.N
+  # the attestation, the tag and a draft GitHub release, which the lead
+  # publishes by hand once its notes are written (gh release edit
+  # v<version> --draft=false), then the bucket.
   publish:
     needs:
       - version
@@ -276,7 +314,7 @@ jobs:
           name: release-macos
           path: dist/${{ needs.version.outputs.version }}
 
-      - name: Download SHA256SUMS of the release's files
+      - name: Download the sums of the files that are attested
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-sums
@@ -311,14 +349,14 @@ jobs:
               [ -f "$file" ] || continue
               sha256sum "$file"
             done | LC_ALL=C sort -k2 >SHA256SUMS
-            sha256sum --check --strict ../../released/SHA256SUMS
+            sha256sum --check --strict ../../released/attested.sha256
           )
 
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
         with:
-          workload_identity_provider: projects/597122183658/locations/global/workloadIdentityPools/github/providers/virtax-repo
-          service_account: virtax-release@boxd-prod-491613.iam.gserviceaccount.com
+          workload_identity_provider: ${{ vars.RELEASE_GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.RELEASE_GCP_SERVICE_ACCOUNT }}
 
       - name: Set up gcloud
         uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2.2.1
@@ -336,18 +374,18 @@ jobs:
         if: env.TAGGED == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-checksums: released/SHA256SUMS
+          subject-checksums: released/attested.sha256
 
-      - name: Publish release to GCS
-        run: ./release/publish "$VERSION" gs://virtax-releases
-
+      # Before the bucket, which also moves latest: a run that stops in
+      # between leaves a tag of a public commit and a draft only its
+      # reviewers see, and the version is not given again (the next is cut).
       - name: Tag the built commit and draft the release
         if: env.TAGGED == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          files=(released/SHA256SUMS)
+          files=("dist/$VERSION/SHA256SUMS")
           while IFS= read -r file; do
             files+=("dist/$VERSION/$file")
           done < <(release/released "dist/$VERSION")
@@ -355,3 +393,14 @@ jobs:
           gh release create "v$VERSION" "${files[@]}" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --draft --title "$VERSION" \
             --notes "virtax $VERSION. The notes follow."
+
+      # A dated version is not attested, and does not become latest: only a
+      # release N.N.N does, through the bucket's latest.
+      - name: Publish release to GCS
+        run: |
+          set -euo pipefail
+          if [ "$TAGGED" = true ]; then
+            ./release/publish "$VERSION" gs://virtax-releases
+          else
+            ./release/publish "$VERSION" gs://virtax-releases --no-latest
+          fi

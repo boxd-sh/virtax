@@ -118,7 +118,16 @@ if ! pebble -version 2>/dev/null | grep -qF "$pebble_version"; then
 fi
 
 say "the Go modules of worker/images"
-(cd worker/images && GOTOOLCHAIN=local GOPRIVATE='github.com/boxd-sh/*' go mod download)
+# A read token for boxd-sh's private modules may be given as a file, which is read and removed here, and given to this
+# one command alone, never to git's configuration; without one, git's own credentials are used.
+modules_auth=()
+if [ -n "${VIRTAX_MODULES_TOKEN_FILE:-}" ]; then
+    modules_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$(cat "$VIRTAX_MODULES_TOKEN_FILE")" | base64 -w0)"
+    rm -f "$VIRTAX_MODULES_TOKEN_FILE"
+    modules_auth=(GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/boxd-sh/.extraheader "GIT_CONFIG_VALUE_0=$modules_header")
+fi
+(cd worker/images && env "${modules_auth[@]}" GOTOOLCHAIN=local GOPRIVATE='github.com/boxd-sh/*' go mod download)
+unset modules_header modules_auth
 
 profile_line='export PATH="$HOME/.cargo/bin:$PATH"'
 if ! grep -qxF "$profile_line" "$HOME/.profile" 2>/dev/null; then
