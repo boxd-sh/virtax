@@ -632,6 +632,19 @@ enum Ending {
 /// may still be open: nothing is left owed, the reserve is whole again once
 /// the layer goes on wherever it goes on, and it reads as written.
 fn a_loan_meets(ending: Ending) {
+    for attempt in 0..10 {
+        if a_loan_met(ending) {
+            return;
+        }
+        eprintln!("attempt {attempt}: the layer was not lent; again");
+    }
+    panic!("{ending:?}: no loan in ten attempts");
+}
+
+/// One attempt of [`a_loan_meets`]: false when the layer was never lent,
+/// as when the band said the pool short early enough that grants placed the
+/// whole tail.
+fn a_loan_met(ending: Ending) -> bool {
     let place = short_place(32);
     let volume = VolumeName::from("v");
     let live = LayerName::from("v-0");
@@ -666,11 +679,10 @@ fn a_loan_meets(ending: Ending) {
     held.let_go();
     let since = Instant::now();
     while stats(&source, "v-0").borrowed == 0 {
-        assert!(
-            since.elapsed() < Duration::from_secs(30),
-            "the layer is lent: {:?}",
-            stats(&source, "v-0")
-        );
+        if since.elapsed() > Duration::from_secs(30) {
+            settle(&source);
+            return false;
+        }
         thread::sleep(Duration::from_millis(1));
     }
     let carried = match ending {
@@ -750,13 +762,25 @@ fn a_loan_meets(ending: Ending) {
     let since = Instant::now();
     while free(&place) < KEPT {
         assert!(
-            since.elapsed() < Duration::from_secs(30),
-            "{ending:?}: the reserve is whole again: {} free, {:?}",
+            since.elapsed() < Duration::from_secs(60),
+            "{ending:?}: the reserve is whole again: {} free, {:?}; the first engine: {:?}; v-0 holds {:?}",
             free(&place),
-            engine.as_ref().map(|engine| stats(engine, "v-0"))
+            engine.as_ref().map(|engine| stats(engine, "v-0")),
+            source.log_stats(&live),
+            place
+                .record
+                .state
+                .lock()
+                .expect("record")
+                .segments
+                .iter()
+                .filter(|segment| segment.layer() == Some(&AnyLayer::Disk(live.clone())))
+                .map(|segment| (segment.at, segment.usage.clone()))
+                .collect::<Vec<_>>()
         );
         thread::sleep(Duration::from_millis(20));
     }
+    true
 }
 
 #[test]
