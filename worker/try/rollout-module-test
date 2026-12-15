@@ -307,6 +307,35 @@ setup notree; look "$nothing" "$node/bin"; sed -i "s/^kernel=.*/tree=$(uname -r)
 ( worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
 result "a worker on the tree kernel is refused, in words, by a build without its module" '[ $status = 1 ] && grep -q "runs the tree kernel .*, and .* was built without its module (rollout build --tree-module" "$root/out" && ! grep -qE "^(dpkg|rmmod|insmod|systemctl stop)" "$CALLS"'
 
+# rollout return: the calls in order, with stand-ins for what reaches hosts and control. KERNEL_0 and KERNEL_1 are the
+# workers' kernels; KEPT=no has no command lines kept for the build.
+return_case() {
+    (
+        eval "$(sed -n '/^return_worker() {/,/^}/p' "$tool")"
+        CALLS=$root/calls node_dir=/node dry_run=1
+        full_sha() { echo "$1"; }
+        ssh() {
+            case "$*" in
+            *"uname -r"*) [ "$1" = worker-0 ] && echo "${KERNEL_0:-7.0.0-38-generic}" || echo "${KERNEL_1:-7.0.0-38-generic}" ;;
+            *argv-worker*) [ "${KEPT:-}" != no ] ;;
+            *) : ;;
+            esac
+        }
+        say() { echo "say $*" >> "$CALLS"; }
+        fail() { echo "fail $*" >> "$CALLS"; exit 1; }
+        on() { echo "on $1 ${2%% *}" >> "$CALLS"; }
+        own_args() { :; }
+        for f in find_control_vx lock_staging reported first_check end_check verify after_failure; do eval "$f() { echo \"$f \$*\" >> \"\$CALLS\"; }"; done
+        return_worker S worker-1
+    )
+}
+setup ret; return_case > "$root/out" 2>&1; status=$?
+result "return runs the module build, the preflight, the swap and start, then the report, undrain, checks, in that order" '[ $status = 0 ] && [ "$(grep -oE "^(on worker-1 [a-z_]+|reported|first_check S worker-1 [a-z]+|end_check)" "$CALLS" | tr "\n" ";")" = "on worker-1 worker_module_build;on worker-1 worker_preflight;on worker-1 worker_swap;reported;first_check S worker-1 moves;end_check;" ]'
+setup retkernels; export KERNEL_0=6.17.0-old+; return_case > "$root/out" 2>&1; unset KERNEL_0
+result "return on a worker whose kernel differs from the other's says a move passes only once both moved, and checks with no move" 'grep -q "passes only once both run the same kernel" "$CALLS" && grep -q "^first_check S worker-1 still" "$CALLS"'
+setup retnokept; export KEPT=no; return_case > "$root/out" 2>&1; status=$?; unset KEPT
+result "return refuses a worker with no command lines kept, and says how to keep them" '[ $status = 1 ] && grep -q "has no command lines kept" "$CALLS" && ! grep -q "^on " "$CALLS"'
+
 # package_needs, on a host laid out under VIRTAX_HOST_ROOT: kernel KERNEL, its configuration in its headers or in
 # /boot (CONFIG_GCC_VERSION 990000 is a gcc 99 no machine has).
 needs_case() {

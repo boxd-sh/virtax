@@ -24,6 +24,12 @@
 #   rollout check SHA WORKER stay|moves|still|ends   a first-check on WORKER
 #                                (still: no move, no hibernate and wake; ends:
 #                                machines whose command ends reach stopped)
+#   rollout return SHA WORKER    a worker back after its host restarted (into
+#                                another kernel, one worker at a time): taken
+#                                down before the restart (rollout step SHA
+#                                WORKER 'worker_down ... drained'), its host set
+#                                up again; builds its module from the package,
+#                                starts it on SHA, undrains, checks, verifies
 #   rollout drained WORKER       whether WORKER holds nothing, each proof read
 #                                from control's kept state and the node itself
 #   rollout replay SHA           the replay gate alone (a roll runs it before it
@@ -3522,6 +3528,12 @@ roll_one_by_one() {
     say "$verb ${nodes[*]} onto ${sha:0:12} one by one (cluster build ${expected:-?})$([ -n "$dry_run" ] && echo ' (dry run: nothing runs)')"
     abi_check "$sha" module "${rolling[@]}"
     put_away_check "$sha" module "${rolling[@]}"
+    # Workers on two kernels (one has moved to a distribution's, the other not yet): a move between them fails.
+    local kernels
+    kernels=$(for host in "${workers[@]}"; do printf '%s %s\n' "$host" "$(ssh "$host" uname -r)"; done)
+    if [ "$(cut -d' ' -f2 <<<"$kernels" | sort -u | wc -l)" -gt 1 ]; then
+        say "the workers run two kernels ($(tr '\n' ' ' <<<"$kernels")): a first-check that moves between them passes only once both run the same kernel (a newer kernel's KVM shows the guest more of the processor, which the older host refuses)"
+    fi
     local before_sha
     before_sha=$(worker_runs "${rolling[0]:-${workers[0]}}")
     before_sha=${before_sha:-$control_vx}
@@ -3942,6 +3954,58 @@ REPLAY
     say "the replay gate: the two builds give the same state"
 }
 
+# --- a worker back after its host restarted -----------------------------------------------
+
+# A worker whose host restarted (into another kernel: the workers move one at a time), drained and taken down before
+# by worker_down for SHA (which kept its units' command lines in /var/tmp/virtax-SHA/before-WORKER, as a restart
+# removes the units), its host set up again by hand: its host module built from the package for the kernel that
+# runs, its programs swapped and started on SHA, undrained, first-checked and verified. With --dry-run it prints the
+# calls. A failure after the swap puts the programs before back only where their module is for the kernel that
+# runs (worker_restore refuses a module of another kernel).
+return_worker() {
+    local sha worker other moves=moves
+    sha=$(full_sha "$1")
+    worker=$2
+    case "$worker" in worker-0 | worker-1) ;; *) fail "no worker $worker (worker-0, worker-1)" ;; esac
+    other=worker-0
+    [ "$worker" != worker-0 ] || other=worker-1
+    ssh "$worker" "cd /var/tmp/virtax-$sha 2>/dev/null && sha256sum --check --quiet SHA256SUMS" || fail "$sha is not staged on $worker: rollout stage $sha"
+    ssh "$worker" "test -s /var/tmp/virtax-$sha/before-$worker/argv-worker && test -s /var/tmp/virtax-$sha/before-$worker/argv-storage" ||
+        fail "$worker has no command lines kept for ${sha:0:12} (/var/tmp/virtax-$sha/before-$worker): before its host restarts, take it down with rollout step $sha $worker 'worker_down $worker $node_dir $sha drained'"
+    [ -n "$dry_run" ] || lock_staging return "$sha"
+    find_control_vx "$sha"
+    local mine theirs
+    mine=$(ssh "$worker" uname -r)
+    theirs=$(ssh "$other" uname -r)
+    say "return $worker onto ${sha:0:12} after its host restarted, on kernel $mine$([ -n "$dry_run" ] && echo ' (dry run: nothing runs)')"
+    if [ "$mine" != "$theirs" ]; then
+        moves=still
+        say "$worker runs kernel $mine and $other runs $theirs: a move between them passes only once both run the same kernel (a newer kernel's KVM shows the guest more of the processor, which the older host refuses), so this first-check moves nothing; once both have moved: rollout check $sha $worker moves"
+    fi
+    on "$worker" "worker_module_build $worker $node_dir $sha" ||
+        fail "$worker's host module was not built (above): it stays drained and down, and nothing of it is changed"
+    on "$worker" "worker_preflight $worker $node_dir $sha module$(own_args)" ||
+        fail "$worker's preflight refused (above): it stays drained and down, and nothing of it is changed"
+    on "$worker" "worker_swap $worker $node_dir $sha module$(own_args); worker_up $worker $node_dir $sha new || { worker_restore $worker $node_dir $sha; exit 1; }" ||
+        after_failure "$sha" "$worker" "it did not come up on ${sha:0:12}" "it STAYS DRAINED; once it is looked at: vx node undrain $worker"
+    reported "$sha" "$worker" "" || fail "$worker runs ${sha:0:12} but control has not heard from it: it stays drained"
+    if [ -n "$dry_run" ]; then
+        printf '  vx node undrain %s; until control records it serving\n' "$worker"
+    else
+        vx_on_control "$sha" node undrain "$worker" | sed 's/^/  /' || fail "$worker runs ${sha:0:12} but control did not take its undrain: vx node undrain $worker"
+        local serving=""
+        for _ in $(seq 60); do
+            [ "$(vx_on_control "$sha" --json node list 2>/dev/null | python3 -c 'import json, sys; print(next((m.get("membership") for m in json.load(sys.stdin).get("members", []) if m.get("name") == sys.argv[1]), ""))' "$worker" 2>/dev/null)" = serving ] && { serving=1; break; }
+            sleep 2
+        done
+        [ -n "$serving" ] || fail "$worker runs ${sha:0:12} but control does not say it serves 120 s after its undrain"
+    fi
+    first_check "$sha" "$worker" "$moves" || fail "the first-check on $worker failed: $worker runs ${sha:0:12} and serves"
+    end_check "$sha" "$worker" || fail "the end-check on $worker failed: $worker runs ${sha:0:12} and serves"
+    [ -n "$dry_run" ] && return 0
+    verify "$sha" "$worker" || fail "$worker does not run all of ${sha:0:12} (above)"
+}
+
 # Runs one call of a roll's plan (as --dry-run prints them) on one host, to
 # go on with a roll from where it stopped.
 step() {
@@ -3971,6 +4035,7 @@ build-now) build_now "$2" ;;
 stage) [ $# -eq 2 ] || usage; stage "$2" ;;
 status) shift; status "$@" ;;
 drained) [ $# -eq 2 ] || usage; drained "$2" ;;
+return) [ $# -eq 3 ] || usage; return_worker "$2" "$3" ;;
 verify) [ $# -ge 2 ] || usage; sha=$(full_sha "$2"); shift 2; verify "$sha" "$@" ;;
 replay) [ $# -eq 2 ] || usage; sha=$(full_sha "$2"); find_control_vx "$sha"; replay_gate "$sha" ;;
 roll | back)
