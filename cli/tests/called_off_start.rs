@@ -7,7 +7,7 @@ use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codegen::BoxStream;
 use tonic::{Request, Response, Status, async_trait};
-use virtax_cluster::proto::{Doing, LastCalledOff, Placed};
+use virtax_cluster_proto::{Doing, LastCalledOff, Placed};
 use virtax_control_api::cluster as c;
 use virtax_control_api::machine as m;
 use virtax_machine::proto as model;

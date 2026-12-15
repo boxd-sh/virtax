@@ -5,7 +5,7 @@ use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codegen::BoxStream;
 use tonic::{Request, Response, Status, async_trait};
-use virtax_cluster::proto::Control;
+use virtax_cluster_proto::Control;
 use virtax_control_api::cluster as c;
 use virtax_control_api::secret as s;
 

@@ -38,6 +38,10 @@ export CARGO_PROFILE_DEV_DEBUG=line-tables-only
 # (cargo tree --target all) and a build for this one would not fetch.
 cargo fetch --locked
 
+# What is under the Apache license by REUSE.toml is built from nothing of the core.
+release/open-all-the-way-test
+release/open-all-the-way
+
 guest/init/try/source --crates
 
 cargo fmt --all --check

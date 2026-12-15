@@ -25,14 +25,11 @@ tokio = { workspace = true, features = ["sync", "fs", "io-util"] }
 tokio-stream.workspace = true
 tonic.workspace = true
 virtax-client.workspace = true
-virtax-cluster.workspace = true
+virtax-cluster-proto.workspace = true
 virtax-control-api.workspace = true
 virtax-machine.workspace = true
 virtax-program.workspace = true
 virtax = { workspace = true, features = ["tool", "serde"] }
-
-[dev-dependencies]
-virtax-cluster = { workspace = true, features = ["from-rest"] }
 
 [lints]
 workspace = true

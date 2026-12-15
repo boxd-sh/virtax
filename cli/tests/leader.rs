@@ -8,7 +8,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codegen::BoxStream;
 use tonic::transport::Server;
 use tonic::{Code, Request, Response, Status};
-use virtax_cluster::proto::Control;
+use virtax_cluster_proto::Control;
 use virtax_control_api::cluster::cluster_server::{Cluster, ClusterServer};
 use virtax_control_api::cluster::{LeadershipAnswer, LeadershipRequest, NodesAnswer, NodesRequest};
 

@@ -1,7 +1,7 @@
 use clap::{Args, Subcommand};
 use serde_json::Value;
 use virtax_client::Api;
-use virtax_cluster::proto::ApiKey;
+use virtax_cluster_proto::ApiKey;
 use virtax_control_api::access::{self as api, me_answer};
 
 use crate::Ran;

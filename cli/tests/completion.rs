@@ -272,7 +272,7 @@ impl Secret for Secrets {
     }
 }
 
-fn placed() -> virtax_cluster::proto::Placed {
+fn placed() -> virtax_cluster_proto::Placed {
     use virtax_machine::proto::{BlockDevice, Device, NetDevice, Phase, Shape, device};
     let net = |name: &str| Device {
         kind: Some(device::Kind::Net(NetDevice {
@@ -288,7 +288,7 @@ fn placed() -> virtax_cluster::proto::Placed {
             mount_at: None,
         })),
     };
-    virtax_cluster::proto::Placed {
+    virtax_cluster_proto::Placed {
         id: "m-5e21".to_owned(),
         name: "web".to_owned(),
         phase: Phase::Running.into(),
@@ -311,7 +311,7 @@ impl Machine for Machines {
         Ok(Response::new(virtax_control_api::machine::ListAnswer {
             machines: vec![
                 placed(),
-                virtax_cluster::proto::Placed {
+                virtax_cluster_proto::Placed {
                     id: "x-hostile".to_owned(),
                     name: "evil\x1b]0;owned\x07".to_owned(),
                     ..placed()
@@ -323,7 +323,7 @@ impl Machine for Machines {
     async fn get(
         &self,
         request: Request<virtax_control_api::machine::GetRequest>,
-    ) -> Result<Response<virtax_cluster::proto::Placed>, Status> {
+    ) -> Result<Response<virtax_cluster_proto::Placed>, Status> {
         if request.get_ref().machine != "m-5e21" {
             return Err(Status::not_found("no such machine"));
         }

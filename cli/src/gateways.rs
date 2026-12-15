@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Subcommand, ValueHint};
 
-use virtax_cluster::proto as cluster;
+use virtax_cluster_proto as cluster;
 use virtax_control_api::gateway as api;
 
 use crate::Ran;

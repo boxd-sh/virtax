@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+# Every crate of the workspace under the Apache license is built from nothing of the core, directly or through
+# another crate: REUSE.toml says which directories are which, and cargo metadata says what each crate is built from,
+# its normal and build dependencies with every feature on and for every target. A dev-dependency is not followed:
+# what only a crate's tests use is not what it is built from. It also holds every crate under an Apache-2.0
+# directory to license = "Apache-2.0" in its manifest, and every crate of the core to not saying so.
+#
+# usage: release/open-all-the-way [workspace]    (the repository's own by default)
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
+
+APACHE = "Apache-2.0"
+
+
+def pattern(glob: str) -> re.Pattern:
+    out = []
+    i = 0
+    while i < len(glob):
+        if glob.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif glob[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif glob[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(glob[i]))
+            i += 1
+    return re.compile("".join(out) + r"\Z")
+
+
+def licenses(root: str):
+    with open(os.path.join(root, "REUSE.toml"), "rb") as f:
+        reuse = tomllib.load(f)
+    rules = []
+    for annotation in reuse.get("annotations", []):
+        paths = annotation["path"]
+        if isinstance(paths, str):
+            paths = [paths]
+        rules.append(([pattern(p) for p in paths], annotation["SPDX-License-Identifier"]))
+    # The widest entry, "**", is the core's: everything not named after it.
+    core = next((license for globs, license in rules if any(g.pattern == r".*\Z" for g in globs)), None)
+    if core is None:
+        sys.exit("open-all-the-way: REUSE.toml has no entry for every path (**), so which license is the core's is not said")
+
+    def of(path: str) -> str | None:
+        found = None
+        for globs, license in rules:
+            if any(g.match(path) for g in globs):
+                found = license
+        return found
+
+    return of, core
+
+
+def main() -> int:
+    root = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), ".."))
+    license_of, core = licenses(root)
+
+    command = ["cargo", "metadata", "--format-version", "1", "--all-features", "--manifest-path", os.path.join(root, "Cargo.toml")]
+    if os.path.isfile(os.path.join(root, "Cargo.lock")):
+        command.append("--locked")
+    metadata = json.loads(subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout)
+
+    members = set(metadata["workspace_members"])
+    packages = {p["id"]: p for p in metadata["packages"]}
+    part = {}
+    for pid in members:
+        manifest = os.path.relpath(packages[pid]["manifest_path"], root)
+        part[pid] = license_of(manifest)
+    name = {pid: packages[pid]["name"] for pid in packages}
+    builds_from = {
+        node["id"]: [
+            dep["pkg"]
+            for dep in node["deps"]
+            if any(kind["kind"] in (None, "build") for kind in dep["dep_kinds"])
+        ]
+        for node in metadata["resolve"]["nodes"]
+    }
+
+    faults = []
+    for pid in sorted(members, key=lambda p: name[p]):
+        declared = packages[pid].get("license")
+        where = os.path.relpath(os.path.dirname(packages[pid]["manifest_path"]), root)
+        if part[pid] == APACHE and declared != APACHE:
+            faults.append(f"{name[pid]} ({where}) is under {APACHE} by REUSE.toml, but its manifest says license = {json.dumps(declared)}")
+        if part[pid] == core and declared == APACHE:
+            faults.append(f"{name[pid]} ({where}) is of the core by REUSE.toml, but its manifest says license = \"{APACHE}\"")
+
+    for pid in sorted(members, key=lambda p: name[p]):
+        if part[pid] != APACHE:
+            continue
+        came_from = {pid: None}
+        queue = [pid]
+        met = None
+        while queue and met is None:
+            at = queue.pop(0)
+            for dep in builds_from.get(at, []):
+                if dep in came_from:
+                    continue
+                came_from[dep] = at
+                if dep in members and part[dep] == core:
+                    met = dep
+                    break
+                queue.append(dep)
+        if met is not None:
+            path = []
+            at = met
+            while at is not None:
+                path.append(name[at])
+                at = came_from[at]
+            faults.append(
+                f"{name[pid]} is under {APACHE} but is built from {name[met]}, of the core: " + " -> ".join(reversed(path))
+            )
+
+    for fault in faults:
+        print(f"open-all-the-way: {fault}", file=sys.stderr)
+    if faults:
+        return 1
+    opened = sorted(name[p] for p in members if part[p] == APACHE)
+    print(f"open-all-the-way: {len(opened)} crates under {APACHE}, none built from the core: {', '.join(opened)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

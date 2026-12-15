@@ -677,7 +677,7 @@ async fn list(thing: Thing, client: &virtax::Client) -> Result<Vec<Known>, Failu
             })
             .collect(),
         Thing::Node => {
-            use virtax_cluster::proto::learner::Kind;
+            use virtax_cluster_proto::learner::Kind;
             let nodes = control
                 .cluster
                 .nodes(api::cluster::NodesRequest::default())

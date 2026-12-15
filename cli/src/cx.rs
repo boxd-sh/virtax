@@ -92,7 +92,7 @@ mod tests {
     use tonic::{Request, Response, Status};
     use virtax_client::api::access::access_server::{Access, AccessServer};
     use virtax_client::api::access::{MeAnswer, MeRequest, me_answer};
-    use virtax_cluster::proto::Person;
+    use virtax_cluster_proto::Person;
 
     use super::*;
     use crate::failure::Class;

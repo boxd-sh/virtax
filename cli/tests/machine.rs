@@ -11,7 +11,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codegen::BoxStream;
 
 use tonic::{Code, Request, Response, Status, Streaming, async_trait};
-use virtax_cluster::proto::{Placed, Wanted};
+use virtax_cluster_proto::{Placed, Wanted};
 use virtax_control_api::cluster as c;
 use virtax_control_api::disk as d;
 use virtax_control_api::fs as f;
@@ -396,8 +396,8 @@ impl m::machine_server::Machine for Fake {
         } else if machine == "m-called-off" {
             Ok(Response::new(Placed {
                 id: machine,
-                called_off: Some(virtax_cluster::proto::LastCalledOff {
-                    doing: virtax_cluster::proto::Doing::Hibernation.into(),
+                called_off: Some(virtax_cluster_proto::LastCalledOff {
+                    doing: virtax_cluster_proto::Doing::Hibernation.into(),
                     why: "the pool has no room for its memory".to_owned(),
                     at: Some(prost_types::Timestamp {
                         seconds: 1_798_761_600,

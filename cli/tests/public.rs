@@ -11,7 +11,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codegen::BoxStream;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
-use virtax_cluster::proto as cluster;
+use virtax_cluster_proto as cluster;
 use virtax_control_api::{
     certificate, cluster as clusters, gateway, guest_service, host, issuer, port, secret, zone,
 };
@@ -230,7 +230,7 @@ impl host::host_server::Host for Fake {
             tonic::Code::NotFound,
             "no such host",
             "virtax.cluster.NoSuchHost",
-            &virtax_cluster::proto::NoSuchHost {
+            &virtax_cluster_proto::NoSuchHost {
                 host: "h-9".to_owned(),
             },
         ))
@@ -450,7 +450,7 @@ impl gateway::gateway_server::Gateway for Fake {
                 tonic::Code::InvalidArgument,
                 "this is not a public key in OpenSSH's form",
                 "virtax.cluster.NotAKey",
-                &virtax_cluster::proto::NotAKey {},
+                &virtax_cluster_proto::NotAKey {},
             ));
         }
         Ok(Response::new(cluster::SshKey {

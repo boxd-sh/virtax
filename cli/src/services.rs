@@ -1,6 +1,6 @@
 use clap::{Args, Subcommand};
 
-use virtax_cluster::proto as cluster;
+use virtax_cluster_proto as cluster;
 use virtax_control_api::{guest_service as guests, host_service as hosts};
 
 use crate::Ran;

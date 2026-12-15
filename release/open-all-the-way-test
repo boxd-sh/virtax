@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# release/open-all-the-way on a made-up workspace: a crate under the Apache license that is built from a crate of
+# the core, directly or through another crate, is refused, and one that only its tests take the core's crate in is not.
+set -euo pipefail
+
+check="$(cd "$(dirname "$0")" && pwd)/open-all-the-way"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$work/target"
+
+crate() { # dir name license dependencies...
+    local dir=$1 name=$2 license=$3
+    shift 3
+    mkdir -p "$work/ws/$dir/src"
+    : >"$work/ws/$dir/src/lib.rs"
+    {
+        printf '[package]\nname = "%s"\nversion = "0.0.0"\nedition = "2024"\n' "$name"
+        if [ -n "$license" ]; then printf 'license = "%s"\n' "$license"; fi
+        for section in "$@"; do printf '\n%s\n' "$section"; done
+    } >"$work/ws/$dir/Cargo.toml"
+}
+
+workspace() { # the open crate's dependency sections, then the second open crate's
+    rm -rf "$work/ws"
+    mkdir -p "$work/ws"
+    cat >"$work/ws/REUSE.toml" <<'EOF'
+version = 1
+
+[[annotations]]
+path = "**"
+SPDX-License-Identifier = "PolyForm-Noncommercial-1.0.0"
+
+[[annotations]]
+path = ["open/**"]
+SPDX-License-Identifier = "Apache-2.0"
+EOF
+    printf '[workspace]\nresolver = "3"\nmembers = ["open/a", "open/b", "core/c"]\n' >"$work/ws/Cargo.toml"
+    crate core/c core-c ""
+    crate open/a open-a Apache-2.0 "$1"
+    crate open/b open-b Apache-2.0 "$2"
+}
+
+passes() { # what is said
+    if ! "$check" "$work/ws" >"$work/out" 2>&1; then
+        echo "open-all-the-way-test: FAILED: $1, but the check refused it:" >&2
+        cat "$work/out" >&2
+        exit 1
+    fi
+}
+
+refused() { # what is said, what the check must say
+    if "$check" "$work/ws" >"$work/out" 2>&1; then
+        echo "open-all-the-way-test: FAILED: $1, but the check passed it" >&2
+        exit 1
+    fi
+    if ! grep -qF -- "$2" "$work/out"; then
+        echo "open-all-the-way-test: FAILED: $1; the check refused it but did not say: $2" >&2
+        cat "$work/out" >&2
+        exit 1
+    fi
+}
+
+workspace '[dev-dependencies]
+core-c = { path = "../../core/c" }' ''
+passes "a crate only whose tests take the core's crate is not built from it"
+
+workspace '[dependencies]
+core-c = { path = "../../core/c" }' ''
+refused "a made-up dependency on a crate of the core" "open-a is under Apache-2.0 but is built from core-c, of the core: open-a -> core-c"
+
+workspace '[dependencies]
+open-b = { path = "../b" }' '[build-dependencies]
+core-c = { path = "../../core/c" }'
+refused "a crate built from the core through another crate's build" "open-a is under Apache-2.0 but is built from core-c, of the core: open-a -> open-b -> core-c"
+
+workspace '[target.aarch64-apple-darwin.dependencies]
+core-c = { path = "../../core/c", optional = true }' ''
+refused "a dependency on the core for one target, behind a feature" "open-a -> core-c"
+
+workspace '' ''
+crate open/b open-b ""
+refused "an open crate whose manifest does not say its license" "open-b (open/b) is under Apache-2.0 by REUSE.toml, but its manifest says license = null"
+
+workspace '' ''
+crate core/c core-c Apache-2.0
+refused "a crate of the core whose manifest says Apache-2.0" "core-c (core/c) is of the core by REUSE.toml, but its manifest says license = \"Apache-2.0\""
+
+echo "open-all-the-way-test: passed: a crate under Apache-2.0 built from the core is refused, directly, through a build, for one target and behind a feature; one only its tests take it in is not; and a manifest's license must agree with REUSE.toml"

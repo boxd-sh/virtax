@@ -15,7 +15,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codegen::BoxStream;
 use tonic::transport::Server;
 use tonic::{Code, Request, Response, Status};
-use virtax_cluster::proto::{
+use virtax_cluster_proto::{
     ApiKey, Control, Health, Ingress, Learner, Member, Membership, Overcommit, Person, Placement,
     Worker, learner, overcommit,
 };
@@ -121,7 +121,7 @@ impl Cluster for Answers {
                 waits_for: vec![
                     RaiseWaitsFor {
                         node: "w-2".to_owned(),
-                        applies: Some(virtax_cluster::proto::Applies { from: 1, to: 1 }),
+                        applies: Some(virtax_cluster_proto::Applies { from: 1, to: 1 }),
                     },
                     RaiseWaitsFor {
                         node: "i-1".to_owned(),

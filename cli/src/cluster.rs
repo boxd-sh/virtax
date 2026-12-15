@@ -1,5 +1,5 @@
 use clap::{Args, Subcommand, ValueEnum};
-use virtax_cluster::proto::{self as model, Health, Membership, Placement, learner, overcommit};
+use virtax_cluster_proto::{self as model, Health, Membership, Placement, learner, overcommit};
 use virtax_control_api::cluster::{self as api, event::What};
 use virtax_machine::proto::Phase;
 

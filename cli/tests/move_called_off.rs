@@ -9,7 +9,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codegen::BoxStream;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
-use virtax_cluster::proto as cluster;
+use virtax_cluster_proto as cluster;
 use virtax_control_api::{cluster as clusters, machine};
 use virtax_machine::proto as model;
 
