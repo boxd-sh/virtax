@@ -2593,17 +2593,19 @@ fn checkpoint_segment(
     if let Ok(segment) = shared.cluster.segment(any.clone()) {
         return Ok(segment);
     }
-    layer.short.store(true, std::sync::atomic::Ordering::Release);
+    layer
+        .short
+        .store(true, std::sync::atomic::Ordering::Release);
     let returns = layer.unreached_below_pushed();
     let owed = layer.owed.load(std::sync::atomic::Ordering::Acquire);
     if owed < returns {
-        let mut lent = shared
-            .cluster
-            .lend(any.clone(), 1, u32::try_from(returns - owed).unwrap_or(u32::MAX));
+        let mut lent = shared.cluster.lend(
+            any.clone(),
+            1,
+            u32::try_from(returns - owed).unwrap_or(u32::MAX),
+        );
         if lent.len() == 1 {
-            layer
-                .owed
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            layer.owed.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             layer
                 .borrowed
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -2613,7 +2615,10 @@ fn checkpoint_segment(
         if !lent.is_empty() {
             shared.tell(Told::GivenBack {
                 layer: any.clone(),
-                segments: lent.into_iter().map(|segment| (segment.on, segment.at)).collect(),
+                segments: lent
+                    .into_iter()
+                    .map(|segment| (segment.on, segment.at))
+                    .collect(),
             });
         }
     }
@@ -2655,8 +2660,8 @@ fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPla
     let (Ok(count), Ok(returns)) = (u32::try_from(wanted.len()), u32::try_from(returns)) else {
         return Ok(None);
     };
-    let owed = u32::try_from(layer.owed.load(std::sync::atomic::Ordering::Acquire))
-        .unwrap_or(u32::MAX);
+    let owed =
+        u32::try_from(layer.owed.load(std::sync::atomic::Ordering::Acquire)).unwrap_or(u32::MAX);
     let returns = returns.saturating_sub(owed);
     if count == 0 || count > returns {
         // A tail longer than what the layer gives back is a layer that

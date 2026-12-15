@@ -38,8 +38,19 @@ impl State {
             .count()
     }
 
+    /// Whether `layer` is the live layer of a volume that exists, as a
+    /// worker's state has it: not once a freeze to another live layer was
+    /// told for its volume, which a worker's state would agree.
     fn writes_of_an_existing_disk(&self, layer: &AnyLayer) -> bool {
-        matches!(layer, AnyLayer::Disk(name) if self.volumes.values().any(|volume| volume.chain.live.as_ref() == Some(name)))
+        let AnyLayer::Disk(name) = layer else {
+            return false;
+        };
+        self.volumes.iter().any(|(volume, found)| {
+            found.chain.live.as_ref() == Some(name)
+                && !self.told.iter().any(|(_, told)| {
+                    matches!(told, Told::Frozen { volume: frozen, live } if frozen == volume && live != name)
+                })
+        })
     }
 
     fn grant(&mut self, node: &NodeName, layer: AnyLayer) -> Option<Segment> {
@@ -457,6 +468,13 @@ impl WritesHeld {
         Self {
             pool,
             held: Mutex::new(Some(Vec::new())),
+        }
+    }
+
+    fn hold(&self) {
+        let mut held = self.held.lock().expect("held");
+        if held.is_none() {
+            *held = Some(Vec::new());
         }
     }
 

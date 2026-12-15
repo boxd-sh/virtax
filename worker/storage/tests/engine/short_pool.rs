@@ -569,3 +569,162 @@ fn a_layer_that_only_grows_is_lent_nothing_and_says_what_it_waits_for() {
     assert_eq!(done.borrowed, 0, "{done:?}");
     model.check(&disk);
 }
+
+/// How far the pool has layer v-0, as its writer last told.
+fn pushed_through(place: &Place) -> u64 {
+    place
+        .record
+        .told()
+        .iter()
+        .filter_map(|told| match told {
+            Told::Pushed { layer, through, .. } if layer.as_str() == "v-0" => Some(*through),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// How a layer that was lent segments ends here, as soon as a loan is seen.
+#[derive(Clone, Copy, Debug)]
+enum Ending {
+    Released,
+    Dropped,
+    Crashed,
+    KeptForAFollower,
+}
+
+/// A layer lent segments at a pool that turned short in one step under a
+/// tail, over segments it wrote over, then ended as `ending` while the loan
+/// may still be open: nothing is left owed, the reserve is whole again once
+/// the layer goes on wherever it goes on, and it reads as written.
+fn a_loan_meets(ending: Ending) {
+    let place = short_place(32);
+    let volume = VolumeName::from("v");
+    let live = LayerName::from("v-0");
+    place
+        .record
+        .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
+    let held = Arc::new(WritesHeld::new(Arc::clone(&place.pool)));
+    held.let_go();
+    let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
+    let disk = source.warm(&volume).expect("warm");
+    let mut model = Model::new(DISK);
+    for round in 0..12u64 {
+        model.write(&disk, 0, &pattern(round + 1, (2 * MIB) as usize));
+    }
+    disk.flush().expect("a flush");
+    settle(&source);
+    if matches!(ending, Ending::KeptForAFollower) {
+        assert!(source.keep_log_for(&volume, &live, 0, Duration::from_secs(600)));
+    }
+    held.hold();
+    for round in 0..3u64 {
+        model.write(&disk, 0, &pattern(round + 50, (2 * MIB) as usize));
+    }
+    disk.flush().expect("a flush");
+    fill_to(&place, KEPT);
+    held.let_go();
+    let since = Instant::now();
+    while stats(&source, "v-0").borrowed == 0 {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "the layer is lent: {:?}",
+            stats(&source, "v-0")
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    let carried = match ending {
+        Ending::Released => {
+            let destination = place.worker("worker-1");
+            destination
+                .follow(&volume, Some(pushed_through(&place)))
+                .expect("a follow");
+            let released = source
+                .release(&volume, Duration::from_secs(30))
+                .expect("a release");
+            destination
+                .follow(&volume, Some(released.tail.end))
+                .expect("the release's follow");
+            {
+                let mut state = place.record.state.lock().expect("record");
+                for segment in &mut state.segments {
+                    if let Use::Held { by, layer } = &mut segment.usage
+                        && by.as_str() == "worker-0"
+                        && *layer == AnyLayer::Disk(live.clone())
+                    {
+                        *by = NodeName::from("worker-1");
+                    }
+                }
+                if let Some(volume) = state.volumes.get_mut(&volume) {
+                    volume.open = Some(NodeName::from("worker-1"));
+                }
+            }
+            let taken = destination
+                .take_over(&volume, &released.tail, false)
+                .expect("a take over");
+            source.give_up_volume(&volume).expect("given up");
+            model.check(&taken);
+            settle(&destination);
+            Some((destination, taken))
+        }
+        Ending::Dropped => {
+            source.drop_volume(&volume).expect("a drop");
+            settle(&source);
+            None
+        }
+        Ending::Crashed => {
+            source.stop();
+            let again = place.worker("worker-0");
+            let disk = again.warm(&volume).expect("warm after the crash");
+            settle(&again);
+            let now = repaid(&again, "v-0");
+            assert_eq!(now.pushed, now.end, "{now:?}");
+            Some((again, disk))
+        }
+        Ending::KeptForAFollower => {
+            settle(&source);
+            let now = repaid(&source, "v-0");
+            assert_eq!(
+                now.owed, 0,
+                "what was kept for a follower went first: {now:?}"
+            );
+            Some((Arc::clone(&source), disk))
+        }
+    };
+    let engine = carried.as_ref().map(|(engine, _)| Arc::clone(engine));
+    if let Some((engine, disk)) = carried {
+        model.check(&disk);
+        let now = repaid(&engine, "v-0");
+        assert_eq!(now.owed, 0, "{ending:?}: nothing owed: {now:?}");
+    }
+    let since = Instant::now();
+    while free(&place) < KEPT {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "{ending:?}: the reserve is whole again: {} free, {:?}",
+            free(&place),
+            engine.as_ref().map(|engine| stats(engine, "v-0"))
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_loan_is_not_left_open_by_a_release_and_take_over() {
+    a_loan_meets(Ending::Released);
+}
+
+#[test]
+fn a_loan_is_not_left_open_by_a_drop() {
+    a_loan_meets(Ending::Dropped);
+}
+
+#[test]
+fn a_loan_open_at_a_crash_is_repaid_after_the_restart() {
+    a_loan_meets(Ending::Crashed);
+}
+
+#[test]
+fn a_loan_beside_a_log_kept_for_a_follower_is_repaid() {
+    a_loan_meets(Ending::KeptForAFollower);
+}
