@@ -1,4 +1,5 @@
-![Virtax](.github/assets/virtax-banner.png)
+![Virtax](.github/assets/virtax-logo-light.png#gh-light-mode-only)
+![Virtax](.github/assets/virtax-logo-dark.png#gh-dark-mode-only)
 
 <p align="center">
   Virtax is a source-available, fully integrated, and performance focused virtualization platform.<br>
@@ -49,7 +50,8 @@ Measured on build `e446862e` in December 2026, on two workers with AMD EPYC proc
 
 Everything on Virtax is made from four components, we like to call the virtax primitives. Understand them and you understand the whole system.
 
-![The four primitives of Virtax: machine, disk, network and point](.github/assets/primitives.png)
+![The four primitives of Virtax: machine, disk, network and point](.github/assets/primitives-light.png#gh-light-mode-only)
+![The four primitives of Virtax: machine, disk, network and point](.github/assets/primitives-dark.png#gh-dark-mode-only)
 
 | Primitive | What it is | What you do with it |
 |---|---|---|
@@ -72,7 +74,8 @@ To run Virtax on your own servers, `virtax-install` sets up the whole cluster ov
 
 ## The parts
 
-![How the parts of Virtax fit together: control nodes, workers with their machines, ingress, and the shared storage pool](.github/assets/parts.png)
+![How the parts of Virtax fit together: control nodes, workers with their machines, ingress, and the shared storage pool](.github/assets/parts-light.png#gh-light-mode-only)
+![How the parts of Virtax fit together: control nodes, workers with their machines, ingress, and the shared storage pool](.github/assets/parts-dark.png#gh-dark-mode-only)
 
 **Control nodes** hold the cluster's state and serve the API. They agree on every change before anything acts on it. With three of them the cluster keeps working while one is down, and with five while two are.
 
