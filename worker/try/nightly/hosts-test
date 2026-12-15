@@ -1,8 +1,9 @@
 #!/bin/bash
-# What hosts.py says of the control node's kept state on disk (control_state_kib, the figures control_state_mib and
-# control_after_state_mib), tested on a keep directory made here, so that nothing reaches a host: the whole copy in
-# state.sqlite and its side files are counted, and so are the rows the node keeps in state.rows from rules 5, which
-# a count of state.sqlite* alone left out (the figure stopped growing once a cluster was raised to rules 5).
+# What hosts.py says of the state the control node keeps on disk (control_rows_kib, the figures control_rows_mib and
+# control_after_rows_mib), tested on a keep directory made here, so that nothing reaches a host: the rows in
+# state.rows are counted, and a whole copy left in state.sqlite and its side files beside them is not (from 0.1.10 no
+# build reads or writes it; a cluster raised to rules 5 by an older build keeps it, and counting it carried its size
+# as a constant for ever).
 #
 # usage: hosts-test [HOSTS]     prints one line per case, then PASS or FAIL
 set -uo pipefail
@@ -31,10 +32,12 @@ case_() {
         failed=1
     fi
 }
-state=$(awk '$1 == "control_state_kib" { print $2 }' <<<"$said")
-whole=$(du -sk "$here/keep/ctl-0/control/state.sqlite" "$here/keep/ctl-0/control/state.sqlite-wal" | awk '{ n += $1 } END { print n }')
+state=$(awk '$1 == "control_rows_kib" { print $2 }' <<<"$said")
 rows=$(du -sk "$here/keep/ctl-0/control/state.rows" | awk '{ print $1 }')
+left=$(du -sk "$here/keep/ctl-0/control/state.sqlite" "$here/keep/ctl-0/control/state.sqlite-wal" | awk '{ n += $1 } END { print n }')
 case_ "the kept state is said" '[ -n "$state" ]'
-case_ "the rows kept from rules 5 are counted beside the whole copy" '[ "${state:-0}" -eq $((whole + rows)) ]'
+case_ "the rows in state.rows are counted" '[ "${state:-0}" -eq "$rows" ]'
+case_ "a leftover state.sqlite beside the rows is not counted" '[ "$left" -gt 0 ] && [ "${state:-0}" -lt $((rows + left)) ]'
+case_ "the old figure's name is not said, so no night compares it with the new" '! grep -q "^control_state_kib " <<<"$said"'
 case_ "the raft log is said apart" 'grep -q "^control_log_kib " <<<"$said"'
 if [ "$failed" = 0 ]; then echo PASS; else echo FAIL; exit 1; fi

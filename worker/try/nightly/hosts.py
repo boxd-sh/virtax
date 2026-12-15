@@ -6,8 +6,10 @@ Figures, at the start and at the end (all reading only, except the no-op changes
   that is included already (a change the cluster agrees and applies, and that changes nothing: no event either);
   control_read_ms: as many timed `vx node get W`, what vx and the API cost without a change;
 - control_memory_mib (the control program's resident memory), control_log_mib (its raft log on disk),
-  control_state_mib (its kept state on disk: the whole copy in state.sqlite and, from rules 5, the rows in
-  state.rows);
+  control_rows_mib (the state it keeps on disk: the rows in state.rows alone. A cluster raised to rules 5 by a
+  build before 0.1.10 still has the whole copy in state.sqlite, written at that raise and never read or written
+  again, which is not counted; the figure is named apart from control_state_mib, which counted that file, so that
+  no night compares the two);
 - per host (each worker and ctl-0, the name with "_" for "-"): load_H (the 1-minute load), cpu_pressure_H,
   io_pressure_H and memory_pressure_H (the share of the last minute some task waited, in %), card_drops_H (the
   physical cards' receive, missed and transmit drops since the host started), and tcp_retransmit_percent_ctl_0
@@ -16,7 +18,7 @@ At the end only, over the night (against what preflight kept in its hosts.json):
 (the CPUs' share busy and stolen), card_drops_night_H, tcp_retransmit_percent_night_ctl_0.
 After every stage (nightly.main), a smaller record of control alone, as that stage leaves it, so that a night shows
 where control climbs: control_after_memory_mib, control_after_anon_mib (its anonymous memory),
-control_after_log_mib, control_after_state_mib, control_after_round_trip_ms and control_after_read_ms
+control_after_log_mib, control_after_rows_mib, control_after_round_trip_ms and control_after_read_ms
 (AFTER_ROUND_TRIPS of each). They are context, never judged.
 The control's figures are judged night to night (lower is better); the hosts' are context, never judged.
 A host that cannot be read is said in the stage's log and notes; it fails nothing.
@@ -64,7 +66,7 @@ CONTROL_READ = r"""
 p=$(cat {keep}/ctl-0.pid 2>/dev/null)
 [ -n "$p" ] && awk '/^VmRSS:/ {{ print "control_rss_kib", $2 }} /^RssAnon:/ {{ print "control_anon_kib", $2 }}' /proc/$p/status
 du -sk {keep}/ctl-0/control/log 2>/dev/null | awk '{{ print "control_log_kib", $1 }}'
-du -sk {keep}/ctl-0/control/state.sqlite* {keep}/ctl-0/control/state.rows 2>/dev/null | awk '{{ n += $1 }} END {{ if (NR) print "control_state_kib", n }}'
+du -sk {keep}/ctl-0/control/state.rows 2>/dev/null | awk '{{ print "control_rows_kib", $1 }}'
 """
 
 TIMED = r"""
@@ -200,7 +202,7 @@ def record(stage, when):
         stage.figure("control_read_ms", statistics.median(timed["reads"]), "ms", "lower")
     control = hosts.get(nightly.CONTROL, {})
     for key, name in (("control_rss_kib", "control_memory_mib"), ("control_log_kib", "control_log_mib"),
-                      ("control_state_kib", "control_state_mib")):
+                      ("control_rows_kib", "control_rows_mib")):
         if key in control:
             stage.figure(name, control[key] / 1024, "MiB", "lower")
     for host, words in hosts.items():
@@ -266,7 +268,7 @@ def after_stage(stage):
         stage.say(f"hosts: control was not read after the stage: {type(error).__name__}: {error}")
         return
     for key, name in (("control_rss_kib", "control_after_memory_mib"), ("control_anon_kib", "control_after_anon_mib"),
-                      ("control_log_kib", "control_after_log_mib"), ("control_state_kib", "control_after_state_mib")):
+                      ("control_log_kib", "control_after_log_mib"), ("control_rows_kib", "control_after_rows_mib")):
         if key in control:
             stage.figure(name, control[key] / 1024, "MiB", None)
     if timed and timed["writes"]:
