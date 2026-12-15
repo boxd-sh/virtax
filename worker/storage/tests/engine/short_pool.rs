@@ -838,6 +838,16 @@ fn a_checkpoint_lent_its_place_leaves_nothing_open_at_a_crash() {
         settle(&source);
         // As a layer of the build before, which took a checkpoint slot's
         // place only when it first wrote there: the next slot has none.
+        // Once the first checkpoint has taken both slots' places.
+        let since = Instant::now();
+        while stats(&source, "v-0").checkpoint_segments < 2 {
+            assert!(
+                since.elapsed() < Duration::from_secs(60),
+                "the first checkpoint takes both slots: {:?}",
+                stats(&source, "v-0")
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
         assert!(source.give_back_next_checkpoint_slot(&volume) > 0);
         fill_to(&place, KEPT);
         // The round the guest last wrote whole: a write cut by the crash may
