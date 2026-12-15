@@ -7,7 +7,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use prost::Message;
 use sign::Signed;
 use sign::{payload, signature_over, signed, text, text_of};
-use virtax_license::{ClusterId, Feature, Keys, MOST_BYTES, Rejection};
+use virtax_license::{At, ClusterId, Feature, Keys, Licensed, MOST_BYTES, Rejection, Terms};
 
 fn read(text: &str) -> Result<virtax_license::License, Rejection> {
     Keys::DEBUG.read(text, None)
@@ -279,8 +279,13 @@ fn every_reason_has_its_words_and_shows_none_of_the_text() {
             "unknown-key",
             "bad-signature",
             "other-cluster",
+            "unbound-evaluation",
             "bad-dates"
         ]
+    );
+    assert_eq!(
+        Rejection::UnboundEvaluation.to_string(),
+        "An evaluation license names the cluster it is for, and this one names none."
     );
     assert_eq!(
         Rejection::NewerFormat.to_string(),
@@ -324,4 +329,97 @@ fn read_for_any_cluster_takes_a_bound_license_and_refuses_the_rest_as_before() {
         Keys::DEBUG.read_for_any_cluster(&text(&undated)),
         Err(Rejection::BadDates)
     );
+}
+
+fn evaluation() -> sign::Payload {
+    let mut evaluation = payload();
+    evaluation.terms = Terms::Evaluation.number();
+    evaluation
+}
+
+#[test]
+fn an_evaluation_that_names_no_cluster_is_taken_nowhere() {
+    let text = text(&evaluation());
+    let elsewhere: ClusterId = "0123456789abcdef0123456789abcdef".parse().expect("an id");
+    for cluster in [Some(&cluster()), Some(&elsewhere), None] {
+        assert_eq!(
+            Keys::DEBUG.read(&text, cluster),
+            Err(Rejection::UnboundEvaluation)
+        );
+        assert_eq!(
+            Keys::DEBUG.licensed(Some(&text), cluster, At(1_797_206_400)),
+            Licensed::Rejected(Rejection::UnboundEvaluation)
+        );
+    }
+    assert_eq!(
+        Keys::DEBUG.read_for_any_cluster(&text),
+        Err(Rejection::UnboundEvaluation)
+    );
+}
+
+#[test]
+fn an_evaluation_bound_to_a_cluster_is_taken_only_there() {
+    let mut bound = evaluation();
+    bound.cluster = Some(cluster().to_string());
+    let text = text(&bound);
+    let license = Keys::DEBUG
+        .read(&text, Some(&cluster()))
+        .expect("taken in its cluster");
+    assert_eq!(
+        (license.terms, license.cluster),
+        (Some(Terms::Evaluation), Some(cluster()))
+    );
+    assert_eq!(
+        Keys::DEBUG
+            .read_for_any_cluster(&text)
+            .map(|license| license.cluster),
+        Ok(Some(cluster()))
+    );
+    let elsewhere: ClusterId = "0123456789abcdef0123456789abcdef".parse().expect("an id");
+    assert_eq!(
+        Keys::DEBUG.read(&text, Some(&elsewhere)),
+        Err(Rejection::OtherCluster)
+    );
+    assert_eq!(Keys::DEBUG.read(&text, None), Err(Rejection::OtherCluster));
+}
+
+#[test]
+fn the_other_terms_and_none_are_taken_without_a_cluster_as_before() {
+    for terms in [
+        Terms::Noncommercial.number(),
+        Terms::SmallCompany.number(),
+        Terms::Commercial.number(),
+        0,
+        99,
+    ] {
+        let mut unbound = payload();
+        unbound.terms = terms;
+        let text = text(&unbound);
+        assert_eq!(
+            Keys::DEBUG
+                .read(&text, Some(&cluster()))
+                .map(|license| license.cluster),
+            Ok(None),
+            "{terms}"
+        );
+        assert!(Keys::DEBUG.read(&text, None).is_ok(), "{terms}");
+        assert!(Keys::DEBUG.read_for_any_cluster(&text).is_ok(), "{terms}");
+    }
+}
+
+#[test]
+fn an_unbound_evaluation_comes_after_other_cluster_and_before_bad_dates() {
+    let mut undated = evaluation();
+    undated.expires = 0;
+    assert_eq!(read(&text(&undated)), Err(Rejection::UnboundEvaluation));
+    let mut misnamed = evaluation();
+    misnamed.cluster = Some(String::from("not an id"));
+    misnamed.expires = 0;
+    assert_eq!(
+        Keys::DEBUG.read(&text(&misnamed), Some(&cluster())),
+        Err(Rejection::OtherCluster)
+    );
+    let mut unsigned = signed(&evaluation());
+    unsigned.signature[0] ^= 1;
+    assert_eq!(read(&text_of(&unsigned)), Err(Rejection::BadSignature));
 }

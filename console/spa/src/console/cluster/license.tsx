@@ -4,7 +4,7 @@ import {
   receiver,
   reasons,
   rejections,
-  requestAt,
+  requestFor,
   termsSaid,
   type Held,
   type Licensed,
@@ -125,7 +125,7 @@ export function License() {
       <PageHeading
         title="License"
         says="A license is free and limits nothing. It says who runs this installation, and can add features."
-        actions={<Button does={() => void window.open(requestAt, "_blank", "noopener,noreferrer")}>Request a license</Button>}
+        actions={<Button does={() => void window.open(requestFor(seen?.cluster), "_blank", "noopener,noreferrer")}>Request a license</Button>}
       />
       <Section title="This installation" says="A license can be made for one cluster alone. Give boxd this id when you ask for one.">
         <div className="flex flex-col gap-l">

@@ -101,22 +101,19 @@ fn a_bound_license_is_taken_only_in_its_cluster() {
 }
 
 #[test]
-fn an_expired_license_reads_and_stands_expired() {
-    let license = read(EXPIRED);
-    assert_eq!(license.id.to_string(), "0f0e0d0c0b0a09080706050403020100");
+fn the_expired_vector_is_an_evaluation_that_names_no_cluster_and_is_taken_nowhere() {
+    for cluster in [Some(&bound()), None] {
+        assert_eq!(
+            Keys::DEBUG.read(EXPIRED, cluster),
+            Err(Rejection::UnboundEvaluation)
+        );
+        assert_eq!(
+            Keys::DEBUG.licensed(Some(EXPIRED), cluster, At(1_769_817_600)),
+            Licensed::Rejected(Rejection::UnboundEvaluation)
+        );
+    }
     assert_eq!(
-        (license.issued, license.expires),
-        (At(1_767_225_600), At(1_769_817_599))
-    );
-    assert_eq!(license.grace_days, 0);
-    assert_eq!(license.terms, Some(Terms::Evaluation));
-    assert!(license.features.is_empty());
-    assert_eq!(
-        Keys::DEBUG.licensed(Some(EXPIRED), None, At(1_769_817_599)),
-        Licensed::ExpiringSoon(license.clone())
-    );
-    assert_eq!(
-        Keys::DEBUG.licensed(Some(EXPIRED), None, At(1_769_817_600)),
-        Licensed::Expired(license)
+        Keys::DEBUG.read_for_any_cluster(EXPIRED),
+        Err(Rejection::UnboundEvaluation)
     );
 }

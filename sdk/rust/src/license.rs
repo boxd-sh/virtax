@@ -95,6 +95,8 @@ pub enum Rejection {
     BadSignature,
     /// The license is for another cluster.
     OtherCluster,
+    /// The license is an evaluation and names no cluster.
+    UnboundEvaluation,
     /// The license's dates do not read.
     BadDates,
 }
@@ -109,6 +111,7 @@ impl Rejection {
             Self::UnknownKey => "unknown-key",
             Self::BadSignature => "bad-signature",
             Self::OtherCluster => "other-cluster",
+            Self::UnboundEvaluation => "unbound-evaluation",
             Self::BadDates => "bad-dates",
         }
     }
@@ -128,6 +131,9 @@ impl Rejection {
                 "The license's signature does not hold. The text may be cut short or changed."
             }
             Self::OtherCluster => "The license is for another cluster.",
+            Self::UnboundEvaluation => {
+                "An evaluation license names the cluster it is for, and this one names none."
+            }
             Self::BadDates => "The license's dates do not read.",
         }
     }
@@ -139,6 +145,7 @@ impl Rejection {
             Ok(api::Rejection::UnknownKey) => Self::UnknownKey,
             Ok(api::Rejection::BadSignature) => Self::BadSignature,
             Ok(api::Rejection::OtherCluster) => Self::OtherCluster,
+            Ok(api::Rejection::UnboundEvaluation) => Self::UnboundEvaluation,
             Ok(api::Rejection::BadDates) => Self::BadDates,
         }
     }
@@ -397,5 +404,40 @@ mod tests {
             }
         );
         assert!(LicenseSeen::from_wire(api::LicenseSeen::default()).is_err());
+    }
+
+    #[test]
+    fn every_reason_reads_from_the_wire_with_its_name_and_words() {
+        let read: Vec<(&str, &str)> = (0..7)
+            .map(|why| {
+                let why = Rejection::from_wire(why);
+                (why.name(), why.words())
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("not-a-license", "The text is not a virtax license."),
+                (
+                    "newer-format",
+                    "The license was made for a newer virtax. Upgrade the cluster, then install it."
+                ),
+                (
+                    "unknown-key",
+                    "The license is signed by a key this build of virtax does not know."
+                ),
+                (
+                    "bad-signature",
+                    "The license's signature does not hold. The text may be cut short or changed."
+                ),
+                ("other-cluster", "The license is for another cluster."),
+                ("bad-dates", "The license's dates do not read."),
+                (
+                    "unbound-evaluation",
+                    "An evaluation license names the cluster it is for, and this one names none."
+                ),
+            ]
+        );
+        assert_eq!(Rejection::from_wire(99), Rejection::NotALicense);
     }
 }

@@ -695,6 +695,7 @@ const fn rejection(why: virtax_control_api::license::Rejection) -> virtax_licens
         Wire::UnknownKey => Rejection::UnknownKey,
         Wire::BadSignature => Rejection::BadSignature,
         Wire::OtherCluster => Rejection::OtherCluster,
+        Wire::UnboundEvaluation => Rejection::UnboundEvaluation,
         Wire::BadDates => Rejection::BadDates,
     }
 }

@@ -24,17 +24,20 @@ pub enum Rejection {
     BadSignature,
     #[error("The license is for another cluster.")]
     OtherCluster,
+    #[error("An evaluation license names the cluster it is for, and this one names none.")]
+    UnboundEvaluation,
     #[error("The license's dates do not read.")]
     BadDates,
 }
 
 impl Rejection {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::NotALicense,
         Self::NewerFormat,
         Self::UnknownKey,
         Self::BadSignature,
         Self::OtherCluster,
+        Self::UnboundEvaluation,
         Self::BadDates,
     ];
 
@@ -45,6 +48,7 @@ impl Rejection {
             Self::UnknownKey => "unknown-key",
             Self::BadSignature => "bad-signature",
             Self::OtherCluster => "other-cluster",
+            Self::UnboundEvaluation => "unbound-evaluation",
             Self::BadDates => "bad-dates",
         }
     }
@@ -118,6 +122,10 @@ pub fn named(payload: &[u8], taken: Taken<'_>) -> Result<License, Rejection> {
             Some(named)
         }
     };
+    let terms = Terms::of_number(payload.terms);
+    if bound.is_none() && terms == Some(Terms::Evaluation) {
+        return Err(Rejection::UnboundEvaluation);
+    }
     let dates_read = payload.expires != 0
         && (0..=LATEST_TIME).contains(&payload.issued)
         && (payload.issued..=LATEST_TIME).contains(&payload.expires);
@@ -137,7 +145,7 @@ pub fn named(payload: &[u8], taken: Taken<'_>) -> Result<License, Rejection> {
         issued: At(payload.issued),
         expires: At(payload.expires),
         grace_days: payload.grace_days.min(GRACE_AT_MOST_DAYS),
-        terms: Terms::of_number(payload.terms),
+        terms,
         cluster: bound,
         features,
     })

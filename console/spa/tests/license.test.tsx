@@ -250,6 +250,43 @@ describe("the License screen", () => {
     expect(opened[0]?.[1]).toBe("_blank");
     await done();
   });
+
+  test("Request a license carries the cluster's id once the cluster has one", async () => {
+    answering({ license: { cluster: license.cluster, state: "none" }, reporting: today.reporting });
+    const opened: unknown[][] = [];
+    const before = window.open;
+    window.open = ((...args: unknown[]) => {
+      opened.push(args);
+      return null;
+    }) as typeof window.open;
+    const { done } = await shown();
+    await kit.act(async () => button("Request a license")!.click());
+    window.open = before;
+    expect(opened[0]?.[0]).toBe("https://virtax.dev/register?cluster=0f3c9a7e5b2d4c81a6e9f0b1c2d3e4f5");
+    expect(opened[0]?.[1]).toBe("_blank");
+    await done();
+  });
+
+  test("an evaluation that names no cluster is said in the spec's words, refused or installed", async () => {
+    const said = "An evaluation license names the cluster it is for, and this one names none.";
+    answering({
+      ...today,
+      install: async () => ({ failure: "invalid", reason: "the text is not a license this cluster takes", why: "unbound-evaluation" }),
+    });
+    const refused = await shown();
+    const field = refused.page.querySelector("input, textarea") as HTMLInputElement;
+    await type(field, text);
+    await kit.act(async () => button("Install license")!.click());
+    await kit.act(async () => new Promise((later) => setTimeout(later, 20)));
+    expect(words(refused.page)).toContain(said);
+    await refused.done();
+    document.body.innerHTML = "";
+    answering({ license: { state: "rejected", why: "unbound-evaluation" }, reporting: today.reporting });
+    const installed = await shown();
+    expect(words(installed.page)).toContain("The installed license is not accepted");
+    expect(words(installed.page)).toContain(said);
+    await installed.done();
+  });
 });
 
 describe("the fake cluster's report", () => {

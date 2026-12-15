@@ -14,11 +14,15 @@ use virtax_control_api::license as l;
 use virtax_control_api::usage_reports as u;
 
 const TEXT: &str = "virtax-lic1_THE-TEXT-ITSELF";
+const UNBOUND_EVALUATION: &str = "virtax-lic1_AN-EVALUATION-FOR-NO-CLUSTER";
+const UNBOUND_WORDS: &str =
+    "An evaluation license names the cluster it is for, and this one names none.";
 
 #[derive(Clone)]
 struct Fake {
     at: Ipv4Addr,
     installed: Arc<Mutex<Vec<String>>>,
+    seen: fn() -> l::LicenseSeen,
 }
 
 #[async_trait]
@@ -105,6 +109,15 @@ impl l::license_server::License for Fake {
         }
         match text.as_str() {
             TEXT => Ok(Response::new(held())),
+            UNBOUND_EVALUATION => Err(refused(
+                "virtax.control.license.NotTaken",
+                tonic::Code::InvalidArgument,
+                "the text is not a license this cluster takes",
+                l::NotTaken {
+                    why: l::Rejection::UnboundEvaluation.into(),
+                }
+                .encode_to_vec(),
+            )),
             _ => Err(refused(
                 "virtax.control.license.NotTaken",
                 tonic::Code::InvalidArgument,
@@ -118,7 +131,7 @@ impl l::license_server::License for Fake {
     }
 
     async fn get(&self, _: Request<l::GetRequest>) -> Result<Response<l::LicenseSeen>, Status> {
-        Ok(Response::new(held()))
+        Ok(Response::new((self.seen)()))
     }
 
     async fn remove(
@@ -179,6 +192,22 @@ impl u::usage_reports_server::UsageReports for Fake {
 }
 
 async fn serve(last: u8) -> (Ipv4Addr, Arc<Mutex<Vec<String>>>) {
+    serve_seeing(last, held).await
+}
+
+fn unbound_evaluation_held() -> l::LicenseSeen {
+    l::LicenseSeen {
+        cluster: Some("00112233445566778899aabbccddeeff".to_owned()),
+        state: Some(l::license_seen::State::Rejected(l::license_seen::Refused {
+            why: l::Rejection::UnboundEvaluation.into(),
+        })),
+    }
+}
+
+async fn serve_seeing(
+    last: u8,
+    seen: fn() -> l::LicenseSeen,
+) -> (Ipv4Addr, Arc<Mutex<Vec<String>>>) {
     let at = Ipv4Addr::new(127, 83, 0, last);
     let listener = TcpListener::bind(SocketAddr::from((at, 7400)))
         .await
@@ -187,6 +216,7 @@ async fn serve(last: u8) -> (Ipv4Addr, Arc<Mutex<Vec<String>>>) {
     let fake = Fake {
         at,
         installed: Arc::clone(&installed),
+        seen,
     };
     tokio::spawn(
         tonic::transport::Server::builder()
@@ -334,4 +364,26 @@ Machine processors: 6
     );
     assert_eq!(json["because"], "no-opt-out");
     assert_eq!(json["last"], "2026-12-14T01:00:00Z");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_evaluation_that_names_no_cluster_is_said_by_its_reason_and_its_words() {
+    let (api, _) = serve_seeing(9, unbound_evaluation_held).await;
+    let output = vx(api, &["license", "install"], UNBOUND_EVALUATION.as_bytes()).await;
+    assert_eq!(output.status.code(), Some(2));
+    let said = text(&output.stderr);
+    assert!(!said.contains("AN-EVALUATION"), "{said}");
+    assert!(
+        said.contains("the text is not a license this cluster takes"),
+        "{said}"
+    );
+    assert!(said.contains("unbound-evaluation"), "{said}");
+    let output = vx(api, &["license", "get"], b"").await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let shown = text(&output.stdout);
+    assert!(shown.contains("rejected"), "{shown}");
+    assert!(shown.contains(UNBOUND_WORDS), "{shown}");
+    let output = vx(api, &["--json", "license", "get"], b"").await;
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(json["why"], "unbound-evaluation");
 }

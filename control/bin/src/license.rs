@@ -106,6 +106,7 @@ const fn rejection(why: Rejection) -> WireRejection {
         Rejection::UnknownKey => WireRejection::UnknownKey,
         Rejection::BadSignature => WireRejection::BadSignature,
         Rejection::OtherCluster => WireRejection::OtherCluster,
+        Rejection::UnboundEvaluation => WireRejection::UnboundEvaluation,
         Rejection::BadDates => WireRejection::BadDates,
     }
 }

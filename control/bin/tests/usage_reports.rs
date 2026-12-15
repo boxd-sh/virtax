@@ -1,4 +1,6 @@
 mod common;
+#[path = "../../license/tests/sign/mod.rs"]
+mod sign;
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -290,6 +292,49 @@ async fn a_cluster_takes_a_license_and_sends_its_report_with_its_id() {
         license::Rejection::NotALicense
     );
     assert!(!format!("{refused:?}").contains("virtax-lic1_AAAA"));
+    let evaluation = |cluster: Option<&str>| {
+        let mut payload = sign::payload();
+        payload.terms = 3;
+        payload.cluster = cluster.map(str::to_owned);
+        sign::text(&payload)
+    };
+    for (text, expected) in [
+        (evaluation(None), license::Rejection::UnboundEvaluation),
+        (
+            evaluation(Some("0123456789abcdef0123456789abcdef")),
+            license::Rejection::OtherCluster,
+        ),
+    ] {
+        let refused = licenses
+            .install(license::InstallRequest { text })
+            .await
+            .expect_err("an evaluation is taken only in its own cluster");
+        assert_eq!(refused.code(), Code::InvalidArgument);
+        let (_, value) = detail(&refused);
+        assert_eq!(
+            license::NotTaken::decode(value.as_slice())
+                .expect("NotTaken")
+                .why(),
+            expected
+        );
+    }
+    let bound = licenses
+        .install(license::InstallRequest {
+            text: evaluation(Some(&id)),
+        })
+        .await
+        .expect("an evaluation bound to this cluster is taken")
+        .into_inner();
+    let Some(license::license_seen::State::Valid(held)) = bound.state else {
+        panic!("valid: {bound:?}");
+    };
+    let named = held.license.expect("named");
+    assert_eq!(named.terms(), license::Terms::Evaluation);
+    assert_eq!(named.cluster.as_deref(), Some(id.as_str()));
+    licenses
+        .remove(license::RemoveRequest {})
+        .await
+        .expect("the evaluation is removed");
     let empty = licenses
         .install(license::InstallRequest {
             text: String::new(),

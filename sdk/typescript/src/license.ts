@@ -14,7 +14,7 @@ export type Feature = "usage-reports-opt-out";
 export type Terms = "noncommercial" | "small-company" | "evaluation" | "commercial";
 
 /** Why a text is not taken as a license. */
-export type Rejection = "not-a-license" | "newer-format" | "unknown-key" | "bad-signature" | "other-cluster" | "bad-dates";
+export type Rejection = "not-a-license" | "newer-format" | "unknown-key" | "bad-signature" | "other-cluster" | "unbound-evaluation" | "bad-dates";
 
 /** What a license names, read from its text and believed only once the text's signature holds. */
 export interface License {

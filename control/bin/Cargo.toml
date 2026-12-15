@@ -43,6 +43,7 @@ virtax-program = { workspace = true, features = ["otel"] }
 x509-parser.workspace = true
 
 [dev-dependencies]
+ed25519-dalek.workspace = true
 virtax-cluster = { workspace = true, features = ["counted", "from-rest", "rules-five", "telemetry"] }
 protox.workspace = true
 axum = { workspace = true, features = ["json", "form"] }

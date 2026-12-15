@@ -81,6 +81,11 @@ test("every state of a license reads as the spec writes it, with everything the 
   expect(await c.license.remove()).toEqual({ cluster: "cl_7f3a", state: "none" });
 });
 
+test("an evaluation that names no cluster is rejected as unbound-evaluation", async () => {
+  const c = await serve({ "License.Get": () => ({ cluster: "cl_7f3a", rejected: { why: "REJECTION_UNBOUND_EVALUATION" } }) });
+  expect(await c.license.get()).toEqual({ cluster: "cl_7f3a", state: "rejected", why: "unbound-evaluation" });
+});
+
 test("a license that names no terms and no cluster has neither field", async () => {
   const c = await serve({ "License.Get": () => ({ valid: { license: { ...named, terms: undefined, cluster: undefined } } }) });
   const seen = await c.license.get();

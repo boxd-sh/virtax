@@ -42,6 +42,57 @@ async fn a_text_that_is_not_a_license_ends_even_a_dry_run_with_the_reason_alone(
 }
 
 #[cfg(debug_assertions)]
+#[path = "../../control/license/tests/sign/mod.rs"]
+mod sign;
+
+#[cfg(debug_assertions)]
+fn signed(terms: virtax_license::Terms, cluster: Option<&str>) -> String {
+    let mut payload = sign::payload();
+    payload.terms = terms.number();
+    payload.cluster = cluster.map(str::to_owned);
+    sign::text(&payload)
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn an_evaluation_that_names_no_cluster_ends_even_a_dry_run_with_its_reason() {
+    let error = dry_run(&signed(virtax_license::Terms::Evaluation, None))
+        .await
+        .expect_err("an evaluation is of one cluster");
+    let failure = error
+        .downcast_ref::<Failure>()
+        .expect("a failure the spec names");
+    assert_eq!(
+        failure,
+        &Failure::NotTaken {
+            why: Rejection::UnboundEvaluation
+        }
+    );
+    assert_eq!(failure.exit(), 2);
+    assert_eq!(
+        failure.problem(false),
+        "error: the text is not a license this cluster takes\n  why: unbound-evaluation\n"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_bound_evaluation_and_the_other_terms_unbound_pass_the_installer_s_own_check() {
+    use virtax_license::Terms;
+    dry_run(&signed(
+        Terms::Evaluation,
+        Some("00112233445566778899aabbccddeeff"),
+    ))
+    .await
+    .expect("a bound evaluation is the cluster's to judge");
+    for terms in [Terms::Noncommercial, Terms::SmallCompany, Terms::Commercial] {
+        dry_run(&signed(terms, None))
+            .await
+            .expect("a license of these terms is for any cluster");
+    }
+}
+
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn a_license_for_any_cluster_passes_the_installer_s_own_check() {
     dry_run(include_str!(
@@ -107,6 +158,18 @@ fn the_cluster_s_refusals_are_read_from_their_details() {
             needs: 6,
             agreed: 5,
             waits_for: vec![String::from("ctl-1")],
+        })
+    );
+    assert_eq!(
+        refusal(&status(
+            "virtax.control.license.NotTaken",
+            NotTaken {
+                why: WireRejection::UnboundEvaluation.into()
+            }
+            .encode_to_vec()
+        )),
+        Some(Failure::NotTaken {
+            why: Rejection::UnboundEvaluation
         })
     );
     assert_eq!(refusal(&tonic::Status::unavailable("no leader")), None);

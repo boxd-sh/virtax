@@ -7,7 +7,7 @@ export type LicenseText = string;
 export type LicenseId = string;
 export type Feature = "usage-reports-opt-out";
 export type Terms = "noncommercial" | "small-company" | "evaluation" | "commercial";
-export type Rejection = "not-a-license" | "newer-format" | "unknown-key" | "bad-signature" | "other-cluster" | "bad-dates";
+export type Rejection = "not-a-license" | "newer-format" | "unknown-key" | "bad-signature" | "other-cluster" | "unbound-evaluation" | "bad-dates";
 
 export const termsSaid: Record<Terms, string> = {
   noncommercial: "Noncommercial use",
@@ -18,12 +18,17 @@ export const termsSaid: Record<Terms, string> = {
 
 export const requestAt = "https://virtax.dev/register";
 
+export function requestFor(cluster: ClusterId | undefined): string {
+  return cluster === undefined ? requestAt : `${requestAt}?cluster=${encodeURIComponent(cluster)}`;
+}
+
 export const rejections: Record<Rejection, string> = {
   "not-a-license": "The text is not a virtax license.",
   "newer-format": "The license was made for a newer virtax. Upgrade the cluster, then install it.",
   "unknown-key": "The license is signed by a key this build of virtax does not know.",
   "bad-signature": "The license's signature does not hold. The text may be cut short or changed.",
   "other-cluster": "The license is for another cluster.",
+  "unbound-evaluation": "An evaluation license names the cluster it is for, and this one names none.",
   "bad-dates": "The license's dates do not read.",
 };
 
