@@ -1607,7 +1607,7 @@ on() {
     if [ -n "$dry_run" ]; then
         printf '  on %-9s %s\n' "$host:" "$call"
     else
-        ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight worker_down module_holds module_way module_differs module_loaded_from package_needs package_module_ready package_module_built worker_module_build worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight); $call"
+        ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight marks_cleared worker_down module_holds module_way module_differs module_loaded_from package_needs package_module_ready package_module_built worker_module_build worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight); $call"
     fi
 }
 
@@ -1799,7 +1799,8 @@ package_module_ready() {
     *.xz) xz -dc "$built" >"$bin/staged/virtax_host.ko.part" ;;
     *) cp "$built" "$bin/staged/virtax_host.ko.part" ;;
     esac || { rm -f "$bin/staged/virtax_host.ko.part"; echo "$built could not be copied into bin/" >&2; return 1; }
-    chmod 0644 "$bin/staged/virtax_host.ko.part" && mv -f "$bin/staged/virtax_host.ko.part" "$bin/staged/virtax_host.ko"
+    chmod 0644 "$bin/staged/virtax_host.ko.part" && mv -f "$bin/staged/virtax_host.ko.part" "$bin/staged/virtax_host.ko" ||
+        { rm -f "$bin/staged/virtax_host.ko.part"; echo "the module could not be put in $bin/staged/ (above)" >&2; return 1; }
     echo "the package's module for $running: $built (source $source), into bin/ as the module to load"
 }
 
@@ -2008,6 +2009,8 @@ print(struct.unpack("<5Q", buf)[4])' 2>/dev/null || echo 0)
         fi
     fi
     local keep unit argv every=1
+    # Every build's mark of an earlier drained down goes: this down writes its own, once the worker is stopped.
+    marks_cleared "$host" "$sha" all
     keep=/var/tmp/virtax-$sha/before-$host-$(date -u +%Y%m%dT%H%M%SZ)
     mkdir -p "$keep"
     for unit in storage worker; do
@@ -2021,11 +2024,6 @@ print(struct.unpack("<5Q", buf)[4])' 2>/dev/null || echo 0)
         fi
         cp "/run/systemd/transient/virtax-$unit-$host.service" "$keep/unit-$unit.service" 2>/dev/null || :
     done
-    # Taken down drained by this tool, for SHA: the mark rollout return reads to tell this down from any other (a
-    # worker someone drained for another reason is never put back into service by it), with the host's boot then.
-    if [ -n "$drained" ]; then
-        printf 'sha=%s\nat=%s\nboot=%s\n' "$sha" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(cat "${VIRTAX_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}" 2>/dev/null)" >"$keep/down-drained"
-    fi
     if [ -n "$every" ]; then
         ln -sfn "$keep" "/var/tmp/virtax-$sha/before-$host"
     else
@@ -2041,6 +2039,12 @@ print(struct.unpack("<5Q", buf)[4])' 2>/dev/null || echo 0)
         sleep 0.2
     done
     [ -z "$left" ] || { echo "virtax-vmm left on $host: $left" >&2; exit 1; }
+    # Taken down drained by this tool, for SHA: the mark rollout return reads to tell this down from any other (a
+    # worker someone drained for another reason is never put back into service by it), with the host's boot then.
+    # Written once the worker is stopped, so that nothing it wrote is newer than the mark.
+    if [ -n "$drained" ]; then
+        printf 'sha=%s\nat=%s\nboot=%s\n' "$sha" "$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)" "$(cat "${VIRTAX_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}" 2>/dev/null)" >"$keep/down-drained"
+    fi
     echo "$host is down: both units stopped, no vmm left; the units are kept in $keep"
 }
 
@@ -2138,6 +2142,9 @@ worker_swap() {
             if ! package_module_built "$new" "$bin"; then
                 package_module_ready "$new" "$bin" || put_back "SWAP FAILED on $host: the module was not built here from ${sha:0:12}'s package (above), so the module before stays loaded"
             fi
+            # Once more right before it is loaded: the staged module says the package's source and this kernel.
+            package_module_built "$new" "$bin" ||
+                put_back "REFUSED on $host: the module in bin/staged/ says source $(modinfo -F virtax_source "$bin/staged/virtax_host.ko" 2>/dev/null || echo none) for kernel $(modinfo -F vermagic "$bin/staged/virtax_host.ko" 2>/dev/null | cut -d' ' -f1), not ${sha:0:12}'s package for $(uname -r): nothing is loaded, and the module before stays"
             ;;
         *) put_back "REFUSED on $host: ${sha:0:12} has no module for kernel $(uname -r) and no package of the module's source" ;;
         esac
@@ -2235,10 +2242,24 @@ unit_started() {
 # within 60 s: a worker that cannot load its packet programs, or fails to
 # start for any other reason, exits with an error line and is restarted by
 # systemd again and again, and that is what this reports.
+# On a worker: the marks of drained downs (down-drained) of HOST that any build's keep holds, but SHA's, taken away
+# (with SHA's too when ALL is given): a down or an up onto one build leaves no older build's mark behind, which a
+# later rollout return of that build could go by.
+marks_cleared() {
+    local host=$1 sha=$2 all=${3:-} mark
+    for mark in /var/tmp/virtax-*/before-"$host"*/down-drained; do
+        [ -e "$mark" ] || continue
+        [ -n "$all" ] || case "$mark" in /var/tmp/virtax-"$sha"/*) continue ;; esac
+        rm -f "$mark" && echo "the mark of an earlier drained down is taken away: $mark"
+    done
+}
+
 worker_up() {
     local host=$1 node_dir=$2 sha=$3 which=${4:-new}
     set -euo pipefail
     local keep=/var/tmp/virtax-$sha/before-$host run=$node_dir/run/$host
+    # Other builds' marks go now; this build's own once the worker is up (a failed start keeps it, for a return again).
+    marks_cleared "$host" "$sha"
     local storage worker library
     storage=$(cat "$keep/argv-storage") || return 1
     worker=$(cat "$keep/argv-worker") || return 1
@@ -2305,7 +2326,7 @@ worker_up() {
     if [ "$which" = new ]; then
         local unit now
         for unit in storage worker; do
-            now=$(sha256sum "/proc/$(systemctl show -p MainPID --value "virtax-$unit-$host")/exe" | cut -d' ' -f1)
+            now=$(sha256sum "${VIRTAX_PROC:-/proc}/$(systemctl show -p MainPID --value "virtax-$unit-$host")/exe" | cut -d' ' -f1)
             [ "$now" = "$(sha256sum "/var/tmp/virtax-$sha/virtax-worker" | cut -d' ' -f1)" ] || { echo "virtax-$unit-$host does not run ${sha:0:12}'s program" >&2; return 1; }
         done
         diff <(tr ' ' '\n' <<<"$(cat "$keep/argv-worker")") <(tr ' ' '\n' <<<"$worker") | sed 's/^/  argv: /' || :
@@ -3148,7 +3169,7 @@ roll() {
             ssh "$control_host" "sudo bash -s" <<<"$(declare -f pids_named); for name in virtax-control virtax-console virtax-ingress; do pid=\$(pids_named \$name | tail -n 1); printf '  ctl-0: %s %s -> %s, same command line, directory, user and environment\n' \$name \"\$(sha256sum /proc/\$pid/exe | cut -c1-12)\" \"\$(sha256sum /var/tmp/virtax-$sha/\$name | cut -c1-12)\"; done"
         fi
         printf '\n----- the host functions each call below runs, as root over ssh -----\n'
-        declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight worker_down module_holds module_way module_differs module_loaded_from package_needs package_module_ready package_module_built worker_module_build worker_swap worker_up worker_restore worker_now program_roll program_down program_up program_restore ingress_preflight
+        declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight marks_cleared worker_down module_holds module_way module_differs module_loaded_from package_needs package_module_ready package_module_built worker_module_build worker_swap worker_up worker_restore worker_now program_roll program_down program_up program_restore ingress_preflight
         printf '\n----- and on ctl-0, as its user, each first-check step -----\n'
         declare -f fc_remote
         printf '\n----- the calls, in order -----\n'
@@ -3977,8 +3998,8 @@ REPLAY
 # restarted, which removes them), and worker_down took it down drained for SHA (its command lines and the mark
 # down-drained in /var/tmp/virtax-SHA/before-HOST). Says how it tells, or refuses in words.
 worker_returnable() {
-    local host=$1 sha=$2
-    local before=/var/tmp/virtax-$sha/before-$host unit state was now at
+    local host=$1 sha=$2 node_dir=$3
+    local before=/var/tmp/virtax-$sha/before-$host unit state was now at log
     for unit in storage worker; do
         state=$(systemctl show -p LoadState --value "virtax-$unit-$host" 2>/dev/null) || state=""
         if [ "$state" = loaded ]; then
@@ -3997,11 +4018,18 @@ worker_returnable() {
     was=$(sed -n 's/^boot=//p' "$before/down-drained")
     at=$(sed -n 's/^at=//p' "$before/down-drained")
     now=$(cat "${VIRTAX_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}" 2>/dev/null) || now=""
-    if [ -n "$was" ] && [ "$was" != "$now" ]; then
-        echo "$host was taken down drained for ${sha:0:12} at $at and its host restarted since (boot ${was:0:8} then, ${now:0:8} now); both units are not loaded"
-    else
-        echo "$host was taken down drained for ${sha:0:12} at $at; both units are not loaded (its host has not restarted since)"
+    # Units not loaded prove no restart (a stopped transient unit is unloaded too): the host's boot must be another.
+    if [ -z "$was" ] || [ -z "$now" ] || [ "$was" = "$now" ]; then
+        echo "REFUSED on $host: it was taken down drained for ${sha:0:12} at $at, and its host has not restarted since (boot ${was:-unknown then}, ${now:-unknown now}): rollout return is for a host that restarted; nothing is changed" >&2
+        return 1
     fi
+    # Nothing ran it since: its own log has nothing newer than the mark.
+    log=$node_dir/run/$host/worker/worker.log
+    if [ -f "$log" ] && [ "$log" -nt "$before/down-drained" ]; then
+        echo "REFUSED on $host: its worker wrote its log ($log) at $(date -u -r "$log" +%Y-%m-%dT%H:%M:%SZ), after it was taken down drained for ${sha:0:12} at $at, so it ran since, brought up another way; its last line: $(tail -n 1 "$log" | sed 's/\x1b\[[0-9;]*m//g' | cut -c1-200); nothing is changed" >&2
+        return 1
+    fi
+    echo "$host was taken down drained for ${sha:0:12} at $at, its host restarted since (boot ${was:0:8} then, ${now:0:8} now), and its worker wrote nothing since; both units are not loaded"
 }
 
 # A worker whose host restarted (into another kernel: the workers move one at a time), drained and taken down before
@@ -4020,7 +4048,7 @@ return_worker() {
     ssh "$worker" "cd /var/tmp/virtax-$sha 2>/dev/null && sha256sum --check --quiet SHA256SUMS" || fail "$sha is not staged on $worker: rollout stage $sha"
     # Nothing is changed before both are known: the worker is down since this tool took it down drained for SHA, and
     # control records it drained. The undrain at the end rests on these two alone.
-    ssh "$worker" "sudo bash -s" <<<"$(declare -f worker_returnable); worker_returnable $worker $sha" | sed 's/^/  /' ||
+    ssh "$worker" "sudo bash -s" <<<"$(declare -f worker_returnable); worker_returnable $worker $sha $node_dir" | sed 's/^/  /' ||
         fail "$worker is not returned (above): nothing of it is changed"
     find_control_vx "$sha"
     local membership
