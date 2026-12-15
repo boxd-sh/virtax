@@ -516,6 +516,7 @@ fn gradually_short(paced: bool, cleaned: bool) {
     let mut first: Vec<Option<(u64, u64, u64)>> = vec![None; names.len()];
     let mut largest_first = 0;
     let mut short_spells = 0u64;
+    let mut seen_short = false;
     let mut unlent = vec![false; names.len()];
     let mut beyond_give_back = vec![false; names.len()];
     let (mut cleaner_begun, mut cleaner_emptied, mut cleaner_ahead) = (0u64, 0u64, 0u64);
@@ -525,6 +526,11 @@ fn gradually_short(paced: bool, cleaned: bool) {
     loop {
         let all: Vec<_> = names.iter().map(|name| stats(&source, name)).collect();
         for (at, now) in all.iter().enumerate() {
+            // The engine sees the pool short by a look (pool_short) or by a
+            // grant refused at the reserve (short); a spell is counted when
+            // any layer sees a new one.
+            seen_short |= now.pool_short || now.short;
+            short_spells = short_spells.max(now.short_spells);
             if !now.pool_short {
                 first[at] = None;
                 continue;
@@ -545,7 +551,6 @@ fn gradually_short(paced: bool, cleaned: bool) {
             let (cleaner, since) = match first[at] {
                 Some((spell, cleaner, since)) if spell == now.short_spells => (cleaner, since),
                 _ => {
-                    short_spells += u64::from(at == 0);
                     largest_first = largest_first.max(now.unplaced);
                     beyond_give_back[at] |= now.unplaced > now.unreached;
                     first[at] = Some((now.short_spells, now.cleaner_begun_while_short, emptied));
@@ -614,7 +619,7 @@ fn gradually_short(paced: bool, cleaned: bool) {
     }
     assert!(free(&place) >= KEPT, "the reserve is whole again");
     assert!(
-        short_spells > 0,
+        seen_short,
         "the engine saw the pool short while the layers wrote"
     );
     let count = |seen: &[bool]| seen.iter().filter(|seen| **seen).count();
