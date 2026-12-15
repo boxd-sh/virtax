@@ -981,6 +981,10 @@ fn idle_layers_neither_make_the_pool_short_nor_take_its_room() {
         );
         source.warm(&VolumeName::from(name.as_str())).expect("warm");
     }
+    settle(&source);
+    let warmed: Vec<u64> = (0..IDLE)
+        .map(|at| stats(&source, &format!("i{at}-0")).end)
+        .collect();
     place
         .record
         .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
@@ -1001,8 +1005,38 @@ fn idle_layers_neither_make_the_pool_short_nor_take_its_room() {
     }
     disk.flush().expect("a flush");
     settle(&source);
-    let (_, _, band, _) = source.last_room().expect("the room was looked at");
-    assert!(band <= 3, "the band counts the writer alone: {band}");
+    // The band of a look taken once the writer has settled: a look before
+    // it may still count the writer's tail.
+    let settled = Instant::now();
+    let band = loop {
+        if let Some((_, _, band, ago)) = source.last_room()
+            && ago < settled.elapsed()
+        {
+            break band;
+        }
+        assert!(
+            settled.elapsed() < Duration::from_secs(10),
+            "no look at the room after the writer settled: {:?}",
+            stats(&source, "v-0")
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+    if band > 3 {
+        // Every idle layer that may have counted as writing: written to
+        // since it warmed, a tail with no place, or a write waiting.
+        let counted: Vec<_> = (0..IDLE)
+            .map(|at| (format!("i{at}-0"), warmed[at]))
+            .map(|(name, warmed)| (stats(&source, &name), name, warmed))
+            .filter(|(idle, _, warmed)| {
+                idle.end != *warmed || idle.unplaced > 0 || idle.room_wanted > 0
+            })
+            .map(|(idle, name, _)| (name, idle))
+            .collect();
+        panic!(
+            "the band counts the writer alone: {band}; the writer: {:?}; idle layers that counted: {counted:?}",
+            stats(&source, "v-0")
+        );
+    }
     for at in 0..IDLE {
         let idle = stats(&source, &format!("i{at}-0"));
         assert_eq!(
