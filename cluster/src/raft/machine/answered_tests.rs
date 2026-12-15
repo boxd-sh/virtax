@@ -52,7 +52,10 @@ async fn a_change_is_published_and_told_before_the_state_is_kept() {
     let applied = machine
         .apply(tokio_stream::iter([Ok((joined(1), None))]))
         .await;
-    assert!(applied.is_err(), "keeping fails without its table");
+    assert!(
+        applied.is_ok(),
+        "keeping fails without its table, and the node goes on applying"
+    );
     assert_eq!(machine.shared().current().at, Position(1));
     assert_eq!(told.try_recv().expect("the change is told").at, Position(1));
     assert_eq!(
