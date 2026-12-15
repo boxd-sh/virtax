@@ -2,8 +2,13 @@
 ![Virtax](.github/assets/virtax-logo-dark.png#gh-dark-mode-only)
 
 <p align="center">
-  Virtax is a source-available, fully integrated, and performance focused virtualization platform.<br>
+  Virtax is a source-available, fully integrated, and performance focused virtualization platform, built to be built on.<br>
   Fast microVMs, orchestration across nodes, storage and network management, all under a unified, easy to use API.
+</p>
+
+<p align="center">
+  <b>Free for individuals, homelabs, non-profits and companies under 25 people and $10M revenue.</b><br>
+  Build your product on it. Once it makes you significant money, you buy a license.
 </p>
 
 <p align="center">
@@ -32,7 +37,7 @@ Virtax is a virtualization platform, purpose-built for running thousands of mach
 
 The main components of Virtax are a virtual machine monitor (VMM), written in Rust on the Linux Kernel Virtual Machine (KVM), and the platform around it: a control plane that places machines across your servers, storage for disks and memory on shared block storage, a network, and ingress. Virtax has a [zero-compromise](#zero-compromise) design. It does not trade performance for live migration, for placement on any server, or for storage that is detached from compute. Memory and disks are copy-on-write by default (memory through a kernel module of our own), and a machine's state lives in the shared storage, so no machine is tied to the server it runs on. This is what makes a clone of a running machine usable in a fraction of a second, lets a machine hibernate and wake on another server, and lets it move while it runs. Virtax is made to be built on. Everything is one API and four things you make with it: machines, disks, networks and points (snapshots of a running machine). The product, the tenant model and the billing on top are yours.
 
-Virtax was developed by Boxd to run its own sandboxing infrastructure. Its source is public; see [License](#license).
+Virtax is built by [Boxd](https://boxd.sh), from the technology that runs its sandboxes. Its source is public; see [License](#license).
 
 ## Zero compromise
 
@@ -260,20 +265,23 @@ The documentation at [docs.virtax.dev](https://docs.virtax.dev) explains each pa
 
 ## License
 
-Virtax uses three licenses.
+**Build on Virtax.** Use it for anything: at home, for research, at a non-profit, or as the base of your own product. It is free until you make significant money with it, meaning your company has 25 or more people or $10M or more in revenue. Then you buy a commercial license, and that pays for the work on Virtax.
 
-- **SDKs, CLI and APIs:** [Apache-2.0](LICENSES/Apache-2.0.txt), open source.
-- **Virtax core:** source-available under the [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0), with the [Virtax Small Company Exception](LICENSES/LicenseRef-Virtax-Small-Company-Exception.md).
-- **Kernel modules and eBPF programs:** [GPL-2.0-only](LICENSES/GPL-2.0-only.txt).
+**Your code is yours.** What you build against the SDKs, CLI and API is yours, under any license you choose. The SDKs, CLI and API themselves are open source (Apache-2.0).
 
-### Who can use the core for free
+### Can I...
 
-- Anyone, for personal, hobby or research use with no commercial application in view
-- Charities, schools and universities, public research institutions, public health and safety organizations, and government institutions
-- Companies with fewer than 25 employees and contractors and less than $10M revenue in the prior tax year, counting parent and subsidiary companies together
-- Any company evaluating Virtax, for up to 30 days and not in production
+| | |
+|---|---|
+| run it at home, in a homelab or for research? | Yes |
+| run it at a non-profit, school or government institution? | Yes |
+| run it in production at a company under 25 people and $10M revenue? | Yes |
+| build and sell my own product on top of it? | Yes. Your code is yours. |
+| try it out at a larger company? | Yes, for 30 days, not in production |
+| run it at a larger company, also for internal use? | With a [commercial license](https://virtax.dev/register) |
+| fork it and change it? | Yes. The fork keeps this license. |
 
-Everyone else needs a commercial license. You can get one [here](https://virtax.dev/register).
+People and revenue count for your whole group of companies together, and people include employees and contractors.
 
 ### Our commitments
 
@@ -283,4 +291,11 @@ Everyone else needs a commercial license. You can get one [here](https://virtax.
 - If your company grows past 25 people or $10M revenue, you have 6 months to get a commercial license.
 - If Boxd publishes no new release, or sells no commercial license, for 9 months in a row, the core of the last release also becomes Apache-2.0. The kernel modules and eBPF programs stay GPL-2.0-only.
 
+### The licenses in detail
+
+- **SDKs, CLI and APIs:** [Apache-2.0](LICENSES/Apache-2.0.txt), open source.
+- **Virtax core:** source-available under the [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0), with the [Virtax Small Company Exception](LICENSES/LicenseRef-Virtax-Small-Company-Exception.md).
+- **Kernel modules and eBPF programs:** [GPL-2.0-only](LICENSES/GPL-2.0-only.txt).
+
 This is a summary. The license texts in [LICENSES](LICENSES/) are what apply, and [LICENSE](LICENSE) says which part of the repository is under which.
+
