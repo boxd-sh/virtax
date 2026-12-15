@@ -2849,6 +2849,10 @@ fn tokio_free_until<T>(within: Duration, mut step: impl FnMut() -> Option<T>) ->
 #[test]
 fn a_short_pool_gives_the_log_kept_for_a_follower_back_before_writes_wait() {
     let place = Place::new(128 * MIB, 4 * MIB, 2 * MIB);
+    // The worker keeps segments for what is new, as a worker does: filled
+    // down to them, the pool stays within the band over them however the
+    // layer's own give-backs come and go, so the kept log must go first.
+    place.record.state.lock().expect("record").kept = 4;
     let volume = VolumeName::from("v");
     let live = LayerName::from("v-0");
     place
