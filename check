@@ -2,7 +2,39 @@
 set -eu
 cd "$(dirname "$0")"
 
+# The check runs as a step of itself, its output copied to a log, so that its
+# last line says whether it ran to its end and what it ran: a package's tests
+# passing is not the whole check passing.
+if [ -z "${VIRTAX_CHECK_STEPS:-}" ]; then
+    log=$(mktemp)
+    status=$(mktemp)
+    trap 'rm -f "$log" "$status"' EXIT
+    if [ -t 1 ]; then export CARGO_TERM_COLOR=always; fi
+    { VIRTAX_CHECK_STEPS=1 ./check 2>&1 && echo 0 >"$status" || echo $? >"$status"; } | tee "$log"
+    code=$(cat "$status")
+    if [ "$code" != 0 ]; then
+        echo "check: FAILED (exit ${code:-unknown}): it stopped before its end, so it is not the whole check" >&2
+        exit "${code:-1}"
+    fi
+    suites=$(grep -c '^test result: ok\.' "$log" || true)
+    tests=$(sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' "$log" | awk '{ n += $1 } END { print n + 0 }')
+    echo "check: PASSED: the whole ./check ran to its end: every step, $suites Rust test suites ($tests tests) among them"
+    exit 0
+fi
+
 export CARGO_BUILD_WARNINGS=deny
+
+# The check builds for itself alone, never for a release or a rollout (which
+# build in release). It must fit a machine of 100 GB: with incremental
+# compilation and full debug information its build directory grows past 70 GB.
+# Line tables only still tell where a test failed, in its backtrace as in its
+# panic; CHOSEN
+export CARGO_INCREMENTAL=0
+export CARGO_PROFILE_DEV_DEBUG=line-tables-only
+
+# Every target's crates, which a test resolves offline for all targets
+# (cargo tree --target all) and a build for this one would not fetch.
+cargo fetch --locked
 
 guest/init/try/source --crates
 

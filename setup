@@ -146,6 +146,9 @@ fi
 
 [ "$go_modules" = no ] || go_modules
 
+say "the crates of every target"
+cargo fetch --locked
+
 profile_line='export PATH="$HOME/.cargo/bin:$PATH"'
 if ! grep -qxF "$profile_line" "$HOME/.profile" 2>/dev/null; then
     echo "$profile_line" >>"$HOME/.profile"
