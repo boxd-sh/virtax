@@ -8,7 +8,7 @@ fn the_sdk_builds_nothing_of_a_nodes_machinery() {
         .args([
             "tree",
             "--package",
-            "virtax-sdk",
+            "virtax",
             "--edges",
             "normal,build",
             "--prefix",

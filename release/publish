@@ -181,12 +181,12 @@ fi
 if [ -n "$rust_sdk_version" ]; then
     cat <<RUST_SDK
 
-Rust SDK (virtax-sdk@$rust_sdk_version):
+Rust SDK (virtax@$rust_sdk_version):
   # .cargo/config.toml
   [registries.virtax]
   index = "sparse+$public_base/cargo/"
 
   # Cargo.toml
-  virtax-sdk = { version = "$rust_sdk_version", registry = "virtax" }
+  virtax = { version = "$rust_sdk_version", registry = "virtax" }
 RUST_SDK
 fi

@@ -29,7 +29,7 @@ virtax-cluster.workspace = true
 virtax-control-api.workspace = true
 virtax-machine.workspace = true
 virtax-program.workspace = true
-virtax-sdk = { workspace = true, features = ["tool", "serde"] }
+virtax = { workspace = true, features = ["tool", "serde"] }
 
 [dev-dependencies]
 virtax-cluster = { workspace = true, features = ["from-rest"] }

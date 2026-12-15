@@ -5074,6 +5074,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "prost",
+ "prost-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "virtax-client",
+ "virtax-cluster-proto",
+ "virtax-control-api",
+ "virtax-machine",
+]
+
+[[package]]
 name = "virtax-cli"
 version = "0.0.0"
 dependencies = [
@@ -5090,12 +5108,12 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
+ "virtax",
  "virtax-client",
  "virtax-cluster",
  "virtax-control-api",
  "virtax-machine",
  "virtax-program",
- "virtax-sdk",
 ]
 
 [[package]]
@@ -5547,24 +5565,6 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "virtax-guest-program",
-]
-
-[[package]]
-name = "virtax-sdk"
-version = "0.0.0"
-dependencies = [
- "base64 0.22.1",
- "prost",
- "prost-types",
- "serde",
- "serde_json",
- "tokio",
- "tokio-stream",
- "tonic",
- "virtax-client",
- "virtax-cluster-proto",
- "virtax-control-api",
- "virtax-machine",
 ]
 
 [[package]]

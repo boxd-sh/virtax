@@ -28,7 +28,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .create_oci(&boot.id, Size::default())
         .most(Most::new().cpus(4).memory(Bytes::gib(4)))
         .name("example")
-        .label("made-by", "virtax-sdk-example")
+        .label("made-by", "virtax-example")
         .env("NGINX_ENTRYPOINT_QUIET_LOGS", "1")
         .when_it_ends(WhenItEnds::RestartOnFailure)
         .block(Block::new("data", &data.id).mount_at("/data"))

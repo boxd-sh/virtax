@@ -1,7 +1,9 @@
 [package]
 name = "virtax-control-api"
 license = "Apache-2.0"
+description = "The control API of virtax: its services and messages, generated from its protocol files"
 version.workspace = true
+repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

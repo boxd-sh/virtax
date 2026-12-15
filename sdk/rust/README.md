@@ -13,11 +13,11 @@ Add the release bucket's static Cargo sparse registry to `.cargo/config.toml`:
 index = "sparse+https://storage.googleapis.com/virtax-releases/cargo/"
 ```
 
-Then add `virtax-sdk` to `Cargo.toml` (the library crate is named `virtax`):
+Then add `virtax` to `Cargo.toml`:
 
 ```toml
 [dependencies]
-virtax-sdk = { version = "0.1", registry = "virtax" }
+virtax = { version = "0.1", registry = "virtax" }
 ```
 
 ## A five-minute tour
@@ -144,5 +144,5 @@ The crate's `examples/` has programs that run against a cluster with only `VIRTA
 public port and a host) and `ids`. From a checkout of the virtax repository:
 
 ```sh
-VIRTAX_API=https://api.example.com VIRTAX_API_KEY=… cargo run -p virtax-sdk --example fresh_machine
+VIRTAX_API=https://api.example.com VIRTAX_API_KEY=… cargo run -p virtax --example fresh_machine
 ```

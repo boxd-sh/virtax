@@ -26,7 +26,7 @@ sha256_file() {
 
 mkdir -p "$out"
 
-printf 'release: packaging virtax-sdk (Rust) for %s\n' "$version"
+printf 'release: packaging virtax, the Rust SDK, for %s\n' "$version"
 
 python3 - "$repo" "$out" "$version" <<'PY'
 import gzip
@@ -43,7 +43,7 @@ repo, out_dir, raw_version = sys.argv[1:4]
 
 CRATES_IO_INDEX = "https://github.com/rust-lang/crates.io-index"
 
-# Ordered in dependency order: leaves first, virtax-sdk last.
+# Ordered in dependency order: leaves first, the SDK (virtax) last; crates.io takes them in this order.
 CRATES = [
     {
         "name": "virtax-machine",
@@ -66,7 +66,7 @@ CRATES = [
         "extra_protos": ["control/api/proto", "machine/proto", "cluster/proto"],
     },
     {
-        "name": "virtax-sdk",
+        "name": "virtax",
         "dir": "sdk/rust",
         "extra_protos": [],
     },
@@ -266,6 +266,14 @@ def render_manifest(member: dict, ws_pkg: dict, ws_deps: dict, crate_version: st
     if description is not None:
         lines.append(f"description = {toml_value(description)}")
 
+    license = resolve_pkg_field("license")
+    if license is not None:
+        lines.append(f"license = {toml_value(license)}")
+
+    repository = resolve_pkg_field("repository")
+    if repository is not None:
+        lines.append(f"repository = {toml_value(repository)}")
+
     if has_readme:
         lines.append('readme = "README.md"')
 
@@ -393,6 +401,16 @@ for spec in CRATES:
     if os.path.isfile(build_rs):
         with open(build_rs, "rb") as f:
             files["build.rs"] = f.read()
+
+    # The crate's license text: its own, or that of the directory it sits in (sdk/LICENSE for the SDK); never the
+    # repository's, which says which of three licenses each part is under.
+    license_path = os.path.join(crate_dir, "LICENSE")
+    parent = os.path.dirname(crate_dir.rstrip(os.sep))
+    if not os.path.isfile(license_path) and os.path.abspath(parent) != os.path.abspath(repo):
+        license_path = os.path.join(parent, "LICENSE")
+    if os.path.isfile(license_path):
+        with open(license_path, "rb") as f:
+            files["LICENSE"] = f.read()
 
     readme_path = os.path.join(crate_dir, "README.md")
     has_readme = os.path.isfile(readme_path)

@@ -304,7 +304,7 @@ install -m 0755 "$bin_dir/virtax-install" "$out/virtax-install-linux-x86_64"
 say "packaging @virtax/sdk"
 "$here/build-sdk" "$version"
 
-say "packaging virtax-sdk (Rust)"
+say "packaging virtax, the Rust SDK"
 "$here/build-rust-sdk" "$version"
 
 say "writing manifest.json and SHA256SUMS"

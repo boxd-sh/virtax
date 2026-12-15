@@ -21,7 +21,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--input-dir",
-        help="Optional directory containing existing sparse index files (e.g. vi/rt/virtax-sdk)",
+        help="Optional directory containing existing sparse index files (e.g. vi/rt/virtax-client)",
     )
     parser.add_argument(
         "--output-dir",

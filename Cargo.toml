@@ -37,6 +37,7 @@ exclude = ["ingress/ebpf", "worker/ebpf"]
 
 [workspace.package]
 version = "0.0.0"
+repository = "https://github.com/boxd-sh/virtax"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -56,7 +57,7 @@ virtax-network-maps = { path = "worker/network/maps" }
 virtax-machine = { path = "machine" }
 virtax-pool = { path = "worker/storage/pool" }
 virtax-program = { path = "program" }
-virtax-sdk = { path = "sdk/rust" }
+virtax = { path = "sdk/rust" }
 virtax-storage = { path = "worker/storage" }
 virtax-vmm = { path = "worker/vmm" }
 

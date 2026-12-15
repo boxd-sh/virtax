@@ -1269,6 +1269,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
+name = "virtax"
+version = "0.0.0"
+dependencies = [
+ "prost",
+ "prost-types",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "virtax-client",
+ "virtax-cluster-proto",
+ "virtax-control-api",
+ "virtax-machine",
+]
+
+[[package]]
 name = "virtax-client"
 version = "0.0.0"
 dependencies = [
@@ -1336,22 +1351,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-stream",
- "virtax-sdk",
-]
-
-[[package]]
-name = "virtax-sdk"
-version = "0.0.0"
-dependencies = [
- "prost",
- "prost-types",
- "tokio",
- "tokio-stream",
- "tonic",
- "virtax-client",
- "virtax-cluster-proto",
- "virtax-control-api",
- "virtax-machine",
+ "virtax",
 ]
 
 [[package]]

@@ -19,7 +19,7 @@ path = "main.rs"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
 tokio-stream = "0.1"
-virtax-sdk = { path = "../../../../../sdk/rust", features = ["tool"] }
+virtax = { path = "../../../../../sdk/rust", features = ["tool"] }
 
 [lints.clippy]
 unwrap_used = "warn"

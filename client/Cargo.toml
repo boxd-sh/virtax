@@ -1,7 +1,9 @@
 [package]
 name = "virtax-client"
 license = "Apache-2.0"
+description = "How a program reaches a virtax cluster's control API: the API's name or a control node's address, the leader, and the proof"
 version.workspace = true
+repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
