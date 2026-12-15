@@ -91,6 +91,11 @@ pub struct Layer {
     /// room before grants are refused, so that no tail outruns what the
     /// layer could borrow.
     pub(super) pool_short: std::sync::atomic::AtomicBool,
+    /// How many segments with no place yet the guest's writes may begin
+    /// before the worker's room is looked at again (Engine::look_at_room):
+    /// the band holds between looks, whatever the load. u64::MAX while the
+    /// worker does not say its room.
+    pub(super) may_begin: std::sync::atomic::AtomicU64,
     /// What the push last needed and the layer would have given back when
     /// it was lent nothing: (needed, would give back).
     unlent: Mutex<Option<(u32, u32)>>,
@@ -422,6 +427,7 @@ impl Layer {
             starved: std::sync::atomic::AtomicBool::new(false),
             short: std::sync::atomic::AtomicBool::new(false),
             pool_short: std::sync::atomic::AtomicBool::new(false),
+            may_begin: std::sync::atomic::AtomicU64::new(u64::MAX),
             unlent: Mutex::new(None),
             room_wanted: std::sync::atomic::AtomicU64::new(0),
             room_asked: Mutex::new((Instant::now(), ROOM_ASKED_FIRST)),
@@ -1018,6 +1024,7 @@ impl Layer {
         let mut log = self.wait_for_room(log, &all);
         self.waiting_since
             .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.spend_begun(&log, &all);
         let appended = if log.phase == Phase::Live && !log.released {
             let before = log.end;
             let appended = self.append_locked(&mut log, &all);
@@ -1155,18 +1162,16 @@ impl Layer {
             .count() as u64
     }
 
-    /// While the pool is short, the last segment the guest's `writes`,
-    /// appended at the log's end, would go into with no place in the pool
-    /// held for it, if any: where each batch would go, as
-    /// [`Layer::append_batch`] places it. With room, none: the guest's writes
-    /// never wait for the pool.
-    fn guest_waits_through(&self, log: &Log, writes: &[Write<'_>]) -> Option<u32> {
-        if !self.is_short() {
-            return None;
-        }
+    /// The last segment the guest's `writes`, appended at the log's end,
+    /// would go into with no place in the pool, and how many such segments
+    /// they would begin past the one the log ends in: where each batch would
+    /// go, as [`Layer::append_batch`] places it.
+    fn reach(&self, log: &Log, writes: &[Write<'_>]) -> (Option<u32>, u64) {
         let segment = self.store.segment_size();
+        let current = self.store.ordinal(log.end);
         let mut end = log.end;
         let mut unheld = None;
+        let mut begun = std::collections::BTreeSet::new();
         for batch in self
             .batches(writes)
             .iter()
@@ -1186,13 +1191,56 @@ impl Layer {
             let ordinal = self.store.ordinal(end);
             if self.store.place(ordinal).is_none() {
                 unheld = Some(ordinal);
+                if ordinal > current {
+                    begun.insert(ordinal);
+                }
             }
             end += bytes;
             if end.is_multiple_of(segment) {
                 end += BLOCK_U64;
             }
         }
-        unheld
+        (unheld, begun.len() as u64)
+    }
+
+    /// The last segment the guest's `writes` may not go into yet, if any.
+    /// While the pool is short: any the layer holds no place for. Else,
+    /// when they would begin more segments with no place than the layer may
+    /// begin before the worker's room is looked at again. With room, none:
+    /// the guest's writes never wait for the pool.
+    fn guest_waits_through(&self, log: &Log, writes: &[Write<'_>]) -> Option<u32> {
+        let short = self.is_short();
+        let budget = self.may_begin.load(std::sync::atomic::Ordering::Acquire);
+        if !short && budget == u64::MAX {
+            return None;
+        }
+        let (unheld, begun) = self.reach(log, writes);
+        match short {
+            true => unheld,
+            false => unheld.filter(|_| begun > budget),
+        }
+    }
+
+    /// Counts against the layer's budget the segments with no place that
+    /// `writes`, about to be appended, begin.
+    fn spend_begun(&self, log: &Log, writes: &[Write<'_>]) {
+        if self.may_begin.load(std::sync::atomic::Ordering::Acquire) == u64::MAX {
+            return;
+        }
+        let (_, begun) = self.reach(log, writes);
+        if begun > 0 {
+            let _ = self.may_begin.try_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |left| {
+                    Some(if left == u64::MAX {
+                        left
+                    } else {
+                        left.saturating_sub(begun)
+                    })
+                },
+            );
+        }
     }
 
     /// Waits, while the pool is short, as long as the guest's `writes` would

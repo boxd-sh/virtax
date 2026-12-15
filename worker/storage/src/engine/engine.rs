@@ -293,6 +293,9 @@ impl Engine {
                 layer
                     .pool_short
                     .store(false, std::sync::atomic::Ordering::Release);
+                layer
+                    .may_begin
+                    .store(u64::MAX, std::sync::atomic::Ordering::Release);
             }
             return;
         };
@@ -319,6 +322,18 @@ impl Engine {
                 short,
                 "the worker's room for live layers is within the band over what it keeps, or no longer"
             );
+        }
+        // Until the next look each live layer may begin its share of the
+        // room above the band in new segments: the band holds between looks.
+        let live = layers.iter().filter(|layer| layer.is_live()).count().max(1) as u64;
+        let share = free.saturating_sub(kept + band) / live;
+        for layer in &layers {
+            let before = layer
+                .may_begin
+                .swap(share, std::sync::atomic::Ordering::AcqRel);
+            if before == 0 && share > 0 {
+                layer.wake();
+            }
         }
         for layer in &layers {
             layer
