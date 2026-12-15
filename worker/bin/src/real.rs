@@ -2491,7 +2491,7 @@ impl Cluster for Real {
             &self.stretches,
             &sizes,
         );
-        request.held = self.cluster.repository().held();
+        request.held = self.cluster.repository().said_held();
         let controls = match self.cluster.leader() {
             Some(leader) => vec![leader.clone()],
             None => self.cluster.controls().to_vec(),

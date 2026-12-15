@@ -30,7 +30,7 @@ pub(super) const PLACES: &str = <PoolPlaces as Field>::FIELD;
 const RUN_FORM: u8 = 1;
 
 /// A run's value as it is kept.
-fn value(key: &RunKey, run: &Run) -> Vec<u8> {
+pub(super) fn value(key: &RunKey, run: &Run) -> Vec<u8> {
     let mut value = run.length.to_be_bytes().to_vec();
     value.extend(record(&proto::Segment {
         on: key.0.clone(),

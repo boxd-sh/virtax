@@ -42,6 +42,8 @@ mod bounds;
 mod check;
 mod places;
 
+#[cfg(test)]
+pub(crate) use bounds::each_put_key;
 pub(crate) use bounds::{LONGEST_KEY, Unkeepable, unkeepable_key};
 
 /// The keyspace of the pools' places, for the tests that name the kinds a
@@ -300,6 +302,21 @@ fn io(error: fjall::Error) -> io::Error {
     io::Error::other(error)
 }
 
+/// `error`, of a keep at `at`: a row the store cannot keep is said with the
+/// position the keep was at, and what to do.
+fn said_at(error: io::Error, at: &KeptAt) -> io::Error {
+    let Some(unkeepable) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<Unkeepable>())
+    else {
+        return error;
+    };
+    let position = at.applied.as_ref().map_or(0, |id| id.index);
+    io::Error::other(format!(
+        "{unkeepable}, made by a change at or before log position {position}: delete that thing through the API, and the next keep goes through"
+    ))
+}
+
 struct Opening<'a> {
     database: &'a Database,
     kinds: BTreeMap<&'static str, Keyspace>,
@@ -394,6 +411,8 @@ impl Keeper {
     /// beside is removed by the next fill: until a store is at its place the
     /// node keeps its state elsewhere, so nothing in it was ever said kept.
     pub(crate) fn fill(place: &Path, at: &KeptAt, state: &State) -> io::Result<Self> {
+        let rest = formed(REST_FORM, &state.encode_but(&apart()));
+        bounds::whole(state, &rest).map_err(|unkeepable| said_at(unkeepable.into(), at))?;
         let making = crate::raft::made::making(place)?;
         if !crate::raft::made::finished(place)? && making.try_exists()? {
             std::fs::remove_dir_all(&making)?;
@@ -413,9 +432,7 @@ impl Keeper {
             each_kept(&mut filling)?;
             filling.places(&keeper.kinds[places::PLACES])?;
             let mut last = filling.batch;
-            let rest = state.encode_but(&apart());
-            bounds::row(META, REST, &rest)?;
-            last.insert(&keeper.meta, REST, formed(REST_FORM, &rest));
+            last.insert(&keeper.meta, REST, rest);
             let position = serde_json::to_vec(at).map_err(io::Error::other)?;
             last.insert(&keeper.meta, POSITION, formed(POSITION_FORM, &position));
             last.commit().map_err(io)
@@ -549,6 +566,11 @@ impl Keeper {
         touched: &Touched,
         state: &State,
     ) -> io::Result<Wrote> {
+        self.written(at, touched, state)
+            .map_err(|error| said_at(error, at))
+    }
+
+    fn written(&mut self, at: &KeptAt, touched: &Touched, state: &State) -> io::Result<Wrote> {
         let mut batch = self.database.batch().durability(Some(self.durability));
         let mut writing = Writing {
             kinds: &self.kinds,
@@ -561,9 +583,10 @@ impl Keeper {
         writing.places(&self.kinds[places::PLACES])?;
         let mut wrote = writing.wrote;
         let rest = state.encode_but(&apart());
-        bounds::row(META, REST, &rest)?;
         wrote.rest = rest.len() as u64;
-        batch.insert(&self.meta, REST, formed(REST_FORM, &rest));
+        let rest = formed(REST_FORM, &rest);
+        bounds::row(META, REST, &rest)?;
+        batch.insert(&self.meta, REST, rest);
         let position = serde_json::to_vec(at).map_err(io::Error::other)?;
         batch.insert(&self.meta, POSITION, formed(POSITION_FORM, &position));
         #[cfg(test)]

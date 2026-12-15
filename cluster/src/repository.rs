@@ -210,10 +210,15 @@ impl Repository {
         }
     }
 
-    /// What holds this node up, in plain words: its build cannot apply what
-    /// the cluster agreed, or it cannot keep its state; none while nothing
-    /// does.
+    /// What holds this node up while its build cannot apply what the
+    /// cluster agreed, in plain words; none while nothing does.
     pub fn held(&self) -> Option<String> {
+        self.shared.as_ref().and_then(|shared| shared.held())
+    }
+
+    /// What this node says where a node's held is shown: what holds it up,
+    /// else why it cannot keep its state, which holds nothing up.
+    pub fn said_held(&self) -> Option<String> {
         self.shared
             .as_ref()
             .and_then(|shared| shared.held().or_else(|| shared.unkept()))

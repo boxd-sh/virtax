@@ -9,7 +9,7 @@
 
 use std::io;
 
-use crate::state::keys::{EachKept, Kept, KeptRows, each_kept, key_bytes};
+use crate::state::keys::{EachKept, Kept, KeptRows, each_kept, key_bytes, record};
 use crate::state::{PoolPlaces, Rows, State, Touched};
 
 /// The longest key the store keeps, in bytes.
@@ -71,49 +71,86 @@ pub(crate) fn could_be_kept(key: &[u8]) -> bool {
     !key.is_empty() && key.len() <= LONGEST_KEY
 }
 
-/// The first row the changes that touched `touched` put, `state` after
-/// them, whose key the store cannot keep: what the door of the cluster
-/// refuses, before such a change is proposed.
-pub(crate) fn unkeepable_key(state: &State, touched: &Touched) -> Option<Unkeepable> {
-    struct Looking<'a> {
+/// Calls `f` with the kind and the key of every row the changes that
+/// touched `touched` put, `state` after them, until it fails.
+pub(crate) fn each_put_key<E>(
+    state: &State,
+    touched: &Touched,
+    mut f: impl FnMut(&'static str, &[u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    struct Looking<'a, F> {
         state: &'a State,
         touched: &'a Touched,
+        f: &'a mut F,
     }
-    impl EachKept for Looking<'_> {
-        type Error = Unkeepable;
+    impl<E, F: FnMut(&'static str, &[u8]) -> Result<(), E>> EachKept for Looking<'_, F> {
+        type Error = E;
 
-        fn kind<K: Kept>(&mut self) -> Result<(), Unkeepable> {
+        fn kind<K: Kept>(&mut self) -> Result<(), E> {
             match self.touched.of::<K>() {
                 None => Ok(()),
                 Some(Rows::Changed(written)) => written
                     .iter()
                     .filter(|(_, wrote)| wrote.after.is_some())
-                    .try_for_each(|(key, _)| self::key(K::FIELD, &key_bytes(key))),
+                    .try_for_each(|(key, _)| (self.f)(K::FIELD, &key_bytes(key))),
                 Some(Rows::Whole) => self
                     .state
                     .holding::<K>()
                     .keyed()
-                    .try_for_each(|(key, _)| self::key(K::FIELD, &key_bytes(&key))),
+                    .try_for_each(|(key, _)| (self.f)(K::FIELD, &key_bytes(&key))),
             }
         }
     }
-    let mut looking = Looking { state, touched };
-    if let Err(unkeepable) = each_kept(&mut looking) {
-        return Some(unkeepable);
-    }
+    each_kept(&mut Looking {
+        state,
+        touched,
+        f: &mut f,
+    })?;
     let places = super::places::PLACES;
-    let found = match touched.of::<PoolPlaces>() {
+    match touched.of::<PoolPlaces>() {
         None => Ok(()),
         Some(Rows::Changed(written)) => written
             .values()
             .filter_map(|wrote| wrote.after.as_ref())
-            .try_for_each(|placed| {
-                self::key(places, &key_bytes(&(placed.row.on.clone(), placed.row.at)))
-            }),
+            .try_for_each(|placed| f(places, &key_bytes(&(placed.row.on.clone(), placed.row.at)))),
         Some(Rows::Whole) => state
             .runs()
             .rows()
-            .try_for_each(|(key, _)| self::key(places, &key_bytes(key))),
-    };
-    found.err()
+            .try_for_each(|(key, _)| f(places, &key_bytes(key))),
+    }
+}
+
+/// The first row the changes that touched `touched` put, `state` after
+/// them, whose key the store cannot keep: what the door of the cluster
+/// refuses, before such a change is proposed.
+pub(crate) fn unkeepable_key(state: &State, touched: &Touched) -> Option<Unkeepable> {
+    each_put_key(state, touched, self::key).err()
+}
+
+/// Whether the store can keep every row of `state`, and its rest, `rest`
+/// as it is written: looked at whole before a keep of the state whole
+/// writes anything.
+pub(crate) fn whole(state: &State, rest: &[u8]) -> Result<(), Unkeepable> {
+    struct Looking<'a> {
+        state: &'a State,
+    }
+    impl EachKept for Looking<'_> {
+        type Error = Unkeepable;
+
+        fn kind<K: Kept>(&mut self) -> Result<(), Unkeepable> {
+            self.state
+                .holding::<K>()
+                .keyed()
+                .try_for_each(|(key, kept)| self::row(K::FIELD, &key_bytes(&key), &record(kept)))
+        }
+    }
+    each_kept(&mut Looking { state })?;
+    state.runs().rows().try_for_each(|(key, run)| {
+        self::row(
+            super::places::PLACES,
+            &key_bytes(key),
+            &super::places::value(key, run),
+        )
+    })?;
+    self::row(super::META, super::REST, rest)
 }

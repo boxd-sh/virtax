@@ -158,6 +158,8 @@ pub use images::{
     ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
     UnmadeImage,
 };
+#[cfg(test)]
+pub(crate) use keeper::each_put_key;
 pub(crate) use keeper::{Keeper, KeptAt, LONGEST_KEY, Unkeepable, unkeepable_key};
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::{PlaceWrite, Refused, State};

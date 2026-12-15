@@ -59,6 +59,12 @@ struct Kept {
     durable: Option<KeptAt>,
     /// Why the last keep failed, while no keep after it has ended well.
     failed: Option<String>,
+    /// Up to which entry the last keep that failed would have kept: a wait
+    /// for a later one waits for the keep that holds it.
+    failed_up_to: Option<u64>,
+    /// How many keeps were tried: a wait says the failure of one tried
+    /// after it began, never an older one.
+    tried: u64,
     /// Whether the keeper writes nothing for now: for the tests of a keeper
     /// that falls behind.
     stalled: bool,
@@ -71,6 +77,10 @@ struct Kept {
     /// that cannot keep its state.
     #[cfg(test)]
     failing: bool,
+    /// Whether the next keep panics in the store: for the tests of a store
+    /// that panics.
+    #[cfg(test)]
+    panicking: bool,
 }
 
 struct Shared {
@@ -109,6 +119,7 @@ impl Keeping {
         keeper: Keeper,
         durable: Option<KeptAt>,
         kept_at: Arc<AtomicU64>,
+        machine: Arc<super::Shared>,
     ) -> io::Result<Self> {
         kept_at.store(purge_bound(durable.as_ref()), Ordering::Release);
         let shared = Arc::new(Shared {
@@ -122,7 +133,7 @@ impl Keeping {
         let keeping = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name(String::from("state-keeper"))
-            .spawn(move || keep(keeper, &hands, &keeping, &kept_at))?;
+            .spawn(move || keep(keeper, &hands, &keeping, &kept_at, &machine))?;
         Ok(Self {
             hand: Some(hand),
             unhanded: None,
@@ -183,8 +194,12 @@ impl Keeping {
         };
         let wanted = index(Some(at));
         let mut kept = self.shared.kept();
+        let since = kept.tried;
         while index(kept.durable.as_ref()) < wanted {
-            if let Some(failed) = &kept.failed {
+            if let Some(failed) = &kept.failed
+                && kept.failed_up_to >= wanted
+                && kept.tried > since
+            {
                 return Err(io::Error::other(failed.clone()));
             }
             if let Some(ended) = &kept.ended {
@@ -279,6 +294,13 @@ impl Keeping {
         self.shared.moved.notify_all();
     }
 
+    /// Makes the next keep panic in the store, as a store whose lock is
+    /// poisoned would.
+    #[cfg(test)]
+    pub(super) fn panic_next(&self) {
+        self.shared.kept().panicking = true;
+    }
+
     /// Ends the keeper without writing what it holds or what applying held
     /// back, as a node killed between applying and keeping would.
     #[cfg(test)]
@@ -338,27 +360,34 @@ fn panicked(panic: &(dyn std::any::Any + Send)) -> String {
 /// and to whoever waits for a keep.
 struct Ending<'a> {
     shared: &'a Shared,
-    why: Option<&'static str>,
+    machine: &'a super::Shared,
+    why: Option<String>,
+    /// Whether it ends for trouble: then the node says so.
+    trouble: bool,
 }
 
 impl Drop for Ending<'_> {
     fn drop(&mut self) {
-        let ended = match self.why {
+        let ended = match &self.why {
             Some(why) => format!("the state's keeper ended: {why}"),
             None => String::from(
                 "the state's keeper ended in a panic: what is applied is no longer kept",
             ),
         };
-        match self.why {
-            Some(_) => tracing::info!("{ended}"),
-            None => tracing::error!("{ended}"),
+        let trouble = self.trouble || self.why.is_none();
+        match trouble {
+            true => tracing::error!("{ended}"),
+            false => tracing::info!("{ended}"),
         }
         let mut kept = self.shared.kept();
-        if self.why.is_none() || kept.failed.is_some() {
-            kept.ended = Some(ended);
+        if trouble || kept.failed.is_some() {
+            kept.ended = Some(ended.clone());
         }
         drop(kept);
         self.shared.moved.notify_all();
+        if trouble {
+            self.machine.say_unkept(Some(ended));
+        }
     }
 }
 
@@ -367,8 +396,19 @@ impl Drop for Ending<'_> {
 /// that fails, in words or in a panic of the store, is written again with
 /// what comes after it; once applying has let go, a keep that fails is the
 /// last tried. Its end is logged, whatever ends it.
-fn keep(mut keeper: Keeper, hands: &Receiver<Hand>, shared: &Shared, kept_at: &AtomicU64) {
-    let mut ending = Ending { shared, why: None };
+fn keep(
+    mut keeper: Keeper,
+    hands: &Receiver<Hand>,
+    shared: &Shared,
+    kept_at: &AtomicU64,
+    machine: &super::Shared,
+) {
+    let mut ending = Ending {
+        shared,
+        machine,
+        why: None,
+        trouble: false,
+    };
     let mut writing: Option<Hand> = None;
     let mut said = Instant::now();
     loop {
@@ -377,7 +417,9 @@ fn keep(mut keeper: Keeper, hands: &Receiver<Hand>, shared: &Shared, kept_at: &A
             None => match hands.recv() {
                 Ok(hand) => hand,
                 Err(_) => {
-                    ending.why = Some("applying let go of it, with every keep handed written");
+                    ending.why = Some(String::from(
+                        "applying let go of it, with every keep handed written",
+                    ));
                     return;
                 }
             },
@@ -392,37 +434,51 @@ fn keep(mut keeper: Keeper, hands: &Receiver<Hand>, shared: &Shared, kept_at: &A
                     .unwrap_or_else(PoisonError::into_inner);
             }
             if kept.killed {
-                ending.why = Some("killed, for a test");
+                ending.why = Some(String::from("killed, for a test"));
                 return;
             }
         }
         let_go |= merged(&mut hand, hands);
         match kept_once(&mut keeper, &hand, shared) {
-            Ok(_) => {
+            Once::Panicked(why) => {
+                tracing::error!(at = ?hand.at.applied, "the store panicked in a keep: this keeper ends, and the node keeps its state whole into the store opened anew: {why}");
+                shared.kept().failed = Some(why.clone());
+                ending.why = Some(format!("the store panicked in a keep: {why}"));
+                ending.trouble = true;
+                return;
+            }
+            Once::Kept => {
+                machine.say_unkept(None);
                 if let Err(error) = keeper.check(&hand.at, &hand.state) {
                     tracing::warn!(%error, at = ?hand.at.applied, "a part of the store could not be checked after its keep");
                 }
                 kept_at.store(purge_bound(Some(&hand.at)), Ordering::Release);
                 let mut kept = shared.kept();
                 kept.durable = Some(hand.at);
+                kept.tried += 1;
                 kept.failed = None;
                 drop(kept);
                 shared.moved.notify_all();
             }
-            Err(error) => {
+            Once::Failed(error) => {
                 let why = error.to_string();
+                machine.say_unkept(Some(why.clone()));
                 let again = shared.kept().failed.as_ref() == Some(&why);
                 if !again || said.elapsed() >= SAID_AGAIN {
-                    tracing::error!(%error, at = ?hand.at.applied, "the state could not be kept; it is written again every {AFTER_A_FAILED_KEEP:?} with what comes after it, and applying waits");
+                    tracing::error!(%error, at = ?hand.at.applied, "the state could not be kept; it is written again every {AFTER_A_FAILED_KEEP:?} with what comes after it, while applying goes on");
                     said = Instant::now();
                 }
-                shared.kept().failed = Some(why);
+                let mut kept = shared.kept();
+                kept.failed = Some(why);
+                kept.failed_up_to = hand.at.applied.as_ref().map(|id| id.index);
+                kept.tried += 1;
+                drop(kept);
                 shared.moved.notify_all();
                 if let_go {
                     tracing::error!(at = ?hand.at.applied, "the state's keeper stops with its last keep failed: the node starts again from the keep before and replays the log after it");
-                    ending.why = Some(
+                    ending.why = Some(String::from(
                         "its last keep failed as applying let go of it: the node starts again from the keep before and replays the log after it",
-                    );
+                    ));
                     return;
                 }
                 writing = Some(hand);
@@ -432,12 +488,32 @@ fn keep(mut keeper: Keeper, hands: &Receiver<Hand>, shared: &Shared, kept_at: &A
     }
 }
 
-/// One keep of `hand`: a panic of the store's is a keep that failed, in
-/// its words: the write it was making is dropped unmade.
-fn kept_once(keeper: &mut Keeper, hand: &Hand, shared: &Shared) -> io::Result<()> {
+/// What one keep came to.
+enum Once {
+    Kept,
+    /// The keep failed, in words: what it held is written with the next.
+    Failed(io::Error),
+    /// The store panicked: this keeper ends, since a store that panicked
+    /// may panic again on every write, and the node opens it anew.
+    Panicked(String),
+}
+
+/// One keep of `hand`, a panic of the store's caught.
+fn kept_once(keeper: &mut Keeper, hand: &Hand, shared: &Shared) -> Once {
     #[cfg(test)]
-    if shared.kept().failing {
-        return Err(io::Error::other("the keep fails, for a test"));
+    {
+        let (panicking, failing) = {
+            let mut kept = shared.kept();
+            (std::mem::take(&mut kept.panicking), kept.failing)
+        };
+        if panicking {
+            let caught = std::panic::catch_unwind(|| panic!("the store panics, for a test"));
+            let Err(panic) = caught;
+            return Once::Panicked(panicked(panic.as_ref()));
+        }
+        if failing {
+            return Once::Failed(io::Error::other("the keep fails, for a test"));
+        }
     }
     #[cfg(not(test))]
     let _ = shared;
@@ -445,11 +521,9 @@ fn kept_once(keeper: &mut Keeper, hand: &Hand, shared: &Shared) -> io::Result<()
         keeper.keep(&hand.at, &hand.touched, &hand.state)
     }));
     match kept {
-        Ok(kept) => kept.map(drop),
-        Err(panic) => Err(io::Error::other(format!(
-            "the store refused the keep: {}",
-            panicked(panic.as_ref())
-        ))),
+        Ok(Ok(_)) => Once::Kept,
+        Ok(Err(error)) => Once::Failed(error),
+        Err(panic) => Once::Panicked(panicked(panic.as_ref())),
     }
 }
 
