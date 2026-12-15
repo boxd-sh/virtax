@@ -34,8 +34,9 @@ own LICENSE file. The full text of the core license follows this summary.
    Once a release is out, its license stays, as long as you keep to its
    terms. A license change is announced at least 6 months ahead and only
    applies to later releases. If the licensor publishes no new release, or
-   offers no commercial license, for 9 consecutive months, the last release
-   is also licensed under Apache-2.0.
+   offers no commercial license, for 9 consecutive months, the core of the
+   last release is also licensed under Apache-2.0. The kernel code stays
+   under GPL-2.0-only.
 
    The laws of the Netherlands apply, and the courts of Amsterdam.
 
@@ -177,7 +178,7 @@ The licensor will publicly announce any change to the license of the software, o
 
 ## Discontinuation
 
-If, for 9 consecutive months, the licensor publishes no new release of the software, or offers no license for other uses, the last release of the software the licensor published is also licensed to everyone under the Apache License 2.0 (<https://www.apache.org/licenses/LICENSE-2.0>).
+If, for 9 consecutive months, the licensor publishes no new release of the software, or offers no license for other uses, the last release of the software the licensor published is also licensed to everyone under the Apache License 2.0 (<https://www.apache.org/licenses/LICENSE-2.0>). This applies only to the parts of the software under the PolyForm Noncommercial License 1.0.0. It does not change the license of any part of the software that is under another license, such as the kernel code under GPL-2.0-only.
 
 ## Governing Law
 

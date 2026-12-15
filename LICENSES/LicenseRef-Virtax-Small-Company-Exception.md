@@ -30,7 +30,7 @@ The licensor will publicly announce any change to the license of the software, o
 
 ## Discontinuation
 
-If, for 9 consecutive months, the licensor publishes no new release of the software, or offers no license for other uses, the last release of the software the licensor published is also licensed to everyone under the Apache License 2.0 (<https://www.apache.org/licenses/LICENSE-2.0>).
+If, for 9 consecutive months, the licensor publishes no new release of the software, or offers no license for other uses, the last release of the software the licensor published is also licensed to everyone under the Apache License 2.0 (<https://www.apache.org/licenses/LICENSE-2.0>). This applies only to the parts of the software under the PolyForm Noncommercial License 1.0.0. It does not change the license of any part of the software that is under another license, such as the kernel code under GPL-2.0-only.
 
 ## Governing Law
 

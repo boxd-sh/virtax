@@ -281,6 +281,6 @@ Everyone else needs a commercial license. You can get one [here](https://virtax.
 - Once a release is out, its license stays, as long as you keep to its terms. A license change only applies to later releases.
 - License changes are announced at least 6 months in advance.
 - If your company grows past 25 people or $5M revenue, you have 6 months to get a commercial license.
-- If Boxd publishes no new release, or sells no commercial license, for 9 months in a row, the last release becomes Apache-2.0.
+- If Boxd publishes no new release, or sells no commercial license, for 9 months in a row, the core of the last release also becomes Apache-2.0. The kernel modules and eBPF programs stay GPL-2.0-only.
 
 This is a summary. The license texts in [LICENSES](LICENSES/) are what apply, and [LICENSE](LICENSE) says which part of the repository is under which.
