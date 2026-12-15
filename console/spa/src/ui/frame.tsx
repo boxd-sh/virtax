@@ -244,10 +244,10 @@ export function Frame({
   return (
     <div className="flex h-full min-h-0 flex-col bg-surface text-text">
       {above}
-      <div className="flex min-h-0 flex-1">
+      <div className="relative flex min-h-0 flex-1">
         {!narrow && navigation}
         {narrow && unfolded && (
-          <div className="fixed inset-0 z-sheet">
+          <div className="absolute inset-0 z-sheet">
             <div className="absolute inset-0 bg-overlay/50 animate-in fade-in-0 duration-240" onClick={() => setUnfolded(false)} />
             <div className="relative h-full w-fit shadow-sheet animate-in slide-in-from-left duration-240 ease-settle">{navigation}</div>
           </div>

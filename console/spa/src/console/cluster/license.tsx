@@ -33,9 +33,9 @@ import { useKept } from "../current";
 import { counted } from "../words";
 
 export function nag(seen: Licensed): { tone: BannerTone; says: string; leads: string } | undefined {
-  if (seen.state === "none") return { tone: "note", says: "This installation has no license key.", leads: "Get a free one." };
-  if (seen.state === "expired") return { tone: "warning", says: "This installation's license has expired.", leads: "Get a new one." };
-  if (seen.state === "rejected") return { tone: "warning", says: "This installation's license is not accepted by this version of virtax.", leads: "See why." };
+  if (seen.state === "none") return { tone: "ask", says: "This installation has no license key.", leads: "Get a free one." };
+  if (seen.state === "expired") return { tone: "ask", says: "This installation's license has expired.", leads: "Get a new one." };
+  if (seen.state === "rejected") return { tone: "ask", says: "This installation's license is not accepted by this version of virtax.", leads: "See why." };
   return undefined;
 }
 

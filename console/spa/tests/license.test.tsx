@@ -123,10 +123,10 @@ async function type(into: HTMLInputElement | HTMLTextAreaElement, value: string)
 
 describe("the banner", () => {
   test("says the spec's words for a cluster with no license, an expired one and one not accepted", () => {
-    expect(kit.nag({ state: "none" })).toEqual({ tone: "note", says: "This installation has no license key.", leads: "Get a free one." });
-    expect(kit.nag({ state: "expired", license })).toEqual({ tone: "warning", says: "This installation's license has expired.", leads: "Get a new one." });
+    expect(kit.nag({ state: "none" })).toEqual({ tone: "ask", says: "This installation has no license key.", leads: "Get a free one." });
+    expect(kit.nag({ state: "expired", license })).toEqual({ tone: "ask", says: "This installation's license has expired.", leads: "Get a new one." });
     expect(kit.nag({ state: "rejected", why: "unknown-key" })).toEqual({
-      tone: "warning",
+      tone: "ask",
       says: "This installation's license is not accepted by this version of virtax.",
       leads: "See why.",
     });

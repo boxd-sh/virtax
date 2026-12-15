@@ -16,6 +16,8 @@ export const colour = {
   goodSoft: { light: "#E7F5EC", dark: "#11281C" },
   warning: { light: "#9A5B00", dark: "#EDB24E" },
   warningSoft: { light: "#FCF3E1", dark: "#2C2311" },
+  attention: { light: "#F76707", dark: "#F08C3A" },
+  onAttention: { light: "#16181D", dark: "#0D0E10" },
   danger: { light: "#C9282F", dark: "#F0585D" },
   dangerSoft: { light: "#FCEBEC", dark: "#341618" },
   focus: { light: "#3F5BD866", dark: "#7189F680" },
