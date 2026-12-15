@@ -246,10 +246,11 @@ impl ControlSession {
         nodes_on_port(self.tunnel.local_port(), &self.api_key).await
     }
 
-    pub async fn join_worker(&self, name: &str, at: &str) -> Result<bool> {
+    pub async fn join_worker(&self, name: &str, at: &str, claims: bool) -> Result<bool> {
         self.join(
             name,
             MemberKind::Worker,
+            claims,
             Learner {
                 kind: Some(learner::Kind::Worker(Worker {
                     name: name.to_owned(),
@@ -260,10 +261,11 @@ impl ControlSession {
         .await
     }
 
-    pub async fn join_ingress(&self, name: &str, at: &str) -> Result<bool> {
+    pub async fn join_ingress(&self, name: &str, at: &str, claims: bool) -> Result<bool> {
         self.join(
             name,
             MemberKind::Ingress,
+            claims,
             Learner {
                 kind: Some(learner::Kind::Ingress(Ingress {
                     name: name.to_owned(),
@@ -274,7 +276,16 @@ impl ControlSession {
         .await
     }
 
-    async fn join(&self, name: &str, kind: MemberKind, learner: Learner) -> Result<bool> {
+    /// Joins `name`; it claims the release's rules for the node only when
+    /// `claims`, the release its host runs read as the manifest's, and
+    /// otherwise lets the node say them, asked again while it has not.
+    async fn join(
+        &self,
+        name: &str,
+        kind: MemberKind,
+        claims: bool,
+        learner: Learner,
+    ) -> Result<bool> {
         let current = self.nodes().await?;
         let already_joined = current.members.iter().any(|member| {
             member_name_and_kind(member).is_some_and(|(existing, _)| existing == name)
@@ -285,10 +296,13 @@ impl ControlSession {
 
         let port = self.tunnel.local_port();
         let api_key = self.api_key.as_str();
-        let applies = self.applies.map(|applies| virtax_cluster::proto::Applies {
-            from: applies.from,
-            to: applies.to,
-        });
+        let applies =
+            self.applies
+                .filter(|_| claims)
+                .map(|applies| virtax_cluster::proto::Applies {
+                    from: applies.from,
+                    to: applies.to,
+                });
         joined_once_rules_said(name, kind, APPLIES_SAID, || {
             let learner = learner.clone();
             async move {

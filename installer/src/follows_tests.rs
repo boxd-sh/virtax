@@ -94,3 +94,75 @@ fn a_manifest_says_what_its_release_applies_or_nothing() {
             .expect("reads");
     assert_eq!(without.applies, None);
 }
+
+#[test]
+fn control_down_and_the_release_every_running_host_runs_the_run_goes_on() {
+    use crate::up::changes_release;
+    let runs = |v: &str| Some(String::from(v));
+    let running = [runs("0.1.10"), runs("0.1.10")];
+    assert!(
+        !changes_release(&running, "0.1.10"),
+        "no running host changes release: the rules are not asked"
+    );
+    assert!(
+        !changes_release(&[runs("0.1.10")], "0.1.10"),
+        "a first control node replaced by a fresh host, the workers running 0.1.10"
+    );
+}
+
+#[test]
+fn control_down_and_another_release_wanted_the_run_is_refused_in_words() {
+    use crate::up::{changes_release, follows};
+    let runs = |v: &str| Some(String::from(v));
+    assert!(changes_release(&[runs("0.1.10"), runs("0.1.9")], "0.1.10"));
+    assert!(
+        changes_release(&[None], "0.1.10"),
+        "a running host whose release is not recorded"
+    );
+    let refused = follows(
+        Some(crate::failure::Applies { from: 5, to: 6 }),
+        None,
+        vec![(String::from("ctl-0"), String::from("connection refused"))],
+    )
+    .expect_err("refused");
+    assert!(
+        format!("{refused:#}").contains(
+            "ctl-0: the cluster's rules cannot be asked of it (connection refused); bring control up on its current release first"
+        ),
+        "{refused:#}"
+    );
+}
+
+#[test]
+fn every_control_node_is_asked_and_the_highest_rules_are_taken() {
+    use crate::up::{follows, highest};
+    let agreed = [4, 5, 4].into_iter().fold(None, highest);
+    assert_eq!(
+        agreed,
+        Some(5),
+        "a node that lags at 4 does not lower the cluster's 5"
+    );
+    assert!(
+        follows(
+            Some(crate::failure::Applies { from: 5, to: 6 }),
+            agreed,
+            Vec::new()
+        )
+        .is_ok(),
+        "a release of 5 to 6 goes on while a lagging node answers 4"
+    );
+    let first = [4, 5].into_iter().fold(None, highest);
+    assert_eq!(first, Some(5), "whatever the order the nodes answer in");
+}
+
+#[test]
+fn the_release_a_host_runs_is_read_from_its_look() {
+    use crate::up::installed_release;
+    assert_eq!(
+        installed_release("x sealing-key ab\ninstalled-release 0.1.10\n"),
+        Some(String::from("0.1.10"))
+    );
+    assert_eq!(installed_release("installed-release \n"), None);
+    assert_eq!(installed_release("installed-release none\n"), None);
+    assert_eq!(installed_release("fresh\n"), None);
+}

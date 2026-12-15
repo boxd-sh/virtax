@@ -66,7 +66,8 @@ bin_dir="$target_dir/release"
 # The rules the release's build applies, as its built control program says
 # them: the installer refuses the release for a cluster on rules it does not
 # know, before any host is changed.
-applies=$("$bin_dir/virtax-control" applies)
+applies=$("$bin_dir/virtax-control" applies 2>&1) ||
+    { echo "release: virtax-control cannot say which rules it applies (a build without the applies command?): $applies" >&2; exit 1; }
 python3 -c 'import json, sys; a = json.loads(sys.argv[1]); assert set(a) == {"from", "to"} and 1 <= a["from"] <= a["to"]' "$applies" ||
     { echo "release: virtax-control does not say which rules it applies: '$applies'" >&2; exit 1; }
 say "the build applies rules $applies"
