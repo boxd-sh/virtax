@@ -238,7 +238,7 @@ impl Cluster for View {
         if state.writes_of_an_existing_disk(&layer) && state.free() <= state.kept {
             return Err(Asking::No(PoolFull));
         }
-        Ok(state.grant(&self.node, layer).ok_or(Asking::No(PoolFull))?)
+        state.grant(&self.node, layer).ok_or(Asking::No(PoolFull))
     }
 
     fn room(&self) -> Option<(u64, u64)> {

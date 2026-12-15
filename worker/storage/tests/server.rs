@@ -152,6 +152,8 @@ impl FakeCluster {
                 let segments = self.holding(&state(&point));
                 answered::To::State(virtax_storage::StateAnswer { point, segments })
             }
+            // As a worker of a build before answers what it does not know.
+            asked::Ask::Room(_) => answered::To::None(virtax_storage::PoolFull {}),
         }
     }
 }

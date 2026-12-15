@@ -2844,11 +2844,13 @@ fn tokio_free_until<T>(within: Duration, mut step: impl FnMut() -> Option<T>) ->
 
 /// A pool with no free segment never makes the guest's writes wait for the
 /// log kept for a follower: the push gives the kept log back first, and
-/// writes go on, the disk's bytes exact.
+/// writes go on, the disk's bytes exact. The pool is made short by hand once
+/// a log is kept: every free segment is taken by another layer.
 #[test]
 fn a_short_pool_gives_the_log_kept_for_a_follower_back_before_writes_wait() {
-    let place = Place::new(48 * MIB, 4 * MIB, 2 * MIB);
+    let place = Place::new(128 * MIB, 4 * MIB, 2 * MIB);
     let volume = VolumeName::from("v");
+    let live = LayerName::from("v-0");
     place
         .record
         .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-0"));
@@ -2858,21 +2860,51 @@ fn a_short_pool_gives_the_log_kept_for_a_follower_back_before_writes_wait() {
     scribble(&mut model, &disk, 6, 50);
     disk.flush().expect("a flush");
     settle(&source);
-    let since = Instant::now();
-    for _ in 0..30 {
-        // A follower some segments behind, within what is kept for one: the
-        // pool, not that bound, runs short.
+    let keep = |source: &Engine| {
+        // A follower some segments behind, within what is kept for one.
         let from = pushed(&place, "v-0").saturating_sub(7 * 4 * MIB);
-        assert!(source.keep_log_for(
-            &volume,
-            &LayerName::from("v-0"),
-            from,
-            Duration::from_secs(600)
-        ));
+        assert!(source.keep_log_for(&volume, &live, from, Duration::from_secs(600)));
+    };
+    for _ in 0..12 {
+        keep(&source);
         overwrite(&mut model, &disk, 1, 2 * MIB);
         disk.flush().expect("a flush");
     }
     settle(&source);
+    let before = stats(&source, "v-0");
+    assert_eq!(
+        before.kept_given_back_for_room, 0,
+        "the pool had room: {before:?}"
+    );
+    // Every free segment is taken by another layer, once: what the layer
+    // gives back from then on is room it makes itself.
+    let fill = || {
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            if segment.usage == Use::Free {
+                segment.usage = Use::Held {
+                    by: NodeName::from("worker-9"),
+                    layer: AnyLayer::Disk(LayerName::from("other-0")),
+                };
+            }
+        }
+    };
+    // The follower stays where the pool has the log now: from here on,
+    // nothing at or after it is given back, so the layer's own give-backs
+    // make no room, and it is written on until the push asks for a segment
+    // the pool no longer has (well within what is kept for a follower).
+    let from = pushed(&place, "v-0");
+    let since = Instant::now();
+    fill();
+    for _ in 0..6 {
+        assert!(source.keep_log_for(&volume, &live, from, Duration::from_secs(600)));
+        overwrite(&mut model, &disk, 1, 2 * MIB);
+        disk.flush().expect("a flush");
+        settle(&source);
+        if stats(&source, "v-0").kept_given_back_for_room > 0 {
+            break;
+        }
+    }
     let took = since.elapsed();
     let now = stats(&source, "v-0");
     assert!(

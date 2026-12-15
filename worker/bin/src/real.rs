@@ -1830,16 +1830,16 @@ impl Real {
             let taken =
                 |on: &PoolVolumeName, at: u64| free.taken.holds(on, at) || places.holds(on, at);
             let left = free.free.saturating_sub(granted.unagreed);
-            let found =
-                free.view
-                    .place_for(layer, &self.node, granted.from, left, &taken, lending);
+            let found = free
+                .view
+                .place_for(layer, &self.node, granted.from, left, &taken, lending);
             #[cfg(debug_assertions)]
             {
                 let derived = free.view.free_places(&self.node, &taken);
                 assert_eq!(left, derived, "the free places counted are the free places");
-                let lowest =
-                    free.view
-                        .place_for(layer, &self.node, 0, derived, &taken, lending);
+                let lowest = free
+                    .view
+                    .place_for(layer, &self.node, 0, derived, &taken, lending);
                 assert_eq!(
                     found.as_ref().map(|(place, _)| place),
                     lowest.as_ref().map(|(place, _)| place),
@@ -2363,7 +2363,6 @@ impl Cluster for Real {
         let left = free.free.saturating_sub(unagreed) + free.view.unhanded();
         Some((left, free.view.kept(&self.node)))
     }
-
 
     fn worker_at(&self, worker: &NodeName) -> Option<std::net::Ipv4Addr> {
         self.cluster

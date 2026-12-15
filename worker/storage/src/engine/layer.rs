@@ -588,6 +588,12 @@ impl Layer {
     /// wait for the pool's room: then nothing is kept for a follower.
     fn kept_from(&self, before: u32) -> Option<u32> {
         if self.starved.load(std::sync::atomic::Ordering::Acquire) || self.is_short() {
+            // At a short pool what is kept for a follower goes first.
+            if self.keep_nothing_for_follower() {
+                self.kept_given_back_for_room
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::info!(layer = %self.name, "the pool is short: the log kept for a follower is given back");
+            }
             return None;
         }
         let kept = *self
@@ -2871,6 +2877,7 @@ mod tests {
             ordinal: 0,
             live,
             over,
+            for_room: false,
         };
         let written = 32 << 20;
         assert_eq!(
