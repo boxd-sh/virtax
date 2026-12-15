@@ -6,19 +6,11 @@ as such, which say what they call.
 
 ## Installing
 
-Add the release bucket's static Cargo sparse registry to `.cargo/config.toml`:
-
-```toml
-[registries.virtax]
-index = "sparse+https://storage.googleapis.com/virtax-releases/cargo/"
+```sh
+cargo add virtax
 ```
 
-Then add `virtax` to `Cargo.toml`:
-
-```toml
-[dependencies]
-virtax = { version = "0.1", registry = "virtax" }
-```
+It needs Rust 1.100 or later.
 
 ## A five-minute tour
 
