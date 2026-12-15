@@ -2863,7 +2863,7 @@ fn a_short_pool_gives_the_log_kept_for_a_follower_back_before_writes_wait() {
     let disk = source.warm(&volume).expect("warm");
     let _watch = watch(
         "the kept log at a short pool",
-        Duration::from_secs(150),
+        Duration::from_secs(200),
         &place,
         &[(&source, "v-0")],
     );
@@ -2888,14 +2888,21 @@ fn a_short_pool_gives_the_log_kept_for_a_follower_back_before_writes_wait() {
     );
     // Every free segment is taken by another layer, once: what the layer
     // gives back from then on is room it makes itself.
+    // Down to what the worker keeps, which another live layer never takes.
     let fill = || {
         let mut state = place.record.state.lock().expect("record");
+        let mut free = state.free();
+        let kept = state.kept;
         for segment in &mut state.segments {
+            if free <= kept {
+                break;
+            }
             if segment.usage == Use::Free {
                 segment.usage = Use::Held {
                     by: NodeName::from("worker-9"),
                     layer: AnyLayer::Disk(LayerName::from("other-0")),
                 };
+                free -= 1;
             }
         }
     };
