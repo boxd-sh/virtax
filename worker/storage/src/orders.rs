@@ -229,6 +229,8 @@ impl Job {
 struct QueuedJob {
     job: Job,
     trace: Option<virtax_program::TraceContext>,
+    /// When it was queued behind its subject's other jobs.
+    queued: std::time::Instant,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -253,6 +255,9 @@ pub struct Orders {
     /// (the volume is not open here, or its live layer is another): each said
     /// once, not at every order of a move's rounds.
     keeps_refused: Mutex<std::collections::HashSet<(VolumeName, LayerName)>>,
+    /// Where each volume followed here was last read up to, for the bytes a
+    /// switch's follow reads.
+    followed_at: Mutex<HashMap<VolumeName, u64>>,
 }
 
 impl Orders {
@@ -269,6 +274,7 @@ impl Orders {
             blocks,
             queues: Mutex::new(HashMap::new()),
             keeps_refused: Mutex::new(std::collections::HashSet::new()),
+            followed_at: Mutex::new(HashMap::new()),
         })
     }
 
@@ -336,6 +342,7 @@ impl Orders {
             self.queue(QueuedJob {
                 job,
                 trace: trace.clone(),
+                queued: std::time::Instant::now(),
             });
         }
     }
@@ -379,7 +386,8 @@ impl Orders {
             });
             let _entered = span.as_ref().map(tracing::Span::enter);
             let job = &queued.job;
-            match std::panic::catch_unwind(AssertUnwindSafe(|| self.carry_out(job))) {
+            let waited = queued.queued.elapsed();
+            match std::panic::catch_unwind(AssertUnwindSafe(|| self.carry_out(job, waited))) {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => self.link.failed_as(
                     job.ordered(),
@@ -408,7 +416,16 @@ impl Orders {
         }
     }
 
-    fn carry_out(&self, job: &Job) -> Result<(), Failed> {
+    fn forget_followed(&self, volume: &VolumeName) {
+        self.followed_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(volume);
+    }
+
+    /// Carries out `job`, which waited `waited` behind its subject's jobs
+    /// before it began.
+    fn carry_out(&self, job: &Job, waited: std::time::Duration) -> Result<(), Failed> {
         match job {
             Job::Warm {
                 volume,
@@ -487,7 +504,29 @@ impl Orders {
                 through,
                 held,
             } => {
+                let began = std::time::Instant::now();
                 let followed = self.engine.follow_carrying(volume, *through, held)?;
+                let before = self
+                    .followed_at
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(volume.clone(), followed.at);
+                // A follow given where a switch let the disk go (the places
+                // its live layer holds come with it): one a move, said with
+                // how long it waited behind the volume's other jobs.
+                if let Some(through) = through
+                    && !held.is_empty()
+                {
+                    tracing::info!(
+                        %volume,
+                        through,
+                        at = followed.at,
+                        waited_us = waited.as_micros(),
+                        took_us = began.elapsed().as_micros(),
+                        read_bytes = before.map(|before| followed.at.saturating_sub(before)),
+                        "a disk let go for a switch is followed here up to where it was let go"
+                    );
+                }
                 self.link.tell(Told::Followed {
                     volume: volume.clone(),
                     followed,
@@ -498,6 +537,7 @@ impl Orders {
                 tail,
                 until_resumed,
             } => {
+                self.forget_followed(volume);
                 let disk = self.engine.take_over(volume, tail, *until_resumed)?;
                 self.link.tell(Told::Warm {
                     volume: volume.clone(),
@@ -506,6 +546,7 @@ impl Orders {
                 });
             }
             Job::Unfollow(volume) => {
+                self.forget_followed(volume);
                 self.engine.unfollow(volume);
                 self.link.unfollowed(volume);
             }
