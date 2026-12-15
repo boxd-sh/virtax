@@ -534,27 +534,66 @@ async fn connecting() -> Result<(), String> {
     Ok(())
 }
 
-// The license and the usage reports, as a cluster answers them while it has no id (until clusters are given one):
-// no id and no license; a text that is not a license is not taken (not-a-license); a license boxd signed is refused
-// rules-not-agreed, as control proposes no license yet; there is none to remove; and no report is sent, for want of
-// an id, with no next report. ONCE CLUSTERS HAVE AN ID this changes, and these checks with it: license.get and
-// every answer then has the cluster's id; license.install of the license installs it and answers it valid (or
-// expiring-soon, by its dates), so license.remove must follow at once and answer none, and before install a
-// license staging was given must be kept and put back; usageReports.get then says sent true, not-turned-off, with
-// the next report of this cluster's id and format 1. The license's text reaches no output: only the answers' and
-// the failures' words are said, and neither carries it.
+// The license and the usage reports. The section goes by what license.get answers.
+//
+// With no cluster id (rules 5): no license; a text that is not a license is not taken (not-a-license); a license
+// boxd signed is refused rules-not-agreed, as control proposes no license yet; there is none to remove; and no
+// report is sent, for want of an id, with no next report.
+//
+// With the cluster's id (rules 6): what is installed is remembered; a text that is not a license is not taken;
+// the license of NIGHTLY_LICENSE_FILE is installed and named in the answer with the cluster's id; it is removed,
+// and put back, only where that can be undone: when the cluster had no license before, or had that very license.
+// The cluster is left as it was found whatever fails on the way. The report: sent or not as its reason says, never
+// for want of an id, with the next report named for this cluster; whether the last one reached boxd is not asked,
+// as a lost report is a state the cluster may rightly be in.
+//
+// The license's text reaches no output: only the answers' and the failures' words are said, and neither carries it.
 async fn license(it: &Run) -> Result<(), String> {
     let licenses = call!(it.client => license());
-    step("Licenses::get", 60, call!(licenses => get()), |seen| {
-        (!matches!(seen.licensed, virtax::Licensed::None) || seen.cluster.is_some()).then(|| {
-            format!(
-                "not none and no id: {} {:?}",
-                seen.licensed.name(),
-                seen.cluster
-            )
-        })
-    })
-    .await;
+    let started = Instant::now();
+    let seen = match tokio::time::timeout(Duration::from_secs(60), call!(licenses => get())).await {
+        Ok(Ok(seen)) => seen,
+        Ok(Err(error)) => return Err(format!("Licenses::get: {error:?}")),
+        Err(_) => return Err("Licenses::get did not return within 60 s".to_owned()),
+    };
+    let text = license_text();
+    match seen.cluster.clone() {
+        None => {
+            check(
+                "Licenses::get",
+                matches!(seen.licensed, virtax::Licensed::None),
+                &format!("{} and no id", seen.licensed.name()),
+                started,
+            );
+            without_id(it, &licenses, text).await;
+        }
+        Some(cluster) => {
+            check(
+                "Licenses::get",
+                true,
+                &format!("the cluster {cluster}, {}", seen.licensed.name()),
+                started,
+            );
+            with_id(it, &licenses, &cluster, &seen.licensed, text).await;
+        }
+    }
+    Ok(())
+}
+
+/// The text of the license NIGHTLY_LICENSE_FILE names, trimmed; or why there is none, which never holds the text.
+fn license_text() -> Result<String, String> {
+    let file = variable("NIGHTLY_LICENSE_FILE", "");
+    if file.is_empty() {
+        return Err("no license to install: NIGHTLY_LICENSE_FILE is not set".to_owned());
+    }
+    std::fs::read_to_string(&file)
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| format!("the license's file cannot be read: {file}"))
+}
+
+async fn not_a_license(licenses: &virtax::Licenses) {
     refused(
         "Licenses::install (not a license)",
         call!(licenses => install("this is not a license")),
@@ -568,14 +607,12 @@ async fn license(it: &Run) -> Result<(), String> {
         },
     )
     .await;
-    let file = variable("NIGHTLY_LICENSE_FILE", "");
-    let text = (!file.is_empty())
-        .then(|| std::fs::read_to_string(&file).ok())
-        .flatten()
-        .map(|text| text.trim().to_owned())
-        .filter(|text| !text.is_empty());
+}
+
+async fn without_id(it: &Run, licenses: &virtax::Licenses, text: Result<String, String>) {
+    not_a_license(licenses).await;
     match text {
-        Some(text) => {
+        Ok(text) => {
             refused(
                 "Licenses::install (a license)",
                 call!(licenses => install(text)),
@@ -588,16 +625,7 @@ async fn license(it: &Run) -> Result<(), String> {
             )
             .await;
         }
-        None => check(
-            "Licenses::install (a license)",
-            false,
-            &if file.is_empty() {
-                "no license to install: NIGHTLY_LICENSE_FILE is not set".to_owned()
-            } else {
-                format!("the license's file cannot be read: {file}")
-            },
-            Instant::now(),
-        ),
+        Err(why) => check("Licenses::install (a license)", false, &why, Instant::now()),
     }
     refused("Licenses::remove", call!(licenses => remove()), |error| {
         matches!(error, Error::Missing(Missing::NoLicense))
@@ -610,9 +638,9 @@ async fn license(it: &Run) -> Result<(), String> {
         |r| {
             (r.sent || r.because != virtax::Because::NoClusterId || r.next.is_some()).then(|| {
                 format!(
-                    "not unsent for want of an id: sent {}, because {:?}, last {:?}, next {}",
+                    "not unsent for want of an id: sent {}, because {}, last {:?}, next {}",
                     r.sent,
-                    r.because,
+                    r.because.name(),
                     r.last,
                     r.next.is_some()
                 )
@@ -620,7 +648,199 @@ async fn license(it: &Run) -> Result<(), String> {
         },
     )
     .await;
-    Ok(())
+}
+
+/// The id of the license the cluster holds, when its text is taken.
+fn held(licensed: &virtax::Licensed) -> Option<&virtax::LicenseId> {
+    match licensed {
+        virtax::Licensed::Held { license, .. } => Some(&license.id),
+        _ => None,
+    }
+}
+
+async fn with_id(
+    it: &Run,
+    licenses: &virtax::Licenses,
+    cluster: &virtax::ClusterId,
+    before: &virtax::Licensed,
+    text: Result<String, String>,
+) {
+    not_a_license(licenses).await;
+    let text = match text {
+        Ok(text) => text,
+        Err(why) => {
+            check("Licenses::install (a license)", false, &why, Instant::now());
+            check(
+                "Licenses::remove",
+                false,
+                "no license's text to put back with: not removed",
+                Instant::now(),
+            );
+            usage_with_id(it, cluster).await;
+            return;
+        }
+    };
+    let installed = step(
+        "Licenses::install (a license)",
+        60,
+        call!(licenses => install(text.clone())),
+        |seen| match (&seen.cluster, held(&seen.licensed)) {
+            (Some(answered), Some(_)) if answered == cluster => None,
+            _ => Some(format!(
+                "not taken with the cluster's id: {} of {:?}",
+                seen.licensed.name(),
+                seen.cluster
+            )),
+        },
+    )
+    .await;
+    let ours = installed
+        .as_ref()
+        .and_then(|seen| held(&seen.licensed).cloned());
+    // Removed only where it can be put back: no license before, or this very license.
+    let undoable = match (before, &ours) {
+        (virtax::Licensed::None, Some(_)) => true,
+        (virtax::Licensed::Held { license, .. }, Some(ours)) => &license.id == ours,
+        _ => false,
+    };
+    if ours.is_some() && !undoable {
+        check(
+            "Licenses::remove",
+            false,
+            "the cluster held another license; not removed",
+            Instant::now(),
+        );
+    } else if let Some(ours) = &ours {
+        step(
+            "Licenses::remove",
+            60,
+            call!(licenses => remove()),
+            |seen| {
+                (!matches!(seen.licensed, virtax::Licensed::None))
+                    .then(|| format!("{} after the remove", seen.licensed.name()))
+            },
+        )
+        .await;
+        step(
+            "Licenses::get (after the remove)",
+            60,
+            licenses.get(),
+            |seen| {
+                (!matches!(seen.licensed, virtax::Licensed::None))
+                    .then(|| format!("{} after the remove", seen.licensed.name()))
+            },
+        )
+        .await;
+        if held(before).is_some() {
+            step(
+                "Licenses::install (put back)",
+                60,
+                licenses.install(text.clone()),
+                |seen| {
+                    (held(&seen.licensed) != Some(ours)).then(|| seen.licensed.name().to_owned())
+                },
+            )
+            .await;
+            step("Licenses::get (put back)", 60, licenses.get(), |seen| {
+                (held(&seen.licensed) != Some(ours)).then(|| seen.licensed.name().to_owned())
+            })
+            .await;
+        }
+    } else {
+        check(
+            "Licenses::remove",
+            false,
+            "the license was not taken, so nothing is removed",
+            Instant::now(),
+        );
+    }
+    as_found(licenses, before, ours.as_ref(), &text).await;
+    usage_with_id(it, cluster).await;
+}
+
+/// The cluster left as it was found: licensed with the file's license if it was, without one if it was not. What
+/// the steps before left otherwise is put right here, once.
+async fn as_found(
+    licenses: &virtax::Licenses,
+    before: &virtax::Licensed,
+    ours: Option<&virtax::LicenseId>,
+    text: &str,
+) {
+    let started = Instant::now();
+    let now = match licenses.get().await {
+        Ok(seen) => seen.licensed,
+        Err(error) => {
+            check(
+                "the cluster's license is as it was found",
+                false,
+                &format!("{error:?}"),
+                started,
+            );
+            return;
+        }
+    };
+    let rejected = matches!(before, virtax::Licensed::Rejected { .. });
+    let fixed = match (held(before), held(&now), ours) {
+        _ if rejected => Err(format!(
+            "it held a license whose text it does not take, and now {}: nothing is changed",
+            now.name()
+        )),
+        (None, None, _) => Ok("none, as before".to_owned()),
+        (Some(was), Some(is), _) if was == is => Ok("the same license as before".to_owned()),
+        (None, Some(is), Some(ours)) if is == ours => match licenses.remove().await {
+            Ok(_) => Ok("the file's license, left installed, removed again".to_owned()),
+            Err(error) => Err(format!("the file's license is left installed: {error:?}")),
+        },
+        (Some(was), None, Some(ours)) if was == ours => {
+            match licenses.install(text.to_owned()).await {
+                Ok(_) => Ok("the file's license, left removed, installed again".to_owned()),
+                Err(error) => Err(format!("the file's license is left removed: {error:?}")),
+            }
+        }
+        _ => Err(format!("{} where {} was", now.name(), before.name())),
+    };
+    match fixed {
+        Ok(said) => check(
+            "the cluster's license is as it was found",
+            true,
+            &said,
+            started,
+        ),
+        Err(said) => check(
+            "the cluster's license is as it was found",
+            false,
+            &said,
+            started,
+        ),
+    }
+}
+
+async fn usage_with_id(it: &Run, cluster: &virtax::ClusterId) {
+    use virtax::Because;
+    step(
+        "UsageReports::get",
+        60,
+        call!(call!(it.client => usage_reports()) => get()),
+        |r| {
+            let sends = matches!(r.because, Because::NotTurnedOff | Because::NoOptOut);
+            let named = r
+                .next
+                .as_ref()
+                .is_some_and(|next| &next.cluster == cluster && next.format == 1);
+            (r.because == Because::NoClusterId || r.sent != sends || !named).then(|| {
+                format!(
+                    "sent {}, because {}, next {}",
+                    r.sent,
+                    r.because.name(),
+                    r.next.as_ref().map_or("none".to_owned(), |next| format!(
+                        "of {} format {}",
+                        next.cluster, next.format
+                    ))
+                )
+            })
+        },
+    )
+    .await;
 }
 
 async fn cluster(it: &Run) -> Result<(), String> {
