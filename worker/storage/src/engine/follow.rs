@@ -865,9 +865,13 @@ impl Engine {
             layer.hold_released();
         }
         self.remember(&layer);
-        // The pool has the log up to where this worker writes it on: told as
-        // a push would tell it, so that what this worker tells of the layer
-        // is where it is, not where it was when it last wrote it.
+        // Told as a push would tell it, so that what this worker tells of the
+        // layer is where it is, not where it was when it last wrote it.
+        // `through` is where this worker writes the log on from: no byte of
+        // the log before it is unread from the pool, though the pool holds
+        // nothing of its segment yet. It is not bytes written: the worker it
+        // left wrote up to the end it read up to, and the rest of that
+        // segment is empty.
         let (through, end) = layer.pushed_and_end();
         self.shared.tell(super::super::cluster::Told::Pushed {
             layer: live.clone(),

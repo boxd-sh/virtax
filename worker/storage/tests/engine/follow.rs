@@ -2279,6 +2279,24 @@ impl tracing::Subscriber for Shorts {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+/// Runs test `name` alone in a process of its own, and answers whether
+/// this is that process. A test that counts the lines it logs through a
+/// subscriber of its own thread needs it: a callsite's interest is the
+/// process's, so another test's threads can have an event it counts
+/// dropped.
+fn in_a_process_of_its_own(name: &str) -> bool {
+    if std::env::var_os("VIRTAX_TEST_ALONE").is_some() {
+        return true;
+    }
+    let status = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+        .args([name, "--exact", "--test-threads=1"])
+        .env("VIRTAX_TEST_ALONE", "1")
+        .status()
+        .expect("the test in a process of its own");
+    assert!(status.success(), "{name} failed in a process of its own");
+    false
+}
+
 /// A follow asked to read further than the pool has the live layer's log
 /// says so, once a follow: what stopped it, how far short it is, what it
 /// read again from the newest checkpoint, and how many follows in a row were
@@ -2286,6 +2304,11 @@ impl tracing::Subscriber for Shorts {
 /// nothing, and the count starts again.
 #[test]
 fn a_follow_answered_short_of_its_bound_says_why_and_how_many_times() {
+    if !in_a_process_of_its_own(
+        "follow::a_follow_answered_short_of_its_bound_says_why_and_how_many_times",
+    ) {
+        return;
+    }
     let shorts = Shorts::default();
     let _logged = tracing::subscriber::set_default(shorts.clone());
     tracing::callsite::rebuild_interest_cache();
@@ -2299,8 +2322,16 @@ fn a_follow_answered_short_of_its_bound_says_why_and_how_many_times() {
     let disk = source.warm(&volume).expect("warm");
     scribble(&mut model, &disk, 12, 100);
     disk.flush().expect("a flush");
-    settle(&source);
-    let pushed = pushed(&place, "v-0");
+    // Let go, so that nothing is appended or pushed any more: a follow asked
+    // past where the pool has the log could otherwise meet a batch whose
+    // descriptor the pool has and whose payload it does not yet, and read
+    // again from the newest checkpoint for that, not for the segment it
+    // lacks.
+    let pushed = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release")
+        .tail
+        .end;
     let destination = place.worker("worker-1");
     let beyond = pushed + (64 << 20);
     for _ in 0..2 {
@@ -2435,8 +2466,18 @@ fn follow_under_writes(keeping: bool, small: bool) -> UnderWrites {
             }
         }
         // Small commits grow the log about twice as fast: followed every
-        // two rounds, the follower stays within what is kept for it.
-        if round % (if small { 2 } else { 4 }) == (if small { 1 } else { 3 }) {
+        // two rounds, the follower stays within what is kept for it. A kept
+        // log is kept at most KEPT_FOR_FOLLOWER_MOST segments behind the
+        // writer's newest checkpoint, and cleaning can carry a writer past
+        // that in four rounds of 4 MiB segments: then nothing is kept, by
+        // design, and the follower reads again from the checkpoint. A
+        // follower whose log is kept follows every round, well within it.
+        let every = match (small, keeping) {
+            (true, _) => 2,
+            (false, true) => 1,
+            (false, false) => 4,
+        };
+        if round % every == every - 1 {
             settle(&source);
             let followed = destination
                 .follow(&volume, Some(pushed(&place, "v-0")))
