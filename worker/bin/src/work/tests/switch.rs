@@ -581,6 +581,77 @@ async fn a_moving_machines_disk_is_followed_from_round_0_and_handed_over_where_i
     );
 }
 
+/// The other worker answers the first telling of a disk with where it had
+/// read before, its follow still on its way, and the guest writes nothing
+/// to the disk after: the disk is asked of again, on its own timer, and is
+/// ready within about a second of that first answer; the move ends. Asked
+/// again only until an answer is at where it was told.
+#[tokio::test]
+async fn a_disk_the_other_worker_answered_late_is_asked_again_though_the_guest_writes_nothing() {
+    let name = "prepared-pushed-still";
+    let Handed { state, .. } = hand_over_named(name, Some(built())).await;
+    assert_eq!(
+        state.machines[&MachineId::from(name)].on,
+        Some("worker-1".into())
+    );
+    let pushed = pushed_of(name);
+    let at = pushed_at_of(name);
+    let during: Vec<_> = pushed.iter().filter(|told| told.left.is_none()).collect();
+    let throughs: Vec<u64> = during.iter().map(|told| told.through).collect();
+    assert_eq!(
+        throughs,
+        vec![PUSHED_FIRST, PUSHED_FIRST],
+        "told once, answered short, asked once again and answered where told: {pushed:?}"
+    );
+    let handed = pushed
+        .iter()
+        .position(|told| told.left.is_some())
+        .expect("the disk is handed over");
+    let ready_after = at[handed].duration_since(at[0]);
+    assert!(
+        ready_after < Duration::from_millis(1500),
+        "the switch comes about a second at most after the first answer: {ready_after:?}"
+    );
+}
+
+/// As above with a guest that writes the disk steadily: each telling of a
+/// new position is asked once, and the late answer once more; nothing is
+/// asked twice of the same position once an answer reached it.
+#[tokio::test]
+async fn a_disk_the_other_worker_answered_late_is_asked_again_once_while_the_guest_writes() {
+    let name = "prepared-pushed-steady";
+    let Handed { state, .. } = hand_over_named(name, Some(built())).await;
+    assert_eq!(
+        state.machines[&MachineId::from(name)].on,
+        Some("worker-1".into())
+    );
+    let pushed = pushed_of(name);
+    let at = pushed_at_of(name);
+    let during: Vec<_> = pushed.iter().filter(|told| told.left.is_none()).collect();
+    let first = during
+        .iter()
+        .position(|told| told.through > 0)
+        .expect("the disk is told where it is");
+    let again = during
+        .windows(2)
+        .filter(|pair| pair[0].through == pair[1].through)
+        .count();
+    assert!(
+        again <= 1,
+        "only the late answer is asked of again, at the same position: {:?}",
+        during.iter().map(|told| told.through).collect::<Vec<_>>()
+    );
+    let handed = pushed
+        .iter()
+        .position(|told| told.left.is_some())
+        .expect("the disk is handed over");
+    let ready_after = at[handed].duration_since(at[first]);
+    assert!(
+        ready_after < Duration::from_millis(1500),
+        "the switch comes about a second at most after the first answer: {ready_after:?}"
+    );
+}
+
 /// A storage server of a build before KeepLog does not say it keeps logs,
 /// and is told to keep none: it would refuse the order as one of no kind,
 /// which the worker cannot tell from a release it does not know, and every

@@ -31,6 +31,13 @@ const TELLING_EVERY: Duration = Duration::from_millis(50);
 /// after it was last told.
 const KEEPING_EVERY: Duration = Duration::from_secs(1);
 
+/// How soon the other worker is first asked again when it answered that it
+/// has read a disk short of where it was told the disk is, and the longest
+/// it waits between two such asks: its follow is on its way, and a guest that
+/// writes nothing to the disk would else leave the answer standing.
+const ASKING_AGAIN: Duration = Duration::from_millis(50);
+const ASKING_AGAIN_MOST: Duration = Duration::from_millis(800);
+
 /// The longest one telling of how far a disk is may take.
 const TELLING: Duration = Duration::from_secs(5);
 
@@ -72,6 +79,44 @@ struct Told {
     /// log up to, and whether every frozen layer is open there.
     followed: Option<(u64, bool)>,
     failed: Option<String>,
+}
+
+/// The other worker answered that it has read a disk only short of where it
+/// was told the disk is in the pool: its follow was still on its way there.
+/// It is asked again on a timer of its own, which waits longer each time
+/// the answer is still short, and never on the guest writing the disk.
+#[derive(Debug, Clone, Copy)]
+struct Behind {
+    /// Where the disk was told to be in the pool when the answer fell short.
+    through: u64,
+    /// When to ask again, and how long to wait after that if still short.
+    at: tokio::time::Instant,
+    wait: Duration,
+}
+
+impl Behind {
+    fn first(through: u64) -> Self {
+        Self {
+            through,
+            at: tokio::time::Instant::now() + ASKING_AGAIN,
+            wait: ASKING_AGAIN * 2,
+        }
+    }
+
+    fn again(self, through: u64) -> Self {
+        match through > self.through {
+            true => Self::first(through),
+            false => Self {
+                through,
+                at: tokio::time::Instant::now() + self.wait,
+                wait: (self.wait * 2).min(ASKING_AGAIN_MOST),
+            },
+        }
+    }
+
+    fn due(&self, through: u64) -> bool {
+        through > self.through || tokio::time::Instant::now() >= self.at
+    }
 }
 
 /// The telling of a moving machine's disks to the worker it moves to, while
@@ -154,6 +199,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 return;
             };
             let mut sent: BTreeMap<VolumeName, u64> = BTreeMap::new();
+            let mut behind: BTreeMap<VolumeName, Behind> = BTreeMap::new();
             let mut kept: BTreeMap<VolumeName, tokio::time::Instant> = BTreeMap::new();
             loop {
                 let volumes: Vec<VolumeName> = lock(&telling).keys().cloned().collect();
@@ -172,7 +218,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                         .heard
                         .read(|heard| heard.pushed.get(&live).copied())
                         .unwrap_or((0, 0));
-                    if sent.get(&volume).is_some_and(|before| *before >= through) {
+                    let told_already = sent.get(&volume).is_some_and(|before| *before >= through);
+                    if told_already
+                        && behind
+                            .get(&volume)
+                            .is_none_or(|behind| !behind.due(through))
+                    {
                         continue;
                     }
                     let held = shared.places_held(&shared.parts.cluster.state(), &live);
@@ -190,37 +241,55 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     .await
                     .map_err(|_| format!("it did not answer within {} s", TELLING.as_secs()))
                     .and_then(|answer| answer.map_err(|status| status.message().to_owned()));
-                    let mut told = lock(&telling);
-                    let Some(disk) = told.get_mut(&volume) else {
+                    let followed = {
+                        let mut told = lock(&telling);
+                        let Some(disk) = told.get_mut(&volume) else {
+                            continue;
+                        };
+                        disk.through = through;
+                        disk.end = end.max(through);
+                        match asked {
+                            Ok(answer) => {
+                                let answer = answer.into_inner();
+                                disk.followed = Some((answer.followed, answer.ready));
+                                disk.failed = None;
+                                Some(answer.followed)
+                            }
+                            Err(why) => {
+                                tracing::info!(%id, %to, %volume, through, "the other worker does not follow the disk yet: {why}");
+                                disk.failed = Some(why);
+                                None
+                            }
+                        }
+                    };
+                    let Some(followed) = followed else {
                         continue;
                     };
-                    disk.through = through;
-                    disk.end = end.max(through);
-                    match asked {
-                        Ok(answer) => {
-                            let answer = answer.into_inner();
-                            disk.followed = Some((answer.followed, answer.ready));
-                            disk.failed = None;
-                            let keeps_logs = shared.parts.link.heard.read(|heard| heard.keeps_logs);
-                            if keeps_logs
-                                && kept
-                                    .get(&volume)
-                                    .is_none_or(|told| told.elapsed() >= KEEPING_EVERY)
-                            {
-                                kept.insert(volume.clone(), tokio::time::Instant::now());
-                                shared.parts.link.order(Order::KeepLog {
-                                    volume: volume.clone(),
-                                    live: live.clone(),
-                                    from: answer.followed,
-                                });
-                            }
-                            sent.insert(volume, through);
+                    match followed >= through {
+                        true => {
+                            behind.remove(&volume);
                         }
-                        Err(why) => {
-                            tracing::info!(%id, %to, %volume, through, "the other worker does not follow the disk yet: {why}");
-                            disk.failed = Some(why);
+                        false => {
+                            let next = behind
+                                .get(&volume)
+                                .map_or_else(|| Behind::first(through), |was| was.again(through));
+                            behind.insert(volume.clone(), next);
                         }
                     }
+                    let keeps_logs = shared.parts.link.heard.read(|heard| heard.keeps_logs);
+                    if keeps_logs
+                        && kept
+                            .get(&volume)
+                            .is_none_or(|told| told.elapsed() >= KEEPING_EVERY)
+                    {
+                        kept.insert(volume.clone(), tokio::time::Instant::now());
+                        shared.parts.link.order(Order::KeepLog {
+                            volume: volume.clone(),
+                            live: live.clone(),
+                            from: followed,
+                        });
+                    }
+                    sent.insert(volume, through);
                 }
                 tokio::select! {
                     () = stopped.cancelled() => return,

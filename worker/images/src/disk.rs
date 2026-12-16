@@ -13,7 +13,7 @@ use virtax_storage::engine::{
 
 use crate::{
     Credentials, EmptyError, FinishError, ImageDigest, ImageError, ImageName, ImageSays, Public,
-    Reach, UrlError, convert, empty, finish, from_url,
+    Reach, Sink, UrlError, convert, empty, finish, from_url,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,11 +167,32 @@ fn write(
             Ok((Some(converted.says), length(path)?))
         }
         Source::Url { url } => {
-            let bytes = from_url(url, public, &mut file)?;
+            let started = std::time::Instant::now();
+            let mut timed = Timed(&mut file, std::time::Duration::ZERO);
+            let bytes = from_url(url, public, &mut timed)?;
+            let fetching_ms = started.elapsed().saturating_sub(timed.1).as_millis();
+            let writing_ms = timed.1.as_millis();
+            tracing::info!(
+                bytes,
+                fetching_ms,
+                writing_ms,
+                "a disk's bytes were fetched from its URL"
+            );
             let size = bytes.next_multiple_of(SECTOR);
             file.set_len(size).map_err(MakeError::Scratch)?;
             Ok((None, size))
         }
+    }
+}
+
+struct Timed<'a>(&'a mut File, std::time::Duration);
+
+impl Sink for Timed<'_> {
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        let started = std::time::Instant::now();
+        let written = self.0.write_at(offset, bytes);
+        self.1 += started.elapsed();
+        written
     }
 }
 

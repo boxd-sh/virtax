@@ -70,6 +70,33 @@ pub(super) static RUNS_NOW: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new()
 /// fake worker-1 took the call's first chunk, by every test.
 static AGAINS: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 
+/// The machines whose disk a fake worker-1 answered, once, it had read only
+/// a segment short of where it was told: its follow was still opening.
+static ANSWERED_LATE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// When a fake worker-1 was asked each Pushed, by every test, in order.
+static PUSHED_AT: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+/// How far short of where it was told a fake worker-1 answers late.
+const SEGMENT_BEHIND: u64 = 64 << 20;
+
+/// How far the fake storage server says a disk whose machine is named for
+/// it is in the pool at first, and how much more each time a guest that
+/// writes steadily has written.
+const PUSHED_FIRST: u64 = 128 << 20;
+const PUSHED_STEP: u64 = 64 << 10;
+
+/// When a fake worker-1 was asked each Pushed of machine `machine`.
+fn pushed_at_of(machine: &str) -> Vec<Instant> {
+    PUSHED_AT
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(asked, _)| asked == machine)
+        .map(|(_, at)| *at)
+        .collect()
+}
+
 /// What a fake worker-1 was told of machine `machine`'s disks.
 fn pushed_of(machine: &str) -> Vec<crate::proto::PushedRequest> {
     PUSHED
@@ -318,10 +345,25 @@ impl crate::proto::workers_server::Workers for TakesPages {
                 "the disk is not read up to where it was let go",
             ));
         }
+        PUSHED_AT
+            .lock()
+            .unwrap()
+            .push((request.machine.clone(), Instant::now()));
+        let late = request.machine.contains("pushed-")
+            && request.left.is_none()
+            && request.through > 0
+            && ANSWERED_LATE
+                .lock()
+                .unwrap()
+                .insert(request.machine.clone());
+        let followed = match late {
+            true => request.through.saturating_sub(SEGMENT_BEHIND),
+            false => request.through,
+        };
         Ok(Response::new(crate::proto::PushedAnswer {
             sequence: request.left.as_ref().map_or(0, |left| left.sequence),
             volume: request.volume,
-            followed: request.through,
+            followed,
             ready: true,
         }))
     }
@@ -2327,6 +2369,41 @@ impl StorageLink for FakeStorage {
                 })))
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
+        }
+        {
+            let (storage, saying) = (storage.clone(), saying.clone());
+            tokio::spawn(async move {
+                let mut written: BTreeMap<String, u64> = BTreeMap::new();
+                loop {
+                    let lives: Vec<(String, String)> = storage
+                        .lives
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|(volume, _)| volume.contains("pushed-"))
+                        .map(|(volume, live)| (volume.clone(), live.clone()))
+                        .collect();
+                    for (volume, live) in lives {
+                        let through = match written.get(&volume) {
+                            None => PUSHED_FIRST,
+                            Some(before) if volume.contains("pushed-steady") => {
+                                before + PUSHED_STEP
+                            }
+                            Some(_) => continue,
+                        };
+                        written.insert(volume, through);
+                        let pushed = told(wire::told::Told::Pushed(wire::TellPushed {
+                            layer: live,
+                            through,
+                            end: through,
+                        }));
+                        if saying.send(pushed).await.is_err() {
+                            return;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
         }
         tokio::spawn(async move {
             while let Ok(Some(message)) = from_worker.message().await {
