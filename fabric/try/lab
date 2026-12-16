@@ -28,6 +28,13 @@
 # endpoint configuration that worker needs ([own.evpn]: as, endpoint, links), and writes them under
 # /run/fabric-lab/<id>/. It never logs in anywhere: an operator runs those commands on the worker.
 #
+# Each worker is printed what worker/try/node (VIRTAX_TRY_EVPN="AS ENDPOINT LINK LINK") and worker/try/rollout (a node
+# whose node.toml names [own] evpn gets its speaker started and checked) take, and the commands that bring the host
+# to what its endpoint needs as virtax-install endpoint up does (the endpoint address on lo, label lo:virtax; the
+# hash policy; each link's settings). virtax-install endpoint up itself refuses a gretap link today: its
+# endpoint_refused takes a link of any kind for no plain card (link-in-use), and only its tests let one through
+# (endpoint_kinds). Until it takes one, those printed commands stand for it, and the endpoint.env printed is for then.
+#
 # Before cabling a worker, whoever runs it checks:
 #   - the installer is given lab-l1 and lab-l2 as the endpoint's links and sets each up as for any link: no address of
 #     its own, not a member of a bond or bridge, not the card of the node's address (fits refuses those as
@@ -236,16 +243,34 @@ up() {
             done
         } >"$dir/$name.make"
         printf 'ip link del lab-l1\nip link del lab-l2\n' >"$dir/$name.remove"
-        printf 'as = 650%02d\nendpoint = "10.255.0.%d"\nlinks = ["lab-l1", "lab-l2"]\n' "$((10 + n))" "$((10 + n))" >"$dir/$name.endpoint"
+        local as=650$((10 + n)) endpoint=10.255.0.$((10 + n))
+        # As worker/try/node takes it (VIRTAX_TRY_EVPN) and worker/try/joined writes it into the node's [own].
+        echo "$as $endpoint lab-l1 lab-l2" >"$dir/$name.evpn"
+        echo "evpn = { as = $as, endpoint = \"$endpoint\", links = [\"lab-l1\", \"lab-l2\"] }" >"$dir/$name.own"
+        # What virtax-install endpoint up brings the host to (install-node.sh: endpoint_up, endpoint_settings).
+        {
+            echo "ip addr add $endpoint/32 dev lo label lo:virtax"
+            echo "sysctl -qw net.ipv4.fib_multipath_hash_policy=1"
+            for j in 1 2; do
+                echo "sysctl -qw net.ipv6.conf.lab-l$j.disable_ipv6=0 net.ipv6.conf.lab-l$j.accept_ra=0 net.ipv6.conf.lab-l$j.autoconf=0 net.ipv6.conf.lab-l$j.accept_redirects=0 net.ipv4.conf.lab-l$j.accept_redirects=0 net.ipv4.conf.lab-l$j.rp_filter=0 net.ipv4.conf.lab-l$j.ignore_routes_with_linkdown=1 net.ipv6.conf.lab-l$j.ignore_routes_with_linkdown=1"
+            done
+        } >"$dir/$name.host"
+        echo "ip addr del $endpoint/32 dev lo label lo:virtax" >"$dir/$name.unhost"
+        printf "VIRTAX_ENDPOINT=%s\nVIRTAX_LINKS='lab-l1 lab-l2'\nVIRTAX_NODE_AT=%s\n" "$endpoint" "$address" >"$dir/$name.endpoint.env"
         cat <<EOF
 
 worker $name ($address)
-  makes its two links (run on $name, as root):
+  1. its two links (run on $name, as root):
 $(sed 's/^/    /' "$dir/$name.make")
-  removes them:
-$(sed 's/^/    /' "$dir/$name.remove")
-  its endpoint, the worker configuration's [own.evpn] (the installer puts the endpoint address on the host):
-$(sed 's/^/    /' "$dir/$name.endpoint")
+  2. the host as its endpoint needs, as virtax-install endpoint up brings it (which refuses a gretap link today):
+$(sed 's/^/    /' "$dir/$name.host")
+  3. worker/try/node and worker/try/rollout: VIRTAX_TRY_EVPN="$(cat "$dir/$name.evpn")", which puts this under the
+     node.toml's [own], and rollout starts and checks its speaker for it:
+$(sed 's/^/    /' "$dir/$name.own")
+  for virtax-install, once it takes a gretap link, /etc/virtax/endpoint.env:
+$(sed 's/^/    /' "$dir/$name.endpoint.env")
+  all of it gone, after its speaker and worker stop:
+$(sed 's/^/    /' "$dir/$name.unhost" "$dir/$name.remove")
 EOF
     done
     echo

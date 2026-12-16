@@ -119,18 +119,14 @@ mount -t bpf bpf "$here/bpf"
 [ -e /sys/fs/bpf/virtax-net ] || { mkdir /sys/fs/bpf/virtax-net; made_pins=1; }
 for i in 1 2; do
     node=${workers[$((i - 1))]}
+    # The lab's printed steps 1 and 2, as an operator runs them on the worker; step 3's line in its node.toml.
     while read -r line; do ns "$node" $line; done <"/run/fabric-lab/$lab/n$i.make"
-    ip -n "$node" addr add "10.255.0.1$i/32" dev lo
-    for link in lab-l1 lab-l2; do
-        ns "$node" sysctl -qw "net.ipv6.conf.$link.accept_ra=0" "net.ipv4.conf.$link.rp_filter=2" \
-            "net.ipv4.conf.$link.ignore_routes_with_linkdown=1"
-    done
-    ns "$node" sysctl -qw net.ipv4.fib_multipath_hash_policy=1 net.ipv4.conf.all.ignore_routes_with_linkdown=1
+    while read -r line; do ns "$node" $line; done <"/run/fabric-lab/$lab/n$i.host"
     mkdir -p "$here/n$i/etc" "$here/n$i/run" "$here/n$i/keep" "$here/bpf/n$i"
     {
-        printf '[common]\naddresses = "10.64.0.0/10"\n\n[own]\nname = "n%s"\nat = "198.51.100.1%s"\nkeep = "%s"\n\n[own.evpn]\n' \
+        printf '[common]\naddresses = "10.64.0.0/10"\n\n[own]\nname = "n%s"\nat = "198.51.100.1%s"\nkeep = "%s"\n' \
             "$i" "$i" "$here/n$i/keep"
-        cat "/run/fabric-lab/$lab/n$i.endpoint"
+        cat "/run/fabric-lab/$lab/n$i.own"
     } >"$here/n$i/etc/worker.toml"
     # The installer's unit (installer/node/install-node.sh, endpoint_speaker_unit): its ExecStart, Environment,
     # Restart and RestartSec, here as a transient unit in the worker's namespace.
