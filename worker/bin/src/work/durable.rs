@@ -135,6 +135,9 @@ struct Turn {
     pending: Option<Pending>,
     /// The newest generation written, or tried.
     written: u64,
+    /// The newest generation a writer has taken to write, written or not
+    /// yet: what a settle waits for.
+    taken: u64,
     /// The newest generation synced, or tried.
     synced: u64,
     /// The newest generation a caller waits to see synced.
@@ -185,6 +188,43 @@ impl Kept {
 
     pub fn keep(&self, steps: &dyn Steps, generation: u64, content: Content, keeping: Keeping) {
         let mut turn = self.turn();
+        Self::put(&mut turn, generation, content, keeping);
+        match keeping {
+            Keeping::InHeldStill => {
+                if !turn.busy {
+                    turn.busy = true;
+                    drop(turn);
+                    self.write(steps, Keeping::InHeldStill);
+                }
+            }
+            Keeping::Synced => self.until_synced(turn, steps, generation),
+        }
+    }
+
+    /// Keeps `content` as a held-still window does, unsynced, but puts it in
+    /// place from a thread of its own, so that the caller does not wait for
+    /// the write or the rename. Its generation is pending before this
+    /// returns: a window's end, or a synced keep, after it waits for that
+    /// write and syncs it.
+    pub fn keep_aside(self: &Arc<Self>, steps: Arc<dyn Steps>, generation: u64, content: Content) {
+        let mut turn = self.turn();
+        Self::put(&mut turn, generation, content, Keeping::InHeldStill);
+        if turn.busy {
+            return;
+        }
+        turn.busy = true;
+        drop(turn);
+        let (kept, aside) = (Arc::clone(self), Arc::clone(&steps));
+        let spawned = std::thread::Builder::new()
+            .name("kept-aside".into())
+            .spawn(move || kept.write(&*aside, Keeping::InHeldStill));
+        if let Err(error) = spawned {
+            tracing::warn!(path = %self.path.display(), "{} is written where it was asked: no thread of its own: {error}", self.what);
+            self.write(&*steps, Keeping::InHeldStill);
+        }
+    }
+
+    fn put(turn: &mut Turn, generation: u64, content: Content, keeping: Keeping) {
         if keeping == Keeping::Synced {
             turn.wanted = turn.wanted.max(generation);
         }
@@ -200,16 +240,6 @@ impl Kept {
                 keeping,
             });
         }
-        match keeping {
-            Keeping::InHeldStill => {
-                if !turn.busy {
-                    turn.busy = true;
-                    drop(turn);
-                    self.write(steps, Keeping::InHeldStill);
-                }
-            }
-            Keeping::Synced => self.until_synced(turn, steps, generation),
-        }
     }
 
     /// Everything kept of the file so far is on disk once this returns.
@@ -218,7 +248,8 @@ impl Kept {
         let newest = turn
             .pending
             .as_ref()
-            .map_or(turn.written, |pending| pending.generation.max(turn.written));
+            .map_or(turn.written, |pending| pending.generation.max(turn.written))
+            .max(turn.taken);
         turn.wanted = turn.wanted.max(newest);
         self.until_synced(turn, steps, newest);
     }
@@ -258,7 +289,11 @@ impl Kept {
                 let pending_keeping = turn.pending.as_ref().map(|pending| pending.keeping);
                 match (pending_keeping, may) {
                     (Some(Keeping::InHeldStill), _) | (Some(Keeping::Synced), Keeping::Synced) => {
-                        turn.pending.take().map(Work::Write)
+                        let work = turn.pending.take();
+                        if let Some(taken) = &work {
+                            turn.taken = turn.taken.max(taken.generation);
+                        }
+                        work.map(Work::Write)
                     }
                     (None, Keeping::Synced)
                         if turn.wanted > turn.synced && turn.written > turn.synced =>
@@ -755,6 +790,119 @@ mod tests {
                 "{leave}"
             );
         }
+    }
+
+    /// Steps that hold every write until a test lets them go.
+    struct Gated {
+        recording: Arc<Recording>,
+        open: Mutex<bool>,
+        opened: Condvar,
+    }
+
+    impl Gated {
+        fn let_go(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+    }
+
+    impl Steps for Gated {
+        fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            let open = self.open.lock().unwrap();
+            drop(self.opened.wait_while(open, |open| !*open).unwrap());
+            self.recording.write(path, bytes)
+        }
+        fn sync(&self, path: &Path) -> std::io::Result<()> {
+            self.recording.sync(path)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.recording.rename(from, to)
+        }
+        fn remove(&self, path: &Path) -> std::io::Result<()> {
+            self.recording.remove(path)
+        }
+        fn held_still(&self, edge: Edge) {
+            self.recording.held_still(edge);
+        }
+    }
+
+    /// A file kept aside in a window is put in place from a thread of its
+    /// own, and the window's end waits for that write, however late, and
+    /// then syncs the file and its directory: once the window has ended the
+    /// disk holds what it holds when the file is kept where it is asked.
+    #[test]
+    fn a_file_kept_aside_in_a_window_and_written_late_is_synced_as_the_window_ends() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = kept(directory.path());
+        let recording = Arc::new(Recording::default());
+        let gated = Arc::new(Gated {
+            recording: Arc::clone(&recording),
+            open: Mutex::new(false),
+            opened: Condvar::new(),
+        });
+        let steps: Arc<dyn Steps> = gated.clone();
+        let window = Window::open(Arc::clone(&steps), &[&file]);
+        let generation = file.generation();
+        file.keep_aside(
+            Arc::clone(&steps),
+            generation,
+            Content::Bytes(b"{}".to_vec()),
+        );
+        let (ended, end) = mpsc::channel();
+        std::thread::spawn(move || {
+            window.end();
+            ended.send(()).unwrap();
+        });
+        assert!(
+            end.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the window does not end while the file kept aside is not written"
+        );
+        gated.let_go();
+        end.recv_timeout(Duration::from_secs(10)).unwrap();
+        let path = directory.path().join("held.json");
+        let new = directory.path().join("held.json.new");
+        assert_eq!(
+            recording.steps(),
+            [
+                Step::HeldStill(Edge::Starts),
+                Step::HeldStill(Edge::Ends),
+                Step::Write(new.clone()),
+                Step::Rename(new, path.clone()),
+                Step::Sync(path.clone()),
+                Step::Sync(directory.path().to_owned()),
+            ]
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+    }
+
+    /// Kept aside or kept where it is asked, a file written in a window
+    /// takes the same steps on disk, in the same order, but for where the
+    /// window's end falls among them: unsynced while the window is open, and
+    /// synced with its directory once it has ended.
+    #[test]
+    fn a_file_kept_aside_takes_the_steps_a_file_kept_in_a_window_takes() {
+        let taken = |aside: bool| {
+            let directory = tempfile::tempdir().unwrap();
+            let file = kept(directory.path());
+            let recording = Arc::new(Recording::default());
+            let steps: Arc<dyn Steps> = recording.clone();
+            let window = Window::open(Arc::clone(&steps), &[&file]);
+            let generation = file.generation();
+            let content = Content::Bytes(b"{}".to_vec());
+            match aside {
+                true => file.keep_aside(Arc::clone(&steps), generation, content),
+                false => file.keep(&*steps, generation, content, Keeping::InHeldStill),
+            }
+            window.end();
+            let base = directory.path().to_owned();
+            recording
+                .steps()
+                .into_iter()
+                .filter(|step| !matches!(step, Step::HeldStill(_)))
+                .map(|step| format!("{step:?}").replace(&*base.to_string_lossy(), "<dir>"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(taken(true), taken(false));
     }
 
     #[test]

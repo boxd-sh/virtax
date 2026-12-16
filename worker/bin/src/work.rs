@@ -4250,6 +4250,29 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
+    /// As [`Self::keep_held`] in a held-still window, with the write and the
+    /// rename of the file on a thread of their own: the window's end waits
+    /// for them and syncs the file.
+    fn keep_held_aside(&self) {
+        let (bytes, generation, left) = {
+            let held = lock(&self.held);
+            (
+                serde_json::to_vec_pretty(&*held),
+                self.held_file.generation(),
+                held.left(),
+            )
+        };
+        self.parts.link.heard.keep_left(left);
+        match bytes {
+            Ok(bytes) => self.held_file.keep_aside(
+                Arc::clone(&self.steps),
+                generation,
+                durable::Content::Bytes(bytes),
+            ),
+            Err(error) => tracing::error!("cannot keep what the worker holds: {error:#}"),
+        }
+    }
+
     /// A move's held-still window opens: what is written in it is synced as
     /// it ends, however the code leaves it.
     fn window_opens(&self) -> durable::Window {
@@ -7325,7 +7348,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             self.tap(id, net)?;
         }
         let held = lock(&self.held).0.get(id).cloned().unwrap_or_default();
-        self.keep_held(keeping);
+        match keeping {
+            durable::Keeping::InHeldStill => self.keep_held_aside(),
+            durable::Keeping::Synced => self.keep_held(keeping),
+        }
         Ok(held)
     }
 
