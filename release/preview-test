@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # A preview is never a release: release/preview refuses one off main, refuses a release's version for a preview and a
-# preview's for a release, and computes a publish target in the preview's own bucket, under the branch's name, whatever the branch is called; a
-# build's manifest names its source_ref; release/publish-preview publishes nothing that is not a preview.
+# preview's for a release, and computes a publish target in the preview's own bucket, under the branch's name, whatever
+# the branch is called; a build's manifest names its source_ref; release/publish-preview publishes nothing that is not a
+# preview, finishes a half-published one and writes over nothing.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)

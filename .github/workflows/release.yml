@@ -373,7 +373,8 @@ jobs:
       - sums
     if: github.ref == 'refs/heads/main' && needs.version.outputs.preview != 'true'
     runs-on: blacksmith-4vcpu-ubuntu-2404
-    # The environment's reviewers approve each publish, and it is kept to main.
+    # The environment is kept to main by its branch policy; whether it has
+    # reviewers is the owner's setting.
     environment: release
     permissions:
       # The tag and the draft release, and to see the drafts there are.
@@ -493,9 +494,11 @@ jobs:
           fi
 
   # A preview's publish waits for this: the environment preview must be there,
-  # made by the owner with a branch policy of its own, before a job names it,
-  # for GitHub makes an environment a job names with no rule at all. Until it
-  # is, a preview stops here, saying what is missing.
+  # made by the owner, before a job names it (GitHub makes an environment a job
+  # names with no rule at all), with a branch policy of its own that admits
+  # this branch and not main. Its variables (account, bucket) only a job in it
+  # can read: publish-preview checks them. Until all holds, a preview stops,
+  # saying what is missing.
   preview-ready:
     needs:
       - version
@@ -505,20 +508,42 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Check that the environment preview is there, with a branch policy
+      - name: Check the environment preview's branches
         env:
           GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           if ! environment=$(gh api "repos/$GITHUB_REPOSITORY/environments/preview" 2>/dev/null); then
             echo "::error::there is no environment preview: a preview is published only in an environment of its own, which the owner makes, with a branch policy and an account that can write the preview bucket alone; nothing falls back to the release's" >&2
             exit 1
           fi
-          if ! jq -e '.deployment_branch_policy != null' <<<"$environment" >/dev/null; then
-            echo "::error::the environment preview has no branch policy: it names the branches a preview may be published from" >&2
+          if ! jq -e '.deployment_branch_policy.custom_branch_policies == true' <<<"$environment" >/dev/null; then
+            echo "::error::the environment preview has no branch policy of its own: it names the branches a preview may be published from" >&2
             exit 1
           fi
-          echo "the environment preview is there, with a branch policy"
+          patterns=$(gh api --paginate "repos/$GITHUB_REPOSITORY/environments/preview/deployment-branch-policies" \
+            --jq '.branch_policies[] | select(.type == "branch" or .type == null) | .name')
+          admitted=no
+          while IFS= read -r pattern; do
+            [ -n "$pattern" ] || continue
+            # Word splitting off, globbing on purpose: the policy's name is a pattern.
+            # shellcheck disable=SC2053
+            if [[ main == $pattern ]]; then
+              echo "::error::the environment preview admits main (by '$pattern'): a preview is never published from main" >&2
+              exit 1
+            fi
+            # shellcheck disable=SC2053
+            [[ "$BRANCH" != $pattern ]] || admitted=yes
+          done <<<"$patterns"
+          if [ "$admitted" != yes ]; then
+            echo "::error::the environment preview does not admit the branch $BRANCH: the owner adds a branch to its policy for its previews" >&2
+            exit 1
+          fi
+          if ! jq -e '[.protection_rules[]?.type] | index("required_reviewers")' <<<"$environment" >/dev/null; then
+            echo "The environment preview has no reviewers: whether it has is the owner's setting." >>"$GITHUB_STEP_SUMMARY"
+          fi
+          echo "the environment preview admits $BRANCH and not main"
 
   # A preview's only write outside the run: the attestation (with the branch
   # as its source ref) and its files in the preview bucket under
