@@ -593,6 +593,24 @@ manifest_value() {
     fi
 }
 
+# What a roll of SHA onto a cluster on rules AGREED means when SHA's build applies rules up to TO, newer: the
+# cluster raises itself to TO once every node runs a build that applies it, the leader's wait (raise_after in control's
+# configuration, an hour unless set) after the last of them, and from then on no node can be given a build that
+# applies only AGREED, a build of main among them. Said framed, before the roll and again after a dry run's plan, and no
+# flag leaves it out.
+rules_rise_words() {
+    local sha=$1 agreed=$2 to=$3 bar
+    bar=$(printf '!%.0s' $(seq 100))
+    printf '%s\n' "$bar" \
+        "!!! THE CLUSTER'S RULES RISE: it applies rules $agreed, and ${sha:0:12}'s build applies rules up to $to." \
+        "!!! Once every node runs a build that applies rules $to, the leader raises the cluster to rules $to by itself," \
+        "!!! its wait after the last of them (raise_after in control's configuration: an hour unless set)." \
+        "!!! From then on no node can be given a build that applies only rules $agreed, a build of main among them:" \
+        "!!! there is no going back. To stay able to, roll back before every node runs it, or within that wait;" \
+        "!!! 'vx cluster version' says when the raise is due once every node runs it." \
+        "$bar"
+}
+
 # Refuses SHA when its build cannot apply the rules the cluster agreed, as
 # `vx cluster version` says them (1 when it says none): the build applies the
 # rules its manifest's rules=FROM-TO names, and the first rules only when the
@@ -608,6 +626,9 @@ rules_check() {
     [ -n "$applies" ] || { from=1; to=1; }
     if [ "$from" -le "$agreed" ] && [ "$agreed" -le "$to" ]; then
         say "the cluster applies changes by rules $agreed; ${sha:0:12}'s build applies rules $from to $to$([ -z "$applies" ] && echo ' (its manifest names none: the first only)')"
+        rules_rise=""
+        [ "$to" -le "$agreed" ] || rules_rise=$(rules_rise_words "$sha" "$agreed" "$to")
+        [ -z "$rules_rise" ] || printf '%s\n' "$rules_rise"
         return 0
     fi
     printf 'rollout: refused: the cluster applies changes by rules %s, and %s'"'"'s build applies rules %s to %s%s: a node given it would apply nothing more (or, built before held nodes, apply on by the wrong rules)\n' \
@@ -3269,6 +3290,7 @@ roll() {
         printf '\n----- the calls, in order -----\n'
         printf '  (a worker refuses to roll while a machine runs on it, so its stop has no move to wait for; its unit\n'
         printf '   comes up with a stop timeout of 60 s, made anew when the old one had another, the storage unit 120 s)\n'
+        [ -z "${rules_rise:-}" ] || printf '%s\n' "$rules_rise"
     fi
     # The first-checks move their machine between the workers both ways after
     # the roll: every worker must then hold every library another holds.
@@ -3351,6 +3373,7 @@ roll() {
             end_check "$sha" "$node" || fail "the end-check on $node failed"
         done
         before_line "$sha" "$before_sha"
+        [ -z "${rules_rise:-}" ] || printf '%s\n' "$rules_rise"
         return 0
     fi
     local figures_before
@@ -3364,6 +3387,7 @@ roll() {
         end_check "$sha" "$node" || fail "the end-check on $node failed: nothing more is rolled"
     done
     before_line "$sha" "$before_sha"
+    [ -z "${rules_rise:-}" ] || printf '%s\n' "$rules_rise"
 }
 
 # --- one by one ------------------------------------------------------------------
@@ -3689,6 +3713,7 @@ roll_one_by_one() {
         for node in "${rolling[@]}"; do
             ssh "$node" "sudo bash -s" <<<"$(declare -f worker_plan speaker_wanted module_way module_differs module_loaded_from package_needs package_module_ready); worker_plan $node $node_dir $sha module$(own_args)"
         done
+        [ -z "${rules_rise:-}" ] || printf '%s\n' "$rules_rise"
         printf '\n----- the calls, in order -----\n'
     fi
     local done_workers=() worker target missing figures_before
@@ -3854,6 +3879,7 @@ roll_one_by_one() {
     [ -n "$dry_run" ] && return 0
     verify "$sha" "${nodes[@]}" || fail "a roll one by one onto ${sha:0:12} ended, and not every node it rolled runs it (above)"
     before_line "$sha" "$before_sha"
+    [ -z "${rules_rise:-}" ] || printf '%s\n' "$rules_rise"
 }
 
 # The cross-build gate's checkout: SHA's worker/try and release/ in a new
