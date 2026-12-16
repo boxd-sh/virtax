@@ -2862,6 +2862,14 @@ fn what_another_worker_wraps_in_a_scope_reaches_the_net_of_that_scope_alone() {
         &kernel.sent_by_another_host(&packet, INGRESS, wrapped::SCOPED),
         reason::UNKNOWN_SOURCE,
     );
+    dropped(
+        &kernel.sent_by_another_host(
+            &wrapped_in(VNI, REMOTE, [10, 255, 255, 255]),
+            OTHER_WORKER,
+            wrapped::SCOPED,
+        ),
+        reason::NO_ROUTE,
+    );
     redirected(
         &kernel.sent_by_another_host(&packet, NEW_WORKER, wrapped::SCOPED),
         SCOPED_NEIGHBOUR_TAP,
@@ -3570,6 +3578,21 @@ fn from_the_fabric_a_broadcast_reaches_nobody_and_a_fragment_reaches_its_net_as_
         ),
     );
     dropped(&kernel.sent_by_the_fabric(&group, VNI), reason::NODE);
+    let clusters_broadcast = frame(
+        ROUTER,
+        FAR_ROUTER,
+        ETHERNET_IPV4,
+        &ipv4(
+            BEYOND,
+            [10, 255, 255, 255],
+            protocol::UDP,
+            &udp(5353, 9999, &[0; 8]),
+        ),
+    );
+    dropped(
+        &kernel.sent_by_the_fabric(&clusters_broadcast, VNI),
+        reason::NO_ROUTE,
+    );
     let later = frame(
         ROUTER,
         FAR_ROUTER,
@@ -3696,4 +3719,24 @@ fn what_leaves_a_names_device_reaches_the_net_of_its_routed_network_here_alone()
         &kernel.sent_by_the_names(&answer(NEIGHBOUR)),
         reason::NOT_AN_ANSWER,
     );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn from_the_fabric_a_packet_larger_than_a_machines_frames_reaches_its_net_whole() {
+    let mut kernel = Kernel::endpoint();
+    let large = frame(
+        ROUTER,
+        FAR_ROUTER,
+        ETHERNET_IPV4,
+        &ipv4(
+            BEYOND,
+            NEIGHBOUR,
+            protocol::UDP,
+            &udp(5353, 9999, &[0x5a; 2000]),
+        ),
+    );
+    let run = kernel.sent_by_the_fabric(&large, VNI);
+    redirected(&run, SCOPED_NEIGHBOUR_TAP);
+    delivered_as_from_the_gateway(&run, &large, NEIGHBOUR);
 }

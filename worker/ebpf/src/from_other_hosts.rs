@@ -52,14 +52,19 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 5]) -> Outcome {
         return Decision::Drop(Reason::Short).into();
     };
     let destination = packet.ip.destination;
-    if nodes::reaches_many(destination, config) {
+    let scoped = matches!(
+        wrapping.wrapped,
+        wrapped::SCOPED | wrapped::SCOPED_SENT_ON | wrapped::FABRIC
+    );
+    let many = match scoped {
+        true => nodes::reaches_every(destination),
+        false => nodes::reaches_many(destination, config),
+    };
+    if many {
         return Decision::Drop(Reason::Node).into();
     }
     // Kinds 5 to 7 come only from a worker that has a connected net or an endpoint, which is of a build that knows them (the wiring's condition); a build before reads them as normal.
-    if matches!(
-        wrapping.wrapped,
-        wrapped::SCOPED | wrapped::SCOPED_SENT_ON | wrapped::FABRIC
-    ) {
+    if scoped {
         return connected::from_other_hosts(
             frame,
             &packet,

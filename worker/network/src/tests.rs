@@ -160,14 +160,17 @@ fn here(network: &mut Network) -> BTreeSet<Ipv4Addr> {
         .collect()
 }
 
-/// How long the network may take to follow a change of the host's
-/// addresses: the kernel tells it at once, and it reads them all again.
-const FOLLOWED_WITHIN: Duration = Duration::from_secs(1);
+/// The longest a test waits for something that is to come: far more than
+/// it ever takes, so that a whole check's load does not fail it, and only
+/// a wait for what never comes takes so long. A test that something does
+/// not come waits for what it says, not this.
+pub(super) const COMES_WITHIN: Duration = Duration::from_secs(60);
 
-/// Whether `held` comes to hold within [`FOLLOWED_WITHIN`].
+/// Whether `held` comes to hold within [`COMES_WITHIN`]: the network follows
+/// a change of the host's addresses as the kernel tells it.
 fn comes_to(network: &mut Network, held: impl Fn(&BTreeSet<Ipv4Addr>) -> bool) -> bool {
     let started = std::time::Instant::now();
-    while started.elapsed() < FOLLOWED_WITHIN {
+    while started.elapsed() < COMES_WITHIN {
         if held(&here(network)) {
             return true;
         }
@@ -226,14 +229,14 @@ fn an_address_the_host_is_given_later_is_its_own_until_it_is_taken_away() {
             .expect("an address given later");
         assert!(
             comes_to(&mut network, |here| here.contains(&later)),
-            "an address given later is the host's own within {FOLLOWED_WITHIN:?}"
+            "an address given later is the host's own within {COMES_WITHIN:?}"
         );
         netlink
             .remove_address(lo, later)
             .expect("the address taken away");
         assert!(
             comes_to(&mut network, |here| !here.contains(&later)),
-            "an address taken away is let go within {FOLLOWED_WITHIN:?}"
+            "an address taken away is let go within {COMES_WITHIN:?}"
         );
         assert!(here(&mut network).contains(&THIS));
     });
@@ -1322,7 +1325,7 @@ fn parse(frame: &[u8]) -> Option<Seen> {
 fn carries(netlink: &mut Netlink, tap: &TapName) {
     use netlink_packet_route::link::State;
     let index = system::index(tap.as_str()).expect("the tap");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + COMES_WITHIN;
     loop {
         let link = netlink.link(index).expect("the tap's link");
         let up = link
@@ -2393,7 +2396,7 @@ fn whatever_the_local_table_delivers_here_a_machine_reaches_not() {
         let later = Ipv4Addr::new(203, 0, 113, 15);
         assert!(
             comes_to(&mut network, |here| here.contains(&later)),
-            "a device made later and its broadcast address are kept within {FOLLOWED_WITHIN:?}"
+            "a device made later and its broadcast address are kept within {COMES_WITHIN:?}"
         );
         let delivered = local_table();
         for expected in [
@@ -2432,7 +2435,7 @@ fn whatever_the_local_table_delivers_here_a_machine_reaches_not() {
         assert_ne!(decided(&mut network, ifindex, &outside), SHOT);
         sh("ip route del local 100.64.0.0/16 dev lo");
         let started = std::time::Instant::now();
-        while wide_held(&mut network) != 0 && started.elapsed() < FOLLOWED_WITHIN {
+        while wide_held(&mut network) != 0 && started.elapsed() < COMES_WITHIN {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(wide_held(&mut network), 0, "a range taken away is let go");

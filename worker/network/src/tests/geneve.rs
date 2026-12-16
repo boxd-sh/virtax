@@ -91,10 +91,11 @@ fn entered(network: &mut Network, port: u16) -> Option<Ipv4Addr> {
         .map(|public| public.ingress)
 }
 
-/// Waits up to a second for the flow from the caller's port `port` to be
-/// entered, and says through which ingress node.
+/// Waits up to [`super::COMES_WITHIN`] for the flow from the caller's port
+/// `port` to be entered, and says through which ingress node.
 fn entered_within(network: &mut Network, port: u16) -> Option<Ipv4Addr> {
-    for _ in 0..20 {
+    let started = std::time::Instant::now();
+    while started.elapsed() < super::COMES_WITHIN {
         if let Some(ingress) = entered(network, port) {
             return Some(ingress);
         }

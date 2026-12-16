@@ -157,7 +157,7 @@ fn decide(ctx: &TcContext, config: &Config, vni: u32) -> Decision {
         return Decision::Drop(Reason::Short);
     };
     let destination = packet.ip.destination;
-    if nodes::reaches_many(destination, config) {
+    if nodes::reaches_every(destination) {
         return Decision::Drop(Reason::Node);
     }
     match maps::scoped_net(Scoped {
