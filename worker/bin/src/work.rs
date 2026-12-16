@@ -874,6 +874,10 @@ struct Shared<C, P> {
     routed: Mutex<Option<virtax_network::Routes>>,
     /// What the host's speaker is to be told, when this host has an endpoint.
     speaker: Option<tokio::sync::watch::Sender<crate::speaker::Told>>,
+    /// What the host's speaker has answered for.
+    announced: Option<tokio::sync::watch::Receiver<crate::speaker::Told>>,
+    /// The nets of machines announced before the routes place them here.
+    early: Mutex<BTreeMap<MachineId, Vec<crate::speaker::Early>>>,
     untapped: Mutex<Option<virtax_network::TapName>>,
     called_off: Mutex<BTreeMap<MachineId, PointId>>,
     bringing: Mutex<BTreeMap<MemoryLayerName, Instant>>,
@@ -1084,6 +1088,10 @@ struct GoneCopy {
     told: Arc<AtomicBool>,
 }
 
+/// How long a machine's start, and a move's getting ready, wait for the
+/// host's speaker to announce the machine's nets on connected networks.
+const ANNOUNCING_AT_MOST: Duration = Duration::from_secs(30);
+
 /// How long a worker is told that a still copy is gone before it is given up.
 const TELLING_GONE: Duration = Duration::from_secs(600);
 
@@ -1224,6 +1232,94 @@ impl<C, P> Deref for Hand<C, P> {
 }
 
 impl<C: Cluster, P: Processes> Shared<C, P> {
+    /// Brings what the speaker is to be told to every connected network, the
+    /// nets the routes place here and the early ones.
+    fn tell_speaker(
+        &self,
+        routes: &virtax_network::Routes,
+        network: &Mutex<virtax_network::Network>,
+    ) {
+        let Some(speaker) = &self.speaker else {
+            return;
+        };
+        let connected = self.parts.cluster.connected();
+        let wanted = {
+            let network = network.lock().expect("the network is not poisoned");
+            let tapped = |tap: &virtax_network::TapName| network.is_tapped(tap);
+            let mut early = lock(&self.early);
+            early.retain(|_, nets| crate::speaker::early_stays(nets, routes, &tapped));
+            let early: Vec<crate::speaker::Early> = early.values().flatten().cloned().collect();
+            crate::speaker::wanted(connected, routes, &tapped, &early)
+        };
+        speaker.send_if_modified(|told| {
+            let changed = *told != wanted;
+            if changed {
+                *told = wanted;
+            }
+            changed
+        });
+    }
+
+    /// The routes as the cluster's state has them now, with the network.
+    fn routes_now(&self) -> Option<(virtax_network::Routes, Arc<Mutex<virtax_network::Network>>)> {
+        let network = self.parts.network.clone()?;
+        let prefix = self.parts.paths.taps.clone();
+        let routes = self
+            .parts
+            .cluster
+            .routes(&|machine, net| crate::vmm::tap_name(&prefix, machine, net))?;
+        Some((routes, network))
+    }
+
+    /// Tells the speaker now, without waiting for the loop's next pass.
+    fn tell_speaker_now(&self) {
+        if let Some((routes, network)) = self.routes_now() {
+            self.tell_speaker(&routes, &network);
+        }
+    }
+
+    /// Has the speaker announce the nets of `id` that are on a connected
+    /// network, wherever the routes place the machine now, and waits at most
+    /// [`ANNOUNCING_AT_MOST`] for its answer: whether it answered for every
+    /// one of them. A host with no endpoint announces nothing and waits for
+    /// nothing.
+    async fn announce(&self, id: &MachineId) -> bool {
+        let Some(mut announced) = self.announced.clone() else {
+            return true;
+        };
+        let Some((routes, network)) = self.routes_now() else {
+            return true;
+        };
+        let early = crate::speaker::early_of(&id.0, &routes, &|net| {
+            crate::vmm::tap_name(&self.parts.paths.taps, &id.0, net)
+        });
+        if early.is_empty() {
+            return true;
+        }
+        lock(&self.early).insert(id.clone(), early.clone());
+        self.tell_speaker(&routes, &network);
+        let connected = self.parts.cluster.connected();
+        tokio::time::timeout(ANNOUNCING_AT_MOST, async {
+            loop {
+                if crate::speaker::holds(&announced.borrow_and_update(), &connected, &early) {
+                    return;
+                }
+                if announced.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// Withdraws what was announced early for `id`: a move called off.
+    fn unannounce(&self, id: &MachineId) {
+        if lock(&self.early).remove(id).is_some() {
+            self.tell_speaker_now();
+        }
+    }
+
     /// The rest of a switch, all but sending its last: what this worker's last
     /// switches took, the median of them, or [`straight::SWITCH_FIXED`] before
     /// it made any.
@@ -1941,6 +2037,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 in_background: Mutex::default(),
                 routed: Mutex::default(),
                 speaker: None,
+                announced: None,
+                early: Mutex::default(),
                 untapped: Mutex::default(),
                 called_off: Mutex::default(),
                 bringing: Mutex::default(),
@@ -2041,9 +2139,16 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     }
 
     /// Keeps `told` to what the host's speaker is to be told: every connected
-    /// network and every net of one at this host.
-    pub fn with_speaker(mut self, told: tokio::sync::watch::Sender<crate::speaker::Told>) -> Self {
-        self.shared_mut().speaker = Some(told);
+    /// network and every net of one at this host; `announced` is what it has
+    /// answered for, which a machine's start and a move wait on.
+    pub fn with_speaker(
+        mut self,
+        told: tokio::sync::watch::Sender<crate::speaker::Told>,
+        announced: tokio::sync::watch::Receiver<crate::speaker::Told>,
+    ) -> Self {
+        let shared = self.shared_mut();
+        shared.speaker = Some(told);
+        shared.announced = Some(announced);
         self
     }
 
@@ -3513,20 +3618,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         else {
             return;
         };
-        if let Some(speaker) = &self.shared.speaker {
-            let connected = self.shared.parts.cluster.connected();
-            let wanted = {
-                let network = network.lock().expect("the network is not poisoned");
-                crate::speaker::wanted(connected, &routes, &|tap| network.is_tapped(tap))
-            };
-            speaker.send_if_modified(|told| {
-                let changed = *told != wanted;
-                if changed {
-                    *told = wanted;
-                }
-                changed
-            });
-        }
+        self.shared.tell_speaker(&routes, &network);
         let again = network
             .lock()
             .expect("the network is not poisoned")
@@ -5988,6 +6080,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
         }
         tracing::info!(%id, taps = ?nets.iter().map(|(tap, _, _)| tap.as_str()).collect::<Vec<_>>(), frames = redirect::COMING_QUEUE, "the taps of a coming machine hold this many frames a queue while it is on its way");
+        if !self.announce(id).await {
+            self.unannounce(id);
+            bail!(
+                "the host's speaker did not announce the nets of {id} on its connected networks within {} s: this worker is not ready for the switch",
+                ANNOUNCING_AT_MOST.as_secs()
+            );
+        }
         let (socket, mut orders) = self.spare().await?;
         let held = orders
             .hold(vmm::HoldRequest {
@@ -6125,6 +6224,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             });
         if !switched_here {
             self.arriving(id, false);
+            self.unannounce(id);
         }
         lock(&self.last_parts).retain(|(machine, _), _| machine != id);
         if let Err(error) = self.expect_attempt(id, None).await {
@@ -7205,6 +7305,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             durable::Window::ends(window);
             self.give_up_machine(id, Leaving::Stays).await?;
             return Err(refused);
+        }
+        if !self.shared.announce(id).await {
+            tracing::warn!(%id, at_most_s = ANNOUNCING_AT_MOST.as_secs(), "the host's speaker did not announce the machine's nets on its connected networks in time: it runs, and they are announced as the speaker answers");
         }
         let restored = match (&prepared, carried) {
             (Some(Prepared::Ready), Some(state)) => match self.restore(id, wanted, state).await {

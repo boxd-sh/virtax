@@ -79,14 +79,83 @@ impl Network {
 /// Every connected network by its id.
 pub type Told = BTreeMap<String, Network>;
 
+/// A net of a machine that is to run here or is on its way here, announced
+/// before the routes place it here: before it runs, and on a move before
+/// this worker says it is ready for the switch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Early {
+    pub network: String,
+    pub address: Ipv4Addr,
+    pub tap: virtax_network::TapName,
+}
+
+/// The nets of machine `owner` on connected networks, as the routes have
+/// them wherever they place it, with the taps they are to have here.
+pub fn early_of(
+    owner: &str,
+    routes: &virtax_network::Routes,
+    tap: &dyn Fn(&str) -> String,
+) -> Vec<Early> {
+    routes
+        .nets
+        .iter()
+        .filter(|net| net.owner == owner && matches!(net.scope, virtax_network::Scope::Evpn(_)))
+        .filter_map(|net| {
+            Some(Early {
+                network: net.network.as_str().to_owned(),
+                address: net.address,
+                tap: tap(&net.name).parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+/// Whether a machine's early nets are still to be told as early: until the
+/// routes place every one of them here, which tells them from then on, or
+/// none of its taps is left here, the move called off or the start given up.
+pub fn early_stays(
+    nets: &[Early],
+    routes: &virtax_network::Routes,
+    tapped: &dyn Fn(&virtax_network::TapName) -> bool,
+) -> bool {
+    let placed = |early: &Early| {
+        routes.nets.iter().any(
+            |net| matches!(&net.place, virtax_network::Place::Here { tap } if *tap == early.tap),
+        )
+    };
+    nets.iter().any(|early| tapped(&early.tap)) && !nets.iter().all(placed)
+}
+
+/// Whether the speaker has announced every one of `nets` it is to: those of
+/// a network connected and fit to be told.
+pub fn holds(announced: &Told, connected: &Told, nets: &[Early]) -> bool {
+    nets.iter()
+        .all(|early| match connected.get(&early.network) {
+            Some(network) if network.unfit().is_none() => announced
+                .get(&early.network)
+                .is_some_and(|told| told.nets.contains(&early.address)),
+            Some(_) | None => true,
+        })
+}
+
 /// `connected` with the nets of each that are at this host: those of its
 /// machines here whose tap carries them, from the moment the machine is to
-/// run here until it no longer runs or is paused here.
+/// run here until it no longer runs or is paused here, and the `early` ones
+/// whose tap is made.
 pub fn wanted(
     mut connected: Told,
     routes: &virtax_network::Routes,
     tapped: &dyn Fn(&virtax_network::TapName) -> bool,
+    early: &[Early],
 ) -> Told {
+    for net in early {
+        if !tapped(&net.tap) {
+            continue;
+        }
+        if let Some(network) = connected.get_mut(&net.network) {
+            network.nets.insert(net.address);
+        }
+    }
     for net in &routes.nets {
         let (virtax_network::Scope::Evpn(_), virtax_network::Place::Here { tap }) =
             (&net.scope, &net.place)
@@ -460,12 +529,18 @@ impl Talk {
     }
 }
 
-/// Keeps the speaker at `socket` told of what `wanted` holds, from the first
+/// Keeps the speaker at `socket` told of what `wanted` holds, and
+/// `announced` to what it has answered for, from the first
 /// time it answers to `stop`: everything at once when the worker starts and
 /// whenever it finds the speaker started anew, and what changes as it
 /// changes. While the speaker is not there it says so once and tries again
 /// each second.
-pub async fn tell(socket: PathBuf, mut wanted: watch::Receiver<Told>, stop: CancellationToken) {
+pub async fn tell(
+    socket: PathBuf,
+    mut wanted: watch::Receiver<Told>,
+    announced: watch::Sender<Told>,
+    stop: CancellationToken,
+) {
     let mut talk = Talk::new(&socket);
     let mut seen = tokio::time::interval(SEEN_EVERY);
     seen.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -474,6 +549,13 @@ pub async fn tell(socket: PathBuf, mut wanted: watch::Receiver<Told>, stop: Canc
         let told = talk.tell(&now).await;
         let settled = told.is_ok();
         talk.handle(told);
+        announced.send_if_modified(|said| {
+            let changed = *said != talk.told;
+            if changed {
+                said.clone_from(&talk.told);
+            }
+            changed
+        });
         tokio::select! {
             () = stop.cancelled() => return,
             changed = wanted.changed() => {

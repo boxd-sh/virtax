@@ -10,7 +10,7 @@ use tonic::{Request, Response, Status};
 use virtax_fabric::service::proto;
 use virtax_fabric::service::proto::speaker_server::{Speaker, SpeakerServer};
 
-use super::{Evpn, HELD, Network, Sessions, Step, Told, steps, wanted};
+use super::{Early, Evpn, HELD, Network, Sessions, Step, Told, early_stays, holds, steps, wanted};
 
 fn network(vni: u32, nets: &[Ipv4Addr]) -> Network {
     Network {
@@ -166,7 +166,7 @@ fn the_nets_told_are_those_of_connected_networks_whose_tap_carries_them_here() {
     };
     let carried = |name: &TapName| name.as_str() != "vx-b";
     assert_eq!(
-        wanted(told(&[("n", network(1, &[]))]), &routes, &carried),
+        wanted(told(&[("n", network(1, &[]))]), &routes, &carried, &[]),
         told(&[("n", network(1, &[A]))])
     );
 }
@@ -331,7 +331,8 @@ async fn the_speaker_is_told_everything_at_its_start_then_what_changes_and_every
     let at = socket(&directory);
     let (wanted, telling) = watch::channel(told(&[("n", network(1, &[A]))]));
     let stop = CancellationToken::new();
-    let telling = tokio::spawn(super::tell(at.clone(), telling, stop.clone()));
+    let (answered, _announced) = watch::channel(Told::new());
+    let telling = tokio::spawn(super::tell(at.clone(), telling, answered, stop.clone()));
 
     tokio::time::sleep(Duration::from_millis(300)).await;
     let first = StandIn::default();
@@ -381,7 +382,8 @@ async fn a_speaker_that_forgot_a_network_is_told_everything_again() {
     let serving = serve(&stand_in, &at);
     let (wanted, telling) = watch::channel(told(&[("n", network(1, &[]))]));
     let stop = CancellationToken::new();
-    let telling = tokio::spawn(super::tell(at.clone(), telling, stop.clone()));
+    let (answered, _announced) = watch::channel(Told::new());
+    let telling = tokio::spawn(super::tell(at.clone(), telling, answered, stop.clone()));
     until("told", || !stand_in.heard().is_empty()).await;
     stand_in.known.lock().unwrap().clear();
     wanted.send_replace(told(&[("n", network(1, &[A]))]));
@@ -390,6 +392,117 @@ async fn a_speaker_that_forgot_a_network_is_told_everything_again() {
             == Some(&Heard::Know(vec![(String::from("n"), vec![A.to_string()])]))
     })
     .await;
+    stop.cancel();
+    telling.await.unwrap();
+    serving.end().await;
+}
+
+fn early(network: &str, address: Ipv4Addr, tap: &str) -> Early {
+    Early {
+        network: String::from(network),
+        address,
+        tap: tap.parse().expect("a tap name"),
+    }
+}
+
+fn placed_here(address: Ipv4Addr, tap: &str) -> virtax_network::Routes {
+    use virtax_network::{Egress, NetRoute, NetworkId, Place, Position, Routes, Scope, Vni};
+    Routes {
+        nets: vec![NetRoute {
+            scope: Scope::Evpn(Vni::new(1).expect("a number")),
+            address,
+            network: NetworkId::new("n"),
+            place: Place::Here {
+                tap: tap.parse().expect("a tap name"),
+            },
+            egress: Egress::Everything,
+            at: Position(1),
+            owner: String::new(),
+            name: String::new(),
+        }],
+        ..Routes::default()
+    }
+}
+
+#[test]
+fn a_machine_on_its_way_here_has_its_nets_told_while_its_tap_is_made_though_the_routes_place_it_elsewhere()
+ {
+    let coming = [early("n", A, "vx-a"), early("unknown", B, "vx-b")];
+    let none = virtax_network::Routes::default();
+    assert_eq!(
+        wanted(told(&[("n", network(1, &[]))]), &none, &|_| true, &coming),
+        told(&[("n", network(1, &[A]))]),
+        "a net of a network that is not connected is not told"
+    );
+    assert_eq!(
+        wanted(told(&[("n", network(1, &[]))]), &none, &|_| false, &coming),
+        told(&[("n", network(1, &[]))]),
+        "nor one whose tap is gone"
+    );
+}
+
+#[test]
+fn early_nets_stay_until_the_routes_place_them_here_or_their_taps_are_gone() {
+    let coming = [early("n", A, "vx-a")];
+    let none = virtax_network::Routes::default();
+    assert!(early_stays(&coming, &none, &|_| true));
+    assert!(
+        !early_stays(&coming, &none, &|_| false),
+        "the move was called off"
+    );
+    assert!(
+        !early_stays(&coming, &placed_here(A, "vx-a"), &|_| true),
+        "the routes tell it from now on"
+    );
+}
+
+#[test]
+fn a_machine_waits_only_for_the_nets_of_networks_connected_and_fit_to_be_told() {
+    let coming = [early("n", A, "vx-a"), early("unknown", B, "vx-b")];
+    let connected = told(&[("n", network(1, &[]))]);
+    assert!(!holds(
+        &told(&[("n", network(1, &[]))]),
+        &connected,
+        &coming
+    ));
+    assert!(holds(
+        &told(&[("n", network(1, &[A]))]),
+        &connected,
+        &coming
+    ));
+    let mut unfit = network(1, &[]);
+    unfit.evpn.export.clear();
+    assert!(
+        holds(&Told::new(), &told(&[("n", unfit)]), &coming),
+        "a network the speaker would refuse is never told, so nothing waits for it"
+    );
+}
+
+#[tokio::test]
+async fn what_the_speaker_answered_for_is_published_as_announced() {
+    let directory = tempfile::tempdir().unwrap();
+    let at = socket(&directory);
+    let stand_in = StandIn::default();
+    let serving = serve(&stand_in, &at);
+    let (wanted, telling) = watch::channel(told(&[("n", network(1, &[]))]));
+    let (answered, mut announced) = watch::channel(Told::new());
+    let stop = CancellationToken::new();
+    let telling = tokio::spawn(super::tell(at.clone(), telling, answered, stop.clone()));
+    wanted.send_replace(told(&[("n", network(1, &[A]))]));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !holds(
+            &announced.borrow_and_update(),
+            &told(&[("n", network(1, &[]))]),
+            &[early("n", A, "vx-a")],
+        ) {
+            announced.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("announced once the speaker answered");
+    assert!(stand_in.heard().iter().any(|heard| matches!(heard,
+        Heard::Hold(network, address) if network == "n" && *address == A.to_string())
+        || matches!(heard, Heard::Know(connected) if connected == &vec![(String::from("n"), vec![A.to_string()])])));
     stop.cancel();
     telling.await.unwrap();
     serving.end().await;
