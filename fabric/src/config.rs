@@ -2,7 +2,6 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU32;
 
-use ipnet::Ipv4Net;
 use serde::Deserialize;
 use virtax_fabric_endpoint::{Block, Judged, Number, Said};
 
@@ -33,7 +32,7 @@ pub struct EndpointAddress(Ipv4Addr);
 impl EndpointAddress {
     #[must_use]
     pub fn new(address: Ipv4Addr) -> Option<Self> {
-        a_host_may_have(address).then_some(Self(address))
+        virtax_fabric_endpoint::a_host_may_have(address).then_some(Self(address))
     }
 
     #[must_use]
@@ -111,17 +110,6 @@ pub enum Value {
     Other(serde::de::IgnoredAny),
 }
 
-fn a_host_may_have(address: Ipv4Addr) -> bool {
-    let [first, ..] = address.octets();
-    !(address.is_unspecified()
-        || address.is_broadcast()
-        || address.is_loopback()
-        || address.is_multicast()
-        || address.is_link_local()
-        || first == 0
-        || first >= 240)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Node {
     /// The address the node is reached at. The configuration may give a host name
@@ -129,7 +117,7 @@ pub struct Node {
     /// address half of link-in-use are not checked. On the host the speaker
     /// resolves the name and always gives one.
     pub address: Option<Ipv4Addr>,
-    pub machines: Ipv4Net,
+    pub machines: Block,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,8 +214,6 @@ impl Written {
         };
         // A node known by a name alone: 0.0.0.0 is never an endpoint, so it is never "the node".
         let node_address = node.address.unwrap_or(Ipv4Addr::UNSPECIFIED);
-        let machines =
-            Block::parse(&node.machines.to_string()).expect("an IPv4 block is written as one");
         let judged = virtax_fabric_endpoint::endpoint(
             Said {
                 number,
@@ -236,7 +222,7 @@ impl Written {
             },
             Judged {
                 node: IpAddr::V4(node_address),
-                machines,
+                machines: node.machines,
             },
         )
         .map_err(Why::from)?;
@@ -244,7 +230,7 @@ impl Written {
             as_number: NonZeroU32::new(judged.number.get())
                 .map(AsNumber)
                 .ok_or(Why::AsNotANumber)?,
-            endpoint: EndpointAddress::new(judged.address).ok_or(Why::EndpointNotAnAddress)?,
+            endpoint: EndpointAddress(judged.address),
             links: judged
                 .links
                 .iter()

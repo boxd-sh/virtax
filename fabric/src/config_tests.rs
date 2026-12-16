@@ -13,7 +13,7 @@ impl Cards for Host {
 fn node() -> Node {
     Node {
         address: Some(Ipv4Addr::new(192, 0, 2, 10)),
-        machines: "10.64.0.0/10".parse().expect("a block"),
+        machines: virtax_fabric_endpoint::Block::parse("10.64.0.0/10").expect("a block"),
     }
 }
 

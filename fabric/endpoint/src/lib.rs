@@ -190,7 +190,7 @@ fn number(said: Option<Number>) -> Result<AsNumber, NotAnEndpoint> {
 /// Whether a host can have `address` as its own: not the address of no
 /// host or of this network, not this host itself, not one good on one link
 /// only, not a group's, not every host's, and not one kept back from use.
-fn a_host_s(address: Ipv4Addr) -> bool {
+pub fn a_host_may_have(address: Ipv4Addr) -> bool {
     !(address.octets()[0] == 0
         || address.is_loopback()
         || address.is_link_local()
@@ -209,7 +209,7 @@ pub fn endpoint(said: Said<'_>, judged: Judged) -> Result<Endpoint, NotAnEndpoin
         .ok_or(NotAnEndpoint::EndpointMissing)?
         .parse()
         .ok()
-        .filter(|address| a_host_s(*address))
+        .filter(|address| a_host_may_have(*address))
         .ok_or(NotAnEndpoint::EndpointNotAnAddress)?;
     if judged.node == IpAddr::V4(address) {
         return Err(NotAnEndpoint::EndpointIsTheNode);

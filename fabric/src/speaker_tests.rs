@@ -33,7 +33,7 @@ fn config() -> EvpnConfig {
     }
     .read(Node {
         address: None,
-        machines: "10.64.0.0/10".parse().expect("a block"),
+        machines: virtax_fabric_endpoint::Block::parse("10.64.0.0/10").expect("a block"),
     })
     .expect("an endpoint")
 }

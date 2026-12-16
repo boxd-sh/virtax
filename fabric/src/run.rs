@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ipnet::Ipv4Net;
 use nix::sys::stat::{Mode, umask};
 use serde::Deserialize;
 use tokio::sync::mpsc;
@@ -122,16 +121,13 @@ pub async fn run(
         path: configuration.to_owned(),
         why: error.to_string(),
     })?;
-    let machines: Ipv4Net = view
-        .common
-        .addresses
-        .as_deref()
-        .unwrap_or(MACHINES)
-        .parse()
-        .map_err(|error| Begin::NotAConfiguration {
+    let addresses = view.common.addresses.as_deref().unwrap_or(MACHINES);
+    let machines = virtax_fabric_endpoint::Block::parse(addresses).ok_or_else(|| {
+        Begin::NotAConfiguration {
             path: configuration.to_owned(),
-            why: format!("addresses: {error}"),
-        })?;
+            why: format!("addresses: {addresses} is not an IPv4 block"),
+        }
+    })?;
     let node = Node {
         address: Some(
             node_address(&view.own.at).ok_or_else(|| Begin::NodeNotFound(view.own.at.clone()))?,
