@@ -100,6 +100,12 @@ fn made(shape: Shape) -> State {
         let network = format!("net-{}", at % shape.networks);
         machine(&mut state, &format!("mch-{at:04}"), &network);
     }
+    for at in 0..shape.machines / 10 {
+        let Ok(_) = state.put::<crate::state::Carried>(crate::state::CarriedPoint::new(
+            format!("pnt-{at:04}"),
+            format!("pnt-hidden-{at:04}"),
+        ));
+    }
     let _ = state.take_touched();
     state
 }
@@ -258,21 +264,22 @@ fn costs(shape: Shape) -> Vec<(&'static str, crate::state::Cost, crate::state::C
 }
 
 #[test]
-fn a_change_costs_the_same_on_a_cluster_ten_times_larger() {
+fn a_change_costs_the_same_on_a_cluster_ten_times_larger_but_where_held() {
     let nightly = costs(NIGHTLY);
     let larger = costs(LARGER);
+    let outside_pool = |cost: &crate::state::Cost, pool: &crate::state::Cost| {
+        (
+            cost.read - pool.read,
+            cost.walks - pool.walks,
+            cost.walked - pool.walked,
+            cost.written - pool.written,
+        )
+    };
     for ((name, small, small_pool), (_, large, large_pool)) in nightly.iter().zip(&larger) {
-        let without_pool = |cost: &crate::state::Cost, pool: &crate::state::Cost| {
-            (
-                cost.read - pool.read,
-                cost.walks - pool.walks,
-                cost.written - pool.written,
-            )
-        };
         assert_eq!(
-            without_pool(small, small_pool),
-            without_pool(large, large_pool),
-            "{name}: reads, walks and writes outside the pool pass"
+            outside_pool(small, small_pool),
+            outside_pool(large, large_pool),
+            "{name}: reads, walks, rows walked and writes outside the pool pass"
         );
         assert_eq!(
             (small_pool.walks, small_pool.written),
@@ -280,26 +287,37 @@ fn a_change_costs_the_same_on_a_cluster_ten_times_larger() {
             "{name}: the pool pass's walks and writes"
         );
     }
-    let read = |costs: &[(&str, crate::state::Cost, crate::state::Cost)], at: usize| {
-        (costs[at].1.read, costs[at].1.walks, costs[at].1.written)
-    };
-    assert_eq!(read(&nightly, 0), (3, 1, 0), "a no-op include");
-    assert_eq!(
-        read(&larger, 0),
-        (3, 1, 0),
-        "a no-op include, ten times larger"
-    );
-    assert_eq!(read(&nightly, 1), (5, 1, 1), "a phase change");
-    assert_eq!(
-        read(&larger, 1),
-        (5, 1, 1),
-        "a phase change, ten times larger"
-    );
-    for costs in [&nightly, &larger] {
+    let count = |n: usize| u64::try_from(n).expect("few");
+    for (costs, shape) in [(&nightly, NIGHTLY), (&larger, LARGER)] {
+        let carried = count(shape.machines / 10);
+        for (at, name, counted) in [
+            (0, "a no-op include", (3, 1, 0)),
+            (1, "a phase change", (5, 1, 1)),
+        ] {
+            assert_eq!(
+                (costs[at].1.read, costs[at].1.walks, costs[at].1.written),
+                counted,
+                "{name}: reads, walks and writes as counted on a run of this test, not worked out from the code"
+            );
+            assert_eq!(
+                costs[at].2.walked, carried,
+                "{name}: the pool pass walks every carried point (pool.rs hidden_points), whatever the change: \
+                 it grows with the cluster, and is held here only so that it grows no further"
+            );
+        }
         assert_eq!(
-            read(costs, 2),
+            costs[1].1.read, 5,
+            "a phase change reads five rows, as counted on a run of this test"
+        );
+        assert_eq!(
+            costs[2].2.walked, carried,
+            "a report that changes a worker's memory has the pool pass walk every carried point, as any change \
+             does: held, as above"
+        );
+        assert_eq!(
+            (costs[2].1.read, costs[2].1.walks, costs[2].1.written),
             (3, 1, 1),
-            "a report that changes a worker's memory, pool pass and all"
+            "a report that changes a worker's memory, pool pass and all, as counted on a run of this test"
         );
     }
 }

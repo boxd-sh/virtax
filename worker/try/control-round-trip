@@ -22,6 +22,7 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -35,13 +36,27 @@ PATIENCE = 30.0
 
 
 def into_namespace():
-    """Runs this script again in a network namespace of its own, and exits with what it exits with."""
+    """Runs this script again in a network namespace of its own, and exits with what it exits with. Ctrl-C is left
+    to the run inside, which stops its control node and removes its keep: this one ignores it while it waits, so that
+    it does not kill the run inside before that is done."""
     again = [sys.executable, "-I", os.path.abspath(__file__), *sys.argv[1:]]
     env = dict(os.environ, **{INSIDE: "1"})
     for wrap in (["unshare", "-rn"], ["sudo", "-n", "--preserve-env=" + INSIDE, "unshare", "-n"]):
         if subprocess.run([*wrap, "true"], capture_output=True).returncode == 0:
-            sys.exit(subprocess.run([*wrap, *again], env=env).returncode)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            inside = subprocess.Popen([*wrap, *again], env=env)
+            sys.exit(inside.wait())
     sys.exit("control-round-trip: no network namespace can be made here (unshare -rn, or sudo -n unshare -n)")
+
+
+def alone():
+    """Refuses to go on unless the only network link here is the loopback: a namespace of its own, whatever the
+    environment says. A control node started beside the serving one, on its ports, is what this must never do."""
+    links = subprocess.run(["ip", "-o", "link"], capture_output=True, text=True, check=True).stdout.splitlines()
+    names = [line.split(":")[1].strip() for line in links if line.count(":") >= 2]
+    if names != ["lo"]:
+        sys.exit(f"control-round-trip: not in a network namespace of its own (links {', '.join(names)}); "
+                 f"it starts no control node here")
 
 
 def waited(what, attempt):
@@ -74,6 +89,8 @@ def main():
     args = flags.parse_args()
     if os.environ.get(INSIDE) != "1":
         into_namespace()
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    alone()
     control, vx = os.path.abspath(args.control), os.path.abspath(args.vx)
     subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
     directory = tempfile.mkdtemp(prefix="control-round-trip-", dir=args.under)
@@ -131,4 +148,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit("control-round-trip: stopped; its control node is stopped and its keep removed, unless --keep")

@@ -104,11 +104,11 @@ fn a_member_written_in_place_frees_nothing_and_costs_the_same_however_many_layer
             usize::try_from(layers).expect("few"),
             "{layers} layers: its places stay held"
         );
-        costs.push((cost.read, cost.walks));
+        costs.push((cost.read, cost.walks, cost.walked));
     }
     assert_eq!(
         costs[0], costs[1],
-        "a member's row written in place reads and walks the same however many layers it holds"
+        "a member's row written in place reads, walks and walks past the same however many layers it holds"
     );
 }
 
