@@ -23,7 +23,19 @@
 # Then, end to end, each node's worker network is opened as the fabric's endpoint with the worker's own packet
 # programs, one net of its connected network on a tap, and machine-stand-in as that net's machine: n1's machine
 # is answered by n2's through the tunnel and a leaf, an answer from an endpoint out of fabric_endpoints is not
-# taken, either link alone carries it, and it is answered again once n2's speaker is back.
+# taken, either link alone carries it, and it is answered again once n2's speaker is back. Each leaf forwards
+# packets wrapped for the fabric (UDP 4789, counted by nft) and the management switch none.
+#
+# What it stands in for, and so does not exercise:
+#   - speaker-ask tells each speaker its connected network and its machine's address (the worker's client will);
+#   - machine-stand-in opens each node's worker network itself: the endpoint, the net's and the connected routes
+#     and the router MAC (taken from the endpoint as the speaker takes it) are handed in directly, not given by
+#     the cluster's state; and it is the machine, a process answering on the net's tap, not a VM;
+#   - the script starts each speaker, not its unit;
+#   - the leaves are FRR that only route the outer packet: no leaf is a VTEP, and nothing is bridged on a leaf;
+#   - the hosts' own Geneve path is never used, so a delivery to the wrong worker and its sending on are not
+#     exercised;
+#   - one VNI, and one net of one connected network on each node.
 #
 # usage: stand-in [WORKER] [SPEAKER_ASK] [MACHINE]     as root; prints one line per case, then PASS or FAIL
 #   WORKER defaults to target/debug/virtax-worker, SPEAKER_ASK to target/debug/speaker-ask and MACHINE to
@@ -36,7 +48,14 @@
 #   cargo build -p virtax-worker -p virtax-fabric-try
 #   sudo fabric/try/stand-in
 # The kernel needs veth, vxlan, dummy, tun and bonding, and a bpffs it can mount; the script makes its own
-# namespaces, bpffs and FRR directories and takes them all away at the end (STAND_IN_KEEP=1 keeps them).
+# namespaces, bpffs and FRR directories and takes them all away at the end, also when interrupted
+# (STAND_IN_KEEP=1 keeps them).
+#
+# A run killed with SIGKILL leaves what it made, all named by its pid: its namespaces fab<pid>-…, /etc/frr and
+# /run/frr's fab<pid>-… directories, and /tmp/fab<pid>.… with a bpffs mounted in it. To clear them (PID the
+# killed run's):
+#   for ns in $(ip netns list | grep -o "^fabPID-[a-z0-9]*"); do ip netns pids "$ns" | xargs -r kill -9; ip netns del "$ns"; done
+#   umount /tmp/fabPID.*/bpf; rm -rf /tmp/fabPID.* /etc/frr/fabPID-* /run/frr/fabPID-*
 set -uo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 worker=$(realpath "${1:-$repo/target/debug/virtax-worker}")
@@ -50,7 +69,7 @@ command -v bpftool >/dev/null || { echo "stand-in: bpftool is missing"; exit 2; 
 command -v jq >/dev/null || { echo "stand-in: jq is missing"; exit 2; }
 command -v nft >/dev/null || { echo "stand-in: nft is missing"; exit 2; }
 
-here=$(mktemp -d)
+here=$(mktemp -d "/tmp/fab$$.XXXXXX")
 # The leaves' logs are the run's own, under $here, which frr may pass through and nothing else.
 chmod 711 "$here"
 mkdir "$here/log"
@@ -89,6 +108,8 @@ for name in "${nodes[@]}" "${leaves[@]}" "$switch"; do
     fi
 done
 trap end EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 failed=0
 case_() { # case_ NAME SECONDS COMMAND...: COMMAND must succeed within SECONDS
@@ -342,6 +363,32 @@ not_taken_without() { # not_taken_without NODE FAR: with FAR out of NODE's far e
     return 1
 }
 sessions_kept() { both_links_up "$1" && bfd_up ${run}-l1 && bfd_up ${run}-l2; }
+# Each leaf counts what it forwards wrapped for the fabric, and the management switch what it bridges.
+for leaf in "${leaves[@]}"; do
+    ns "$leaf" nft -f - <<'RULES'
+table inet watch {
+  counter wrapped {}
+  chain passed {
+    type filter hook forward priority 0; policy accept;
+    udp dport 4789 counter name wrapped
+  }
+}
+RULES
+done
+ns "$switch" nft -f - <<'RULES'
+table bridge watch {
+  counter wrapped {}
+  chain passed {
+    type filter hook forward priority 0; policy accept;
+    meta l4proto udp udp dport 4789 counter name wrapped
+  }
+}
+RULES
+wrapped() { # wrapped NAMESPACE FAMILY: how many packets wrapped for the fabric it passed
+    ns "$1" nft list counter "$2" watch wrapped | awk '$1 == "packets" { print $2 }'
+}
+leaf_wrapped() { [ "$(wrapped "$1" inet)" -gt 0 ]; }
+switch_wrapped_none() { [ "$(wrapped "$switch" bridge)" = 0 ]; }
 machine_up ${run}-n2 10.60.8.0/24 10.60.8.5
 machine_up ${run}-n1 10.50.8.0/24 10.50.8.6 10.60.8.5
 case_ "n1's machine is answered by n2's, through the fabric" 30 answered_since ${run}-n1 10.60.8.5 0
@@ -359,6 +406,14 @@ count=$(answers ${run}-n1 10.60.8.5)
 case_ "n1's machine is answered with n1-up down" 30 answered_since ${run}-n1 10.60.8.5 "$count"
 ns ${run}-n1 ip link set n1-up up
 case_ "  and by both links again" 60 multipath_to ${run}-n1 10.255.0.12
+ns ${run}-n1 ip link set n1-up2 down
+count=$(answers ${run}-n1 10.60.8.5)
+case_ "n1's machine is answered with n1-up2 down" 30 answered_since ${run}-n1 10.60.8.5 "$count"
+ns ${run}-n1 ip link set n1-up2 up
+case_ "  and by both links again" 60 multipath_to ${run}-n1 10.255.0.12
+case_ "each leaf forwarded packets wrapped for the fabric" 1 leaf_wrapped ${run}-l1
+case_ "  and the other leaf too" 1 leaf_wrapped ${run}-l2
+case_ "  and the management switch none" 1 switch_wrapped_none
 
 ip -n ${run}-l1 link set l1-n2 down
 case_ "n2 leaves out the link that lost its carrier" 30 one_way_to ${run}-n2 10.255.0.11 n2-up2
