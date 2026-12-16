@@ -35,7 +35,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Optional release version (defaults to YYYYMMDD-<short-sha>)
+        description: Optional release version (defaults to 0.0.0-YYYYMMDD.<short-sha>, below every release)
         required: false
         type: string
       fresh:
@@ -93,7 +93,10 @@ jobs:
             fi
             version="$ASKED"
           else
-            version="$(date -u +%Y%m%d)-$(git rev-parse --short=12 HEAD)"
+            # Below every release, wherever versions are compared: a host's
+            # dpkg reads it as 0.0.0~<date>..., so a host given a dated build
+            # can be given any release's module package afterwards.
+            version="0.0.0-$(date -u +%Y%m%d).$(git rev-parse --short=12 HEAD)"
           fi
           # Only a version N.N.N is attested, tagged and released on GitHub.
           # One whose tag or published release exists stops here, before
