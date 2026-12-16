@@ -178,6 +178,8 @@ mod indexed_tests;
 #[cfg(test)]
 mod local_tests;
 #[cfg(test)]
+mod member_walk_tests;
+#[cfg(test)]
 mod rules_tests;
 mod segments;
 
@@ -306,9 +308,11 @@ fn collect_agreed(state: &mut State, sizes: (usize, usize, u64, usize, usize)) -
 /// layers names or named (its count may have fallen to nothing), those a
 /// written place holds or held, and the stored layers written. After a
 /// collection nothing else is left to collect, so these are all a change
-/// can make collectable. `None` when a kind was taken in whole, or a member
-/// was written (the places a member that left held go whatever their
-/// layer), and every layer is looked at.
+/// can make collectable. `None` when a kind was taken in whole, or a
+/// member's row was deleted (the places a member that left held go whatever
+/// their layer), and every layer is looked at. A member written in place
+/// frees nothing: a place is freed for its holder only once the holder has
+/// no row.
 struct Looked {
     places: BTreeSet<PlaceKey>,
     layers: BTreeSet<LayerKey>,
@@ -320,8 +324,12 @@ impl Looked {
             return None;
         }
         let touched = state.touched();
-        if touched.of::<crate::state::Members>().is_some() {
-            return None;
+        match touched.of::<crate::state::Members>() {
+            Some(Rows::Whole) => return None,
+            Some(Rows::Changed(written)) if written.values().any(|wrote| wrote.after.is_none()) => {
+                return None;
+            }
+            Some(Rows::Changed(_)) | None => {}
         }
         let mut looked = Self {
             places: BTreeSet::new(),

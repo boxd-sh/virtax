@@ -295,22 +295,11 @@ fn a_change_costs_the_same_on_a_cluster_ten_times_larger() {
         (5, 1, 1),
         "a phase change, ten times larger"
     );
-    let machines = |shape: Shape| u64::try_from(shape.machines).expect("few");
-    for (costs, shape) in [(&nightly, NIGHTLY), (&larger, LARGER)] {
+    for costs in [&nightly, &larger] {
         assert_eq!(
-            costs[2].2.read,
-            2 * machines(shape),
-            "a report that changes a worker's memory has the pool pass read two rows a machine: \
-             it grows with the cluster, and is held here only so that it grows no further"
-        );
-        assert_eq!(
-            (
-                costs[2].1.read - costs[2].2.read,
-                costs[2].1.walks,
-                costs[2].1.written
-            ),
-            (3, 3, 1),
-            "a report that changes a worker's memory, the pool pass aside"
+            read(costs, 2),
+            (3, 1, 1),
+            "a report that changes a worker's memory, pool pass and all"
         );
     }
 }
