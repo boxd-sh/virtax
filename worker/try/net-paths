@@ -74,7 +74,8 @@
 # NET_HOST_ID, NET_HOST, NET_HOST_CERTIFICATE, NET_DNS_SERVER (109.94.97.83), NET_DNS_NAMES (ns1.staging.virtax.dev),
 # NET_DNS_RATE, else NET_DNS_OUTSIDE_RATE (250: outside names asked from inside, at most this many a second, under
 # what the workers' own firewall lets a host send to a name server; 0: unpaced), NET_DNS_FORWARDED_RATE (10),
-# NET_DNS_FORWARDED_SECONDS (10) and NET_DNS_FORWARDED_UNANSWERED (0.02) for the networks path's forwarded name (above),
+# NET_DNS_FORWARDED_SECONDS (10) and NET_DNS_FORWARDED_UNANSWERED (0.02) for the networks path's forwarded name (above;
+# the egress path's outside names, forwarded the same way, are judged with that tolerance too),
 # NET_SECONDS (10), NET_UDP_RATE (100M),
 # NET_BULK_REPLY (200M), NET_RETRANS (0.001), NET_FLOOR (0.1), NET_KEEP=1,
 # NET_OUTSIDE_RETRANS (judge; figure: an outside path's retransmits are said, not judged against the baseline),
@@ -817,7 +818,9 @@ for home in "${homes[@]}"; do
     want=$(probe_here pattern "$big" | sha256sum | cut -c1-64)
     echo "files $(mbps "$(awk '{ print $1 * 8 }' <<<"$get_said")") $(mbps "$(awk '{ print $3 * 8 }' <<<"$put_said")") $([ "$(awk '{ print $2 }' <<<"$get_said")" = "$want" ] && [ "$(awk '{ print $2 }' <<<"$put_said")" = "$want" ] && echo ok || echo DIFFERS)" >>"$notes"
     resolver=$(inside "$p-a" awk '/^nameserver/ { print $2; exit }' /etc/resolv.conf)
-    for name in example.com github.com; do echo "dns outside:$name $(probe_in "$p-a" dns "$resolver" "$name" any 5 "$dns_rate")" >>"$notes"; done
+    # Outside names are forwarded to the configuration's name servers as the networks path's forwarded name is: judged
+    # with the same tolerance for one lost or late outside (NET_DNS_FORWARDED_UNANSWERED), the count printed either way.
+    for name in example.com github.com; do echo "dns outside:$name forwarded $dns_forwarded_unanswered $(probe_in "$p-a" dns "$resolver" "$name" any 5 "$dns_rate")" >>"$notes"; done
     window egress "$home" "$start"
     judge egress "$notes" inside "$home"; tail -n 1 "$state/results"
 
