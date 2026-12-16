@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # A preview is never a release: release/preview refuses one off main, refuses a release's version for a preview and a
-# preview's for a release, and computes a publish target that is under previews/ whatever the branch is called; a
+# preview's for a release, and computes a publish target in the preview's own bucket, under the branch's name, whatever the branch is called; a
 # build's manifest names its source_ref; release/publish-preview publishes nothing that is not a preview.
 set -euo pipefail
 
@@ -45,9 +45,9 @@ refused "anything that says preview for a release" "is a preview's version" "$he
 dpkg --compare-versions "${preview//-/\~}" lt 0.0.1 && dpkg --compare-versions "${preview//-/\~}" lt 0.1.12 &&
     ok "a .deb reads a preview's version below every release" || bad "a .deb reads a preview's version above a release"
 
-# The target, with hostile branch names: whatever a version computes to, its target is under previews/<name>/, and the
-# name is no path and no name of the bucket's own.
-bucket=virtax-releases
+# The target, with hostile branch names: whatever a version computes to, its target is in the preview's bucket under
+# <name>/releases/<version>/, and the name is no path and no name of the bucket's own.
+bucket=gs://virtax-previews
 for branch in evpn EVPN feature/x a.b .. ../../releases x/../../latest releases latest previews Main "a//b" "-x-" \
     "with space" "very-long-branch-name-that-goes-on-and-on-and-on-past-forty" / "" "UPPER/Case.Name"; do
     if ! version=$("$here/preview" version "$branch" 20261216T1030 db57f30c056f 2>"$scratch/err"); then
@@ -56,15 +56,8 @@ for branch in evpn EVPN feature/x a.b .. ../../releases x/../../latest releases 
     fi
     target=$("$here/preview" target "$bucket" "$version")
     name=$("$here/preview" name "$branch")
-    case "$target" in
-    "gs://$bucket/previews/$name/releases/$version/") ;;
-    *)
-        bad "the branch '$branch' gives the target $target"
-        continue
-        ;;
-    esac
-    if [[ ! "$name" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || [ "$name" = latest ] || [ "$name" = releases ] ||
-        [[ "$target" == "gs://$bucket/releases/"* ]] || [[ "$target" == *"/latest"* ]] || [[ "$target" == *".."* ]]; then
+    if [ "$target" != "$bucket/$name/releases/$version/" ] || [[ ! "$name" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] ||
+        [[ "$target" == *"/latest"* ]] || [[ "$target" == *".."* ]]; then
         bad "the branch '$branch' gives the target $target"
     else
         ok "the branch '$branch' publishes to $target"
@@ -72,9 +65,11 @@ for branch in evpn EVPN feature/x a.b .. ../../releases x/../../latest releases 
 done
 for version in 0.1.12 20261216-db57f30c056f latest 0.0.0-preview.evpn/x.20261216T1030.db57f30c056f \
     0.0.0-preview.evpn.20261216T1030.db57f30c056f/../../releases 0.0.0-preview..20261216T1030.db57f30c056f; do
-    refused "a target for $version" "has no preview's prefix" "$here/preview" target "$bucket" "$version"
+    refused "a target for $version" "has no preview's place" "$here/preview" target "$bucket" "$version"
 done
-refused "a target in another bucket's path" "is not a bucket's name" "$here/preview" target "virtax-releases/releases" "$preview"
+refused "a target in the releases' bucket" "is the releases' bucket" "$here/preview" target gs://virtax-releases "$preview"
+refused "a target in a path of a bucket" "is not a bucket's gs:// address alone" "$here/preview" target gs://virtax-releases/releases "$preview"
+refused "a target that is no gs:// address" "is not a bucket's gs:// address alone" "$here/preview" target virtax-previews "$preview"
 
 # The manifest names the branch the build is made from; a preview's must be the branch its version names.
 VIRTAX_APPLIES='{"from": 5, "to": 6}' "$here/manifest" "$scratch/manifest.json" "$preview" 0123abc evpn c g s f none m d
@@ -87,8 +82,58 @@ refused "a manifest with a source ref that is no branch's name" "is not a branch
 refused "a preview built from another branch than its version names" "names the branch evpn, and it is built from other" \
     "$here/preview" source-ref "$preview" other
 
-# release/publish-preview publishes nothing that is not a preview, before it asks anything of the bucket.
-refused "publishing a release as a preview" "is no preview's version" "$here/publish-preview" 0.1.12
-refused "publishing a preview to another bucket's path" "is not a bucket's name" "$here/publish-preview" "$preview" "virtax-releases/releases"
+# release/publish-preview publishes nothing that is not a preview, before it asks anything of a bucket; and with a
+# bucket (a directory here, with a gcloud that creates objects and lists them, and never writes over one) it publishes
+# the whole preview, manifest.json then SHA256SUMS last, finishes one a run before left half published, and refuses
+# to go on over a file there with other bytes.
+refused "publishing a release as a preview" "is no preview's version" "$here/publish-preview" 0.1.12 "$bucket"
+refused "publishing a preview to the releases' bucket" "is the releases' bucket" "$here/publish-preview" "$preview" gs://virtax-releases
+mkdir -p "$scratch/bin" "$scratch/gcs" "$scratch/dist/$preview"
+cat >"$scratch/bin/gcloud" <<'GCLOUD'
+#!/usr/bin/env bash
+root=$FAKE_GCS
+case "$1 $2" in
+"storage ls")
+    path=${3#gs://}
+    [ -d "$root/$path" ] || exit 1
+    for f in "$root/$path"*; do [ -f "$f" ] && echo "gs://${f#"$root"/}"; done
+    ;;
+"storage cp")
+    [ "$3" = --no-clobber ] || { echo "the fake bucket takes cp --no-clobber alone" >&2; exit 3; }
+    dest=$root/${5#gs://}
+    [ ! -e "$dest" ] || exit 0
+    mkdir -p "$(dirname "$dest")"
+    cp "$4" "$dest"
+    basename "$dest" >>"$root/order"
+    ;;
+*) exit 2 ;;
+esac
+GCLOUD
+chmod +x "$scratch/bin/gcloud"
+for file in virtax-server-linux-x86_64.tar.gz virtax-guest-x86_64.tar.gz manifest.json; do
+    echo "$file of the build" >"$scratch/dist/$preview/$file"
+done
+(cd "$scratch/dist/$preview" && sha256sum -- * >SHA256SUMS)
+publish() {
+    PATH="$scratch/bin:$PATH" FAKE_GCS="$scratch/gcs" VIRTAX_DIST="$scratch/dist" VIRTAX_STORAGE_URL="file://$scratch/gcs" \
+        "$here/publish-preview" "$preview" "$bucket"
+}
+place="$scratch/gcs/virtax-previews/evpn/releases/$preview"
+if publish >"$scratch/out" 2>&1 && [ "$(tail -n 2 "$scratch/gcs/order" | tr '\n' ' ')" = "manifest.json SHA256SUMS " ] &&
+    diff -r "$scratch/dist/$preview" "$place" >/dev/null && grep -qF 'url = "file://'"$scratch"'/gcs/virtax-previews/evpn"' "$scratch/out"; then
+    ok "a preview is published whole, manifest.json then SHA256SUMS last, and its url said"
+else
+    bad "a preview was not published whole: $(cat "$scratch/out")"
+fi
+rm "$place/SHA256SUMS" "$place/virtax-guest-x86_64.tar.gz"
+if publish >"$scratch/out" 2>&1 && grep -qF "2 files are there already" "$scratch/out" && diff -r "$scratch/dist/$preview" "$place" >/dev/null; then
+    ok "a half-published preview is finished by a re-run, what is there left as it is"
+else
+    bad "a half-published preview was not finished: $(cat "$scratch/out")"
+fi
+echo "another build's" >"$place/virtax-server-linux-x86_64.tar.gz"
+rm "$place/SHA256SUMS"
+refused "a re-run over a file there with other bytes" "is there with other bytes than this build's: a preview is never written over" publish
+[ ! -e "$place/SHA256SUMS" ] && ok "nothing is uploaded once a file there differs" || bad "SHA256SUMS was uploaded over a differing file"
 
 exit "$failed"

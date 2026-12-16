@@ -9,10 +9,11 @@
 # - an input or anything else a caller writes reaches a shell only through an
 #   environment variable, never pasted into the script;
 # - only this workflow, on main, in the environment release, can publish a
-#   release; a preview (input preview, off main only) publishes to
-#   previews/<name>/releases/<version>/ alone, in the environment preview,
-#   with that environment's own account, and never releases/ or latest, a
-#   tag, a GitHub release or the registries (release/preview);
+#   release; a preview (input preview, off main only) publishes to a bucket
+#   of its own alone, under <name>/releases/<version>/, in the environment
+#   preview, with that environment's own account and variables, and never to
+#   the releases' bucket, as latest, a tag, a GitHub release or the
+#   registries (release/preview);
 # - only its publish job, on main, attests, tags and makes a GitHub release,
 #   and only for a version N.N.N that has been released nowhere before;
 # - only its registries job, after publish, for that same version N.N.N,
@@ -49,7 +50,7 @@ on:
         type: boolean
         default: false
       preview:
-        description: A preview of this branch (never main), built as a release is and published to previews/<branch>/ alone; its version is computed
+        description: A preview of this branch (never main), built as a release is and published to the preview bucket alone; its version is computed
         required: false
         type: boolean
         default: false
@@ -492,9 +493,9 @@ jobs:
           fi
 
   # A preview's publish waits for this: the environment preview must be there,
-  # made by the owner with reviewers and a branch policy of its own, before a
-  # job names it, for GitHub makes an environment a job names with no rule at
-  # all. Until it is, a preview stops here, saying what is missing.
+  # made by the owner with a branch policy of its own, before a job names it,
+  # for GitHub makes an environment a job names with no rule at all. Until it
+  # is, a preview stops here, saying what is missing.
   preview-ready:
     needs:
       - version
@@ -504,30 +505,26 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Check that the environment preview is there, with reviewers and a branch policy
+      - name: Check that the environment preview is there, with a branch policy
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if ! environment=$(gh api "repos/$GITHUB_REPOSITORY/environments/preview" 2>/dev/null); then
-            echo "::error::there is no environment preview: a preview is published only in an environment of its own, which the owner makes, with reviewers, a branch policy and a service account that can write previews/ alone; nothing falls back to the release's" >&2
-            exit 1
-          fi
-          if ! jq -e '[.protection_rules[]?.type] | index("required_reviewers")' <<<"$environment" >/dev/null; then
-            echo "::error::the environment preview has no reviewers: a preview is published only once one approves it" >&2
+            echo "::error::there is no environment preview: a preview is published only in an environment of its own, which the owner makes, with a branch policy and an account that can write the preview bucket alone; nothing falls back to the release's" >&2
             exit 1
           fi
           if ! jq -e '.deployment_branch_policy != null' <<<"$environment" >/dev/null; then
             echo "::error::the environment preview has no branch policy: it names the branches a preview may be published from" >&2
             exit 1
           fi
-          echo "the environment preview is there, with reviewers and a branch policy"
+          echo "the environment preview is there, with a branch policy"
 
   # A preview's only write outside the run: the attestation (with the branch
-  # as its source ref) and its files under previews/<name>/releases/<version>/
-  # (release/preview target), with the environment preview's own account,
-  # never the release's. No releases/, no latest, no tag, no GitHub release,
-  # no registries.
+  # as its source ref) and its files in the preview bucket under
+  # <name>/releases/<version>/ (release/preview target), with the environment
+  # preview's own account and variables, never the release's. Nothing in the
+  # releases' bucket, no latest, no tag, no GitHub release, no registries.
   publish-preview:
     needs:
       - version
@@ -549,22 +546,28 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check that the preview has an account of its own
+      - name: Check that the preview has an account and a bucket of its own
         env:
           PROVIDER: ${{ vars.PREVIEW_GCP_WORKLOAD_IDENTITY_PROVIDER }}
           ACCOUNT: ${{ vars.PREVIEW_GCP_SERVICE_ACCOUNT }}
+          BUCKET: ${{ vars.PREVIEW_BUCKET }}
           RELEASE_ACCOUNT: ${{ vars.RELEASE_GCP_SERVICE_ACCOUNT }}
         run: |
           set -euo pipefail
           release/preview check preview "$VERSION"
-          if [ -z "$PROVIDER" ] || [ -z "$ACCOUNT" ]; then
-            echo "::error::the environment preview does not set PREVIEW_GCP_WORKLOAD_IDENTITY_PROVIDER and PREVIEW_GCP_SERVICE_ACCOUNT: a preview is published only with an account that can write previews/ alone; nothing falls back to the release's" >&2
-            exit 1
-          fi
+          for name in PROVIDER:PREVIEW_GCP_WORKLOAD_IDENTITY_PROVIDER ACCOUNT:PREVIEW_GCP_SERVICE_ACCOUNT BUCKET:PREVIEW_BUCKET; do
+            variable=${name%%:*}
+            if [ -z "${!variable}" ]; then
+              echo "::error::the environment preview does not set ${name#*:}: a preview is published only with the account, and to the bucket, of its own environment; nothing falls back to the release's" >&2
+              exit 1
+            fi
+          done
           if [ "$ACCOUNT" = "$RELEASE_ACCOUNT" ]; then
             echo "::error::PREVIEW_GCP_SERVICE_ACCOUNT is the release's account: a preview never publishes with it" >&2
             exit 1
           fi
+          # Refuses the releases' bucket, and anything but a bucket's gs:// address alone.
+          release/preview target "$BUCKET" "$VERSION"
 
       - name: Download Linux artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -607,22 +610,18 @@ jobs:
       - name: Set up gcloud
         uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2.2.1
 
-      - name: Stop if the preview's prefix has the version
-        run: |
-          set -euo pipefail
-          target=$(release/preview target virtax-releases "$VERSION")
-          if gcloud storage ls "$target" >/dev/null 2>&1; then
-            echo "::error::$target exists already: a preview is never written over" >&2
-            exit 1
-          fi
-
       - name: Attest the provenance of the preview's files
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-checksums: released/attested.sha256
 
-      - name: Publish the preview to its own prefix
-        run: ./release/publish-preview "$VERSION" virtax-releases
+      # Finishes what a re-run of this run finds half published; never writes
+      # over a file (nor can the account), and refuses one there with other
+      # bytes than this build's.
+      - name: Publish the preview to its own bucket
+        env:
+          BUCKET: ${{ vars.PREVIEW_BUCKET }}
+        run: ./release/publish-preview "$VERSION" "$BUCKET"
 
   # Last, once the bucket and the GitHub release are out: the SDKs to
   # crates.io and npm, from the files release/build made, for a version N.N.N

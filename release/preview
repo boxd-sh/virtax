@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # A preview: a build of a branch other than main, made as a release is made, attested with the branch as its source,
-# and published to a prefix of its own, previews/<name>/releases/<version>/, for virtax-install to take with that
-# prefix as its [release] url. It is never a release: never releases/, never latest (not under previews/ either), no
-# tag, no GitHub release, no registries. Its version is computed, never asked, and can be taken for no release's:
+# and published to a bucket of its own, never the releases', under <name>/releases/<version>/, for virtax-install to
+# take with https://storage.googleapis.com/<bucket>/<name> as its [release] url. It is never a release: never in the
+# releases' bucket, never latest of anything, no tag, no GitHub release, no registries. Its version is computed, never asked, and can be taken for no release's:
 # 0.0.0-preview.<name>.<YYYYMMDDTHHMM>.<sha12>, which a .deb and a .rpm read as 0.0.0~preview..., below every release.
 #
 #   release/preview allowed REF                  the branch of REF (refs/heads/<branch>), which may build a preview;
@@ -13,7 +13,8 @@
 #   release/preview check release|preview VERSION
 #                                                refuses, in words, a VERSION that is not of that kind: a preview's
 #                                                string for a release, and anything but a preview's for a preview
-#   release/preview target BUCKET VERSION        where a preview is published: gs://BUCKET/previews/<name>/releases/<VERSION>/
+#   release/preview target BUCKET VERSION        where a preview is published: BUCKET/<name>/releases/<VERSION>/, BUCKET
+#                                                a gs:// address of a bucket alone, never the releases' (gs://virtax-releases)
 #   release/preview source-ref VERSION REF       the branch a build's manifest names as its source_ref: REF's, which
 #                                                for a preview must be the branch its version names
 set -euo pipefail
@@ -94,9 +95,11 @@ check)
     ;;
 target)
     [ $# -eq 3 ] || die "usage: release/preview target BUCKET VERSION"
-    [[ "$2" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || die "the bucket '$2' is not a bucket's name"
-    [[ "$3" =~ $preview_pattern ]] || die "$3 is no preview's version, so it has no preview's prefix"
-    printf 'gs://%s/previews/%s/releases/%s/\n' "$2" "${BASH_REMATCH[1]}" "$3"
+    bucket=${2%/}
+    [[ "$bucket" =~ ^gs://[a-z0-9][a-z0-9._-]*$ ]] || die "'$2' is not a bucket's gs:// address alone"
+    [ "$bucket" != gs://virtax-releases ] || die "$bucket is the releases' bucket, and a preview is never published there"
+    [[ "$3" =~ $preview_pattern ]] || die "$3 is no preview's version, so it has no preview's place"
+    printf '%s/%s/releases/%s/\n' "$bucket" "${BASH_REMATCH[1]}" "$3"
     ;;
 source-ref)
     [ $# -eq 3 ] || die "usage: release/preview source-ref VERSION REF"

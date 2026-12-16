@@ -1,40 +1,67 @@
 #!/usr/bin/env bash
-# Publishes a preview's files (dist/<version>) to its own prefix, gs://<bucket>/previews/<name>/releases/<version>/,
-# as release/preview target computes it, and nowhere else: no releases/, no latest, no install-vx.sh, no SDK index.
-# A version already there is never written over.
+# Publishes a preview's files (dist/<version>) to its bucket, never the releases', under <name>/releases/<version>/, as
+# release/preview target computes it, and nowhere else: no latest, no install-vx.sh, no SDK index.
 #
-#   release/publish-preview <version> [bucket]   (virtax-releases by default)
+# Nothing is ever written over (the preview's account cannot either: this says it first). A file already there must be
+# the very bytes of this build's (read back by its public URL), and is left as it is; the others are uploaded with
+# --no-clobber, manifest.json then SHA256SUMS last, so that a preview a run before left half published is finished by
+# a re-run of the same run, and one is whole only once SHA256SUMS is there. A file there with other bytes is refused.
+#
+#   release/publish-preview <version> <bucket: gs://...>
 set -euo pipefail
 
-if [ $# -lt 1 ] || [ $# -gt 2 ]; then
-    echo "usage: release/publish-preview <version> [bucket]" >&2
+if [ $# -ne 2 ]; then
+    echo "usage: release/publish-preview <version> <bucket: gs://...>" >&2
     exit 2
 fi
-version=$1 bucket=${2:-virtax-releases}
+version=$1
 here=$(cd "$(dirname "$0")" && pwd)
-src="$here/../dist/$version"
+src="${VIRTAX_DIST:-$here/../dist}/$version"
+public=${VIRTAX_STORAGE_URL:-https://storage.googleapis.com}
 
 "$here/preview" check preview "$version"
-target=$("$here/preview" target "$bucket" "$version")
-case "$target" in
-"gs://$bucket/previews/"?*/releases/"$version"/) ;;
-*)
-    echo "release/publish-preview: $target is not under gs://$bucket/previews/: nothing is published" >&2
-    exit 1
-    ;;
-esac
+target=$("$here/preview" target "$2" "$version")
 if [ ! -f "$src/SHA256SUMS" ] || [ ! -f "$src/manifest.json" ]; then
     echo "release/publish-preview: $src is missing or incomplete; run release/build first" >&2
     exit 1
 fi
 command -v gcloud >/dev/null || { echo "release/publish-preview: gcloud is not here" >&2; exit 1; }
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
 
-if gcloud storage ls "$target" >/dev/null 2>&1; then
-    echo "release/publish-preview: $target exists already: a preview is never written over" >&2
-    exit 1
-fi
+# What is there already, from a run before.
+gcloud storage ls "$target" 2>/dev/null | sed -n "s|^${target}||p" | grep -v '/' >"$scratch/there" || true
+left=0
+while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    if [ ! -f "$src/$name" ]; then
+        echo "release/publish-preview: $target$name is there and this build has no $name: a preview is never written over" >&2
+        exit 1
+    fi
+    curl -fsS --retry 3 -o "$scratch/read" "$public/${target#gs://}$name" ||
+        { echo "release/publish-preview: $target$name is there but cannot be read back to compare" >&2; exit 1; }
+    if ! cmp -s "$scratch/read" "$src/$name"; then
+        echo "release/publish-preview: $target$name is there with other bytes than this build's: a preview is never written over" >&2
+        exit 1
+    fi
+    left=$((left + 1))
+done <"$scratch/there"
+[ "$left" -eq 0 ] || printf 'publish-preview: %s files are there already from a run before, the very bytes of this build: left as they are\n' "$left"
+
+# The rest, manifest.json and SHA256SUMS last.
+upload() {
+    grep -qxF -- "$1" "$scratch/there" && return 0
+    gcloud storage cp --no-clobber "$src/$1" "$target$1"
+}
 printf 'publish-preview: uploading %s to %s\n' "$src" "$target"
-gcloud storage cp "$src"/* "$target"
+for file in "$src"/*; do
+    name=$(basename "$file")
+    case "$name" in manifest.json | SHA256SUMS) continue ;; esac
+    [ -f "$file" ] && upload "$name"
+done
+upload manifest.json
+upload SHA256SUMS
+
 base=${target%/releases/"$version"/}
-printf 'publish-preview: done. A cluster file takes it with:\n  [release]\n  url = "https://storage.googleapis.com/%s"\n  version = "%s"\n' \
-    "${base#gs://}" "$version"
+printf 'publish-preview: done. A cluster file takes it with:\n  [release]\n  url = "%s/%s"\n  version = "%s"\n' \
+    "$public" "${base#gs://}" "$version"
