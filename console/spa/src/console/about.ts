@@ -12,6 +12,7 @@ export const about = {
   disk: [{ changed: "disk" }, "disk-created", "disk-ready", "disk-removed"],
   point: [{ changed: "point" }, "point-captured", "point-ready", "point-failed", "point-removed"],
   network: [{ changed: "network" }, "network-created", "network-removed"],
+  oneNetwork: [{ changed: "network" }, "network-removed"],
   node: [{ changed: "node" }, "node-joined", "node-left", "node-membership", "node-health", "node-placement", "leader-elected"],
   port: [{ changed: "port" }],
   gateway: [{ changed: "gateway" }],

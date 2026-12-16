@@ -231,29 +231,10 @@ say "packaging virtax, the Rust SDK"
 "$here/license-files" --bare "$out"
 
 say "writing manifest.json and SHA256SUMS"
-VIRTAX_APPLIES=$applies python3 - "$out/manifest.json" "$version" "$commit" "$cluster" \
-    "$guest_library" "$guest_source" "$guest_files" "$guest_change" "$host_module_source" "$host_module_deb" <<'PYTHON'
-import json, os, sys
-path, version, commit, cluster, library, source, files, change, module_source, module_deb = sys.argv[1:]
-if not commit:
-    sys.exit("release: the commit the release is built from is empty: manifest.json is not written")
-manifest = {
-    "version": version,
-    "commit": commit,
-    "cluster": cluster,
-    "host_module_source": module_source,
-    "host_module_deb": module_deb,
-    "guest_library": library,
-    "guest_source": source,
-    "guest_files": files,
-    "guest_change": change,
-    "knows": ["ranges.answers", "ranges.largest_segment", "common.raise_after", "common.usage_reports"],
-    "applies": json.loads(os.environ["VIRTAX_APPLIES"]),
-}
-with open(path, "w") as f:
-    json.dump(manifest, f, indent=2)
-    f.write("\n")
-PYTHON
+# The branch the build is made from (main for a release; a preview's own branch, which its version names).
+source_ref=$("$here/preview" source-ref "$version" "${VIRTAX_SOURCE_REF:-$(git rev-parse --abbrev-ref HEAD)}")
+VIRTAX_APPLIES=$applies "$here/manifest" "$out/manifest.json" "$version" "$commit" "$source_ref" "$cluster" \
+    "$guest_library" "$guest_source" "$guest_files" "$guest_change" "$host_module_source" "$host_module_deb"
 
 (
     cd "$out"
