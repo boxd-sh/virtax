@@ -28,6 +28,7 @@ const DEVICE: u32 = 98;
 
 const GATEWAY: Address = [10, 255, 255, 1];
 const SERVICE: Address = [10, 255, 255, 53];
+const LINK_LOCAL_SERVICE: Address = [169, 254, 1, 1];
 const THIS_HOST: Address = [192, 168, 0, 10];
 const OTHER_WORKER: Address = [192, 168, 0, 11];
 const NEW_WORKER: Address = [192, 168, 0, 12];
@@ -284,6 +285,9 @@ impl Kernel {
         let mut services = self.hash::<Address, u8>(names::SERVICES);
         services.insert(&GATEWAY, &1, 0).expect("service");
         services.insert(&SERVICE, &1, 0).expect("service");
+        services
+            .insert(&LINK_LOCAL_SERVICE, &1, 0)
+            .expect("service");
     }
 
     fn hash<K: Pod, V: Pod>(&mut self, name: &str) -> HashMap<&mut MapData, K, V> {
@@ -790,6 +794,18 @@ fn to_a_machine_on_another_worker_is_wrapped_to_that_worker() {
 fn to_a_host_service_is_passed_to_the_host() {
     let mut kernel = Kernel::new();
     let packet = from_machine(SENDER, SERVICE, protocol::UDP, &udp(5353, 53, &[0; 12]));
+    let run = kernel.sent_by_the_machine(&packet);
+    into_the_host(&run);
+    assert_eq!(run.packet, packet);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_machine_reaches_a_link_local_address_only_when_a_host_service_has_it() {
+    let mut kernel = Kernel::new();
+    let packet = tcp_from_sender([169, 254, 169, 254], 80);
+    dropped(&kernel.sent_by_the_machine(&packet), reason::NODE);
+    let packet = tcp_from_sender(LINK_LOCAL_SERVICE, 80);
     let run = kernel.sent_by_the_machine(&packet);
     into_the_host(&run);
     assert_eq!(run.packet, packet);

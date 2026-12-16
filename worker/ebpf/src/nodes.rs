@@ -72,9 +72,10 @@ pub fn reaches_many(address: [u8; 4], config: &Config) -> bool {
 }
 
 /// Whether `address` is one the host never sends out: its loopback, the
-/// unspecified block, multicast and broadcast. Taken for the host's own.
+/// unspecified block, the link-local block, multicast and broadcast. Taken
+/// for the host's own, but for a host service's address, asked first.
 pub fn never_outside(address: [u8; 4]) -> bool {
-    matches!(address[0], 0 | 127 | 224..)
+    matches!(address, [0 | 127 | 224.., ..] | [169, 254, ..])
 }
 
 /// Whether `packet` asks the names the worker answers at the gateway.
