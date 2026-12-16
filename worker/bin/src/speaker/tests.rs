@@ -89,26 +89,34 @@ fn a_session_is_said_up_once_it_held_ten_seconds_and_down_at_once() {
     let up = [(String::from("l1"), true)];
     let down = [(String::from("l1"), false)];
     assert_eq!(
-        sessions.seen(&up, start),
+        sessions.seen(&up, &BTreeMap::new(), start),
         [(String::from("l1"), false)],
         "first seen, not yet held"
     );
     assert_eq!(
-        sessions.seen(&up, start + HELD - Duration::from_millis(1)),
+        sessions.seen(
+            &up,
+            &BTreeMap::new(),
+            start + HELD - Duration::from_millis(1)
+        ),
         []
     );
     assert_eq!(
-        sessions.seen(&up, start + HELD),
+        sessions.seen(&up, &BTreeMap::new(), start + HELD),
         [(String::from("l1"), true)]
     );
     assert_eq!(
-        sessions.seen(&down, start + HELD + Duration::from_millis(1)),
+        sessions.seen(
+            &down,
+            &BTreeMap::new(),
+            start + HELD + Duration::from_millis(1)
+        ),
         [(String::from("l1"), false)]
     );
     let again = start + HELD * 2;
-    assert_eq!(sessions.seen(&up, again), []);
+    assert_eq!(sessions.seen(&up, &BTreeMap::new(), again), []);
     assert_eq!(
-        sessions.seen(&up, again + HELD),
+        sessions.seen(&up, &BTreeMap::new(), again + HELD),
         [(String::from("l1"), true)],
         "a session that dropped is held ten seconds again"
     );
@@ -116,7 +124,7 @@ fn a_session_is_said_up_once_it_held_ten_seconds_and_down_at_once() {
         sessions.said(),
         &BTreeMap::from([(String::from("l1"), true)])
     );
-    assert_eq!(sessions.seen(&[], again + HELD), []);
+    assert_eq!(sessions.seen(&[], &BTreeMap::new(), again + HELD), []);
     assert!(
         sessions.said().is_empty(),
         "a link no longer seen is not said"
@@ -631,5 +639,32 @@ fn links_are_said_in_the_configurations_order_whoever_says_them() {
             .collect::<Vec<_>>(),
         ["z", "a"],
         "the same order as when the speaker answers"
+    );
+}
+
+#[test]
+fn a_session_the_speaker_says_has_held_ten_seconds_is_said_up_at_once_even_as_the_worker_starts() {
+    let mut sessions = Sessions::default();
+    let now = Instant::now() + HELD * 10;
+    let up = [(String::from("l1"), true), (String::from("l2"), true)];
+    let held = BTreeMap::from([
+        (String::from("l1"), HELD * 6),
+        (String::from("l2"), Duration::from_secs(3)),
+    ]);
+    assert_eq!(
+        sessions.seen(&up, &held, now),
+        [(String::from("l1"), true), (String::from("l2"), false)],
+        "held an hour: up at once; held three seconds: not yet"
+    );
+    assert_eq!(
+        sessions.seen(&up, &BTreeMap::new(), now + Duration::from_secs(7)),
+        [(String::from("l2"), true)],
+        "counted on from the speaker's figure"
+    );
+    let broke = BTreeMap::from([(String::from("l1"), Duration::from_secs(1))]);
+    assert_eq!(
+        sessions.seen(&up, &broke, now + Duration::from_secs(8)),
+        [(String::from("l1"), false)],
+        "a session the speaker says has held less than counted broke in between"
     );
 }

@@ -305,9 +305,19 @@ pub struct Sessions {
 }
 
 impl Sessions {
-    /// Takes what the speaker sees of each link now, and answers each link
-    /// whose session is said otherwise than before, as it is said now.
-    pub fn seen(&mut self, links: &[(String, bool)], now: Instant) -> Vec<(String, bool)> {
+    /// Takes what the speaker sees of each link now, with how long each
+    /// session that is up has held without a break as the speaker says it,
+    /// and answers each link whose session is said otherwise than before, as
+    /// it is said now. A session the speaker says has held [`HELD`] already
+    /// is said up at once, after this worker's start too; one it says has
+    /// held less than counted here broke in between, and is counted from
+    /// the speaker's figure. One it says nothing of is counted here alone.
+    pub fn seen(
+        &mut self,
+        links: &[(String, bool)],
+        held: &BTreeMap<String, Duration>,
+        now: Instant,
+    ) -> Vec<(String, bool)> {
         let seen: BTreeSet<&str> = links.iter().map(|(link, _)| link.as_str()).collect();
         self.up_since.retain(|link, _| seen.contains(link.as_str()));
         self.said.retain(|link, _| seen.contains(link.as_str()));
@@ -315,8 +325,15 @@ impl Sessions {
         for (link, up) in links {
             let up = match up {
                 true => {
-                    let since = *self.up_since.entry(link.clone()).or_insert(now);
-                    now.saturating_duration_since(since) >= HELD
+                    let told = held.get(link).and_then(|held| now.checked_sub(*held));
+                    let since = self.up_since.entry(link.clone()).or_insert(now);
+                    if let Some(told) = told {
+                        *since = match self.said.contains_key(link) {
+                            true => (*since).max(told),
+                            false => told,
+                        };
+                    }
+                    now.saturating_duration_since(*since) >= HELD
                 }
                 false => {
                     self.up_since.remove(link);
@@ -572,7 +589,12 @@ impl Talk {
                     .collect()
             })
             .unwrap_or_default();
-        for (link, up) in self.sessions.seen(&links, Instant::now()) {
+        let held: BTreeMap<String, Duration> = seen
+            .held
+            .iter()
+            .map(|held| (held.link.clone(), Duration::from_secs(held.seconds)))
+            .collect();
+        for (link, up) in self.sessions.seen(&links, &held, Instant::now()) {
             match up {
                 true => {
                     tracing::info!(link, "the link's session to its switch is up, and has held")
