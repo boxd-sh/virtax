@@ -7332,9 +7332,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         let began = Instant::now();
         // The taps made for it as it was expected here are its own already:
-        // no network call, and no network lock, while it is held still.
-        // A tap made for another address than the net says now is made as
-        // any other.
+        // a tap is made persistent (TUNSETPERSIST), so it stays until it is
+        // taken away, whatever holds it. No network call and no network lock
+        // for them while it is held still. A tap made for another address
+        // than the net says now is made as any other.
         let made: BTreeMap<String, std::net::Ipv4Addr> = lock(&self.expecting)
             .get(id)
             .map(|expected| expected.nets.iter().cloned().collect())

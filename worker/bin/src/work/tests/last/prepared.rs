@@ -1274,7 +1274,15 @@ async fn a_machine_switched_here_whose_tap_was_made_for_another_address_has_it_m
     let mut coming = coming_built(Some(built())).await;
     coming.sent().await;
     prepared(&coming.processes).await;
-    if let Some(expected) = lock(&coming.shared.expecting).get_mut(&MachineId::from("m")) {
+    {
+        let mut expecting = lock(&coming.shared.expecting);
+        let expected = expecting
+            .get_mut(&MachineId::from("m"))
+            .expect("the machine is expected here");
+        assert!(
+            !expected.nets.is_empty(),
+            "its tap was made as it was expected"
+        );
         for (_, address) in &mut expected.nets {
             *address = std::net::Ipv4Addr::new(192, 0, 2, 9);
         }
@@ -1294,4 +1302,126 @@ async fn a_machine_switched_here_whose_tap_was_made_for_another_address_has_it_m
         "the tap is made again in the switch"
     );
     coming.end().await;
+}
+
+/// On a real network, a machine switched here takes the tap made for it as
+/// it was expected and asks the network for none in the switch: the
+/// network says "nothing is done again" whenever a tap it set up is asked
+/// for again, and it never says so here. The tap is the network's, made
+/// once at the expect.
+#[test]
+#[ignore = "needs root: ./check runs it with sudo"]
+fn as_root_a_machine_switched_here_asks_the_network_for_no_tap_in_the_switch() {
+    std::thread::spawn(|| {
+        // SAFETY: unshare touches no memory; CLONE_NEWNET moves only this thread, and the threads it starts, to a network namespace of their own.
+        let unshared = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+        assert_eq!(unshared, 0, "unshare: {}", std::io::Error::last_os_error());
+        let run = |command: &str, arguments: &[&str]| {
+            let status = std::process::Command::new(command)
+                .args(arguments)
+                .status()
+                .expect("the command runs");
+            assert!(status.success(), "{command} {arguments:?}");
+        };
+        run("ip", &["link", "set", "lo", "up"]);
+        // A kernel with no dummy devices gets a pair in place of the
+        // network's device, as the network's own tests make it.
+        let dummies = std::process::Command::new("ip")
+            .args(["link", "add", "vx-probe", "type", "dummy"])
+            .status()
+            .is_ok_and(|status| status.success());
+        match dummies {
+            true => run("ip", &["link", "del", "vx-probe"]),
+            false => {
+                run(
+                    "ip",
+                    &[
+                        "link",
+                        "add",
+                        "virtax-net0",
+                        "type",
+                        "veth",
+                        "peer",
+                        "name",
+                        "virtax-net0p",
+                    ],
+                );
+                run("ip", &["link", "set", "virtax-net0", "arp", "off"]);
+            }
+        }
+        let bpf = std::fs::read_to_string("/proc/mounts")
+            .unwrap()
+            .lines()
+            .any(|line| {
+                line.split_whitespace().nth(1) == Some("/sys/fs/bpf") && line.contains(" bpf ")
+            });
+        if !bpf {
+            run("mount", &["-t", "bpf", "bpf", "/sys/fs/bpf"]);
+        }
+        let pins = std::path::PathBuf::from(format!(
+            "/sys/fs/bpf/virtax-worker-test-{}",
+            std::process::id()
+        ));
+        let network = virtax_network::Network::open(virtax_network::Settings {
+            addresses: "10.64.0.0/16".parse().expect("a block"),
+            gateway: std::net::Ipv4Addr::new(10, 64, 0, 1),
+            this: std::net::Ipv4Addr::new(10, 50, 0, 1),
+            mtu: 1450,
+            name_servers: vec![std::net::Ipv4Addr::new(1, 1, 1, 1)],
+            underlay: std::net::Ipv4Addr::new(10, 50, 0, 1),
+            pins: pins.clone(),
+            outside: None,
+            edges: Vec::new(),
+            answered_from: Vec::new(),
+            largest_segments: Vec::new(),
+        })
+        .expect("the network opens");
+        let network = Arc::new(Mutex::new(network));
+        let kept = Kept::default();
+        let logs = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(kept.clone())
+                .finish(),
+        );
+        let runtime = {
+            let logs = logs.clone();
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .on_thread_start(move || {
+                    std::mem::forget(tracing::dispatcher::set_default(&logs));
+                })
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let _logs = tracing::dispatcher::set_default(&logs);
+        runtime.block_on(async {
+            let mut coming =
+                coming_networked(Some(built()), |_| {}, Some(Arc::clone(&network))).await;
+            coming.sent().await;
+            prepared(&coming.processes).await;
+            coming.switched(Phase::Running);
+            coming.told_to_run().await;
+            coming.end().await;
+        });
+        drop(runtime);
+        drop(std::fs::remove_dir_all(&pins));
+        let logged = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
+        let tap = crate::vmm::tap_name("vx", "m", "eth0");
+        assert!(
+            logged
+                .lines()
+                .any(|line| line.contains(&tap) && line.contains("tap")),
+            "the tap is made on the network as the machine is expected: {logged}"
+        );
+        assert!(
+            !logged
+                .lines()
+                .any(|line| line.contains(&tap) && line.contains("nothing is done again")),
+            "no tap is asked of the network in the switch: {logged}"
+        );
+    })
+    .join()
+    .expect("the test's thread");
 }
