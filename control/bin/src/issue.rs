@@ -213,6 +213,48 @@ struct Asking {
     grounds: HashMap<String, Vec<bool>>,
 }
 
+impl Asking {
+    /// Forgets when each certificate but those of `still` was last asked
+    /// for, and on what grounds: one removed, or one whose issuing ended.
+    /// A certificate asked for now is busy until its asking ends, whatever
+    /// this forgets.
+    fn forget_all_but(&mut self, still: &HashSet<String>) {
+        self.renewed.retain(|id, _| still.contains(id));
+        self.grounds.retain(|id, _| still.contains(id));
+    }
+}
+
+/// Whether the certificate `kept` is one an issuer is asked for at `now`:
+/// from an issuer, and pending, renewing, running out or failed.
+fn wanted(kept: &KeptCertificate, now: SystemTime) -> bool {
+    let Some(Certificate {
+        source: Some(certificate::Source::Issuer(_)),
+        state,
+        ..
+    }) = kept.certificate.as_ref()
+    else {
+        return false;
+    };
+    *state == certificate::State::Pending as i32
+        || kept.renewing
+        || *state == certificate::State::Failed as i32
+        || running_out(kept, now)
+}
+
+/// The certificates of `certificates` an issuer is asked for at `now`, by id.
+fn still_wanted<'k>(
+    certificates: impl Iterator<Item = &'k KeptCertificate>,
+    now: SystemTime,
+) -> HashSet<String> {
+    certificates
+        .filter(|kept| wanted(kept, now))
+        .filter_map(|kept| kept.certificate.as_ref().map(|it| it.id.clone()))
+        .collect()
+}
+
+#[cfg(test)]
+mod asking_tests;
+
 pub async fn obtain(api: Api, stop: CancellationToken) {
     let asking = Arc::new(Mutex::new(Asking::default()));
     loop {
@@ -226,6 +268,11 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
         let now = SystemTime::now();
         let whole = api.state();
         let certificates = whole.table::<Certificates>().clone();
+        let still = still_wanted(certificates.in_order(), now);
+        asking
+            .lock()
+            .expect("the certificates asked for are not poisoned")
+            .forget_all_but(&still);
         for kept in certificates.in_order() {
             let running_out = running_out(kept, now);
             let Some(Certificate {
