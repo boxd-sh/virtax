@@ -3,20 +3,25 @@
 # and published to a bucket of its own, never the releases', under <name>/releases/<version>/, for virtax-install to
 # take with https://storage.googleapis.com/<bucket>/<name> as its [release] url. It is never a release: never in the
 # releases' bucket, never latest of anything, no tag, no GitHub release, no registries. Its version is computed, never asked, and can be taken for no release's:
-# 0.0.0-preview.<name>.<YYYYMMDDTHHMM>.<sha12>, which a .deb and a .rpm read as 0.0.0~preview..., below every release.
+# 0.0.0-preview.<name>.<YYYYMMDDTHHMM>.g<sha12>, which a .deb and a .rpm read as 0.0.0~preview..., below every release.
 #
 #   release/preview allowed REF                  the branch of REF (refs/heads/<branch>), which may build a preview;
 #                                                main, and anything that is not a branch, is refused in words
 #   release/preview name BRANCH                  the branch's name in a preview's version and prefix
 #   release/preview version BRANCH STAMP SHA12   the preview's version (STAMP: YYYYMMDDTHHMM, UTC)
+#   release/preview dated DATE SHA12             a build's version that is neither a release's nor a preview's:
+#                                                0.0.0-<DATE: YYYYMMDD>.g<SHA12>, below every release
 #   release/preview kind VERSION                 release (N.N.N), preview, or dated (any other build)
 #   release/preview check release|preview VERSION
 #                                                refuses, in words, a VERSION that is not of that kind: a preview's
 #                                                string for a release, and anything but a preview's for a preview
 #   release/preview target BUCKET VERSION        where a preview is published: BUCKET/<name>/releases/<VERSION>/, BUCKET
 #                                                a gs:// address of a bucket alone, never the releases' (gs://virtax-releases)
-#   release/preview source-ref VERSION REF       the branch a build's manifest names as its source_ref: REF's, which
-#                                                for a preview must be the branch its version names
+#   release/preview source-ref VERSION REF       the branch a build's manifest names as its source_ref: REF's, made
+#                                                as a preview's name is; for a preview, the branch its version names
+#
+# The commit is written g<sha12>: a sha of digits alone that starts with 0 would be no valid semver identifier, and
+# cargo and npm would refuse that build's SDKs.
 set -euo pipefail
 
 die() {
@@ -25,13 +30,17 @@ die() {
 }
 
 release_pattern='^[0-9]+\.[0-9]+\.[0-9]+$'
-preview_pattern='^0\.0\.0-preview\.([a-z0-9]+(-[a-z0-9]+)*)\.([0-9]{8}T[0-9]{4})\.([0-9a-f]{12})$'
+preview_pattern='^0\.0\.0-preview\.([a-z0-9]+(-[a-z0-9]+)*)\.([0-9]{8}T[0-9]{4})\.g([0-9a-f]{12})$'
 
 # The branch's name: lower case, every run of anything but a letter or a digit one dash, none at either end; so no
 # slash, dot or "..", and never a name a prefix could be confused by.
+sanitized() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]\{1,\}/-/g; s/^-*//; s/-*$//'
+}
+
 name_of() {
     local name
-    name=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]\{1,\}/-/g; s/^-*//; s/-*$//')
+    name=$(sanitized "$1")
     [ -n "$name" ] || die "the branch '$1' has no letter or digit to name a preview by"
     [ "${#name}" -le 40 ] || die "the branch '$1' names a preview of more than 40 characters ($name)"
     case "$name" in
@@ -70,9 +79,15 @@ version)
     [ "$2" != main ] || die "a preview is never built off main"
     [[ "$3" =~ ^[0-9]{8}T[0-9]{4}$ ]] || die "the stamp '$3' is not YYYYMMDDTHHMM"
     [[ "$4" =~ ^[0-9a-f]{12}$ ]] || die "the commit '$4' is not 12 hexadecimal digits"
-    version="0.0.0-preview.$(name_of "$2").$3.$4"
+    version="0.0.0-preview.$(name_of "$2").$3.g$4"
     [ "$(kind_of "$version")" = preview ] || die "$version is not a preview's version"
     printf '%s\n' "$version"
+    ;;
+dated)
+    [ $# -eq 3 ] || die "usage: release/preview dated DATE SHA12"
+    [[ "$2" =~ ^[0-9]{8}$ ]] || die "the date '$2' is not YYYYMMDD"
+    [[ "$3" =~ ^[0-9a-f]{12}$ ]] || die "the commit '$3' is not 12 hexadecimal digits"
+    printf '0.0.0-%s.g%s\n' "$2" "$3"
     ;;
 kind)
     [ $# -eq 2 ] || die "usage: release/preview kind VERSION"
@@ -83,7 +98,7 @@ check)
     case "$2" in
     preview)
         [ "$(kind_of "$3")" = preview ] ||
-            die "$3 is no preview's version (0.0.0-preview.<name>.<YYYYMMDDTHHMM>.<sha12>): a preview is never given a release's"
+            die "$3 is no preview's version (0.0.0-preview.<name>.<YYYYMMDDTHHMM>.g<sha12>): a preview is never given a release's"
         ;;
     release)
         case "$3" in
@@ -105,12 +120,13 @@ source-ref)
     [ $# -eq 3 ] || die "usage: release/preview source-ref VERSION REF"
     [ -n "$3" ] || die "the build's source ref is not known"
     branch=${3#refs/heads/}
-    [[ "$branch" =~ ^[A-Za-z0-9._/-]+$ ]] || die "the source ref '$3' is not a branch's name"
     if [[ "$2" =~ $preview_pattern ]]; then
         [ "$(name_of "$branch")" = "${BASH_REMATCH[1]}" ] ||
             die "the preview $2 names the branch ${BASH_REMATCH[1]}, and it is built from $branch"
     fi
-    printf '%s\n' "$branch"
+    ref=$(sanitized "$branch")
+    [ -n "$ref" ] || die "the source ref '$3' has no letter or digit to name it by"
+    printf '%s\n' "$ref"
     ;;
 *)
     sed -n '9,22p' "$0" >&2

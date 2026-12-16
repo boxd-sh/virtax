@@ -34,7 +34,23 @@ refused "a preview version for main" "never built off main" "$here/preview" vers
 [ "$("$here/preview" allowed refs/heads/evpn)" = evpn ] && ok "a preview off a branch is allowed" || bad "a preview off evpn was not allowed"
 
 preview=$("$here/preview" version evpn 20261216T1030 db57f30c056f)
-[ "$preview" = 0.0.0-preview.evpn.20261216T1030.db57f30c056f ] && ok "a preview's version is $preview" || bad "a preview's version is $preview"
+[ "$preview" = 0.0.0-preview.evpn.20261216T1030.gdb57f30c056f ] && ok "a preview's version is $preview" || bad "a preview's version is $preview"
+dated=$("$here/preview" dated 20261216 db57f30c056f)
+[ "$dated" = 0.0.0-20261216.gdb57f30c056f ] && ok "a dated build's version is $dated" || bad "a dated build's version is $dated"
+# semver VERSION: whether VERSION is valid semver 2.0 (no numeric identifier with a leading zero), as cargo and npm hold.
+semver() {
+    python3 -c 'import re, sys
+n = r"(0|[1-9][0-9]*)"
+part = r"(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+sys.exit(0 if re.fullmatch(n + r"\." + n + r"\." + n + r"(-" + part + r"(\." + part + r")*)?", sys.argv[1]) else 1)' "$1"
+}
+for sha in db57f30c056f 012345678901 000000000000 123456789012; do
+    for version in "$("$here/preview" version evpn 20261216T1030 "$sha")" "$("$here/preview" dated 20261216 "$sha")"; do
+        semver "$version" && ok "$version is valid semver" || bad "$version is no valid semver"
+    done
+done
+semver 0.0.0-20261216.012345678901 && bad "the check of semver passes a leading zero" || ok "the check of semver refuses a leading zero"
+dpkg --compare-versions "${dated//-/\~}" lt 0.1.12 && ok "a .deb reads a dated version below every release" || bad "a .deb reads a dated version above a release"
 refused "a release's version for a preview" "is no preview's version" "$here/preview" check preview 0.1.12
 refused "a dated version for a preview" "is no preview's version" "$here/preview" check preview 20261216-db57f30c056f
 refused "a preview's version for a release" "is a preview's version, and a release is never given one" "$here/preview" check release "$preview"
@@ -65,7 +81,8 @@ for branch in evpn EVPN feature/x a.b .. ../../releases x/../../latest releases 
     fi
 done
 for version in 0.1.12 20261216-db57f30c056f latest 0.0.0-preview.evpn/x.20261216T1030.db57f30c056f \
-    0.0.0-preview.evpn.20261216T1030.db57f30c056f/../../releases 0.0.0-preview..20261216T1030.db57f30c056f; do
+    0.0.0-preview.evpn.20261216T1030.db57f30c056f 0.0.0-preview.evpn.20261216T1030.gdb57f30c056f/../../releases \
+    0.0.0-preview..20261216T1030.gdb57f30c056f; do
     refused "a target for $version" "has no preview's place" "$here/preview" target "$bucket" "$version"
 done
 refused "a target in the releases' bucket" "is the releases' bucket" "$here/preview" target gs://virtax-releases "$preview"
@@ -80,6 +97,8 @@ refused "a manifest with a source ref that is no branch's name" "is not a branch
     env VIRTAX_APPLIES='{}' "$here/manifest" "$scratch/bad.json" 0.1.12 0123abc 'main; rm' c g s f none m d
 [ "$("$here/preview" source-ref 0.1.12 refs/heads/main)" = main ] && [ "$("$here/preview" source-ref "$preview" evpn)" = evpn ] &&
     ok "a release's source_ref is main, a preview's its branch" || bad "the source_ref is not the branch's"
+[ "$("$here/preview" source-ref "$dated" 'feat+x@y')" = feat-x-y ] && ok "a dated build's source_ref is its branch made as a preview's name is" ||
+    bad "a branch with + and @ is not made a source_ref"
 refused "a preview built from another branch than its version names" "names the branch evpn, and it is built from other" \
     "$here/preview" source-ref "$preview" other
 

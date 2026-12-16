@@ -41,7 +41,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Optional release version (defaults to 0.0.0-YYYYMMDD.<short-sha>, below every release)
+        description: Optional release version (defaults to 0.0.0-YYYYMMDD.g<short-sha>, below every release)
         required: false
         type: string
       fresh:
@@ -100,7 +100,7 @@ jobs:
             # Refuses main, and anything that is not a branch, in words.
             branch=$(release/preview allowed "$REF")
             if [ -n "$ASKED" ]; then
-              echo "::error::a preview's version is computed (0.0.0-preview.<branch>.<YYYYMMDDTHHMM>.<sha12>), never asked: leave version empty" >&2
+              echo "::error::a preview's version is computed (0.0.0-preview.<branch>.<YYYYMMDDTHHMM>.g<sha12>), never asked: leave version empty" >&2
               exit 1
             fi
             version=$(release/preview version "$branch" "$(date -u +%Y%m%dT%H%M)" "$(git rev-parse --short=12 HEAD)")
@@ -124,7 +124,7 @@ jobs:
             # Below every release, wherever versions are compared: a host's
             # dpkg reads it as 0.0.0~<date>..., so a host given a dated build
             # can be given any release's module package afterwards.
-            version="0.0.0-$(date -u +%Y%m%d).$(git rev-parse --short=12 HEAD)"
+            version=$(release/preview dated "$(date -u +%Y%m%d)" "$(git rev-parse --short=12 HEAD)")
           fi
           # Only a version N.N.N is attested, tagged and released on GitHub.
           # One whose tag or published release exists stops here, before
@@ -590,6 +590,9 @@ jobs:
               exit 1
             fi
           done
+          # A plain mistake caught early, not the guard: RELEASE_GCP_SERVICE_ACCOUNT
+          # may be empty here. The guard is the preview account's own rights
+          # (objects created and listed in the preview bucket alone).
           if [ "$ACCOUNT" = "$RELEASE_ACCOUNT" ]; then
             echo "::error::PREVIEW_GCP_SERVICE_ACCOUNT is the release's account: a preview never publishes with it" >&2
             exit 1
