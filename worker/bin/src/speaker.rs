@@ -79,6 +79,59 @@ impl Network {
 /// Every connected network by its id.
 pub type Told = BTreeMap<String, Network>;
 
+/// What the speaker says of this host, as the worker reports it: the
+/// endpoint with each link's session as the worker says it, and what the
+/// host learned and announced for each connected network.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Said {
+    pub endpoint: virtax_cluster::proto::EndpointSeen,
+    pub networks: Vec<virtax_cluster::proto::NetworkSeen>,
+}
+
+/// What the worker reports of its host's endpoint: what the speaker said
+/// last, or, while it does not answer, the endpoint as configured with no
+/// session up and no numbers, never what it said before.
+pub fn reported(
+    said: Option<&Said>,
+    configured: &virtax_cluster::configuration::Endpoint,
+) -> (
+    virtax_cluster::proto::EndpointSeen,
+    Vec<virtax_cluster::proto::NetworkSeen>,
+) {
+    match said {
+        Some(said) => (said.endpoint.clone(), said.networks.clone()),
+        None => (
+            unanswered(
+                configured.number.get(),
+                configured.address,
+                configured
+                    .links
+                    .iter()
+                    .map(virtax_cluster::configuration::Link::as_str),
+            ),
+            Vec::new(),
+        ),
+    }
+}
+
+/// The endpoint as configured, with no session up.
+fn unanswered<'a>(
+    number: u32,
+    address: Ipv4Addr,
+    links: impl Iterator<Item = &'a str>,
+) -> virtax_cluster::proto::EndpointSeen {
+    virtax_cluster::proto::EndpointSeen {
+        r#as: number,
+        endpoint: address.to_string(),
+        links: links
+            .map(|link| virtax_cluster::proto::LinkSeen {
+                link: link.to_owned(),
+                up: false,
+            })
+            .collect(),
+    }
+}
+
 /// A net of a machine that is to run here or is on its way here, announced
 /// before the routes place it here: before it runs, and on a move before
 /// this worker says it is ready for the switch.
@@ -327,10 +380,11 @@ struct Talk {
     absent: Option<String>,
     sessions: Sessions,
     passed_over: BTreeMap<String, u32>,
+    said: watch::Sender<Option<Said>>,
 }
 
 impl Talk {
-    fn new(socket: &Path) -> Self {
+    fn new(socket: &Path, said: watch::Sender<Option<Said>>) -> Self {
         let made = Arc::new(AtomicU64::new(0));
         Self {
             client: SpeakerClient::new(channel(socket, Arc::clone(&made))),
@@ -341,11 +395,13 @@ impl Talk {
             absent: None,
             sessions: Sessions::default(),
             passed_over: BTreeMap::new(),
+            said,
         }
     }
 
     fn away(&mut self, why: String) {
         self.known_at = None;
+        self.said.send_replace(None);
         if self.absent.is_none() {
             tracing::warn!(
                 why,
@@ -465,6 +521,20 @@ impl Talk {
 
     async fn look(&mut self) -> Result<(), Failed> {
         let seen = within(self.client.seen(proto::SeenRequest {})).await?;
+        let (number, address) = seen
+            .endpoint
+            .as_ref()
+            .map(|endpoint| (endpoint.r#as, endpoint.endpoint.clone()))
+            .unwrap_or_default();
+        let networks = seen
+            .connected
+            .iter()
+            .map(|connected| virtax_cluster::proto::NetworkSeen {
+                network: connected.network.clone(),
+                learned: u64::from(connected.learned),
+                announced: u64::from(connected.announced),
+            })
+            .collect();
         let links: Vec<(String, bool)> = seen
             .endpoint
             .map(|endpoint| {
@@ -483,6 +553,22 @@ impl Talk {
                 false => tracing::warn!(link, "the link's session to its switch is not up"),
             }
         }
+        self.said.send_replace(Some(Said {
+            endpoint: virtax_cluster::proto::EndpointSeen {
+                r#as: number,
+                endpoint: address,
+                links: self
+                    .sessions
+                    .said()
+                    .iter()
+                    .map(|(link, up)| virtax_cluster::proto::LinkSeen {
+                        link: link.clone(),
+                        up: *up,
+                    })
+                    .collect(),
+            },
+            networks,
+        }));
         let passed_over: BTreeMap<String, u32> = seen
             .passed_over
             .into_iter()
@@ -539,9 +625,10 @@ pub async fn tell(
     socket: PathBuf,
     mut wanted: watch::Receiver<Told>,
     announced: watch::Sender<Told>,
+    said: watch::Sender<Option<Said>>,
     stop: CancellationToken,
 ) {
-    let mut talk = Talk::new(&socket);
+    let mut talk = Talk::new(&socket, said);
     let mut seen = tokio::time::interval(SEEN_EVERY);
     seen.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {

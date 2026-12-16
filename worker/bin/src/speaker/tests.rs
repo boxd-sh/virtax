@@ -10,7 +10,10 @@ use tonic::{Request, Response, Status};
 use virtax_fabric::service::proto;
 use virtax_fabric::service::proto::speaker_server::{Speaker, SpeakerServer};
 
-use super::{Early, Evpn, HELD, Network, Sessions, Step, Told, early_stays, holds, steps, wanted};
+use super::{
+    Early, Evpn, HELD, Network, Said, Sessions, Step, Told, early_stays, holds, steps, unanswered,
+    wanted,
+};
 
 fn network(vni: u32, nets: &[Ipv4Addr]) -> Network {
     Network {
@@ -332,7 +335,13 @@ async fn the_speaker_is_told_everything_at_its_start_then_what_changes_and_every
     let (wanted, telling) = watch::channel(told(&[("n", network(1, &[A]))]));
     let stop = CancellationToken::new();
     let (answered, _announced) = watch::channel(Told::new());
-    let telling = tokio::spawn(super::tell(at.clone(), telling, answered, stop.clone()));
+    let telling = tokio::spawn(super::tell(
+        at.clone(),
+        telling,
+        answered,
+        watch::channel(None).0,
+        stop.clone(),
+    ));
 
     tokio::time::sleep(Duration::from_millis(300)).await;
     let first = StandIn::default();
@@ -383,7 +392,13 @@ async fn a_speaker_that_forgot_a_network_is_told_everything_again() {
     let (wanted, telling) = watch::channel(told(&[("n", network(1, &[]))]));
     let stop = CancellationToken::new();
     let (answered, _announced) = watch::channel(Told::new());
-    let telling = tokio::spawn(super::tell(at.clone(), telling, answered, stop.clone()));
+    let telling = tokio::spawn(super::tell(
+        at.clone(),
+        telling,
+        answered,
+        watch::channel(None).0,
+        stop.clone(),
+    ));
     until("told", || !stand_in.heard().is_empty()).await;
     stand_in.known.lock().unwrap().clear();
     wanted.send_replace(told(&[("n", network(1, &[A]))]));
@@ -487,7 +502,13 @@ async fn what_the_speaker_answered_for_is_published_as_announced() {
     let (wanted, telling) = watch::channel(told(&[("n", network(1, &[]))]));
     let (answered, mut announced) = watch::channel(Told::new());
     let stop = CancellationToken::new();
-    let telling = tokio::spawn(super::tell(at.clone(), telling, answered, stop.clone()));
+    let telling = tokio::spawn(super::tell(
+        at.clone(),
+        telling,
+        answered,
+        watch::channel(None).0,
+        stop.clone(),
+    ));
     wanted.send_replace(told(&[("n", network(1, &[A]))]));
     tokio::time::timeout(Duration::from_secs(10), async {
         while !holds(
@@ -506,4 +527,75 @@ async fn what_the_speaker_answered_for_is_published_as_announced() {
     stop.cancel();
     telling.await.unwrap();
     serving.end().await;
+}
+
+#[test]
+fn while_the_speaker_does_not_answer_the_endpoint_is_reported_as_configured_with_no_session_up_and_no_numbers()
+ {
+    let endpoint = unanswered(
+        65001,
+        Ipv4Addr::new(192, 0, 2, 50),
+        ["l1", "l2"].into_iter(),
+    );
+    assert_eq!(endpoint.r#as, 65001);
+    assert_eq!(endpoint.endpoint, "192.0.2.50");
+    assert_eq!(
+        endpoint
+            .links
+            .iter()
+            .map(|link| (link.link.as_str(), link.up))
+            .collect::<Vec<_>>(),
+        [("l1", false), ("l2", false)]
+    );
+}
+
+#[tokio::test]
+async fn what_the_speaker_sees_is_kept_for_the_report_with_sessions_as_the_worker_says_them_and_dropped_when_it_goes()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let at = socket(&directory);
+    let stand_in = StandIn::default();
+    let serving = serve(&stand_in, &at);
+    let (_wanted, telling) = watch::channel(told(&[("n", network(1, &[]))]));
+    let (said, mut saying) = watch::channel(None::<Said>);
+    let stop = CancellationToken::new();
+    let telling = tokio::spawn(super::tell(
+        at.clone(),
+        telling,
+        watch::channel(Told::new()).0,
+        said,
+        stop.clone(),
+    ));
+    let seen = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let now = saying.borrow_and_update().clone();
+            if let Some(seen) = now {
+                return seen;
+            }
+            saying.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("seen once the speaker answers");
+    assert_eq!(seen.endpoint.r#as, 65001);
+    assert_eq!(seen.endpoint.endpoint, "192.0.2.50");
+    assert_eq!(
+        seen.endpoint
+            .links
+            .iter()
+            .map(|link| (link.link.as_str(), link.up))
+            .collect::<Vec<_>>(),
+        [("l1", false)],
+        "a session up for less than ten seconds is said down"
+    );
+    serving.end().await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while saying.borrow_and_update().is_some() {
+            saying.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("nothing said once the speaker does not answer");
+    stop.cancel();
+    telling.await.unwrap();
 }

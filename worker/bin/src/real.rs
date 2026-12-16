@@ -127,6 +127,12 @@ pub struct Real {
     granted: Mutex<Granted>,
     usage: Mutex<BTreeMap<String, Nodes>>,
     overcommit: std::sync::OnceLock<virtax_cluster::Overcommit>,
+    /// What the host's speaker says, and the endpoint as configured, on a
+    /// worker whose host has one.
+    speaks: std::sync::OnceLock<(
+        tokio::sync::watch::Receiver<Option<crate::speaker::Said>>,
+        virtax_cluster::configuration::Endpoint,
+    )>,
     flag_ignored: std::sync::atomic::AtomicBool,
     triggers: Option<crate::triggers::Triggers>,
     /// The addresses of the nodes whose address is a host name.
@@ -385,6 +391,16 @@ impl Real {
         let _ = self.overcommit.set(overcommit);
     }
 
+    /// Has every usage report carry what the host's speaker says of its
+    /// endpoint; set once, on a worker whose host has one.
+    pub fn speaks(
+        &self,
+        said: tokio::sync::watch::Receiver<Option<crate::speaker::Said>>,
+        configured: virtax_cluster::configuration::Endpoint,
+    ) {
+        let _ = self.speaks.set((said, configured));
+    }
+
     /// The client this worker sends its usage to `control` with: made once
     /// per control node and kept.
     fn usage_client(&self, control: &virtax_cluster::Control) -> Option<Nodes> {
@@ -477,6 +493,7 @@ impl Real {
             granted: Mutex::new(Granted::default()),
             usage: Mutex::new(BTreeMap::new()),
             overcommit: std::sync::OnceLock::new(),
+            speaks: std::sync::OnceLock::new(),
             flag_ignored: std::sync::atomic::AtomicBool::new(false),
             sizes: Mutex::new(BTreeMap::new()),
             views: Mutex::new(None),
@@ -2488,6 +2505,12 @@ impl Cluster for Real {
             &sizes,
         );
         request.held = self.cluster.repository().said_held();
+        if let (Some((said, configured)), Some(usage)) = (self.speaks.get(), request.usage.as_mut())
+        {
+            let (endpoint, networks) = crate::speaker::reported(said.borrow().as_ref(), configured);
+            usage.endpoint = Some(endpoint);
+            usage.networks = networks;
+        }
         let controls = match self.cluster.leader() {
             Some(leader) => vec![leader.clone()],
             None => self.cluster.controls().to_vec(),

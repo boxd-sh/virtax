@@ -780,6 +780,11 @@ async fn run_loaded(
             real.overcommits(own.overcommit);
             let network = match flags.network {
                 true => Some(Networked {
+                    said: endpoint.as_ref().map(|configured| {
+                        let (said, saying) = tokio::sync::watch::channel(None);
+                        real.speaks(saying, configured.clone());
+                        said
+                    }),
                     network: Arc::new(std::sync::Mutex::new(network(
                         &flags,
                         &own,
@@ -787,7 +792,6 @@ async fn run_loaded(
                         &answered_from,
                         endpoint.as_ref(),
                     )?)),
-                    speaks: endpoint.is_some(),
                 }),
                 false => None,
             };
@@ -809,11 +813,11 @@ async fn run_loaded(
     Ok(())
 }
 
-/// The worker's network, and whether its host has an endpoint, whose
-/// speaker the worker then keeps told.
+/// The worker's network, and, when its host has an endpoint, where what its
+/// speaker says is kept for the worker's reports.
 struct Networked {
     network: Arc<std::sync::Mutex<virtax_network::Network>>,
-    speaks: bool,
+    said: Option<tokio::sync::watch::Sender<Option<speaker::Said>>>,
 }
 
 async fn serve<C: cluster::Cluster>(
@@ -827,8 +831,8 @@ async fn serve<C: cluster::Cluster>(
 ) -> anyhow::Result<()> {
     use tower::Layer;
     let (network, speaks) = match networked {
-        Some(Networked { network, speaks }) => (Some(network), speaks),
-        None => (None, false),
+        Some(Networked { network, said }) => (Some(network), said),
+        None => (None, None),
     };
     let proof = virtax_cluster::proof::NodeProof::new(nodes.common().node_key.as_ref());
     let sockets = work::Sockets::default();
@@ -1011,18 +1015,19 @@ async fn serve<C: cluster::Cluster>(
     .with_vmm_telemetry(vmm_telemetry)
     .with_showing(showing);
     let worker = match speaks {
-        true => {
+        Some(said) => {
             let (told, telling) = tokio::sync::watch::channel(speaker::Told::new());
             let (answered, announced) = tokio::sync::watch::channel(speaker::Told::new());
             tokio::spawn(speaker::tell(
                 PathBuf::from(virtax_fabric::run::SOCKET),
                 telling,
                 answered,
+                said,
                 stop.clone(),
             ));
             worker.with_speaker(told, announced)
         }
-        false => worker,
+        None => worker,
     };
     let worker = worker.answering(asked);
     tokio::try_join!(
