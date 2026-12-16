@@ -167,3 +167,19 @@ test("nothing of the cluster's ingress side is pointed at a net of a connected n
   await c.machine.addDevice(bare, c.machine.device.net({ network: own, name: "main" }));
   await c.machine.addDevice(bare, c.machine.device.net({ network: connected, name: "fabric" }));
 });
+
+test("the routed network's form is judged before the network and its name, labels and tags, as control's door is before the change", async () => {
+  const c = await serve();
+  const long = "n".repeat(129);
+  // Create: the form, then the limits, then the range given.
+  expect((await refusal(c.network.create({ name: long, extern: { kind: "evpn", evpn: { ...fabric.evpn, vni: 0 } } }))).code).toBe("not-a-vni");
+  expect(await refusal(c.network.create({ name: long, extern: fabric }))).toMatchObject({ code: "over-limit", what: "name" });
+  expect((await refusal(c.network.create({ extern: fabric }))).code).toBe("no-range-given");
+  // Update: the targets' form, then the network, then the limits, then whether it is connected.
+  const nothing = { kind: "evpn", evpn: { import: [] } } as const;
+  expect(await refusal(c.network.update("net_none", { extern: nothing }))).toMatchObject({ code: "no-targets", missing: "import" });
+  expect((await refusal(c.network.update("net_none", { name: long, extern: { kind: "evpn", evpn: { import: ["65000:1"] } } }))).code).toBe("no-such-network");
+  const own = await c.network.create({ name: "own" });
+  expect(await refusal(c.network.update(own, { name: long, extern: { kind: "evpn", evpn: { import: ["65000:1"] } } }))).toMatchObject({ code: "over-limit", what: "name" });
+  expect((await refusal(c.network.update(own, { extern: { kind: "evpn", evpn: { import: ["65000:1"] } } }))).code).toBe("not-connected");
+});

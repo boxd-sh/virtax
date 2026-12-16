@@ -1016,18 +1016,20 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       }),
 
     "Network.Create": ({ request }) => {
-      limited(request["described"]);
       const range: string | undefined = request["range"] ?? undefined;
       const evpn: W | undefined = request["extern"]?.["evpn"] ?? undefined;
       // A network's scope: the cluster's own, or the routed network a connected one is part of (machine/model.ts scope).
       const scope = (network: W) => network["extern"]?.["evpn"]?.["vni"] ?? "cluster";
-      // In control's order (cluster/src/apply.rs create_network): the routed network's form, the range given, the range free in its scope, then clear of the cluster's own addresses.
+      // In control's order: the routed network's form at its door (fabric.rs evpn_form), then where the change is applied (apply.rs create_network) the name, labels and tags, the range given, the range free in its scope, then clear of the cluster's own addresses.
       // What the cluster's configuration reserves of a fabric (ReservedInTheFabric) is not judged: this control has no configuration.
       if (evpn !== undefined) {
         const vni = Number(evpn["vni"] ?? 0);
         if (!(vni >= 1 && vni <= 16777215)) throw new Failed("invalid", "this is not a number a fabric knows a routed network by", { vni }, "virtax.machine.NotAVni");
         targetsGiven(evpn["import"] ?? [], "MISSING_IMPORT");
         targetsGiven(evpn["export"] ?? [], "MISSING_EXPORT");
+      }
+      limited(request["described"]);
+      if (evpn !== undefined) {
         if (range === undefined) throw new Failed("invalid", "a connected network needs a range of its own", {}, "virtax.machine.NoRangeGiven");
       }
       if (range !== undefined) {
@@ -1051,17 +1053,17 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Network.Get": ({ request }) => get("network", state.networks, request["network"]),
     "Network.List": ({ request }) => ({ networks: listOf(state.networks, request) }),
     "Network.Update": ({ request }) => {
-      const network = get("network", state.networks, request["network"]);
+      // In control's order: the targets' form at its door (fabric.rs change_form), then where the change is applied the network, its name, labels and tags, then whether it is connected (apply.rs UpdateNetwork).
       const change: W | undefined = request["extern"]?.["evpn"] ?? undefined;
+      if (change?.["import"]) targetsGiven(change["import"]["targets"] ?? [], "MISSING_IMPORT");
+      if (change?.["export"]) targetsGiven(change["export"]["targets"] ?? [], "MISSING_EXPORT");
+      const network = get("network", state.networks, request["network"]);
+      limited(request["described"]);
       if (change !== undefined) {
         const evpn: W | undefined = network["extern"]?.["evpn"];
         if (evpn === undefined) throw new Failed("conflict", "the network is not connected to anything outside the cluster", { network: request["network"] }, "virtax.machine.NotConnected");
-        const imported: string[] = change["import"] ? (change["import"]["targets"] ?? []) : evpn["import"];
-        const exported: string[] = change["export"] ? (change["export"]["targets"] ?? []) : evpn["export"];
-        if (change["import"]) targetsGiven(imported, "MISSING_IMPORT");
-        if (change["export"]) targetsGiven(exported, "MISSING_EXPORT");
-        evpn["import"] = imported;
-        evpn["export"] = exported;
+        if (change["import"]) evpn["import"] = change["import"]["targets"] ?? [];
+        if (change["export"]) evpn["export"] = change["export"]["targets"] ?? [];
       }
       return redescribe(network, request);
     },
