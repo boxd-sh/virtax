@@ -186,3 +186,20 @@ fn a_connection_that_has_ended_is_never_the_session() {
     );
     assert_eq!(connections.session(), Some(2));
 }
+
+#[test]
+fn what_a_link_begins_to_take_after_begin_is_said_once() {
+    use crate::host::Advertised;
+    let nothing = BTreeSet::new();
+    let mtu = BTreeSet::from([Advertised::Mtu]);
+    let more = BTreeSet::from([Advertised::Mtu, Advertised::DefaultRoute]);
+    assert_eq!(begun(&nothing, &mtu), [Advertised::Mtu]);
+    assert!(begun(&mtu, &mtu).is_empty(), "said once, not at each tick");
+    assert_eq!(begun(&mtu, &more), [Advertised::DefaultRoute]);
+    assert!(begun(&more, &nothing).is_empty());
+    assert_eq!(
+        begun(&nothing, &mtu),
+        [Advertised::Mtu],
+        "said again once it stopped and began again"
+    );
+}

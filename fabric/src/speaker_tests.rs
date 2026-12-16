@@ -677,6 +677,12 @@ async fn knowing_no_network_withdraws_everything() {
 #[tokio::test]
 async fn a_record_that_cannot_be_written_stays_as_it_was() {
     use std::os::unix::fs::PermissionsExt;
+    if crate::testing::as_root() {
+        eprintln!(
+            "a_record_that_cannot_be_written_stays_as_it_was skipped: root writes into a read-only directory"
+        );
+        return;
+    }
     let mut bench = bench();
     let (answer, _) = oneshot::channel();
     bench.core.request(Request::Connect(

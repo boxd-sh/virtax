@@ -26,6 +26,8 @@ pub struct Fake<K: Ord + Clone, V: Clone> {
     pub refused: Rc<RefCell<BTreeSet<K>>>,
     pub renew: Rc<Cell<Renew>>,
     pub unreadable: Rc<Cell<bool>>,
+    /// What was put and taken, in order; fakes given the same log share it.
+    pub done: Rc<RefCell<Vec<String>>>,
 }
 
 impl<K: Ord + Clone, V: Clone> Default for Fake<K, V> {
@@ -35,6 +37,7 @@ impl<K: Ord + Clone, V: Clone> Default for Fake<K, V> {
             refused: Rc::default(),
             renew: Rc::default(),
             unreadable: Rc::default(),
+            done: Rc::default(),
         }
     }
 }
@@ -48,10 +51,12 @@ impl Table for Fake<Ipv4Net, Hops> {
             return Err(io::Error::other("refused"));
         }
         self.held.borrow_mut().insert(block, hops.clone());
+        self.done.borrow_mut().push(format!("route put {block}"));
         Ok(())
     }
     fn take(&mut self, block: Ipv4Net) -> io::Result<()> {
         self.held.borrow_mut().remove(&block);
+        self.done.borrow_mut().push(format!("route taken {block}"));
         Ok(())
     }
 }
@@ -105,10 +110,12 @@ impl FarEndpoints for Fake<Ipv4Addr, ()> {
             ));
         }
         self.held.borrow_mut().insert(endpoint, ());
+        self.done.borrow_mut().push(format!("far put {endpoint}"));
         Ok(())
     }
     fn take(&mut self, endpoint: Ipv4Addr) -> io::Result<()> {
         self.held.borrow_mut().remove(&endpoint);
+        self.done.borrow_mut().push(format!("far taken {endpoint}"));
         Ok(())
     }
     fn renewed(&mut self) -> io::Result<bool> {
@@ -125,4 +132,12 @@ impl FarEndpoints for Fake<Ipv4Addr, ()> {
             }
         }
     }
+}
+
+/// Whether the tests run as root, who may write what is read-only and whose
+/// re-executed tests run in a namespace of other rules.
+#[must_use]
+pub fn as_root() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").is_ok_and(|own| own.uid() == 0)
 }

@@ -569,3 +569,34 @@ async fn a_far_endpoints_map_of_another_shape_is_said_again_each_minute_while_it
     reconciler.renew();
     assert_eq!(reconciler.map_said, 2, "and again a minute later");
 }
+
+#[test]
+fn an_endpoint_is_taken_from_the_far_map_before_its_route_and_put_in_after() {
+    let table = Fake::<Ipv4Net, Hops>::default();
+    let map = Fake::<Ipv4Addr, ()> {
+        done: table.done.clone(),
+        ..Fake::default()
+    };
+    let mut reconciler = Reconciler::new(
+        table.clone(),
+        Fake::<(Vni, Ipv4Net), BTreeSet<Reaching>>::default(),
+        map,
+    )
+    .expect("read back");
+    let one = Wanted {
+        endpoints: BTreeMap::from([(block("10.255.0.1/32"), hops(4))]),
+        learned: BTreeMap::new(),
+    };
+    reconciler.apply(&one, Removing::Allowed, &both());
+    reconciler.apply(&Wanted::default(), Removing::Allowed, &both());
+    assert_eq!(
+        *table.done.borrow(),
+        [
+            "route put 10.255.0.1/32",
+            "far put 10.255.0.1",
+            "far taken 10.255.0.1",
+            "route taken 10.255.0.1/32",
+        ],
+        "never an endpoint taken from without a route to it"
+    );
+}

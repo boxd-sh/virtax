@@ -37,6 +37,12 @@ pub(crate) fn namespaced_at(name: &str) -> bool {
         return true;
     }
     let test = name;
+    if crate::testing::as_root() {
+        eprintln!(
+            "{test} skipped: run as root; it makes its namespaces as a user (./check runs it so)"
+        );
+        return false;
+    }
     for (program, package) in NEEDED {
         if Command::new(program).arg("--version").output().is_err() {
             eprintln!(

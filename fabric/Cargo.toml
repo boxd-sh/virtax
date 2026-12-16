@@ -27,6 +27,7 @@ tonic-prost.workspace = true
 tokio-util = { workspace = true, features = ["codec", "rt"] }
 toml.workspace = true
 tracing.workspace = true
+virtax-fabric-endpoint.workspace = true
 virtax-fabric-maps = { workspace = true, features = ["user"] }
 virtax-machine.workspace = true
 virtax-program.workspace = true

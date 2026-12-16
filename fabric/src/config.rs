@@ -1,9 +1,10 @@
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU32;
 
 use ipnet::Ipv4Net;
 use serde::Deserialize;
+use virtax_fabric_endpoint::{Block, Judged, Number, Said};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AsNumber(NonZeroU32);
@@ -110,9 +111,6 @@ pub enum Value {
     Other(serde::de::IgnoredAny),
 }
 
-const AS_TRANS: u32 = 23456;
-const LAST_TWO_OCTET: u32 = 65535;
-
 fn a_host_may_have(address: Ipv4Addr) -> bool {
     let [first, ..] = address.octets();
     !(address.is_unspecified()
@@ -215,49 +213,63 @@ impl Written {
     /// The first way, in the order the spec names them, that the configuration
     /// alone shows it cannot describe an endpoint.
     pub fn read(&self, node: Node) -> Result<EvpnConfig, NotAnEndpoint> {
-        let as_number = match &self.as_number {
-            None => return Err(Why::AsMissing.into()),
-            Some(Value::Number(number)) => u32::try_from(*number)
-                .ok()
-                .filter(|number| !matches!(*number, AS_TRANS | LAST_TWO_OCTET | u32::MAX))
-                .and_then(NonZeroU32::new)
+        let number = match &self.as_number {
+            None => None,
+            Some(Value::Number(number)) => Some(Number::Whole(*number)),
+            Some(Value::Text(_) | Value::Other(_)) => Some(Number::NotWhole),
+        };
+        // An endpoint written as anything but text is no address: "" is judged as one.
+        let endpoint = match &self.endpoint {
+            None => None,
+            Some(Value::Text(text)) => Some(text.as_str()),
+            Some(Value::Number(_) | Value::Other(_)) => Some(""),
+        };
+        // A node known by a name alone: 0.0.0.0 is never an endpoint, so it is never "the node".
+        let node_address = node.address.unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let machines =
+            Block::parse(&node.machines.to_string()).expect("an IPv4 block is written as one");
+        let judged = virtax_fabric_endpoint::endpoint(
+            Said {
+                number,
+                endpoint,
+                links: &self.links,
+            },
+            Judged {
+                node: IpAddr::V4(node_address),
+                machines,
+            },
+        )
+        .map_err(Why::from)?;
+        Ok(EvpnConfig {
+            as_number: NonZeroU32::new(judged.number.get())
                 .map(AsNumber)
                 .ok_or(Why::AsNotANumber)?,
-            Some(Value::Text(_) | Value::Other(_)) => return Err(Why::AsNotANumber.into()),
-        };
-        let endpoint = match &self.endpoint {
-            None => return Err(Why::EndpointMissing.into()),
-            Some(Value::Text(text)) => text
-                .parse::<Ipv4Addr>()
-                .ok()
-                .and_then(EndpointAddress::new)
-                .ok_or(Why::EndpointNotAnAddress)?,
-            Some(Value::Number(_) | Value::Other(_)) => {
-                return Err(Why::EndpointNotAnAddress.into());
-            }
-        };
-        if node.address == Some(endpoint.0) {
-            return Err(Why::EndpointIsTheNode.into());
-        }
-        if node.machines.contains(&endpoint.0) {
-            return Err(Why::EndpointInAddresses.into());
-        }
-        if self.links.is_empty() {
-            return Err(Why::LinksMissing.into());
-        }
-        let mut links: Vec<Link> = Vec::with_capacity(self.links.len());
-        for name in &self.links {
-            let link = Link::new(name.as_str());
-            if links.contains(&link) {
-                return Err(Why::LinkTwice(link).into());
-            }
-            links.push(link);
-        }
-        Ok(EvpnConfig {
-            as_number,
-            endpoint,
-            links,
+            endpoint: EndpointAddress::new(judged.address).ok_or(Why::EndpointNotAnAddress)?,
+            links: judged
+                .links
+                .iter()
+                .map(|link| Link::new(link.as_str()))
+                .collect(),
         })
+    }
+}
+
+impl From<virtax_fabric_endpoint::NotAnEndpoint> for Why {
+    fn from(not: virtax_fabric_endpoint::NotAnEndpoint) -> Self {
+        use virtax_fabric_endpoint::NotAnEndpoint as Not;
+        let link = |link: &virtax_fabric_endpoint::Link| Link::new(link.as_str());
+        match &not {
+            Not::AsMissing => Self::AsMissing,
+            Not::AsNotANumber => Self::AsNotANumber,
+            Not::EndpointMissing => Self::EndpointMissing,
+            Not::EndpointNotAnAddress => Self::EndpointNotAnAddress,
+            Not::EndpointIsTheNode => Self::EndpointIsTheNode,
+            Not::EndpointInAddresses => Self::EndpointInAddresses,
+            Not::LinksMissing => Self::LinksMissing,
+            Not::LinkTwice(named) => Self::LinkTwice(link(named)),
+            Not::LinkNotThere(named) => Self::LinkNotThere(link(named)),
+            Not::LinkInUse(named) => Self::LinkInUse(link(named)),
+        }
     }
 }
 

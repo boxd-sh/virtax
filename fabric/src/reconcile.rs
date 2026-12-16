@@ -206,10 +206,12 @@ impl<T: Table, L: Learned, F: FarEndpoints> Reconciler<T, L, F> {
 
     /// Makes the far endpoints' map hold exactly the single addresses the host
     /// holds routes to, so that it follows them through the gate of a restart.
+    /// The far endpoints map holds only what has a route: an endpoint is taken from
+    /// it before its route, and put into it after.
     fn follow(&mut self, applied: &mut Applied, failed: &mut BTreeSet<Place>) {
         let wanted = far_of(&self.holds.endpoints);
+        self.take_far(&wanted, applied, failed);
         let missing: Vec<Ipv4Addr> = wanted.difference(&self.far_holds).copied().collect();
-        let gone: Vec<Ipv4Addr> = self.far_holds.difference(&wanted).copied().collect();
         for endpoint in missing {
             match self.far.put(endpoint) {
                 Ok(()) => {
@@ -222,6 +224,15 @@ impl<T: Table, L: Learned, F: FarEndpoints> Reconciler<T, L, F> {
                 }
             }
         }
+    }
+
+    fn take_far(
+        &mut self,
+        staying: &BTreeSet<Ipv4Addr>,
+        applied: &mut Applied,
+        failed: &mut BTreeSet<Place>,
+    ) {
+        let gone: Vec<Ipv4Addr> = self.far_holds.difference(staying).copied().collect();
         for endpoint in gone {
             match self.far.take(endpoint) {
                 Ok(()) => {
@@ -439,6 +450,14 @@ impl<T: Table, L: Learned, F: FarEndpoints> Reconciler<T, L, F> {
             .filter(|block| !wanted.endpoints.contains_key(block))
             .copied()
             .collect();
+        let staying: BTreeMap<Ipv4Net, Hops> = self
+            .holds
+            .endpoints
+            .iter()
+            .filter(|(block, _)| wanted.endpoints.contains_key(block))
+            .map(|(block, hops)| (*block, hops.clone()))
+            .collect();
+        self.take_far(&far_of(&staying), &mut applied, &mut failed);
         for block in gone {
             match self.table.take(block) {
                 Ok(()) => {
