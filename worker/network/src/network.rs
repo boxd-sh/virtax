@@ -640,6 +640,19 @@ impl Network {
             attach_us = attached.saturating_sub(set).as_micros(),
             "the tap carries its net"
         );
+        // The device for names of a routed network comes with the first tap
+        // of it here, not with the apply that places a net here: a machine
+        // that moves here is tapped as it is expected, and the switch's
+        // apply then finds the device made.
+        if let Scope::Evpn(vni) = scope
+            && self.connected
+            && !self.names_made.contains_key(&vni)
+        {
+            let started = std::time::Instant::now();
+            self.make_names(vni);
+            self.write_names()?;
+            info!(tap = %name, %vni, took_us = started.elapsed().as_micros(), "the device for names of a routed network is made with its first tap here");
+        }
         Ok(index)
     }
 
@@ -662,7 +675,20 @@ impl Network {
     /// net on this worker, and for no other: made with the first net, taken
     /// away after the last. The maps say which device is which routed
     /// network's, for those that are the worker's own and have its program.
+    /// Has a device for names for each routed network of `here` or of a tap
+    /// here: made with the first tap of it (see [`Network::tap`]) or the
+    /// first net placed here, and taken away once neither is left.
     fn bring_names(&mut self, here: &BTreeSet<Vni>) -> Result<(), Error> {
+        let mut wanted = here.clone();
+        wanted.extend(
+            self.tapped
+                .values()
+                .filter_map(|tapped| match tapped.scope {
+                    Scope::Evpn(vni) => Some(vni),
+                    Scope::Cluster => None,
+                }),
+        );
+        let here = &wanted;
         if !self.connected || (self.names_swept && here.is_empty() && self.names_made.is_empty()) {
             return Ok(());
         }
@@ -681,35 +707,47 @@ impl Network {
         self.names_made
             .retain(|vni, index| there.get(vni) == Some(index) && here.contains(vni));
         for vni in here {
-            if self.names_made.contains_key(vni) {
-                continue;
-            }
-            let pin = self.settings.pins.join(NAMES).join(naming::device(*vni));
-            let ebpf = &mut self.ebpf;
-            let made = naming::make(
-                &mut self.netlink,
-                *vni,
-                maps::hardware(self.settings.gateway.octets()),
-                self.settings.mtu,
-                |index| {
-                    attach(
-                        ebpf,
-                        Program::FromTheNames,
-                        Hook::new(index, TcAttachType::Egress, Order::Last),
-                        &pin,
-                    )
-                },
-            );
-            match made {
-                Ok(naming::Made::Ready(index)) => {
-                    self.names_made.insert(*vni, index);
-                }
-                Ok(naming::Made::NotOurs) => {}
-                Err(error) => {
-                    error!(%vni, error = %error, "the device for names of a routed network with a net here could not be made: its names are not answered here");
-                }
+            if !self.names_made.contains_key(vni) {
+                self.make_names(*vni);
             }
         }
+        self.write_names()
+    }
+
+    /// Makes the device for names of `vni`, or takes the worker's own that
+    /// is there, and gives it its program: named in `names_made` once it is
+    /// ready. One that cannot be made is said, and its names go unanswered.
+    fn make_names(&mut self, vni: Vni) {
+        let pin = self.settings.pins.join(NAMES).join(naming::device(vni));
+        let ebpf = &mut self.ebpf;
+        let made = naming::make(
+            &mut self.netlink,
+            vni,
+            maps::hardware(self.settings.gateway.octets()),
+            self.settings.mtu,
+            |index| {
+                attach(
+                    ebpf,
+                    Program::FromTheNames,
+                    Hook::new(index, TcAttachType::Egress, Order::Last),
+                    &pin,
+                )
+            },
+        );
+        match made {
+            Ok(naming::Made::Ready(index)) => {
+                self.names_made.insert(vni, index);
+            }
+            Ok(naming::Made::NotOurs) => {}
+            Err(error) => {
+                error!(%vni, error = %error, "the device for names of a routed network with a net here could not be made: its names are not answered here");
+            }
+        }
+    }
+
+    /// Writes which device for names is which routed network's, as
+    /// `names_made` has them.
+    fn write_names(&mut self) -> Result<(), Error> {
         let devices: HashMap<u32, u32> = self
             .names_made
             .iter()

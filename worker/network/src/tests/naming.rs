@@ -206,7 +206,8 @@ fn two_machines_of_two_scopes_at_one_address_are_each_answered_by_their_own_name
 
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
-fn a_device_for_names_comes_with_the_first_net_of_its_routed_network_and_goes_after_the_last() {
+fn a_device_for_names_comes_with_the_first_tap_or_net_of_its_routed_network_and_goes_after_the_last()
+ {
     isolated("names-life", |settings| {
         let (mut network, _own, _connected) = two_scopes_at_one_address(settings.clone());
         let own = tap("vx-names-own");
@@ -234,6 +235,7 @@ fn a_device_for_names_comes_with_the_first_net_of_its_routed_network_and_goes_af
         );
 
         given.nets.pop();
+        network.untap(&third).expect("the third scope's tap goes");
         network.apply(&given).expect("the third scope leaves");
         assert!(!crate::names_device_ready(vni(OTHER_VNI)));
         assert_eq!(system::index(&crate::names_device(vni(OTHER_VNI))), None);
@@ -255,6 +257,9 @@ fn a_device_for_names_comes_with_the_first_net_of_its_routed_network_and_goes_af
             "and is taken again, the same device"
         );
         given.nets.truncate(1);
+        network
+            .untap(&connected)
+            .expect("the last connected tap goes");
         network
             .apply(&given)
             .expect("the last connected net leaves");
@@ -316,6 +321,98 @@ fn a_device_for_names_left_half_made_is_made_whole_and_only_then_ready() {
         assert_eq!(
             read::<u32, u32>(&mut network, names::NAMES_DEVICES),
             vec![(VNI, index)]
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_device_for_names_is_made_with_the_first_tap_of_its_routed_network_before_any_net_is_placed_here()
+ {
+    isolated("names-at-tap", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        assert!(!crate::names_device_ready(vni(OTHER_VNI)));
+        network
+            .tap(
+                &tap("vx-names-exp"),
+                crate::Scope::Evpn(vni(OTHER_VNI)),
+                SHARED,
+            )
+            .expect("the tap of a machine expected here");
+        assert!(
+            crate::names_device_ready(vni(OTHER_VNI)),
+            "made with the tap, before any apply places the net here"
+        );
+        let index = system::index(&crate::names_device(vni(OTHER_VNI))).expect("the device");
+        assert_eq!(
+            attached(index, TcAttachType::Egress),
+            vec![kernel_name("from_the_names")]
+        );
+        assert_eq!(
+            read::<u32, u32>(&mut network, names::NAMES_DEVICES),
+            vec![(OTHER_VNI, index)]
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_apply_that_places_the_first_net_of_a_routed_network_here_takes_the_device_its_tap_made() {
+    isolated("names-taken", |settings| {
+        let (mut network, _own, _connected) = two_scopes_at_one_address(settings);
+        let own = tap("vx-names-own");
+        let connected = tap("vx-names-con");
+        let coming = tap("vx-names-come");
+        network
+            .tap(&coming, crate::Scope::Evpn(vni(OTHER_VNI)), SHARED)
+            .expect("the tap of a machine expected here");
+        let index = system::index(&crate::names_device(vni(OTHER_VNI))).expect("made at the tap");
+        let mut given = at_one_address(&own, &connected);
+        let mut net = given.nets[1].clone();
+        net.scope = crate::Scope::Evpn(vni(OTHER_VNI));
+        net.network = NetworkId::new("network-d");
+        net.place = Place::Here {
+            tap: coming.clone(),
+        };
+        given.nets.push(net);
+        network.apply(&given).expect("the machine is switched here");
+        assert_eq!(
+            system::index(&crate::names_device(vni(OTHER_VNI))),
+            Some(index),
+            "the switch's apply makes no device: it takes the one its tap made"
+        );
+        assert!(read::<u32, u32>(&mut network, names::NAMES_DEVICES).contains(&(OTHER_VNI, index)));
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_device_for_names_made_for_a_move_called_off_goes_with_its_tap() {
+    isolated("names-called-off", |settings| {
+        let (mut network, _own, _connected) = two_scopes_at_one_address(settings);
+        let own = tap("vx-names-own");
+        let connected = tap("vx-names-con");
+        let coming = tap("vx-names-off");
+        network
+            .tap(&coming, crate::Scope::Evpn(vni(OTHER_VNI)), SHARED)
+            .expect("the tap of a machine expected here");
+        assert!(crate::names_device_ready(vni(OTHER_VNI)));
+        let given = at_one_address(&own, &connected);
+        network
+            .apply(&given)
+            .expect("an apply while it is still expected");
+        assert!(
+            crate::names_device_ready(vni(OTHER_VNI)),
+            "kept while its tap is there, though no net of it is placed here"
+        );
+        network.untap(&coming).expect("the move is called off");
+        network.apply(&given).expect("the next apply");
+        assert!(!crate::names_device_ready(vni(OTHER_VNI)));
+        assert_eq!(system::index(&crate::names_device(vni(OTHER_VNI))), None);
+        assert!(
+            !read::<u32, u32>(&mut network, names::NAMES_DEVICES)
+                .iter()
+                .any(|(vni, _)| *vni == OTHER_VNI)
         );
     });
 }
