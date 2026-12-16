@@ -413,6 +413,11 @@ fn snake(name: &str) -> String {
     out
 }
 
+/// What a kind this build does not know is written as: a message of one of
+/// several kinds whose kind is none of those this build has, as from a newer
+/// build, reads back as this kind and nothing beside it.
+const UNKNOWN_KIND: &str = "unknown";
+
 fn kebab(name: &str) -> String {
     name.replace('_', "-")
 }
@@ -521,6 +526,9 @@ fn fields(message: &DynamicMessage, out: &mut Map<String, Value>) {
     }
     for oneof in real_oneofs(&descriptor) {
         let Some((case, value)) = chosen(message, &oneof) else {
+            if matches!(style(&oneof), Style::Keyed) {
+                out.insert(camel(oneof.name()), UNKNOWN_KIND.into());
+            }
             continue;
         };
         let name = camel(oneof.name());
@@ -2167,6 +2175,16 @@ mod tests {
         assert_eq!(
             refused.to_string(),
             "kind is missing: evpn is given without the kind beside it that says what it is"
+        );
+    }
+
+    #[test]
+    fn a_kind_this_build_does_not_know_is_written_as_unknown() {
+        let mut later = connected();
+        later.extern_ = Some(machine::ExternSeen { kind: None });
+        assert_eq!(
+            answer(&later, "virtax.machine.Network")["extern"],
+            json!({ "kind": "unknown" })
         );
     }
 }

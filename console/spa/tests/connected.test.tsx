@@ -157,6 +157,82 @@ describe("a network's sheet", () => {
     await done();
   });
 
+  test("a kind the console's program cannot name, or an older program's empty answer, is connected with Kind a dash", async () => {
+    for (const extern of [{ kind: "unknown" }, {}]) {
+      const later = { ...own, extern } as unknown as Network;
+      expect(kit.evpnOf(later)).toBeUndefined();
+      answering("network", { get: async () => later });
+      answering("machine", { list: async () => ({ machines: [] }) });
+      const { done } = await shown(kit.React.createElement(kit.NetworkSheet, { id: "net_own" }));
+      expect(words()).toContain("Connected outside the cluster");
+      const kind = [...document.querySelectorAll("dt")].find((each) => each.textContent === "Kind");
+      expect(kind?.nextElementSibling?.textContent).toBe("—");
+      expect(words()).not.toContain("unknown");
+      expect(words()).toContain("Addresses are unique among the networks connected to the same routed network.");
+      await done();
+    }
+  });
+
+  test("a connected network is asked again every ten seconds, only while the page is seen", async () => {
+    let asked = 0;
+    answering("network", {
+      get: async () => {
+        asked++;
+        return connected({ learned: 1, announced: 1, up: 1, of: 1 });
+      },
+    });
+    answering("machine", { list: async () => ({ machines: [] }) });
+    const timers: { every: number; then: () => void }[] = [];
+    const before = window.setInterval;
+    window.setInterval = ((then: () => void, every: number) => {
+      timers.push({ every, then });
+      return 0;
+    }) as typeof window.setInterval;
+    const seen = Object.getOwnPropertyDescriptor(Document.prototype, "visibilityState");
+    let state: DocumentVisibilityState = "visible";
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
+    try {
+      const { done } = await shown(kit.React.createElement(kit.NetworkSheet, { id: "net_fabric" }));
+      const timer = timers.find((one) => one.every === 10000);
+      expect(timer).toBeDefined();
+      const first = asked;
+      await kit.act(async () => timer!.then());
+      await kit.act(async () => new Promise((later) => setTimeout(later, 20)));
+      expect(asked).toBe(first + 1);
+      state = "hidden";
+      await kit.act(async () => timer!.then());
+      await kit.act(async () => new Promise((later) => setTimeout(later, 20)));
+      expect(asked).toBe(first + 1);
+      state = "visible";
+      await kit.act(async () => timer!.then());
+      await kit.act(async () => new Promise((later) => setTimeout(later, 20)));
+      expect(asked).toBe(first + 2);
+      await done();
+    } finally {
+      window.setInterval = before;
+      delete (document as unknown as Record<string, unknown>).visibilityState;
+      if (seen) Object.defineProperty(Document.prototype, "visibilityState", seen);
+    }
+  });
+
+  test("a network of the cluster's own is not asked again on a timer", async () => {
+    answering("network", { get: async () => own });
+    answering("machine", { list: async () => ({ machines: [] }) });
+    const timers: number[] = [];
+    const before = window.setInterval;
+    window.setInterval = ((_: () => void, every: number) => {
+      timers.push(every);
+      return 0;
+    }) as typeof window.setInterval;
+    try {
+      const { done } = await shown(kit.React.createElement(kit.NetworkSheet, { id: "net_own" }));
+      expect(timers).not.toContain(10000);
+      await done();
+    } finally {
+      window.setInterval = before;
+    }
+  });
+
   test("an EVPN network that says no routes or sessions shows what nothing said yet shows", async () => {
     const bare = { ...own, range: "10.50.8.0/24", extern: { kind: "evpn", evpn: { vni: 10042, import: ["65000:1"], export: ["65000:1"] } } } as unknown as Network;
     answering("network", { get: async () => bare });

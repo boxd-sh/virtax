@@ -49,7 +49,7 @@ export function connected(network: Pick<Network, "extern">): boolean {
 export function kindOf(network: Pick<Network, "extern">): string | undefined {
   if (!connected(network)) return undefined;
   const { kind } = network.extern as { kind?: unknown };
-  return typeof kind === "string" ? kind : undefined;
+  return typeof kind === "string" && kind !== "unknown" ? kind : undefined;
 }
 
 export function evpnOf(network: Pick<Network, "extern">): EvpnSeen | undefined {
