@@ -5300,6 +5300,7 @@ dependencies = [
  "aya",
  "aya-obj",
  "bytes",
+ "getrandom 0.4.3",
  "ipnet",
  "libc",
  "netlink-packet-core",

@@ -25,7 +25,6 @@ use crate::session::{
 use crate::wire::Heard;
 
 const BGP_PORT: u16 = 179;
-const DISCRIMINATOR: u32 = 0x5600_0000;
 const ONLY_THIS_LINK: i32 = 255;
 const EVENTS_WAITING: usize = 64;
 const ADVERTISE_EVERY: Duration = Duration::from_secs(5);
@@ -368,6 +367,31 @@ async fn receive(socket: &UdpSocket, buffer: &mut [u8]) -> io::Result<Received> 
     }
 }
 
+/// When the check's next periodic packet goes: no later than the interval it now
+/// promises (`interval`, from `now`), and at once when none was due. Coming up,
+/// the check promises the switch a packet every 300 ms, and the switch's detection
+/// time is three of those: a packet still due on the slow schedule of before
+/// (750 ms to a second away) would let it expire, the switch say Down, and the
+/// session end a second after it began.
+fn no_later(next: Option<Instant>, interval: Option<Duration>, now: Instant) -> Option<Instant> {
+    let interval = interval?;
+    let latest = now + jittered(interval);
+    Some(next.map_or(now, |next| next.min(latest)))
+}
+
+/// A discriminator of the check's own, drawn anew each time it begins (RFC 5880
+/// 6.8.1): never one a check before it had, so that what the switch still sends
+/// for a check that ended (a speaker that restarted, a link begun again) is never
+/// taken for this one's, and never one another host's check to the same switch
+/// has because their links were made alike.
+fn discriminator() -> NonZeroU32 {
+    loop {
+        if let Some(drawn) = getrandom::u32().ok().and_then(NonZeroU32::new) {
+            return drawn;
+        }
+    }
+}
+
 async fn checking(at: &Where, switch: Ipv6Addr) -> io::Result<Checking> {
     let receive = UdpSocket::bind(SocketAddrV6::new(at.own, bfd::PORT, 0, at.index)).await?;
     hearing_hops(&receive)?;
@@ -375,7 +399,7 @@ async fn checking(at: &Where, switch: Ipv6Addr) -> io::Result<Checking> {
     let send = UdpSocket::bind(SocketAddrV6::new(at.own, source, 0, at.index)).await?;
     socket2::SockRef::from(&send).set_unicast_hops_v6(255)?;
     Ok(Checking {
-        bfd: Bfd::new(NonZeroU32::new(DISCRIMINATOR | at.index).unwrap_or(NonZeroU32::MIN)),
+        bfd: Bfd::new(discriminator()),
         receive,
         send,
         to: SocketAddrV6::new(switch, bfd::PORT, 0, at.index),
@@ -709,9 +733,7 @@ async fn speak_on(
                 if let Some(checking) = checking_now.as_mut()
                     && let Some(change) = checking.bfd.expired(Instant::now())
                 {
-                    if checking.next_send.is_none() && checking.bfd.interval().is_some() {
-                        checking.next_send = Some(Instant::now());
-                    }
+                    checking.next_send = no_later(checking.next_send, checking.bfd.interval(), Instant::now());
                     checked(link, change, &connections, &running, &tell);
                 }
             }
@@ -738,9 +760,7 @@ async fn speak_on(
                     && let Some(packet) = bfd::Packet::read(&bfd_buffer[..received.length])
                 {
                     let change = checking.bfd.received(&packet, Instant::now());
-                    if checking.next_send.is_none() && checking.bfd.interval().is_some() {
-                        checking.next_send = Some(Instant::now());
-                    }
+                    checking.next_send = no_later(checking.next_send, checking.bfd.interval(), Instant::now());
                     if checking.bfd.must_answer() {
                         let answer = checking.bfd.packet();
                         let _ = checking.send.send_to(&answer.write(), checking.to).await;

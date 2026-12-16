@@ -203,3 +203,30 @@ fn what_a_link_begins_to_take_after_begin_is_said_once() {
         "said again once it stopped and began again"
     );
 }
+
+#[test]
+fn a_check_coming_up_sends_within_the_interval_it_now_promises() {
+    let now = tokio::time::Instant::now();
+    let fast = Duration::from_millis(300);
+    let slow_due = Some(now + Duration::from_secs(1));
+    let next = no_later(slow_due, Some(fast), now).expect("a packet is due");
+    assert!(
+        next <= now + fast,
+        "a packet still due on the slow schedule is brought within 300 ms: the switch expires the check after 900"
+    );
+    assert_eq!(
+        no_later(Some(now + Duration::from_millis(100)), Some(fast), now),
+        Some(now + Duration::from_millis(100)),
+        "one due sooner stays"
+    );
+    assert_eq!(
+        no_later(None, Some(fast), now),
+        Some(now),
+        "none due: at once"
+    );
+    assert_eq!(
+        no_later(slow_due, None, now),
+        None,
+        "a peer that wants none is sent none"
+    );
+}

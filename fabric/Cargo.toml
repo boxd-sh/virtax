@@ -9,6 +9,7 @@ publish.workspace = true
 aya.workspace = true
 aya-obj.workspace = true
 bytes.workspace = true
+getrandom.workspace = true
 ipnet = { workspace = true, features = ["serde"] }
 libc.workspace = true
 netlink-packet-core.workspace = true

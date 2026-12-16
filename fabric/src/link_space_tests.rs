@@ -476,3 +476,74 @@ fn a_link_that_begins_to_take_from_advertisements_after_begin_is_found_at_the_ne
         "said once, not at every look"
     );
 }
+
+fn checking_speaker(
+    link: &str,
+    settings: Settings,
+) -> (Told, UnboundedSender<Carried>, tokio::task::JoinHandle<()>) {
+    let (events, told) = unbounded_channel();
+    let (carried, carried_in) = unbounded_channel();
+    let task = tokio::spawn(run(Link::new(link), settings, true, carried_in, events));
+    (told, carried, task)
+}
+
+fn checked_up(event: &LinkEvent) -> bool {
+    matches!(event, LinkEvent::Checked(crate::bfd::Change::Up))
+}
+
+fn checked_down(event: &LinkEvent) -> bool {
+    matches!(event, LinkEvent::Checked(crate::bfd::Change::Down(_)))
+}
+
+/// Each time a link's check begins, the switch is promised a packet every 300 ms
+/// and expires the check after three missed: the check never fails as it comes up.
+/// Six starts, the left end begun anew each time, and neither end's check may go
+/// down in the three seconds after both are up.
+#[test]
+fn a_check_never_fails_as_it_comes_up() {
+    if !namespaced("a_check_never_fails_as_it_comes_up") {
+        return;
+    }
+    let (events, mut right) = unbounded_channel();
+    let (tid, go) = elsewhere(move || {
+        let (_carried, carried_in) = unbounded_channel();
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            panic!("no runtime")
+        };
+        runtime.block_on(run(
+            Link::new("right"),
+            settings(12, 9),
+            true,
+            carried_in,
+            events,
+        ));
+    });
+    cabled(tid);
+    let _ = go.send(());
+    runtime().block_on(async {
+        for start in 1..=6 {
+            let (mut left, _carried, task) = checking_speaker("left", settings(11, 9));
+            assert!(
+                until(&mut left, Duration::from_secs(20), checked_up).await,
+                "start {start}: the left end's check comes up"
+            );
+            assert!(
+                until(&mut right, Duration::from_secs(10), checked_up).await,
+                "start {start}: and the right end's"
+            );
+            assert!(
+                !until(&mut left, Duration::from_secs(3), checked_down).await,
+                "start {start}: the left end's check failed as it came up"
+            );
+            assert!(
+                !until(&mut right, Duration::from_millis(10), checked_down).await,
+                "start {start}: the right end's check failed as it came up"
+            );
+            task.abort();
+            let _ = task.await;
+        }
+    });
+}
