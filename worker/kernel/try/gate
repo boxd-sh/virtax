@@ -23,7 +23,20 @@ compiler=$(sed -n 's/^CONFIG_CC_VERSION_TEXT=//p' "$tree/linux/include/config/au
 test -n "$compiler" || { echo "the headers of $release do not say the compiler that built it" >&2; exit 1; }
 
 scratch=$(mktemp -d)
-trap 'rm -rf "$scratch"' EXIT
+# A run that fails keeps its whole output (each suite's log, and the module's build), under the try cache by the time,
+# the source and the kernel, and says where; a run that passes keeps its two logs where the pass line names them.
+on_exit() {
+    local status=$? kept
+    if [ "$status" -ne 0 ] && compgen -G "$scratch/*.out" >/dev/null; then
+        kept=$cache/gate-logs/failed/$(date -u +%Y%m%dT%H%M%SZ)-${source:-unknown}-${release:-unknown}
+        mkdir -p "$kept"
+        cp "$scratch"/*.out "$kept/"
+        echo "virtax-gate: FAILED (exit $status); its whole output is kept in $kept" >&2
+    fi
+    rm -rf "$scratch"
+    exit "$status"
+}
+trap on_exit EXIT
 
 # What the module is built from, here: the commit, and whether the module's parts have changes on top of it.
 commit=$(git -C "$repository" rev-parse HEAD)
