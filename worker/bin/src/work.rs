@@ -1088,6 +1088,13 @@ struct GoneCopy {
     told: Arc<AtomicBool>,
 }
 
+/// The name of the first of `nets` on a connected network, if any is.
+fn connected_net(nets: &[crate::state::Net]) -> Option<&str> {
+    nets.iter()
+        .find(|net| net.scope.is_some())
+        .map(|net| net.name.0.as_str())
+}
+
 /// How long a machine's start, and a move's getting ready, wait for the
 /// host's speaker to announce the machine's nets on connected networks.
 const ANNOUNCING_AT_MOST: Duration = Duration::from_secs(30);
@@ -1311,6 +1318,17 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         })
         .await
         .is_ok()
+    }
+
+    /// Refuses a machine with a net on a connected network on a worker whose
+    /// host has no endpoint: it runs none, and is not asked to.
+    fn may_run_here(&self, id: &MachineId, nets: &[crate::state::Net]) -> anyhow::Result<()> {
+        match (self.speaker.is_some(), connected_net(nets)) {
+            (false, Some(net)) => bail!(
+                "{id} has net {net} on a connected network, and this worker's host has no endpoint in a fabric: it runs no machine of a connected network"
+            ),
+            _ => Ok(()),
+        }
     }
 
     /// Withdraws what was announced early for `id`: a move called off.
@@ -6055,6 +6073,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             None => {}
         }
+        self.may_run_here(id, &machine.shape.nets)?;
         self.expect_attempt(id, Some(attempt.clone())).await?;
         let volumes: Vec<VolumeName> = machine
             .disks
@@ -7211,6 +7230,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         keeping: durable::Keeping,
         window: &mut Option<durable::Window>,
     ) -> anyhow::Result<()> {
+        self.shared.may_run_here(id, &wanted.shape.nets)?;
         let seen = Instant::now();
         let mut adopted = None;
         let mut prepared = None;

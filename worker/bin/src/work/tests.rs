@@ -7044,3 +7044,17 @@ fn connections_are_carried_only_for_the_machines_own_nets_of_the_clusters_scope(
         [std::net::Ipv4Addr::new(10, 9, 0, 7)]
     );
 }
+
+#[test]
+fn a_machine_with_a_net_on_a_connected_network_is_named_for_a_host_without_an_endpoint() {
+    let net = |name: &str, scope: Option<u32>| crate::state::Net {
+        name: NetName::from(name),
+        address: String::from("10.0.0.2"),
+        scope,
+    };
+    assert_eq!(super::connected_net(&[net("own", None)]), None);
+    assert_eq!(
+        super::connected_net(&[net("own", None), net("routed", Some(4001))]),
+        Some("routed")
+    );
+}
