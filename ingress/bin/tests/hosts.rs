@@ -113,15 +113,17 @@ impl Ingress {
             ],
         );
         let started = Instant::now();
-        while TcpStream::connect((address, 80)).await.is_err() {
-            if let Some(status) = running.exited() {
-                panic!("the ingress node exited: {status}");
+        for port in [80, 443] {
+            while TcpStream::connect((address, port)).await.is_err() {
+                if let Some(status) = running.exited() {
+                    panic!("the ingress node exited: {status}");
+                }
+                assert!(
+                    started.elapsed() < PATIENCE,
+                    "the ingress node never listened on port {port}"
+                );
+                tokio::time::sleep(PAUSE).await;
             }
-            assert!(
-                started.elapsed() < PATIENCE,
-                "the ingress node never listened"
-            );
-            tokio::time::sleep(PAUSE).await;
         }
         Self {
             _directory: directory,
