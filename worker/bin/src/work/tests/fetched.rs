@@ -563,7 +563,7 @@ impl Arriving {
             .await
             .expect("the last is taken");
         let started = Instant::now();
-        let (_, _, prepared, _) = self
+        let (_, _, prepared, _, _) = self
             .shared
             .last_here(&MachineId::from("m"))
             .await

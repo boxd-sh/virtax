@@ -1176,3 +1176,60 @@ async fn the_disk_taken_over_takes_the_machine_s_writes_before_its_window_is_syn
     );
     coming.end().await;
 }
+
+/// What a test logs at info, kept to be read back.
+#[derive(Clone, Default)]
+struct Kept(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Kept {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Kept {
+    type Writer = Kept;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// The line a machine whose last came straight writes as it runs here says
+/// what taking its last waited for: the map of what is received, the vmm
+/// built ahead's first word, the machine's receive lock and the map again.
+#[tokio::test]
+async fn a_machine_whose_last_came_straight_says_what_taking_its_last_waited_for() {
+    let kept = Kept::default();
+    let _logs = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(kept.clone())
+            .finish(),
+    );
+    let mut coming = coming_built(Some(built())).await;
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    coming.switched(Phase::Running);
+    coming.told_to_run().await;
+    coming.end().await;
+    let logged = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
+    let line = logged
+        .lines()
+        .find(|line| line.contains("a machine whose last came straight runs here, step by step"))
+        .unwrap_or_else(|| panic!("no step line in: {logged}"));
+    for field in [
+        "last_and_prepare_us=",
+        "map_us=",
+        "first_word_us=",
+        "receive_lock_us=",
+        "map_again_us=",
+    ] {
+        assert!(line.contains(field), "{field} in {line}");
+    }
+}

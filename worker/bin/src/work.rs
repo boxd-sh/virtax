@@ -659,6 +659,18 @@ fn decide(ahead: &tokio::sync::watch::Sender<Ahead>) -> Prepared {
     decided
 }
 
+/// How long taking a moved machine's last waited, in microseconds: for the
+/// map of what is received, for the first word of the vmm built ahead, for
+/// the machine's receive lock and for the map again. What the step line's
+/// last_and_prepare_us has beyond them was spent being run at all.
+#[derive(Debug, Clone, Copy, Default)]
+struct LastWaits {
+    map_us: u128,
+    first_word_us: u128,
+    receive_lock_us: u128,
+    map_again_us: u128,
+}
+
 /// What building the vmm kept for a coming machine ahead came to.
 fn prepared_by(id: &MachineId, started: Instant, built: anyhow::Result<()>) -> Prepared {
     match built {
@@ -5540,27 +5552,36 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     async fn last_here(
         &self,
         id: &MachineId,
-    ) -> Option<(Saved, Vec<HeldRegion>, Prepared, Mapped)> {
+    ) -> Option<(Saved, Vec<HeldRegion>, Prepared, Mapped, LastWaits)> {
+        let mut waits = LastWaits::default();
+        let mut began = Instant::now();
         let ahead = {
             let receiving = self.receiving.lock().await;
+            waits.map_us = began.elapsed().as_micros();
             let found = receiving.get(id)?;
             found.state.as_ref()?;
             Arc::clone(&found.prepared)
         };
         let mut first = ahead.subscribe();
+        began = Instant::now();
         let _ =
             tokio::time::timeout(FIRST_WORD, first.wait_for(|ahead| ahead.said.is_some())).await;
+        waits.first_word_us = began.elapsed().as_micros();
         let prepared = decide(&ahead);
         let machine = self.receive_lock(id);
+        began = Instant::now();
         let receiving = machine.lock().await;
+        waits.receive_lock_us = began.elapsed().as_micros();
+        began = Instant::now();
         let received = self.receiving.lock().await.remove(id);
+        waits.map_again_us = began.elapsed().as_micros();
         drop(receiving);
         let received = received?;
         let mapped = Mapped {
             memory: Arc::clone(&self.parts.memory),
             name: memory_name(id),
         };
-        Some((received.state?, received.regions, prepared, mapped))
+        Some((received.state?, received.regions, prepared, mapped, waits))
     }
 
     /// The regions a machine carried on here is made of, with what its pages
@@ -7050,6 +7071,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         window: &mut Option<durable::Window>,
     ) -> anyhow::Result<()> {
         let seen = Instant::now();
+        let mut waits = LastWaits::default();
         let mut adopted = None;
         let mut prepared = None;
         let mut mapped: Option<Mapped> = None;
@@ -7073,7 +7095,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         anyhow!("it starts from point {point}, which has not been taken yet")
                     })?;
                 match self.last_here(id).await {
-                    Some((last, regions, ready, mapping)) => {
+                    Some((last, regions, ready, mapping, waited)) => {
+                        waits = waited;
                         mapped = Some(mapping);
                         taken.state = last;
                         adopted = Some(self.adopt(id, wanted, regions, keeping)?);
@@ -7091,8 +7114,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let _landed = Landed(Arc::clone(&self.shared.landing), id.clone());
         let mut switched = None;
         if wanted.from.is_none()
-            && let Some((last, regions, ready, mapping)) = self.last_here(id).await
+            && let Some((last, regions, ready, mapping, waited)) = self.last_here(id).await
         {
+            waits = waited;
             mapped = Some(mapping);
             tracing::info!(%id, "the machine was switched here with no point: it is carried on from what came straight");
             adopted = Some(self.adopt(id, wanted, regions, keeping)?);
@@ -7199,6 +7223,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         %id,
                         seen_to_ran_us = signed_us(seen, ran),
                         last_and_prepare_us = found_us,
+                        map_us = waits.map_us,
+                        first_word_us = waits.first_word_us,
+                        receive_lock_us = waits.receive_lock_us,
+                        map_again_us = waits.map_again_us,
                         warm_us,
                         restore_or_take_us = vmm_us,
                         restored = restored_here,

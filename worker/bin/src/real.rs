@@ -305,6 +305,20 @@ fn held_unnamed(
 
 /// The places of `pieces` that some listing of `agreed` holds or seals: the
 /// places listed in them read, no other of the pool.
+/// How long answering a storage server's ask for room may take before it is
+/// said: the free places counted again from the agreed state, or not.
+const ROOM_COUNTED_SAID: std::time::Duration = std::time::Duration::from_millis(1);
+
+fn say_room_counted(took: std::time::Duration, counted: bool) {
+    if took > ROOM_COUNTED_SAID {
+        tracing::info!(
+            took_us = took.as_micros(),
+            counted,
+            "the pool's room for a storage server took long to answer"
+        );
+    }
+}
+
 fn held_places(agreed: &Agreed, pieces: &[Stretch]) -> Places {
     let mut held = Places::default();
     for piece in pieces {
@@ -616,6 +630,12 @@ impl Real {
     /// What a grant needs of the agreed state as it is now, made once for
     /// each agreed state however many grants read it.
     fn free(&self) -> Arc<Free> {
+        self.free_counted().0
+    }
+
+    /// The free places as [`Self::free`] has them, and whether they were
+    /// counted again from the agreed state for this call.
+    fn free_counted(&self) -> (Arc<Free>, bool) {
         let (_, agreed, lineage) = self.cluster.repository().agreed_followed();
         let mut free = self
             .free
@@ -624,7 +644,7 @@ impl Real {
         if let Some(made) = free.as_ref()
             && Arc::ptr_eq(&made.agreed, &agreed)
         {
-            return Arc::clone(made);
+            return (Arc::clone(made), false);
         }
         let view = self.view_of(&self.agreed_views, Arc::clone(&agreed), &lineage);
         let held = held_places(&agreed, view.pieces_of(&self.node));
@@ -642,7 +662,7 @@ impl Real {
             free: free_count,
         });
         *free = Some(Arc::clone(&made));
-        made
+        (made, true)
     }
 
     /// What the worker's view takes from this worker beside `agreed`: the
@@ -2354,7 +2374,9 @@ impl Cluster for Real {
     }
 
     async fn pool_room(&self) -> Option<(u64, u64)> {
-        let free = self.free();
+        let began = std::time::Instant::now();
+        let (free, counted) = self.free_counted();
+        say_room_counted(began.elapsed(), counted);
         let unagreed = self
             .granted
             .lock()
@@ -5121,5 +5143,58 @@ mod tests {
         let (left, forgotten) = coalesced(vec![awaited, waiting_words("mch_a", "later")]);
         assert_eq!(left.len(), 2, "what someone waits on is not replaced");
         assert_eq!(forgotten, 0);
+    }
+}
+
+#[cfg(test)]
+mod room_said_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    #[derive(Clone, Default)]
+    struct Kept(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Kept {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Kept {
+        type Writer = Kept;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// An answer to a storage server's ask for room says how long it took
+    /// and whether the free places were counted again, only when it took
+    /// over a millisecond.
+    #[test]
+    fn a_long_answer_for_room_says_how_long_and_whether_it_counted_again() {
+        let kept = Kept::default();
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(kept.clone())
+                .finish(),
+        );
+        super::say_room_counted(Duration::from_micros(400), true);
+        assert!(
+            kept.0.lock().unwrap().is_empty(),
+            "a quick answer says nothing"
+        );
+        super::say_room_counted(Duration::from_millis(3), true);
+        let logged = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("took_us=3000") && logged.contains("counted=true"),
+            "{logged}"
+        );
     }
 }
