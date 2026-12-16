@@ -58,6 +58,7 @@
 #   umount /tmp/fabPID.*/bpf; rm -rf /tmp/fabPID.* /etc/frr/fabPID-* /run/frr/fabPID-*
 set -uo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
+. "$(dirname "$0")/parts"
 worker=$(realpath "${1:-$repo/target/debug/virtax-worker}")
 ask_bin=$(realpath "${2:-$repo/target/debug/speaker-ask}")
 machine_bin=$(realpath "${3:-$repo/target/debug/machine-stand-in}")
@@ -80,7 +81,6 @@ run=fab$$
 nodes=(${run}-n1 ${run}-n2)
 leaves=(${run}-l1 ${run}-l2)
 switch=${run}-mg
-ns() { ip netns exec "$@"; }
 
 end() {
     if [ -n "${STAND_IN_KEEP:-}" ]; then
@@ -93,39 +93,21 @@ end() {
         done
     done
     for leaf in "${leaves[@]}"; do
-        for pid in "/run/frr/$leaf"/*.pid; do [ -f "$pid" ] && kill -9 "$(cat "$pid")" 2>/dev/null; done
-        rm -rf "/run/frr/$leaf" "/etc/frr/$leaf"
+        frr_down "$leaf"
     done
     for name in "${nodes[@]}" "${leaves[@]}" "$switch"; do ip netns del "$name" 2>/dev/null; done
     umount "$here/bpf" 2>/dev/null
     rm -rf "$here"
 }
-for name in "${nodes[@]}" "${leaves[@]}" "$switch"; do
-    if ip netns list | grep -q "^$name\b" || [ -e "/etc/frr/$name" ] || [ -e "/run/frr/$name" ]; then
-        echo "stand-in: $name already exists; it is not this run's, so the run does not begin"
-        rm -rf "$here"
-        exit 2
-    fi
-done
+if name=$(taken "${nodes[@]}" "${leaves[@]}" "$switch"); then
+    echo "stand-in: $name already exists; it is not this run's, so the run does not begin"
+    rm -rf "$here"
+    exit 2
+fi
 trap end EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-failed=0
-case_() { # case_ NAME SECONDS COMMAND...: COMMAND must succeed within SECONDS
-    local name=$1 seconds=$2
-    shift 2
-    local until=$((SECONDS + seconds))
-    until "$@" >/dev/null 2>&1; do
-        if [ "$SECONDS" -ge "$until" ]; then
-            echo "FAIL $name"
-            failed=1
-            return 1
-        fi
-        sleep 1
-    done
-    echo "ok   $name"
-}
 
 for name in "${nodes[@]}" "${leaves[@]}" "$switch"; do
     ip netns add "$name"
@@ -168,8 +150,6 @@ ip -n ${run}-l2 addr add 10.255.1.2/32 dev lo
 
 leaf() { # leaf NAME AS ID: FRR in namespace NAME, eBGP unnumbered to both nodes, EVPN passed on unchanged
     local name=$1 as=$2 id=$3 side=${1#${run}-}
-    mkdir "/etc/frr/$name" "/run/frr/$name"
-    touch "/etc/frr/$name/vtysh.conf"
     cat >"$here/$name.conf" <<EOF
 frr defaults datacenter
 hostname $name
@@ -194,14 +174,7 @@ route-map LOOPBACK permit 10
  match ip address prefix-list LOOPBACK
 exit
 EOF
-    chown -R frr:frr "/etc/frr/$name" "/run/frr/$name"
-    for daemon in mgmtd zebra bgpd bfdd; do
-        [ -x "/usr/lib/frr/$daemon" ] || continue
-        ns "$name" "/usr/lib/frr/$daemon" -d -N "$name" -F traditional -u frr -g frr \
-            --log "file:$here/log/$name-$daemon.log" </dev/null >/dev/null 2>&1
-    done
-    sleep 1
-    vtysh -N "$name" -f "$here/$name.conf" >/dev/null
+    frr_up "$name" "$here/$name.conf" "$here/log"
 }
 leaf ${run}-l1 65201 10.255.1.1
 leaf ${run}-l2 65202 10.255.1.2
