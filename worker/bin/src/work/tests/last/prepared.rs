@@ -1229,6 +1229,8 @@ async fn a_machine_whose_last_came_straight_says_what_taking_its_last_waited_for
         "first_word_us=",
         "receive_lock_us=",
         "map_again_us=",
+        "tap_us=",
+        "keep_us=",
     ] {
         assert!(line.contains(field), "{field} in {line}");
     }
