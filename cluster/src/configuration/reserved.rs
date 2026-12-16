@@ -3,7 +3,7 @@
 //! networks by their numbers and the route targets no network may name.
 
 use serde::Deserialize;
-pub use virtax_fabric::wire::{RouteTarget, Vni};
+pub use virtax_fabric_names::{RouteTarget, Vni};
 
 /// The routed networks and route targets no network of the cluster may name;
 /// none when the configuration gives none.
@@ -33,7 +33,7 @@ impl Reserved {
 struct ReservedVni(Vni);
 
 impl TryFrom<u32> for ReservedVni {
-    type Error = virtax_fabric::wire::NotAVni;
+    type Error = virtax_fabric_names::NotAVni;
 
     fn try_from(number: u32) -> Result<Self, Self::Error> {
         Vni::new(number).map(Self)
@@ -45,7 +45,7 @@ impl TryFrom<u32> for ReservedVni {
 struct ReservedTarget(RouteTarget);
 
 impl TryFrom<String> for ReservedTarget {
-    type Error = virtax_fabric::wire::NotARouteTarget;
+    type Error = virtax_fabric_names::NotARouteTarget;
 
     fn try_from(text: String) -> Result<Self, Self::Error> {
         text.parse().map(Self)

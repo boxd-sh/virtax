@@ -12,6 +12,7 @@ members = [
     "control/license",
     "fabric",
     "fabric/endpoint",
+    "fabric/names",
     "fabric/maps",
     "fabric/try",
     "guest/init",
@@ -53,6 +54,7 @@ publish = false
 virtax-client = { path = "client" }
 virtax-cluster = { path = "cluster" }
 virtax-fabric-endpoint = { path = "fabric/endpoint" }
+virtax-fabric-names = { path = "fabric/names" }
 virtax-cluster-proto = { path = "cluster/protocol" }
 virtax-control-api = { path = "control/api" }
 virtax-guest-program = { path = "guest/program" }

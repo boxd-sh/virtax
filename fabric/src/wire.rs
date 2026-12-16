@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::str::FromStr;
 
 use ipnet::Ipv4Net;
 
@@ -15,82 +14,21 @@ pub const MOST_TARGETS: usize = 400;
 // RFC 9012 and IANA: the BGP tunnel encapsulation type of VXLAN.
 const VXLAN: u16 = 8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Vni(u32);
+pub use virtax_fabric_names::{NotARouteTarget, NotAVni, RouteTarget, Vni};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("a routed network's number is a whole number from 1 to 16777215")]
-pub struct NotAVni;
-
-impl Vni {
-    pub const MOST: u32 = 0x00FF_FFFF;
-
-    /// # Errors
-    ///
-    /// When the number is 0 or wider than 24 bits.
-    pub const fn new(number: u32) -> Result<Self, NotAVni> {
-        if number == 0 || number > Self::MOST {
-            return Err(NotAVni);
-        }
-        Ok(Self(number))
-    }
-
-    #[must_use]
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-
-    #[must_use]
-    pub const fn label(self) -> Label {
-        let [_, high, middle, low] = self.0.to_be_bytes();
-        Label([high, middle, low])
-    }
-
-    fn from_label(Label([high, middle, low]): Label) -> Option<Self> {
-        Self::new(u32::from_be_bytes([0, high, middle, low])).ok()
-    }
+/// A routed network's number as the label of a route.
+pub trait Labelled: Sized {
+    fn label(self) -> Label;
+    fn from_label(label: Label) -> Option<Self>;
 }
 
-impl fmt::Display for Vni {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+impl Labelled for Vni {
+    fn label(self) -> Label {
+        Label(self.octets())
     }
-}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum RouteTarget {
-    TwoOctetAs { asn: u16, number: u32 },
-    FourOctetAs { asn: u32, number: u16 },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "a route target is two whole numbers with a colon between: a number up to 65535 and then one up to 4294967295, or a number up to 4294967295 and then one up to 65535: {0}"
-)]
-pub struct NotARouteTarget(String);
-
-impl FromStr for RouteTarget {
-    type Err = NotARouteTarget;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let wrong = || NotARouteTarget(text.to_owned());
-        let (asn, number) = text.split_once(':').ok_or_else(wrong)?;
-        let asn: u32 = asn.parse().map_err(|_| wrong())?;
-        let number: u32 = number.parse().map_err(|_| wrong())?;
-        match (u16::try_from(asn), u16::try_from(number)) {
-            (Ok(asn), _) => Ok(Self::TwoOctetAs { asn, number }),
-            (Err(_), Ok(number)) => Ok(Self::FourOctetAs { asn, number }),
-            (Err(_), Err(_)) => Err(wrong()),
-        }
-    }
-}
-
-impl fmt::Display for RouteTarget {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TwoOctetAs { asn, number } => write!(f, "{asn}:{number}"),
-            Self::FourOctetAs { asn, number } => write!(f, "{asn}:{number}"),
-        }
+    fn from_label(Label(octets): Label) -> Option<Self> {
+        Self::from_octets(octets)
     }
 }
 

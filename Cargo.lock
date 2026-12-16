@@ -5179,8 +5179,8 @@ dependencies = [
  "url",
  "virtax-cluster",
  "virtax-cluster-proto",
- "virtax-fabric",
  "virtax-fabric-endpoint",
+ "virtax-fabric-names",
  "virtax-machine",
  "virtax-program",
 ]
@@ -5321,6 +5321,7 @@ dependencies = [
  "tracing",
  "virtax-fabric-endpoint",
  "virtax-fabric-maps",
+ "virtax-fabric-names",
  "virtax-machine",
  "virtax-program",
 ]
@@ -5337,6 +5338,13 @@ name = "virtax-fabric-maps"
 version = "0.0.0"
 dependencies = [
  "aya",
+]
+
+[[package]]
+name = "virtax-fabric-names"
+version = "0.0.0"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]
