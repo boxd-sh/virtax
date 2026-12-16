@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs a test program as root in a virtual machine of its own (KVM) that boots a stock kernel: Ubuntu's 6.8, the oldest
 # kernel virtax supports, with its own modules, over this machine's files (read-only, through virtme-ng, with /tmp and
-# /run of the machine's own). What this machine's kernel lacks or does otherwise is tried there: bonds, VLANs, VRFs and
+# /run of the machine's own, and a bpf file system at /sys/fs/bpf as a host has one). What this machine's kernel lacks or does otherwise is tried there: bonds, VLANs, VRFs and
 # dummy cards for the installer's root tests, an older verifier for the packet programs. Like in-vm beside it, it
 # fetches what it boots once into the cache, verified by its sha256, and asks nothing of the host it runs on.
 #
@@ -48,7 +48,7 @@ fi
 
 run() {
     local inside
-    inside="modprobe bonding; modprobe 8021q; modprobe vrf; modprobe dummy; cd /tmp && echo \"in-stock-vm: running \$(uname -r)\" && $(printf '%q ' "$@")"
+    inside="modprobe bonding; modprobe 8021q; modprobe vrf; modprobe dummy; mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf; cd /tmp && echo \"in-stock-vm: running \$(uname -r)\" && $(printf '%q ' "$@")"
     vng --run "$kernel/boot/vmlinuz-$version-generic" --user root --cpus "${VIRTAX_TRY_CPUS:-4}" \
         --memory "${VIRTAX_TRY_MEMORY:-4096}M" -- "$inside" 2>&1 </dev/null |
         grep -v -e '^WARNING: stdin/stdout/stderr not accessible' -e '^If full redirection is needed' \
