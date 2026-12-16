@@ -320,6 +320,22 @@ impl Record {
         })
     }
 
+    /// How many segments of the pool no layer, memory or point holds.
+    pub fn free_segments(&self) -> u64 {
+        let used = self.used();
+        self.pools
+            .iter()
+            .map(|stretch| {
+                let first = stretch.from.next_multiple_of(self.segment);
+                (0..)
+                    .map(|index| first + index * self.segment)
+                    .take_while(|at| at + self.segment <= stretch.to)
+                    .filter(|at| !used.contains(&(&stretch.on, *at)))
+                    .count() as u64
+            })
+            .sum()
+    }
+
     pub fn grant(&mut self, layer: &AnyLayer, by: &NodeName) -> Result<Placed, Refused> {
         let (on, at) = self.free().ok_or(Refused::PoolFull)?;
         let placed = Placed {
