@@ -163,7 +163,7 @@ version={version}
 }
 
 /// install-node.sh's own function `name`, as it stands in the script.
-fn install_node_function(name: &str) -> Option<&'static str> {
+pub(crate) fn install_node_function(name: &str) -> Option<&'static str> {
     let start = INSTALL_NODE_SCRIPT.find(&format!("\n{name}() {{"))? + 1;
     let end = start + INSTALL_NODE_SCRIPT[start..].find("\n}\n")? + 3;
     Some(&INSTALL_NODE_SCRIPT[start..end])

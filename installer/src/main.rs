@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod answers_tests;
 mod control_api;
+mod endpoint;
 #[cfg(test)]
 mod endpoint_host_tests;
 #[cfg(test)]
@@ -116,6 +117,47 @@ enum Command {
         #[arg(long)]
         license: Option<String>,
     },
+    /// Bring one worker's host to its endpoint in an EVPN fabric, or take it back, with none of the rest of an install
+    #[command(subcommand)]
+    Endpoint(EndpointAction),
+}
+
+#[derive(Subcommand)]
+enum EndpointAction {
+    /// Refuse the host as `up` does before anything changes, then bring it to the endpoint: the endpoint address, the
+    /// links, the host's two settings, the udev rule and the marks for its network managers
+    Up {
+        /// The host, as ssh reaches it
+        #[arg(long)]
+        ssh: String,
+        /// The node's address on the network the nodes share, an IPv4 address
+        #[arg(long)]
+        at: std::net::Ipv4Addr,
+        /// This host's AS number in the fabric
+        #[arg(long = "as")]
+        number: i64,
+        /// This host's endpoint address in the fabric
+        #[arg(long)]
+        endpoint: String,
+        /// A card cabled to a switch of the fabric and to nothing else; give it once for each
+        #[arg(long = "link", required = true)]
+        links: Vec<String>,
+        /// The addresses the cluster gives machines (10.64.0.0/10 unless given)
+        #[arg(long)]
+        addresses: Option<String>,
+        /// Say every change and how `endpoint down` takes it back, and make none
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Take the host back from its endpoint: the address off, everything written for it removed, the links left up
+    Down {
+        /// The host, as ssh reaches it
+        #[arg(long)]
+        ssh: String,
+        /// Say every change and make none
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 pub fn write_starter_config(path: &Path, force: bool) -> Result<()> {
@@ -165,6 +207,31 @@ async fn main() -> ExitCode {
                 license.as_deref(),
             )
             .await
+        }
+        Command::Endpoint(EndpointAction::Up {
+            ssh,
+            at,
+            number,
+            endpoint,
+            links,
+            addresses,
+            dry_run,
+        }) => {
+            endpoint::up(
+                &endpoint::Given {
+                    ssh,
+                    at,
+                    number,
+                    endpoint,
+                    links,
+                    addresses,
+                },
+                dry_run,
+            )
+            .await
+        }
+        Command::Endpoint(EndpointAction::Down { ssh, dry_run }) => {
+            endpoint::down(&ssh, dry_run).await
         }
     };
 

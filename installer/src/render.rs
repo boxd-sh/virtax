@@ -409,6 +409,12 @@ fn evpn_table(endpoint: &Endpoint) -> toml::Value {
 /// The host's endpoint as install-node.sh and the host's own start read it: the endpoint address,
 /// the links as words, and the node's address, whose card tells what the links between hosts carry.
 fn render_endpoint_env(node: &WorkerNode, endpoint: &Endpoint) -> String {
+    endpoint_env(node.at, endpoint)
+}
+
+/// The host's endpoint as install-node.sh and the host's own start read it, for a node reached
+/// at `at`.
+pub(crate) fn endpoint_env(at: std::net::Ipv4Addr, endpoint: &Endpoint) -> String {
     let links = endpoint
         .links
         .iter()
@@ -419,7 +425,7 @@ fn render_endpoint_env(node: &WorkerNode, endpoint: &Endpoint) -> String {
         "VIRTAX_ENDPOINT={}\nVIRTAX_LINKS={}\nVIRTAX_NODE_AT={}\n",
         endpoint.address,
         shell_quote(&links),
-        node.at
+        at
     )
 }
 

@@ -410,3 +410,75 @@ fn the_starter_file_has_an_endpoint_commented_out_and_describes_a_cluster_withou
         .expect("there");
     assert_eq!(endpoint.links, links(&["ens6f0np0", "ens6f1np1"]));
 }
+
+fn given(number: i64, endpoint: &str, links: &[&str]) -> crate::endpoint::Given {
+    crate::endpoint::Given {
+        ssh: "w0".to_owned(),
+        at: Ipv4Addr::new(192, 0, 2, 20),
+        number,
+        endpoint: endpoint.to_owned(),
+        links: links.iter().map(|link| (*link).to_owned()).collect(),
+        addresses: None,
+    }
+}
+
+#[test]
+fn endpoint_up_judges_the_endpoint_by_the_same_rule_before_it_reaches_the_host() {
+    let judged = |given: crate::endpoint::Given| {
+        crate::endpoint::judged(&given).map_err(|error| format!("{error:#}"))
+    };
+    assert!(judged(given(4_200_001_021, "10.255.0.21", &["ens1", "ens2"])).is_ok());
+    for (wrong, why) in [
+        (given(23456, "10.255.0.21", &["ens1"]), "as-not-a-number"),
+        (
+            given(65000, "10.255.0.0/24", &["ens1"]),
+            "endpoint-not-an-address",
+        ),
+        (
+            given(65000, "192.0.2.20", &["ens1"]),
+            "endpoint-is-the-node",
+        ),
+        (
+            given(65000, "10.64.0.9", &["ens1"]),
+            "endpoint-in-addresses",
+        ),
+        (given(65000, "10.255.0.21", &["ens1", "ens1"]), "link-twice"),
+    ] {
+        let said = judged(wrong).expect_err("refused");
+        assert!(
+            said.contains(&format!("({why})")) && said.contains("nothing is changed"),
+            "{said}"
+        );
+    }
+}
+
+#[test]
+fn endpoint_up_writes_no_speaker_s_unit_and_its_dry_run_replaces_every_change() {
+    let script = crate::endpoint::up_script("VIRTAX_ENDPOINT=10.255.0.21\n", false, "");
+    assert!(
+        script.contains("endpoint_speaker=0\n"),
+        "the speaker is run another way"
+    );
+    assert!(script.ends_with("ensure_endpoint\n"));
+    let dry = crate::endpoint::up_script("VIRTAX_ENDPOINT=10.255.0.21\n", true, "");
+    for stand_in in [
+        "put_text() {",
+        "endpoint_set() {",
+        "ip() {",
+        "systemctl() {",
+        "nmcli() {",
+        "rm() {",
+        "endpoint_take_back_link() {",
+    ] {
+        let defined = dry.rfind(stand_in).expect(stand_in);
+        assert!(
+            defined > dry.find("ensure_endpoint() {").expect("the real one"),
+            "{stand_in} is the dry run's, after the real one"
+        );
+    }
+    let down = crate::endpoint::down_script(false, "");
+    assert!(
+        down.contains("a speaker runs on this host"),
+        "down refuses under a running speaker"
+    );
+}

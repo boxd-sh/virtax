@@ -1248,6 +1248,12 @@ endpoint_sysctl() {
     done
 }
 
+# Sets the kernel's setting at PATH (under /proc/sys) to VALUE: the one place the endpoint's functions change a setting,
+# so that `virtax-install endpoint up --dry-run` can say each change instead of making it.
+endpoint_set() {
+    echo "$2" >"$1"
+}
+
 # The kernel checks a packet's way back by the larger of the check for every card ("all") and the card's own, so the
 # links' own check is off only with "all" off too. Turning "all" off changes no other card's check: each other card's
 # own, and the one cards made later are given ("default"), are first raised to what "all" was, where lower.
@@ -1261,9 +1267,9 @@ endpoint_take_in() {
         case " all $* " in
         *" $name "*) continue ;;
         esac
-        [ "$(cat "$check")" -ge "$all" ] || echo "$all" >"$check"
+        [ "$(cat "$check")" -ge "$all" ] || endpoint_set "$check" "$all"
     done
-    echo 0 >/proc/sys/net/ipv4/conf/all/rp_filter
+    endpoint_set /proc/sys/net/ipv4/conf/all/rp_filter 0
 }
 
 # Brings the link LINK to what it is as one of the endpoint's, its card being there: its settings, packets of MTU bytes
@@ -1271,7 +1277,7 @@ endpoint_take_in() {
 endpoint_link_up() {
     local mtu="$1" link="$2" path value
     endpoint_settings "$link" | sed 1d | while read -r path value; do
-        [ "$(cat "/proc/sys/$path")" = "$value" ] || echo "$value" >"/proc/sys/$path"
+        [ "$(cat "/proc/sys/$path")" = "$value" ] || endpoint_set "/proc/sys/$path" "$value"
     done
     [ "$(cat "/sys/class/net/$link/mtu")" -ge "$mtu" ] || ip link set dev "$link" mtu "$mtu"
     ip link show "$link" up | grep -q . || ip link set dev "$link" up
@@ -1285,7 +1291,7 @@ endpoint_up() {
     local endpoint="$1" mtu="$2" path value other link
     shift 2
     endpoint_settings | while read -r path value; do
-        [ "$(cat "/proc/sys/$path")" = "$value" ] || echo "$value" >"/proc/sys/$path"
+        [ "$(cat "/proc/sys/$path")" = "$value" ] || endpoint_set "/proc/sys/$path" "$value"
     done
     endpoint_take_in "$@"
     for other in $(ip -o -4 addr show label lo:virtax | awk '{print $4}'); do
@@ -1488,13 +1494,23 @@ take_back_endpoint() {
 # gives.
 endpoint_root=${VIRTAX_ENDPOINT_ROOT:-}
 
+# The functions the host's own start runs, as they stand.
+endpoint_program_functions() {
+    declare -f endpoint_settings endpoint_set endpoint_take_in endpoint_link_up endpoint_up
+}
+
 # The program the host runs at each start for an endpoint at ENDPOINT with links of MTU bytes at least, LINK...: the
 # whole endpoint, or with a link's name the one link whose card has just appeared.
 endpoint_program() {
     local endpoint="$1" mtu="$2"
     shift 2
     printf '#!/bin/bash\n# virtax: brings this host back to its endpoint in a fabric at each start; written by virtax-install\nset -euo pipefail\n'
-    declare -f endpoint_settings endpoint_take_in endpoint_link_up endpoint_up
+    # The functions as they stand here, or as a dry run kept them before it put its own in their place.
+    if [ -n "${endpoint_functions:-}" ]; then
+        printf '%s\n' "$endpoint_functions"
+    else
+        endpoint_program_functions
+    fi
     # shellcheck disable=SC2016 # expanded by the program
     printf 'if [ "$#" -eq 0 ]; then\n    endpoint_up %s %s %s\nelse\n    endpoint_link_up %s "$1"\nfi\n' \
         "$endpoint" "$mtu" "$*" "$mtu"
@@ -1519,7 +1535,7 @@ endpoint_release() {
 ensure_endpoint() {
     local refused carried link unit marked=0
     # shellcheck source=/dev/null
-    . "$endpoint_root/etc/virtax/endpoint.env"
+    . "${endpoint_env:-$endpoint_root/etc/virtax/endpoint.env}"
     # shellcheck disable=SC2086 # the links are words
     refused=$(endpoint_refused "$VIRTAX_NODE_AT" "$VIRTAX_ENDPOINT" $VIRTAX_LINKS)
     if [ -n "$refused" ]; then
@@ -1557,11 +1573,15 @@ ensure_endpoint() {
         put_text "$endpoint_root/etc/systemd/system/virtax-endpoint.service" 0644 "$unit"
         systemctl daemon-reload
     fi
-    unit=$(endpoint_speaker_unit)$'\n'
-    if ! cmp -s <(printf '%s' "$unit") "$endpoint_root/etc/systemd/system/virtax-speaker.service"; then
-        put_text "$endpoint_root/etc/systemd/system/virtax-speaker.service" 0644 "$unit"
-        systemctl daemon-reload
-        restart_speaker=1
+    # The speaker's unit of an installed worker; `virtax-install endpoint up` brings a host to its endpoint alone, for
+    # a speaker that is run another way (worker/try/rollout's), and writes none.
+    if [ "${endpoint_speaker:-1}" = 1 ]; then
+        unit=$(endpoint_speaker_unit)$'\n'
+        if ! cmp -s <(printf '%s' "$unit") "$endpoint_root/etc/systemd/system/virtax-speaker.service"; then
+            put_text "$endpoint_root/etc/systemd/system/virtax-speaker.service" 0644 "$unit"
+            systemctl daemon-reload
+            restart_speaker=1
+        fi
     fi
     systemctl enable virtax-endpoint.service >/dev/null 2>&1
     # shellcheck disable=SC2086 # the links are words

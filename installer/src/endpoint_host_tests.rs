@@ -36,6 +36,7 @@ fn endpoint_functions() -> String {
         "endpoint_refused",
         "endpoint_carried",
         "endpoint_settings",
+        "endpoint_set",
         "endpoint_take_in",
         "endpoint_sysctl",
         "endpoint_link_up",
@@ -45,6 +46,7 @@ fn endpoint_functions() -> String {
         "endpoint_udev",
         "endpoint_networkmanager",
         "endpoint_release",
+        "endpoint_program_functions",
         "endpoint_program",
         "endpoint_speaker_unit",
         "endpoint_links_marked",
@@ -181,6 +183,26 @@ fn quote(text: &str) -> String {
 /// host back under `root`, and a systemctl that only writes down what it is
 /// asked and enables as systemctl would.
 fn installing(root: &Path) -> String {
+    let bin = stand_ins(root);
+    std::fs::create_dir_all(root.join("etc/virtax")).expect("a directory");
+    std::fs::create_dir_all(root.join("etc/NetworkManager")).expect("a directory");
+    std::fs::write(
+        root.join("etc/virtax/endpoint.env"),
+        format!("VIRTAX_ENDPOINT={ENDPOINT}\nVIRTAX_LINKS='ens-a ens-b'\nVIRTAX_NODE_AT={AT}\n"),
+    )
+    .expect("the endpoint file");
+    format!(
+        "set -euo pipefail\nexport PATH={bin}:$PATH\nrole=worker\nrestart_speaker=0\nendpoint_kinds=veth\nendpoint_root={root}\n{functions}",
+        bin = bin.display(),
+        root = root.display(),
+        functions = endpoint_functions(),
+    )
+}
+
+/// A systemctl that only writes down what it is asked and enables as
+/// systemctl would, and an ip that writes down every change it makes, under
+/// `root`/bin.
+fn stand_ins(root: &Path) -> std::path::PathBuf {
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).expect("a directory");
     crate::stubs::executable(
@@ -197,19 +219,7 @@ fn installing(root: &Path) -> String {
             root = root.display()
         ),
     );
-    std::fs::create_dir_all(root.join("etc/virtax")).expect("a directory");
-    std::fs::create_dir_all(root.join("etc/NetworkManager")).expect("a directory");
-    std::fs::write(
-        root.join("etc/virtax/endpoint.env"),
-        format!("VIRTAX_ENDPOINT={ENDPOINT}\nVIRTAX_LINKS='ens-a ens-b'\nVIRTAX_NODE_AT={AT}\n"),
-    )
-    .expect("the endpoint file");
-    format!(
-        "set -euo pipefail\nexport PATH={bin}:$PATH\nrole=worker\nrestart_speaker=0\nendpoint_kinds=veth\nendpoint_root={root}\n{functions}",
-        bin = bin.display(),
-        root = root.display(),
-        functions = endpoint_functions(),
-    )
+    bin
 }
 
 fn changes(root: &Path) -> String {
@@ -1255,5 +1265,198 @@ fn user_systemd_the_host_s_settings_applied_anew_redo_the_endpoint_and_leave_the
     drop(sh("systemctl --user daemon-reload"));
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
+    }
+}
+
+/// What of the host an endpoint can change, read: every address and card, the
+/// links' and the host's settings, and the endpoint's files under `root`.
+fn everything(host: &Host, root: &Path) -> String {
+    let mut seen = host.inside(
+        "ip -o addr show | sed 's/ valid_lft.*//'; ip -o link show | sed 's/ link\\/.*//'; \
+         for link in ens-a ens-b; do grep -H . /proc/sys/net/ipv6/conf/$link/accept_ra /proc/sys/net/ipv4/conf/$link/rp_filter /sys/class/net/$link/mtu; done; \
+         grep -H . /proc/sys/net/ipv4/conf/*/rp_filter /proc/sys/net/ipv4/fib_multipath_hash_policy",
+    );
+    seen.push_str(&format!("{:?}\n", endpoint_files(root)));
+    seen
+}
+
+/// `virtax-install endpoint`'s scripts run on `host` as root, with the
+/// stand-in systemctl and the veth cards a test may give.
+fn endpoint_command(host: &Host, root: &Path, script: &str) -> Output {
+    let bin = stand_ins(root);
+    std::fs::create_dir_all(root.join("etc/NetworkManager")).expect("a directory");
+    host.run_inside(&format!(
+        "export PATH={}:$PATH\nendpoint_kinds=veth\n{script}",
+        bin.display()
+    ))
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
+fn as_root_endpoint_up_and_down_for_one_host_say_every_change_in_a_dry_run_and_make_none() {
+    let host = Host::new("alone");
+    let root = TempDir::new().expect("a directory");
+    let at = root.path().display().to_string();
+    let given = crate::endpoint::Given {
+        ssh: String::new(),
+        at: AT.parse().expect("an address"),
+        number: 4_200_001_021,
+        endpoint: ENDPOINT.to_owned(),
+        links: vec!["ens-a".to_owned(), "ens-b".to_owned()],
+        addresses: None,
+    };
+    let endpoint = crate::endpoint::judged(&given).expect("an endpoint");
+    let env = crate::render::endpoint_env(given.at, &endpoint);
+    let before = everything(&host, root.path());
+
+    let dry = endpoint_command(
+        &host,
+        root.path(),
+        &crate::endpoint::up_script(&env, true, &at),
+    );
+    let said = String::from_utf8_lossy(&dry.stdout).into_owned();
+    assert!(
+        dry.status.success(),
+        "{said}{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert_eq!(
+        everything(&host, root.path()),
+        before,
+        "a dry run changes nothing: {said}"
+    );
+    for change in [
+        format!("would write {at}/etc/virtax/endpoint.env (mode 0644)"),
+        format!("would write {at}/etc/sysctl.d/60-virtax-endpoint.conf (mode 0644)"),
+        format!("would write {at}/etc/udev/rules.d/99-virtax-endpoint.rules (mode 0644)"),
+        format!("would run ip addr add {ENDPOINT}/32 dev lo label lo:virtax"),
+        "would set net/ipv6/conf/ens-a/accept_ra from 1 to 0".to_owned(),
+        "would set net/ipv4/conf/all/rp_filter from 1 to 0".to_owned(),
+        "would run ip link set dev ens-b mtu 9000".to_owned(),
+        "would run systemctl enable virtax-endpoint.service".to_owned(),
+    ] {
+        assert!(said.contains(&change), "{change}: {said}");
+    }
+    assert_eq!(
+        said.matches("would ").count(),
+        said.matches("    taken back: ").count(),
+        "every change says how it is taken back: {said}"
+    );
+    assert!(
+        !said.contains("virtax-speaker"),
+        "no speaker's unit is written: {said}"
+    );
+    assert!(
+        said.lines().last().is_some_and(
+            |line| line.starts_with("dry run: ") && line.ends_with(" changes, none made")
+        ),
+        "{said}"
+    );
+
+    let up = endpoint_command(
+        &host,
+        root.path(),
+        &crate::endpoint::up_script(&env, false, &at),
+    );
+    assert!(
+        up.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+    assert_eq!(
+        host.inside(&probe(root.path(), "ens-a ens-b")),
+        "",
+        "the host is as its endpoint needs"
+    );
+    assert!(
+        !root
+            .path()
+            .join("etc/systemd/system/virtax-speaker.service")
+            .exists(),
+        "and no speaker's unit is written"
+    );
+    let again = endpoint_command(
+        &host,
+        root.path(),
+        &crate::endpoint::up_script(&env, true, &at),
+    );
+    assert!(
+        String::from_utf8_lossy(&again.stdout).contains("dry run: 2 changes, none made"),
+        "once so, a dry run says only the unit's enable and start: {}",
+        String::from_utf8_lossy(&again.stdout)
+    );
+
+    let prepared = everything(&host, root.path());
+    let dry = endpoint_command(&host, root.path(), &crate::endpoint::down_script(true, &at));
+    let said = String::from_utf8_lossy(&dry.stdout).into_owned();
+    assert!(
+        dry.status.success(),
+        "{said}{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert_eq!(
+        everything(&host, root.path()),
+        prepared,
+        "a dry run of down changes nothing: {said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "would run ip addr del {ENDPOINT}/32 dev lo label lo:virtax"
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "would remove {at}/etc/sysctl.d/60-virtax-endpoint.conf"
+        )),
+        "{said}"
+    );
+
+    let down = endpoint_command(
+        &host,
+        root.path(),
+        &crate::endpoint::down_script(false, &at),
+    );
+    assert!(
+        down.status.success(),
+        "{}",
+        String::from_utf8_lossy(&down.stderr)
+    );
+    assert_eq!(endpoint_files(root.path()), Vec::<String>::new());
+    assert!(!root.path().join("etc/virtax/endpoint.env").exists());
+    assert_eq!(host.inside("ip -o -4 addr show label lo:virtax"), "");
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
+fn as_root_endpoint_up_refuses_a_link_in_use_before_it_changes_anything() {
+    let host = Host::new("alonerefused");
+    let root = TempDir::new().expect("a directory");
+    let at = root.path().display().to_string();
+    let given = crate::endpoint::Given {
+        ssh: String::new(),
+        at: AT.parse().expect("an address"),
+        number: 4_200_001_021,
+        endpoint: ENDPOINT.to_owned(),
+        links: vec!["ens-a".to_owned(), "p0".to_owned()],
+        addresses: None,
+    };
+    let endpoint = crate::endpoint::judged(&given).expect("judged from the file alone");
+    let env = crate::render::endpoint_env(given.at, &endpoint);
+    let before = everything(&host, root.path());
+    for dry_run in [true, false] {
+        let up = endpoint_command(
+            &host,
+            root.path(),
+            &crate::endpoint::up_script(&env, dry_run, &at),
+        );
+        assert!(!up.status.success());
+        assert!(
+            String::from_utf8_lossy(&up.stderr)
+                .contains("the card p0 is a member or the master of another device"),
+            "{}",
+            String::from_utf8_lossy(&up.stderr)
+        );
+        assert_eq!(everything(&host, root.path()), before, "nothing is changed");
     }
 }
