@@ -1235,3 +1235,48 @@ async fn a_machine_whose_last_came_straight_says_what_taking_its_last_waited_for
         assert!(line.contains(field), "{field} in {line}");
     }
 }
+
+/// What the worker holds is renamed into place, as it is when it is written
+/// where it is asked, before the vmm built ahead is let run the machine
+/// switched here: a worker started again finds its regions in held.json.
+#[tokio::test]
+async fn what_the_worker_holds_is_in_place_before_the_machine_switched_here_runs() {
+    let mut coming = coming_built(Some(built())).await;
+    let (processes, shared) = (Arc::clone(&coming.processes), Arc::clone(&coming.shared));
+    // Each step taken once the regions are adopted is slowed, so that a
+    // rename not waited for would come after the restore.
+    coming.steps.watching(move || {
+        let restored = || {
+            vmms(&processes)
+                .iter()
+                .any(|(_, restored, _)| restored.is_some())
+        };
+        let adopted = lock(&shared.held)
+            .0
+            .get(&MachineId::from("m"))
+            .is_some_and(|held| !held.regions.is_empty());
+        if adopted && !restored() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        format!("adopted={adopted} restored={}", restored())
+    });
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    coming.switched(Phase::Running);
+    coming.told_to_run().await;
+    let held = coming.shared.parts.paths.held.clone();
+    let renamed: Vec<String> = coming
+        .steps
+        .watched()
+        .into_iter()
+        .filter(|(step, _)| matches!(step, durable::recording::Step::Rename(_, to) if *to == held))
+        .map(|(_, seen)| seen)
+        .filter(|seen| seen.starts_with("adopted=true"))
+        .collect();
+    assert_eq!(
+        renamed.first().map(String::as_str),
+        Some("adopted=true restored=false"),
+        "held.json with the machine's regions is renamed into place before the vmm restores it: {renamed:?}"
+    );
+    coming.end().await;
+}

@@ -202,8 +202,9 @@ impl Kept {
     }
 
     /// Keeps `content` as a held-still window does, unsynced, but puts it in
-    /// place from a thread of its own, so that the caller does not wait for
-    /// the write or the rename. Its generation is pending before this
+    /// place from a thread of its own, so that the caller goes on while the
+    /// file is written and renamed, and waits for it with
+    /// [`Self::until_written`]. Its generation is pending before this
     /// returns: a window's end, or a synced keep, after it waits for that
     /// write and syncs it.
     pub fn keep_aside(self: &Arc<Self>, steps: Arc<dyn Steps>, generation: u64, content: Content) {
@@ -221,6 +222,18 @@ impl Kept {
         if let Err(error) = spawned {
             tracing::warn!(path = %self.path.display(), "{} is written where it was asked: no thread of its own: {error}", self.what);
             self.write(&*steps, Keeping::InHeldStill);
+        }
+    }
+
+    /// Returns once `generation`, or a later one, is in place (renamed,
+    /// synced or not), or no writer is left to put it there.
+    pub fn until_written(&self, generation: u64) {
+        let mut turn = self.turn();
+        while turn.written < generation && (turn.busy || turn.pending.is_some()) {
+            turn = self
+                .turned
+                .wait(turn)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 

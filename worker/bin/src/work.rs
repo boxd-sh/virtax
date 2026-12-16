@@ -675,6 +675,9 @@ struct LastWaits {
     /// kept what the worker holds.
     tap_us: u128,
     keep_us: u128,
+    /// The generation of held.json begun aside as its regions were adopted,
+    /// waited for before its vmm is let run.
+    kept_aside: Option<u64>,
 }
 
 /// What building the vmm kept for a coming machine ahead came to.
@@ -4257,9 +4260,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     }
 
     /// As [`Self::keep_held`] in a held-still window, with the write and the
-    /// rename of the file on a thread of their own: the window's end waits
-    /// for them and syncs the file.
-    fn keep_held_aside(&self) {
+    /// rename of the file begun on a thread of their own: the generation to
+    /// wait for ([`durable::Kept::until_written`]) before what depends on
+    /// the file being in place.
+    fn keep_held_aside(&self) -> Option<u64> {
         let (bytes, generation, left) = {
             let held = lock(&self.held);
             (
@@ -4270,12 +4274,18 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         };
         self.parts.link.heard.keep_left(left);
         match bytes {
-            Ok(bytes) => self.held_file.keep_aside(
-                Arc::clone(&self.steps),
-                generation,
-                durable::Content::Bytes(bytes),
-            ),
-            Err(error) => tracing::error!("cannot keep what the worker holds: {error:#}"),
+            Ok(bytes) => {
+                self.held_file.keep_aside(
+                    Arc::clone(&self.steps),
+                    generation,
+                    durable::Content::Bytes(bytes),
+                );
+                Some(generation)
+            }
+            Err(error) => {
+                tracing::error!("cannot keep what the worker holds: {error:#}");
+                None
+            }
         }
     }
 
@@ -7201,6 +7211,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .await?
             }
         };
+        // held.json is in place, as it is today, before the vmm is let run:
+        // only the wait for it is the hold's, the disks taken over meanwhile.
+        if let Some(generation) = waits.kept_aside.take() {
+            let began = Instant::now();
+            let kept = Arc::clone(&self.held_file);
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || kept.until_written(generation)).await
+            {
+                tracing::error!(%id, "what the worker holds was not waited for: {error}");
+            }
+            waits.keep_us = began.elapsed().as_micros();
+        }
         let vmm_from = seen.elapsed().as_micros();
         if let Err(refused) = runs::may_start(&self.shared.runs, id, self.toward_here(id)) {
             durable::Window::ends(window);
@@ -7359,12 +7381,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         waits.tap_us = began.elapsed().as_micros();
         let held = lock(&self.held).0.get(id).cloned().unwrap_or_default();
-        let began = Instant::now();
         match keeping {
-            durable::Keeping::InHeldStill => self.keep_held_aside(),
-            durable::Keeping::Synced => self.keep_held(keeping),
+            // Waited for before the vmm is let run (`kept_aside`): the
+            // disks are taken over meanwhile.
+            durable::Keeping::InHeldStill => waits.kept_aside = self.keep_held_aside(),
+            durable::Keeping::Synced => {
+                let began = Instant::now();
+                self.keep_held(keeping);
+                waits.keep_us = began.elapsed().as_micros();
+            }
         }
-        waits.keep_us = began.elapsed().as_micros();
         Ok(held)
     }
 
