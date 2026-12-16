@@ -864,6 +864,9 @@ struct Shared<C, P> {
     in_background: Mutex<BTreeSet<Background>>,
     /// When the host's outside table was last looked at.
     outside_looked: Mutex<Option<Instant>>,
+    /// Whether the last look could not read the table back: said once,
+    /// until a look reads it again.
+    outside_unread: AtomicBool,
     routed: Mutex<Option<virtax_network::Routes>>,
     untapped: Mutex<Option<virtax_network::TapName>>,
     called_off: Mutex<BTreeMap<MachineId, PointId>>,
@@ -1238,20 +1241,28 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let Some((card, nets)) = written else {
             return;
         };
-        match virtax_network::outside_holds(&card, &nets) {
+        let held = virtax_network::outside_holds(&card, &nets);
+        if held.is_ok() && self.outside_unread.swap(false, Ordering::SeqCst) {
+            tracing::info!(%card, "the outside card's table is read back again");
+        }
+        match held {
             Ok(true) => {}
             Ok(false) => {
+                let mut network = network.lock().expect("the network is not poisoned");
+                // An apply between the copy and the look wrote another set:
+                // the look compared the host with what is no longer meant.
+                if network.outside_written() != Some((card.clone(), nets.clone())) {
+                    return;
+                }
                 tracing::warn!(%card, nets = nets.len(), "the outside card's table is not on the host as the worker wrote it (something else on the host changed or wiped it): it is written again, and machines reach the outside again");
-                let again = network
-                    .lock()
-                    .expect("the network is not poisoned")
-                    .outside_again();
-                if let Err(error) = again {
+                if let Err(error) = network.outside_again() {
                     tracing::error!(%card, "the outside card's table cannot be written again: machines do not reach the outside: {error:#}");
                 }
             }
             Err(error) => {
-                tracing::warn!(%card, "the outside card's table cannot be read back: {error:#}");
+                if !self.outside_unread.swap(true, Ordering::SeqCst) {
+                    tracing::warn!(%card, "the outside card's table cannot be read back, so a table wiped behind the worker is not found: {error:#}");
+                }
             }
         }
     }
@@ -1987,6 +1998,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 using: Mutex::default(),
                 in_background: Mutex::default(),
                 outside_looked: Mutex::default(),
+                outside_unread: AtomicBool::new(false),
                 routed: Mutex::default(),
                 untapped: Mutex::default(),
                 called_off: Mutex::default(),
