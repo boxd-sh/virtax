@@ -31,6 +31,8 @@ pub enum ShapeError {
     NoSuchCase { field: String, case: String },
     #[error("{field} is {kind} and no {kind} is given beside it: the kind's own object is missing")]
     NoBody { field: String, kind: String },
+    #[error("{field} is missing: {body} is given without the kind beside it that says what it is")]
+    NoKind { field: String, body: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -764,6 +766,12 @@ fn take(
                                 kind: kebab(case.name()),
                             })?;
                     message.set_field(&case, Wire::Message(read(&inner, &said)?));
+                } else if let Some(body) = oneof
+                    .fields()
+                    .map(|case| kebab(case.name()))
+                    .find(|body| given.contains_key(body))
+                {
+                    return Err(ShapeError::NoKind { field: name, body });
                 }
             }
             Style::Nested(tag) => {
@@ -2146,6 +2154,19 @@ mod tests {
         assert_eq!(
             refused.to_string(),
             "kind is evpn and no evpn is given beside it: the kind's own object is missing"
+        );
+    }
+
+    #[test]
+    fn an_object_of_a_kind_without_the_kind_is_refused_as_the_kind_missing() {
+        let refused = request(
+            &json!({ "range": "10.50.8.0/24", "extern": { "evpn": { "vni": 10042, "import": ["65000:1"], "export": ["65000:1"] } } }),
+            "virtax.control.network.CreateRequest",
+        )
+        .expect_err("an object without its kind is no request");
+        assert_eq!(
+            refused.to_string(),
+            "kind is missing: evpn is given without the kind beside it that says what it is"
         );
     }
 }
