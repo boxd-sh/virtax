@@ -25,13 +25,6 @@ struct Sent {
     is: fn(&Error) -> bool,
 }
 
-/// NoRoom as control sends it once its why is on the wire: field 1.
-#[derive(Clone, PartialEq, prost::Message)]
-struct NoRoomWhy {
-    #[prost(string, optional, tag = "1")]
-    why: Option<String>,
-}
-
 fn table() -> Vec<Sent> {
     vec![
         Sent {
@@ -692,7 +685,7 @@ fn table() -> Vec<Sent> {
             code: Code::ResourceExhausted,
             sentence: "no worker has room for the machine",
             name: "virtax.machine.NoRoom",
-            detail: NoRoomWhy {
+            detail: model::NoRoom {
                 why: Some("every worker lacks memory".into()),
             }
             .encode_to_vec(),

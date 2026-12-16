@@ -21,6 +21,7 @@ type Row = [code: Failure["code"], name: string | undefined, cls: Failure["class
 
 /** Every failure the SDK types, as control sends it: its detail by name with its fields as the wire carries them, or its sentence alone where control sends no detail; and the very object a caller gets. */
 const rows: Row[] = [
+  ["no-room", "virtax.machine.NoRoom", "exhausted", "no worker has room for the machine", {"why": "no worker that could take it has an endpoint in the fabric with a session up"}, {"class": "exhausted", "code": "no-room", "why": "no worker that could take it has an endpoint in the fabric with a session up", "message": "no worker has room for the machine"}],
   ["not-a-vni", "virtax.machine.NotAVni", "invalid", "this is not a number a fabric knows a routed network by", {"vni": 16777216}, {"class": "invalid", "code": "not-a-vni", "vni": 16777216, "message": "this is not a number a fabric knows a routed network by"}],
   ["not-a-target", "virtax.machine.NotATarget", "invalid", "this is not a route target", {"target": "65000-1"}, {"class": "invalid", "code": "not-a-target", "target": "65000-1", "message": "this is not a route target"}],
   ["no-targets", "virtax.machine.NoTargets", "invalid", "a connected network imports at least one route target and exports at least one", {"missing": "MISSING_EXPORT"}, {"class": "invalid", "code": "no-targets", "missing": "export", "message": "a connected network imports at least one route target and exports at least one"}],

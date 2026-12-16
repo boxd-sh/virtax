@@ -1413,7 +1413,10 @@ pub enum Exhausted {
     /// No worker has room for the machine: the machine's `waiting` says what every worker lacks.
     NoRoom {
         /// In words, when it says more than the reason does: that the only workers with room take no new machines
-        /// just now, or what every worker lacks.
+        /// just now, or what every worker lacks. For a machine with a net on a connected network it says that no
+        /// worker that could take it has an endpoint in the fabric with a session up, or runs a build that knows
+        /// connected networks; of one named worker, that its host has no such endpoint, or that its build does not
+        /// know connected networks.
         why: Option<String>,
     },
     /// No address of the machines' block is free.
@@ -1741,14 +1744,6 @@ struct RpcStatus {
     message: String,
     #[prost(message, repeated, tag = "3")]
     details: Vec<Any>,
-}
-
-/// `NoRoom` with the why the cluster gives it in words, field 1: read so here
-/// until the protocol's own message carries it, and the same bytes then.
-#[derive(Clone, PartialEq, Message)]
-struct NoRoom {
-    #[prost(string, optional, tag = "1")]
-    why: Option<String>,
 }
 
 fn decoded<M: Message + Default>(bytes: &[u8]) -> Option<M> {
@@ -2136,7 +2131,7 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
             })
         }
         "virtax.machine.NoRoom" => {
-            let it: NoRoom = decoded(bytes)?;
+            let it: model::NoRoom = decoded(bytes)?;
             Error::Exhausted(Exhausted::NoRoom { why: it.why })
         }
         "virtax.cluster.NoAddressFree" => {
