@@ -12,6 +12,10 @@ use crate::packet::{self, Frame, IPV4, same};
 use crate::{deliver, maps, nodes};
 
 const TTL: u8 = 64;
+const _: () = assert!(
+    MOST_WAYS.is_power_of_two(),
+    "a way is chosen under a mask of MOST_WAYS - 1"
+);
 const WHOLE_KEY: u32 = size_of::<bpf_tunnel_key>() as u32;
 
 /// Sends what a machine of the connected scope `vni` sent to `destination`
@@ -28,8 +32,12 @@ pub fn send(ctx: &TcContext, frame: Frame, config: &Config, vni: u32, destinatio
     }
     // SAFETY: the context is the program's own skb.
     let hash = unsafe { bpf_get_hash_recalc(ctx.as_ptr().cast::<__sk_buff>()) };
-    // The verifier keeps no bound through a remainder, but does through a product and a shift: below count either way.
+    // Below count, from a product and a shift rather than a remainder, so that one flow keeps to one way.
     let chosen = ((u64::from(hash) * u64::from(count)) >> 32) as usize;
+    // A verifier before 6.10 keeps no bound through a 64-bit product, and LLVM, which does, drops a mask it can
+    // prove changes nothing: so the index passes black_box first, and the mask, which changes nothing since
+    // count is at most MOST_WAYS, bounds it for every verifier.
+    let chosen = core::hint::black_box(chosen) & (MOST_WAYS - 1);
     let Some(way) = reached.ways.get(chosen) else {
         return Decision::Drop(Reason::NotReached).conclude(ctx, config);
     };

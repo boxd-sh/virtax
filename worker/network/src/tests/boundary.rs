@@ -970,3 +970,79 @@ fn an_endpoint_taken_out_of_the_map_is_refused_at_the_next_packet_and_taken_once
         );
     });
 }
+
+/// How many packets the kernel dropped by its check of a packet's way back,
+/// as it counts them in this namespace.
+fn way_back_drops() -> u64 {
+    let netstat = std::fs::read_to_string("/proc/net/netstat").expect("the counters");
+    let mut lines = netstat.lines().filter(|line| line.starts_with("TcpExt:"));
+    let (Some(names), Some(values)) = (lines.next(), lines.next()) else {
+        panic!("the TcpExt counters");
+    };
+    names
+        .split_whitespace()
+        .zip(values.split_whitespace())
+        .find(|(name, _)| *name == "IPReversePathFilter")
+        .map(|(_, value)| value.parse().expect("a count"))
+        .expect("the counter of the way back's drops")
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_fabrics_tunnel_carries_both_ways_whatever_the_hosts_check_of_the_way_back() {
+    for all in ["0", "1", "2"] {
+        isolated(&format!("way-back-{all}"), |settings| {
+            let world = World::new(&format!("wb{all}"));
+            sh(&format!(
+                "for k in all default; do echo {all} > /proc/sys/net/ipv4/conf/$k/rp_filter; done"
+            ));
+            let (_network, _own, machine) = opened(settings, &[FAR]);
+            let tunnel = std::fs::read_to_string(format!(
+                "/proc/sys/net/ipv4/conf/{}/rp_filter",
+                crate::FABRIC_TUNNEL
+            ))
+            .expect("the tunnel's check");
+            assert_eq!(
+                tunnel.trim(),
+                all,
+                "the tunnel to the fabric keeps the check the host gives new devices: it is not turned off"
+            );
+            let before = way_back_drops();
+            for link in [1, 2] {
+                world.by(link);
+                let payload = format!("in by l{link} with all at {all}").into_bytes();
+                let wrapped = wrapped_for_the_machine(&payload);
+                assert!(
+                    the_machine_hears(&machine, &payload, || send_from(
+                        &world.far,
+                        FAR,
+                        ENDPOINT,
+                        maps::VXLAN_PORT,
+                        &wrapped
+                    )),
+                    "the machine hears the fabric by l{link} with all at {all}, the tunnel's own at {}",
+                    tunnel.trim()
+                );
+                let out = udp_frame((CONNECTED, 4444), (BEYOND, 7777), b"out");
+                assert!(
+                    heard_at(
+                        &world.far,
+                        (FAR, maps::VXLAN_PORT),
+                        Duration::from_secs(2),
+                        || {
+                            std::io::Write::write_all(&mut &machine, &out)
+                                .expect("the machine sends");
+                        }
+                    )
+                    .is_some(),
+                    "the far endpoint hears the machine by l{link} with all at {all}"
+                );
+            }
+            assert_eq!(
+                way_back_drops(),
+                before,
+                "nothing dropped by the way back's check with all at {all}"
+            );
+        });
+    }
+}

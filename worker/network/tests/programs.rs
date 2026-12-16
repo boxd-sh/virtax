@@ -2,6 +2,7 @@ use std::ffi::CString;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::process::Command;
+use std::time::Duration;
 
 use aya::maps::lpm_trie::{Key, LpmTrie};
 use aya::maps::{Array, HashMap, MapData};
@@ -384,6 +385,19 @@ impl Kernel {
     }
 
     fn run(&mut self, program: Program, packet: &[u8], context: &SkBuff) -> Run {
+        self.tried(program, packet, context)
+            .unwrap_or_else(|error| panic!("BPF_PROG_TEST_RUN: {error}"))
+    }
+
+    /// [`Kernel::run`], or why the kernel's test runner would not take the
+    /// packet at all: an older kernel's refuses some frames a tap may still
+    /// carry.
+    fn tried(
+        &mut self,
+        program: Program,
+        packet: &[u8],
+        context: &SkBuff,
+    ) -> Result<Run, std::io::Error> {
         self.array(names::TRACE)
             .set(0, &UNTOUCHED, 0)
             .expect("trace");
@@ -413,19 +427,16 @@ impl Kernel {
         // SAFETY: attr is a BPF_PROG_TEST_RUN request whose pointers address live buffers of the sizes it gives.
         let ran =
             unsafe { libc::syscall(libc::SYS_bpf, TEST_RUN, &raw mut attr, size_of::<TestRun>()) };
-        assert_eq!(
-            ran,
-            0,
-            "BPF_PROG_TEST_RUN: {}",
-            std::io::Error::last_os_error()
-        );
+        if ran != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
         out.truncate(usize::try_from(attr.size_out).expect("a packet size"));
         let trace = self.array::<Trace>(names::TRACE).get(&0, 0).expect("trace");
-        Run {
+        Ok(Run {
             action: i32::try_from(attr.retval).expect("a TC action"),
             packet: out,
             trace,
-        }
+        })
     }
 }
 
@@ -2476,7 +2487,7 @@ fn every_dropped_packet_is_counted_under_its_reason_and_nothing_else_is() {
             hardware(GATEWAY),
             hardware(SENDER),
             ETHERNET_IPV4,
-            &[0x45; 4],
+            &[0x44; 20],
         )),
         reason::SHORT,
     );
@@ -2561,8 +2572,35 @@ fn ended(kernel: &mut Kernel, machine: Address) -> bool {
         .is_ok_and(|state| state & ENDED_LONG_AGO != 0)
 }
 
-/// As if the connection of `machine`'s flow had ended long before now.
+/// How long what a machine sends on a connection that ended still passes:
+/// the programs' own `TAIL`.
+const TAIL: Duration = Duration::from_secs(120);
+
+/// The time the programs read (`bpf_ktime_get_ns`): the host's monotonic
+/// clock, which starts at its boot.
+fn since_boot() -> Duration {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes one timespec, which lives across the call.
+    let read = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) };
+    assert_eq!(read, 0, "the monotonic clock");
+    Duration::new(
+        u64::try_from(now.tv_sec).expect("a time"),
+        u32::try_from(now.tv_nsec).expect("nanoseconds"),
+    )
+}
+
+/// As if the connection of `machine`'s flow had ended long before now: at
+/// the clock's start, which is past the tail only once the host has been
+/// up longer than [`TAIL`]. A machine booted just now, as a test's virtual
+/// machine is, waits for that.
 fn ended_long_ago(kernel: &mut Kernel, machine: Address) {
+    let past = TAIL + Duration::from_secs(1);
+    if let Some(wait) = past.checked_sub(since_boot()) {
+        std::thread::sleep(wait);
+    }
     kernel
         .hash::<FlowKey, u64>(names::BY_NODES)
         .insert(&flow_of(machine), &ENDED_LONG_AGO, 0)
@@ -3739,4 +3777,29 @@ fn from_the_fabric_a_packet_larger_than_a_machines_frames_reaches_its_net_whole(
     let run = kernel.sent_by_the_fabric(&large, VNI);
     redirected(&run, SCOPED_NEIGHBOUR_TAP);
     delivered_as_from_the_gateway(&run, &large, NEIGHBOUR);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_frame_too_short_for_an_ip_header_is_dropped_as_short() {
+    let mut kernel = Kernel::new();
+    let truncated = frame(
+        hardware(GATEWAY),
+        hardware(SENDER),
+        ETHERNET_IPV4,
+        &[0x45; 4],
+    );
+    let context = SkBuff {
+        ifindex: LOOPBACK,
+        ..SkBuff::default()
+    };
+    match kernel.tried(Program::AtTheMachine, &truncated, &context) {
+        Ok(run) => dropped(&run, reason::SHORT),
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
+            eprintln!(
+                "this kernel's test runner takes no IPv4 frame this short ({error}): not tried here"
+            );
+        }
+        Err(error) => panic!("BPF_PROG_TEST_RUN: {error}"),
+    }
 }
