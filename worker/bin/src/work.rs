@@ -1322,6 +1322,24 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// [`ANNOUNCING_AT_MOST`] for its answer: whether it answered for every
     /// one of them. A host with no endpoint announces nothing and waits for
     /// nothing.
+    /// Whether `id`, switched here, was announced as it was expected and the
+    /// speaker holds its nets still: then its start builds and tells nothing
+    /// again, and takes no network lock while it is held still.
+    fn held_already(&self, id: &MachineId) -> bool {
+        let Some(announced) = &self.announced else {
+            return false;
+        };
+        let nets: Option<Vec<(std::net::Ipv4Addr, virtax_network::Scope)>> =
+            lock(&self.expecting).get(id).map(|expected| {
+                expected
+                    .nets
+                    .iter()
+                    .map(|(_, address, scope)| (*address, *scope))
+                    .collect()
+            });
+        nets.is_some_and(|nets| crate::speaker::held_already(&nets, &announced.borrow()))
+    }
+
     async fn announce(&self, id: &MachineId) -> bool {
         let Some(mut announced) = self.announced.clone() else {
             return true;
@@ -7387,7 +7405,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             self.give_up_machine(id, Leaving::Stays).await?;
             return Err(refused);
         }
-        if !self.shared.announce(id).await {
+        if !self.shared.held_already(id) && !self.shared.announce(id).await {
             tracing::warn!(%id, at_most_s = self.shared.announcing_at_most.as_secs(), "the host's speaker did not announce the machine's nets on its connected networks in time: it runs, and they are announced as the speaker answers");
         }
         let restored = match (&prepared, carried) {

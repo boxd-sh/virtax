@@ -11,8 +11,8 @@ use virtax_fabric::service::proto;
 use virtax_fabric::service::proto::speaker_server::{Speaker, SpeakerServer};
 
 use super::{
-    Early, Evpn, HELD, Network, Said, Sessions, Step, Told, early_stays, holds, in_order, steps,
-    unanswered, wanted,
+    Early, Evpn, HELD, Network, Said, Sessions, Step, Told, early_stays, held_already, holds,
+    in_order, steps, unanswered, wanted,
 };
 
 fn network(vni: u32, nets: &[Ipv4Addr]) -> Network {
@@ -666,5 +666,27 @@ fn a_session_the_speaker_says_has_held_ten_seconds_is_said_up_at_once_even_as_th
         sessions.seen(&up, &broke, now + Duration::from_secs(8)),
         [(String::from("l1"), false)],
         "a session the speaker says has held less than counted broke in between"
+    );
+}
+
+#[test]
+fn a_machine_switched_here_is_held_already_when_the_speaker_holds_each_of_its_routed_nets() {
+    use virtax_network::{Scope, Vni};
+    let routed = Scope::Evpn(Vni::new(1).expect("a number"));
+    let other = Scope::Evpn(Vni::new(2).expect("a number"));
+    let own = (Ipv4Addr::new(10, 64, 0, 9), Scope::Cluster);
+    let answered = told(&[("n", network(1, &[A]))]);
+    assert!(
+        held_already(&[own], &answered),
+        "nothing of a routed network to hold"
+    );
+    assert!(held_already(&[own, (A, routed)], &answered));
+    assert!(
+        !held_already(&[(B, routed)], &answered),
+        "a net not held yet"
+    );
+    assert!(
+        !held_already(&[(A, other)], &answered),
+        "the address held in another scope"
     );
 }

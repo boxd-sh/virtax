@@ -207,6 +207,19 @@ pub fn early_stays(
     nets.iter().any(|early| tapped(&early.tap)) && !nets.iter().all(placed)
 }
 
+/// Whether the speaker holds, in what it has answered for, every net of
+/// `nets` (each an address and its scope) that is on a routed network: a
+/// machine with none is held already. Read from what the speaker answered,
+/// not from the routes, so that a machine switched here asks no more of it.
+pub fn held_already(nets: &[(Ipv4Addr, virtax_network::Scope)], announced: &Told) -> bool {
+    nets.iter().all(|(address, scope)| match scope {
+        virtax_network::Scope::Cluster => true,
+        virtax_network::Scope::Evpn(vni) => announced
+            .values()
+            .any(|network| network.evpn.vni == vni.get() && network.nets.contains(address)),
+    })
+}
+
 /// Whether the speaker has announced every one of `nets` it is to: those of
 /// a network connected and fit to be told.
 pub fn holds(announced: &Told, connected: &Told, nets: &[Early]) -> bool {
