@@ -215,7 +215,9 @@ impl Kept {
         }
     }
 
-    /// Everything kept of the file so far is on disk once this returns.
+    /// Everything kept of the file so far is on disk once this returns, or
+    /// a writer failed: a write that went wrong, or a writer that panicked,
+    /// leaves the file as it was, and this returns without it.
     pub fn settle(&self, steps: &dyn Steps) {
         let mut turn = self.turn();
         let newest = turn
@@ -851,6 +853,63 @@ mod tests {
                 Step::Sync(directory.path().to_owned()),
             ]
         );
+    }
+
+    /// A writer that panics after taking a write gives its turn back: the
+    /// window's end that waited for it returns, and the file holds the state
+    /// it held before.
+    #[test]
+    fn a_window_s_end_returns_after_a_writer_panics_and_the_file_holds_the_older_state() {
+        struct Panics {
+            recording: Arc<Recording>,
+            panics: std::sync::atomic::AtomicBool,
+        }
+        impl Steps for Panics {
+            fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+                if self.panics.load(std::sync::atomic::Ordering::Acquire) {
+                    panic!("the writer panics after taking its write");
+                }
+                self.recording.write(path, bytes)
+            }
+            fn sync(&self, path: &Path) -> std::io::Result<()> {
+                self.recording.sync(path)
+            }
+            fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+                self.recording.rename(from, to)
+            }
+            fn remove(&self, path: &Path) -> std::io::Result<()> {
+                self.recording.remove(path)
+            }
+            fn held_still(&self, edge: Edge) {
+                self.recording.held_still(edge);
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let file = kept(directory.path());
+        let panics = Arc::new(Panics {
+            recording: Arc::new(Recording::default()),
+            panics: std::sync::atomic::AtomicBool::new(false),
+        });
+        let steps: Arc<dyn Steps> = panics.clone();
+        keep(&file, &*steps, b"older", Keeping::Synced);
+        panics
+            .panics
+            .store(true, std::sync::atomic::Ordering::Release);
+        let window = Window::open(Arc::clone(&steps), &[&file]);
+        let writing = {
+            let (file, steps) = (Arc::clone(&file), Arc::clone(&steps));
+            std::thread::spawn(move || keep(&file, &*steps, b"newer", Keeping::InHeldStill))
+        };
+        assert!(writing.join().is_err(), "the writer panicked");
+        let (ended, end) = mpsc::channel();
+        std::thread::spawn(move || {
+            window.end();
+            ended.send(()).unwrap();
+        });
+        end.recv_timeout(Duration::from_secs(10))
+            .expect("the window's end returns after the writer panicked");
+        let path = directory.path().join("held.json");
+        assert_eq!(std::fs::read(&path).unwrap(), b"older");
     }
 
     /// A synced keep of an older state, asked while a later one is being
