@@ -252,6 +252,8 @@ fn what_a_caller_says_of_the_fabric_is_judged_for_its_form() {
             })),
         )
     };
+    let seventeen: Vec<String> = (1..=17).map(|n| format!("1:{n}")).collect();
+    let seventeen: Vec<&str> = seventeen.iter().map(String::as_str).collect();
     for (extern_, failure) in [
         (evpn(0, &["1:1"], &["1:1"]), "virtax.machine.NotAVni"),
         (
@@ -266,7 +268,8 @@ fn what_a_caller_says_of_the_fabric_is_judged_for_its_form() {
         ),
         (evpn(1, &["1:1"], &["a:1"]), "virtax.machine.NotATarget"),
         (evpn(1, &["1"], &["1:1"]), "virtax.machine.NotATarget"),
-        (evpn(1, &["1:1"; 17], &["1:1"]), "virtax.machine.OverLimit"),
+        (evpn(1, &seventeen, &["1:1"]), "virtax.machine.OverLimit"),
+        (evpn(1, &["1:1"], &seventeen), "virtax.machine.OverLimit"),
     ] {
         assert_eq!(
             refused(&try_with(&mut state, extern_.clone())).detail_type,
@@ -280,6 +283,34 @@ fn what_a_caller_says_of_the_fabric_is_judged_for_its_form() {
     for target in ["65536:65536", "4294967296:1", ":1", "1:", "+1:1", "1:1:1"] {
         assert!(!fabric::is_target(target), "{target}");
     }
+}
+
+#[test]
+fn targets_are_counted_by_value_as_the_fabric_counts_them_and_kept_as_written() {
+    let mut state = at(7);
+    let sixteen: Vec<String> = (1..=16).map(|n| format!("1:{n}")).collect();
+    let mut written: Vec<&str> = sixteen.iter().map(String::as_str).collect();
+    written.extend(["01:1", "1:01", "1:1"]);
+    let made = apply_to(
+        &mut state,
+        change(Change::CreateNetwork(proto::CreateNetwork {
+            id: String::from("n-x"),
+            range: Some(String::from("172.16.0.0/24")),
+            extern_: Some(evpn(1, &written, &written)),
+            own: Some(String::from(BLOCK)),
+            ..Default::default()
+        })),
+    );
+    let made: model::Network = done(&made);
+    let Some(model::extern_seen::Kind::Evpn(kept)) = made.extern_.and_then(|extern_| extern_.kind)
+    else {
+        panic!("connected");
+    };
+    assert_eq!(
+        kept.import, written,
+        "sixteen targets, three of them written twice, are taken and kept as written"
+    );
+    assert_eq!(kept.export, written);
 }
 
 #[test]

@@ -68,7 +68,7 @@ pub fn targets(given: &[String], missing: model::no_targets::Missing) -> Result<
         }
         .into());
     }
-    if given.len() > TARGETS {
+    if distinct(given) > TARGETS {
         return Err(model::OverLimit {
             what: model::over_limit::What::Targets as i32,
         }
@@ -84,6 +84,21 @@ pub fn targets(given: &[String], missing: model::no_targets::Missing) -> Result<
 }
 
 const TARGETS: usize = virtax_fabric_names::MOST_TARGETS;
+
+/// How many targets `given` names, by value: two spellings of one target are
+/// one, as the fabric counts them; what is no target counts once for each
+/// way it is written.
+fn distinct(given: &[String]) -> usize {
+    given
+        .iter()
+        .map(|text| {
+            text.parse::<virtax_fabric_names::RouteTarget>()
+                .map(virtax_fabric_names::RouteTarget::value)
+                .map_err(|_| text.as_str())
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
 
 /// What a caller says of a routed network, judged for its form alone.
 pub fn evpn_form(evpn: &model::Evpn) -> Result<(), Refusal> {

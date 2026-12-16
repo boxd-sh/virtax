@@ -218,7 +218,7 @@ pub(crate) async fn updated(
 /// A network may name no routed network and no route target the cluster's
 /// configuration reserves: refused at the door, before anything is
 /// proposed, with the number when it is reserved and every reserved target
-/// named, importing or exporting, each once in the order named.
+/// named, importing or exporting, each once by value, as the caller first wrote it, in the order named.
 fn not_reserved<'a>(
     reserved: &Reserved,
     vni: Option<u32>,
@@ -226,11 +226,16 @@ fn not_reserved<'a>(
 ) -> Result<(), Status> {
     let vni = vni.filter(|vni| reserved.vnis().any(|kept| kept.get() == *vni));
     let mut named: Vec<String> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     for target in targets {
-        let held = target
+        let Ok(value) = target
             .parse::<virtax_cluster::configuration::RouteTarget>()
-            .is_ok_and(|target| reserved.targets().any(|kept| kept == target));
-        if held && !named.contains(target) {
+            .map(virtax_cluster::configuration::RouteTarget::value)
+        else {
+            continue;
+        };
+        let held = reserved.targets().any(|kept| kept.value() == value);
+        if held && seen.insert(value) {
             named.push(target.clone());
         }
     }

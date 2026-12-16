@@ -209,6 +209,20 @@ async fn a_routed_network_or_a_target_the_configuration_reserves_is_refused_at_t
             .is_empty(),
         "nothing proposed"
     );
+    let refused = connected(
+        &door,
+        &controls,
+        "10.64.0.0/10",
+        &reserved,
+        create(10043, &["065000:18", "65000:1", "65000:018", "65000:18"]),
+    )
+    .await
+    .expect_err("refused");
+    assert_eq!(
+        reserved_in(&refused).targets,
+        ["065000:18", "65000:2"],
+        "one target written three ways is named once, as it was first written"
+    );
     let open: Reserved = toml::from_str("targets = [\"65000:18\"]").expect("a reserved list");
     let made = connected(
         &door,
