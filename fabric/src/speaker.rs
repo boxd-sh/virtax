@@ -67,6 +67,8 @@ pub struct LinkState {
     pub link: Link,
     pub up: bool,
     pub passed_over: usize,
+    /// How long its session has been up without a break, while it is.
+    pub held: Option<std::time::Duration>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -330,6 +332,8 @@ pub struct Core<T, L, F> {
     links: Vec<Link>,
     carried: BTreeMap<Link, mpsc::UnboundedSender<Carried>>,
     up: BTreeMap<Link, Ipv6Addr>,
+    /// Since when each link's session has been up without a break.
+    up_since: BTreeMap<Link, Instant>,
     indexes: BTreeMap<Link, u32>,
     record: Record,
     rib: Rib,
@@ -369,6 +373,7 @@ impl<T: Table, L: Learned, F: FarEndpoints> Core<T, L, F> {
             links: config.links().to_vec(),
             carried,
             up: BTreeMap::new(),
+            up_since: BTreeMap::new(),
             indexes,
             rib,
             reconciler,
@@ -486,6 +491,7 @@ impl<T: Table, L: Learned, F: FarEndpoints> Core<T, L, F> {
             LinkEvent::Up { agreed, own, index } => {
                 tracing::info!(%link, peer = %agreed.peer_as, "a session is up");
                 self.up.insert(link.clone(), own);
+                self.up_since.insert(link.clone(), Instant::now());
                 self.indexes.insert(link.clone(), index);
                 self.rib.session(link, index, LinkSession::Up);
                 self.everything(link, own);
@@ -503,6 +509,7 @@ impl<T: Table, L: Learned, F: FarEndpoints> Core<T, L, F> {
             LinkEvent::Down(ended) => {
                 tracing::info!(%link, ?ended, "a session ended; it is begun again");
                 self.up.remove(link);
+                self.up_since.remove(link);
                 self.read_at = None;
                 if let Some(index) = self.index(link) {
                     self.rib.session(link, index, LinkSession::Down);
@@ -613,6 +620,7 @@ impl<T: Table, L: Learned, F: FarEndpoints> Core<T, L, F> {
                 link: link.clone(),
                 up: self.up.contains_key(link),
                 passed_over: self.rib.passed_over(link),
+                held: self.up_since.get(link).map(Instant::elapsed),
             })
             .collect();
         let connected = self

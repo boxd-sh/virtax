@@ -104,6 +104,13 @@ message SpeakerSeen {
   EndpointSeen endpoint = 1;
   repeated ConnectedSeen connected = 2;
   repeated PassedOver passed_over = 3;
+  // For each link whose session is up, how long it has been up without a break.
+  repeated Held held = 4;
+}
+
+message Held {
+  string link = 1;
+  uint64 seconds = 2;
 }
 
 // The speaker was not told of this network.

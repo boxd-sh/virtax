@@ -76,7 +76,7 @@ enum Started {
     Type(TypeFlags),
     /// Read a configuration as a start does, and say "ok" or why it cannot be used, with none of its values
     CheckConfig(CheckConfigFlags),
-    /// Ask this host's speaker what it has seen, as one line of JSON: {"as":...,"endpoint":"...","links":[{"link":"...","up":true}],"connected":[{"network":"...","learned":N,"announced":N}]}; it exits 0 when the speaker answers, 1 when it does not
+    /// Ask this host's speaker what it has seen, as one line of JSON: {"as":...,"endpoint":"...","links":[{"link":"...","up":true}],"held":[{"link":"...","seconds":N}],"connected":[{"network":"...","learned":N,"announced":N}]}; it exits 0 when the speaker answers, 1 when it does not
     SpeakerSeen(SpeakerSeenFlags),
     /// Ask the storage server what it serves and follows now, as one line of JSON: {"warm":[...],"followed":[...],"attached":[...]}; it exits 0 when it serves and follows nothing, 3 when it does, 1 when the storage server does not answer
     Serving(ServingFlags),
@@ -423,6 +423,11 @@ async fn speaker_seen(flags: &SpeakerSeenFlags) -> ExitCode {
                 .iter()
                 .map(|link| serde_json::json!({"link": link.link, "up": link.up}))
                 .collect();
+            let held: Vec<_> = seen
+                .held
+                .iter()
+                .map(|held| serde_json::json!({"link": held.link, "seconds": held.seconds}))
+                .collect();
             let connected: Vec<_> = seen
                 .connected
                 .iter()
@@ -440,6 +445,7 @@ async fn speaker_seen(flags: &SpeakerSeenFlags) -> ExitCode {
                     "as": endpoint.r#as,
                     "endpoint": endpoint.endpoint,
                     "links": links,
+                    "held": held,
                     "connected": connected,
                 })
             );

@@ -396,20 +396,14 @@ async fn seen_says_each_link_and_what_each_network_learned_and_announces() {
         ])),
     );
     let seen = bench.core.seen();
+    let links: Vec<(Link, bool, usize)> = seen
+        .links
+        .iter()
+        .map(|state| (state.link.clone(), state.up, state.passed_over))
+        .collect();
     assert_eq!(
-        seen.links,
-        [
-            LinkState {
-                link: Link::new("up1"),
-                up: true,
-                passed_over: 0
-            },
-            LinkState {
-                link: Link::new("up2"),
-                up: false,
-                passed_over: 0
-            }
-        ]
+        links,
+        [(Link::new("up1"), true, 0), (Link::new("up2"), false, 0)]
     );
     assert_eq!(seen.connected, [(NetworkId::new("net-a"), 1, 3)]);
 }
@@ -1025,4 +1019,52 @@ async fn an_address_outside_its_networks_range_is_refused_and_not_announced() {
         Ok(Err(Refused::OutsideRange { .. }))
     ));
     assert!(drain(&mut bench.up1).is_empty(), "nothing is told a switch");
+}
+
+#[tokio::test(start_paused = true)]
+async fn seen_says_how_long_each_session_has_held_without_a_break() {
+    let mut bench = bench();
+    let held = |bench: &Bench| -> Vec<(String, Option<u64>)> {
+        bench
+            .core
+            .seen()
+            .links
+            .into_iter()
+            .map(|state| {
+                (
+                    state.link.to_string(),
+                    state.held.map(|held| held.as_secs()),
+                )
+            })
+            .collect()
+    };
+    let up = |bench: &mut Bench, link: &str, index: u32| {
+        bench.core.link(
+            &Link::new(link),
+            LinkEvent::Up {
+                agreed: agreed(false),
+                own: "fe80::1".parse().expect("an address"),
+                index,
+            },
+        );
+    };
+    up(&mut bench, "up1", 4);
+    tokio::time::advance(Duration::from_secs(12)).await;
+    assert_eq!(
+        held(&bench),
+        [("up1".to_owned(), Some(12)), ("up2".to_owned(), None)],
+        "held while up; nothing for a link whose session is not"
+    );
+    bench.core.link(
+        &Link::new("up1"),
+        LinkEvent::Down(crate::session::Ended::Closed),
+    );
+    assert_eq!(held(&bench)[0], ("up1".to_owned(), None), "a break ends it");
+    up(&mut bench, "up1", 4);
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert_eq!(
+        held(&bench)[0],
+        ("up1".to_owned(), Some(3)),
+        "and it counts anew"
+    );
 }

@@ -236,7 +236,18 @@ impl Speaker for Service {
                 blocks: u32::try_from(state.passed_over).unwrap_or(u32::MAX),
             })
             .collect();
+        let held = seen
+            .links
+            .iter()
+            .filter_map(|state| {
+                Some(proto::Held {
+                    link: state.link.to_string(),
+                    seconds: state.held?.as_secs(),
+                })
+            })
+            .collect();
         Ok(Response::new(proto::SpeakerSeen {
+            held,
             passed_over,
             endpoint: Some(proto::EndpointSeen {
                 r#as: self.as_number.get(),

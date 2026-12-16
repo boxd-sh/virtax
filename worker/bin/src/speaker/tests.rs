@@ -285,6 +285,7 @@ impl Speaker for StandIn {
                 }],
             }),
             connected: Vec::new(),
+            held: Vec::new(),
             passed_over: vec![proto::PassedOver {
                 link: String::from("l1"),
                 blocks: 1,
