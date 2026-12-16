@@ -150,6 +150,9 @@ export type Mismatch = Conflict<"the devices do not line up with the point the m
 export type AddressTaken = Conflict<"another net in the cluster has the address", { address: MachineAddress }>;
 export type NotOfTheNetwork = Invalid<"the address is not one of the network's range", { address: MachineAddress; range: AddressBlock }>;
 export type NoInit = Conflict<"nothing of virtax runs inside an efi machine", { machine: MachineId }>;
+export type RuleNotRead = Invalid<"a part of a rule cannot be read", { rule: number; what: "action" | "to" | "protocol" | "ports" }>;
+export type NeverReady = Conflict<"the disk could not be made, and never becomes ready", { disk: DiskId; why: string }>;
+export type NoAddressFree = Exhausted<"no address of the machines' block is free", { block: AddressBlock }>;
 export type NoRoom = Exhausted<"no worker has room for the machine">;
 
 export type SecretStore = {

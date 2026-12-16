@@ -67,6 +67,8 @@ describe("a list asks again when the cluster says something about its kind", () 
   test("a list does not hear what is about another kind", () => {
     expect(matches({ ...base, what: "changed", of: "zone", id: "zon_1" }, about.port)).toBe(false);
     expect(matches({ ...base, what: "disk-ready", disk: "dsk_1" }, about.machine)).toBe(false);
+    expect(matches({ ...base, what: "network-created", network: "net_1" }, about.oneNetwork)).toBe(false);
+    expect(matches({ ...base, what: "network-removed", network: "net_1" }, about.oneNetwork)).toBe(true);
   });
 });
 
