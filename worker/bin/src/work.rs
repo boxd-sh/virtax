@@ -661,14 +661,20 @@ fn decide(ahead: &tokio::sync::watch::Sender<Ahead>) -> Prepared {
 
 /// How long taking a moved machine's last waited, in microseconds: for the
 /// map of what is received, for the first word of the vmm built ahead, for
-/// the machine's receive lock and for the map again. What the step line's
-/// last_and_prepare_us has beyond them was spent being run at all.
+/// the machine's receive lock and for the map again; then how long adopting
+/// its regions spent making its taps and keeping what the worker holds.
+/// What the step line's last_and_prepare_us has beyond them was spent being
+/// run at all.
 #[derive(Debug, Clone, Copy, Default)]
 struct LastWaits {
     map_us: u128,
     first_word_us: u128,
     receive_lock_us: u128,
     map_again_us: u128,
+    /// After them, how long taking the regions as its own made its taps and
+    /// kept what the worker holds.
+    tap_us: u128,
+    keep_us: u128,
 }
 
 /// What building the vmm kept for a coming machine ahead came to.
@@ -7099,7 +7105,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         waits = waited;
                         mapped = Some(mapping);
                         taken.state = last;
-                        adopted = Some(self.adopt(id, wanted, regions, keeping)?);
+                        adopted = Some(self.adopt(id, wanted, regions, keeping, &mut waits)?);
                         prepared = Some(ready);
                     }
                     None if taken.on != self.shared.node() => {
@@ -7119,7 +7125,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             waits = waited;
             mapped = Some(mapping);
             tracing::info!(%id, "the machine was switched here with no point: it is carried on from what came straight");
-            adopted = Some(self.adopt(id, wanted, regions, keeping)?);
+            adopted = Some(self.adopt(id, wanted, regions, keeping, &mut waits)?);
             prepared = Some(ready);
             switched = Some(last);
         }
@@ -7227,6 +7233,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         first_word_us = waits.first_word_us,
                         receive_lock_us = waits.receive_lock_us,
                         map_again_us = waits.map_again_us,
+                        tap_us = waits.tap_us,
+                        keep_us = waits.keep_us,
                         warm_us,
                         restore_or_take_us = vmm_us,
                         restored = restored_here,
@@ -7310,6 +7318,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         wanted: &Machine,
         regions: Vec<HeldRegion>,
         keeping: durable::Keeping,
+        waits: &mut LastWaits,
     ) -> anyhow::Result<HeldMachine> {
         {
             let mut held = lock(&self.held);
@@ -7321,11 +7330,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .collect();
             entry.regions.extend(regions);
         }
+        let began = Instant::now();
         for net in &wanted.shape.nets {
             self.tap(id, net)?;
         }
+        waits.tap_us = began.elapsed().as_micros();
         let held = lock(&self.held).0.get(id).cloned().unwrap_or_default();
+        let began = Instant::now();
         self.keep_held(keeping);
+        waits.keep_us = began.elapsed().as_micros();
         Ok(held)
     }
 
