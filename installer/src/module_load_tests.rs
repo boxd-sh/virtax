@@ -61,6 +61,8 @@ struct Host {
     holds_after_stop: bool,
     /// rmmod cannot unload the module.
     rmmod_fails: bool,
+    /// What apt says, asked first (-s), installing the package would do.
+    plan: Option<&'static str>,
 }
 
 const BARE: Host = Host {
@@ -76,6 +78,7 @@ const BARE: Host = Host {
     purge_fails: false,
     holds_after_stop: false,
     rmmod_fails: false,
+    plan: None,
 };
 
 /// What a run came to.
@@ -156,6 +159,9 @@ fn package_then(host: Host, then: &str) -> Ran {
         write("dpkg-version", version);
         write("dpkg-status", state);
     }
+    if let Some(plan) = host.plan {
+        write("plan", plan);
+    }
     let calls = path("calls").display().to_string();
     let d = dir.path().display().to_string();
     let dkms = dkms_file.display().to_string();
@@ -232,6 +238,7 @@ fn package_then(host: Host, then: &str) -> Ran {
             format!(
                 "echo \"apt-get $*\" >> {calls}\n\
                  case \"$*\" in\n\
+                 *\" -s \"*) cat {d}/plan 2>/dev/null || true ;;\n\
                  *purge*) {removal} {} ;;\n\
                  *install*.deb*) {} printf 'rebuilt' > {dkms}; printf '{SOURCE}' > {dkms}.source; echo 0.2.0 > {d}/dpkg-version; echo 'install ok installed' > {d}/dpkg-status; : > {d}/package ;;\n\
                  esac\n",
@@ -309,6 +316,7 @@ fn package_then(host: Host, then: &str) -> Ran {
         "loaded_module_is",
         "keep_loaded_module",
         "drop_prebuilt_module",
+        "package_plan_others",
         "install_package_module",
     ]
     .map(|name| here(install_node_function(name)))
@@ -526,7 +534,7 @@ fn dkms_s_module_of_another_source_is_swapped_with_the_spare_vmms_ended_first_an
     let after_build: Vec<&str> = ran
         .changed()
         .into_iter()
-        .skip_while(|call| !call.ends_with(".deb"))
+        .skip_while(|call| !(call.ends_with(".deb") && call.contains(" install -y ")))
         .skip(1)
         .collect();
     assert_eq!(
@@ -621,4 +629,62 @@ fn a_loaded_module_whose_file_cannot_be_told_is_not_swapped_and_nothing_is_chang
         ran.said
     );
     assert!(ran.dkms_left);
+}
+
+#[test]
+fn a_host_with_a_higher_dated_package_takes_the_releases_package() {
+    let ran = package(Host {
+        dkms: Some(("dated", OTHER)),
+        loaded: Some("dated"),
+        package: Some(("0.0.0~20261216.gdb57f30c056f", "install ok installed")),
+        plan: Some(
+            "The following packages will be DOWNGRADED:\n  virtax-host-dkms\n0 upgraded, 0 newly installed, 1 downgraded, 0 to remove and 0 not upgraded.\n",
+        ),
+        ..BARE
+    });
+    assert!(ran.ok, "{}", ran.said);
+    assert!(
+        ran.calls
+            .iter()
+            .any(|call| call.contains(" -s ") && call.contains("--allow-downgrades")),
+        "{:?}",
+        ran.calls
+    );
+    assert!(
+        ran.calls
+            .iter()
+            .any(|call| call.contains("install -y") && call.contains("--allow-downgrades")),
+        "{:?}",
+        ran.calls
+    );
+    assert_eq!(ran.loaded.as_deref(), Some("rebuilt"));
+}
+
+#[test]
+fn a_package_install_that_would_downgrade_or_remove_another_package_changes_nothing() {
+    for plan in [
+        "The following packages will be DOWNGRADED:\n  dkms virtax-host-dkms\n",
+        "The following packages will be REMOVED:\n  gcc-13\nThe following packages will be DOWNGRADED:\n  virtax-host-dkms\n",
+    ] {
+        let ran = package(Host {
+            dkms: Some(("dated", OTHER)),
+            loaded: Some("dated"),
+            package: Some(("0.0.0~20261216.gdb57f30c056f", "install ok installed")),
+            plan: Some(plan),
+            ..BARE
+        });
+        assert!(!ran.ok, "{plan}");
+        assert!(
+            ran.said
+                .contains("would downgrade or remove other packages too"),
+            "{}",
+            ran.said
+        );
+        assert!(
+            !ran.calls.iter().any(|call| call.contains("install -y")),
+            "{:?}",
+            ran.calls
+        );
+        assert_eq!(ran.loaded.as_deref(), Some("dated"));
+    }
 }

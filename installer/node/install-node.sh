@@ -810,6 +810,25 @@ drop_prebuilt_module() {
 # and it is loaded once it says the release's source. A loaded module of the same source stays loaded; another (one a
 # release before 0.1.11 installed built ahead of time among them) is swapped before any of the worker's programs is
 # installed, and put back (the very file that was loaded) when the swap does not finish.
+# Refuses, before anything changes, a transaction installing the module's package DEB that would downgrade or remove
+# any package but virtax-host-dkms: apt's own plan of it (-s, in the C locale), its DOWNGRADED and REMOVED lists.
+package_plan_others() {
+    local plan others
+    if ! plan=$(LC_ALL=C apt-get install -s --no-install-recommends --allow-downgrades "$1" 2>&1); then
+        printf '%s\n' "$plan" >&2
+        echo "apt cannot say what installing the host module's package would do; nothing on the worker is changed" >&2
+        exit 1
+    fi
+    others=$(printf '%s\n' "$plan" | awk '
+        /^(The following packages will be (DOWNGRADED|REMOVED)|Downgrading|REMOVING):/ { listing = 1; next }
+        listing && /^  / { for (i = 1; i <= NF; i++) if ($i != "virtax-host-dkms") print $i; next }
+        { listing = 0 }' | sort -u | paste -sd ' ' -)
+    if [ -n "$others" ]; then
+        echo "installing the host module's package would downgrade or remove other packages too ($others); only virtax-host-dkms is ever downgraded, so nothing on the worker is changed" >&2
+        exit 1
+    fi
+}
+
 install_package_module() {
     local package=$1 source=$2 running deb needed=() compiler built said parameters old="" kept=no
     running=$(uname -r)
@@ -843,9 +862,14 @@ install_package_module() {
     # that failed leaves it half-configured): then DKMS builds the module again.
     if [ "$(dpkg-query -W -f '${Version}' virtax-host-dkms 2>/dev/null)" != "$(dpkg-deb -f "$deb" Version)" ]; then
         say "installing $package: DKMS builds the host module for kernel $running"
+        # Exactly the release's package, whatever version is there: a host given a preview or a dated build holds one
+        # that sorts above every release, so a release's may be a downgrade, which apt makes only when allowed to. It
+        # allows it for its whole transaction, so apt is asked first (-s) what that transaction would do, and it is
+        # refused before anything changes when it would downgrade or remove any package but this one.
+        package_plan_others "$deb"
         # Only what the package depends on: dkms, and through it gcc and make; not the compilers of other languages
         # and the build tools dkms and dpkg-dev only recommend.
-        if ! apt-get install -y -qq --no-install-recommends "$deb" >"$scratch/package.log" 2>&1; then
+        if ! apt-get install -y -qq --no-install-recommends --allow-downgrades "$deb" >"$scratch/package.log" 2>&1; then
             cat "$scratch/package.log" >&2
             echo "the host module could not be built for kernel $running from $package; the package is left as apt left it, and the module loaded is not changed" >&2
             exit 1

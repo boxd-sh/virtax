@@ -98,7 +98,7 @@ fn only_a_cluster_file_with_a_range_that_says_answers_sets_them() {
 /// The release build writes the key into every manifest it makes.
 #[test]
 fn the_release_build_says_its_nodes_know_answers() {
-    let build = include_str!("../../release/build");
+    let build = include_str!("../../release/manifest");
     assert!(build.contains(
         r#""knows": ["ranges.answers", "ranges.largest_segment", "common.raise_after", "common.usage_reports"]"#
     ));
