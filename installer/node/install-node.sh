@@ -813,7 +813,7 @@ drop_prebuilt_module() {
 # Refuses, before anything changes, a transaction installing the module's package DEB that would downgrade or remove
 # any package but virtax-host-dkms: apt's own plan of it (-s, in the C locale), its DOWNGRADED and REMOVED lists.
 package_plan_others() {
-    local plan others
+    local plan others held
     if ! plan=$(LC_ALL=C apt-get install -s --no-install-recommends --allow-downgrades "$1" 2>&1); then
         printf '%s\n' "$plan" >&2
         echo "apt cannot say what installing the host module's package would do; nothing on the worker is changed" >&2
@@ -825,6 +825,16 @@ package_plan_others() {
         { listing = 0 }' | sort -u | paste -sd ' ' -)
     if [ -n "$others" ]; then
         echo "installing the host module's package would downgrade or remove other packages too ($others); only virtax-host-dkms is ever downgraded, so nothing on the worker is changed" >&2
+        exit 1
+    fi
+    # A held package apt would change (the module's own, held with apt-mark hold, most of all) makes the install fail
+    # without a word of why: said here, before anything changes, with how to release it.
+    held=$(printf '%s\n' "$plan" | awk '
+        /^(The following held packages will be changed|Changing held packages):/ { listing = 1; next }
+        listing && /^  / { for (i = 1; i <= NF; i++) print $i; next }
+        { listing = 0 }' | sort -u | paste -sd ' ' -)
+    if [ -n "$held" ]; then
+        echo "installing the host module's package would change packages held on this host ($held); apt changes no held package, so nothing on the worker is changed: release them with 'apt-mark unhold $held' and run the installer again" >&2
         exit 1
     fi
 }

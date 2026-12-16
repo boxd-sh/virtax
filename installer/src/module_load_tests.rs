@@ -661,10 +661,57 @@ fn a_host_with_a_higher_dated_package_takes_the_releases_package() {
 }
 
 #[test]
+fn a_host_with_a_higher_dated_package_takes_the_releases_package_by_apt_3s_plan_too() {
+    let ran = package(Host {
+        dkms: Some(("dated", OTHER)),
+        loaded: Some("dated"),
+        package: Some(("0.0.0~20261216.gdb57f30c056f", "install ok installed")),
+        plan: Some(
+            "Installing:\n  dkms\nDowngrading:\n  virtax-host-dkms\n\nSummary:\n  Upgrading: 0, Installing: 1, Removing: 0, Not Upgrading: 0\n  Downgrading: 1\n",
+        ),
+        ..BARE
+    });
+    assert!(ran.ok, "{}", ran.said);
+    assert_eq!(ran.loaded.as_deref(), Some("rebuilt"));
+}
+
+#[test]
+fn a_held_package_is_said_held_with_how_to_release_it_and_nothing_changes() {
+    for plan in [
+        "The following held packages will be changed:\n  virtax-host-dkms\nThe following packages will be DOWNGRADED:\n  virtax-host-dkms\n",
+        "Changing held packages:\n  virtax-host-dkms\nDowngrading:\n  virtax-host-dkms\n",
+    ] {
+        let ran = package(Host {
+            dkms: Some(("dated", OTHER)),
+            loaded: Some("dated"),
+            package: Some(("0.0.0~20261216.gdb57f30c056f", "install ok installed")),
+            plan: Some(plan),
+            ..BARE
+        });
+        assert!(!ran.ok, "{plan}");
+        assert!(
+            ran.said.contains("held on this host (virtax-host-dkms)")
+                && ran.said.contains("apt-mark unhold virtax-host-dkms"),
+            "{}",
+            ran.said
+        );
+        assert!(
+            !ran.calls.iter().any(|call| call.contains("install -y")),
+            "{:?}",
+            ran.calls
+        );
+        assert_eq!(ran.loaded.as_deref(), Some("dated"));
+    }
+}
+
+#[test]
 fn a_package_install_that_would_downgrade_or_remove_another_package_changes_nothing() {
     for plan in [
         "The following packages will be DOWNGRADED:\n  dkms virtax-host-dkms\n",
         "The following packages will be REMOVED:\n  gcc-13\nThe following packages will be DOWNGRADED:\n  virtax-host-dkms\n",
+        // apt 3's (Debian 13, Ubuntu 25.04 and later).
+        "Downgrading:\n  dkms virtax-host-dkms\n",
+        "REMOVING:\n  gcc-13\nDowngrading:\n  virtax-host-dkms\n",
     ] {
         let ran = package(Host {
             dkms: Some(("dated", OTHER)),
