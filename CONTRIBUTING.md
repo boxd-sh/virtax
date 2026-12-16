@@ -8,6 +8,8 @@ Everyone who takes part agrees to follow our [Code of Conduct](CODE_OF_CONDUCT.m
 
 Virtax takes issues and does not accept pull requests from outside Boxd. We read every issue: bug reports, questions and ideas for what Virtax should do next are all welcome. When an issue leads to a change, the Virtax team writes it. We close pull requests from outside without review and point to this page.
 
+For questions and talk, join #virtax on the [boxd Discord](https://discord.gg/ka46ermEUB). Bugs and requests for changes still go in an issue, so nothing gets lost.
+
 ## Reporting a bug
 
 Open an issue with what you ran, what you expected and what happened instead. Say which release of Virtax you run, and include the output of the command that failed.

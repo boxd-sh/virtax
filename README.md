@@ -16,7 +16,8 @@
   <a href="#an-example">Example</a> ·
   <a href="https://docs.virtax.dev">Docs</a> ·
   <a href="#more-examples">SDK examples</a> ·
-  <a href="#license">License</a>
+  <a href="#license">License</a> ·
+  <a href="https://discord.gg/ka46ermEUB">Discord</a>
 </p>
 
 <br>
@@ -262,6 +263,10 @@ The documentation at [docs.virtax.dev](https://docs.virtax.dev) explains each pa
 
 - Windows support for the `vx` CLI
 - A Python SDK
+
+## Community
+
+Questions, ideas, or something you built on Virtax: join us in #virtax on the [boxd Discord](https://discord.gg/ka46ermEUB). Bugs and feature requests go to [GitHub issues](https://github.com/boxd-sh/virtax/issues).
 
 ## License
 
