@@ -26,6 +26,14 @@ impl Reserved {
     pub fn targets(&self) -> impl Iterator<Item = RouteTarget> + '_ {
         self.targets.iter().map(|target| target.0)
     }
+
+    /// Whether `other` keeps the cluster's networks out of the same routed
+    /// networks and targets, by value, whatever their order or repeats.
+    pub fn same_as(&self, other: &Self) -> bool {
+        use std::collections::BTreeSet;
+        self.vnis().collect::<BTreeSet<_>>() == other.vnis().collect::<BTreeSet<_>>()
+            && self.targets().collect::<BTreeSet<_>>() == other.targets().collect::<BTreeSet<_>>()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -73,6 +81,18 @@ mod tests {
             vec!["65000:18", "4200000000:7"]
         );
         assert_eq!(read("").expect("an empty list reads"), Reserved::default());
+    }
+
+    #[test]
+    fn two_lists_are_the_same_by_value_whatever_their_order_or_repeats() {
+        let one = read("vnis = [18, 19]\ntargets = [\"65000:18\", \"65000:19\"]").expect("reads");
+        let other =
+            read("vnis = [19, 18, 18]\ntargets = [\"65000:19\", \"65000:018\"]").expect("reads");
+        assert!(one.same_as(&other));
+        let fewer = read("vnis = [18]\ntargets = [\"65000:18\", \"65000:19\"]").expect("reads");
+        assert!(!one.same_as(&fewer));
+        let another = read("vnis = [18, 19]\ntargets = [\"65000:18\"]").expect("reads");
+        assert!(!one.same_as(&another));
     }
 
     #[test]

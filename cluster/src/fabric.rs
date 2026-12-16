@@ -38,9 +38,13 @@ pub fn alive_worker(state: &crate::state::State, worker: &str) -> bool {
     state
         .table::<crate::state::Members>()
         .get(&String::from(worker))
-        .is_some_and(|member| {
-            crate::state::is_worker(member) && member.health() == crate::proto::Health::Alive
-        })
+        .is_some_and(is_alive_worker)
+}
+
+/// Whether `member` is an alive worker: only its figures and its sessions
+/// count.
+pub fn is_alive_worker(member: &crate::proto::Member) -> bool {
+    crate::state::is_worker(member) && member.health() == crate::proto::Health::Alive
 }
 
 #[derive(Debug, Default)]

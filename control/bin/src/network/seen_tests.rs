@@ -111,3 +111,26 @@ fn a_network_of_the_cluster_s_own_is_read_as_the_state_has_it() {
         virtax_cluster::state::answered(&own)
     );
 }
+
+#[test]
+fn the_sessions_are_counted_on_alive_workers_alone() {
+    let mut state = State::default();
+    let Ok(_) = state.put::<Networks>(connected());
+    let dead = cluster::Member {
+        health: cluster::Health::Dead as i32,
+        ..worker("w-dead", &[true, true])
+    };
+    for member in [worker("w-1", &[true, false]), dead] {
+        let Ok(_) = state.put::<Members>(member);
+    }
+    let read = seen(&state, &connected(), &Figures::default());
+    let Some(model::extern_seen::Kind::Evpn(evpn)) = read.extern_.and_then(|extern_| extern_.kind)
+    else {
+        panic!("read as connected");
+    };
+    assert_eq!(
+        evpn.sessions,
+        Some(model::Sessions { up: 1, of: 2 }),
+        "a dead worker's links are not counted"
+    );
+}

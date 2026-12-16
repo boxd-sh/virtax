@@ -85,21 +85,15 @@ impl Service for Api {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Network>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        let figures = self.cluster.fabric_seen().await;
-        let state = self.state();
-        state
-            .table::<virtax_cluster::state::Networks>()
-            .get(&request.network)
-            .map(|row| seen(&state, row, &figures))
+        got(&self.state(), &request.network, self.cluster.fabric_seen())
+            .await
             .map(Response::new)
-            .ok_or_else(|| no_such_network(&request.network))
     }
 
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
         let request = request.into_inner();
-        let figures = self.cluster.fabric_seen().await;
         Ok(Response::new(ListAnswer {
-            networks: listed(&self.state(), &request, &figures),
+            networks: listed(&self.state(), &request, self.cluster.fabric_seen()).await,
         }))
     }
 
@@ -259,7 +253,7 @@ type Figures = std::collections::BTreeMap<String, virtax_cluster::fabric::Figure
 /// A network as a caller reads it: as the state keeps it, and a connected
 /// one with what the cluster's hosts last said of it: the routes from the
 /// leader's figures, none until a worker has spoken of it, and the sessions
-/// counted from the workers' endpoints in the state.
+/// counted from the alive workers' endpoints in the state.
 pub fn seen(
     state: &virtax_cluster::state::State,
     row: &virtax_cluster::proto::KeptNetwork,
@@ -282,6 +276,7 @@ pub fn seen(
     let links = state
         .table::<virtax_cluster::state::Members>()
         .in_order()
+        .filter(|member| virtax_cluster::fabric::is_alive_worker(member))
         .filter_map(|member| member.endpoint.as_ref())
         .flat_map(|endpoint| endpoint.links.iter());
     let (up, of) = links.fold((0u32, 0u32), |(up, of), link| {
@@ -301,16 +296,53 @@ mod seen_tests;
 #[cfg(test)]
 mod door_tests;
 
-/// The networks a list answers, in the order they were made.
-fn listed(
+/// The figures `ask` gives when one of `rows` is connected to a fabric; when
+/// none is, `ask` is never awaited and the leader never asked.
+async fn figures_for<'a>(
+    rows: impl IntoIterator<Item = &'a virtax_cluster::proto::KeptNetwork>,
+    ask: impl Future<Output = Figures>,
+) -> Figures {
+    if rows.into_iter().any(|row| row.extern_.is_some()) {
+        ask.await
+    } else {
+        Figures::default()
+    }
+}
+
+/// The network `network` as a get answers it, with the figures `ask` gives
+/// only when it is connected to a fabric.
+async fn got(
+    state: &virtax_cluster::state::State,
+    network: &str,
+    ask: impl Future<Output = Figures>,
+) -> Result<Network, Status> {
+    let row = state
+        .table::<virtax_cluster::state::Networks>()
+        .get(&String::from(network))
+        .ok_or_else(|| no_such_network(network))?;
+    let figures = figures_for([row], ask).await;
+    Ok(seen(state, row, &figures))
+}
+
+/// The networks a list answers, in the order they were made, with the
+/// figures `ask` gives only when one of them is connected to a fabric.
+async fn listed(
     state: &virtax_cluster::state::State,
     request: &ListRequest,
-    figures: &Figures,
+    ask: impl Future<Output = Figures>,
 ) -> Vec<Network> {
-    state
+    let rows: Vec<&virtax_cluster::proto::KeptNetwork> = state
         .taken_order::<virtax_cluster::state::Networks>()
-        .map(|row| seen(state, row, figures))
-        .filter(|network| matches(network, request.matching.as_ref()))
+        .filter(|row| {
+            matches(
+                &virtax_cluster::state::answered(row),
+                request.matching.as_ref(),
+            )
+        })
+        .collect();
+    let figures = figures_for(rows.iter().copied(), ask).await;
+    rows.into_iter()
+        .map(|row| seen(state, row, &figures))
         .collect()
 }
 
