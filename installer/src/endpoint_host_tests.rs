@@ -77,6 +77,67 @@ fn sh(script: &str) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
+/// The kinds of link this kernel cannot make, of `kinds`, each tried once in a
+/// namespace of its own that is removed again.
+fn missing_kinds(kinds: &[&str]) -> Vec<String> {
+    static MADE: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(Vec::new());
+    let mut made = MADE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut missing = Vec::new();
+    for kind in kinds {
+        let known = made
+            .iter()
+            .find(|(name, _)| name == kind)
+            .map(|(_, can)| *can);
+        let can = known.unwrap_or_else(|| {
+            let space = format!("vxk-{}-{kind}", std::process::id());
+            let tried = match *kind {
+                "vlan" => "ip link add kv type veth peer name kw && ip link add link kv name kv.100 type vlan id 100".to_owned(),
+                "vrf" => "ip link add kf type vrf table 10".to_owned(),
+                "bond" => "ip link add kb type bond mode active-backup".to_owned(),
+                "veth" => "ip link add kv type veth peer name kw".to_owned(),
+                other => format!("ip link add k type {other}"),
+            };
+            let can = run(&format!(
+                "ip netns add {space} && ip netns exec {space} sh -c '{tried}' >/dev/null 2>&1; can=$?; ip netns delete {space}; exit $can"
+            ))
+            .status
+            .success();
+            made.push(((*kind).to_owned(), can));
+            can
+        });
+        if !can {
+            missing.push((*kind).to_owned());
+        }
+    }
+    missing
+}
+
+/// Whether TEST is skipped on this machine for want of a kind of link among
+/// `kinds`: said with the kinds it lacks, and written down in the file
+/// VIRTAX_CHECK_SKIPPED names, so that ./check says how many it skipped.
+fn skipped(test: &str, kinds: &[&str]) -> bool {
+    let missing = missing_kinds(kinds);
+    if missing.is_empty() {
+        return false;
+    }
+    let line = format!(
+        "SKIPPED {test}: this kernel makes no link of the kinds {}; worker/kernel/try/in-stock-vm runs it in a stock kernel",
+        missing.join(", ")
+    );
+    eprintln!("{line}");
+    if let Ok(file) = std::env::var("VIRTAX_CHECK_SKIPPED") {
+        use std::io::Write as _;
+        // Opened, never made: root may not make a file of another user's in /tmp (protected_regular), and
+        // ./check makes it.
+        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(file) {
+            drop(writeln!(file, "{line}"));
+        }
+    }
+    true
+}
+
 /// The host and the switch's side of its cards, each a namespace, taken away
 /// when dropped.
 struct Host {
@@ -256,6 +317,12 @@ fn refusal_of(host: &Host, links: &str, ssh: &str) -> String {
 #[test]
 #[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
 fn as_root_a_link_in_use_is_refused_and_the_host_is_left_as_it_was() {
+    if skipped(
+        "as_root_a_link_in_use_is_refused_and_the_host_is_left_as_it_was",
+        &["bond", "veth", "bridge", "vlan", "vrf"],
+    ) {
+        return;
+    }
     let host = Host::new("refused");
     let bond = host.bond();
     let refused = |links: &str, ssh: &str| refusal_of(&host, links, ssh);
@@ -383,6 +450,12 @@ fn as_root_a_link_in_use_is_refused_and_the_host_is_left_as_it_was() {
 #[test]
 #[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
 fn as_root_the_host_is_brought_to_its_endpoint_left_alone_once_so_and_its_bond_untouched() {
+    if skipped(
+        "as_root_the_host_is_brought_to_its_endpoint_left_alone_once_so_and_its_bond_untouched",
+        &["bond", "veth"],
+    ) {
+        return;
+    }
     let host = Host::new("brought");
     let bond = host.bond();
     let root = TempDir::new().expect("a directory");
@@ -526,6 +599,12 @@ fn as_root_the_host_is_brought_to_its_endpoint_left_alone_once_so_and_its_bond_u
 #[test]
 #[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
 fn as_root_the_host_s_own_start_brings_the_endpoint_back_without_the_installer() {
+    if skipped(
+        "as_root_the_host_s_own_start_brings_the_endpoint_back_without_the_installer",
+        &["bond", "veth"],
+    ) {
+        return;
+    }
     let root = TempDir::new().expect("a directory");
     {
         let host = Host::new("first");
@@ -549,6 +628,12 @@ fn as_root_the_host_s_own_start_brings_the_endpoint_back_without_the_installer()
 #[test]
 #[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
 fn as_root_flows_spread_over_the_links_a_link_down_carries_nothing_and_either_link_is_taken_in() {
+    if skipped(
+        "as_root_flows_spread_over_the_links_a_link_down_carries_nothing_and_either_link_is_taken_in",
+        &["bond", "veth"],
+    ) {
+        return;
+    }
     let host = Host::new("ways");
     let root = TempDir::new().expect("a directory");
     host.inside(&format!("{}\nensure_endpoint", installing(root.path())));
@@ -634,6 +719,12 @@ fn endpoint_files(root: &Path) -> Vec<String> {
 #[test]
 #[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
 fn as_root_a_host_whose_endpoint_left_the_file_is_taken_back_and_its_bond_untouched() {
+    if skipped(
+        "as_root_a_host_whose_endpoint_left_the_file_is_taken_back_and_its_bond_untouched",
+        &["bond", "veth"],
+    ) {
+        return;
+    }
     let host = Host::new("back");
     let root = TempDir::new().expect("a directory");
     let script = installing(root.path());
@@ -713,6 +804,12 @@ fn as_root_a_host_whose_endpoint_left_the_file_is_taken_back_and_its_bond_untouc
 #[test]
 #[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
 fn as_root_a_link_dropped_from_a_host_that_keeps_its_endpoint_is_taken_back() {
+    if skipped(
+        "as_root_a_link_dropped_from_a_host_that_keeps_its_endpoint_is_taken_back",
+        &["bond", "veth"],
+    ) {
+        return;
+    }
     let host = Host::new("dropped");
     let root = TempDir::new().expect("a directory");
     let script = installing(root.path());
@@ -825,6 +922,12 @@ fi",
 #[test]
 #[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
 fn as_root_the_speaker_begins_on_a_host_brought_to_its_endpoint_and_stops_when_told() {
+    if skipped(
+        "as_root_the_speaker_begins_on_a_host_brought_to_its_endpoint_and_stops_when_told",
+        &["bond", "veth"],
+    ) {
+        return;
+    }
     let host = Host::new("speaks");
     let root = TempDir::new().expect("a directory");
     host.inside(&format!("{}\nensure_endpoint", installing(root.path())));
@@ -865,6 +968,12 @@ fn as_root_the_speaker_begins_on_a_host_brought_to_its_endpoint_and_stops_when_t
 #[test]
 #[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
 fn as_root_what_the_speaker_refuses_at_a_host_the_installer_refuses_or_brings_about() {
+    if skipped(
+        "as_root_what_the_speaker_refuses_at_a_host_the_installer_refuses_or_brings_about",
+        &["bond", "veth", "bridge"],
+    ) {
+        return;
+    }
     let root = TempDir::new().expect("a directory");
     let script = installing(root.path());
     let differs = |host: &Host, links: &str| host.inside(&probe(root.path(), links));
@@ -949,6 +1058,12 @@ fn as_root_what_the_speaker_refuses_at_a_host_the_installer_refuses_or_brings_ab
 #[test]
 #[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
 fn as_root_a_link_whose_card_is_missing_holds_nothing_up_and_comes_up_when_it_appears() {
+    if skipped(
+        "as_root_a_link_whose_card_is_missing_holds_nothing_up_and_comes_up_when_it_appears",
+        &["bond", "veth"],
+    ) {
+        return;
+    }
     let host = Host::new("missing");
     let root = TempDir::new().expect("a directory");
     host.inside(&format!("{}\nensure_endpoint", installing(root.path())));
@@ -1294,6 +1409,12 @@ fn endpoint_command(host: &Host, root: &Path, script: &str) -> Output {
 #[test]
 #[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
 fn as_root_endpoint_up_and_down_for_one_host_say_every_change_in_a_dry_run_and_make_none() {
+    if skipped(
+        "as_root_endpoint_up_and_down_for_one_host_say_every_change_in_a_dry_run_and_make_none",
+        &["bond", "veth"],
+    ) {
+        return;
+    }
     let host = Host::new("alone");
     let root = TempDir::new().expect("a directory");
     let at = root.path().display().to_string();
@@ -1430,6 +1551,12 @@ fn as_root_endpoint_up_and_down_for_one_host_say_every_change_in_a_dry_run_and_m
 #[test]
 #[ignore = "needs CAP_NET_ADMIN: ./check runs it with sudo"]
 fn as_root_endpoint_up_refuses_a_link_in_use_before_it_changes_anything() {
+    if skipped(
+        "as_root_endpoint_up_refuses_a_link_in_use_before_it_changes_anything",
+        &["bond", "veth"],
+    ) {
+        return;
+    }
     let host = Host::new("alonerefused");
     let root = TempDir::new().expect("a directory");
     let at = root.path().display().to_string();

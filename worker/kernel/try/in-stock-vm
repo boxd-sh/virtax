@@ -1,0 +1,84 @@
+#!/bin/bash
+# Runs a test program as root in a virtual machine of its own (KVM) that boots a stock kernel: Ubuntu's 6.8, the oldest
+# kernel virtax supports, with its own modules, over this machine's files (read-only, through virtme-ng, with /tmp and
+# /run of the machine's own). What this machine's kernel lacks or does otherwise is tried there: bonds, VLANs, VRFs and
+# dummy cards for the installer's root tests, an older verifier for the packet programs. Like in-vm beside it, it
+# fetches what it boots once into the cache, verified by its sha256, and asks nothing of the host it runs on.
+#
+# usage:
+#   in-stock-vm installer        the installer's root tests, as ./check runs them, with the worker's program
+#   in-stock-vm network          the packet programs' tests (virtax-network), as ./check runs them
+#   in-stock-vm PROGRAM ARGS...  any program, as root in the machine, from /tmp
+#
+# The lines the tests print are passed on as they are; it exits as the program in the machine exits. The installer's
+# root tests take about two and a half minutes on 4 processors, the boot a few seconds. ./setup installs virtme-ng and
+# qemu. VIRTAX_TRY_CPUS and VIRTAX_TRY_MEMORY (MiB) size the machine; 4 and 4096 unless given.
+set -euo pipefail
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH:/usr/sbin:/sbin"
+
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
+version=6.8.0-155
+packages="linux-image-$version-generic_$version.155_amd64.deb:eab1d540837a2c00ef51d32292eeaebff4513356c8de77de90889c989b1723fd
+linux-modules-$version-generic_$version.155_amd64.deb:724188657b98fa17f6d7119d19bacdc51128865e01434a7578255f8a92d0fee8
+linux-modules-extra-$version-generic_$version.155_amd64.deb:e16dad6c29516913092289d544d9a396ee1b2ff3e869d9e09c89dd17624c73a4"
+kernel=$cache/stock-$version
+
+[ $# -ge 1 ] || { sed -n '2,/^set /p' "$0" | grep '^#' | sed 's/^# \{0,1\}//' >&2; exit 2; }
+command -v vng >/dev/null || { echo "in-stock-vm: virtme-ng (vng) is not installed: ./setup installs it" >&2; exit 1; }
+[ -e /dev/kvm ] || { echo "in-stock-vm: this machine has no /dev/kvm" >&2; exit 1; }
+
+# The kernel and its modules, unpacked once beside each other as vng takes them: boot/vmlinuz-* and lib/modules/*.
+if [ ! -f "$kernel/ready" ]; then
+    rm -rf "$kernel" "$kernel.part"
+    mkdir -p "$kernel.part" "$cache"
+    while IFS=: read -r package sha256; do
+        if ! echo "$sha256  $cache/$package" | sha256sum --check --status 2>/dev/null; then
+            curl -fsSL --retry 3 -o "$cache/$package" "https://launchpad.net/ubuntu/+archive/primary/+files/$package"
+            echo "$sha256  $cache/$package" | sha256sum --check --quiet
+        fi
+        dpkg-deb -x "$cache/$package" "$kernel.part"
+    done <<<"$packages"
+    chmod 644 "$kernel.part/boot/vmlinuz-$version-generic"
+    depmod -b "$kernel.part" "$version-generic"
+    touch "$kernel.part/ready"
+    mv "$kernel.part" "$kernel"
+fi
+
+run() {
+    local inside
+    inside="modprobe bonding; modprobe 8021q; modprobe vrf; modprobe dummy; cd /tmp && echo \"in-stock-vm: running \$(uname -r)\" && $(printf '%q ' "$@")"
+    vng --run "$kernel/boot/vmlinuz-$version-generic" --user root --cpus "${VIRTAX_TRY_CPUS:-4}" \
+        --memory "${VIRTAX_TRY_MEMORY:-4096}M" -- "$inside" 2>&1 </dev/null |
+        grep -v -e '^WARNING: stdin/stdout/stderr not accessible' -e '^If full redirection is needed' \
+            -e "^script -q -c 'vng" -e '^(or use tmux/screen)'
+    return "${PIPESTATUS[0]}"
+}
+
+built() {
+    sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'
+}
+
+cd "$repository"
+case "$1" in
+installer)
+    worker=$(cargo build --package virtax-worker --bin virtax-worker --message-format=json | built)
+    tests=$(cargo test --package virtax-install --bin virtax-install --no-run --message-format=json | built)
+    if [ -z "$worker" ] || [ -z "$tests" ]; then
+        echo "in-stock-vm: the worker or the installer's tests did not build" >&2
+        exit 1
+    fi
+    run env VIRTAX_WORKER="$worker" "$tests" --ignored as_root
+    ;;
+network)
+    failed=0
+    for tests in $(cargo test --package virtax-network --no-run --message-format=json | built); do
+        run "$tests" --ignored || failed=1
+    done
+    exit "$failed"
+    ;;
+*)
+    run "$@"
+    ;;
+esac

@@ -5,6 +5,7 @@ cd "$(dirname "$0")"
 zig_version=0.17.1
 zig_sha256=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
 llvm_major=22
+virtme_version=1.42
 bpf_linker_version=0.13.0
 bpf_linker_sha256=0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
 bun_version=1.4.4
@@ -72,7 +73,7 @@ as_root apt-get install -y -qq --no-install-recommends \
     bc bison build-essential ca-certificates cpio curl e2fsprogs erofs-utils flex git gnupg golang-go libelf-dev libssl-dev \
     linux-headers-generic qemu-system-x86 rpm unzip xz-utils zstd \
     build-essential ca-certificates curl e2fsprogs git gnupg golang-go iproute2 linux-headers-generic nftables qemu-system-x86 unzip \
-    util-linux xz-utils zstd \
+    util-linux xz-utils zstd pipx busybox-static \
     >/dev/null
 
 say "clang, lld and llvm $llvm_major from apt.llvm.org"
@@ -155,7 +156,12 @@ if ! grep -qxF "$profile_line" "$HOME/.profile" 2>/dev/null; then
     echo "$profile_line" >>"$HOME/.profile"
 fi
 
+say "virtme-ng $virtme_version, which boots a stock kernel for worker/kernel/try/in-stock-vm"
+if [ "$(vng --version 2>/dev/null || true)" != "virtme-ng $virtme_version" ]; then
+    pipx install --force "virtme-ng==$virtme_version" >/dev/null
+fi
+
 say "the kinds of link the installer's root tests make"
-installer/try/link-kinds || say "./check stops before the installer's root tests on this machine (above)"
+installer/try/link-kinds || say "./check skips the installer's root tests that need them, and says how many; worker/kernel/try/in-stock-vm runs them in a stock kernel"
 
 say "done; ./check can run in a new login shell"
