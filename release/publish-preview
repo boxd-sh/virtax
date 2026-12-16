@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Publishes a preview's files (dist/<version>) to its own prefix, gs://<bucket>/previews/<name>/releases/<version>/,
+# as release/preview target computes it, and nowhere else: no releases/, no latest, no install-vx.sh, no SDK index.
+# A version already there is never written over.
+#
+#   release/publish-preview <version> [bucket]   (virtax-releases by default)
+set -euo pipefail
+
+if [ $# -lt 1 ] || [ $# -gt 2 ]; then
+    echo "usage: release/publish-preview <version> [bucket]" >&2
+    exit 2
+fi
+version=$1 bucket=${2:-virtax-releases}
+here=$(cd "$(dirname "$0")" && pwd)
+src="$here/../dist/$version"
+
+"$here/preview" check preview "$version"
+target=$("$here/preview" target "$bucket" "$version")
+case "$target" in
+"gs://$bucket/previews/"?*/releases/"$version"/) ;;
+*)
+    echo "release/publish-preview: $target is not under gs://$bucket/previews/: nothing is published" >&2
+    exit 1
+    ;;
+esac
+if [ ! -f "$src/SHA256SUMS" ] || [ ! -f "$src/manifest.json" ]; then
+    echo "release/publish-preview: $src is missing or incomplete; run release/build first" >&2
+    exit 1
+fi
+command -v gcloud >/dev/null || { echo "release/publish-preview: gcloud is not here" >&2; exit 1; }
+
+if gcloud storage ls "$target" >/dev/null 2>&1; then
+    echo "release/publish-preview: $target exists already: a preview is never written over" >&2
+    exit 1
+fi
+printf 'publish-preview: uploading %s to %s\n' "$src" "$target"
+gcloud storage cp "$src"/* "$target"
+base=${target%/releases/"$version"/}
+printf 'publish-preview: done. A cluster file takes it with:\n  [release]\n  url = "https://storage.googleapis.com/%s"\n  version = "%s"\n' \
+    "${base#gs://}" "$version"

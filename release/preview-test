@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# A preview is never a release: release/preview refuses one off main, refuses a release's version for a preview and a
+# preview's for a release, and computes a publish target that is under previews/ whatever the branch is called; a
+# build's manifest names its source_ref; release/publish-preview publishes nothing that is not a preview.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+failed=0
+
+ok() { printf 'ok: %s\n' "$1"; }
+bad() {
+    printf 'FAILED: %s\n' "$1" >&2
+    failed=1
+}
+# refused WHAT WANTED COMMAND...: COMMAND fails, saying WANTED.
+refused() {
+    local what=$1 wanted=$2
+    shift 2
+    if "$@" >"$scratch/out" 2>&1; then
+        bad "$what: passed ($(head -n 1 "$scratch/out"))"
+    elif ! grep -qF -- "$wanted" "$scratch/out"; then
+        bad "$what: refused without saying '$wanted': $(head -n 1 "$scratch/out")"
+    else
+        ok "$what is refused"
+    fi
+}
+
+refused "a preview off main" "a preview is never built off main" "$here/preview" allowed refs/heads/main
+refused "a preview off a tag" "is none" "$here/preview" allowed refs/tags/v0.1.12
+refused "a preview version for main" "never built off main" "$here/preview" version main 20261216T1030 db57f30c056f
+[ "$("$here/preview" allowed refs/heads/evpn)" = evpn ] && ok "a preview off a branch is allowed" || bad "a preview off evpn was not allowed"
+
+preview=$("$here/preview" version evpn 20261216T1030 db57f30c056f)
+[ "$preview" = 0.0.0-preview.evpn.20261216T1030.db57f30c056f ] && ok "a preview's version is $preview" || bad "a preview's version is $preview"
+refused "a release's version for a preview" "is no preview's version" "$here/preview" check preview 0.1.12
+refused "a dated version for a preview" "is no preview's version" "$here/preview" check preview 20261216-db57f30c056f
+refused "a preview's version for a release" "is a preview's version, and a release is never given one" "$here/preview" check release "$preview"
+refused "anything that says preview for a release" "is a preview's version" "$here/preview" check release 0.1.12-preview
+"$here/preview" check release 0.1.12 && "$here/preview" check release 20261216-db57f30c056f &&
+    ok "a release's and a dated version pass for a release" || bad "a release's or a dated version was refused for a release"
+[ "$("$here/preview" kind 0.1.12)/$("$here/preview" kind "$preview")/$("$here/preview" kind 20261216-db57f30c056f)" = release/preview/dated ] &&
+    ok "the kinds are told apart" || bad "the kinds are not told apart"
+dpkg --compare-versions "${preview//-/\~}" lt 0.0.1 && dpkg --compare-versions "${preview//-/\~}" lt 0.1.12 &&
+    ok "a .deb reads a preview's version below every release" || bad "a .deb reads a preview's version above a release"
+
+# The target, with hostile branch names: whatever a version computes to, its target is under previews/<name>/, and the
+# name is no path and no name of the bucket's own.
+bucket=virtax-releases
+for branch in evpn EVPN feature/x a.b .. ../../releases x/../../latest releases latest previews Main "a//b" "-x-" \
+    "with space" "very-long-branch-name-that-goes-on-and-on-and-on-past-forty" / "" "UPPER/Case.Name"; do
+    if ! version=$("$here/preview" version "$branch" 20261216T1030 db57f30c056f 2>"$scratch/err"); then
+        ok "the branch '$branch' names no preview: $(head -n 1 "$scratch/err" | sed 's/^release\/preview: //')"
+        continue
+    fi
+    target=$("$here/preview" target "$bucket" "$version")
+    name=$("$here/preview" name "$branch")
+    case "$target" in
+    "gs://$bucket/previews/$name/releases/$version/") ;;
+    *)
+        bad "the branch '$branch' gives the target $target"
+        continue
+        ;;
+    esac
+    if [[ ! "$name" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || [ "$name" = latest ] || [ "$name" = releases ] ||
+        [[ "$target" == "gs://$bucket/releases/"* ]] || [[ "$target" == *"/latest"* ]] || [[ "$target" == *".."* ]]; then
+        bad "the branch '$branch' gives the target $target"
+    else
+        ok "the branch '$branch' publishes to $target"
+    fi
+done
+for version in 0.1.12 20261216-db57f30c056f latest 0.0.0-preview.evpn/x.20261216T1030.db57f30c056f \
+    0.0.0-preview.evpn.20261216T1030.db57f30c056f/../../releases 0.0.0-preview..20261216T1030.db57f30c056f; do
+    refused "a target for $version" "has no preview's prefix" "$here/preview" target "$bucket" "$version"
+done
+refused "a target in another bucket's path" "is not a bucket's name" "$here/preview" target "virtax-releases/releases" "$preview"
+
+# The manifest names the branch the build is made from; a preview's must be the branch its version names.
+VIRTAX_APPLIES='{"from": 5, "to": 6}' "$here/manifest" "$scratch/manifest.json" "$preview" 0123abc evpn c g s f none m d
+[ "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["source_ref"])' "$scratch/manifest.json")" = evpn ] &&
+    ok "the manifest names its source_ref" || bad "the manifest does not name its source_ref"
+refused "a manifest with a source ref that is no branch's name" "is not a branch's name" \
+    env VIRTAX_APPLIES='{}' "$here/manifest" "$scratch/bad.json" 0.1.12 0123abc 'main; rm' c g s f none m d
+[ "$("$here/preview" source-ref 0.1.12 refs/heads/main)" = main ] && [ "$("$here/preview" source-ref "$preview" evpn)" = evpn ] &&
+    ok "a release's source_ref is main, a preview's its branch" || bad "the source_ref is not the branch's"
+refused "a preview built from another branch than its version names" "names the branch evpn, and it is built from other" \
+    "$here/preview" source-ref "$preview" other
+
+# release/publish-preview publishes nothing that is not a preview, before it asks anything of the bucket.
+refused "publishing a release as a preview" "is no preview's version" "$here/publish-preview" 0.1.12
+refused "publishing a preview to another bucket's path" "is not a bucket's name" "$here/publish-preview" "$preview" "virtax-releases/releases"
+
+exit "$failed"

@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# A preview: a build of a branch other than main, made as a release is made, attested with the branch as its source,
+# and published to a prefix of its own, previews/<name>/releases/<version>/, for virtax-install to take with that
+# prefix as its [release] url. It is never a release: never releases/, never latest (not under previews/ either), no
+# tag, no GitHub release, no registries. Its version is computed, never asked, and can be taken for no release's:
+# 0.0.0-preview.<name>.<YYYYMMDDTHHMM>.<sha12>, which a .deb and a .rpm read as 0.0.0~preview..., below every release.
+#
+#   release/preview allowed REF                  the branch of REF (refs/heads/<branch>), which may build a preview;
+#                                                main, and anything that is not a branch, is refused in words
+#   release/preview name BRANCH                  the branch's name in a preview's version and prefix
+#   release/preview version BRANCH STAMP SHA12   the preview's version (STAMP: YYYYMMDDTHHMM, UTC)
+#   release/preview kind VERSION                 release (N.N.N), preview, or dated (any other build)
+#   release/preview check release|preview VERSION
+#                                                refuses, in words, a VERSION that is not of that kind: a preview's
+#                                                string for a release, and anything but a preview's for a preview
+#   release/preview target BUCKET VERSION        where a preview is published: gs://BUCKET/previews/<name>/releases/<VERSION>/
+#   release/preview source-ref VERSION REF       the branch a build's manifest names as its source_ref: REF's, which
+#                                                for a preview must be the branch its version names
+set -euo pipefail
+
+die() {
+    printf 'release/preview: %s\n' "$*" >&2
+    exit 1
+}
+
+release_pattern='^[0-9]+\.[0-9]+\.[0-9]+$'
+preview_pattern='^0\.0\.0-preview\.([a-z0-9]+(-[a-z0-9]+)*)\.([0-9]{8}T[0-9]{4})\.([0-9a-f]{12})$'
+
+# The branch's name: lower case, every run of anything but a letter or a digit one dash, none at either end; so no
+# slash, dot or "..", and never a name a prefix could be confused by.
+name_of() {
+    local name
+    name=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]\{1,\}/-/g; s/^-*//; s/-*$//')
+    [ -n "$name" ] || die "the branch '$1' has no letter or digit to name a preview by"
+    [ "${#name}" -le 40 ] || die "the branch '$1' names a preview of more than 40 characters ($name)"
+    case "$name" in
+    latest | releases | previews | main) die "the branch '$1' would name a preview '$name', which no preview may take (the bucket's own names, and main)" ;;
+    esac
+    printf '%s\n' "$name"
+}
+
+kind_of() {
+    if [[ "$1" =~ $release_pattern ]]; then
+        echo release
+    elif [[ "$1" =~ $preview_pattern ]]; then
+        echo preview
+    else
+        echo dated
+    fi
+}
+
+case "${1:-}" in
+allowed)
+    [ $# -eq 2 ] || die "usage: release/preview allowed REF"
+    case "$2" in
+    refs/heads/main) die "a preview is never built off main: a build of main is a release, or a dated build of it" ;;
+    refs/heads/?*) branch=${2#refs/heads/} ;;
+    *) die "a preview is built off a branch, and $2 is none" ;;
+    esac
+    name_of "$branch" >/dev/null
+    printf '%s\n' "$branch"
+    ;;
+name)
+    [ $# -eq 2 ] || die "usage: release/preview name BRANCH"
+    name_of "$2"
+    ;;
+version)
+    [ $# -eq 4 ] || die "usage: release/preview version BRANCH STAMP SHA12"
+    [ "$2" != main ] || die "a preview is never built off main"
+    [[ "$3" =~ ^[0-9]{8}T[0-9]{4}$ ]] || die "the stamp '$3' is not YYYYMMDDTHHMM"
+    [[ "$4" =~ ^[0-9a-f]{12}$ ]] || die "the commit '$4' is not 12 hexadecimal digits"
+    version="0.0.0-preview.$(name_of "$2").$3.$4"
+    [ "$(kind_of "$version")" = preview ] || die "$version is not a preview's version"
+    printf '%s\n' "$version"
+    ;;
+kind)
+    [ $# -eq 2 ] || die "usage: release/preview kind VERSION"
+    kind_of "$2"
+    ;;
+check)
+    [ $# -eq 3 ] || die "usage: release/preview check release|preview VERSION"
+    case "$2" in
+    preview)
+        [ "$(kind_of "$3")" = preview ] ||
+            die "$3 is no preview's version (0.0.0-preview.<name>.<YYYYMMDDTHHMM>.<sha12>): a preview is never given a release's"
+        ;;
+    release)
+        case "$3" in
+        *preview*) die "$3 is a preview's version, and a release is never given one" ;;
+        esac
+        ;;
+    *) die "usage: release/preview check release|preview VERSION" ;;
+    esac
+    ;;
+target)
+    [ $# -eq 3 ] || die "usage: release/preview target BUCKET VERSION"
+    [[ "$2" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || die "the bucket '$2' is not a bucket's name"
+    [[ "$3" =~ $preview_pattern ]] || die "$3 is no preview's version, so it has no preview's prefix"
+    printf 'gs://%s/previews/%s/releases/%s/\n' "$2" "${BASH_REMATCH[1]}" "$3"
+    ;;
+source-ref)
+    [ $# -eq 3 ] || die "usage: release/preview source-ref VERSION REF"
+    [ -n "$3" ] || die "the build's source ref is not known"
+    branch=${3#refs/heads/}
+    [[ "$branch" =~ ^[A-Za-z0-9._/-]+$ ]] || die "the source ref '$3' is not a branch's name"
+    if [[ "$2" =~ $preview_pattern ]]; then
+        [ "$(name_of "$branch")" = "${BASH_REMATCH[1]}" ] ||
+            die "the preview $2 names the branch ${BASH_REMATCH[1]}, and it is built from $branch"
+    fi
+    printf '%s\n' "$branch"
+    ;;
+*)
+    sed -n '9,22p' "$0" >&2
+    exit 2
+    ;;
+esac

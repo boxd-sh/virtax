@@ -8,14 +8,19 @@
 # - every action is pinned by commit, with its version in a comment;
 # - an input or anything else a caller writes reaches a shell only through an
 #   environment variable, never pasted into the script;
-# - only this workflow, on main, in the environment release, can publish;
+# - only this workflow, on main, in the environment release, can publish a
+#   release; a preview (input preview, off main only) publishes to
+#   previews/<name>/releases/<version>/ alone, in the environment preview,
+#   with that environment's own account, and never releases/ or latest, a
+#   tag, a GitHub release or the registries (release/preview);
 # - only its publish job, on main, attests, tags and makes a GitHub release,
 #   and only for a version N.N.N that has been released nowhere before;
 # - only its registries job, after publish, for that same version N.N.N,
 #   publishes the SDKs to crates.io and npm, by trusted publishing alone,
 #   with no stored token;
 # - nothing a run off main can write is read by a release's build: a run on
-#   main mounts no sticky disk and restores no cache, and builds from nothing.
+#   main, and a preview, mounts no sticky disk and restores no cache, and
+#   builds from nothing.
 #   That rests on what is outside this file: that each job's runner is
 #   ephemeral, and keeps nothing from a run before it. GitHub says
 #   "GitHub-hosted runners execute code within ephemeral and clean isolated
@@ -43,6 +48,11 @@ on:
         required: false
         type: boolean
         default: false
+      preview:
+        description: A preview of this branch (never main), built as a release is and published to previews/<branch>/ alone; its version is computed
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: release-main
@@ -58,6 +68,7 @@ jobs:
     outputs:
       version: ${{ steps.compute.outputs.version }}
       tagged: ${{ steps.compute.outputs.tagged }}
+      preview: ${{ steps.compute.outputs.preview }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -66,6 +77,8 @@ jobs:
       - id: compute
         env:
           ASKED: ${{ inputs.version }}
+          PREVIEW: ${{ inputs.preview }}
+          REF: ${{ github.ref }}
           GH_TOKEN: ${{ github.token }}
           ON_MAIN: ${{ github.ref == 'refs/heads/main' }}
           GCP_PROVIDER: ${{ vars.RELEASE_GCP_WORKLOAD_IDENTITY_PROVIDER }}
@@ -81,6 +94,20 @@ jobs:
           if [ "$ON_MAIN" = true ] && [ -z "$GCP_ACCOUNT" ]; then
             echo "::error::the repository variable RELEASE_GCP_SERVICE_ACCOUNT is not set, and publishing needs it" >&2
             exit 1
+          fi
+          if [ "$PREVIEW" = true ]; then
+            # Refuses main, and anything that is not a branch, in words.
+            branch=$(release/preview allowed "$REF")
+            if [ -n "$ASKED" ]; then
+              echo "::error::a preview's version is computed (0.0.0-preview.<branch>.<YYYYMMDDTHHMM>.<sha12>), never asked: leave version empty" >&2
+              exit 1
+            fi
+            version=$(release/preview version "$branch" "$(date -u +%Y%m%dT%H%M)" "$(git rev-parse --short=12 HEAD)")
+            release/preview check preview "$version"
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+            echo "tagged=false" >> "$GITHUB_OUTPUT"
+            echo "preview=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           if [ -n "$ASKED" ]; then
             if ! [[ "$ASKED" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]]; then
@@ -110,8 +137,10 @@ jobs:
               exit 1
             fi
           fi
+          release/preview check release "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tagged=$tagged" >> "$GITHUB_OUTPUT"
+          echo "preview=false" >> "$GITHUB_OUTPUT"
 
   build-linux:
     needs: version
@@ -135,9 +164,10 @@ jobs:
       - name: Say what the runner holds before the build
         env:
           ON_MAIN: ${{ github.ref == 'refs/heads/main' }}
+          PREVIEW: ${{ inputs.preview }}
         run: |
           set -euo pipefail
-          if [ "$ON_MAIN" = true ]; then
+          if [ "$ON_MAIN" = true ] || [ "$PREVIEW" = true ]; then
             release/fresh-runner --refuse-leftovers
           else
             release/fresh-runner
@@ -173,21 +203,21 @@ jobs:
       # run off main mounts them: a run on main, and a run asked to be fresh,
       # builds from nothing.
       - name: Sticky disk — cargo target
-        if: github.ref != 'refs/heads/main' && !inputs.fresh
+        if: github.ref != 'refs/heads/main' && !inputs.fresh && !inputs.preview
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
         with:
           key: virtax-release-only-cargo-target
           path: /home/runner/cargo-target
 
       - name: Sticky disk — cargo registry
-        if: github.ref != 'refs/heads/main' && !inputs.fresh
+        if: github.ref != 'refs/heads/main' && !inputs.fresh && !inputs.preview
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
         with:
           key: virtax-release-only-cargo-registry
           path: /home/runner/.cargo/registry
 
       - name: Point cargo at the sticky disk
-        if: github.ref != 'refs/heads/main' && !inputs.fresh
+        if: github.ref != 'refs/heads/main' && !inputs.fresh && !inputs.preview
         run: |
           set -euo pipefail
           sudo chown -R "$USER" /home/runner/cargo-target /home/runner/.cargo/registry
@@ -197,6 +227,7 @@ jobs:
       - name: Build Linux server, guest, and CLI release artifacts
         env:
           VERSION: ${{ needs.version.outputs.version }}
+          VIRTAX_SOURCE_REF: ${{ github.ref_name }}
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           ./release/build "$VERSION"
@@ -234,9 +265,10 @@ jobs:
       - name: Say what the runner holds before the build
         env:
           ON_MAIN: ${{ github.ref == 'refs/heads/main' }}
+          PREVIEW: ${{ inputs.preview }}
         run: |
           set -euo pipefail
-          if [ "$ON_MAIN" = true ]; then
+          if [ "$ON_MAIN" = true ] || [ "$PREVIEW" = true ]; then
             release/fresh-runner --refuse-leftovers
           else
             release/fresh-runner
@@ -338,7 +370,7 @@ jobs:
       - build-linux
       - build-macos
       - sums
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && needs.version.outputs.preview != 'true'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     # The environment's reviewers approve each publish, and it is kept to main.
     environment: release
@@ -458,6 +490,139 @@ jobs:
           else
             ./release/publish "$VERSION" gs://virtax-releases --no-latest
           fi
+
+  # A preview's publish waits for this: the environment preview must be there,
+  # made by the owner with reviewers and a branch policy of its own, before a
+  # job names it, for GitHub makes an environment a job names with no rule at
+  # all. Until it is, a preview stops here, saying what is missing.
+  preview-ready:
+    needs:
+      - version
+      - sums
+    if: needs.version.outputs.preview == 'true' && github.ref != 'refs/heads/main'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    permissions:
+      contents: read
+    steps:
+      - name: Check that the environment preview is there, with reviewers and a branch policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! environment=$(gh api "repos/$GITHUB_REPOSITORY/environments/preview" 2>/dev/null); then
+            echo "::error::there is no environment preview: a preview is published only in an environment of its own, which the owner makes, with reviewers, a branch policy and a service account that can write previews/ alone; nothing falls back to the release's" >&2
+            exit 1
+          fi
+          if ! jq -e '[.protection_rules[]?.type] | index("required_reviewers")' <<<"$environment" >/dev/null; then
+            echo "::error::the environment preview has no reviewers: a preview is published only once one approves it" >&2
+            exit 1
+          fi
+          if ! jq -e '.deployment_branch_policy != null' <<<"$environment" >/dev/null; then
+            echo "::error::the environment preview has no branch policy: it names the branches a preview may be published from" >&2
+            exit 1
+          fi
+          echo "the environment preview is there, with reviewers and a branch policy"
+
+  # A preview's only write outside the run: the attestation (with the branch
+  # as its source ref) and its files under previews/<name>/releases/<version>/
+  # (release/preview target), with the environment preview's own account,
+  # never the release's. No releases/, no latest, no tag, no GitHub release,
+  # no registries.
+  publish-preview:
+    needs:
+      - version
+      - build-linux
+      - build-macos
+      - sums
+      - preview-ready
+    if: needs.version.outputs.preview == 'true' && github.ref != 'refs/heads/main'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    environment: preview
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Check that the preview has an account of its own
+        env:
+          PROVIDER: ${{ vars.PREVIEW_GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          ACCOUNT: ${{ vars.PREVIEW_GCP_SERVICE_ACCOUNT }}
+          RELEASE_ACCOUNT: ${{ vars.RELEASE_GCP_SERVICE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          release/preview check preview "$VERSION"
+          if [ -z "$PROVIDER" ] || [ -z "$ACCOUNT" ]; then
+            echo "::error::the environment preview does not set PREVIEW_GCP_WORKLOAD_IDENTITY_PROVIDER and PREVIEW_GCP_SERVICE_ACCOUNT: a preview is published only with an account that can write previews/ alone; nothing falls back to the release's" >&2
+            exit 1
+          fi
+          if [ "$ACCOUNT" = "$RELEASE_ACCOUNT" ]; then
+            echo "::error::PREVIEW_GCP_SERVICE_ACCOUNT is the release's account: a preview never publishes with it" >&2
+            exit 1
+          fi
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-linux
+          path: dist/${{ needs.version.outputs.version }}
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-macos
+          path: dist/${{ needs.version.outputs.version }}
+
+      - name: Download the sums of the files that are attested
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-sums
+          path: released
+
+      - name: Regenerate combined SHA256SUMS
+        run: |
+          set -euo pipefail
+          chmod +x "dist/$VERSION/virtax-install-linux-x86_64" "dist/$VERSION/virtax-install-darwin-arm64"
+          (
+            cd "dist/$VERSION"
+            rm -f SHA256SUMS
+            for file in *; do
+              [ -f "$file" ] || continue
+              sha256sum "$file"
+            done | LC_ALL=C sort -k2 >SHA256SUMS
+            sha256sum --check --strict ../../released/attested.sha256
+          )
+
+      - name: Authenticate to Google Cloud with the preview's account
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
+        with:
+          workload_identity_provider: ${{ vars.PREVIEW_GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.PREVIEW_GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2.2.1
+
+      - name: Stop if the preview's prefix has the version
+        run: |
+          set -euo pipefail
+          target=$(release/preview target virtax-releases "$VERSION")
+          if gcloud storage ls "$target" >/dev/null 2>&1; then
+            echo "::error::$target exists already: a preview is never written over" >&2
+            exit 1
+          fi
+
+      - name: Attest the provenance of the preview's files
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: released/attested.sha256
+
+      - name: Publish the preview to its own prefix
+        run: ./release/publish-preview "$VERSION" virtax-releases
 
   # Last, once the bucket and the GitHub release are out: the SDKs to
   # crates.io and npm, from the files release/build made, for a version N.N.N
