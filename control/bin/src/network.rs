@@ -9,6 +9,7 @@ use virtax_machine::proto::{Network, NoSuchNetwork, NotInAddresses};
 use crate::api::{Agrees, Api, Kind, new_id, now};
 use crate::failure;
 use crate::things::matches;
+use virtax_cluster::configuration::Reserved;
 
 pub fn no_such_network(network: &str) -> Status {
     failure::failure(
@@ -105,9 +106,14 @@ impl Service for Api {
     async fn update(&self, request: Request<UpdateRequest>) -> Result<Response<Network>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        updated(self, &self.control_names(), request)
-            .await
-            .map(Response::new)
+        updated(
+            self,
+            &self.control_names(),
+            &self.cluster.common().reserved,
+            request,
+        )
+        .await
+        .map(Response::new)
     }
 
     async fn remove(
@@ -130,8 +136,9 @@ impl Service for Api {
 
 impl Api {
     async fn create_connected(&self, request: CreateRequest) -> Result<Response<Network>, Status> {
-        let own = self.cluster.common().addresses.as_str().to_owned();
-        connected(self, &self.control_names(), &own, request)
+        let common = self.cluster.common();
+        let own = common.addresses.as_str().to_owned();
+        connected(self, &self.control_names(), &own, &common.reserved, request)
             .await
             .map(Response::new)
     }
@@ -147,6 +154,7 @@ pub(crate) async fn connected(
     agrees: &impl Agrees,
     controls: &[String],
     own: &str,
+    reserved: &Reserved,
     request: CreateRequest,
 ) -> Result<Network, Status> {
     let state = agrees.state();
@@ -158,8 +166,15 @@ pub(crate) async fn connected(
         ));
     }
     drop(state);
-    virtax_cluster::apply::fabric::connecting(request.extern_.as_ref())
-        .map_err(failure::of_refusal)?;
+    if let Some(evpn) = virtax_cluster::apply::fabric::connecting(request.extern_.as_ref())
+        .map_err(failure::of_refusal)?
+    {
+        not_reserved(
+            reserved,
+            Some(evpn.vni),
+            evpn.import.iter().chain(&evpn.export),
+        )?;
+    }
     agrees
         .propose(Change::CreateNetwork(CreateNetwork {
             extern_: request.extern_,
@@ -178,6 +193,7 @@ pub(crate) async fn connected(
 pub(crate) async fn updated(
     agrees: &impl Agrees,
     controls: &[String],
+    reserved: &Reserved,
     request: UpdateRequest,
 ) -> Result<Network, Status> {
     if let Some(change) = &request.extern_ {
@@ -191,6 +207,10 @@ pub(crate) async fn updated(
         }
         drop(state);
         virtax_cluster::apply::fabric::change_form(change).map_err(failure::of_refusal)?;
+        if let Some(virtax_machine::proto::extern_change::Kind::Evpn(evpn)) = change.kind.as_ref() {
+            let lists = evpn.import.iter().chain(&evpn.export);
+            not_reserved(reserved, None, lists.flat_map(|list| &list.targets))?;
+        }
     }
     agrees
         .propose(Change::UpdateNetwork(UpdateNetwork {
@@ -199,6 +219,39 @@ pub(crate) async fn updated(
             described: request.described,
         }))
         .await
+}
+
+/// A network may name no routed network and no route target the cluster's
+/// configuration reserves: refused at the door, before anything is
+/// proposed, with the number when it is reserved and every reserved target
+/// named, importing or exporting, each once in the order named.
+fn not_reserved<'a>(
+    reserved: &Reserved,
+    vni: Option<u32>,
+    targets: impl IntoIterator<Item = &'a String>,
+) -> Result<(), Status> {
+    let vni = vni.filter(|vni| reserved.vnis().any(|kept| kept.get() == *vni));
+    let mut named: Vec<String> = Vec::new();
+    for target in targets {
+        let held = target
+            .parse::<virtax_cluster::configuration::RouteTarget>()
+            .is_ok_and(|target| reserved.targets().any(|kept| kept == target));
+        if held && !named.contains(target) {
+            named.push(target.clone());
+        }
+    }
+    if vni.is_none() && named.is_empty() {
+        return Ok(());
+    }
+    Err(failure::failure(
+        tonic::Code::PermissionDenied,
+        "the routed network or one of the route targets is reserved in the cluster's configuration, and no network may name it",
+        "virtax.machine.ReservedInTheFabric",
+        &virtax_machine::proto::ReservedInTheFabric {
+            vni,
+            targets: named,
+        },
+    ))
 }
 
 type Figures = std::collections::BTreeMap<String, virtax_cluster::fabric::Figures>;
