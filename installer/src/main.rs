@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod answers_tests;
 mod control_api;
+#[cfg(any(test, feature = "try"))]
 mod endpoint;
 #[cfg(test)]
 mod endpoint_host_tests;
@@ -117,11 +118,14 @@ enum Command {
         #[arg(long)]
         license: Option<String>,
     },
-    /// Bring one worker's host to its endpoint in an EVPN fabric, or take it back, with none of the rest of an install
+    /// The test cluster's tool alone (installer/try/endpoint): bring one worker's host to its endpoint in an EVPN fabric,
+    /// or take it back, with none of the rest of an install. Not in a release's virtax-install
+    #[cfg(feature = "try")]
     #[command(subcommand)]
     Endpoint(EndpointAction),
 }
 
+#[cfg(feature = "try")]
 #[derive(Subcommand)]
 enum EndpointAction {
     /// Refuse the host as `up` does before anything changes, then bring it to the endpoint: the endpoint address, the
@@ -208,6 +212,7 @@ async fn main() -> ExitCode {
             )
             .await
         }
+        #[cfg(feature = "try")]
         Command::Endpoint(EndpointAction::Up {
             ssh,
             at,
@@ -230,6 +235,7 @@ async fn main() -> ExitCode {
             )
             .await
         }
+        #[cfg(feature = "try")]
         Command::Endpoint(EndpointAction::Down { ssh, dry_run }) => {
             endpoint::down(&ssh, dry_run).await
         }

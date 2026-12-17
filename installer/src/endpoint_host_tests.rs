@@ -1267,21 +1267,32 @@ udevadm settle --timeout=10");
     assert_eq!(sh("cat /proc/sys/net/ipv6/conf/ens-r/accept_ra"), "0\n");
 }
 
-/// The units as the installer writes them, under a systemd of the test's own
-/// (a user manager), each with a stand-in program: a restart or a stop of the
-/// host's settings (systemd-sysctl) runs the endpoint's settings again and
-/// never reaches the speaker.
+/// The units as the installer writes them, under this machine's own systemd,
+/// each named for this test alone and with a stand-in program: a restart or a
+/// stop of the host's settings (systemd-sysctl, here a unit of the test's own
+/// in its place) runs the endpoint's settings again and never reaches the
+/// speaker. Skipped, and said, on a machine that no systemd manages.
 #[test]
-#[ignore = "needs a user systemd manager (systemctl --user): VIRTAX_USER_SYSTEMD=yes"]
-fn user_systemd_the_host_s_settings_applied_anew_redo_the_endpoint_and_leave_the_speaker_running() {
-    assert_eq!(
-        std::env::var("VIRTAX_USER_SYSTEMD").as_deref(),
-        Ok("yes"),
-        "this test starts units under the user's own systemd manager: VIRTAX_USER_SYSTEMD=yes"
-    );
-    let runtime = std::env::var("XDG_RUNTIME_DIR").expect("the user manager's XDG_RUNTIME_DIR");
-    let units = Path::new(&runtime).join("systemd/user");
-    std::fs::create_dir_all(&units).expect("the user's runtime unit directory");
+#[ignore = "needs root and a machine systemd manages: ./check runs it with sudo"]
+fn as_root_the_host_s_settings_applied_anew_redo_the_endpoint_and_leave_the_speaker_running() {
+    let test =
+        "as_root_the_host_s_settings_applied_anew_redo_the_endpoint_and_leave_the_speaker_running";
+    if !Path::new("/run/systemd/system").is_dir() {
+        let line = format!("SKIPPED {test}: no systemd manages this machine");
+        eprintln!("{line}");
+        return;
+    }
+    let units = Path::new("/run/systemd/system");
+    let own = format!("vxunits-{}", std::process::id());
+    let named = |text: &str| {
+        text.replace("systemd-sysctl.service", &format!("{own}-sysctl.service"))
+            .replace(
+                "virtax-endpoint.service",
+                &format!("{own}-endpoint.service"),
+            )
+            .replace("virtax-worker.service", &format!("{own}-worker.service"))
+            .replace("virtax-speaker.service", &format!("{own}-speaker.service"))
+    };
     let dir = TempDir::new().expect("a directory");
     let ran = dir.path().join("ran");
     let functions = format!(
@@ -1289,36 +1300,41 @@ fn user_systemd_the_host_s_settings_applied_anew_redo_the_endpoint_and_leave_the
         function("endpoint_unit"),
         function("endpoint_speaker_unit")
     );
-    let endpoint = sh(&format!("{functions}endpoint_unit")).replace(
+    let endpoint = named(&sh(&format!("{functions}endpoint_unit"))).replace(
         "ExecStart=/usr/local/lib/virtax/virtax-endpoint",
         &format!("ExecStart=/bin/sh -c 'echo ran >> {}'", ran.display()),
     );
-    let speaker = sh(&format!("{functions}endpoint_speaker_unit")).replace(
+    let speaker = named(&sh(&format!("{functions}endpoint_speaker_unit"))).replace(
         "ExecStart=/usr/local/bin/virtax-worker speaker --config /etc/virtax/worker.toml",
         "ExecStart=/bin/sleep infinity",
     );
     assert!(
-        endpoint.contains("PartOf=systemd-sysctl.service"),
+        endpoint.contains(&format!("PartOf={own}-sysctl.service")),
         "{endpoint}"
+    );
+    assert!(
+        speaker.contains(&format!("Wants={own}-endpoint.service"))
+            && !speaker.contains("Requires="),
+        "{speaker}"
     );
     let written = [
         (
-            "systemd-sysctl.service",
+            format!("{own}-sysctl.service"),
             "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n".to_owned(),
         ),
-        ("virtax-endpoint.service", endpoint),
+        (format!("{own}-endpoint.service"), endpoint),
         (
-            "virtax-worker.service",
+            format!("{own}-worker.service"),
             "[Service]\nExecStart=/bin/sleep infinity\n".to_owned(),
         ),
-        ("virtax-speaker.service", speaker),
+        (format!("{own}-speaker.service"), speaker),
     ];
     for (name, text) in &written {
         std::fs::write(units.join(name), text).expect("a unit");
     }
-    let user = |what: &str| sh(&format!("systemctl --user {what}"));
+    let manager = |what: &str| sh(&format!("systemctl {what}"));
     let pid = || {
-        user("show -p MainPID --value virtax-speaker.service")
+        manager(&format!("show -p MainPID --value {own}-speaker.service"))
             .trim()
             .to_owned()
     };
@@ -1329,17 +1345,19 @@ fn user_systemd_the_host_s_settings_applied_anew_redo_the_endpoint_and_leave_the
             .count()
     };
     let outcome = std::panic::catch_unwind(|| {
-        user("daemon-reload");
-        user(
-            "start systemd-sysctl.service virtax-endpoint.service virtax-worker.service virtax-speaker.service",
-        );
+        manager("daemon-reload");
+        manager(&format!(
+            "start {own}-sysctl.service {own}-endpoint.service {own}-worker.service {own}-speaker.service"
+        ));
         let speaking = pid();
         assert_ne!(speaking, "0", "the speaker runs");
         assert_eq!(runs(), 1);
 
-        user("restart systemd-sysctl.service");
+        manager(&format!("restart {own}-sysctl.service"));
         for _ in 0..50 {
-            if runs() == 2 && user("is-active virtax-endpoint.service").trim() == "active" {
+            if runs() == 2
+                && manager(&format!("is-active {own}-endpoint.service")).trim() == "active"
+            {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -1355,29 +1373,35 @@ fn user_systemd_the_host_s_settings_applied_anew_redo_the_endpoint_and_leave_the
             speaking,
             "the speaker's process is as it was: no session ended"
         );
-        assert_eq!(user("is-active virtax-speaker.service").trim(), "active");
+        assert_eq!(
+            manager(&format!("is-active {own}-speaker.service")).trim(),
+            "active"
+        );
 
-        user("stop systemd-sysctl.service");
+        manager(&format!("stop {own}-sysctl.service"));
         std::thread::sleep(std::time::Duration::from_millis(1000));
         assert_eq!(
             pid(),
             speaking,
             "a stop of the host's settings leaves the speaker running"
         );
-        assert_eq!(user("is-active virtax-speaker.service").trim(), "active");
+        assert_eq!(
+            manager(&format!("is-active {own}-speaker.service")).trim(),
+            "active"
+        );
     });
     drop(sh(&format!(
-        "systemctl --user stop {} 2>/dev/null || true",
+        "systemctl stop {} 2>/dev/null || true",
         written
             .iter()
-            .map(|(name, _)| *name)
+            .map(|(name, _)| name.as_str())
             .collect::<Vec<_>>()
             .join(" ")
     )));
     for (name, _) in &written {
         drop(std::fs::remove_file(units.join(name)));
     }
-    drop(sh("systemctl --user daemon-reload"));
+    drop(sh("systemctl daemon-reload"));
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
@@ -1395,7 +1419,7 @@ fn everything(host: &Host, root: &Path) -> String {
     seen
 }
 
-/// `virtax-install endpoint`'s scripts run on `host` as root, with the
+/// installer/try/endpoint's scripts (virtax-install built with `try`) run on `host` as root, with the
 /// stand-in systemctl and the veth cards a test may give.
 fn endpoint_command(host: &Host, root: &Path, script: &str) -> Output {
     let bin = stand_ins(root);

@@ -171,7 +171,7 @@ speaker_kept() {
         sleep 0.1
     done
     ss -xln | grep -q " /run/virtax/speaker/speaker.sock " || {
-        say "the speaker of $node does not answer (its begin refuses a host not brought to its endpoint: virtax-install endpoint up)"
+        say "the speaker of $node does not answer (its begin refuses a host not brought to its endpoint: installer/try/endpoint up)"
         journalctl -u "$unit" -n 10 --no-pager -o cat >&2
         return 1
     }

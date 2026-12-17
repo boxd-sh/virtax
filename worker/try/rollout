@@ -1996,8 +1996,8 @@ worker_plan() {
         "$(cmp -s "$new/firmware.fd" "$bin/firmware.fd" && echo same || echo replaced)"
     if speaker_wanted "$node_dir/run/$host/worker/node.toml"; then
         if [ -f "$new/speaker-unit.sh" ]; then
-            printf '  %s: names an endpoint: its speaker (virtax-speaker-%s, the build'"'"'s virtax-worker speaker, the unit as the build'"'"'s installer writes it, in /run/systemd/system) is stopped after the worker and started before it; the host is brought to its endpoint first (virtax-install endpoint up), virtax-endpoint.service: %s\n' \
-                "$host" "$host" "$(systemctl is-active virtax-endpoint.service 2>/dev/null || echo "not there: virtax-install endpoint up first")"
+            printf '  %s: names an endpoint: its speaker (virtax-speaker-%s, the build'"'"'s virtax-worker speaker, the unit as the build'"'"'s installer writes it, in /run/systemd/system) is stopped after the worker and started before it; the host is brought to its endpoint first (installer/try/endpoint up), virtax-endpoint.service: %s\n' \
+                "$host" "$host" "$(systemctl is-active virtax-endpoint.service 2>/dev/null || echo "not there: installer/try/endpoint up first")"
         else
             printf '  %s: REFUSED: names an endpoint, and the build has no speaker'"'"'s unit (from before the speaker)\n' "$host"
         fi
@@ -2342,7 +2342,7 @@ speaker_up() {
         sleep 0.1
     done
     ss -xln | grep -q " $socket " || {
-        echo "the speaker of $host does not answer on $socket (its begin refuses a host not brought to its endpoint: virtax-install endpoint up); what it said:" >&2
+        echo "the speaker of $host does not answer on $socket (its begin refuses a host not brought to its endpoint: installer/try/endpoint up); what it said:" >&2
         journalctl -u "$unit" -n 10 --no-pager -o cat >&2 || :
         return 1
     }

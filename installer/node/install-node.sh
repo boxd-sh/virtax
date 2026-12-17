@@ -1283,7 +1283,7 @@ endpoint_sysctl() {
 }
 
 # Sets the kernel's setting at PATH (under /proc/sys) to VALUE: the one place the endpoint's functions change a setting,
-# so that `virtax-install endpoint up --dry-run` can say each change instead of making it.
+# so that `installer/try/endpoint up --dry-run` can say each change instead of making it.
 endpoint_set() {
     echo "$2" >"$1"
 }
@@ -1607,7 +1607,7 @@ ensure_endpoint() {
         put_text "$endpoint_root/etc/systemd/system/virtax-endpoint.service" 0644 "$unit"
         systemctl daemon-reload
     fi
-    # The speaker's unit of an installed worker; `virtax-install endpoint up` brings a host to its endpoint alone, for
+    # The speaker's unit of an installed worker; `installer/try/endpoint up` brings a host to its endpoint alone, for
     # a speaker that is run another way (worker/try/rollout's), and writes none.
     if [ "${endpoint_speaker:-1}" = 1 ]; then
         unit=$(endpoint_speaker_unit)$'\n'

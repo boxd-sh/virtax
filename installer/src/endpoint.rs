@@ -1,21 +1,28 @@
-//! `virtax-install endpoint`: one host brought to its endpoint in a fabric, or taken back from it,
-//! with none of the rest of an install: for a cluster whose nodes another tool runs. It judges the
+//! The test cluster's `endpoint` command, reached through installer/try/endpoint and built only with
+//! the feature `try`, never in a release: one host brought to its endpoint in a fabric, or taken back
+//! from it, with none of the rest of an install, for a cluster whose nodes another tool runs. The
+//! spec has no such command; a real cluster's hosts are brought to their endpoints by `up`. It judges the
 //! endpoint as `up` does, refuses a host as `up`'s preflight does before it changes anything, and
 //! then runs install-node.sh's own endpoint functions on the host. With `--dry-run` every change is
 //! said, with how `endpoint down` takes it back, and none is made.
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use virtax_fabric_endpoint::{Block, Endpoint, Judged, Number, Said};
 
-use crate::render::endpoint_env;
 use crate::spec::MACHINE_ADDRESSES;
-use crate::ssh::{self, shell_quote};
-use crate::up::{install_node_function, links_check};
+use crate::ssh::shell_quote;
+use crate::up::install_node_function;
+#[cfg(feature = "try")]
+use {crate::render::endpoint_env, crate::ssh, crate::up::links_check, anyhow::bail};
 
 /// What `endpoint up` is given of one host's endpoint.
 pub struct Given {
+    #[cfg_attr(
+        not(feature = "try"),
+        expect(dead_code, reason = "read by the try tool's command alone")
+    )]
     pub ssh: String,
     pub at: Ipv4Addr,
     pub number: i64,
@@ -178,6 +185,7 @@ pub(crate) fn down_script(dry_run: bool, root: &str) -> String {
     script
 }
 
+#[cfg(feature = "try")]
 /// `endpoint up`: the host refused before anything changes, as `up`'s preflight refuses it, then
 /// brought to its endpoint, or with `dry_run` each change said.
 pub async fn up(given: &Given, dry_run: bool) -> Result<()> {
@@ -210,6 +218,7 @@ pub async fn up(given: &Given, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "try")]
 /// `endpoint down`: the host taken back from its endpoint, or with `dry_run` each change said.
 pub async fn down(target: &str, dry_run: bool) -> Result<()> {
     if target.trim().is_empty() {
