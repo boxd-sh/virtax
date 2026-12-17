@@ -100,7 +100,7 @@ fn as_root_a_storage_server_whose_target_comes_late_brings_the_worker_up_when_it
         return;
     }
     let units = Path::new("/run/systemd/system");
-    let own = format!("vxunits-{}", std::process::id());
+    let own = format!("vxstorage-{}", std::process::id());
     let dir = TempDir::new().expect("a directory");
     let at = dir.path().display().to_string();
     let reachable = dir.path().join("reachable");
