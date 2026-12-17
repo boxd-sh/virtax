@@ -623,14 +623,15 @@ async fn rules_followed(
     follows(manifest.applies, agreed, unasked)
 }
 
+/// How long the check before any change waits for the control plane to name its leader, the ssh tunnel's own
+/// opening counted in: a control plane that does not answer in that time leaves the question to the drain, as it did
+/// before, without holding the run up.
+pub(crate) const LEADER_FOR_THE_CHECK: Duration = Duration::from_secs(5);
+
 /// Refuses, before any host is changed, a run that would drain the cluster's only worker while it runs
 /// machines: they would have nowhere to move, and today's drain would fail only after control was changed. Asked
 /// only of a cluster that runs (the state holds its API key) with one worker in the file, which is a member of it;
-/// a control plane that cannot be reached leaves the question to the drain, as before.
-/// How long the check before any change waits for the control plane to name its leader: a control plane that does
-/// not answer in that time leaves the question to the drain, as it did before, without holding the run up.
-pub(crate) const LEADER_FOR_THE_CHECK: Duration = Duration::from_secs(5);
-
+/// a control plane that cannot be reached leaves the question to the drain, as before, and says so.
 async fn somewhere_to_move(
     spec: &ClusterSpec,
     rendered: &RenderedCluster,
@@ -644,13 +645,28 @@ async fn somewhere_to_move(
     ) else {
         return Ok(());
     };
-    let Ok(Ok(session)) = tokio::time::timeout(
+    let session = match tokio::time::timeout(
         LEADER_FOR_THE_CHECK,
         ControlSession::connect_leader(&spec.control, key),
     )
     .await
-    else {
-        return Ok(());
+    {
+        Ok(Ok(session)) => session,
+        Ok(Err(error)) => {
+            println!(
+                "virtax-install: whether worker '{}' runs machines that would have nowhere to move is left to its drain: the control plane cannot be asked now ({error:#})",
+                node.name
+            );
+            return Ok(());
+        }
+        Err(_) => {
+            println!(
+                "virtax-install: whether worker '{}' runs machines that would have nowhere to move is left to its drain: the control plane named no leader within {} s",
+                node.name,
+                LEADER_FOR_THE_CHECK.as_secs()
+            );
+            return Ok(());
+        }
     };
     let refused = async {
         let members = session.nodes().await?.members;

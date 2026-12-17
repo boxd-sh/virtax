@@ -102,6 +102,17 @@ fn a_refused_run_is_refused_before_the_first_step_that_changes_a_host() {
             "{change} changes hosts after the checks"
         );
     }
+    for write in [
+        "write_root_file",
+        "run_node_installer(",
+        "write_worker_configs(",
+        "write_ingress_configs(",
+    ] {
+        assert!(
+            !run[..first_change].contains(write),
+            "{write}: no host is written before the checks are done"
+        );
+    }
 }
 
 #[test]
