@@ -81,6 +81,10 @@ struct NodeFlags {
     /// (virtax-net-tun, virtax-net0) and the outside table are named alike.
     #[arg(long, default_value = virtax_network::PIN_DIRECTORY)]
     pins: PathBuf,
+    /// A single node's pins, as `single-node up` pinned them: this node
+    /// keeps their set of ports from inside its namespace.
+    #[arg(long)]
+    single_node_pins: Option<PathBuf>,
 }
 
 fn single_node(action: SingleNodeAction) -> ExitCode {
@@ -146,6 +150,7 @@ async fn main() -> ExitCode {
         fake_init,
         edge,
         pins,
+        single_node_pins,
     } = flags.node;
     if !pins.is_absolute() {
         eprintln!(
@@ -182,6 +187,7 @@ async fn main() -> ExitCode {
         fake_init,
         edge,
         pins,
+        single_node_pins,
     })
     .await;
     telemetry.ended(ran)

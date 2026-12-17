@@ -30,6 +30,8 @@ pub struct Flags {
     pub edge: Vec<String>,
     /// Where the packet programs pin their maps and links.
     pub pins: PathBuf,
+    /// A single node's pins, whose set of ports this node keeps.
+    pub single_node_pins: Option<PathBuf>,
 }
 
 pub async fn run(flags: Flags) -> anyhow::Result<()> {
@@ -86,6 +88,7 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
             )?,
             own.name.clone(),
             ingress.dns.as_ref().map(|dns| dns.address),
+            flags.single_node_pins.clone(),
             learned.clone(),
             stop.clone(),
         )?),

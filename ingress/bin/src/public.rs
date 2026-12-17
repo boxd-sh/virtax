@@ -38,6 +38,77 @@ fn own(view: &View, node: &NodeName, dns: Option<IpAddr>) -> Vec<(IpAddr, u16, P
     hosts.chain(listener).chain(gateways).collect()
 }
 
+/// The ports a single node's host hands across into this node's namespace:
+/// every public port the routes carry, and what this node serves itself on
+/// the addresses it holds (80 and 443 where they carry hosts, the DNS
+/// listener, its gateways). Every other port of the address is the host's.
+pub fn handed(
+    view: &View,
+    node: &NodeName,
+    dns: Option<IpAddr>,
+    routes: &Routes,
+) -> Vec<(Transport, u16)> {
+    let held: std::collections::BTreeSet<IpAddr> =
+        view.held_by(node).map(|(address, _)| address).collect();
+    let mut handed: Vec<(Transport, u16)> = routes
+        .public
+        .iter()
+        .map(|port| (port.protocol, port.port))
+        .chain(
+            own(view, node, dns)
+                .into_iter()
+                .filter(|(address, _, _)| held.contains(address) || Some(*address) == dns)
+                .map(|(_, port, protocol)| {
+                    let transport = match protocol {
+                        Protocol::Tcp => Transport::Tcp,
+                        Protocol::Udp => Transport::Udp,
+                    };
+                    (transport, port)
+                }),
+        )
+        .collect();
+    handed.sort_unstable_by_key(|(transport, port)| (matches!(transport, Transport::Udp), *port));
+    handed.dedup();
+    handed
+}
+
+/// The set of a single node's host, kept from this node's own namespace:
+/// opened when the host has made it, and opened again after a failure.
+struct SingleNodeSet {
+    pins: PathBuf,
+    ports: Option<virtax_network::SingleNodePorts>,
+}
+
+impl SingleNodeSet {
+    fn keep(&mut self, handed: &[(Transport, u16)]) {
+        if self.ports.is_none() {
+            match virtax_network::SingleNodePorts::open(&self.pins) {
+                Ok(ports) => self.ports = Some(ports),
+                Err(error) => {
+                    tracing::warn!(%error, pins = %self.pins.display(), "the single node's set of ports is not there yet: what arrives for a port is the host's until it is");
+                    return;
+                }
+            }
+        }
+        let Some(ports) = self.ports.as_mut() else {
+            return;
+        };
+        match ports.keep(handed) {
+            Ok((0, 0)) => {}
+            Ok((added, removed)) => tracing::info!(
+                added,
+                removed,
+                ports = handed.len(),
+                "the single node hands across the ports this node has"
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "the single node's set of ports is not kept: it is opened again at the next change");
+                self.ports = None;
+            }
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Unopened {
     #[error("this node's address {0} is not an IPv4 address")]
@@ -221,15 +292,20 @@ pub fn serve(
     settings: Settings,
     node: NodeName,
     dns: Option<IpAddr>,
+    single_node: Option<PathBuf>,
     mut learned: Learned,
     stop: CancellationToken,
 ) -> Result<std::thread::JoinHandle<()>, Unopened> {
     let mut network = virtax_network::Network::open(settings)?;
+    let mut single_node = single_node.map(|pins| SingleNodeSet { pins, ports: None });
     let runtime = tokio::runtime::Handle::current();
     Ok(std::thread::spawn(move || {
         loop {
             let view = learned.borrow_and_update().clone();
             let routes = routes(&view, &node, dns);
+            if let Some(single_node) = single_node.as_mut() {
+                single_node.keep(&handed(&view, &node, dns, &routes));
+            }
             match network.apply(&routes) {
                 Ok(()) => tracing::info!(
                     public = routes.public.len(),
@@ -285,6 +361,84 @@ mod tests {
         )
         .unwrap();
         assert_eq!(settings.pins, pins);
+    }
+
+    const ONE_NODE: &str = r#"
+        at = 3
+
+        [[ranges]]
+        name = "single"
+        use = "ports"
+        blocks = ["203.0.113.10/32"]
+        held = [{ address = "203.0.113.10", by = "ingress-0" }]
+
+        [[ranges]]
+        name = "web"
+        use = "hosts"
+        blocks = ["203.0.113.10/32"]
+        held = [{ address = "203.0.113.10", by = "ingress-0" }]
+
+        [[ranges]]
+        name = "elsewhere"
+        use = "ports"
+        blocks = ["198.51.100.7/32"]
+        held = [{ address = "198.51.100.7", by = "ingress-1" }]
+
+        [[workers]]
+        name = "worker-0"
+        at = "10.255.255.249"
+
+        [[machines]]
+        id = "mch_1"
+        on = "worker-0"
+        phase = "running"
+        nets = [{ name = "eth0", network = "net_1", address = "10.64.0.2" }]
+
+        [[ports]]
+        address = "203.0.113.10"
+        port = 30000
+        protocol = "tcp"
+        to = { machine = "mch_1", net = "eth0", port = 80 }
+
+        [[ports]]
+        address = "203.0.113.10"
+        port = 30001
+        protocol = "udp"
+        to = { machine = "mch_1", net = "eth0", port = 53 }
+
+        [[ports]]
+        address = "198.51.100.7"
+        port = 31000
+        protocol = "tcp"
+        to = { machine = "mch_1", net = "eth0", port = 81 }
+    "#;
+
+    /// A single node's host hands across the node's public ports, 80 and
+    /// 443 where its address carries hosts, and its DNS listener's port;
+    /// a port held by another node is not this host's to hand.
+    #[test]
+    fn the_host_hands_across_what_this_node_has_on_its_addresses() {
+        let view: View = toml::from_str(ONE_NODE).unwrap();
+        let node = NodeName::from("ingress-0".to_owned());
+        let dns = Some("203.0.113.10".parse().unwrap());
+        let routes = routes(&view, &node, dns);
+        assert_eq!(
+            handed(&view, &node, dns, &routes),
+            vec![
+                (Transport::Tcp, 53),
+                (Transport::Tcp, 80),
+                (Transport::Tcp, 443),
+                (Transport::Tcp, 30_000),
+                (Transport::Udp, 53),
+                (Transport::Udp, 30_001),
+            ]
+        );
+        assert!(
+            handed(&view, &node, None, &routes)
+                .iter()
+                .all(|(_, port)| *port != 53),
+            "no DNS listener, no 53"
+        );
     }
 
     const VIEW: &str = r#"
