@@ -1123,3 +1123,42 @@ fn a_links_card_remade_behind_the_network_is_found_and_its_rules_written_again_b
         );
     });
 }
+
+/// A machine of a connected network stopped and started again on this
+/// worker at once: its tap goes away and comes back on a new index with the
+/// same address, the routes as they were. A packet from the fabric's far
+/// endpoint reaches it before, and again after, on the new tap, with no
+/// apply.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_connected_machine_started_again_on_a_new_tap_is_reached_from_the_fabric_with_no_apply() {
+    isolated("connected-again", |settings| {
+        let world = World::new("connected-again");
+        let (mut network, _own, machine) = opened(settings, &[FAR]);
+        let wrapped = wrapped_for_the_machine(b"from the fabric");
+        let sent = || send_from(&world.far, FAR, ENDPOINT, maps::VXLAN_PORT, &wrapped);
+        assert!(the_machine_hears(&machine, b"from the fabric", sent));
+
+        drop(machine);
+        let connected = tap("vx-conn0");
+        let vni = crate::Vni::new(VNI).expect("a number");
+        let before = system::index(connected.as_str());
+        network
+            .untap(&connected)
+            .expect("the machine stops: its tap is gone");
+        network
+            .tap(&connected, crate::Scope::Evpn(vni), CONNECTED)
+            .expect("the machine starts again: a tap anew");
+        let machine = system::queue(&connected).expect("a queue of the new tap");
+        carries(&mut network.netlink, &connected);
+        assert_ne!(
+            system::index(connected.as_str()),
+            before,
+            "the tap is a new device"
+        );
+        assert!(
+            the_machine_hears(&machine, b"from the fabric", sent),
+            "the fabric's packet reaches the machine on its new tap, before any apply"
+        );
+    });
+}
