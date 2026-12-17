@@ -125,6 +125,85 @@ pub(crate) fn spans(spec: &ClusterSpec, host: Ipv4Addr) -> Vec<(u16, u16)> {
     spans
 }
 
+/// The name of a range for ports holding the host's address that says no `only`, and so would give out every port.
+pub(crate) fn unbounded_ports(spec: &ClusterSpec, host: Ipv4Addr) -> Option<String> {
+    spec.cluster.ranges.iter().find_map(|range| {
+        let ports = range.get("use").and_then(toml::Value::as_str) == Some("ports");
+        let holds = range
+            .get("blocks")
+            .and_then(toml::Value::as_array)
+            .is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .filter_map(Prefix::parse)
+                    .any(|block| block.contains(host))
+            });
+        (ports && holds && range.get("only").is_none()).then(|| {
+            range
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .unwrap_or("of the host's address")
+                .to_owned()
+        })
+    })
+}
+
+/// What the host listens on, as `ss -Hlnp` says for tcp (`---` before udp): each socket's address, port, protocol
+/// and program.
+pub(crate) fn listening(said: &str) -> Vec<(String, u16, &'static str, String)> {
+    let (tcp, udp) = said.split_once("\n---\n").unwrap_or((said, ""));
+    let mut sockets = Vec::new();
+    for (protocol, text) in [("tcp", tcp), ("udp", udp)] {
+        for line in text.lines() {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let Some(local) = words.get(3) else {
+                continue;
+            };
+            let Some((address, port)) = local.rsplit_once(':') else {
+                continue;
+            };
+            let Ok(port) = port.parse::<u16>() else {
+                continue;
+            };
+            let address = address
+                .trim_start_matches('[')
+                .split(['%', ']'])
+                .next()
+                .unwrap_or("")
+                .to_owned();
+            let program = words
+                .iter()
+                .find_map(|word| word.strip_prefix("users:((\""))
+                .and_then(|rest| rest.split('"').next())
+                .unwrap_or("the kernel")
+                .to_owned();
+            sockets.push((address, port, protocol, program));
+        }
+    }
+    sockets
+}
+
+/// The host's own sockets that a span would take: listening on the host's address, or on every address, at a port
+/// the spans give out. A single node's own programs listen at addresses of their own and are never among them.
+pub(crate) fn taken_ports(
+    sockets: &[(String, u16, &'static str, String)],
+    spans: &[(u16, u16)],
+    host: Ipv4Addr,
+) -> Vec<String> {
+    let host = host.to_string();
+    sockets
+        .iter()
+        .filter(|(address, port, _, _)| {
+            [host.as_str(), "0.0.0.0", "*", "::"].contains(&address.as_str())
+                && spans.iter().any(|(from, to)| (*from..=*to).contains(port))
+        })
+        .map(|(address, port, protocol, program)| {
+            format!("{program} on {address}:{port}/{protocol}")
+        })
+        .collect()
+}
+
 /// Whether the host keeps a port of its local port range `local` for its own connections out once `spans` are
 /// kept from it.
 pub(crate) fn leaves_local_ports(local: (u16, u16), spans: &[(u16, u16)]) -> bool {
@@ -354,6 +433,27 @@ pub(crate) fn place(spec: &mut ClusterSpec, one: OneHost) -> Result<()> {
         );
     };
     let spans = spans(spec, one.host);
+    if let Some(unbounded) = unbounded_ports(spec, one.host) {
+        bail!(
+            "the range for ports '{unbounded}' on the host's address says no only, so it would give out every port of the address, the host's own ssh server among them: a single node's range for ports names the ports it gives out, such as only = [{{ from = 30000, to = 32767 }}]"
+        );
+    }
+    if let Some(control) = spec.control.first() {
+        let api = control
+            .api_listen
+            .map_or(virtax_control_api::PORT, |at| at.port());
+        let console = control.console_listen.map_or(7480, |at| at.port());
+        for (what, port) in [("the API's", api), ("the console's", console)] {
+            if let Some((from, to)) = spans
+                .iter()
+                .find(|(from, to)| (*from..=*to).contains(&port))
+            {
+                bail!(
+                    "the range for ports gives out {from}-{to} of the host's address, which holds {what} port {port}: give out ports apart from it"
+                );
+            }
+        }
+    }
     for node in &mut spec.control {
         node.at = one.control().to_string();
         node.listen = Some(one.control().into());
@@ -545,6 +645,17 @@ pub(crate) async fn look(
             spans_said(&spans).join(", "),
             local.0,
             local.1
+        );
+    }
+    let said_sockets = crate::ssh::run(ssh, "sudo -n ss -Htlnp && echo --- && sudo -n ss -Hulnp")
+        .await
+        .with_context(|| format!("failed to read what the host at {ssh} listens on"))?;
+    let taken = taken_ports(&listening(&said_sockets.stdout), &spans, host);
+    if !taken.is_empty() {
+        bail!(
+            "the range for ports gives out {} of the host's address, where the host itself listens: {}; give out ports apart from them, or the ingress node would be handed what is the host's",
+            spans_said(&spans).join(", "),
+            taken.join(", ")
         );
     }
     let firewalls = crate::ssh::run(ssh, FIREWALL_LOOK)

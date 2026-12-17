@@ -457,3 +457,76 @@ fn a_host_whose_firewalls_would_drop_the_single_node_is_warned_with_what_to_add(
         warned[1]
     );
 }
+
+/// What `ss -Htlnp`, `---` and `ss -Hulnp` said on a single node's host, its nodes running.
+const SOCKETS: &str = r#"LISTEN 0      4096    127.0.0.53%lo:53    0.0.0.0:* users:(("systemd-resolve",pid=520,fd=15))
+LISTEN 0      4096          0.0.0.0:22    0.0.0.0:* users:(("sshd",pid=1464,fd=3),("systemd",pid=1,fd=166))
+LISTEN 0      128    10.255.255.251:7400  0.0.0.0:* users:(("virtax-control",pid=1017,fd=17))
+LISTEN 0      128    192.168.100.10:7400  0.0.0.0:* users:(("virtax-control",pid=1017,fd=18))
+LISTEN 0      128    10.255.255.249:7402  0.0.0.0:* users:(("virtax-worker",pid=1099,fd=68))
+LISTEN 0      4096             [::]:22       [::]:* users:(("sshd",pid=1464,fd=4),("systemd",pid=1,fd=167))
+---
+UNCONN 0      0                10.64.0.1:53   0.0.0.0:* users:(("virtax-worker",pid=1099,fd=73))
+UNCONN 0      0      192.168.100.10%ens3:68   0.0.0.0:* users:(("systemd-network",pid=646,fd=11))
+UNCONN 0      0                  0.0.0.0:6082 0.0.0.0:*
+"#;
+
+#[test]
+fn spans_that_take_a_port_the_host_listens_on_are_named_with_its_program() {
+    use crate::one_host::{listening, taken_ports};
+    let sockets = listening(SOCKETS);
+    let host = Ipv4Addr::new(192, 168, 100, 10);
+    assert!(
+        taken_ports(&sockets, &[(30000, 32767)], host).is_empty(),
+        "the starter's span takes nothing of the host's"
+    );
+    assert_eq!(
+        taken_ports(&sockets, &[(22, 22)], host),
+        ["sshd on 0.0.0.0:22/tcp", "sshd on :::22/tcp"]
+    );
+    assert_eq!(
+        taken_ports(&sockets, &[(60, 100)], host),
+        ["systemd-network on 192.168.100.10:68/udp"]
+    );
+    assert_eq!(
+        taken_ports(&sockets, &[(6082, 6082)], host),
+        ["the kernel on 0.0.0.0:6082/udp"]
+    );
+    assert!(
+        taken_ports(&sockets, &[(53, 53), (7402, 7402)], host).is_empty(),
+        "what listens at addresses of its own is not the host address's"
+    );
+}
+
+#[test]
+fn a_single_node_s_range_for_ports_names_its_ports_and_none_of_the_api_s_or_the_console_s() {
+    let one = OneHost {
+        host: Ipv4Addr::new(192, 0, 2, 10),
+        range: range("10.255.255.248/29"),
+    };
+    let refused = |text: &str| {
+        let mut spec = ClusterSpec::parse(text).expect("the file alone is valid");
+        format!("{:#}", place(&mut spec, one).expect_err("refused"))
+    };
+    let unbounded = SINGLE_NODE.replace("only = [{ from = 30000, to = 32767 }]\n", "");
+    assert!(
+        refused(&unbounded).starts_with(
+            "the range for ports 'ports' on the host's address says no only, so it would give out every port of the address, the host's own ssh server among them"
+        ),
+        "{}",
+        refused(&unbounded)
+    );
+    let api = SINGLE_NODE.replace(
+        "only = [{ from = 30000, to = 32767 }]",
+        "only = [{ from = 7000, to = 7450 }]",
+    );
+    assert_eq!(
+        refused(&api),
+        "the range for ports gives out 7000-7450 of the host's address, which holds the API's port 7400: give out ports apart from it"
+    );
+    let console = SINGLE_NODE.replace(
+        "only = [{ from = 30000, to = 32767 }]",
+        "only = [{ from = 30000, to = 32767 }, { from = 7480, to = 7480 }]",
+    );
+    assert!(refused(&console).contains("which holds the console's port 7480"));
+}
