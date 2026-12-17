@@ -773,6 +773,10 @@ impl Network {
             },
         );
         self.share_taps();
+        self.point_at(scope, address, index)?;
+        // A pass with the same routes applies nothing: this one must, so that
+        // whatever else was written for the tap's old index is written anew.
+        self.again.store(true, std::sync::atomic::Ordering::SeqCst);
         let attached = started.elapsed();
         info!(
             tap = %name,
@@ -803,6 +807,49 @@ impl Network {
     }
 
     /// Takes device `index` out of both maps of taps.
+    /// Points the net at `address` on this worker at the tap of `index`, at
+    /// once: a machine stopped and started again, woken, moved back or whose
+    /// net is plugged in again comes back with the same address on a new tap,
+    /// and its routes, the same as before, would leave the net written for
+    /// the tap that is gone until something else changes.
+    fn point_at(&mut self, scope: Scope, address: Ipv4Addr, index: u32) -> Result<(), Error> {
+        let pointed = |net: maps::Net| {
+            (net.kind == maps::place::HERE && net.place != index).then_some(maps::Net {
+                place: index,
+                ..net
+            })
+        };
+        match scope {
+            Scope::Cluster => {
+                let mut nets = table::<Address, maps::Net>(&mut self.ebpf, names::NETS)?;
+                let key = address.octets();
+                if let Some(net) = nets.get(&key, 0).ok().and_then(pointed) {
+                    nets.insert(&key, &net, 0).map_err(|source| Error::Map {
+                        name: names::NETS,
+                        source,
+                    })?;
+                    info!(%address, index, "the net is pointed at its new tap");
+                }
+            }
+            Scope::Evpn(vni) => {
+                let mut nets =
+                    table::<maps::Scoped, maps::Net>(&mut self.ebpf, names::SCOPED_NETS)?;
+                let key = maps::Scoped {
+                    vni: vni.get(),
+                    address: address.octets(),
+                };
+                if let Some(net) = nets.get(&key, 0).ok().and_then(pointed) {
+                    nets.insert(&key, &net, 0).map_err(|source| Error::Map {
+                        name: names::SCOPED_NETS,
+                        source,
+                    })?;
+                    info!(%address, index, vni = vni.get(), "the net is pointed at its new tap");
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn forget_tap(&mut self, index: u32) -> Result<(), Error> {
         forget::<u32, maps::Tap>(&mut self.ebpf, names::TAPS, &index)?;
         forget::<u32, maps::Scoped>(&mut self.ebpf, names::SCOPED_TAPS, &index)
@@ -1009,10 +1056,11 @@ impl Network {
                 address: address.octets(),
             };
             forget::<maps::Scoped, u64>(&mut self.ebpf, names::SCOPED_SEEN, &at)?;
-            // Its routed network may need no device for names any more: the
-            // next pass applies, though the routes are the same.
-            self.again.store(true, std::sync::atomic::Ordering::SeqCst);
         }
+        // The next pass applies, though the routes are the same: a routed
+        // network may need no device for names any more, and whatever was
+        // written for the tap's index is written anew.
+        self.again.store(true, std::sync::atomic::Ordering::SeqCst);
         self.share_taps();
         if let Some(index) = system::index(name.as_str()) {
             self.forget_tap(index)?;

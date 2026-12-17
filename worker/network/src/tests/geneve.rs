@@ -673,3 +673,47 @@ fn no_segment_sent_on_with_or_without_the_ingress_option_is_fragmented_at_any_si
         }
     });
 }
+
+/// A machine stopped and started again on this worker at once: its tap goes
+/// away and comes back with the same address on a new index, and no route
+/// changes, so a pass applies nothing. A public call wrapped by the ingress
+/// node reaches the machine before, and again after, on the new tap.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_machine_started_again_on_a_new_tap_is_reached_with_no_apply() {
+    isolated("geneve-again", |mut settings| {
+        settings.answered_from = vec!["198.51.100.0/24".parse().expect("a block")];
+        let mut network = with_the_machine_here(settings, &[INGRESS]);
+        let name = tap("vx-geneve");
+        let ours = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 443);
+        let call = |port| tcp_of_length((CALLER, port), (MACHINE, 80), 60);
+        let queue = system::queue(&name).expect("a queue of the tap, as a vmm opens it");
+        carries(&mut network.netlink, &name);
+        let before = system::index(name.as_str()).expect("the tap");
+        send(
+            INGRESS,
+            &geneve_public(maps::wrapped::PUBLIC, ours, 2, &call(40030)),
+        );
+        assert!(arrives(&queue, 40030, 60), "the call reaches the machine");
+
+        drop(queue);
+        network
+            .untap(&name)
+            .expect("the machine stops: its tap is gone");
+        network
+            .tap(&name, crate::Scope::Cluster, MACHINE)
+            .expect("the machine starts again: a tap anew");
+        let queue = system::queue(&name).expect("a queue of the new tap");
+        carries(&mut network.netlink, &name);
+        let after = system::index(name.as_str()).expect("the new tap");
+        assert_ne!(before, after, "the tap is a new device");
+        send(
+            INGRESS,
+            &geneve_public(maps::wrapped::PUBLIC, ours, 2, &call(40031)),
+        );
+        assert!(
+            arrives(&queue, 40031, 60),
+            "the call reaches the machine on its new tap, before any apply"
+        );
+    });
+}
