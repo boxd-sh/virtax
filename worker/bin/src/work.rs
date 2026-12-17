@@ -2857,6 +2857,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 tracing::info!(%id, %phase, socket = %socket.display(), "found a machine running");
                 runs::found(&self.shared.runs, &id, phase == Phase::Running);
                 run_freely(&mut orders, &id, &self.shared.maybe_slowed).await;
+                crate::waiting::found(&id);
                 self.shared.attach_vmm_telemetry(&socket, orders.clone());
                 self.shared.sockets_insert(&id, &socket);
                 let slot = self.slots.entry(id).or_default();

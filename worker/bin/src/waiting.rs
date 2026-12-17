@@ -113,17 +113,52 @@ fn set(machine: &MachineId, source: Source, why: Option<String>) {
         .reasons
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if let Some(now) = reasons.set(machine, source, why)
-        && let Some(report) = waiting.report.get()
-    {
+    if let Some(now) = reasons.set(machine, source, why) {
+        tell(waiting, machine, now);
+    }
+}
+
+fn tell(waiting: &Waiting, machine: &MachineId, now: Option<String>) {
+    #[cfg(test)]
+    TOLD.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((machine.clone(), now.clone()));
+    if let Some(report) = waiting.report.get() {
         report(machine, now);
     }
+}
+
+/// Every `waiting` told, in order, whatever reports it.
+#[cfg(test)]
+static TOLD: Mutex<Vec<(MachineId, Option<String>)>> = Mutex::new(Vec::new());
+
+/// What was told of `machine`'s `waiting`, in order.
+#[cfg(test)]
+pub fn told(machine: &MachineId) -> Vec<Option<String>> {
+    TOLD.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter(|(of, _)| of == machine)
+        .map(|(_, now)| now.clone())
+        .collect()
 }
 
 /// Has a machine's `waiting` told to the cluster: all its reasons together,
 /// or `None` once none is left. Once set, it stays.
 pub fn report_with(report: impl Fn(&MachineId, Option<String>) + Send + Sync + 'static) {
     let _ = waiting().report.set(Box::new(report));
+}
+
+/// Tells what holds `machine` back now, `None` when nothing does, though it
+/// did not change here: a worker that started again and found the machine
+/// running does not know what it told before, and the cluster keeps it.
+pub fn found(machine: &MachineId) {
+    let waiting = waiting();
+    let reasons = waiting
+        .reasons
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    tell(waiting, machine, reasons.joined(machine));
 }
 
 /// Says why `source` holds `machine` back, in place of what it said before.
