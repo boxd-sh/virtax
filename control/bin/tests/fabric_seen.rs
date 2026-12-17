@@ -293,3 +293,68 @@ async fn a_new_leader_counts_only_the_workers_it_has_heard_itself() {
     .await
     .expect("the test ends in time");
 }
+
+/// The endpoint a worker says in a usage report, with its links' sessions.
+fn endpoint(up: bool) -> virtax_cluster::proto::EndpointSeen {
+    virtax_cluster::proto::EndpointSeen {
+        r#as: 4_200_001_021,
+        endpoint: String::from("192.0.2.21"),
+        links: vec![virtax_cluster::proto::LinkSeen {
+            link: String::from("ens6f0np0"),
+            up,
+        }],
+    }
+}
+
+/// Reports `said` as worker-0's endpoint to the leader at `led` until the
+/// control node at `asked` answers worker-0 with it as its member's endpoint.
+async fn endpoint_reaches_the_member(
+    nodes: &mut [Node],
+    led: usize,
+    asked: usize,
+    proof: &Proof,
+    said: Option<virtax_cluster::proto::EndpointSeen>,
+) {
+    let mut cluster = ClusterClient::with_interceptor(nodes[asked].api.clone(), proof.clone());
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            let report = UsageRequest {
+                usage: Some(Usage {
+                    endpoint: said.clone(),
+                    ..usage(0, "net_none").usage.unwrap_or_default()
+                }),
+                ..usage(0, "net_none")
+            };
+            let _ = nodes[led].up.usage(report).await;
+            if let Ok(answer) = cluster
+                .node(cluster::NodeRequest {
+                    node: String::from("worker-0"),
+                })
+                .await
+                && let Some(cluster::node_answer::Node::Member(member)) = answer.into_inner().node
+                && member.endpoint == said
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the member's endpoint becomes {said:?}"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_s_reported_endpoint_becomes_its_member_s_endpoint_on_every_control_node() {
+    tokio::time::timeout(Duration::from_secs(150), async {
+        let directory = tempfile::tempdir().expect("a directory");
+        let (mut nodes, proof) = controls(directory.path(), 2).await;
+        let led = leader(&nodes, 0, &proof).await;
+        let other = 1 - led;
+        connected(&nodes, led, &proof).await;
+        endpoint_reaches_the_member(&mut nodes, led, other, &proof, Some(endpoint(true))).await;
+        endpoint_reaches_the_member(&mut nodes, led, other, &proof, Some(endpoint(false))).await;
+        endpoint_reaches_the_member(&mut nodes, led, led, &proof, None).await;
+    })
+    .await
+    .expect("the test ends in time");
+}

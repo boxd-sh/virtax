@@ -61,6 +61,11 @@ const LARGEST_VNI: u32 = virtax_fabric_names::Vni::MOST;
 /// A route target as written: the one rule, the fabric's names'.
 pub use virtax_fabric_names::is_target;
 
+/// A list of targets judged for its form, each target read once by the
+/// fabric's names' one rule: none given; more than [`TARGETS`] by value (two
+/// spellings of one target are one, as the fabric counts them, and what is
+/// no target counts once for each way it is written); then the first that
+/// is no target.
 pub fn targets(given: &[String], missing: model::no_targets::Missing) -> Result<(), Refusal> {
     if given.is_empty() {
         return Err(model::NoTargets {
@@ -68,13 +73,22 @@ pub fn targets(given: &[String], missing: model::no_targets::Missing) -> Result<
         }
         .into());
     }
-    if distinct(given) > TARGETS {
+    let read: Vec<Result<(u32, u32), &String>> = given
+        .iter()
+        .map(|text| {
+            text.parse::<virtax_fabric_names::RouteTarget>()
+                .map(virtax_fabric_names::RouteTarget::value)
+                .map_err(|_| text)
+        })
+        .collect();
+    let distinct = read.iter().collect::<std::collections::BTreeSet<_>>().len();
+    if distinct > TARGETS {
         return Err(model::OverLimit {
             what: model::over_limit::What::Targets as i32,
         }
         .into());
     }
-    match given.iter().find(|target| !is_target(target)) {
+    match read.into_iter().find_map(Result::err) {
         Some(target) => Err(model::NotATarget {
             target: target.clone(),
         }
@@ -84,21 +98,6 @@ pub fn targets(given: &[String], missing: model::no_targets::Missing) -> Result<
 }
 
 const TARGETS: usize = virtax_fabric_names::MOST_TARGETS;
-
-/// How many targets `given` names, by value: two spellings of one target are
-/// one, as the fabric counts them; what is no target counts once for each
-/// way it is written.
-fn distinct(given: &[String]) -> usize {
-    given
-        .iter()
-        .map(|text| {
-            text.parse::<virtax_fabric_names::RouteTarget>()
-                .map(virtax_fabric_names::RouteTarget::value)
-                .map_err(|_| text.as_str())
-        })
-        .collect::<std::collections::BTreeSet<_>>()
-        .len()
-}
 
 /// What a caller says of a routed network, judged for its form alone.
 pub fn evpn_form(evpn: &model::Evpn) -> Result<(), Refusal> {
