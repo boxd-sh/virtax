@@ -59,6 +59,9 @@ fn functions() -> String {
     .join("\n")
 }
 
+/// What a node's unit checks before it starts on a single node: the network is made, or it says where to look.
+const NOT_MADE: &str = "ExecStartPre=/bin/sh -c 'systemctl is-active --quiet virtax-single-node.service || { echo \"the network of this single node is not made, so this node has no address of its own to listen at: systemctl status virtax-single-node.service says why\" >&2; exit 1; }'";
+
 #[test]
 fn the_single_node_s_network_runs_its_set_up_after_the_host_s_network_and_takes_it_off_when_stopped()
  {
@@ -79,22 +82,29 @@ fn the_single_node_s_network_runs_its_set_up_after_the_host_s_network_and_takes_
         assert!(unit.lines().any(|said| said == line), "{line}\n{unit}");
     }
     let dropins = format!("{}\n", function("single_node_dropin"));
+    let wants = "[Unit]\nWants=virtax-single-node.service\nAfter=virtax-single-node.service\n";
+    assert_eq!(
+        sh(&format!(
+            "{dropins}single_node_dropin virtax-storage.service"
+        )),
+        wants,
+        "the storage server listens at no address"
+    );
     for unit in [
         "virtax-control.service",
         "virtax-console.service",
-        "virtax-storage.service",
         "virtax-worker.service",
     ] {
         assert_eq!(
             sh(&format!("{dropins}single_node_dropin {unit}")),
-            "[Unit]\nWants=virtax-single-node.service\nAfter=virtax-single-node.service\n"
+            format!("{wants}\n[Service]\n{NOT_MADE}\n")
         );
     }
     assert_eq!(
         sh(&format!(
             "{dropins}single_node_dropin virtax-ingress.service"
         )),
-        "[Unit]\nWants=virtax-single-node.service\nAfter=virtax-single-node.service\n\n[Service]\nNetworkNamespacePath=/run/netns/vx-ingress\n"
+        format!("{wants}\n[Service]\n{NOT_MADE}\nNetworkNamespacePath=/run/netns/vx-ingress\n")
     );
     assert!(!INSTALL_NODE.contains("Requires=virtax-single-node"));
 }
@@ -214,9 +224,10 @@ fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
 }
 
 /// The unit and a node's drop-in as install-node.sh writes them, under this machine's own systemd, named for this
-/// test alone, with stand-ins: the network takes two seconds to make and leaves a mark; the node fails at its start
-/// without the mark. A node started is started after the network is made (After=, nothing more), and a restart or a
-/// stop of the network is not carried to it (Wants=, never Requires=). Skipped, and said, without systemd.
+/// test alone, with stand-ins: the network takes two seconds to make, or fails when told to. A node started is
+/// started after the network is made (After=, nothing more); a restart or a stop of the network is not carried to it
+/// (Wants=, never Requires=); and a node whose network was not made does not start, its drop-in saying why. Skipped,
+/// and said, without systemd.
 #[test]
 #[ignore = "needs root and a machine systemd manages: ./check runs it with sudo"]
 fn as_root_a_node_starts_once_the_single_node_s_network_is_made_and_outlives_its_restart() {
@@ -237,6 +248,7 @@ fn as_root_a_node_starts_once_the_single_node_s_network_is_made_and_outlives_its
     let own = format!("vxsingle-{}", std::process::id());
     let dir = TempDir::new().expect("a directory");
     let mark = dir.path().join("made");
+    let fail = dir.path().join("fail");
     let network = sh(&format!(
         "{}\nsingle_node_unit",
         function("single_node_unit")
@@ -245,7 +257,11 @@ fn as_root_a_node_starts_once_the_single_node_s_network_is_made_and_outlives_its
     .filter(|line| !line.starts_with("EnvironmentFile=") && !line.starts_with("Before="))
     .map(|line| match line {
         l if l.starts_with("ExecStart=") => {
-            format!("ExecStart=/bin/sh -c 'sleep 2; touch {}'", mark.display())
+            format!(
+                "ExecStart=/bin/sh -c '[ ! -e {} ] && sleep 2 && touch {}'",
+                fail.display(),
+                mark.display()
+            )
         }
         l if l.starts_with("ExecStop=") => format!("ExecStop=/bin/rm -f {}", mark.display()),
         l => l.to_owned(),
@@ -260,10 +276,7 @@ fn as_root_a_node_starts_once_the_single_node_s_network_is_made_and_outlives_its
         "virtax-single-node.service",
         &format!("{own}-network.service"),
     );
-    let node = format!(
-        "[Service]\nExecStartPre=/bin/test -e {}\nExecStart=/bin/sleep infinity\n",
-        mark.display()
-    );
+    let node = "[Service]\nExecStart=/bin/sleep infinity\n".to_owned();
     let dropin_dir = units.join(format!("{own}-node.service.d"));
     std::fs::create_dir_all(&dropin_dir).expect("drop-in directory");
     let written = [
@@ -307,6 +320,20 @@ fn as_root_a_node_starts_once_the_single_node_s_network_is_made_and_outlives_its
         manager(&format!("stop {own}-network.service"));
         assert_eq!(state("node"), "active", "nor a stop");
         assert_eq!(pid(), running);
+
+        manager(&format!("stop {own}-node.service"));
+        std::fs::write(&fail, "").expect("the network is told to fail");
+        drop(
+            Command::new("systemctl")
+                .args(["start", &format!("{own}-node.service")])
+                .output(),
+        );
+        assert_ne!(state("network"), "active");
+        assert_ne!(
+            state("node"),
+            "active",
+            "a node whose network was not made does not start"
+        );
     });
     drop(
         Command::new("systemctl")

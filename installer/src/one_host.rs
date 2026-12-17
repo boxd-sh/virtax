@@ -415,6 +415,24 @@ pub(crate) fn local_port_range(said: &str) -> Option<(u16, u16)> {
     }
 }
 
+/// What each host of the file is given of a single node's network, once per host as ssh reaches it: on a single node
+/// its host the set-up's arguments, on any other cluster every host none (the file removed).
+pub(crate) fn single_node_files(spec: &ClusterSpec) -> Vec<(String, Option<String>)> {
+    let mut targets: Vec<&str> = nodes(spec).into_iter().map(|(_, _, ssh)| ssh).collect();
+    targets.sort_unstable();
+    targets.dedup();
+    match &spec.single_node {
+        Some(single) => targets
+            .into_iter()
+            .map(|target| (target.to_owned(), Some(single.env())))
+            .collect(),
+        None => targets
+            .into_iter()
+            .map(|target| (target.to_owned(), None))
+            .collect(),
+    }
+}
+
 /// The nodes of the file, how each is reached: kind, name, ssh.
 fn nodes(spec: &ClusterSpec) -> Vec<(&'static str, &str, &str)> {
     spec.control

@@ -319,3 +319,95 @@ fn a_range_is_not_picked_where_it_meets_a_range_of_the_cluster() {
         Ok(range("172.31.255.248/29"))
     );
 }
+
+#[test]
+fn a_single_node_s_host_is_given_its_file_and_every_host_of_another_cluster_has_it_removed() {
+    use crate::one_host::single_node_files;
+    let mut spec = ClusterSpec::parse(SINGLE_NODE).expect("the starter");
+    place(
+        &mut spec,
+        OneHost {
+            host: Ipv4Addr::new(192, 0, 2, 10),
+            range: range("10.255.255.248/29"),
+        },
+    )
+    .expect("placed");
+    let env = spec.single_node.as_ref().expect("a single node").env();
+    assert_eq!(
+        single_node_files(&spec),
+        [("ubuntu@192.0.2.10".to_owned(), Some(env))]
+    );
+    let edited = SINGLE_NODE.replacen(
+        "name = \"worker-0\"\n",
+        "name = \"worker-0\"\nssh = \"ubuntu@192.0.2.20\"\nat = \"192.0.2.20\"\n",
+        1,
+    );
+    let spec = ClusterSpec::parse(&edited).expect("a file edited to two hosts");
+    assert_eq!(
+        single_node_files(&spec),
+        [
+            ("ubuntu@192.0.2.10".to_owned(), None),
+            ("ubuntu@192.0.2.20".to_owned(), None),
+        ],
+        "the host that was a single node has the file removed, and so the network taken off"
+    );
+}
+
+/// The run writes nothing to a host before its last refusal: the single node's file is written after the check of
+/// the only worker's machines, and no host file is written in `run` before the control nodes' install.
+#[test]
+fn a_single_node_s_file_is_written_after_the_last_refusal() {
+    let up = include_str!("up.rs");
+    let run = &up[up.find("pub async fn run(").expect("run")..];
+    let run = &run[..run.find("\n}\n").expect("run ends")];
+    let at = |step: &str| run.find(step).unwrap_or_else(|| panic!("run takes {step}"));
+    let first_change = at("single_node_files(");
+    for refusal in [
+        "preflight(",
+        "one_host::look(",
+        "rules_followed(",
+        "somewhere_to_move(",
+    ] {
+        assert!(
+            at(refusal) < first_change,
+            "{refusal} comes before the file"
+        );
+    }
+    assert!(first_change < at("install_controls("));
+    assert!(
+        !run[..at("install_controls(")].contains("write_root_file"),
+        "no host is written before the control nodes' install but the single node's file"
+    );
+}
+
+/// The set-up's spans and the worker's are one fact given twice: both are made from the one list of spans.
+#[test]
+fn the_set_up_and_the_worker_are_given_the_same_spans() {
+    let mut spec = ClusterSpec::parse(&SINGLE_NODE.replace(
+        "only = [{ from = 30000, to = 32767 }]",
+        "only = [{ from = 30000, to = 32767 }, { from = 25565, to = 25565 }]",
+    ))
+    .expect("valid");
+    place(
+        &mut spec,
+        OneHost {
+            host: Ipv4Addr::new(192, 0, 2, 10),
+            range: range("10.255.255.248/29"),
+        },
+    )
+    .expect("placed");
+    let spans = |text: &str| -> Vec<String> {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        words
+            .windows(2)
+            .filter(|pair| pair[0] == "--public-ports")
+            .map(|pair| pair[1].trim_end_matches('"').to_owned())
+            .collect()
+    };
+    let set_up = spans(&spec.single_node.as_ref().expect("a single node").env());
+    let temp = TempDir::new().expect("a directory");
+    let state = ClusterState::load_or_init(temp.path(), true).expect("a state");
+    let worker = spans(&render_all(&spec, &state).expect("rendered").workers[0].worker_env);
+    assert_eq!(set_up, ["30000-32767", "25565-25565"]);
+    assert_eq!(worker, set_up);
+}

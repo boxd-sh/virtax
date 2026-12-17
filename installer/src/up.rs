@@ -312,15 +312,6 @@ pub async fn run(
         crate::one_host::place(&mut spec, one)?;
         spec.validate()?;
         rendered = render_all(&spec, &state)?;
-        if let (Some(single), Some(node)) = (&spec.single_node, spec.control.first()) {
-            crate::ssh::write_root_file(
-                &node.ssh,
-                crate::one_host::SINGLE_NODE_ENV,
-                &single.env(),
-                "0644",
-            )
-            .await?;
-        }
         println!(
             "virtax-install: every node is on one host, a single node: each takes an address of its own from {} (worker {}, ingress {}, control {}); the API is reached at {}",
             one.range,
@@ -337,6 +328,7 @@ pub async fn run(
     rules_followed(&spec, &manifest, &state, changes_a_running_cluster).await?;
     somewhere_to_move(&spec, &rendered, &manifest.version, &state).await?;
 
+    single_node_files(&spec).await?;
     install_controls(&spec, &rendered, base_url, &manifest.version).await?;
     ensure_operator_key(&spec, &mut state).await?;
 
@@ -706,6 +698,34 @@ async fn somewhere_to_move(
         Some(failure) => Err(failure.into()),
         None => Ok(()),
     }
+}
+
+/// The first change of a run, after its last refusal: on a single node, what makes its network is written to its
+/// host before control is installed there; on any other cluster it is removed from every node's host, so that a host
+/// that was a single node is taken back from it as its nodes are installed again (install-node.sh takes the network
+/// off a host without the file).
+async fn single_node_files(spec: &ClusterSpec) -> Result<()> {
+    for (target, env) in crate::one_host::single_node_files(spec) {
+        match env {
+            Some(env) => {
+                ssh::write_root_file(&target, crate::one_host::SINGLE_NODE_ENV, &env, "0644")
+                    .await?;
+            }
+            None => {
+                let removed = ssh::run(
+                    &target,
+                    &format!("sudo rm -fv -- {}", crate::one_host::SINGLE_NODE_ENV),
+                )
+                .await?;
+                if !removed.stdout.trim().is_empty() {
+                    println!(
+                        "virtax-install: {target} is no single node any more: its single node's network is taken off as its nodes are installed"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The higher of the rules answered so far and `rules`: every control node

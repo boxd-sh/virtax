@@ -650,8 +650,15 @@ UNIT
 # runs in the namespace it is set apart in.
 single_node_dropin() {
     printf '[Unit]\nWants=virtax-single-node.service\nAfter=virtax-single-node.service\n'
+    if [ "$1" = "virtax-storage.service" ]; then
+        return 0
+    fi
+    # A node that listens at an address the network gives would fail to bind it, again and again, without naming why.
+    # shellcheck disable=SC2016 # the line is the unit's
+    printf '\n[Service]\nExecStartPre=/bin/sh -c %s\n' \
+        "'systemctl is-active --quiet virtax-single-node.service || { echo \"the network of this single node is not made, so this node has no address of its own to listen at: systemctl status virtax-single-node.service says why\" >&2; exit 1; }'"
     if [ "$1" = "virtax-ingress.service" ]; then
-        printf '\n[Service]\nNetworkNamespacePath=/run/netns/vx-ingress\n'
+        printf 'NetworkNamespacePath=/run/netns/vx-ingress\n'
     fi
 }
 
