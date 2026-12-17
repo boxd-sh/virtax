@@ -195,6 +195,12 @@ enum Heard {
 struct StandIn {
     heard: Arc<Mutex<Vec<Heard>>>,
     known: Arc<Mutex<BTreeSet<String>>>,
+    /// How many holds still to answer that nothing could be recorded.
+    unrecorded: Arc<Mutex<usize>>,
+    /// The addresses it refuses as outside their network's range.
+    outside: Arc<Mutex<BTreeSet<String>>>,
+    /// Every hold it was asked, refused or not, by address.
+    asked: Arc<Mutex<Vec<String>>>,
 }
 
 impl StandIn {
@@ -260,6 +266,33 @@ impl Speaker for StandIn {
         if !self.known.lock().unwrap().contains(&request.network) {
             return Err(Status::not_found(
                 "the speaker was not told of this network",
+            ));
+        }
+        self.asked.lock().unwrap().push(request.address.clone());
+        {
+            let mut unrecorded = self.unrecorded.lock().unwrap();
+            if *unrecorded > 0 {
+                *unrecorded -= 1;
+                return Err(virtax_program::failure(
+                    tonic::Code::Unavailable,
+                    "what the speaker announces could not be recorded",
+                    "virtax.fabric.NotRecorded",
+                    &proto::NotRecorded {
+                        why: String::from("the disk is full"),
+                    },
+                ));
+            }
+        }
+        if self.outside.lock().unwrap().contains(&request.address) {
+            return Err(virtax_program::failure(
+                tonic::Code::InvalidArgument,
+                "the address is outside the range of its network",
+                "virtax.fabric.OutsideRange",
+                &proto::OutsideRange {
+                    network: request.network.clone(),
+                    address: request.address.clone(),
+                    range: String::from("172.16.0.0/24"),
+                },
             ));
         }
         self.says(Heard::Hold(request.network, request.address.clone()));
@@ -745,4 +778,101 @@ async fn what_the_speaker_answered_for_stands_while_it_is_away() {
     );
     stop.cancel();
     telling.await.unwrap();
+}
+
+impl StandIn {
+    fn asked_for(&self, address: Ipv4Addr) -> usize {
+        self.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|asked| **asked == address.to_string())
+            .count()
+    }
+}
+
+#[tokio::test]
+async fn a_speaker_that_cannot_record_is_told_again_until_it_does_and_is_never_taken_as_away() {
+    let directory = tempfile::tempdir().unwrap();
+    let at = socket(&directory);
+    let stand_in = StandIn::default();
+    *stand_in.unrecorded.lock().unwrap() = 2;
+    let serving = serve(&stand_in, &at);
+    let (wanted, telling) = watch::channel(None);
+    wanted.send_replace(Some(told(&[("n", network(1, &[]))])));
+    let (said, mut saying) = watch::channel(None::<Said>);
+    let stop = CancellationToken::new();
+    let telling = tokio::spawn(super::tell(
+        at.clone(),
+        telling,
+        watch::channel(Told::new()).0,
+        said,
+        stop.clone(),
+    ));
+    until("told", || !stand_in.heard().is_empty()).await;
+    wanted.send_replace(Some(told(&[("n", network(1, &[A]))])));
+    until("held once it records", || {
+        stand_in
+            .heard()
+            .contains(&Heard::Hold(String::from("n"), A.to_string()))
+    })
+    .await;
+    assert_eq!(stand_in.asked_for(A), 3, "asked twice in vain, then held");
+    assert!(
+        saying.borrow_and_update().is_some(),
+        "a speaker that answers is not taken as away"
+    );
+    stop.cancel();
+    telling.await.unwrap();
+    serving.end().await;
+}
+
+#[tokio::test]
+async fn a_net_the_speaker_refuses_as_outside_its_range_is_left_out_until_the_range_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let at = socket(&directory);
+    let stand_in = StandIn::default();
+    stand_in.outside.lock().unwrap().insert(B.to_string());
+    let serving = serve(&stand_in, &at);
+    let (wanted, telling) = watch::channel(None);
+    wanted.send_replace(Some(told(&[("n", network(1, &[]))])));
+    let stop = CancellationToken::new();
+    let telling = tokio::spawn(super::tell(
+        at.clone(),
+        telling,
+        watch::channel(Told::new()).0,
+        watch::channel(None).0,
+        stop.clone(),
+    ));
+    until("told", || !stand_in.heard().is_empty()).await;
+    wanted.send_replace(Some(told(&[("n", network(1, &[A, B]))])));
+    until("the other net held", || {
+        stand_in
+            .heard()
+            .contains(&Heard::Hold(String::from("n"), A.to_string()))
+    })
+    .await;
+    until("the refused one asked", || stand_in.asked_for(B) >= 1).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(
+        stand_in.asked_for(B),
+        1,
+        "the refused net is not told again every second"
+    );
+
+    stand_in.outside.lock().unwrap().clear();
+    let mut wider = network(1, &[A, B]);
+    wider.range = String::from("172.16.0.0/16");
+    wanted.send_replace(Some(told(&[("n", wider)])));
+    until("told again under the new range", || {
+        stand_in.heard().iter().any(|heard| match heard {
+            Heard::Connect(network) => network == "n",
+            Heard::Hold(_, address) => *address == B.to_string(),
+            _ => false,
+        })
+    })
+    .await;
+    stop.cancel();
+    telling.await.unwrap();
+    serving.end().await;
 }

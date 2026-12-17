@@ -384,11 +384,36 @@ enum Failed {
     Absent(String),
     /// The speaker no longer knows a network it was told of.
     Forgot,
+    /// The speaker is there but could not record what it announces, so
+    /// nothing of the request changed: asked again, it may be.
+    NotRecorded(String),
+    /// The speaker refused a net whose address is outside its network's
+    /// range.
+    OutsideRange {
+        network: String,
+        address: Ipv4Addr,
+        range: String,
+    },
     /// The speaker refused what it was told.
     Refused(tonic::Status),
 }
 
 fn failed(status: tonic::Status) -> Failed {
+    if let Some(not) =
+        virtax_program::failure_detail::<proto::NotRecorded>(&status, "virtax.fabric.NotRecorded")
+    {
+        return Failed::NotRecorded(not.why);
+    }
+    if let Some(outside) =
+        virtax_program::failure_detail::<proto::OutsideRange>(&status, "virtax.fabric.OutsideRange")
+        && let Ok(address) = outside.address.parse()
+    {
+        return Failed::OutsideRange {
+            network: outside.network,
+            address,
+            range: outside.range,
+        };
+    }
     match status.code() {
         Code::NotFound => Failed::Forgot,
         Code::InvalidArgument | Code::FailedPrecondition | Code::OutOfRange => {
@@ -412,8 +437,20 @@ async fn within<T>(
 
 /// The networks of `wanted` the speaker would take, each one it would not
 /// said once.
-fn fit(wanted: &Told, refused: &mut BTreeMap<String, Network>) -> Told {
+/// What of `wanted` the speaker is told: a network it would refuse is left
+/// out, and so is each net it refused as outside its range (`outside`, kept
+/// only while the net and its range are still wanted as they were).
+fn fit(
+    wanted: &Told,
+    refused: &mut BTreeMap<String, Network>,
+    outside: &mut BTreeMap<(String, Ipv4Addr), String>,
+) -> Told {
     refused.retain(|id, network| wanted.get(id) == Some(network));
+    outside.retain(|(id, address), range| {
+        wanted
+            .get(id)
+            .is_some_and(|network| network.nets.contains(address) && network.range == *range)
+    });
     wanted
         .iter()
         .filter(|(id, network)| match network.unfit() {
@@ -425,7 +462,12 @@ fn fit(wanted: &Told, refused: &mut BTreeMap<String, Network>) -> Told {
                 false
             }
         })
-        .map(|(id, network)| (id.clone(), network.clone()))
+        .map(|(id, network)| {
+            let mut told = network.clone();
+            told.nets
+                .retain(|address| !outside.contains_key(&(id.clone(), *address)));
+            (id.clone(), told)
+        })
         .collect()
 }
 
@@ -435,6 +477,12 @@ struct Talk {
     known_at: Option<u64>,
     told: Told,
     refused: BTreeMap<String, Network>,
+    /// The nets the speaker refused as outside their network's range, with
+    /// the range they were refused under: left out until either changes.
+    outside: BTreeMap<(String, Ipv4Addr), String>,
+    /// Whether the speaker's last answer was that it could not record what
+    /// it announces: said once, until it records again.
+    unrecorded: bool,
     absent: Option<String>,
     sessions: Sessions,
     passed_over: BTreeMap<String, u32>,
@@ -450,6 +498,8 @@ impl Talk {
             known_at: None,
             told: Told::new(),
             refused: BTreeMap::new(),
+            outside: BTreeMap::new(),
+            unrecorded: false,
             absent: None,
             sessions: Sessions::default(),
             passed_over: BTreeMap::new(),
@@ -487,7 +537,7 @@ impl Talk {
     }
 
     async fn know(&mut self, wanted: &Told) -> Result<(), Failed> {
-        let told = fit(wanted, &mut self.refused);
+        let told = fit(wanted, &mut self.refused, &mut self.outside);
         let request = proto::KnowRequest {
             connected: told
                 .iter()
@@ -565,7 +615,7 @@ impl Talk {
         if !self.knows() {
             return self.know(wanted).await;
         }
-        let fitting = fit(wanted, &mut self.refused);
+        let fitting = fit(wanted, &mut self.refused, &mut self.outside);
         for step in steps(&self.told, &fitting) {
             match self.step(&step).await {
                 Ok(()) => {}
@@ -667,8 +717,44 @@ impl Talk {
     }
 
     fn handle(&mut self, result: Result<(), Failed>) {
+        if self.unrecorded && !matches!(result, Err(Failed::NotRecorded(_))) {
+            self.unrecorded = false;
+            if result.is_ok() {
+                tracing::info!("the speaker records what it announces again");
+            }
+        }
         match result {
             Ok(()) => self.there(),
+            Err(Failed::NotRecorded(why)) => {
+                self.there();
+                if !self.unrecorded {
+                    self.unrecorded = true;
+                    tracing::warn!(
+                        why,
+                        "the speaker could not record what it announces, so nothing it was told changed: it is told again each second until it records it"
+                    );
+                }
+            }
+            Err(Failed::OutsideRange {
+                network,
+                address,
+                range,
+            }) => {
+                self.there();
+                tracing::error!(
+                    %network,
+                    %address,
+                    range,
+                    "the speaker refused a net whose address is outside its network's range: that net is not announced, the rest are, and it is told again once its address or the range changes"
+                );
+                // Kept under the range this worker told, which is what it
+                // compares with: the speaker may write a range otherwise.
+                let told = self
+                    .told
+                    .get(&network)
+                    .map_or(range, |known| known.range.clone());
+                self.outside.insert((network, address), told);
+            }
             Err(Failed::Absent(why)) => self.away(why),
             Err(Failed::Forgot) => self.known_at = None,
             Err(Failed::Refused(status)) => {
