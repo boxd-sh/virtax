@@ -456,11 +456,14 @@ impl PoolIo for Gated {
     }
 }
 
+/// A write the pool holds: where, what, and whom to answer.
+type HeldWrite = (u64, Arc<[u8]>, WriteDone);
+
 /// A pool whose queued writes, those the push makes, are held until they
 /// are let go, or failed: nothing written reaches it, though it has room.
 struct WritesHeld {
     pool: Arc<FilePool>,
-    held: Mutex<Option<Vec<(u64, Arc<[u8]>, WriteDone)>>>,
+    held: Mutex<Option<Vec<HeldWrite>>>,
     failing: AtomicBool,
 }
 
