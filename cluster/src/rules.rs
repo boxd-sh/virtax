@@ -156,22 +156,6 @@ pub fn raisable(state: &State, controls: &[String]) -> Option<u32> {
     .then_some(newest)
 }
 
-/// Whether every node that runs, each control node and each member that is
-/// alive, has said it runs `build`. Only then may a change carry what only
-/// this build knows: a node of another build would apply it without that
-/// part, and its copy of the state would differ from the others for good.
-pub fn all_run(state: &State, build: &str) -> bool {
-    state
-        .table::<Members>()
-        .in_order()
-        .filter(|member| member.health() == proto::Health::Alive)
-        .all(|member| member.build.as_deref() == Some(build))
-        && state
-            .table::<ControlBuilds>()
-            .in_order()
-            .all(|theirs| theirs.build == build)
-}
-
 /// Whether every node the state knows can apply `rules`, judged from the
 /// state alone, as each node does when it applies a raise and as the leader
 /// does before it proposes one.

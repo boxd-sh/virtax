@@ -823,6 +823,77 @@ fn two_networks_of_one_routed_network_may_not_overlap_and_one_of_another_may() {
 }
 
 #[test]
+fn in_a_roll_a_worker_back_on_another_build_takes_machines_of_a_connected_network_at_once() {
+    let mut state = at(7);
+    worker(&mut state, "w-1");
+    worker(&mut state, "w-2");
+    done::<proto::Noted>(&endpoint(&mut state, "w-1", true));
+    done::<proto::Noted>(&endpoint(&mut state, "w-2", true));
+    done::<model::Network>(&connected(&mut state, "a", Some("172.16.4.0/24"), 10042));
+    let made: proto::Placed = done(&machine(&mut state, "m-1", vec![net("a", "")], "w-1"));
+    assert_eq!(made.on.as_deref(), Some("w-1"));
+    done::<proto::Placed>(&apply_to(
+        &mut state,
+        change(Change::Reported(proto::Reported {
+            reported: Some(proto::reported::Reported::Transition(proto::Transition {
+                machine: String::from("m-1"),
+                to: Phase::Running as i32,
+                on: String::from("w-1"),
+            })),
+            ..Default::default()
+        })),
+    ));
+
+    let back = crate::proposer::built_told(
+        &state,
+        "w-2",
+        "b7-next",
+        Some(crate::proto::Applies { from: 5, to: 7 }),
+        None,
+    )
+    .expect("w-2's new build is told");
+    done::<proto::Noted>(&apply_to(&mut state, change(Change::Built(back))));
+    let member = |state: &State, name: &str| {
+        state
+            .table::<Members>()
+            .get(&String::from(name))
+            .map(|member| (member.build.clone(), member.applies))
+    };
+    assert_eq!(
+        member(&state, "w-2"),
+        Some((
+            Some(String::from("b7-next")),
+            Some(crate::proto::Applies { from: 5, to: 7 })
+        )),
+        "w-2 keeps a range on its new build"
+    );
+    assert_eq!(
+        member(&state, "w-1").and_then(|(build, _)| build),
+        Some(String::from("b7")),
+        "while w-1 still runs the old one"
+    );
+
+    let placed: proto::Placed = done(&machine(&mut state, "m-2", vec![net("a", "")], "w-2"));
+    assert_eq!(
+        placed.on.as_deref(),
+        Some("w-2"),
+        "a machine of the connected network is placed on the worker already rolled"
+    );
+    let moved = apply_to(
+        &mut state,
+        change(Change::MoveMachine(proto::MoveMachine {
+            machine: String::from("m-1"),
+            to: String::from("w-2"),
+            ..Default::default()
+        })),
+    );
+    assert!(
+        matches!(moved, Outcome::Done(_)),
+        "and one is moved there to empty the worker still to roll: {moved:?}"
+    );
+}
+
+#[test]
 fn a_worker_whose_build_cannot_follow_the_seventh_rules_is_never_named_for_a_connected_net() {
     let mut state = at(7);
     worker(&mut state, "w-1");

@@ -864,6 +864,42 @@ pub(crate) fn endpoint_told(
 #[cfg(test)]
 mod endpoint_told_tests;
 
+/// The record of the build a member `from` says it runs, with the rules it
+/// applies and its size, when that differs from what `agreed` holds of it:
+/// what the leader proposes. The rules are told as the node says them,
+/// whatever build the other nodes run, so that a node that comes back on
+/// another build in a roll keeps a range and is not taken for one that
+/// knows nothing; every build since the rules were numbered applies a Built
+/// that carries them alike. None for a node that is not a member.
+pub(crate) fn built_told(
+    agreed: &crate::state::State,
+    from: &str,
+    build: &str,
+    applies: Option<crate::proto::Applies>,
+    size: Option<crate::proto::Sized>,
+) -> Option<crate::proto::Built> {
+    let member = agreed
+        .table::<crate::state::Members>()
+        .get(&from.to_owned())?;
+    let applies_known = applies.is_none() || member.applies == applies;
+    let size = size.filter(|size| {
+        crate::rules::sixth(agreed)
+            && (member.cpus, member.memory_total) != (Some(size.cpus), Some(size.memory_total))
+    });
+    if member.build.as_deref() == Some(build) && applies_known && size.is_none() {
+        return None;
+    }
+    Some(crate::proto::Built {
+        node: from.to_owned(),
+        build: build.to_owned(),
+        applies,
+        size,
+    })
+}
+
+#[cfg(test)]
+mod built_told_tests;
+
 impl Nodes {
     async fn record_build(
         &self,
@@ -874,35 +910,11 @@ impl Nodes {
     ) {
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
         let state = self.repository.agreed().1;
-        let recorded = state
-            .table::<crate::state::Members>()
-            .get(&from.to_owned())
-            .map(|member| {
-                (
-                    member.build.as_deref(),
-                    member.applies,
-                    (member.cpus, member.memory_total),
-                )
-            });
-        let Some((recorded, recorded_applies, recorded_size)) = recorded else {
+        let Some(built) = built_told(&state, from, build, applies, size).filter(|_| leading) else {
             return;
         };
-        let applies = applies.filter(|_| crate::rules::all_run(&state, crate::BUILD));
-        let applies_known = applies.is_none() || recorded_applies == applies;
-        let size = size.filter(|size| {
-            crate::rules::sixth(&state)
-                && recorded_size != (Some(size.cpus), Some(size.memory_total))
-        });
-        if !leading || (recorded == Some(build) && applies_known && size.is_none()) {
-            return;
-        }
         let change = Change {
-            change: Some(crate::proto::change::Change::Built(crate::proto::Built {
-                node: from.to_owned(),
-                build: build.to_owned(),
-                applies,
-                size,
-            })),
+            change: Some(crate::proto::change::Change::Built(built)),
         };
         if let Err(error) = self.proposer.propose(change).await {
             tracing::warn!(%error, node = from, "the node's build is not recorded");
