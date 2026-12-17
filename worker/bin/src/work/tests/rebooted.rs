@@ -16,6 +16,88 @@ struct Host {
     serving: CancellationToken,
 }
 
+/// The host's cluster, with the routes its state gives each net of the
+/// cluster's own: a worker that routes applies, as on a real cluster.
+struct Routed {
+    local: Arc<Local>,
+}
+
+impl Cluster for Routed {
+    fn node(&self) -> &NodeName {
+        self.local.node()
+    }
+
+    fn state(&self) -> Arc<State> {
+        self.local.state()
+    }
+
+    fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.local.changes()
+    }
+
+    fn position(&self) -> u64 {
+        self.local.position()
+    }
+
+    fn register(&self, change: Change) {
+        self.local.register(change);
+    }
+
+    async fn decide(&self, change: Change) -> Result<(), String> {
+        self.local.decide(change).await
+    }
+
+    async fn grant(
+        &self,
+        layer: &crate::state::AnyLayer,
+    ) -> Result<crate::state::Placed, crate::state::Refused> {
+        self.local.grant(layer).await
+    }
+
+    async fn usage(&self, usage: virtax_cluster::Usage) {
+        self.local.usage(usage).await;
+    }
+
+    fn routes(&self, tap: &dyn Fn(&str, &str) -> String) -> Option<virtax_network::Routes> {
+        use virtax_network::{Egress, NetRoute, NetworkId, Place, Position, Routes, Scope};
+        let state = self.local.state();
+        let node = self.local.node();
+        let nets = state
+            .machines
+            .iter()
+            .filter(|(_, machine)| machine.on.as_ref() == Some(node))
+            .flat_map(|(id, machine)| {
+                machine.shape.nets.iter().filter_map(move |net| {
+                    Some(NetRoute {
+                        scope: Scope::Cluster,
+                        address: net.address.parse().ok()?,
+                        network: NetworkId::new("own"),
+                        place: Place::Here {
+                            tap: tap(&id.0, &net.name.0).parse().ok()?,
+                        },
+                        egress: Egress::Everything,
+                        at: Position(self.local.position()),
+                        owner: id.0.clone(),
+                        name: net.name.0.clone(),
+                    })
+                })
+            })
+            .collect();
+        Some(Routes {
+            nets,
+            ..Routes::default()
+        })
+    }
+
+    fn connected(&self) -> crate::speaker::Told {
+        self.local.connected()
+    }
+
+    fn follows_now(&self) -> bool {
+        self.local.follows_now()
+    }
+}
+
 struct Working {
     stop: CancellationToken,
     working: tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -65,9 +147,28 @@ impl Host {
     }
 
     fn work(&self, network: Option<Arc<Mutex<virtax_network::Network>>>) -> Working {
+        self.work_with(self.local.clone(), network)
+    }
+
+    /// A worker whose cluster gives the routes of its state, so that its
+    /// passes apply.
+    fn work_routed(&self, network: Arc<Mutex<virtax_network::Network>>) -> Working {
+        self.work_with(
+            Arc::new(Routed {
+                local: self.local.clone(),
+            }),
+            Some(network),
+        )
+    }
+
+    fn work_with<C: Cluster + 'static>(
+        &self,
+        cluster: Arc<C>,
+        network: Option<Arc<Mutex<virtax_network::Network>>>,
+    ) -> Working {
         let path = self.directory.path();
         let worker = Worker::new(Parts {
-            cluster: self.local.clone(),
+            cluster,
             link: Link::open(path.join("link.sock"), self.local.clone()),
             memory: Arc::new(self.memory.clone()),
             processes: self.processes.clone(),
@@ -270,6 +371,48 @@ fn run(command: &str, arguments: &[&str]) {
     assert!(status.success(), "{command} {arguments:?}");
 }
 
+/// A network namespace of this thread's own made fit for a network: lo up,
+/// the device the network makes (or a veth in its place where dummies are
+/// not made), and the bpf file system.
+fn prepare_the_namespace() {
+    run("ip", &["link", "set", "lo", "up"]);
+    let dummies = std::process::Command::new("ip")
+        .args(["link", "add", "vx-probe", "type", "dummy"])
+        .status()
+        .is_ok_and(|status| status.success());
+    match dummies {
+        true => run("ip", &["link", "del", "vx-probe"]),
+        false => {
+            run(
+                "ip",
+                &[
+                    "link",
+                    "add",
+                    "virtax-net0",
+                    "type",
+                    "veth",
+                    "peer",
+                    "name",
+                    "virtax-net0p",
+                ],
+            );
+            run("ip", &["link", "set", "virtax-net0", "arp", "off"]);
+            // Up at its far end too, so that the device has a carrier and
+            // takes the routes to the nets, as a dummy one does.
+            run("ip", &["link", "set", "virtax-net0p", "up"]);
+        }
+    }
+    let bpf = std::fs::read_to_string("/proc/mounts")
+        .unwrap()
+        .lines()
+        .any(|line| {
+            line.split_whitespace().nth(1) == Some("/sys/fs/bpf") && line.contains(" bpf ")
+        });
+    if !bpf {
+        run("mount", &["-t", "bpf", "bpf", "/sys/fs/bpf"]);
+    }
+}
+
 fn open_network(pins: &std::path::Path) -> Arc<Mutex<virtax_network::Network>> {
     let network = virtax_network::Network::open(virtax_network::Settings {
         addresses: "10.64.0.0/16".parse().expect("a block"),
@@ -319,40 +462,7 @@ fn as_root_a_machine_started_again_after_its_host_restarted_has_its_tap_up_on_a_
                 // SAFETY: unshare touches no memory; CLONE_NEWNET moves only this thread, and the threads it starts, to a network namespace of their own.
                 let unshared = unsafe { libc::unshare(libc::CLONE_NEWNET) };
                 assert_eq!(unshared, 0, "unshare: {}", std::io::Error::last_os_error());
-                run("ip", &["link", "set", "lo", "up"]);
-                let dummies = std::process::Command::new("ip")
-                    .args(["link", "add", "vx-probe", "type", "dummy"])
-                    .status()
-                    .is_ok_and(|status| status.success());
-                match dummies {
-                    true => run("ip", &["link", "del", "vx-probe"]),
-                    false => {
-                        run(
-                            "ip",
-                            &[
-                                "link",
-                                "add",
-                                "virtax-net0",
-                                "type",
-                                "veth",
-                                "peer",
-                                "name",
-                                "virtax-net0p",
-                            ],
-                        );
-                        run("ip", &["link", "set", "virtax-net0", "arp", "off"]);
-                    }
-                }
-                let bpf = std::fs::read_to_string("/proc/mounts")
-                    .unwrap()
-                    .lines()
-                    .any(|line| {
-                        line.split_whitespace().nth(1) == Some("/sys/fs/bpf")
-                            && line.contains(" bpf ")
-                    });
-                if !bpf {
-                    run("mount", &["-t", "bpf", "bpf", "/sys/fs/bpf"]);
-                }
+                prepare_the_namespace();
                 let pins = |boot: u32| {
                     std::path::PathBuf::from(format!(
                         "/sys/fs/bpf/virtax-worker-test-{}-{boot}",
@@ -390,6 +500,75 @@ fn as_root_a_machine_started_again_after_its_host_restarted_has_its_tap_up_on_a_
                 });
                 drop(runtime);
                 drop(std::fs::remove_dir_all(pins(2)));
+            })
+            .join()
+            .expect("the test's thread");
+    });
+}
+
+/// Whether the network's device has a route to `address`.
+fn routed(address: &str) -> bool {
+    std::process::Command::new("ip")
+        .args(["route", "show", "dev", "virtax-net0"])
+        .output()
+        .ok()
+        .is_some_and(|shown| String::from_utf8_lossy(&shown.stdout).contains(address))
+}
+
+/// On a real network, with no change of the cluster: the route to a running
+/// machine's net on the network's device, deleted by something else on the
+/// host, is back within one look (at most every 30 s, on the 5 s tick), as
+/// an apply on every agreed change put it back before passes applied only
+/// what changed.
+#[test]
+#[ignore = "needs root: ./check runs it with sudo"]
+fn as_root_a_route_deleted_behind_the_worker_is_back_within_a_look() {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                // SAFETY: unshare touches no memory; CLONE_NEWNET moves only this thread, and the threads it starts, to a network namespace of their own.
+                let unshared = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+                assert_eq!(unshared, 0, "unshare: {}", std::io::Error::last_os_error());
+                prepare_the_namespace();
+                // The worker's own address, which its routes to the nets name
+                // as their source, as a host has it.
+                run("ip", &["address", "add", "10.50.0.1/32", "dev", "lo"]);
+                let pins = std::path::PathBuf::from(format!(
+                    "/sys/fs/bpf/virtax-worker-look-{}",
+                    std::process::id()
+                ));
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    let host = Host::new().await;
+                    let network = open_network(&pins);
+                    let working = host.work_routed(Arc::clone(&network));
+                    host.create().await;
+                    host.runs().await;
+                    let started = std::time::Instant::now();
+                    while !routed(ADDRESS) && started.elapsed() < Duration::from_secs(10) {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    assert!(routed(ADDRESS), "the machine's net is routed");
+                    run("ip", &["route", "del", ADDRESS, "dev", "virtax-net0"]);
+                    assert!(!routed(ADDRESS), "the route is gone");
+                    let deleted = std::time::Instant::now();
+                    while !routed(ADDRESS) && deleted.elapsed() < Duration::from_secs(45) {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    assert!(
+                        routed(ADDRESS),
+                        "the route is back within a look, with no change of the cluster"
+                    );
+                    eprintln!("the route came back after {:?}", deleted.elapsed());
+                    working.end().await;
+                    host.end();
+                });
+                drop(runtime);
+                drop(std::fs::remove_dir_all(pins));
             })
             .join()
             .expect("the test's thread");

@@ -926,6 +926,11 @@ struct Shared<C, P> {
     /// The network's word that its next pass must apply whatever the
     /// routes, and the names of its taps: both read without its lock.
     network_again: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The look's word that the next pass free of any move applies
+    /// everything: what an apply on every agreed change mended by the way
+    /// (a route or an address on the network's device, a map's value with the
+    /// right count, a map the look does not count) is put back within a look.
+    look_applies: AtomicBool,
     taps_here: Option<Arc<Mutex<BTreeSet<virtax_network::TapName>>>>,
     /// What the host's speaker is to be told, when this host has an endpoint.
     speaker: Option<tokio::sync::watch::Sender<Option<crate::speaker::Told>>>,
@@ -1542,11 +1547,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 }
             }
         };
-        if let Some(why) = drifted {
-            tracing::warn!(
+        match drifted {
+            Some(why) => tracing::warn!(
                 why,
                 "what the worker last applied is not on the host as it left it: everything is applied again at the next pass"
-            );
+            ),
+            // Until the look compares contents, each look has a pass apply
+            // everything, as any agreed change of the cluster did before
+            // passes applied only what changed: what something else on the
+            // host took away is put back within a look.
+            None => self.look_applies.store(true, Ordering::SeqCst),
         }
         let written = network
             .lock()
@@ -1856,6 +1866,23 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// longer has on this worker, or moving to it, wanted running or paused:
     /// a move called off while this worker was down leaves none behind to
     /// refuse a later start here.
+    /// Whether a machine is on its way to or from this worker: expected or
+    /// arriving here, in its held-still window here, or on this worker or
+    /// bound for it with a move under way in the state.
+    fn a_move_holds_here(&self) -> bool {
+        if !lock(&self.expecting).is_empty()
+            || !lock(&self.arriving).is_empty()
+            || !lock(&self.windows).is_empty()
+        {
+            return true;
+        }
+        let node = self.node();
+        self.parts.cluster.state().machines.values().any(|machine| {
+            machine.moving.is_some()
+                && (machine.moving.as_ref() == Some(&node) || machine.on.as_ref() == Some(&node))
+        })
+    }
+
     fn prune_arriving(&self, state: &State) {
         let node = self.node();
         let holding: BTreeSet<MachineId> = lock(&self.held)
@@ -2341,6 +2368,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             shared: Arc::new(Shared {
                 to_forget,
                 network_again,
+                look_applies: AtomicBool::new(false),
                 taps_here,
                 parts,
                 held: Mutex::new(held),
@@ -3984,6 +4012,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let Some(network) = self.shared.parts.network.clone() else {
             return;
         };
+        // The look's full apply never runs while a move holds a machine to or
+        // from this worker: an arriving machine is never kept waiting on the
+        // network's lock for it. It is taken by the first pass after.
+        if self.shared.look_applies.load(Ordering::SeqCst) && !self.shared.a_move_holds_here() {
+            self.shared.look_applies.store(false, Ordering::SeqCst);
+            network.lock().expect("the network is not poisoned").redo();
+        }
         if !applies(
             lock(&self.shared.routed).as_ref(),
             &routes,

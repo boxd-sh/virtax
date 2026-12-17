@@ -3917,3 +3917,128 @@ fn a_new_owners_connection_survives_every_apply_while_the_old_owners_are_walked(
         );
     });
 }
+
+/// What only something else on the host changes, behind the network, with
+/// the routes as they were: a route to a net on the network's device
+/// deleted, and a net's entry given another value with the count of the map
+/// unchanged. The look's full apply (redo, then the same routes) puts both
+/// back.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_looks_full_apply_puts_back_a_route_and_a_nets_value_changed_behind_the_network() {
+    isolated("look-applies", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let name = tap("vx-look");
+        let address = Ipv4Addr::new(10, 1, 2, 3);
+        network
+            .tap(&name, crate::Scope::Cluster, address)
+            .expect("the tap");
+        let given = routes(&name);
+        network.apply(&given).expect("apply");
+        let routed = || {
+            let shown = std::process::Command::new("ip")
+                .args(["route", "show", "dev", DEVICE])
+                .output()
+                .expect("ip runs");
+            String::from_utf8_lossy(&shown.stdout).contains(&address.to_string())
+        };
+        let entry = |network: &mut Network| {
+            table::<Address, maps::Net>(&mut network.ebpf, names::NETS)
+                .expect("the nets")
+                .get(&address.octets(), 0)
+                .expect("the net's entry")
+        };
+        assert!(routed(), "the apply routes the net on {DEVICE}");
+        let written = entry(&mut network);
+        let count = |network: &mut Network| {
+            table::<Address, maps::Net>(&mut network.ebpf, names::NETS)
+                .expect("the nets")
+                .keys()
+                .count()
+        };
+        let entries = count(&mut network);
+
+        sh(&format!("ip route del {address} dev {DEVICE}"));
+        table::<Address, maps::Net>(&mut network.ebpf, names::NETS)
+            .expect("the nets")
+            .insert(
+                &address.octets(),
+                &maps::Net {
+                    network: written.network ^ 1,
+                    place: written.place + 1,
+                    ..written
+                },
+                0,
+            )
+            .expect("another value");
+        assert!(!routed(), "the route is gone");
+        assert_eq!(count(&mut network), entries, "the count is unchanged");
+        assert_eq!(
+            network.drifted().expect("the look"),
+            None,
+            "the look's count finds nothing"
+        );
+
+        network.redo();
+        network.apply(&given).expect("the look's full apply");
+        assert!(routed(), "the route is back");
+        assert_eq!(entry(&mut network), written, "the net's value is back");
+    });
+}
+
+/// How long the look's full apply holds the network's lock on a worker with
+/// a few hundred nets: 300 here on taps of their own and 300 on another
+/// worker. Said, and kept well under a second.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_looks_full_apply_of_six_hundred_nets_holds_the_lock_briefly() {
+    isolated("look-measured", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let mut given = routes(&tap("vx-m0"));
+        given.nets.clear();
+        for index in 0..300_u16 {
+            let name = tap(&format!("vx-m{index}"));
+            let address = Ipv4Addr::from(u32::from(Ipv4Addr::new(10, 1, 0, 2)) + u32::from(index));
+            network
+                .tap(&name, crate::Scope::Cluster, address)
+                .expect("a tap");
+            given.nets.push(NetRoute {
+                scope: crate::Scope::Cluster,
+                owner: format!("m{index}"),
+                name: String::from("eth0"),
+                address,
+                network: NetworkId::new("network-a"),
+                place: Place::Here { tap: name },
+                egress: Egress::Everything,
+                at: Position(5),
+            });
+            given.nets.push(NetRoute {
+                scope: crate::Scope::Cluster,
+                owner: format!("o{index}"),
+                name: String::from("eth0"),
+                address: Ipv4Addr::from(u32::from(Ipv4Addr::new(10, 2, 0, 2)) + u32::from(index)),
+                network: NetworkId::new("network-a"),
+                place: Place::On { worker: OTHER },
+                egress: Egress::Everything,
+                at: Position(5),
+            });
+        }
+        network.apply(&given).expect("the first apply");
+        let mut took: Vec<Duration> = (0..20)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                network.redo();
+                network.apply(&given).expect("a full apply");
+                started.elapsed()
+            })
+            .collect();
+        took.sort_unstable();
+        eprintln!(
+            "the look's full apply of {} nets: median {:?}, slowest {:?}",
+            given.nets.len(),
+            took[took.len() / 2],
+            took[took.len() - 1]
+        );
+        assert!(took[took.len() - 1] < Duration::from_secs(1), "{took:?}");
+    });
+}
