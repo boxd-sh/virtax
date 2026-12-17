@@ -1981,10 +1981,15 @@ function isTarget(target: string): boolean {
   return (one <= 65535 && other <= 4294967295) || (one <= 4294967295 && other <= 65535);
 }
 
+/** How many targets a list names, by value as control counts them (fabric.rs distinct): two spellings of one target, such as 65000:1 and 065000:1, are one; what is no target counts once for each way it is written. */
+function distinctTargets(given: readonly string[]): number {
+  return new Set(given.map((target) => (isTarget(target) ? target.split(":").map((part) => String(Number(part))).join(":") : `not ${target}`))).size;
+}
+
 /** What control refuses of one list of a connected network's targets (cluster/src/apply/fabric.rs targets): none, more than limits.targets, then the first that is not one. */
 function targetsGiven(given: readonly string[], missing: "MISSING_IMPORT" | "MISSING_EXPORT"): void {
   if (given.length === 0) throw new Failed("invalid", "a connected network imports at least one route target and exports at least one", { missing }, "virtax.machine.NoTargets");
-  if (given.length > limits.targets) throw overLimit("WHAT_TARGETS");
+  if (distinctTargets(given) > limits.targets) throw overLimit("WHAT_TARGETS");
   const wrong = given.find((target) => !isTarget(target));
   if (wrong !== undefined) throw new Failed("invalid", "this is not a route target", { target: wrong }, "virtax.machine.NotATarget");
 }

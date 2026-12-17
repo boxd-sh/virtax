@@ -183,3 +183,14 @@ test("the routed network's form is judged before the network and its name, label
   expect(await refusal(c.network.update(own, { name: long, extern: { kind: "evpn", evpn: { import: ["65000:1"] } } }))).toMatchObject({ code: "over-limit", what: "name" });
   expect((await refusal(c.network.update(own, { extern: { kind: "evpn", evpn: { import: ["65000:1"] } } }))).code).toBe("not-connected");
 });
+
+test("route targets are counted by value, as control counts them: two spellings of one target are one", async () => {
+  const c = await serve();
+  const sixteen = Array.from({ length: 16 }, (_, at) => `65000:${at}`);
+  const seventeenSpellings = [...sixteen, "065000:0"];
+  const made = await c.network.create({ range: "10.200.0.0/24", extern: { kind: "evpn", evpn: { ...fabric.evpn, import: seventeenSpellings, export: seventeenSpellings } } });
+  expect(made.extern?.kind).toBe("evpn");
+  await c.network.update(made, { extern: { kind: "evpn", evpn: { import: seventeenSpellings } } });
+  const seventeen = [...sixteen, "65000:16"];
+  expect(await refusal(c.network.update(made, { extern: { kind: "evpn", evpn: { export: seventeen } } }))).toMatchObject({ code: "over-limit", what: "targets" });
+});

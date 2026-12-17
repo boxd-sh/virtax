@@ -267,11 +267,11 @@ export type Api = {
         from?: AddressBlock[];
         keys?: { key: PublicKey; users?: string[]; name?: string }[];
       } & Described,
-    ): Answer<Gateway | NotGiven | NotAPort | NotABlock | NoSuchRange | NotInRange | NotForPorts | PortNotGiven | PortTaken | NoFreePort | NoSuchMachine | NoInit | NotAKey | NoLeader>;
+    ): Answer<Gateway | NotGiven | NotAPort | NotABlock | NoSuchRange | NotInRange | NotForPorts | PortNotGiven | PortTaken | NoFreePort | NoSuchMachine | NoInit | NetConnected | NotAKey | OverLimit | NoLeader>;
     get(request: { gateway: GatewayId }): Answer<Gateway | NoSuchGateway>;
     list(request: { range?: RangeName; machine?: MachineId } & Matching): Answer<{ gateways: Gateway[] }>;
     update(request: { gateway: GatewayId } & Described): Answer<Gateway | NoSuchGateway | NoLeader>;
-    point(request: { gateway: GatewayId; to?: MachineId }): Answer<Gateway | NoSuchGateway | NoSuchMachine | NoInit | NoLeader>;
+    point(request: { gateway: GatewayId; to?: MachineId }): Answer<Gateway | NoSuchGateway | NoSuchMachine | NoInit | NetConnected | NoLeader>;
     allow(request: { gateway: GatewayId; from?: AddressBlock[] }): Answer<Gateway | NotABlock | NoSuchGateway | NoLeader>;
     authorize(request: { gateway: GatewayId; key: PublicKey; users?: string[] } & Described): Answer<SshKey | NoSuchGateway | NotAKey | KeyTwice | NoLeader>;
     revoke(request: { gateway: GatewayId; key: SshKeyId }): Answer<{ revoked: SshKeyId } | NoSuchGateway | NoSuchSshKey | NoLeader>;
