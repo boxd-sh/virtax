@@ -18,7 +18,11 @@
 # a half minutes on 4 processors, the boot a few seconds. ./setup installs virtme-ng and qemu. VIRTAX_TRY_CPUS and
 # VIRTAX_TRY_MEMORY (MiB) size the machine; 4 and 4096 unless given.
 set -euo pipefail
-export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH:/usr/sbin:/sbin"
+# ./setup installs virtme-ng in a venv of its own and links only vng into ~/.local/bin; vng starts virtme-run and its
+# sister programs by name, which are in the venv's bin alone. That bin comes first, so that setup's pinned virtme-ng
+# is the one run whatever else is installed.
+virtme_venv=$HOME/.local/share/virtax-virtme
+export PATH="$virtme_venv/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH:/usr/sbin:/sbin"
 
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../../.." && pwd)
@@ -73,14 +77,29 @@ fetch() {
     mv "$kernel.part" "$kernel"
 }
 
+# Runs the program in the machine and exits as it exits; 125 when the machine never ran it (it did not boot, or vng
+# did not start), which is said, so that it is not taken for the program's own failure.
 run() {
-    local inside
+    local inside said status
+    said=$(mktemp)
     inside="modprobe bonding; modprobe 8021q; modprobe vrf; modprobe dummy; mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf; cd /tmp && echo \"in-stock-vm: running \$(uname -r)\" && $(printf '%q ' "$@")"
+    # The status is vng's, whatever the filter says of lines it drops (none left is no failure): taken with errexit
+    # off, which a caller that runs this unguarded has on.
+    local errexit=${-//[^e]/}
+    set +e
     vng --run "$kernel/boot/vmlinuz-$version-generic" --user root --cpus "${VIRTAX_TRY_CPUS:-4}" \
         --memory "${VIRTAX_TRY_MEMORY:-4096}M" -- "$inside" 2>&1 </dev/null |
         grep -v -e '^WARNING: stdin/stdout/stderr not accessible' -e '^If full redirection is needed' \
-            -e "^script -q -c 'vng" -e '^(or use tmux/screen)'
-    return "${PIPESTATUS[0]}"
+            -e "^script -q -c 'vng" -e '^(or use tmux/screen)' | tee "$said"
+    status=${PIPESTATUS[0]}
+    [ -z "$errexit" ] || set -e
+    if ! grep -q '^in-stock-vm: running ' "$said"; then
+        rm -f "$said"
+        echo "in-stock-vm: the machine with $version did not run the program (vng failed or the kernel did not boot: see above)" >&2
+        return 125
+    fi
+    rm -f "$said"
+    return "$status"
 }
 
 built() {
@@ -93,7 +112,12 @@ if [ "${1:-}" = --kernel ]; then
     shift 2 || usage
 fi
 [ $# -ge 1 ] || usage
-command -v vng >/dev/null || { echo "in-stock-vm: virtme-ng (vng) is not installed: ./setup installs it" >&2; exit 1; }
+for program in vng virtme-run; do
+    command -v "$program" >/dev/null || {
+        echo "in-stock-vm: virtme-ng's $program is not found (looked in $virtme_venv/bin and the PATH): ./setup installs virtme-ng there" >&2
+        exit 1
+    }
+done
 [ -e /dev/kvm ] || { echo "in-stock-vm: this machine has no /dev/kvm" >&2; exit 1; }
 
 cd "$repository"
@@ -120,12 +144,24 @@ programs)
     tests=$(cargo test --package virtax-network --test loads --no-run --message-format=json | built)
     [ -n "$tests" ] || { echo "in-stock-vm: the programs' load test did not build" >&2; exit 1; }
     refused=""
+    unrun=""
     for series in $kernels; do
         choose "$series" && fetch
-        run "$tests" --ignored --nocapture || refused="$refused $series"
+        status=0
+        run "$tests" --ignored --nocapture || status=$?
+        case "$status" in
+        0) ;;
+        125) unrun="$unrun $series" ;;
+        *) refused="$refused $series" ;;
+        esac
     done
+    if [ -n "$unrun" ]; then
+        echo "in-stock-vm: the machine did not run the load test on:$unrun (see the lines above)" >&2
+    fi
     if [ -n "$refused" ]; then
         echo "in-stock-vm: a program is refused on:$refused" >&2
+    fi
+    if [ -n "$unrun$refused" ]; then
         exit 1
     fi
     echo "in-stock-vm: every program loads on $kernels"
