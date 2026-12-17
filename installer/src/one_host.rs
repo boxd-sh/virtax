@@ -1,0 +1,487 @@
+//! A cluster file whose nodes are all on one host, a single node: three programs side by side, each with an
+//! address of its own on that host, from a small range the installer picks there. The installer tells that the
+//! nodes are on one host from the host itself (its machine id), never from their addresses; the file's one
+//! address, the host's own, stays where the API is reached from another computer and what the ranges give out.
+
+use std::net::{Ipv4Addr, SocketAddr};
+
+use anyhow::{Context, Result, bail};
+
+use crate::spec::{ClusterSpec, MACHINE_ADDRESSES};
+
+/// The ranges the nodes of a single node take their own addresses from, the first that meets no address and no
+/// route of the host.
+pub(crate) const RANGES: [Ipv4Addr; 3] = [
+    Ipv4Addr::new(10, 255, 255, 248),
+    Ipv4Addr::new(172, 31, 255, 248),
+    Ipv4Addr::new(192, 168, 255, 248),
+];
+
+/// The length of a range's prefix: eight addresses.
+pub(crate) const RANGE_PREFIX: u8 = 29;
+
+/// The host's end of the pair the ingress node is set apart behind, which carries the range once it is there.
+pub(crate) const HOST_END: &str = "vx-ing";
+
+/// What virtax-single-node.service reads: the arguments of the single node's network, written by `up`.
+pub(crate) const SINGLE_NODE_ENV: &str = "/etc/virtax/single-node.env";
+
+/// The pair's far end, in the ingress node's namespace: the card its edge carries the public ports on.
+pub(crate) const FAR_END: &str = "vx-ing0";
+
+/// The flags the ingress node of a single node is given beside its edge: its own pins, and the pins of the two
+/// programs on the host that hand the public ports across. The second flag's name is the ingress program's (vf-int's
+/// pull request B).
+pub(crate) const INGRESS_FLAGS: [&str; 4] = [
+    "--pins",
+    "/sys/fs/bpf/virtax-ingress",
+    "--single-node-pins",
+    "/sys/fs/bpf/virtax-single-node",
+];
+
+/// The flags the worker of a single node is given beside its spans: the pins of the two programs on the host, whose
+/// maps it reads so that a machine reaches a port virtax has on the host's own address.
+pub(crate) const WORKER_FLAGS: [&str; 2] = ["--single-node-pins", "/sys/fs/bpf/virtax-single-node"];
+
+/// A single node's network, as the installer sets it apart on the host: the host's address and the nodes' range,
+/// the card the host's traffic leaves by, and the spans of ports the host's address gives out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SingleNode {
+    pub(crate) one: OneHost,
+    pub(crate) card: String,
+    pub(crate) spans: Vec<(u16, u16)>,
+}
+
+impl SingleNode {
+    /// /etc/virtax/single-node.env: what virtax-single-node.service gives `virtax-ingress single-node up`.
+    pub(crate) fn env(&self) -> String {
+        let mut args = vec![
+            "--card".to_owned(),
+            self.card.clone(),
+            "--address".to_owned(),
+            self.one.host.to_string(),
+            "--worker-at".to_owned(),
+            self.one.worker().to_string(),
+            "--ingress-at".to_owned(),
+            self.one.ingress().to_string(),
+            "--control-at".to_owned(),
+            self.one.control().to_string(),
+            "--prefix".to_owned(),
+            RANGE_PREFIX.to_string(),
+        ];
+        for span in spans_said(&self.spans) {
+            args.push("--public-ports".to_owned());
+            args.push(span);
+        }
+        format!("VIRTAX_SINGLE_NODE_ARGS=\"{}\"\n", args.join(" "))
+    }
+}
+
+/// Each span as the programs take it: LO-HI.
+pub(crate) fn spans_said(spans: &[(u16, u16)]) -> Vec<String> {
+    spans
+        .iter()
+        .map(|(from, to)| format!("{from}-{to}"))
+        .collect()
+}
+
+/// The spans of ports the file's ports ranges give out of the host's address: each range of use "ports" whose
+/// blocks hold it, by its `only`, or every port when it says none.
+pub(crate) fn spans(spec: &ClusterSpec, host: Ipv4Addr) -> Vec<(u16, u16)> {
+    let mut spans = Vec::new();
+    for range in &spec.cluster.ranges {
+        if range.get("use").and_then(toml::Value::as_str) != Some("ports") {
+            continue;
+        }
+        let holds = range
+            .get("blocks")
+            .and_then(toml::Value::as_array)
+            .is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .filter_map(Prefix::parse)
+                    .any(|block| block.contains(host))
+            });
+        if !holds {
+            continue;
+        }
+        match range.get("only").and_then(toml::Value::as_array) {
+            None => spans.push((1, u16::MAX)),
+            Some(only) => {
+                for span in only {
+                    let bound = |key: &str| {
+                        span.get(key)
+                            .and_then(toml::Value::as_integer)
+                            .and_then(|port| u16::try_from(port).ok())
+                    };
+                    if let (Some(from), Some(to)) = (bound("from"), bound("to")) {
+                        spans.push((from, to));
+                    }
+                }
+            }
+        }
+    }
+    spans
+}
+
+/// Whether the host keeps a port of its local port range `local` for its own connections out once `spans` are
+/// kept from it.
+pub(crate) fn leaves_local_ports(local: (u16, u16), spans: &[(u16, u16)]) -> bool {
+    (local.0..=local.1).any(|port| !spans.iter().any(|(from, to)| (*from..=*to).contains(&port)))
+}
+
+/// A block of IPv4 addresses: its first address and its prefix's length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Prefix {
+    first: u32,
+    length: u8,
+}
+
+impl Prefix {
+    pub(crate) fn new(address: Ipv4Addr, length: u8) -> Self {
+        let mask = mask(length);
+        Self {
+            first: u32::from(address) & mask,
+            length,
+        }
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let (address, length) = text.split_once('/').unwrap_or((text, "32"));
+        let length: u8 = length.parse().ok().filter(|length| *length <= 32)?;
+        Some(Self::new(address.parse().ok()?, length))
+    }
+
+    fn last(self) -> u32 {
+        self.first | !mask(self.length)
+    }
+
+    pub(crate) fn meets(self, other: Self) -> bool {
+        self.first <= other.last() && other.first <= self.last()
+    }
+
+    pub(crate) fn contains(self, address: Ipv4Addr) -> bool {
+        self.meets(Self::new(address, 32))
+    }
+}
+
+impl std::fmt::Display for Prefix {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}/{}", Ipv4Addr::from(self.first), self.length)
+    }
+}
+
+fn mask(length: u8) -> u32 {
+    u32::MAX.checked_shl(32 - u32::from(length)).unwrap_or(0)
+}
+
+/// What the host has that a range must not meet: its addresses and its routes, each with the device it is on.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Seen {
+    pub(crate) addresses: Vec<(Prefix, String)>,
+    pub(crate) routes: Vec<(Prefix, String)>,
+}
+
+/// What `ip -o -4 addr show`, a line `---`, then `ip -4 route show table all` print on the host, read: a default
+/// route meets every range and is left out, as is a route with no device.
+pub(crate) fn seen(text: &str) -> Seen {
+    let (addresses, routes) = text.split_once("\n---\n").unwrap_or((text, ""));
+    let mut seen = Seen::default();
+    for line in addresses.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let (Some(device), Some(at)) = (
+            words.get(1),
+            words
+                .iter()
+                .position(|word| *word == "inet")
+                .and_then(|at| words.get(at + 1)),
+        ) else {
+            continue;
+        };
+        if let Some(prefix) = Prefix::parse(at) {
+            seen.addresses.push((prefix, (*device).to_owned()));
+        }
+    }
+    const KINDS: [&str; 10] = [
+        "unicast",
+        "local",
+        "broadcast",
+        "multicast",
+        "anycast",
+        "blackhole",
+        "unreachable",
+        "prohibit",
+        "throw",
+        "nat",
+    ];
+    for line in routes.lines() {
+        let mut words = line.split_whitespace().peekable();
+        if words.peek().is_some_and(|word| KINDS.contains(word)) {
+            words.next();
+        }
+        let Some(to) = words.next() else {
+            continue;
+        };
+        if to == "default" {
+            continue;
+        }
+        let rest: Vec<&str> = words.collect();
+        let device = rest
+            .iter()
+            .position(|word| *word == "dev")
+            .and_then(|at| rest.get(at + 1))
+            .map(|device| (*device).to_owned())
+            .unwrap_or_default();
+        if let Some(prefix) = Prefix::parse(to) {
+            seen.routes.push((prefix, device));
+        }
+    }
+    seen
+}
+
+/// The range for the nodes' own addresses on a host that has `seen`, beside the machines' `machines`: the one the
+/// host's end of the pair already carries, the installer's own from a run before, else the first of [`RANGES`]
+/// that meets no address and no route of the host and not the machines' addresses. None free: why each is not.
+pub(crate) fn pick(
+    seen: &Seen,
+    cluster: &[(Prefix, String)],
+) -> std::result::Result<Prefix, Vec<String>> {
+    let ranges = RANGES.map(|first| Prefix::new(first, RANGE_PREFIX));
+    if let Some(ours) = ranges.into_iter().find(|range| {
+        seen.addresses
+            .iter()
+            .any(|(at, device)| device == HOST_END && range.contains(Ipv4Addr::from(at.first)))
+    }) {
+        return Ok(ours);
+    }
+    let mut why = Vec::new();
+    for range in ranges {
+        let met = seen
+            .addresses
+            .iter()
+            .find(|(at, _)| range.meets(*at))
+            .map(|(at, device)| format!("{range} meets the host's address {at} on {device}"))
+            .or_else(|| {
+                seen.routes
+                    .iter()
+                    .find(|(to, _)| range.meets(*to))
+                    .map(|(to, device)| match device.is_empty() {
+                        true => format!("{range} meets the host's route to {to}"),
+                        false => format!("{range} meets the host's route to {to} on {device}"),
+                    })
+            })
+            .or_else(|| {
+                cluster
+                    .iter()
+                    .find(|(block, _)| range.meets(*block))
+                    .map(|(block, what)| format!("{range} meets {what} {block}"))
+            });
+        match met {
+            None => return Ok(range),
+            Some(met) => why.push(met),
+        }
+    }
+    Err(why)
+}
+
+/// A single node's host: its own address, the file's, and the range its nodes take their own addresses from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OneHost {
+    pub(crate) host: Ipv4Addr,
+    pub(crate) range: Prefix,
+}
+
+impl OneHost {
+    fn nth(self, n: u32) -> Ipv4Addr {
+        Ipv4Addr::from(self.range.first + n)
+    }
+
+    /// The worker's own address: the range's first, on the host's end of the pair.
+    pub(crate) fn worker(self) -> Ipv4Addr {
+        self.nth(1)
+    }
+
+    /// The ingress node's own address: the range's second, at the far end, set apart.
+    pub(crate) fn ingress(self) -> Ipv4Addr {
+        self.nth(2)
+    }
+
+    /// The control node's own address: the range's third, on the host's end of the pair.
+    pub(crate) fn control(self) -> Ipv4Addr {
+        self.nth(3)
+    }
+}
+
+/// The host's one address a single node's file says: every node's `at` as written, which must be one IPv4 address.
+pub(crate) fn host_address(spec: &ClusterSpec) -> Result<Ipv4Addr> {
+    let said: Vec<(&str, String)> = spec
+        .control
+        .iter()
+        .map(|node| (node.name.as_str(), node.at.clone()))
+        .chain(
+            spec.worker
+                .iter()
+                .map(|node| (node.name.as_str(), node.at.to_string())),
+        )
+        .chain(
+            spec.ingress
+                .iter()
+                .map(|node| (node.name.as_str(), node.at.clone())),
+        )
+        .collect();
+    let Some((_, first)) = said.first() else {
+        bail!("a cluster file with no node is no single node");
+    };
+    if let Some((name, other)) = said.iter().find(|(_, at)| at != first) {
+        bail!(
+            "the nodes of this file are all on one host but do not say one address: '{}' says {first} and '{name}' says {other}; a single node says the host's own address once, as cluster.at, and the installer gives each node an address of its own",
+            said[0].0
+        );
+    }
+    first.parse().with_context(|| {
+        format!("a single node's address, {first}, is not an IPv4 address: it is the host's own")
+    })
+}
+
+/// Puts each node of a single node at its own address on the host, listening there; and the control node's API,
+/// unless the file says where, at the host's own address too, so that it is reached from another computer. The
+/// ingress node is set apart, its edge on the pair's far end; the worker is given the spans of public ports.
+pub(crate) fn place(spec: &mut ClusterSpec, one: OneHost) -> Result<()> {
+    let Some(card) = spec.worker.first().and_then(|node| node.outside.clone()) else {
+        bail!(
+            "a single node needs the worker's outside: the card the host's own traffic leaves by, which the machines' and the public ports' answers leave by too (say it once as [cluster.worker] outside)"
+        );
+    };
+    let spans = spans(spec, one.host);
+    for node in &mut spec.control {
+        node.at = one.control().to_string();
+        node.listen = Some(one.control().into());
+        node.api_listen
+            .get_or_insert(SocketAddr::new(one.host.into(), virtax_control_api::PORT));
+    }
+    for node in &mut spec.worker {
+        node.at = one.worker();
+        node.listen = Some(one.worker().into());
+        node.public_ports = spans_said(&spans);
+        node.single_node = true;
+    }
+    for node in &mut spec.ingress {
+        node.at = one.ingress().to_string();
+        node.listen = Some(one.ingress().into());
+        node.edge = vec![FAR_END.to_owned()];
+        node.set_apart = true;
+    }
+    spec.single_node = Some(SingleNode { one, card, spans });
+    Ok(())
+}
+
+/// The cluster's own blocks a range must not meet: the machines' addresses and every range's blocks.
+pub(crate) fn cluster_blocks(spec: &ClusterSpec) -> Result<Vec<(Prefix, String)>> {
+    let addresses = spec
+        .cluster
+        .addresses
+        .as_deref()
+        .unwrap_or(MACHINE_ADDRESSES);
+    let machines = Prefix::parse(addresses).with_context(|| {
+        format!("cluster.addresses ({addresses:?}) is not a block of IPv4 addresses")
+    })?;
+    let mut blocks = vec![(machines, "the machines' addresses".to_owned())];
+    for range in &spec.cluster.ranges {
+        let name = range
+            .get("name")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("a range");
+        for block in range
+            .get("blocks")
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_str)
+            .filter_map(Prefix::parse)
+        {
+            blocks.push((block, format!("the cluster's range {name}")));
+        }
+    }
+    Ok(blocks)
+}
+
+/// The host's local port range as /proc/sys/net/ipv4/ip_local_port_range says it: two ports.
+pub(crate) fn local_port_range(said: &str) -> Option<(u16, u16)> {
+    let mut ports = said.split_whitespace().map(str::parse::<u16>);
+    match (ports.next(), ports.next(), ports.next()) {
+        (Some(Ok(from)), Some(Ok(to)), None) if from <= to => Some((from, to)),
+        _ => None,
+    }
+}
+
+/// The nodes of the file, how each is reached: kind, name, ssh.
+fn nodes(spec: &ClusterSpec) -> Vec<(&'static str, &str, &str)> {
+    spec.control
+        .iter()
+        .map(|node| ("control", node.name.as_str(), node.ssh.as_str()))
+        .chain(
+            spec.worker
+                .iter()
+                .map(|node| ("worker", node.name.as_str(), node.ssh.as_str())),
+        )
+        .chain(
+            spec.ingress
+                .iter()
+                .map(|node| ("ingress", node.name.as_str(), node.ssh.as_str())),
+        )
+        .collect()
+}
+
+/// Whether the nodes, by what each one's host says it is (its machine id and the id of the boot it runs, as
+/// preflight reads it), are all on one host: more than one node, every one on a host that said who it is.
+pub(crate) fn all_on_one(hosts: &[&str]) -> bool {
+    hosts.len() > 1
+        && hosts[0].starts_with("machine ")
+        && hosts.iter().all(|host| *host == hosts[0])
+}
+
+/// When every node is on one host, as `hosts` (each node's host, as preflight read it) say, asks that host for its
+/// local port range, addresses and routes and picks the range its nodes take their own addresses from, or refuses
+/// the host, naming each range and what it meets.
+pub(crate) async fn look(
+    spec: &ClusterSpec,
+    hosts: &std::collections::BTreeMap<String, String>,
+) -> Result<Option<OneHost>> {
+    let nodes = nodes(spec);
+    let said: Vec<&str> = nodes
+        .iter()
+        .map(|(_, name, _)| hosts.get(*name).map_or("", String::as_str))
+        .collect();
+    if !all_on_one(&said) {
+        return Ok(None);
+    }
+    let host = host_address(spec)?;
+    let (_, _, ssh) = nodes[0];
+    let said = crate::ssh::run(
+        ssh,
+        "cat /proc/sys/net/ipv4/ip_local_port_range && ip -o -4 addr show && echo --- && ip -4 route show table all",
+    )
+    .await
+    .with_context(|| format!("failed to read the addresses and routes of the host at {ssh}"))?;
+    let (local, said_rest) = said.stdout.split_once('\n').unwrap_or((&said.stdout, ""));
+    let local = local_port_range(local).with_context(|| {
+        format!("the host at {ssh} says its local port range as {local:?}, which is not two ports")
+    })?;
+    let spans = spans(spec, host);
+    if !leaves_local_ports(local, &spans) {
+        bail!(
+            "the ports range gives out {} of the host's address, which covers the whole of the host's local port range, {}-{}: the host would have no port left for a connection of its own out. Give out ports below the local range (30000-32767 is the custom) or above it",
+            spans_said(&spans).join(", "),
+            local.0,
+            local.1
+        );
+    }
+    match pick(&seen(said_rest), &cluster_blocks(spec)?) {
+        Ok(range) => Ok(Some(OneHost { host, range })),
+        Err(why) => bail!(
+            "the host at {ssh} has no range free for its nodes' own addresses, so it cannot be a single node:\n  {}",
+            why.join("\n  ")
+        ),
+    }
+}

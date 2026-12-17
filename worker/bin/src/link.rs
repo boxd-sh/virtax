@@ -400,6 +400,8 @@ pub struct Hearing {
     /// Whether this link has said that its storage server cannot forget a
     /// point's state yet.
     cannot_forget_said: std::sync::atomic::AtomicBool,
+    /// How many conversations with the storage server have begun.
+    conversations: std::sync::atomic::AtomicU64,
 }
 
 /// The worker's own disk for local data, as the storage server last told it.
@@ -423,9 +425,15 @@ impl Default for Hearing {
             left: Mutex::default(),
             forgets: Mutex::default(),
             cannot_forget_said: std::sync::atomic::AtomicBool::new(false),
+            conversations: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
+
+/// Why an order is failed that the storage server was given on a
+/// conversation that ended before it answered.
+pub const STARTED_AGAIN: &str =
+    "the storage server started again before it answered: the order is given again on the next try";
 
 impl Order {
     /// Whether the storage server answers the order, by telling what it
@@ -478,6 +486,15 @@ impl Order {
             | Order::Forget(_)
             | Order::Local => false,
         }
+    }
+
+    /// Whether the order is given again on a new conversation with the
+    /// storage server, when it went unanswered on the one before: a
+    /// repeatable order, and a save or a bring, which the server that
+    /// started again is not carrying out, and which skips a layer whole or
+    /// held already.
+    fn is_given_again(&self) -> bool {
+        self.is_repeatable() || matches!(self, Order::Save(_) | Order::Bring(_))
     }
 
     /// Whether `other` is the same order, for the same thing.
@@ -663,6 +680,36 @@ impl Hearing {
             .retain_mut(|order| !answered(order));
     }
 
+    /// How many conversations with the storage server have begun: what a
+    /// worker gave it that is not followed by an answer, such as a disk's
+    /// size, is given again once this grows.
+    pub fn conversations(&self) -> u64 {
+        self.conversations
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Fails to their waiters, at once, the orders of `sent` not answered
+    /// that are not given again on a new conversation: the storage server
+    /// that took them started again, and what it did of them is not known.
+    fn fail_cut(&self, sent: &[(Order, Option<virtax_program::TraceContext>)]) {
+        let cut: Vec<Order> = self
+            .still_unanswered(sent)
+            .into_iter()
+            .map(|(order, _)| order)
+            .filter(|order| !order.is_given_again())
+            .collect();
+        if cut.is_empty() {
+            return;
+        }
+        tracing::warn!(orders = ?cut, "{STARTED_AGAIN}");
+        self.change(|heard| {
+            for order in &cut {
+                heard.failed.push((order.clone(), STARTED_AGAIN.to_owned()));
+            }
+        });
+        self.answered(|waiting| cut.iter().any(|order| waiting.same(order)));
+    }
+
     /// The orders of `sent` that are not answered yet.
     fn still_unanswered(
         &self,
@@ -789,10 +836,14 @@ async fn talk<C: Cluster>(
             .cannot_forget_said
             .store(false, std::sync::atomic::Ordering::Relaxed);
         heard.heard_from();
+        heard.fail_cut(&in_flight);
+        heard
+            .conversations
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let lost: Vec<_> = heard
             .still_unanswered(&in_flight)
             .into_iter()
-            .filter(|(order, _)| order.is_repeatable())
+            .filter(|(order, _)| order.is_given_again())
             .collect();
         in_flight.clear();
         if !lost.is_empty() {

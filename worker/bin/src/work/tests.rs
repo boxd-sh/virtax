@@ -420,6 +420,7 @@ mod rebooted;
 mod redirect;
 mod refused;
 mod regions;
+mod restarted;
 mod runs;
 mod services;
 mod shown;
@@ -1966,6 +1967,14 @@ struct Here {
     refused_keeps: usize,
     unanswered_keeps: usize,
     saves: usize,
+    freezing_slowly: bool,
+    /// How many Freeze and Bring orders came.
+    freeze_orders: usize,
+    bring_orders: usize,
+    /// Ends every conversation with the worker at once when notified, as
+    /// the storage server's process ending does: what it was carrying out
+    /// is never answered.
+    restart: Arc<tokio::sync::Notify>,
     seen: BTreeMap<String, wire::Seen>,
     fetched_seen: usize,
 }
@@ -1995,6 +2004,7 @@ impl FakeStorage {
         match order {
             O::Warm(warm) => here.warming_slowly.contains(&warm.volume),
             O::Save(_) => here.saving_slowly,
+            O::Freeze(_) => here.freezing_slowly,
             O::Drop(_) => here.dropping_slowly,
             O::Bring(_) => here.bringing_slowly,
             O::Release(release) if release.volume.starts_with("prepared-late") => !here
@@ -2519,8 +2529,15 @@ impl StorageLink for FakeStorage {
                     ..
                 })) = message.from_worker
                 {
-                    if matches!(order, wire::ordered::Order::Save(_)) {
-                        storage.here.lock().unwrap().saves += 1;
+                    match &order {
+                        wire::ordered::Order::Save(_) => storage.here.lock().unwrap().saves += 1,
+                        wire::ordered::Order::Freeze(_) => {
+                            storage.here.lock().unwrap().freeze_orders += 1;
+                        }
+                        wire::ordered::Order::Bring(_) => {
+                            storage.here.lock().unwrap().bring_orders += 1;
+                        }
+                        _ => {}
                     }
                     if storage.slow(&order) {
                         let (storage, saying) = (storage.clone(), saying.clone());
@@ -2542,7 +2559,28 @@ impl StorageLink for FakeStorage {
                 }
             }
         });
-        Ok(Response::new(Box::pin(ReceiverStream::new(said))))
+        let restart = self.here.lock().unwrap().restart.clone();
+        let (out, outward) = mpsc::channel(64);
+        tokio::spawn(async move {
+            let mut said = said;
+            let ended = restart.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            loop {
+                tokio::select! {
+                    () = &mut ended => return,
+                    message = said.recv() => match message {
+                        Some(message) => {
+                            if out.send(message).await.is_err() {
+                                return;
+                            }
+                        }
+                        None => return,
+                    },
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(outward))))
     }
 }
 
@@ -2581,6 +2619,13 @@ impl Maker for FakeMaker {
             Source::Image { .. } | Source::Url { .. } => bail!("no such image"),
         }
     }
+}
+
+/// Starts the fake storage server again: every conversation with it ends at
+/// once, and what it was carrying out is never answered.
+fn restart_storage(here: &Mutex<Here>) {
+    let restart = here.lock().unwrap().restart.clone();
+    restart.notify_waiters();
 }
 
 fn nets() -> crate::inside::Nets {

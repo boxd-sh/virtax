@@ -27,6 +27,9 @@ pub struct Has {
 pub struct Altered {
     sizes: BTreeMap<VolumeName, u64>,
     asked: Option<(u32, u64)>,
+    /// The conversation with the storage server the sizes were given on: a
+    /// storage server started again since may not have taken them.
+    conversation: u64,
 }
 
 impl From<&machine::Machine> for Has {
@@ -318,6 +321,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let Some(running) = self.running.as_mut() else {
             return;
         };
+        let conversation = self.shared.parts.link.heard.conversations();
+        if running.altered.conversation != conversation {
+            if running.altered.conversation != 0 {
+                tracing::info!(%id, "the storage server started again: the sizes of the machine's volumes are given again");
+                running.altered.sizes.clear();
+            }
+            running.altered.conversation = conversation;
+        }
         for disk in &running.has.blocks {
             let Some(volume) = state.volumes.get(&disk.volume) else {
                 continue;

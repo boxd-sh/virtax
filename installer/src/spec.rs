@@ -24,6 +24,9 @@ pub struct ClusterSpec {
     pub worker: Vec<WorkerNode>,
     #[serde(default)]
     pub ingress: Vec<IngressNode>,
+    /// A single node's network, set by the installer when every node is on one host: never in the file.
+    #[serde(skip)]
+    pub single_node: Option<crate::one_host::SingleNode>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -261,6 +264,8 @@ pub struct ControlNode {
     pub listen: Option<IpAddr>,
     /// Console HTTP listen socket (defaults to `<listen>:7480`)
     pub console_listen: Option<SocketAddr>,
+    /// The address and port the API also listens at for callers (vx, the SDKs), beside port 7400 of `listen`
+    pub api_listen: Option<SocketAddr>,
 }
 
 impl ControlNode {
@@ -273,6 +278,14 @@ impl ControlNode {
                     self.name, self.at
                 )
             }),
+        }
+    }
+
+    /// Where callers reach this control node's API: `api_listen`, else port 7400 of `listen`.
+    pub fn api_listen_addr(&self) -> Result<SocketAddr> {
+        match self.api_listen {
+            Some(addr) => Ok(addr),
+            None => Ok(SocketAddr::new(self.listen_ip()?, virtax_control_api::PORT)),
         }
     }
 
@@ -325,6 +338,12 @@ pub struct WorkerNode {
     pub stretches: Vec<String>,
     /// This host's endpoint in an EVPN fabric (`evpn = { as = ..., endpoint = "..." }`)
     pub evpn: Option<WorkerEvpn>,
+    /// On a single node, the spans of ports the host's address gives out (`--public-ports LO-HI`): never in the file
+    #[serde(skip)]
+    pub public_ports: Vec<String>,
+    /// On a single node, reading the single node's pinned maps (`--single-node-pins`): never in the file
+    #[serde(skip)]
+    pub single_node: bool,
     /// Storage configuration (NVMe-oF namespaces or file-backed pools)
     pub storage: WorkerStorageSpec,
 }
@@ -402,6 +421,7 @@ pub struct WorkerStorageSpec {
     pub chunk: Option<u64>,
     pub queues: Option<NonZeroU16>,
     /// Seconds the storage server keeps pushing unpushed writes to the pool on shutdown (defaults to 100)
+    #[serde(alias = "push_before_stop")]
     pub push_before_stop_seconds: Option<u64>,
     /// Shared NVMe-oF TCP target (required when any pool uses `nguid`)
     pub target: Option<NvmeTargetSpec>,
@@ -446,6 +466,9 @@ pub struct IngressNode {
     /// Optional network interfaces to attach edge eBPF programs to (`--edge`)
     #[serde(default)]
     pub edge: Vec<String>,
+    /// On a single node, set apart in its namespace with pins of its own: never in the file
+    #[serde(skip)]
+    pub set_apart: bool,
 }
 
 impl IngressNode {
@@ -477,7 +500,16 @@ impl ClusterSpec {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let spec: Self = toml::from_str(text).context("failed to parse TOML")?;
+        let mut file: toml::Table = toml::from_str(text).context("failed to parse TOML")?;
+        let spec: Self = match crate::cluster_part::says_any(&file) {
+            false => toml::from_str(text).context("failed to parse TOML")?,
+            true => {
+                crate::cluster_part::fill(&mut file)?;
+                toml::Value::Table(file)
+                    .try_into()
+                    .context("failed to parse TOML")?
+            }
+        };
         spec.validate()?;
         Ok(spec)
     }
@@ -506,7 +538,16 @@ impl ClusterSpec {
             check_unique_name(&mut names, &node.name, "control")?;
             check_non_empty(&node.ssh, "control.ssh", &node.name)?;
             check_non_empty(&node.at, "control.at", &node.name)?;
-            node.console_listen_addr()?;
+            let console = node.console_listen_addr()?;
+            if let Some(api) = node.api_listen
+                && virtax_cluster::configuration::clash(api, console)
+            {
+                bail!(
+                    "control '{}' api_listen {api} cannot be bound beside the console beside it at {console}: both take port {}; give api_listen another address or port, or leave it out",
+                    node.name,
+                    api.port()
+                );
+            }
         }
 
         // Track (from, to, worker_name, pool_name) per normalized NVMe namespace NGUID so no two

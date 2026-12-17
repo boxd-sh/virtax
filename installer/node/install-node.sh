@@ -524,14 +524,14 @@ install_server_bundle() {
     if record_holds "$stamp" "$version"; then
         case "$role" in
         control)
-            if [ -x /usr/local/bin/virtax-control ] && [ -x /usr/local/bin/virtax-console ]; then
+            if [ -x /usr/local/bin/virtax-control ] && [ -x /usr/local/bin/virtax-console ] && single_node_has_its_program; then
                 say "control binaries $version are already installed"
                 return 0
             fi
             ;;
         worker)
             if [ -x /usr/local/bin/virtax-worker ] && [ -x /usr/local/bin/virtax-vmm ] &&
-                /sbin/modinfo -n virtax_host >/dev/null 2>&1; then
+                /sbin/modinfo -n virtax_host >/dev/null 2>&1 && single_node_has_its_program; then
                 say "worker binaries $version are already installed"
                 return 0
             fi
@@ -604,7 +604,116 @@ install_server_bundle() {
         ;;
     esac
 
+    # A single node's network is made by the ingress program before control, the storage server and the worker
+    # start, and up installs control and the worker before the ingress node: each role of a single node installs it.
+    if [ "$role" != "ingress" ] && [ -s /etc/virtax/single-node.env ]; then
+        install_binary "$unpack/bin/virtax-ingress" virtax-ingress
+        note_installed "$lines" "$unpack/bin/virtax-ingress" /usr/local/bin/virtax-ingress
+    fi
+
     write_record "$stamp" "$version" "$lines"
+}
+
+# Whether a single node's host has the program that makes its network, where it is one.
+single_node_has_its_program() {
+    ! [ -s /etc/virtax/single-node.env ] || [ -x /usr/local/bin/virtax-ingress ]
+}
+
+# The units a single node's network goes before: each waits for it (Wants= and After=, never Requires=, so that a
+# stop or a restart of the network is not carried to them).
+single_node_units="virtax-control.service virtax-console.service virtax-storage.service virtax-worker.service virtax-ingress.service"
+
+# The unit that makes a single node's network, as /etc/virtax/single-node.env says, after the host's network and
+# before the nodes start, at every start of the host; stopped, it takes all of it off the host, given the same
+# arguments (down gives the spans' reserved ports back).
+single_node_unit() {
+    cat <<'UNIT'
+[Unit]
+Description=Virtax: a single node's network, the ingress node set apart from the worker on this host
+Wants=network-online.target
+After=network-online.target
+Before=virtax-control.service virtax-console.service virtax-storage.service virtax-worker.service virtax-ingress.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/virtax/single-node.env
+ExecStart=/usr/local/bin/virtax-ingress single-node up $VIRTAX_SINGLE_NODE_ARGS
+ExecStop=/usr/local/bin/virtax-ingress single-node down $VIRTAX_SINGLE_NODE_ARGS
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+# What each unit of a single node's nodes is given beside its own: it waits for the network, and the ingress node
+# runs in the namespace it is set apart in.
+single_node_dropin() {
+    printf '[Unit]\nWants=virtax-single-node.service\nAfter=virtax-single-node.service\n'
+    if [ "$1" = "virtax-ingress.service" ]; then
+        printf '\n[Service]\nNetworkNamespacePath=/run/netns/vx-ingress\n'
+    fi
+}
+
+# Where a single node's files are written: the host's own root, or a directory a test gives.
+single_node_root=${VIRTAX_SINGLE_NODE_ROOT:-}
+
+# Puts TEXT in place as DEST, saying in single_node_changed that something changed.
+single_node_put() {
+    local dest=$1 text=$2
+    if [ -f "$dest" ] && printf '%s' "$text" | cmp -s - "$dest"; then
+        return 0
+    fi
+    put_text "$dest" 0644 "$text"
+    single_node_changed=1
+}
+
+# Brings the host to the single node's network /etc/virtax/single-node.env says: the unit that makes it, each node
+# unit's drop-in, and the network itself, made again when what it is given changed.
+ensure_single_node() {
+    local unit applied
+    single_node_changed=0
+    single_node_put "$single_node_root/etc/systemd/system/virtax-single-node.service" "$(single_node_unit)"$'\n'
+    for unit in $single_node_units; do
+        single_node_put "$single_node_root/etc/systemd/system/$unit.d/50-virtax-single-node.conf" \
+            "$(single_node_dropin "$unit")"$'\n'
+    done
+    if [ "$single_node_changed" -eq 1 ]; then
+        systemctl daemon-reload
+    fi
+    systemctl enable virtax-single-node.service >/dev/null
+    applied=$(sha256sum <"$single_node_root/etc/virtax/single-node.env" | awk '{print $1}')
+    if systemctl is-active --quiet virtax-single-node.service &&
+        [ "$(cat "$single_node_root/var/lib/virtax/single-node.applied" 2>/dev/null || true)" = "$applied" ]; then
+        say "the single node's network is already up to date"
+        return 0
+    fi
+    systemctl restart virtax-single-node.service
+    put_text "$single_node_root/var/lib/virtax/single-node.applied" 0644 "$applied"$'\n'
+    say "the single node's network is made"
+}
+
+# Takes a single node's network off a host that is no longer one: the unit stopped, which takes the network off,
+# and every file of it removed.
+take_back_single_node() {
+    local unit had=0
+    if [ -e "$single_node_root/etc/systemd/system/virtax-single-node.service" ]; then
+        systemctl disable --now virtax-single-node.service >/dev/null 2>&1 || true
+        rm -f "$single_node_root/etc/systemd/system/virtax-single-node.service"
+        had=1
+    fi
+    for unit in $single_node_units; do
+        if [ -e "$single_node_root/etc/systemd/system/$unit.d/50-virtax-single-node.conf" ]; then
+            rm -f "$single_node_root/etc/systemd/system/$unit.d/50-virtax-single-node.conf"
+            rmdir "$single_node_root/etc/systemd/system/$unit.d" 2>/dev/null || true
+            had=1
+        fi
+    done
+    rm -f "$single_node_root/var/lib/virtax/single-node.applied"
+    if [ "$had" -eq 1 ]; then
+        systemctl daemon-reload
+        say "the single node's network is taken off the host"
+    fi
 }
 
 kernel_new_enough() {
@@ -1680,6 +1789,13 @@ fi
 
 if [ "$role" = "ingress" ]; then
     ensure_bpffs
+fi
+
+if [ -s /etc/virtax/single-node.env ]; then
+    ensure_bpffs
+    ensure_single_node
+else
+    take_back_single_node
 fi
 
 if [ "$daemon_reload" -eq 1 ]; then

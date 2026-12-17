@@ -5688,9 +5688,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             let Some(found) = state.memory.get(layer).filter(|found| found.whole) else {
                 continue;
             };
-            let under_way = lock(&self.bringing)
-                .get(layer)
-                .is_some_and(|since| since.elapsed() < BRINGING);
+            let under_way = self.bringing(layer);
             if under_way {
                 continue;
             }
@@ -6138,10 +6136,45 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let state = self.parts.cluster.state();
         for layer in taken.memory.iter().flat_map(|region| &region.layers) {
             let whole = state.memory.get(layer).is_some_and(|found| found.whole);
-            if !whole && lock(&self.saving).insert(layer.clone()) {
-                self.parts.link.order(Order::Save(layer.clone()));
+            if !whole {
+                self.order_save(layer);
             }
         }
+    }
+
+    /// Orders `layer` saved to the pool, unless a save of it is under way:
+    /// ordered and not answered, or saved already. One the storage server
+    /// failed, or that a storage server started again before it answered,
+    /// is ordered again. The layer stays among those being saved meanwhile,
+    /// kept here until the pool has it.
+    fn order_save(&self, layer: &MemoryLayerName) {
+        let first = lock(&self.saving).insert(layer.clone());
+        let heard = &self.parts.link.heard;
+        let under_way = !first
+            && (heard.read(|heard| heard.saved.contains(layer))
+                || !heard
+                    .unanswered(&|order| matches!(order, Order::Save(saved) if saved == layer))
+                    .is_empty());
+        if !under_way {
+            self.parts.link.order(Order::Save(layer.clone()));
+        }
+    }
+
+    /// Whether `layer` is being brought from the pool: ordered within
+    /// [`BRINGING`] and not answered. A bring a storage server started again
+    /// before it answered is not.
+    fn bringing(&self, layer: &MemoryLayerName) -> bool {
+        lock(&self.bringing)
+            .get(layer)
+            .is_some_and(|since| since.elapsed() < BRINGING)
+            && !self
+                .parts
+                .link
+                .heard
+                .unanswered(
+                    &|order| matches!(order, Order::Bring(layers) if layers.contains(layer)),
+                )
+                .is_empty()
     }
 }
 
@@ -7080,9 +7113,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 });
             }
             for layer in &unsaved {
-                if lock(&self.saving).insert(layer.clone()) {
-                    self.parts.link.order(Order::Save(layer.clone()));
-                }
+                self.order_save(layer);
             }
             self.until_cluster(
                 SAVING,
@@ -7432,9 +7463,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let names: Vec<MemoryLayerName> = lacking.iter().map(|(layer, _)| layer.clone()).collect();
         let mut ordered = Vec::new();
         for (layer, size) in &lacking {
-            let under_way = lock(&self.bringing)
-                .get(layer)
-                .is_some_and(|since| since.elapsed() < BRINGING);
+            let under_way = self.bringing(layer);
             if under_way {
                 tracing::info!(%layer, "a layer of memory is being brought already; it is waited for, not ordered again");
                 continue;
@@ -8529,6 +8558,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     };
                     self.keep(&point, &taken, seen).await;
                 }
+                // A save cut since the state was taken (failed, or not
+                // answered by a storage server that started again) is
+                // ordered again; one under way is not.
+                self.save(&taken);
                 taken
             }
             None => {

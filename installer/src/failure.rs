@@ -49,6 +49,13 @@ pub enum Failure {
         applies: Applies,
         agreed: u32,
     },
+    NowhereToMove {
+        worker: String,
+        machines: usize,
+    },
+    NotChosen {
+        offered: Vec<&'static str>,
+    },
 }
 
 /// What a cluster on `agreed` goes through before a release that applies
@@ -83,6 +90,10 @@ impl Failure {
             Self::CannotFollow { .. } => {
                 "the release's build cannot apply the rules the cluster has agreed to"
             }
+            Self::NowhereToMove { .. } => {
+                "the cluster's only worker has to change and runs machines, which have nowhere to move"
+            }
+            Self::NotChosen { .. } => "no starter was chosen",
         }
     }
 
@@ -118,6 +129,15 @@ impl Failure {
                 ("agreed", format!("rules {agreed}")),
                 ("first", first(*applies, *agreed)),
             ],
+            Self::NowhereToMove { worker, machines } => vec![
+                ("worker", worker.clone()),
+                ("machines", machines.to_string()),
+                (
+                    "first",
+                    "stop or hibernate its machines (vx machine stop, vx machine hibernate) and run virtax-install up again; nothing was changed".to_owned(),
+                ),
+            ],
+            Self::NotChosen { offered } => vec![("offered", offered.join(", "))],
         }
     }
 
@@ -130,6 +150,8 @@ impl Failure {
             Self::NotThisCluster { .. } => 4,
             Self::RulesNotAgreed { .. } => 7,
             Self::CannotFollow { .. } => 4,
+            Self::NowhereToMove { .. } => 4,
+            Self::NotChosen { .. } => 2,
         }
     }
 
