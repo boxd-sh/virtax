@@ -3,13 +3,17 @@
 # Ubuntu 24.04 with KVM and a kernel of 6.17 or later, reached by ssh with passwordless sudo, and is changed for
 # good (give it a host made for this). Run from another computer, which stands for the person's.
 #
-# usage: installer/try/single-node-whole SSH ADDRESS CARD [RELEASE_URL VERSION]
+# usage: installer/try/single-node-whole SSH ADDRESS CARD [RELEASE_URL VERSION [CALLED_AT]]
 #
 #   SSH          how the host is reached, user@address
 #   ADDRESS      the host's own address, which this computer reaches
 #   CARD         the host's card to the outside, with ADDRESS on it
 #   RELEASE_URL  where the release is (its releases/VERSION/ beneath); the official releases when left out
 #   VERSION      the release; latest when left out
+#   CALLED_AT    the address callers reach the host at, where it is not ADDRESS: a cloud that translates its public
+#                address to the card's (the file still says ADDRESS, the card's own)
+#
+# With VIRTAX_WHOLE_KEEP=1 it stops after step 5 and leaves the cluster running, to be looked at.
 #
 # The installer and vx are this tree's, built here; the programs the host runs are the release's.
 #
@@ -25,11 +29,11 @@
 #      and the host's reserved ports as before.
 set -euo pipefail
 
-[ $# -eq 3 ] || [ $# -eq 5 ] || {
-    sed -n '4,13p' "$0" >&2
+[ $# -eq 3 ] || [ $# -eq 5 ] || [ $# -eq 6 ] || {
+    sed -n '4,17p' "$0" >&2
     exit 2
 }
-ssh_target=$1 address=$2 card=$3 release_url=${4:-} version=${5:-latest}
+ssh_target=$1 address=$2 card=$3 release_url=${4:-} version=${5:-latest} called_at=${6:-$2}
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d "$PWD/single-node-whole.XXXXXX")
 step() { printf '\n== %s\n' "$*"; }
@@ -43,7 +47,7 @@ step "the installer and vx of this tree"
 (cd "$repo" && cargo build --release --locked --package virtax-install --package virtax-cli >/dev/null)
 bin=$(cd "$repo" && cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/release
 install=$bin/virtax-install
-vx() { VIRTAX_API=$address VIRTAX_API_KEY=$(cat "$work/.virtax-state/api-key") "$bin/vx" "$@"; }
+vx() { VIRTAX_API=$called_at VIRTAX_API_KEY=$(cat "$work/.virtax-state/api-key") "$bin/vx" "$@"; }
 
 step "1. the single-node starter, with the person's own values"
 "$install" init "$work/cluster.toml" --example single-node
@@ -58,7 +62,7 @@ reserved_before=$(on_host cat /proc/sys/net/ipv4/ip_local_reserved_ports)
 grep -q "every node is on one host, a single node" "$work/up1.log" || fail "up did not tell one host"
 grep -q "control API for callers: $address:7400" "$work/up1.log" || fail "the API is not on the host's address"
 
-step "2. the API from this computer, at $address"
+step "2. the API from this computer, at $called_at"
 vx node list | tee "$work/nodes"
 for node in ctl-0 worker-0 ingress-0; do
     grep -q "^$node " "$work/nodes" || fail "$node is not in the cluster"
@@ -76,13 +80,13 @@ port=$(vx --json port allocate ports tcp --to "$machine:eth0:7000" | jq -r .port
 vx host create whole.single-node.test --to "$machine:7000" >/dev/null
 answers() {
     local tries=0
-    until curl -fsS -o /dev/null --max-time 5 "http://$address:$port/" &&
-        curl -fsSk -o /dev/null --max-time 5 --resolve "whole.single-node.test:443:$address" https://whole.single-node.test/; do
+    until curl -fsS -o /dev/null --max-time 5 "http://$called_at:$port/" &&
+        curl -fsSk -o /dev/null --max-time 5 --resolve "whole.single-node.test:443:$called_at" https://whole.single-node.test/; do
         tries=$((tries + 1))
-        [ "$tries" -lt 60 ] || fail "the machine does not answer at $address:$port and whole.single-node.test"
+        [ "$tries" -lt 60 ] || fail "the machine does not answer at $called_at:$port and whole.single-node.test"
         sleep 2
     done
-    echo "the machine answers at $address:$port and at https://whole.single-node.test"
+    echo "the machine answers at $called_at:$port and at https://whole.single-node.test"
 }
 answers
 vx machine exec "$machine" -- sh -c 'wget -qO /dev/null -T 10 http://example.com' || fail "the machine reaches nothing outside"
@@ -101,6 +105,11 @@ step "5. up again changes nothing"
 "$install" up "$work/cluster.toml" | tee "$work/up2.log"
 [ "$(grep -c 'is already up to date' "$work/up2.log")" -eq 3 ] || fail "up again changed something"
 ! grep -qE 'restarted|converging|draining' "$work/up2.log" || fail "up again restarted something"
+
+if [ "${VIRTAX_WHOLE_KEEP:-}" = 1 ]; then
+    printf 'kept running: %s, port %s, machine %s\n' "$work" "$port" "$machine" | tee "$work/kept"
+    exit 0
+fi
 
 step "6. the single node's network stopped is taken off the host whole"
 on_host sudo systemctl stop virtax-ingress virtax-worker virtax-storage virtax-console virtax-control virtax-single-node
