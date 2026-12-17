@@ -9,6 +9,11 @@ use crate::{Block, TapName, Transport};
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(
+        "the pin directory {} is held by another network on this host: two networks over one directory take each other's programs away, so this one does not open; give each node a directory of its own (the ingress node's --pins)",
+        path.display()
+    )]
+    PinsHeld { path: std::path::PathBuf },
+    #[error(
         "the pinned map {map} is of another shape than this build's (its {property} is {actual}, not {expected}): the host's speaker made it or keeps it, so the worker does not make it anew; a speaker and a worker of one build agree on it"
     )]
     SpeakersMap {

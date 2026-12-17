@@ -160,6 +160,9 @@ const SLOW_APPLY: std::time::Duration = std::time::Duration::from_millis(5);
 
 pub struct Network {
     settings: Settings,
+    /// The lock on the pin directory, held for the network's life: a second
+    /// network over the same directory would take this one's programs away.
+    _held: std::fs::File,
     pub(crate) ebpf: Ebpf,
     pub(crate) edge: Option<Ebpf>,
     pub(crate) netlink: Netlink,
@@ -315,6 +318,7 @@ impl Network {
                 addresses: settings.addresses,
             });
         }
+        let held = hold_the_pins(&settings.pins)?;
         let mut netlink = Netlink::open()?;
         system::look_at_the_host();
         let tunnel = device(&mut netlink, TUNNEL, Kind::Tunnel { port: GENEVE_PORT })?;
@@ -367,6 +371,7 @@ impl Network {
         );
         let watch = Watch::start(Arc::clone(&nodes), changes);
         let mut network = Self {
+            _held: held,
             ebpf,
             edge: None,
             netlink,
@@ -1908,6 +1913,62 @@ fn pinned_meanwhile(error: &MapError) -> bool {
             ..
         } if syscall.io_error.raw_os_error() == Some(libc::EEXIST)
     )
+}
+
+/// How long a network waits for another to let go of its pin directory, as
+/// the program it replaces ends: an upgrade or a restart of the same node.
+#[cfg(not(test))]
+const PINS_WAIT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const PINS_WAIT: Duration = Duration::from_millis(500);
+
+/// Takes the pin directory, made when it is not there, for this network
+/// alone: two networks over one directory take each other's programs away
+/// with no error (one with no edge detaches the other's). The lock goes with
+/// the process, a crash too. One held by another is waited for a moment, as
+/// the program it replaces ends, and is then refused, naming the directory.
+fn hold_the_pins(pins: &Path) -> Result<std::fs::File, Error> {
+    std::fs::create_dir_all(pins).map_err(|source| Error::File {
+        action: "making",
+        path: pins.to_owned(),
+        source,
+    })?;
+    let directory = std::fs::File::open(pins).map_err(|source| Error::File {
+        action: "opening",
+        path: pins.to_owned(),
+        source,
+    })?;
+    let started = std::time::Instant::now();
+    let mut said = false;
+    loop {
+        // SAFETY: flock takes a descriptor that stays open across the call and touches no memory.
+        let locked = unsafe {
+            libc::flock(
+                std::os::fd::AsRawFd::as_raw_fd(&directory),
+                libc::LOCK_EX | libc::LOCK_NB,
+            )
+        };
+        if locked == 0 {
+            return Ok(directory);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(Error::File {
+                action: "locking",
+                path: pins.to_owned(),
+                source: error,
+            });
+        }
+        if started.elapsed() >= PINS_WAIT {
+            return Err(Error::PinsHeld {
+                path: pins.to_owned(),
+            });
+        }
+        if !std::mem::replace(&mut said, true) {
+            info!(pins = %pins.display(), "another network holds the pin directory: waited for, as a program it replaces ends");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn load(

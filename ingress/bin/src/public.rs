@@ -68,6 +68,7 @@ pub fn settings(
     this: &str,
     addresses: &str,
     cards: Vec<CardName>,
+    pins: PathBuf,
     answered_from: &[String],
     largest_segments: &[(String, u16)],
 ) -> Result<Settings, Unopened> {
@@ -89,7 +90,7 @@ pub fn settings(
         mtu: MTU,
         name_servers: Vec::new(),
         underlay: this,
-        pins: PathBuf::from(virtax_network::PIN_DIRECTORY),
+        pins,
         outside: None,
         edges: cards.into_iter().map(|card| Edge { card }).collect(),
         answered_from: v4,
@@ -268,6 +269,23 @@ pub fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The packet programs pin under the directory given: an ingress node
+    /// beside a worker on one host keeps its maps and links apart.
+    #[test]
+    fn the_network_pins_where_it_is_told() {
+        let pins = PathBuf::from("/sys/fs/bpf/virtax-ingress");
+        let settings = settings(
+            "10.255.255.250",
+            "10.64.0.0/10",
+            vec!["vx-ing0".parse().unwrap()],
+            pins.clone(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(settings.pins, pins);
+    }
 
     const VIEW: &str = r#"
         at = 12
@@ -463,7 +481,15 @@ mod tests {
             .iter()
             .map(|card| card.parse().unwrap())
             .collect();
-        let settings = settings("10.20.63.11", "10.64.0.0/10", cards.clone(), &[], &[]).unwrap();
+        let settings = settings(
+            "10.20.63.11",
+            "10.64.0.0/10",
+            cards.clone(),
+            PathBuf::from(virtax_network::PIN_DIRECTORY),
+            &[],
+            &[],
+        )
+        .unwrap();
         assert_eq!(
             settings
                 .edges

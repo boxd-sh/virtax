@@ -75,6 +75,12 @@ struct NodeFlags {
     fake_init: Option<PathBuf>,
     #[arg(long)]
     edge: Vec<String>,
+    /// Where the packet programs pin their maps and links, an absolute path.
+    /// Beside a worker on one host the ingress node needs a directory of its
+    /// own, and a network namespace of its own too: the devices
+    /// (virtax-net-tun, virtax-net0) and the outside table are named alike.
+    #[arg(long, default_value = virtax_network::PIN_DIRECTORY)]
+    pins: PathBuf,
 }
 
 fn single_node(action: SingleNodeAction) -> ExitCode {
@@ -139,7 +145,15 @@ async fn main() -> ExitCode {
         state,
         fake_init,
         edge,
+        pins,
     } = flags.node;
+    if !pins.is_absolute() {
+        eprintln!(
+            "error: --pins {} is no absolute path: a unit runs from /, so name the directory in full",
+            pins.display()
+        );
+        return ExitCode::from(2);
+    }
     let Some(config) = config else {
         eprintln!("error: --config names the ingress node's configuration");
         return ExitCode::from(2);
@@ -167,6 +181,7 @@ async fn main() -> ExitCode {
         state,
         fake_init,
         edge,
+        pins,
     })
     .await;
     telemetry.ended(ran)

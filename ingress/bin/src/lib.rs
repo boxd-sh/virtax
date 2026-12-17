@@ -28,6 +28,8 @@ pub struct Flags {
     pub state: Option<PathBuf>,
     pub fake_init: Option<PathBuf>,
     pub edge: Vec<String>,
+    /// Where the packet programs pin their maps and links.
+    pub pins: PathBuf,
 }
 
 pub async fn run(flags: Flags) -> anyhow::Result<()> {
@@ -78,6 +80,7 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
                 &this,
                 addresses.as_str(),
                 cards,
+                flags.pins.clone(),
                 &answered_from,
                 &largest_segments,
             )?,
