@@ -29,6 +29,12 @@ url = "https://storage.googleapis.com/virtax-releases"
 # "latest", or a release such as "0.1.13".
 version = "latest"
 
+# On a cloud that translates addresses (AWS, GCP and others), the address you
+# ssh to is not on the host's card: `ip -4 addr` on the host does not show it.
+# There, write the card's own address, as `ip -4 addr` shows it, in `at`, in
+# both ranges' blocks and in the ingress node's addresses, and the address you
+# ssh to in `ssh`. Callers use the address you ssh to, though vx shows them the
+# card's.
 [cluster]
 # How the installer reaches the host: user@address, or a name from your own ssh
 # config. Said once here for all three nodes; a node that says its own ssh
@@ -36,9 +42,7 @@ version = "latest"
 ssh = "ubuntu@192.0.2.10"
 
 # The host's address. Said once here for all three nodes; a node that says its
-# own `at` uses that instead. On a cloud that translates its public address to
-# the card's (AWS, GCP), write the card's own address, as `ip -4 addr` shows it:
-# callers use the public one, though vx shows them the card's.
+# own `at` uses that instead.
 at = "192.0.2.10"
 
 # The DNS servers machines' lookups go to.

@@ -506,8 +506,9 @@ pub(crate) fn cluster_blocks(spec: &ClusterSpec) -> Result<Vec<(Prefix, String)>
     Ok(blocks)
 }
 
-/// What the host is asked of the firewalls already on it: ufw's state and the policy of iptables' FORWARD chain.
-pub(crate) const FIREWALL_LOOK: &str = "echo \"ufw $(sudo -n ufw status 2>/dev/null | head -n 1)\"; echo \"forward $(sudo -n iptables -S FORWARD 2>/dev/null | head -n 1)\"";
+/// What the host is asked of the firewalls already on it: ufw's state, the policy of iptables' FORWARD chain, and
+/// whether Docker's own chain for rules of the host's is there.
+pub(crate) const FIREWALL_LOOK: &str = "echo \"ufw $(sudo -n ufw status 2>/dev/null | head -n 1)\"; echo \"forward $(sudo -n iptables -S FORWARD 2>/dev/null | head -n 1)\"; echo \"docker-user $(sudo -n iptables -S DOCKER-USER 2>/dev/null | head -n 1)\"";
 
 /// What a single node's host's firewalls would do to it, in words, from what [`FIREWALL_LOOK`] said: each a warning
 /// with what to add. Nothing of the firewalls is changed.
@@ -551,8 +552,12 @@ pub(crate) fn firewall_warnings(said: &str, spans: &[(u16, u16)], machines: &str
         ));
     }
     if line("forward") == "-P FORWARD DROP" {
+        let (chain, whose) = match line("docker-user").is_empty() {
+            false => ("DOCKER-USER", "Docker's chain for the host's own rules"),
+            true => ("FORWARD", "the FORWARD chain"),
+        };
         warnings.push(format!(
-            "the host forwards nothing unless a rule lets it (iptables' FORWARD policy is DROP, as Docker sets it when it starts before the host forwards), so machines reach nothing outside; let them, as Docker's own chain allows: iptables -I DOCKER-USER -s {machines} -j ACCEPT; iptables -I DOCKER-USER -d {machines} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+            "the host forwards nothing unless a rule lets it (iptables' FORWARD policy is DROP, as Docker or ufw sets it), so machines reach nothing outside; let them, in {whose}: iptables -I {chain} -s {machines} -j ACCEPT; iptables -I {chain} -d {machines} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT. Rules added so are gone at the host's next start unless kept (iptables-persistent, or the firewall's own files)"
         ));
     }
     warnings

@@ -452,9 +452,21 @@ fn a_host_whose_firewalls_would_drop_the_single_node_is_warned_with_what_to_add(
         assert!(warned[0].contains(rule), "{rule}: {}", warned[0]);
     }
     assert!(
-        warned[1].contains("iptables -I DOCKER-USER -s 10.64.0.0/10 -j ACCEPT"),
-        "{}",
+        warned[1].contains("iptables -I FORWARD -s 10.64.0.0/10 -j ACCEPT")
+            && warned[1].contains("gone at the host's next start unless kept"),
+        "without Docker, its chain is not offered: {}",
         warned[1]
+    );
+    let with_docker = firewall_warnings(
+        "ufw Status: inactive\nforward -P FORWARD DROP\ndocker-user -N DOCKER-USER\n",
+        &spans,
+        "10.64.0.0/10",
+    );
+    assert_eq!(with_docker.len(), 1);
+    assert!(
+        with_docker[0].contains("iptables -I DOCKER-USER -s 10.64.0.0/10 -j ACCEPT"),
+        "{}",
+        with_docker[0]
     );
 }
 
