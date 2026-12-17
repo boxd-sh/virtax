@@ -877,6 +877,51 @@ read_its_pool() {
     ssh "$node" "sudo sed 's/\x1b\[[0-9;]*m//g' $node_dir/run/$node/worker/worker.log | awk '\$1 >= \"$since\"' | grep -a -m1 \"the cluster records this worker's pieces of the pool\" | cut -c1-27"
 }
 
+# The control nodes that do not report SHA's cluster build (as its manifest names it), each as "NAME (on BUILD)", one
+# a line, as control's vx node list has them; nothing when every one does or the manifest names none. A worker brought
+# onto a cluster build that a control node, or the leader above all, does not run yet would be withheld the rules its
+# build applies: no worker's step of a roll begins until every control node reports the build.
+controls_lagging() {
+    local sha=$1 expected
+    expected=$(manifest_value "$sha" cluster)
+    [ -n "$expected" ] || return 0
+    vx_on_control "$sha" --json node list 2>/dev/null | python3 -c '
+import json, sys
+expected = sys.argv[1]
+try:
+    nodes = json.load(sys.stdin)
+except ValueError:
+    print("control (it does not answer vx node list)")
+    sys.exit()
+controls = nodes.get("controls", [])
+if not controls:
+    print("control (vx node list names no control node)")
+for control in controls:
+    if control.get("build") != expected:
+        print("%s (on %s)" % (control.get("name"), control.get("build") or "no build it has said"))
+' "$expected"
+}
+
+# Holds a worker's step of a roll of SHA until every control node reports SHA's cluster build, for at most WAIT
+# seconds (none: asked once); fails, naming the control nodes that lag, when they do not.
+controls_on_build() {
+    local sha=$1 wait=$2 lagging="" waited=0
+    if [ -n "$dry_run" ]; then
+        printf '  until every control node reports cluster build %s (vx node list on ctl-0; %s): no worker'"'"'s step begins before\n' \
+            "$(manifest_value "$sha" cluster || echo "of the manifest")" "$([ "$wait" = 0 ] && echo 'asked once, refused otherwise' || echo "$wait s at most")"
+        return 0
+    fi
+    while :; do
+        lagging=$(controls_lagging "$sha" | paste -sd, - | sed 's/,/, /g')
+        [ -n "$lagging" ] || return 0
+        [ "$waited" -lt "$wait" ] || break
+        sleep 5
+        waited=$((waited + 5))
+    done
+    echo "a control node does not report ${sha:0:12}'s cluster build ($(manifest_value "$sha" cluster)): $lagging; no worker is brought onto it before every control node is" >&2
+    return 1
+}
+
 # Waits until control has WORKER alive on the cluster build SHA's manifest
 # names (control's own build for a manifest without one), or on BUILD when
 # given (a worker not rolled, after control's roll), with its memory and
@@ -2722,7 +2767,7 @@ state_lists() {
     set -uo pipefail
     # shellcheck disable=SC1090 # ctl-0's operator environment
     source ~/virtax-env >/dev/null 2>&1
-    local vx=/var/tmp/virtax-$sha/vx kind differ="" said new=0
+    local vx=/var/tmp/virtax-$sha/vx kind differ="" said new=0 moved=""
     local compare='
 import datetime, json, sys
 kind, before_file, after_file, taken = sys.argv[1:5]
@@ -2739,7 +2784,24 @@ def instant(text):
         digits = rest[:len(rest) - len(rest.lstrip("0123456789"))]
         text = whole + "." + digits[:6].ljust(6, "0") + rest[len(digits):]
     return datetime.datetime.fromisoformat(text)
+# What the hosts of the cluster have seen of a connected network and said to control is no part of its state (the
+# State of the spec says so of what the hosts learned and announced for it): the routes learned and announced, the
+# sessions up of all, and when a host last said them. They move every few seconds
+# whatever a roll does, so they are left out; everything a network is made with and keeps (its kind, VNI, targets,
+# range) is compared.
+SEEN = ("said", "routes", "sessions")
+def kept(thing):
+    connected = thing.get("extern") if isinstance(thing, dict) else None
+    if not isinstance(connected, dict):
+        return thing
+    thing = dict(thing)
+    thing["extern"] = {kind: ({key: value for key, value in seen.items() if key not in SEEN} if isinstance(seen, dict) else seen)
+                       for kind, seen in connected.items()}
+    return thing
 before, after = things(before_file), things(after_file)
+if kind == "network":
+    before = {key: kept(thing) for key, thing in before.items()}
+    after = {key: kept(thing) for key, thing in after.items()}
 since = instant(taken)
 failing = 0
 for key in sorted(set(before) - set(after)):
@@ -2767,8 +2829,9 @@ sys.exit(1 if failing else 0)
         [ -n "$against" ] || continue
         cmp -s "$against/$kind.json" "$dir/$kind.json" && continue
         if said=$(python3 -c "$compare" "$kind" "$against/$kind.json" "$dir/$kind.json" "$(cat "$against/taken" 2>/dev/null)" 2>&1); then
-            printf '%s\n' "$said" | sed 's/^/  /'
+            [ -z "$said" ] || printf '%s\n' "$said" | sed 's/^/  /'
             new=$((new + $(grep -c '^NEW' <<<"$said")))
+            [ -n "$said" ] || moved="$moved $kind"
         else
             printf '%s\n' "$said" | sed 's/^/  /' >&2
             echo "the cluster's $kind list differs after the roll: $against/$kind.json and $dir/$kind.json" >&2
@@ -2776,7 +2839,9 @@ sys.exit(1 if failing else 0)
         fi
     done
     if [ -n "$against" ] && [ -z "$differ" ]; then
-        if [ "$new" = 0 ]; then
+        if [ "$new" = 0 ] && [ -n "$moved" ]; then
+            echo "the cluster's state lists are the same after the roll but for what the hosts have seen of connected networks, which is no part of the state (left out:${moved}'s routes, sessions and when they were said; 15 kinds, in $dir)"
+        elif [ "$new" = 0 ]; then
             echo "the cluster's state lists are byte for byte the same after the roll (15 kinds, in $dir)"
         else
             echo "the cluster's state lists hold everything they held before the roll, unchanged, and $new things another caller made while control rolled (said above; 15 kinds, in $dir)"
@@ -3357,6 +3422,7 @@ roll() {
         fi
         [ -z "$with_ingress" ] || on "$control_host" "program_up virtax-ingress $sha"
         [ -n "$dry_run" ] || { sleep 3; vx_on_control "$sha" node list | sed 's/^/  /'; }
+        controls_on_build "$sha" 120 || fail "no worker is brought up on ${sha:0:12} (above); $(held_down "$with_ingress" "${rolling[@]}")"
         # Every worker comes up, verified by its own lines, before any
         # first-check: a disk made from an image is made by a worker the
         # cluster picks, and is never made while that worker is down.
@@ -3376,6 +3442,9 @@ roll() {
         [ -z "${rules_rise:-}" ] || printf '%s\n' "$rules_rise"
         return 0
     fi
+    # Workers alone, control not rolled: refused before any of them is changed while a control node runs another
+    # cluster build than the commit's.
+    controls_on_build "$sha" 0 || fail "refused: roll control onto ${sha:0:12} first; nothing is changed"
     local figures_before
     for node in "${rolling[@]}"; do
         figures_before=""
@@ -3719,6 +3788,7 @@ roll_one_by_one() {
     local done_workers=() worker target missing figures_before
     for worker in "${rolling[@]}"; do
         say "--- $worker"
+        controls_on_build "$sha" 0 || fail "$worker is not rolled: roll control onto ${sha:0:12} first; it is not drained, and nothing of it is changed"
         read_libraries "$sha" "${done_workers[@]}"
         for target in "${workers[@]}"; do
             [ "$target" != "$worker" ] || continue

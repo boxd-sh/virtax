@@ -92,6 +92,21 @@ socketserver.ThreadingTCPServer(("0.0.0.0", 7777), Tcp).serve_forever()
 PY
 }
 
+# A machine's own command that answers on TCP 7000 as the VPC hosts answer on 7777 ("question N" is answered
+# "answer N"): the machine's command itself, not something started in it by vx machine exec, so that a stop and a
+# start of the machine bring it back.
+machine_responder() {
+    cat <<'PY'
+import socketserver
+class Tcp(socketserver.StreamRequestHandler):
+    def handle(self):
+        for line in self.rfile:
+            self.wfile.write(b"answer " + line.removeprefix(b"question "))
+socketserver.ThreadingTCPServer.allow_reuse_address = True
+socketserver.ThreadingTCPServer(("0.0.0.0", 7000), Tcp).serve_forever()
+PY
+}
+
 asking() {
     cat <<'PY'
 import socket, sys
@@ -278,6 +293,10 @@ EOF
         echo "VPC $k: on leaf $(vpc_leaf "$k"), VNI 500$k, route target 65100:500$k; its host 172.16.$k.10 answers ping and UDP and TCP on 7777"
         echo "  a network connected to it: --evpn-vni 500$k --evpn-import 65100:500$k --evpn-export 65100:500$k, with a range"
         echo "  of its own outside the cluster's block (10.64.0.0/10) and the VPC hosts' (172.16.0.0/16), such as 10.5$k.8.0/24"
+        echo "  a machine on it that answers TCP 7000 by its own command, so that a stop and a start bring it back (NETWORK: that"
+        echo "  network's id or name):"
+        echo "    disk=\$(vx --json disk from-image docker.io/library/python:3.12-alpine --name lab-vpc$k-answers | jq -r .id)"
+        echo "    vx machine create \"\$disk\" --name lab-vpc$k-answers --net eth0=NETWORK --when-it-ends restart --command python3 --command -c --command $(printf '%q' "$(machine_responder)")"
     done
     echo
     echo "from a VPC's host: fabric/try/lab ask $id vpc1 ADDRESS [SIZE]; fabric/try/lab exec $id vpc1 COMMAND..."

@@ -63,6 +63,7 @@ worker/try/rollout-large-test
 worker/try/rollout-lists-test
 worker/try/rollout-speaker-test
 worker/try/rollout-rules-test
+worker/try/rollout-controls-test
 worker/try/behind-test
 worker/try/control-round-trip-test
 release/carries-licenses-test
