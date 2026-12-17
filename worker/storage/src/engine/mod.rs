@@ -85,6 +85,13 @@ pub enum EngineError {
         "layer {layer} is whole in the pool, its map written by {by}, but the volume's record has it live: it waits for {by} to tell it frozen"
     )]
     FrozenInPool { layer: LayerName, by: String },
+    #[error(
+        "the live layer {layer} of volume {volume} is not in this worker's local store, which is new to its storage server: it is not served here"
+    )]
+    Behind {
+        volume: VolumeName,
+        layer: LayerName,
+    },
     #[error("no pool volume {0} is given to this worker")]
     NoSuchPool(PoolName),
     #[error("{0}")]

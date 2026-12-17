@@ -104,7 +104,9 @@ node_down() {
     local node=$1 directory pid exe
     directory=$(worker_dir "$node")
     set +e
-    if [ -f "$bin/node.env" ]; then
+    if [ -f "$bin/node.env" ] && holds_not_served "$node"; then
+        say "$node stays a member of the cluster: this worker holds a disk whose newest writes are not served: remove its machine first"
+    elif [ -f "$bin/node.env" ]; then
         . "$bin/node.env"
         if api cluster Leave "{\"node\": \"$node\"}" >/dev/null 2>&1; then
             say "$node left the cluster"

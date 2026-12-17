@@ -27,6 +27,10 @@ pub struct RenderedControl {
 pub struct RenderedWorker {
     pub worker_toml: String,
     pub storage_toml: String,
+    /// The storage server's local store, which the install makes: the
+    /// server itself never makes it, so that a disk not mounted there stops
+    /// it rather than giving it an empty store.
+    pub storage_local: String,
     pub worker_env: String,
     /// What the host's own endpoint in a fabric is, for install-node.sh: none for a worker without one
     pub endpoint_env: Option<String>,
@@ -84,6 +88,7 @@ pub fn render_all(spec: &ClusterSpec, state: &ClusterState) -> Result<RenderedCl
         workers.push(RenderedWorker {
             worker_toml,
             storage_toml,
+            storage_local: node.storage.local.clone(),
             worker_env,
             endpoint_env,
             endpoint: endpoint.map(|endpoint| (node.at, endpoint)),

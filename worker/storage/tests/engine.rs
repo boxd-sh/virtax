@@ -5709,3 +5709,196 @@ fn a_wait_that_ends_and_begins_again_between_two_looks_is_two_waits() {
     drop(watched);
     engine.stop();
 }
+
+/// Writes that reached only the worker's local store, and the store emptied:
+/// an engine that knows nothing of its store (as a build before this one)
+/// opens the live layer empty and reads what the disk held before them; one
+/// with a store new to it refuses the live layer open on this worker, and
+/// keeps refusing it.
+#[test]
+fn a_live_layer_open_here_with_writes_only_in_an_emptied_store_is_refused_never_read_older() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    place.record.state.lock().expect("record").kept = usize::MAX;
+    let written = pattern(7, 64 * 1024);
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&volume).expect("warm");
+        disk.write(0, &written).expect("a write");
+        disk.flush().expect("a flush");
+        drop(disk);
+        engine.stop();
+    }
+    let local = place.dir.path().join("worker-0");
+    std::fs::remove_dir_all(&local).unwrap();
+
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine
+            .warm(&volume)
+            .expect("a build that knows no store opens it");
+        let mut read = vec![0; written.len()];
+        disk.read(0, &mut read).expect("a read");
+        assert_ne!(
+            read, written,
+            "it reads what the disk held before the writes"
+        );
+        drop(disk);
+        engine.stop();
+    }
+    std::fs::remove_dir_all(&local).unwrap();
+
+    std::fs::create_dir_all(&local).unwrap();
+    let (identity, came) = virtax_storage::identity::Identity::open(&local).unwrap();
+    assert_eq!(came, virtax_storage::identity::Came::New);
+    let engine = place.worker("worker-0");
+    engine.keep_identity(Arc::new(identity));
+    for _ in 0..2 {
+        match engine.warm(&volume) {
+            Err(EngineError::Behind {
+                volume: refused,
+                layer,
+            }) => {
+                assert_eq!((refused, layer), (volume.clone(), LayerName::from("v-0")));
+            }
+            Err(other) => panic!("refused for another reason: {other}"),
+            Ok(_) => panic!("a live layer open here not in a new store is served"),
+        }
+    }
+    assert!(
+        place
+            .record
+            .told()
+            .iter()
+            .any(|told| matches!(told, Told::Behind { volume: behind, .. } if *behind == volume)),
+        "the worker is told the volume is not served"
+    );
+}
+
+/// As above with the live layer partly in the pool: its first writes pushed,
+/// its newest only in the store that is emptied. A build that knows no store
+/// replays the layer from the pool and reads the first writes where the
+/// newest were; with a store new to it the layer is refused, whatever the
+/// pool has of it.
+#[test]
+fn a_live_layer_open_here_partly_pushed_with_an_emptied_store_is_refused_never_read_older() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let (first, newest) = (pattern(11, 64 * 1024), pattern(12, 64 * 1024));
+    let gated = Arc::new(WritesHeld::new(Arc::clone(&place.pool)));
+    gated.let_go();
+    {
+        let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+        let disk = engine.warm(&volume).expect("warm");
+        disk.write(0, &first).expect("a write");
+        disk.flush().expect("a flush");
+        settle(&engine);
+        assert!(
+            place
+                .record
+                .told()
+                .iter()
+                .any(|told| matches!(told, Told::Pushed { .. })),
+            "the first writes are pushed"
+        );
+        gated.hold();
+        disk.write(0, &newest).expect("a write");
+        disk.flush().expect("a flush");
+        drop(disk);
+        engine.stop();
+    }
+    let local = place.dir.path().join("worker-0");
+    std::fs::remove_dir_all(&local).unwrap();
+
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine
+            .warm(&volume)
+            .expect("a build that knows no store opens it");
+        let mut read = vec![0; first.len()];
+        disk.read(0, &mut read).expect("a read");
+        assert_eq!(
+            read, first,
+            "it reads the first writes where the newest were"
+        );
+        drop(disk);
+        engine.stop();
+    }
+    std::fs::remove_dir_all(&local).unwrap();
+
+    std::fs::create_dir_all(&local).unwrap();
+    let (identity, _) = virtax_storage::identity::Identity::open(&local).unwrap();
+    let engine = place.worker("worker-0");
+    engine.keep_identity(Arc::new(identity));
+    match engine.warm(&volume) {
+        Err(EngineError::Behind {
+            volume: refused, ..
+        }) => assert_eq!(refused, volume),
+        Err(other) => panic!("refused for another reason: {other}"),
+        Ok(_) => panic!("a live layer open here and not in a new store is served from the pool"),
+    }
+}
+
+/// The store that comes back: store A holds writes the pool has not; the
+/// server starts on an empty directory in its place (a disk not mounted
+/// where A is), and refuses the live layer open here; then A is there again
+/// and the server starts on it: nothing is refused, no mark of the empty
+/// store follows, and the newest writes read back.
+#[test]
+fn a_store_that_comes_back_after_an_empty_one_serves_its_newest_writes() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let newest = pattern(21, 64 * 1024);
+    let local = place.dir.path().join("worker-0");
+    let aside = place.dir.path().join("store-a");
+    std::fs::create_dir_all(&local).unwrap();
+    let gated = Arc::new(WritesHeld::new(Arc::clone(&place.pool)));
+    {
+        let (identity, came) = virtax_storage::identity::Identity::open(&local).unwrap();
+        assert_eq!(came, virtax_storage::identity::Came::New);
+        identity.known(&identity.id()).unwrap();
+        let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+        engine.keep_identity(Arc::new(identity));
+        let disk = engine.warm(&volume).expect("warm");
+        disk.write(0, &newest).expect("a write");
+        disk.flush().expect("a flush");
+        drop(disk);
+        engine.stop();
+    }
+    std::fs::rename(&local, &aside).unwrap();
+    std::fs::create_dir_all(&local).unwrap();
+    {
+        let (identity, came) = virtax_storage::identity::Identity::open(&local).unwrap();
+        assert_eq!(came, virtax_storage::identity::Came::New);
+        let engine = place.worker("worker-0");
+        engine.keep_identity(Arc::new(identity));
+        assert!(
+            matches!(engine.warm(&volume), Err(EngineError::Behind { .. })),
+            "refused on the empty store"
+        );
+        engine.stop();
+    }
+    std::fs::remove_dir_all(&local).unwrap();
+    std::fs::rename(&aside, &local).unwrap();
+    let (identity, came) = virtax_storage::identity::Identity::open(&local).unwrap();
+    assert_eq!(came, virtax_storage::identity::Came::Had);
+    assert!(!identity.fresh() && identity.behind().is_empty());
+    let engine = place.worker("worker-0");
+    engine.keep_identity(Arc::new(identity));
+    let disk = engine.warm(&volume).expect("store A serves the volume");
+    let mut read = vec![0; newest.len()];
+    disk.read(0, &mut read).expect("a read");
+    assert_eq!(read, newest, "the newest writes read back");
+}

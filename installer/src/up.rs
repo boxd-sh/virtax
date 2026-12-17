@@ -1505,6 +1505,16 @@ async fn write_worker_configs(target: &str, files: &RenderedWorker) -> Result<Ve
         "0600",
     )
     .await?;
+    if storage_toml_changed {
+        ssh::run(
+            target,
+            &format!(
+                "sudo install -d -m 0700 -- {}",
+                ssh::shell_quote(&files.storage_local)
+            ),
+        )
+        .await?;
+    }
     let worker_env_changed =
         ssh::write_root_file(target, "/etc/virtax/worker.env", &files.worker_env, "0644").await?;
     let endpoint_changed = match &files.endpoint_env {

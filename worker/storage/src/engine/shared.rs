@@ -26,6 +26,9 @@ pub struct Shared {
     /// Whether no live layer is cleaned, for a test that builds a log over
     /// its bound.
     pub cleaning_held: AtomicBool,
+    /// The identity of the local store, once the server has it: an engine
+    /// made without one refuses nothing for its store.
+    pub identity: std::sync::OnceLock<Arc<crate::identity::Identity>>,
 }
 
 /// Counts the moments a local copy may have become droppable (something
@@ -66,6 +69,7 @@ impl Shared {
             whole: Mutex::new(std::collections::BTreeSet::new()),
             cleaning_held: AtomicBool::new(false),
             droppable: writer.droppable,
+            identity: std::sync::OnceLock::new(),
         }
     }
 
@@ -133,6 +137,12 @@ impl Shared {
             }
             // Told whole, a closed layer's directory may be let go of.
             self.may_drop();
+        }
+        if let Told::Dropped(volume) = &told
+            && let Some(identity) = self.identity.get()
+            && let Err(error) = identity.dropped(volume)
+        {
+            tracing::error!(%volume, %error, "the store's identity cannot be written: the volume stays refused here until it is dropped again");
         }
         if !self.is_stopped() {
             self.cluster.tell(told);

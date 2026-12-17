@@ -433,9 +433,12 @@ pub(crate) enum LettingGo {
     By(Order),
     /// Not again: given up so already, or being given up.
     Already,
-    /// Not yet: a disk of a machine that never ran here, beside a storage
-    /// server that has not said on its new link whether it holds one.
+    /// Not yet: the storage server has not said, on its new link, what it
+    /// holds and what it does not serve.
     AwaitsWord,
+    /// Never, but by the removal of its machine: a disk the storage server
+    /// does not serve.
+    Kept,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1879,6 +1882,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
+    /// The volumes the storage server does not serve, each with its live
+    /// layer: held here, never let go but by the removal of their machine,
+    /// so that no worker opens one from what the pool has of it.
+    fn behind(&self) -> BTreeMap<VolumeName, LayerName> {
+        self.parts.link.heard.read(|heard| heard.behind.clone())
+    }
+
     /// The order that lets `volume` go here. A volume of a machine that never
     /// ran here (held since its takeover, as the storage server last said,
     /// or held here for a machine still kept as arriving here, as this
@@ -1889,17 +1899,29 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// build before, which holds nothing until resumed and lets a volume go
     /// by a Drop as before. None for one given up so already and not warm here
     /// since: ordering it let go again could open it here and freeze it.
-    fn letting_go(&self, volume: &VolumeName) -> LettingGo {
-        let (held, given_up, refused, server_holds) = self.parts.link.heard.read(|heard| {
+    /// Nothing is let go on a new link before the storage server has said,
+    /// on it, what it holds and what it does not serve (it tells the volumes
+    /// it does not serve before Local, which says what it holds): a worker
+    /// started again knows nothing of them until then. A disk it does not
+    /// serve is kept, unless its machine is `removed`.
+    fn letting_go(&self, volume: &VolumeName, removed: bool) -> LettingGo {
+        let (held, given_up, refused, server_holds, behind) = self.parts.link.heard.read(|heard| {
             (
                 heard.held.contains(volume),
                 heard.given_up.contains(volume) || heard.giving_up.contains(volume),
                 heard.give_up_refused.contains(volume),
                 heard.server_holds,
+                heard.behind.contains_key(volume),
             )
         });
         if given_up {
             return LettingGo::Already;
+        }
+        if server_holds.is_none() {
+            return LettingGo::AwaitsWord;
+        }
+        if behind && !removed {
+            return LettingGo::Kept;
         }
         if refused {
             return LettingGo::By(Order::Drop(volume.clone()));
@@ -3305,6 +3327,28 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         }
     }
 
+    /// Tells a storage server whose store is new to it that the store is
+    /// known, naming every volume the record has open here: one whose live
+    /// layer is not in that store is not served from then
+    /// on, and its machine is stopped here.
+    fn know_store(&self, state: &State, node: &NodeName) {
+        let heard = &self.shared.parts.link.heard;
+        let Some(store) = heard.take_fresh_store() else {
+            return;
+        };
+        let volumes: Vec<VolumeName> = state
+            .volumes
+            .iter()
+            .filter(|(_, volume)| volume.open.as_ref() == Some(node))
+            .map(|(name, _)| name.clone())
+            .collect();
+        tracing::warn!(%store, open = volumes.len(), "the storage server's store is new to it: it is told the store is known, with every volume open here");
+        self.shared
+            .parts
+            .link
+            .order(Order::KnownStore { store, volumes });
+    }
+
     /// Has the phase of each machine that runs or is paused here, with
     /// nothing working on it and nothing moving it, reported again when its
     /// view has a volume of it not open here: the cluster then opens its
@@ -3584,6 +3628,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         lock(&self.shared.arrivals).retain(|_, arrival| arrival.ran.elapsed() < ARRIVALS);
         let here: BTreeSet<MachineId> = state.here(&node).map(|(id, _)| id.clone()).collect();
         self.heal_open(&state, &node);
+        self.know_store(&state, &node);
         self.tell_arrived(&state, &node);
         self.shared
             .parts
@@ -3616,7 +3661,19 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .and_then(|machine| machine.on.clone());
             tracing::warn!(%id, ?on, "the state places the machine on another worker, but it runs here and nothing moved it: it is kept running here");
         }
-        let held: Vec<MachineId> = lock(&self.shared.held).0.keys().cloned().collect();
+        let behind = self.shared.behind();
+        let held: Vec<MachineId> = lock(&self.shared.held)
+            .0
+            .iter()
+            .filter(|(id, entry)| {
+                !(state.machines.contains_key(*id)
+                    && entry
+                        .volumes
+                        .iter()
+                        .any(|volume| behind.contains_key(volume)))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
         let gone: BTreeSet<MachineId> = present
             .iter()
             .chain(&held)
@@ -3912,8 +3969,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .heard
             .read(|heard| idle_volumes(&heard.warm, &heard.dropped, &used));
         for volume in idle {
-            tracing::info!(%volume, "no machine here uses this warm volume; it is dropped");
-            if let LettingGo::By(order) = self.shared.letting_go(&volume) {
+            if let LettingGo::By(order) = self.shared.letting_go(&volume, false) {
+                tracing::info!(%volume, "no machine here uses this warm volume; it is dropped");
                 self.shared.parts.link.order(order);
             }
         }
@@ -4878,6 +4935,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// here: what this opens takes no write until it is resumed.
     async fn warm_as(&self, id: &MachineId, disks: &[Disk], held: bool) -> anyhow::Result<()> {
         let volumes: Vec<VolumeName> = disks.iter().map(|disk| disk.volume.clone()).collect();
+        let behind = self.behind();
+        if let Some((volume, live)) = volumes
+            .iter()
+            .find_map(|volume| behind.get_key_value(volume))
+        {
+            bail!(
+                "its disk {volume} is not served by this worker's storage server: its live layer {live} is not in the server's store, which is new to it"
+            );
+        }
         {
             // A disk followed for a coming machine stops being so as its warm
             // is ordered, never before: the pass that ends stray follows
@@ -4940,28 +5006,37 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     /// Orders the storage server to let `volumes` go and waits until it
     /// has: each one's live layer frozen, whole in the pool and given up.
-    async fn drop_volumes(&self, id: &MachineId, volumes: &[VolumeName]) -> anyhow::Result<()> {
+    /// Answers those kept: disks the storage server does not serve, let go
+    /// only when their machine is `removed`.
+    async fn drop_volumes(
+        &self,
+        id: &MachineId,
+        volumes: &[VolumeName],
+        removed: bool,
+    ) -> anyhow::Result<Vec<VolumeName>> {
         let mut awaiting = Vec::new();
+        let mut kept = Vec::new();
         for volume in volumes {
-            match self.letting_go(volume) {
+            match self.letting_go(volume, removed) {
                 LettingGo::By(order) => self.parts.link.order(order),
                 LettingGo::AwaitsWord => awaiting.push(volume.clone()),
+                LettingGo::Kept => kept.push(volume.clone()),
                 LettingGo::Already => {}
             }
         }
         if !awaiting.is_empty() {
-            tracing::info!(%id, disks = ?awaiting, "disks of a machine that never ran here wait for the storage server to say, on its new link, whether it holds a volume until it is resumed");
+            tracing::info!(%id, disks = ?awaiting, "the machine's disks wait for the storage server to say, on its new link, what it holds and what it does not serve");
             waiting::says(
                 id,
                 waiting::Source::LinkWord,
                 String::from(
-                    "its disks wait for the storage server to say, on its new link, whether it holds a disk until it is resumed",
+                    "its disks wait for the storage server to say, on its new link, what it holds and what it does not serve",
                 ),
             );
             let said = self
                 .until_heard(
                     SERVER_SAYS,
-                    "the storage server to say whether it holds a volume until it is resumed",
+                    "the storage server to say what it holds and what it does not serve",
                     |_| false,
                     |heard| heard.server_holds.is_some(),
                 )
@@ -4969,15 +5044,20 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             if said.is_err() {
                 self.parts.link.order(Order::Local);
                 bail!(
-                    "its disks are not let go yet: the storage server has not said, on its new link, whether it holds a volume until it is resumed (asked again), and a disk of a machine that never ran here is let go only once it has"
+                    "its disks are not let go yet: the storage server has not said, on its new link, what it holds and what it does not serve (asked again), and nothing is let go before it has"
                 );
             }
             waiting::over(id, waiting::Source::LinkWord);
             for volume in &awaiting {
-                if let LettingGo::By(order) = self.letting_go(volume) {
-                    self.parts.link.order(order);
+                match self.letting_go(volume, removed) {
+                    LettingGo::By(order) => self.parts.link.order(order),
+                    LettingGo::Kept => kept.push(volume.clone()),
+                    LettingGo::AwaitsWord | LettingGo::Already => {}
                 }
             }
+        }
+        if !kept.is_empty() {
+            tracing::info!(%id, disks = ?kept, "disks the storage server does not serve stay held here until their machine is removed");
         }
         self.until_heard(
             DROPPING,
@@ -4985,9 +5065,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             |order| {
                 matches!(order, Order::Drop(volume) | Order::GiveUp(volume) if volumes.contains(volume))
             },
-            |heard| volumes.iter().all(|volume| heard.dropped.contains(volume)),
+            |heard| {
+                volumes
+                    .iter()
+                    .filter(|volume| !kept.contains(*volume))
+                    .all(|volume| heard.dropped.contains(volume))
+            },
         )
-        .await
+        .await?;
+        Ok(kept)
     }
 
     /// Lets the disks of a machine that stopped go, so that no other worker
@@ -4998,11 +5084,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .iter()
             .map(|disk| disk.volume.clone())
             .collect();
-        self.drop_volumes(id, &volumes)
+        let kept = self
+            .drop_volumes(id, &volumes, false)
             .await
             .context("the machine's disks are not let go yet")?;
         if let Some(entry) = lock(&self.held).0.get_mut(id) {
-            entry.volumes.clear();
+            entry.volumes.retain(|volume| kept.contains(volume));
         }
         self.keep_held(durable::Keeping::Synced);
         Ok(())
@@ -6710,6 +6797,21 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     ) -> anyhow::Result<()> {
         if wanted.wanted == Phase::Stopped && !self.holds_volumes_for(id) {
             self.arriving(id, false);
+        }
+        let behind: Vec<(VolumeName, LayerName)> = {
+            let behind = self.behind();
+            wanted
+                .disks
+                .iter()
+                .filter_map(|disk| {
+                    behind
+                        .get(&disk.volume)
+                        .map(|live| (disk.volume.clone(), live.clone()))
+                })
+                .collect()
+        };
+        if !behind.is_empty() && self.running.is_some() {
+            return self.stop_behind(id, &behind).await;
         }
         let local = self.running.as_ref().map(|running| running.phase);
         if local == Some(Phase::Running) && wanted.on.as_ref() == Some(&self.node()) {
@@ -9139,7 +9241,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .iter()
             .map(|disk| disk.volume.clone())
             .collect();
-        self.drop_volumes(id, &volumes)
+        self.drop_volumes(id, &volumes, false)
             .await
             .context("the machine's disks are not let go in time; the move is called off")?;
         let dropped = still.elapsed();
@@ -9913,8 +10015,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 lock(&self.held).0.remove(id);
             }
             Leaving::Leaves => {
-                self.drop_volumes(id, &held.volumes).await?;
-                lock(&self.held).0.remove(id);
+                let removed = !self.parts.cluster.state().machines.contains_key(id);
+                let kept = self.drop_volumes(id, &held.volumes, removed).await?;
+                match kept.is_empty() {
+                    true => {
+                        lock(&self.held).0.remove(id);
+                    }
+                    false => {
+                        if let Some(entry) = lock(&self.held).0.get_mut(id) {
+                            entry.volumes = kept;
+                        }
+                    }
+                }
             }
         }
         self.keep_held(durable::Keeping::Synced);
@@ -10009,6 +10121,37 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             }
         }
+    }
+
+    /// Stops a machine with a disk the storage server does not serve, its
+    /// live layer not in the server's store, which is new to it: it is ended
+    /// here, and its disks stay held here, so that no worker opens one from
+    /// what the pool has of it. A start of it fails with the same reason.
+    async fn stop_behind(
+        &mut self,
+        id: &MachineId,
+        behind: &[(VolumeName, LayerName)],
+    ) -> anyhow::Result<()> {
+        let disks: Vec<String> = behind
+            .iter()
+            .map(|(volume, live)| format!("{volume} (live layer {live})"))
+            .collect();
+        tracing::error!(%id, disks = ?disks, "the machine is stopped: the storage server does not serve its disks, whose live layers are not in its store, which is new to it; they stay held here");
+        self.end_now(id).await?;
+        self.give_up_machine(id, Leaving::Stays).await?;
+        self.report(id, Phase::Stopped);
+        waiting::says(
+            id,
+            waiting::Source::Lost,
+            format!(
+                "it was stopped: this worker's storage server does not serve its disk{} {}, whose live layer{} not in the server's store, which is new to it; the disk{} held here",
+                if disks.len() == 1 { "" } else { "s" },
+                disks.join(", "),
+                if disks.len() == 1 { " is" } else { "s are" },
+                if disks.len() == 1 { " stays" } else { "s stay" },
+            ),
+        );
+        Ok(())
     }
 
     /// Ends `id` at once; a machine its vmm already holds stopped is ended.

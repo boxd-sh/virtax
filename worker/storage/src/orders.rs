@@ -51,6 +51,10 @@ enum Job {
     },
     Forget(Vec<AnyLayer>),
     Local,
+    KnownStore {
+        store: String,
+        volumes: Vec<VolumeName>,
+    },
     Release(VolumeName),
     Resume(VolumeName),
     GiveUp(VolumeName),
@@ -92,7 +96,7 @@ impl Job {
             | Self::KeepLog { volume, .. } => Subject::Volume(volume.clone()),
             Self::Save(layer) | Self::Bring(layer) => Subject::Memory(layer.clone()),
             Self::Keep { point, .. } | Self::Fetch { point, .. } => Subject::Point(point.clone()),
-            Self::Forget(_) | Self::Local => Subject::Local,
+            Self::Forget(_) | Self::Local | Self::KnownStore { .. } => Subject::Local,
         }
     }
 
@@ -140,6 +144,15 @@ impl Job {
                     layers: layers.iter().map(wire::any_layer_out).collect(),
                 }),
                 Self::Local => crate::ordered::Order::Local(crate::OrderLocal {}),
+                Self::KnownStore { store, volumes } => {
+                    crate::ordered::Order::KnownStore(crate::OrderKnownStore {
+                        store: store.clone(),
+                        volumes: volumes
+                            .iter()
+                            .map(|volume| volume.as_str().to_owned())
+                            .collect(),
+                    })
+                }
                 Self::Release(volume) => crate::ordered::Order::Release(crate::OrderRelease {
                     volume: volume.as_str().to_owned(),
                 }),
@@ -211,7 +224,7 @@ impl Job {
             Self::Drop(_) => Some("drop"),
             Self::Grow { .. } => Some("grow"),
             Self::Forget(_) => Some("forget"),
-            Self::Local => None,
+            Self::Local | Self::KnownStore { .. } => None,
             Self::Release(_) => Some("release"),
             Self::Resume(_) => Some("resume"),
             Self::GiveUp(_) => Some("give up"),
@@ -309,6 +322,7 @@ impl Orders {
             Order::Grow { volume, size } => vec![Job::Grow { volume, size }],
             Order::Forget(layers) => vec![Job::Forget(layers)],
             Order::Local => vec![Job::Local],
+            Order::KnownStore { store, volumes } => vec![Job::KnownStore { store, volumes }],
             Order::Release(volume) => vec![Job::Release(volume)],
             Order::Resume(volume) => vec![Job::Resume(volume)],
             Order::GiveUp(volume) => vec![Job::GiveUp(volume)],
@@ -571,6 +585,15 @@ impl Orders {
                 self.engine
                     .tell_in_hand(|layers| self.link.tell(Told::Local(layers)))?;
             }
+            Job::KnownStore { store, volumes } => match self.engine.known_store(store, volumes)? {
+                true => {
+                    tracing::info!(%store, "the worker knows this store: it is no longer new");
+                    self.link.store_known();
+                }
+                false => {
+                    tracing::warn!(%store, "a worker named another store as known: this one stays new")
+                }
+            },
             Job::Forget(layers) => {
                 let local: Vec<LocalLayer> = layers.iter().filter_map(local_layer).collect();
                 let refused = match local.is_empty() {

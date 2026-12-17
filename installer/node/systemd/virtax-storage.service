@@ -3,6 +3,7 @@ Description=Virtax worker storage server
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0
+RequiresMountsFor=/var/lib/virtax/storage
 
 [Service]
 Type=simple

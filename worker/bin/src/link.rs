@@ -105,6 +105,12 @@ pub enum Order {
     },
     Forget(Vec<LocalLayer>),
     Local,
+    /// The storage server's store, new to it, is known, once each of
+    /// `volumes` (those open here) is looked at against it.
+    KnownStore {
+        store: String,
+        volumes: Vec<VolumeName>,
+    },
 }
 
 impl From<Order> for wire::Ordered {
@@ -202,6 +208,10 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 volume: volume.0,
                 size,
             }),
+            Order::KnownStore { store, volumes } => O::KnownStore(wire::OrderKnownStore {
+                store,
+                volumes: volumes.into_iter().map(|volume| volume.0).collect(),
+            }),
             Order::Forget(layers) => O::Forget(wire::OrderForget {
                 layers: layers.into_iter().map(Into::into).collect(),
             }),
@@ -276,6 +286,10 @@ impl TryFrom<wire::Ordered> for Order {
             O::Grow(grow) => Order::Grow {
                 volume: grow.volume.into(),
                 size: grow.size,
+            },
+            O::KnownStore(known) => Order::KnownStore {
+                store: known.store,
+                volumes: known.volumes.into_iter().map(VolumeName::from).collect(),
             },
         })
     }
@@ -356,6 +370,19 @@ pub struct Heard {
     pub local: Option<Vec<LocalLayer>>,
     pub kept: BTreeSet<PointId>,
     pub saved: BTreeSet<MemoryLayerName>,
+    /// The volumes the storage server does not serve, each with its live
+    /// layer: not in its store, which is new to it. Until they are dropped.
+    pub behind: BTreeMap<VolumeName, LayerName>,
+    /// The storage server's store as it said on this link.
+    pub store: Option<Store>,
+}
+
+/// A storage server's local store, by its identity, and whether it is new to
+/// the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Store {
+    pub id: String,
+    pub fresh: bool,
 }
 
 impl Heard {
@@ -378,6 +405,7 @@ impl Heard {
     /// what it holds and whether it keeps logs, Sizes last of all.
     fn forget_what_the_link_said(&mut self) {
         self.held.clear();
+        self.store = None;
         self.server_holds = None;
         self.keeps_logs = false;
     }
@@ -454,6 +482,7 @@ impl Order {
             | Order::Follow { .. }
             | Order::TakeOver { .. } => true,
             Order::Grow { .. }
+            | Order::KnownStore { .. }
             | Order::Forget(_)
             | Order::Local
             | Order::Unfollow(_)
@@ -483,6 +512,7 @@ impl Order {
             | Order::Save(_)
             | Order::Bring(_)
             | Order::Grow { .. }
+            | Order::KnownStore { .. }
             | Order::Forget(_)
             | Order::Local => false,
         }
@@ -622,6 +652,23 @@ impl Hearing {
             .filter(|order| of(order))
             .cloned()
             .collect()
+    }
+
+    /// The storage server's store, when it said on this link that the store
+    /// is new to it and no KnownStore was ordered on this link since: taken,
+    /// so that it is ordered once a link.
+    pub fn take_fresh_store(&self) -> Option<String> {
+        if !self.read(|heard| heard.store.as_ref().is_some_and(|store| store.fresh)) {
+            return None;
+        }
+        let mut found = None;
+        self.change(|heard| {
+            if let Some(store) = heard.store.as_mut().filter(|store| store.fresh) {
+                store.fresh = false;
+                found = Some(store.id.clone());
+            }
+        });
+        found
     }
 
     /// How long the storage server has said nothing at all.
@@ -789,6 +836,7 @@ impl Link {
             | Order::Bring(_)
             | Order::Keep { .. }
             | Order::Grow { .. }
+            | Order::KnownStore { .. }
             | Order::Forget(_)
             | Order::Local
             | Order::KeepLog { .. } => {}
@@ -1097,6 +1145,19 @@ async fn hear<C: Cluster>(
                         heard.warm.insert(volume);
                     });
                 }
+                T::Behind(behind) => {
+                    tracing::error!(
+                        volume = behind.volume,
+                        live = behind.live,
+                        "told a volume is not served: its live layer is not in the storage server's store, which is new to it"
+                    );
+                    heard.change(|heard| {
+                        let volume = VolumeName::from(behind.volume);
+                        heard.warm.remove(&volume);
+                        heard.lives.remove(&volume);
+                        heard.behind.insert(volume, LayerName::from(behind.live));
+                    });
+                }
                 T::Dropped(dropped) => {
                     tracing::info!(volume = dropped.volume, "told dropped");
                     heard.answered(|order| {
@@ -1111,6 +1172,7 @@ async fn hear<C: Cluster>(
                             heard.given_up.insert(volume.clone());
                         }
                         heard.give_up_refused.remove(&volume);
+                        heard.behind.remove(&volume);
                         heard.dropped.insert(volume);
                     });
                     cluster.register(Change::Dropped {
@@ -1167,7 +1229,13 @@ async fn hear<C: Cluster>(
                 }
                 T::Sizes(sizes) => {
                     tracing::info!(?sizes, "told the pool volumes' sizes");
-                    heard.change(|heard| heard.keeps_logs = sizes.keeps_logs);
+                    heard.change(|heard| {
+                        heard.keeps_logs = sizes.keeps_logs;
+                        heard.store = (!sizes.store.is_empty()).then(|| Store {
+                            id: sizes.store.clone(),
+                            fresh: sizes.fresh,
+                        });
+                    });
                     cluster.sizes(
                         sizes
                             .pools
@@ -1520,7 +1588,8 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Saving(_)
         | T::Released(_)
         | T::Resumed(_)
-        | T::Followed(_) => {
+        | T::Followed(_)
+        | T::Behind(_) => {
             return None;
         }
     })

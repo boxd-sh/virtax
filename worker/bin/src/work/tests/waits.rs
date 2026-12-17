@@ -116,7 +116,7 @@ async fn a_wait_for_what_the_storage_server_says_makes_no_view_of_the_cluster() 
     viewed.views.store(0, Ordering::SeqCst);
     let changes = tokio::spawn(changing(local.clone(), here.clone()));
     shared
-        .drop_volumes(&MachineId::from("m"), std::slice::from_ref(&volume))
+        .drop_volumes(&MachineId::from("m"), std::slice::from_ref(&volume), false)
         .await
         .expect("the volume is let go");
     changes.await.unwrap();

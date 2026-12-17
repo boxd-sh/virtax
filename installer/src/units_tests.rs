@@ -72,6 +72,26 @@ fn the_worker_waits_for_its_storage_server_and_tries_again_without_end_and_stora
     );
 }
 
+/// A disk meant to be mounted at the storage server's default local store
+/// that did not mount holds the server back, rather than leaving it the
+/// empty directory its unit's StateDirectory would make, which reads as a
+/// store new to it.
+#[test]
+fn the_storage_server_waits_for_a_mount_of_its_local_store() {
+    assert!(
+        STORAGE_UNIT
+            .lines()
+            .any(|line| line == "RequiresMountsFor=/var/lib/virtax/storage"),
+        "{STORAGE_UNIT}"
+    );
+    assert!(
+        STORAGE_UNIT
+            .lines()
+            .any(|line| line == "StateDirectory=virtax/storage"),
+        "the path it waits for is the one its StateDirectory makes: {STORAGE_UNIT}"
+    );
+}
+
 /// The two units as the installer writes them, under this machine's own
 /// systemd, each named for this test alone and with stand-in programs: a
 /// storage server whose pool target is not reachable yet fails, is started
@@ -100,7 +120,7 @@ fn as_root_a_storage_server_whose_target_comes_late_brings_the_worker_up_when_it
         return;
     }
     let units = Path::new("/run/systemd/system");
-    let own = format!("vxunits-{}", std::process::id());
+    let own = format!("vxstorage-{}", std::process::id());
     let dir = TempDir::new().expect("a directory");
     let at = dir.path().display().to_string();
     let reachable = dir.path().join("reachable");
