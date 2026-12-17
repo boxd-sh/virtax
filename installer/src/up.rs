@@ -298,6 +298,7 @@ pub async fn run(
 
     let changes_a_running_cluster = preflight(&spec, &manifest, &state).await?;
     rules_followed(&spec, &manifest, &state, changes_a_running_cluster).await?;
+    somewhere_to_move(&spec, &rendered, &manifest.version, &state).await?;
 
     install_controls(&spec, &rendered, base_url, &manifest.version).await?;
     ensure_operator_key(&spec, &mut state).await?;
@@ -620,6 +621,53 @@ async fn rules_followed(
         }
     }
     follows(manifest.applies, agreed, unasked)
+}
+
+/// Refuses, before any host is changed, a run that would drain the cluster's only worker while it runs
+/// machines: they would have nowhere to move, and today's drain would fail only after control was changed. Asked
+/// only of a cluster that runs (the state holds its API key) with one worker in the file, which is a member of it;
+/// a control plane that cannot be reached leaves the question to the drain, as before.
+async fn somewhere_to_move(
+    spec: &ClusterSpec,
+    rendered: &RenderedCluster,
+    version: &str,
+    state: &ClusterState,
+) -> Result<()> {
+    let ([node], [files], Some(key)) = (
+        spec.worker.as_slice(),
+        rendered.workers.as_slice(),
+        state.api_key.as_deref(),
+    ) else {
+        return Ok(());
+    };
+    let Ok(session) = ControlSession::connect_leader(&spec.control, key).await else {
+        return Ok(());
+    };
+    let refused = async {
+        let members = session.nodes().await?.members;
+        if !members.iter().any(|member| {
+            member_name_and_kind(member) == Some((node.name.as_str(), MemberKind::Worker))
+        }) {
+            return Ok(None);
+        }
+        let changes = probe_worker(&node.ssh, version, files)
+            .await
+            .with_context(|| format!("failed to probe worker node '{}'", node.name))?
+            .needs_drain();
+        if !changes {
+            return Ok(None);
+        }
+        let machines = session.machines_on(&node.name).await?;
+        Ok::<_, anyhow::Error>(crate::control_api::nowhere_to_move(
+            &node.name, changes, &members, &machines,
+        ))
+    }
+    .await;
+    session.close().await;
+    match refused? {
+        Some(failure) => Err(failure.into()),
+        None => Ok(()),
+    }
 }
 
 /// The higher of the rules answered so far and `rules`: every control node
