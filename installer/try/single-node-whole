@@ -1,0 +1,113 @@
+#!/bin/bash
+# A single node whole, installed from the single-node starter as written, on a host of its own: the host needs
+# Ubuntu 24.04 with KVM and a kernel of 6.17 or later, reached by ssh with passwordless sudo, and is changed for
+# good (give it a host made for this). Run from another computer, which stands for the person's.
+#
+# usage: installer/try/single-node-whole SSH ADDRESS CARD [RELEASE_URL VERSION]
+#
+#   SSH          how the host is reached, user@address
+#   ADDRESS      the host's own address, which this computer reaches
+#   CARD         the host's card to the outside, with ADDRESS on it
+#   RELEASE_URL  where the release is (its releases/VERSION/ beneath); the official releases when left out
+#   VERSION      the release; latest when left out
+#
+# The installer and vx are this tree's, built here; the programs the host runs are the release's.
+#
+# Says each step, and ends at the first that fails:
+#   1. init --example single-node, then only the person's own values: the host, its address, its card (and the
+#      release when given); up --dry-run; up.
+#   2. The API from this computer, at the host's address: the three nodes, each at an address of its own.
+#   3. A machine made from an OCI image answers through a public port of the host's address, through a host by
+#      name over HTTPS, and reaches the outside itself.
+#   4. The host restarts: the three nodes, the port and the host by name come back by themselves.
+#   5. up again changes nothing.
+#   6. The single node's network stopped is taken off the host whole: no namespace, no pair, no table, no pins,
+#      and the host's reserved ports as before.
+set -euo pipefail
+
+[ $# -eq 3 ] || [ $# -eq 5 ] || {
+    sed -n '4,13p' "$0" >&2
+    exit 2
+}
+ssh_target=$1 address=$2 card=$3 release_url=${4:-} version=${5:-latest}
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+work=$(mktemp -d "$PWD/single-node-whole.XXXXXX")
+step() { printf '\n== %s\n' "$*"; }
+fail() {
+    echo "FAILED: $*" >&2
+    exit 1
+}
+on_host() { ssh -o BatchMode=yes "$ssh_target" "$@"; }
+
+step "the installer and vx of this tree"
+(cd "$repo" && cargo build --release --locked --package virtax-install --package virtax-cli >/dev/null)
+bin=$(cd "$repo" && cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/release
+install=$bin/virtax-install
+vx() { VIRTAX_API=$address VIRTAX_API_KEY=$(cat "$work/.virtax-state/api-key") "$bin/vx" "$@"; }
+
+step "1. the single-node starter, with the person's own values"
+"$install" init "$work/cluster.toml" --example single-node
+sed -i -e "s#192\.0\.2\.10#$address#g" -e "s#^ssh = \"ubuntu@$address\"#ssh = \"$ssh_target\"#" \
+    -e "s#^outside = \"eth0\"#outside = \"$card\"#" "$work/cluster.toml"
+if [ -n "$release_url" ]; then
+    sed -i -e "s#^url = .*#url = \"$release_url\"#" -e "s#^version = .*#version = \"$version\"#" "$work/cluster.toml"
+fi
+reserved_before=$(on_host cat /proc/sys/net/ipv4/ip_local_reserved_ports)
+"$install" up "$work/cluster.toml" --dry-run
+"$install" up "$work/cluster.toml" | tee "$work/up1.log"
+grep -q "every node is on one host, a single node" "$work/up1.log" || fail "up did not tell one host"
+grep -q "control API for callers: $address:7400" "$work/up1.log" || fail "the API is not on the host's address"
+
+step "2. the API from this computer, at $address"
+vx node list | tee "$work/nodes"
+for node in ctl-0 worker-0 ingress-0; do
+    grep -q "^$node " "$work/nodes" || fail "$node is not in the cluster"
+done
+! grep -q " $address " "$work/nodes" || fail "a node is at the host's own address"
+
+step "3. a machine through a public port, a host by name, and its way out"
+network=$(vx --json network create --name whole | jq -r .id)
+disk=$(vx --json disk from-image python:3.12-alpine --name whole | jq -r .id)
+vx disk wait "$disk" >/dev/null
+machine=$(vx --json machine create "$disk" --net "eth0=$network" --when-it-ends restart --command python3 -- -m http.server 7000 | jq -r .id)
+running() { until vx --json machine get "$machine" | jq -e '.phase == "running"' >/dev/null; do sleep 2; done; }
+running
+port=$(vx --json port allocate ports tcp --to "$machine:eth0:7000" | jq -r .port)
+vx host create whole.single-node.test --to "$machine:7000" >/dev/null
+answers() {
+    local tries=0
+    until curl -fsS -o /dev/null --max-time 5 "http://$address:$port/" &&
+        curl -fsSk -o /dev/null --max-time 5 --resolve "whole.single-node.test:443:$address" https://whole.single-node.test/; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 60 ] || fail "the machine does not answer at $address:$port and whole.single-node.test"
+        sleep 2
+    done
+    echo "the machine answers at $address:$port and at https://whole.single-node.test"
+}
+answers
+vx machine exec "$machine" -- sh -c 'wget -qO /dev/null -T 10 http://example.com' || fail "the machine reaches nothing outside"
+echo "the machine reaches the outside"
+
+step "4. the host restarts"
+on_host sudo systemctl reboot || true
+sleep 20
+until on_host true 2>/dev/null; do sleep 5; done
+until on_host systemctl is-active --quiet virtax-control virtax-storage virtax-worker virtax-ingress; do sleep 3; done
+on_host systemctl is-active virtax-single-node
+running
+answers
+
+step "5. up again changes nothing"
+"$install" up "$work/cluster.toml" | tee "$work/up2.log"
+[ "$(grep -c 'is already up to date' "$work/up2.log")" -eq 3 ] || fail "up again changed something"
+! grep -qE 'restarted|converging|draining' "$work/up2.log" || fail "up again restarted something"
+
+step "6. the single node's network stopped is taken off the host whole"
+on_host sudo systemctl stop virtax-ingress virtax-worker virtax-storage virtax-console virtax-control virtax-single-node
+left=$(on_host 'ip netns list | grep -w vx-ingress; ip link show vx-ing 2>/dev/null; sudo nft list table inet virtax-single-node 2>/dev/null; sudo nft list table ip virtax-single-node 2>/dev/null; sudo ls /sys/fs/bpf/virtax-single-node 2>/dev/null' || true)
+[ -z "$left" ] || fail "left on the host: $left"
+[ "$(on_host cat /proc/sys/net/ipv4/ip_local_reserved_ports)" = "$reserved_before" ] || fail "the host's reserved ports are not as before"
+echo "nothing of the single node's network is left"
+
+step "whole"
+echo "ok: $work"
