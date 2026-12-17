@@ -58,7 +58,10 @@ fn ipv4(ctx: &TcContext) -> Option<Ipv4> {
 /// On the card's ingress: a packet for the public address and a port in the
 /// set goes into the ingress node's namespace as it came, but for the
 /// hardware address it is for, which becomes the namespace's end of the
-/// veth so that the node's own listeners take it. Anything else is the
+/// veth so that the node's own listeners take it. So does an ICMP error to
+/// the address about a flow the ingress node answers (the packet it quotes
+/// is from the address and a port in the set): fragmentation needed above
+/// all, without which the path's MTU is never learned. Anything else is the
 /// host's. A fragment after the first carries no port and stays the host's.
 #[classifier]
 pub fn to_the_ingress(ctx: TcContext) -> i32 {
@@ -74,14 +77,10 @@ pub fn to_the_ingress(ctx: TcContext) -> i32 {
     if u16::from_be_bytes(ip.fragment) & FRAGMENT_OFFSET != 0 {
         return TCX_NEXT;
     }
-    if ip.protocol != protocol::TCP && ip.protocol != protocol::UDP {
-        return TCX_NEXT;
-    }
     let header = usize::from(ip.version_length & 0x0f) * 4;
-    let Ok(port) = ctx.load::<[u8; 2]>(ETHERNET + header + 2) else {
+    let Some(key) = handed(&ctx, &ip, header, config.address) else {
         return TCX_NEXT;
     };
-    let key = single_node_port(ip.protocol, u16::from_be_bytes(port));
     // SAFETY: the value is read and not kept past the program's run.
     if unsafe { PORTS.get(&key) }.is_none() {
         return TCX_NEXT;
@@ -92,6 +91,42 @@ pub fn to_the_ingress(ctx: TcContext) -> i32 {
     }
     // SAFETY: bpf_redirect_peer only records where the packet goes once the program returns.
     unsafe { bpf_redirect_peer(config.veth, 0) as i32 }
+}
+
+/// ICMP's errors that quote the packet they are about.
+const UNREACHABLE: u8 = 3;
+const TIME_EXCEEDED: u8 = 11;
+const PARAMETER_PROBLEM: u8 = 12;
+/// An ICMP error's own header, before the packet it quotes.
+const ICMP_HEADER: usize = 8;
+
+/// The key in the set of what `ip` is for: its protocol and destination
+/// port; for an ICMP error, the protocol and source port of the packet it
+/// quotes, when that packet left from `address`.
+fn handed(ctx: &TcContext, ip: &Ipv4, header: usize, address: Address) -> Option<u32> {
+    let at = ETHERNET + header;
+    match ip.protocol {
+        protocol::TCP | protocol::UDP => {
+            let port: [u8; 2] = ctx.load(at + 2).ok()?;
+            Some(single_node_port(ip.protocol, u16::from_be_bytes(port)))
+        }
+        protocol::ICMP => {
+            let kind: u8 = ctx.load(at).ok()?;
+            if !matches!(kind, UNREACHABLE | TIME_EXCEEDED | PARAMETER_PROBLEM) {
+                return None;
+            }
+            let quoted: Ipv4 = ctx.load(at + ICMP_HEADER).ok()?;
+            if quoted.source != address
+                || (quoted.protocol != protocol::TCP && quoted.protocol != protocol::UDP)
+            {
+                return None;
+            }
+            let inner = usize::from(quoted.version_length & 0x0f) * 4;
+            let port: [u8; 2] = ctx.load(at + ICMP_HEADER + inner).ok()?;
+            Some(single_node_port(quoted.protocol, u16::from_be_bytes(port)))
+        }
+        _ => None,
+    }
 }
 
 /// On the host's end of the veth: what the ingress node sends from the

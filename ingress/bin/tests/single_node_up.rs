@@ -84,6 +84,108 @@ fn asked(namespace: Option<&str>, to: SocketAddrV4) -> Option<String> {
     }
 }
 
+/// An ICMP "fragmentation needed" message (MTU 1280) about a TCP packet
+/// from `from` to `to`, as a router on the way sends it back to `from`.
+fn fragmentation_needed(from: SocketAddrV4, to: SocketAddrV4) -> Vec<u8> {
+    let mut quoted = vec![0x45, 0, 0, 40, 0, 0, 0x40, 0, 64, 6, 0, 0];
+    quoted.extend(from.ip().octets());
+    quoted.extend(to.ip().octets());
+    quoted.extend(from.port().to_be_bytes());
+    quoted.extend(to.port().to_be_bytes());
+    quoted.extend([0, 0, 0, 1]);
+    let mut message = vec![3, 4, 0, 0, 0, 0];
+    message.extend(1280_u16.to_be_bytes());
+    message.extend(quoted);
+    let mut sum: u32 = message
+        .chunks(2)
+        .map(|pair| u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)])))
+        .sum();
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let checksum = !u16::try_from(sum).unwrap_or(u16::MAX);
+    message[2..4].copy_from_slice(&checksum.to_be_bytes());
+    message
+}
+
+fn raw_icmp() -> std::os::fd::OwnedFd {
+    // SAFETY: socket takes no pointer; the descriptor it answers is owned at once.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_ICMP) };
+    assert!(
+        fd >= 0,
+        "a raw ICMP socket: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: the descriptor was just made and is owned by nothing else.
+    unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) }
+}
+
+/// Sends `message` as ICMP to `to` from this thread's namespace.
+fn send_icmp(to: Ipv4Addr, message: &[u8]) {
+    let socket = raw_icmp();
+    // SAFETY: sockaddr_in is plain data for which all zeroes is a valid value.
+    let mut address: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    address.sin_family = libc::AF_INET as libc::sa_family_t;
+    address.sin_addr.s_addr = u32::from_ne_bytes(to.octets());
+    // SAFETY: the buffer and the address live across the call, with their sizes given.
+    let sent = unsafe {
+        libc::sendto(
+            socket.as_raw_fd(),
+            message.as_ptr().cast(),
+            message.len(),
+            0,
+            (&raw const address).cast(),
+            u32::try_from(size_of::<libc::sockaddr_in>()).unwrap_or(0),
+        )
+    };
+    assert!(sent >= 0, "sendto: {}", std::io::Error::last_os_error());
+}
+
+/// The source ports of the packets quoted by the "fragmentation needed"
+/// messages this thread's namespace receives within a while.
+fn quoted_ports_received(within: Duration) -> Vec<u16> {
+    let socket = raw_icmp();
+    let wait = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 200_000,
+    };
+    // SAFETY: the option's value lives across the call, with its size given.
+    unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw const wait).cast(),
+            u32::try_from(size_of::<libc::timeval>()).unwrap_or(0),
+        )
+    };
+    let started = std::time::Instant::now();
+    let mut ports = Vec::new();
+    while started.elapsed() < within {
+        let mut buffer = [0_u8; 1500];
+        // SAFETY: the buffer lives across the call, with its size given.
+        let got = unsafe {
+            libc::recv(
+                socket.as_raw_fd(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                0,
+            )
+        };
+        let Ok(got) = usize::try_from(got) else {
+            continue;
+        };
+        let header = usize::from(buffer[0] & 0x0f) * 4;
+        let quoted = header + 8;
+        if got < quoted + 24 || buffer[header] != 3 || buffer[header + 1] != 4 {
+            continue;
+        }
+        let inner = quoted + usize::from(buffer[quoted] & 0x0f) * 4;
+        ports.push(u16::from_be_bytes([buffer[inner], buffer[inner + 1]]));
+    }
+    ports
+}
+
 fn reserved() -> String {
     std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_reserved_ports")
         .expect("the reserved ports")
@@ -180,6 +282,26 @@ fn a_single_nodes_host_hands_the_ingress_nodes_ports_across_and_keeps_the_rest()
             Some("world"),
             "the ingress node's own connection out leaves masqueraded"
         );
+
+        // An ICMP error about a flow in the set reaches the ingress node, so
+        // that its path's MTU is learned; one about the host's own flow
+        // stays the host's.
+        let listening = Duration::from_millis(1500);
+        let inside = {
+            let namespace = namespace.clone();
+            std::thread::spawn(move || in_namespace(&namespace, move || quoted_ports_received(listening)))
+        };
+        let on_the_host = std::thread::spawn(move || quoted_ports_received(listening));
+        std::thread::sleep(Duration::from_millis(300));
+        let far = SocketAddrV4::new(ROUTER, FAR);
+        in_namespace(&world, move || {
+            send_icmp(PUBLIC, &fragmentation_needed(public(PORT), far));
+            send_icmp(PUBLIC, &fragmentation_needed(public(HOSTS_OWN), far));
+        });
+        let inside = inside.join().expect("the namespace's listener");
+        let on_the_host = on_the_host.join().expect("the host's listener");
+        assert_eq!(inside, vec![PORT], "only the error about the ingress node's flow reaches its namespace");
+        assert_eq!(on_the_host, vec![HOSTS_OWN], "the error about the host's own flow stays the host's");
 
         host.up().expect("a run again");
         assert_eq!(
