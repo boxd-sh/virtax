@@ -18,6 +18,8 @@ const RELEASE: &str = "release routed 172.16.0.3";
 /// not.
 struct Fabricked {
     local: Arc<Local>,
+    /// Whether this worker's view follows the cluster yet.
+    follows: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn connected() -> Told {
@@ -110,6 +112,10 @@ impl Cluster for Fabricked {
 
     fn connected(&self) -> Told {
         connected()
+    }
+
+    fn follows_now(&self) -> bool {
+        self.follows.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -232,6 +238,7 @@ struct Bed {
     directory: tempfile::TempDir,
     local: Arc<Local>,
     processes: Arc<FakeProcesses>,
+    follows: Arc<std::sync::atomic::AtomicBool>,
     stop: CancellationToken,
     serving: tokio::task::JoinHandle<Result<(), virtax_program::Error>>,
 }
@@ -320,6 +327,7 @@ impl Bed {
             directory,
             local,
             processes: Arc::new(FakeProcesses::default()),
+            follows: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             stop,
             serving,
         }
@@ -377,6 +385,7 @@ impl Bed {
         let worker = Worker::new(Parts {
             cluster: Arc::new(Fabricked {
                 local: self.local.clone(),
+                follows: self.follows.clone(),
             }),
             link: Link::open(self.directory.path().join("link.sock"), self.local.clone()),
             memory: Arc::new(FakeMemory::default()),
@@ -666,6 +675,51 @@ async fn a_forget_after_the_switch_withdraws_the_machine_with_its_taps() {
     );
 
     stop.cancel();
+    working.await.unwrap().unwrap();
+    bed.end().await;
+}
+
+#[tokio::test]
+async fn a_worker_whose_view_does_not_follow_the_cluster_yet_tells_its_speaker_nothing_until_it_does()
+ {
+    use std::sync::atomic::Ordering;
+    let bed = Bed::new("worker-0", "worker-0", Phase::Running).await;
+    let first = CancellationToken::new();
+    let (speaker, _peers, working) = bed.worker(Some(Duration::ZERO), Told::new(), &first);
+    want(&bed.local, phase_of("m", Phase::Running)).await;
+    speaker.until(HOLD).await;
+    first.cancel();
+    working.await.unwrap().unwrap();
+    let held = speaker.held();
+
+    bed.follows.store(false, Ordering::SeqCst);
+    let again = CancellationToken::new();
+    let (speaker, _peers, working) = bed.worker(Some(Duration::ZERO), held.clone(), &again);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    bed.local.change(|_| {}).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        speaker.tellings().is_empty(),
+        "nothing is told while the view may lack what the cluster agreed: {:?}",
+        speaker.tellings()
+    );
+
+    bed.follows.store(true, Ordering::SeqCst);
+    bed.local.change(|_| {}).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while speaker.tellings().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("told once the view follows");
+    assert_eq!(
+        speaker.tellings()[0],
+        held,
+        "and the first telling is the whole of what the state has"
+    );
+
+    again.cancel();
     working.await.unwrap().unwrap();
     bed.end().await;
 }

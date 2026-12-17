@@ -1317,14 +1317,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
-    /// Has the speaker announce the nets of `id` that are on a connected
-    /// network, wherever the routes place the machine now, and waits at most
-    /// [`ANNOUNCING_AT_MOST`] for its answer: whether it answered for every
-    /// one of them. A host with no endpoint announces nothing and waits for
-    /// nothing.
     /// Whether `id`, switched here, was announced as it was expected and the
     /// speaker holds its nets still: then its start builds and tells nothing
-    /// again, and takes no network lock while it is held still.
+    /// again, and takes no network lock while it is held still. While the
+    /// speaker is away, what it answered last stands (the fabric keeps what
+    /// it was sent until the sessions' hold time runs out): the machine runs
+    /// at once, as it would after the 30 s announce() waits for nothing,
+    /// and not 30 s later inside its hold.
     fn held_already(&self, id: &MachineId) -> bool {
         let Some(announced) = &self.announced else {
             return false;
@@ -1340,6 +1339,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         nets.is_some_and(|nets| crate::speaker::held_already(&nets, &announced.borrow()))
     }
 
+    /// Has the speaker announce the nets of `id` that are on a connected
+    /// network, wherever the routes place the machine now, and waits at most
+    /// [`ANNOUNCING_AT_MOST`] for its answer: whether it answered for every
+    /// one of them. A host with no endpoint announces nothing and waits for
+    /// nothing.
     async fn announce(&self, id: &MachineId) -> bool {
         let Some(mut announced) = self.announced.clone() else {
             return true;

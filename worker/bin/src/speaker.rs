@@ -457,6 +457,11 @@ impl Talk {
         }
     }
 
+    /// The speaker does not answer. What it answered for (`announced`) is
+    /// left as it was, on purpose: the fabric keeps what a speaker sent
+    /// until its sessions' hold time runs out, and a machine switched here
+    /// that was announced at its expect runs on it at once rather than wait
+    /// for a speaker that is not there. The report says no session up.
     fn away(&mut self, why: String) {
         self.known_at = None;
         self.said.send_replace(None);

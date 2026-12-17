@@ -690,3 +690,59 @@ fn a_machine_switched_here_is_held_already_when_the_speaker_holds_each_of_its_ro
         "the address held in another scope"
     );
 }
+
+#[tokio::test]
+async fn what_the_speaker_answered_for_stands_while_it_is_away() {
+    let directory = tempfile::tempdir().unwrap();
+    let at = socket(&directory);
+    let stand_in = StandIn::default();
+    let serving = serve(&stand_in, &at);
+    let (wanted, telling) = watch::channel(None);
+    wanted.send_replace(Some(told(&[("n", network(1, &[A]))])));
+    let (answered, mut announced) = watch::channel(Told::new());
+    let (said, mut saying) = watch::channel(None::<Said>);
+    let stop = CancellationToken::new();
+    let telling = tokio::spawn(super::tell(
+        at.clone(),
+        telling,
+        answered,
+        said,
+        stop.clone(),
+    ));
+    let held = [early("n", A, "vx-a")];
+    let connected = told(&[("n", network(1, &[]))]);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !holds(&announced.borrow_and_update(), &connected, &held) {
+            announced.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("answered for");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while saying.borrow_and_update().is_none() {
+            saying.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("seen");
+
+    serving.end().await;
+    wanted.send_replace(Some(told(&[("n", network(1, &[A, B]))])));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while saying.borrow_and_update().is_some() {
+            saying.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the speaker is found away");
+    assert!(
+        holds(&announced.borrow(), &connected, &held),
+        "what it answered for before it went away stands"
+    );
+    assert!(
+        !holds(&announced.borrow(), &connected, &[early("n", B, "vx-b")]),
+        "and nothing it was not there to answer for is taken as held"
+    );
+    stop.cancel();
+    telling.await.unwrap();
+}

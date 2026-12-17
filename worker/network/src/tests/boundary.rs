@@ -1046,3 +1046,47 @@ fn the_fabrics_tunnel_carries_both_ways_whatever_the_hosts_check_of_the_way_back
         });
     }
 }
+
+/// Whether the host has the fabric's rules.
+fn the_rules_are_there() -> bool {
+    Command::new("nft")
+        .args(["list", "table", "inet", "virtax-fabric"])
+        .output()
+        .expect("nft runs")
+        .status
+        .success()
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_host_that_loses_its_endpoint_loses_the_fabrics_rules_first_and_a_stop_after_them_is_finished_later()
+ {
+    isolated("taken-back", |settings| {
+        let _world = World::new("back");
+        let pins = settings.pins.clone();
+        let fabric_pin = pins.join("from_the_fabric");
+        drop(Network::open(settings_with_an_endpoint(settings.clone())).expect("an endpoint's"));
+        assert!(the_rules_are_there());
+        assert!(system::index(crate::FABRIC_TUNNEL).is_some());
+
+        // As a stop leaves it after the rules: the tunnel and the pin are left.
+        sh("nft delete table inet virtax-fabric");
+        drop(Network::open(settings.clone()).expect("no endpoint now"));
+        assert!(!the_rules_are_there());
+        assert_eq!(
+            system::index(crate::FABRIC_TUNNEL),
+            None,
+            "the tunnel left is taken away"
+        );
+        assert!(!fabric_pin.exists(), "and its pin");
+
+        drop(
+            Network::open(settings_with_an_endpoint(settings.clone()))
+                .expect("an endpoint's again"),
+        );
+        drop(Network::open(settings).expect("no endpoint again"));
+        assert!(!the_rules_are_there(), "the rules go with the endpoint");
+        assert_eq!(system::index(crate::FABRIC_TUNNEL), None);
+        assert!(!fabric_pin.exists());
+    });
+}

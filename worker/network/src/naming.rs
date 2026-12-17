@@ -101,14 +101,14 @@ pub(crate) fn make(
             error!(device = %name, %vni, "a device of the name of a device for names is not the worker's: the names of that routed network are not answered here");
             return Ok(Made::NotOurs);
         }
-        set_up(netlink, index, gateway, mtu, attach)?;
+        set_up(netlink, &name, index, gateway, mtu, attach)?;
         return Ok(Made::Ready(index));
     }
     let tap: TapName = name.parse()?;
     system::make_tap(&tap)?;
     let index = system::index(&name).ok_or(Error::NoTap(tap))?;
     netlink.set(index, Change::Alias(alias(vni)))?;
-    set_up(netlink, index, gateway, mtu, attach)?;
+    set_up(netlink, &name, index, gateway, mtu, attach)?;
     info!(device = %name, %vni, index, "a device for names of a routed network with a net here");
     Ok(Made::Ready(index))
 }
@@ -117,6 +117,7 @@ pub(crate) fn make(
 /// program, then brings it up: each again, if it has it already.
 fn set_up(
     netlink: &mut Netlink,
+    name: &str,
     index: u32,
     gateway: [u8; 6],
     mtu: u16,
@@ -126,6 +127,10 @@ fn set_up(
     netlink.set(index, Change::Hardware(gateway))?;
     netlink.set(index, Change::Mtu(mtu))?;
     netlink.set(index, Change::NoIpv6)?;
+    // A question comes in by this device while the way back to its machine
+    // goes by the worker's own: the host's check of the way back is off for
+    // it as for the taps, or a host whose check is strict drops it.
+    system::unchecked(name);
     attach(index)?;
     netlink.set(index, Change::Up)
 }

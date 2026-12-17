@@ -416,3 +416,76 @@ fn a_device_for_names_made_for_a_move_called_off_goes_with_its_tap() {
         );
     });
 }
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_connected_machine_is_answered_its_names_where_new_devices_are_checked_strictly_and_the_way_out_is_another_card()
+ {
+    isolated("names-strict", |settings| {
+        // As the installer leaves an endpoint's host: no check for every
+        // device, and the strict one given to every device made from now on.
+        sh(
+            "echo 0 > /proc/sys/net/ipv4/conf/all/rp_filter; echo 1 > /proc/sys/net/ipv4/conf/default/rp_filter
+            ip link add vx-way type veth peer name vx-way-p
+            ip address add 198.51.100.1/24 dev vx-way
+            ip link set vx-way up
+            ip link set vx-way-p up
+            ip route add default via 198.51.100.2 dev vx-way",
+        );
+        let (_network, _own, connected) = two_scopes_at_one_address(settings);
+        let device = crate::names_device(vni(VNI));
+        let checked =
+            std::fs::read_to_string(format!("/proc/sys/net/ipv4/conf/{device}/rp_filter"))
+                .expect("the device's check");
+        assert_eq!(
+            checked.trim(),
+            "0",
+            "the device for names is unchecked, as the taps are"
+        );
+        let connected_udp = bound(libc::SOCK_DGRAM, &device);
+        let answers = answer_as(&connected_udp, b"connected");
+        let question = udp_frame((SHARED, 5353), (GATEWAY, 53), b"who");
+        let answered = (0..10).any(|_| {
+            std::io::Write::write_all(&mut &connected, &question).expect("the machine asks");
+            receive(&connected, Duration::from_millis(400), |seen| {
+                seen.from == GATEWAY && seen.to == (SHARED, 5353) && seen.payload == b"connected"
+            })
+            .is_some()
+        });
+        assert!(
+            answered,
+            "its question passes the host's check, and its answer comes back"
+        );
+        drop(connected_udp);
+        answers.join().expect("the names");
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_device_for_names_taken_away_from_outside_is_made_again_by_the_next_tap_of_its_network() {
+    isolated("names-retap", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let held = tap("vx-names-held");
+        network
+            .tap(&held, crate::Scope::Evpn(vni(OTHER_VNI)), SHARED)
+            .expect("a tap of a routed network");
+        let device = crate::names_device(vni(OTHER_VNI));
+        assert!(crate::names_device_ready(vni(OTHER_VNI)));
+        sh(&format!("ip link delete {device}"));
+        assert!(!crate::names_device_ready(vni(OTHER_VNI)));
+        network
+            .tap(&held, crate::Scope::Evpn(vni(OTHER_VNI)), SHARED)
+            .expect("the tap, set up as it was");
+        assert!(
+            crate::names_device_ready(vni(OTHER_VNI)),
+            "made again with the tap, not at the next apply"
+        );
+        let index = system::index(&device).expect("the device");
+        assert_eq!(
+            read::<u32, u32>(&mut network, names::NAMES_DEVICES),
+            vec![(OTHER_VNI, index)],
+            "and the programs hand its questions to the new one"
+        );
+    });
+}

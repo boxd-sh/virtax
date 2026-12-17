@@ -372,14 +372,17 @@ impl Network {
         if made.is_none() {
             // A fabric made before left its tunnel or its pin, and its rules;
             // a host that never had one is left alone, nft not run at all.
+            // The rules go first, while the tunnel or the pin still says a
+            // fabric was here: a stop after them leaves the tunnel or the pin,
+            // so the next start sees it and takes the rest away.
             let had = system::index(FABRIC_TUNNEL).is_some() || pin.exists();
+            if had {
+                boundary::remove()?;
+            }
             if let Some(index) = system::index(FABRIC_TUNNEL) {
                 self.netlink.remove(index)?;
             }
             unpin(&pin)?;
-            if had {
-                boundary::remove()?;
-            }
         }
         let fabric = match &made {
             Some((device, endpoint)) => maps::Fabric {
@@ -558,8 +561,10 @@ impl Network {
             && there == Some(tapped.index)
         {
             system::unchecked(name.as_str());
-            info!(tap = %name, index = tapped.index, ?scope, %address, took_us = started.elapsed().as_micros(), "the tap carries its net as it was set up: nothing is done again");
-            return Ok(tapped.index);
+            let index = tapped.index;
+            info!(tap = %name, index, ?scope, %address, took_us = started.elapsed().as_micros(), "the tap carries its net as it was set up: nothing is done again");
+            self.names_with(name, scope)?;
+            return Ok(index);
         }
         if let Some(before) = self.tapped.remove(name)
             && there != Some(before.index)
@@ -644,15 +649,7 @@ impl Network {
         // of it here, not with the apply that places a net here: a machine
         // that moves here is tapped as it is expected, and the switch's
         // apply then finds the device made.
-        if let Scope::Evpn(vni) = scope
-            && self.connected
-            && !self.names_made.contains_key(&vni)
-        {
-            let started = std::time::Instant::now();
-            self.make_names(vni);
-            self.write_names()?;
-            info!(tap = %name, %vni, took_us = started.elapsed().as_micros(), "the device for names of a routed network is made with its first tap here");
-        }
+        self.names_with(name, scope)?;
         Ok(index)
     }
 
@@ -712,6 +709,37 @@ impl Network {
             }
         }
         self.write_names()
+    }
+
+    /// Has the device for names of the routed network of `scope` with a tap
+    /// of it, `name`: made when the worker has none for it, or when the one
+    /// it made is no longer the host's device of that name (taken away from
+    /// outside), not waiting for the next apply.
+    fn names_with(&mut self, name: &TapName, scope: Scope) -> Result<(), Error> {
+        // Result kept for the callers' ? : nothing here fails a tap.
+        let Scope::Evpn(vni) = scope else {
+            return Ok(());
+        };
+        if !self.connected {
+            return Ok(());
+        }
+        let there = system::index(&naming::device(vni));
+        if let Some(made) = self.names_made.get(&vni).copied() {
+            if there == Some(made) {
+                return Ok(());
+            }
+            warn!(%vni, "the device for names of a routed network is gone from the host: it is made again");
+            self.names_made.remove(&vni);
+        }
+        let started = std::time::Instant::now();
+        self.make_names(vni);
+        // Names never fail a tap, nor so a move: what cannot be written now
+        // is written by the next apply, which says it if it fails again.
+        if let Err(error) = self.write_names() {
+            warn!(%vni, error = %error, "which device answers names of a routed network is not written yet: the next apply writes it");
+        }
+        info!(tap = %name, %vni, took_us = started.elapsed().as_micros(), "the device for names of a routed network is made with a tap of it here");
+        Ok(())
     }
 
     /// Makes the device for names of `vni`, or takes the worker's own that
