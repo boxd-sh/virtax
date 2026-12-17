@@ -633,6 +633,8 @@ Description=Virtax: a single node's network, the ingress node set apart from the
 Wants=network-online.target
 After=network-online.target
 Before=virtax-control.service virtax-console.service virtax-storage.service virtax-worker.service virtax-ingress.service
+# Docker turns the host's forwarding policy to DROP when it is the one that turns forwarding on: this goes first.
+Before=docker.service
 
 [Service]
 Type=oneshot

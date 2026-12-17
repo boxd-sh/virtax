@@ -77,6 +77,7 @@ fn the_single_node_s_network_runs_its_set_up_after_the_host_s_network_and_takes_
         "EnvironmentFile=/etc/virtax/single-node.env",
         "ExecStart=/usr/local/bin/virtax-ingress single-node up $VIRTAX_SINGLE_NODE_ARGS",
         "ExecStop=/usr/local/bin/virtax-ingress single-node down $VIRTAX_SINGLE_NODE_ARGS",
+        "Before=docker.service",
         "WantedBy=multi-user.target",
     ] {
         assert!(unit.lines().any(|said| said == line), "{line}\n{unit}");

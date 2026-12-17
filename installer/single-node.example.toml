@@ -36,7 +36,9 @@ version = "latest"
 ssh = "ubuntu@192.0.2.10"
 
 # The host's address. Said once here for all three nodes; a node that says its
-# own `at` uses that instead.
+# own `at` uses that instead. On a cloud that translates its public address to
+# the card's (AWS, GCP), write the card's own address, as `ip -4 addr` shows it:
+# callers use the public one, though vx shows them the card's.
 at = "192.0.2.10"
 
 # The DNS servers machines' lookups go to.

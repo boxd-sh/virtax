@@ -411,3 +411,49 @@ fn the_set_up_and_the_worker_are_given_the_same_spans() {
     assert_eq!(set_up, ["30000-32767", "25565-25565"]);
     assert_eq!(worker, set_up);
 }
+
+#[test]
+fn a_host_whose_firewalls_would_drop_the_single_node_is_warned_with_what_to_add() {
+    use crate::one_host::firewall_warnings;
+    let spans = [(30000, 32767), (25565, 25565)];
+    assert!(
+        firewall_warnings(
+            "ufw Status: inactive\nforward -P FORWARD ACCEPT\n",
+            &spans,
+            "10.64.0.0/10"
+        )
+        .is_empty(),
+        "nothing is said of a host that lets it all through"
+    );
+    assert!(
+        firewall_warnings("ufw \nforward \n", &spans, "10.64.0.0/10").is_empty(),
+        "nor of one without ufw or iptables"
+    );
+    let warned = firewall_warnings(
+        "ufw Status: active\nforward -P FORWARD DROP\n",
+        &spans,
+        "10.64.0.0/10",
+    );
+    assert_eq!(warned.len(), 2);
+    assert!(
+        warned[0].starts_with("ufw is on: with its defaults it drops"),
+        "{}",
+        warned[0]
+    );
+    for rule in [
+        "ufw allow 7400/tcp",
+        "ufw allow 30000:32767/tcp",
+        "ufw allow 25565/udp",
+        "ufw allow in on vx-ing",
+        "ufw allow from 10.64.0.0/10",
+        "ufw route allow out on vx-ing",
+        "ufw route allow to 10.64.0.0/10",
+    ] {
+        assert!(warned[0].contains(rule), "{rule}: {}", warned[0]);
+    }
+    assert!(
+        warned[1].contains("iptables -I DOCKER-USER -s 10.64.0.0/10 -j ACCEPT"),
+        "{}",
+        warned[1]
+    );
+}

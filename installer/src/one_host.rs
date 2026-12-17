@@ -406,6 +406,58 @@ pub(crate) fn cluster_blocks(spec: &ClusterSpec) -> Result<Vec<(Prefix, String)>
     Ok(blocks)
 }
 
+/// What the host is asked of the firewalls already on it: ufw's state and the policy of iptables' FORWARD chain.
+pub(crate) const FIREWALL_LOOK: &str = "echo \"ufw $(sudo -n ufw status 2>/dev/null | head -n 1)\"; echo \"forward $(sudo -n iptables -S FORWARD 2>/dev/null | head -n 1)\"";
+
+/// What a single node's host's firewalls would do to it, in words, from what [`FIREWALL_LOOK`] said: each a warning
+/// with what to add. Nothing of the firewalls is changed.
+pub(crate) fn firewall_warnings(said: &str, spans: &[(u16, u16)], machines: &str) -> Vec<String> {
+    let line = |key: &str| {
+        said.lines()
+            .find_map(|line| line.strip_prefix(&format!("{key} ")))
+            .unwrap_or("")
+            .trim()
+            .to_owned()
+    };
+    let mut warnings = Vec::new();
+    if line("ufw") == "Status: active" {
+        let ports: Vec<String> = spans
+            .iter()
+            .map(|(from, to)| match from == to {
+                true => from.to_string(),
+                false => format!("{from}:{to}"),
+            })
+            .collect();
+        let mut rules = vec![
+            "ufw allow 7400/tcp".to_owned(),
+            "ufw allow 80/tcp".to_owned(),
+            "ufw allow 443/tcp".to_owned(),
+        ];
+        for ports in &ports {
+            rules.push(format!("ufw allow {ports}/tcp"));
+            rules.push(format!("ufw allow {ports}/udp"));
+        }
+        rules.extend([
+            format!("ufw allow in on {HOST_END}"),
+            format!("ufw allow from {machines}"),
+            format!("ufw route allow in on {HOST_END}"),
+            format!("ufw route allow out on {HOST_END}"),
+            format!("ufw route allow from {machines}"),
+            format!("ufw route allow to {machines}"),
+        ]);
+        warnings.push(format!(
+            "ufw is on: with its defaults it drops, with no word, the API's callers, what reaches the public ports and hosts, and what machines send out; allow them: {}",
+            rules.join("; ")
+        ));
+    }
+    if line("forward") == "-P FORWARD DROP" {
+        warnings.push(format!(
+            "the host forwards nothing unless a rule lets it (iptables' FORWARD policy is DROP, as Docker sets it when it starts before the host forwards), so machines reach nothing outside; let them, as Docker's own chain allows: iptables -I DOCKER-USER -s {machines} -j ACCEPT; iptables -I DOCKER-USER -d {machines} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+        ));
+    }
+    warnings
+}
+
 /// The host's local port range as /proc/sys/net/ipv4/ip_local_port_range says it: two ports.
 pub(crate) fn local_port_range(said: &str) -> Option<(u16, u16)> {
     let mut ports = said.split_whitespace().map(str::parse::<u16>);
@@ -494,6 +546,17 @@ pub(crate) async fn look(
             local.0,
             local.1
         );
+    }
+    let firewalls = crate::ssh::run(ssh, FIREWALL_LOOK)
+        .await
+        .with_context(|| format!("failed to read the firewalls of the host at {ssh}"))?;
+    let machines = spec
+        .cluster
+        .addresses
+        .as_deref()
+        .unwrap_or(MACHINE_ADDRESSES);
+    for warning in firewall_warnings(&firewalls.stdout, &spans, machines) {
+        println!("  warning: {ssh}: {warning}");
     }
     match pick(&seen(said_rest), &cluster_blocks(spec)?) {
         Ok(range) => Ok(Some(OneHost { host, range })),
