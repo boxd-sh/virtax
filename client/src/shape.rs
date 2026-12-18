@@ -1121,6 +1121,7 @@ mod tests {
 
     fn placed() -> cluster::Placed {
         cluster::Placed {
+            needs: None,
             arriving: None,
             id: "mac-1".into(),
             waiting: None,

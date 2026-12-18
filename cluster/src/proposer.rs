@@ -864,6 +864,37 @@ pub(crate) fn endpoint_told(
 #[cfg(test)]
 mod endpoint_told_tests;
 
+/// The change that records what the node `from` says its host has, when it
+/// differs from what `agreed` holds of it: a member's, or a control node's.
+/// Nothing below the eighth rules, nor for a node the cluster does not
+/// know, nor when the node says nothing.
+pub fn has_told(
+    agreed: &crate::state::State,
+    from: &str,
+    has: Option<virtax_machine::proto::Has>,
+) -> Option<crate::proto::HasSaid> {
+    let has = has.filter(|_| crate::rules::eighth(agreed))?;
+    let known = match agreed
+        .table::<crate::state::Members>()
+        .get(&String::from(from))
+    {
+        Some(member) => member.has,
+        None => {
+            agreed
+                .table::<crate::state::ControlBuilds>()
+                .get(&String::from(from))?
+                .has
+        }
+    };
+    (known != Some(has)).then(|| crate::proto::HasSaid {
+        node: String::from(from),
+        has: Some(has),
+    })
+}
+
+#[cfg(test)]
+mod has_told_tests;
+
 /// The record of the build a member `from` says it runs, with the rules it
 /// applies and its size, when that differs from what `agreed` holds of it:
 /// what the leader proposes. The rules are told as the node says them,
@@ -901,6 +932,16 @@ pub(crate) fn built_told(
 mod built_told_tests;
 
 impl Nodes {
+    /// Proposes what a node said its host has.
+    async fn propose_has(&self, said: crate::proto::HasSaid, from: &str) {
+        let change = Change {
+            change: Some(crate::proto::change::Change::HasSaid(said)),
+        };
+        if let Err(error) = self.proposer.propose(change).await {
+            tracing::warn!(%error, node = from, "what the node's host has is not recorded");
+        }
+    }
+
     async fn record_build(
         &self,
         from: &str,
@@ -1156,6 +1197,7 @@ impl nodes_server::Nodes for Nodes {
         }
         let agreed = self.repository.agreed().1;
         let endpoint = endpoint_told(&agreed, &request.from, &usage).filter(|_| leading);
+        let has = has_told(&agreed, &request.from, usage.has).filter(|_| leading);
         let kept = agreed
             .table::<crate::state::Pools>()
             .get(&request.from)
@@ -1189,6 +1231,9 @@ impl nodes_server::Nodes for Nodes {
             if let Err(error) = self.proposer.propose(change).await {
                 tracing::warn!(%error, node = request.from, "the worker's endpoint is not recorded");
             }
+        }
+        if let Some(said) = has {
+            self.propose_has(said, &request.from).await;
         }
         Ok(Response::new(UsageAnswer {}))
     }
@@ -1347,6 +1392,10 @@ impl nodes_server::Nodes for Nodes {
             if let Err(error) = self.proposer.propose(change).await {
                 tracing::warn!(%error, node = request.from, "what the node holds is not recorded");
             }
+        }
+        let agreed = self.repository.agreed().1;
+        if let Some(said) = has_told(&agreed, &request.from, request.has).filter(|_| leading) {
+            self.propose_has(said, &request.from).await;
         }
         Ok(Response::new(HereAnswer {}))
     }

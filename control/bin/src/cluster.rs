@@ -86,6 +86,7 @@ fn controls(api: &Api) -> Vec<Control> {
                     .map(|row| *row.applies()),
                 cpus: row.and_then(|row| row.cpus),
                 memory_total: row.and_then(|row| row.memory_total),
+                has: row.and_then(|row| row.has),
             }
         })
         .collect()
@@ -922,7 +923,47 @@ pub fn totals(state: &virtax_cluster::state::State) -> Totals {
             .sum(),
         pool: pool.volumes.iter().map(|volume| volume.size).sum(),
         pool_used: pool.volumes.iter().map(|volume| volume.used).sum(),
+        by_architecture: by_architecture(state, &workers),
     }
+}
+
+/// The totals of each architecture the cluster's workers or machines are
+/// of, x86-64 first: what each architecture has to place machines on.
+fn by_architecture(
+    state: &virtax_cluster::state::State,
+    workers: &[&virtax_cluster::proto::Member],
+) -> Vec<virtax_control_api::cluster::ArchitectureTotals> {
+    use virtax_cluster::apply::architecture::{has_of, needs_of};
+    use virtax_machine::proto::Architecture;
+    [Architecture::X8664, Architecture::Arm64]
+        .into_iter()
+        .map(|architecture| architecture as i32)
+        .filter_map(|architecture| {
+            let ours: Vec<&&virtax_cluster::proto::Member> = workers
+                .iter()
+                .filter(|member| has_of(member).architecture == architecture)
+                .collect();
+            let machines = state
+                .table::<virtax_cluster::state::Machines>()
+                .in_order()
+                .filter(|machine| needs_of(machine).architecture == architecture)
+                .count();
+            (!ours.is_empty() || machines > 0 || architecture == Architecture::X8664 as i32).then(
+                || virtax_control_api::cluster::ArchitectureTotals {
+                    architecture,
+                    workers: u32::try_from(ours.len()).unwrap_or(u32::MAX),
+                    machines: u32::try_from(machines).unwrap_or(u32::MAX),
+                    cpus: ours
+                        .iter()
+                        .filter_map(|member| member.cpus)
+                        .map(u64::from)
+                        .sum(),
+                    memory: ours.iter().filter_map(|member| member.memory_total).sum(),
+                    memory_used: ours.iter().filter_map(|member| member.memory_in_use).sum(),
+                },
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]

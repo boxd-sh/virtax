@@ -977,6 +977,7 @@ impl CreateEfi {
         let size = self.size.wire("start.efi.size")?;
         Ok(self.common.request(virtax_machine::proto::start::From::Efi(
             virtax_machine::proto::FromEfi {
+                architecture: None,
                 disk: self.boot.into(),
                 size: Some(size),
             },

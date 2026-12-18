@@ -1,7 +1,7 @@
 pub const BUILD: &str = env!("VIRTAX_CLUSTER_BUILD");
 
 /// The rules this build can apply changes by, oldest to newest.
-pub const APPLIES: proto::Applies = proto::Applies { from: 5, to: 7 };
+pub const APPLIES: proto::Applies = proto::Applies { from: 5, to: 8 };
 
 /// The rules `state` names; a state from before there were numbered rules
 /// names none, and is at the first.
@@ -524,6 +524,33 @@ impl Cluster {
             self.proof.check(),
         )
     }
+}
+
+/// What this node's host has of what a machine can need, as every node says
+/// it from the eighth rules: the architecture its program was built for and
+/// runs on.
+pub fn host_has() -> virtax_machine::proto::Has {
+    let architecture = match cfg!(target_arch = "aarch64") {
+        true => virtax_machine::proto::Architecture::Arm64,
+        false => virtax_machine::proto::Architecture::X8664,
+    };
+    virtax_machine::proto::Has {
+        architecture: architecture as i32,
+    }
+}
+
+/// What a worker of `has` says holds it up while the cluster applies rules
+/// before the eighth: a worker of another architecture than x86-64 takes no
+/// machine until the cluster can tell it apart. None for an x86-64 worker,
+/// and from the eighth rules on.
+pub fn held_for_architecture(
+    state: &state::State,
+    has: virtax_machine::proto::Has,
+) -> Option<String> {
+    let arm = has.architecture == virtax_machine::proto::Architecture::Arm64 as i32;
+    (arm && !rules::eighth(state)).then(|| {
+        String::from("this worker is arm64, and takes machines once the cluster applies rules 8")
+    })
 }
 
 /// How large this node's host is, as a control node and an ingress node say

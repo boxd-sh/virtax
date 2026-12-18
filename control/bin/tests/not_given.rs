@@ -367,6 +367,7 @@ async fn machine_requests_name_what_they_leave_out() {
     let efi = |disk: &str, size: Option<model::Size>| {
         create(Some(model::Start {
             from: Some(model::start::From::Efi(model::FromEfi {
+                architecture: None,
                 disk: s(disk),
                 size,
             })),
@@ -1263,6 +1264,7 @@ async fn certificate_network_point_and_disk_requests_name_what_they_leave_out() 
     case!("size", d.create(disk::CreateRequest::default()));
     let image =
         |credentials: Option<disk::Credentials>, credential: Option<&str>| disk::FromImageRequest {
+            architecture: None,
             image: s("docker.io/library/alpine:3"),
             credentials,
             credential: credential.map(s),

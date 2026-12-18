@@ -35,6 +35,7 @@ impl c::cluster_server::Cluster for Fake {
 
     async fn totals(&self, _: Request<c::TotalsRequest>) -> Result<Response<c::Totals>, Status> {
         Ok(Response::new(c::Totals {
+            by_architecture: Vec::new(),
             workers: 2,
             machines: 7,
             cpus: 64,
