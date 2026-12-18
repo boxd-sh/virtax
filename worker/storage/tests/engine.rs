@@ -5101,6 +5101,19 @@ impl Drop for Watched {
 
 /// Waits until `done` holds of what the room keeper did, or panics with what
 /// it did.
+/// Until the engine has seen the watcher's look of a disk tight or not: a
+/// figure the watcher set is the engine's only from its next look.
+fn until_seen(engine: &Engine, tight: bool) {
+    let started = std::time::Instant::now();
+    while engine.is_tight() != tight {
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the watcher's look did not come"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn until_kept(engine: &Engine, within: Duration, done: impl Fn(RoomKept) -> bool) -> RoomKept {
     let started = std::time::Instant::now();
     loop {
@@ -5713,9 +5726,10 @@ fn a_new_wait_after_a_turn_that_let_go_of_something_ends_the_back_off() {
     let first = until_kept(&engine, Duration::from_secs(3), |kept| kept.turns == 1);
     assert!(first.freed > 0, "the turn let go of something: {first:?}");
     watched.set(PLENTY);
-    thread::sleep(Duration::from_millis(150));
-    let waiting = std::time::Instant::now();
+    until_seen(&engine, false);
     watched.set(0);
+    until_seen(&engine, true);
+    let waiting = std::time::Instant::now();
     until_kept(&engine, Duration::from_secs(3), |kept| kept.turns == 2);
     assert!(
         waiting.elapsed() < Duration::from_millis(500),
