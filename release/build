@@ -84,7 +84,10 @@ say "proving the programs take no license signed by the development key"
 # (release/module-passed, written by worker/kernel/try/gate): the module's own tests ran against a module the
 # package's own build made from that very source.
 say "packaging the host module's source for DKMS (.deb and .rpm)"
-host_module_source=$("$here/build-host-dkms" "$version" "$out")
+# Each architecture's source has an identity of its own (what its hosts build from): host_module_source is x86-64's,
+# unchanged by arm64's beside it, and host_module_source_arm64 arm64's.
+host_module_source=$("$here/build-host-dkms" "$version" "$out" "$scratch/module-sources")
+host_module_source_arm64=$(sed -n 's/^arm64 //p' "$scratch/module-sources")
 say "the host module's source is sha256 $host_module_source"
 host_module_deb=$(cd "$out" && ls virtax-host-dkms_*_all.deb)
 package_digest=$("$here/package-digest" "$host_module_source")
@@ -237,7 +240,7 @@ source_ref=$("$here/preview" source-ref "$version" "${VIRTAX_SOURCE_REF:-$(git r
 glibc=$("$here/glibc-needed" "${server_stage:?}"/bin/*)
 [ -n "$glibc" ] || { echo "release: the programs say no version of the C library they need" >&2; exit 1; }
 say "the programs need glibc $glibc or later"
-VIRTAX_GLIBC=$glibc VIRTAX_APPLIES=$applies "$here/manifest" "$out/manifest.json" "$version" "$commit" "$source_ref" "$cluster" \
+VIRTAX_GLIBC=$glibc VIRTAX_APPLIES=$applies VIRTAX_HOST_MODULE_SOURCE_ARM64=$host_module_source_arm64 "$here/manifest" "$out/manifest.json" "$version" "$commit" "$source_ref" "$cluster" \
     "$guest_library" "$guest_source" "$guest_files" "$guest_change" "$host_module_source" "$host_module_deb"
 
 (
