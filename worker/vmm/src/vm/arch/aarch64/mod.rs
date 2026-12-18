@@ -4,6 +4,7 @@ mod clock;
 mod fdt;
 mod image;
 mod layout;
+mod shown;
 mod tree;
 
 #[cfg(target_arch = "aarch64")]
@@ -13,7 +14,7 @@ mod cpu;
 #[cfg(target_arch = "aarch64")]
 mod gic;
 #[cfg(target_arch = "aarch64")]
-mod shown;
+mod psci;
 #[cfg(target_arch = "aarch64")]
 mod state;
 
@@ -34,12 +35,13 @@ mod machine {
 
     pub use super::gic::Irqchip;
     pub use super::layout::{COMEBACK, GENERATION, Stretch, ram};
+    pub use super::psci::Psci;
     pub use super::shown::{NotShown, Shown};
     pub use super::state::{
         Host, processor_as, restore_chips, restore_processor, save_chips, save_processor,
         shown_here, shown_saved,
     };
-    use super::{boot as loading, cpu, gic, layout};
+    use super::{boot as loading, cpu, gic, layout, psci};
     use crate::fitting::Boot;
     use crate::vm::bus::{Bus, Shared};
     use crate::vm::hotplug::{Event, Hotplug};
@@ -97,14 +99,27 @@ mod machine {
     }
 
     pub fn create(vm: &VmFd) -> anyhow::Result<Irqchip> {
-        gic::create(vm)
+        let irqchip = gic::create(vm)?;
+        psci::forward(vm)?;
+        Ok(irqchip)
+    }
+
+    /// Has the machine told, through the comeback page, each change of the
+    /// processors it is given.
+    pub fn watch(
+        presence: &crate::vm::processors::Presence,
+        memory: &GuestMemoryMmap,
+        vm: &Arc<VmFd>,
+    ) {
+        let (memory, vm) = (memory.clone(), vm.clone());
+        presence.watch(Box::new(move |given| psci::tell(&memory, &vm, given)));
     }
 
     pub fn ready(vm: &VmFd, irqchip: &Irqchip, vcpus: &[VcpuFd]) -> anyhow::Result<()> {
         for (id, vcpu) in vcpus.iter().enumerate() {
             cpu::init(vm, vcpu, id == 0)?;
         }
-        gic::ready(irqchip)
+        gic::ready(irqchip, u8::try_from(vcpus.len())?)
     }
 
     pub use super::clock::Clock;
@@ -198,10 +213,12 @@ mod machine {
                 command_line,
                 initramfs,
             } => {
+                let given: Vec<bool> = (0..room.cpus).map(|id| id < cpus).collect();
+                psci::write(memory, &given)?;
                 let loaded = loading::load(
                     memory,
                     size,
-                    cpus,
+                    room.cpus,
                     &windows(size, room),
                     &loading::Kernel {
                         kernel,

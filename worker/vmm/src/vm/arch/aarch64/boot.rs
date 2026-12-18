@@ -21,7 +21,7 @@ const PAGE: u64 = 0x1000;
 pub fn load(
     memory: &GuestMemoryMmap,
     size: u64,
-    cpus: u8,
+    made: u8,
     windows: &[(u64, u64)],
     kernel: &Kernel<'_>,
 ) -> anyhow::Result<Loaded> {
@@ -30,7 +30,7 @@ pub fn load(
     let header = Header::read(&image[..image.len().min(HEADER)])
         .with_context(|| format!("cannot start the kernel {}", kernel.kernel))?;
     anyhow::ensure!(
-        layout::GIC_REDISTRIBUTORS + layout::redistributors(cpus) <= layout::GIC_REDISTRIBUTORS_END,
+        layout::GIC_REDISTRIBUTORS + layout::redistributors(made) <= layout::GIC_REDISTRIBUTORS_END,
         "a machine has at most {} processors on arm64",
         (layout::GIC_REDISTRIBUTORS_END - layout::GIC_REDISTRIBUTORS)
             / layout::GIC_REDISTRIBUTOR_SIZE
@@ -66,7 +66,8 @@ pub fn load(
         }
     };
     let bytes = tree::write(&tree::Machine {
-        cpus,
+        cpus: made,
+        made,
         size,
         command_line: kernel.command_line,
         initramfs,

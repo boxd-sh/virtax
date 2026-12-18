@@ -41,6 +41,35 @@ pub const HOTPLUG: u64 = layout::HOTPLUG;
 pub const PROCESSORS: u64 = layout::PROCESSORS;
 
 pub const PINS: u32 = 24;
+
+pub struct Psci;
+
+impl Psci {
+    pub fn new(
+        _vm: &VmFd,
+        _count: u8,
+        _presence: Arc<crate::vm::processors::Presence>,
+    ) -> anyhow::Result<Self> {
+        Ok(Self)
+    }
+
+    pub fn seed(&self, _vcpus: &[VcpuFd]) {}
+
+    pub fn here(&self, _id: usize, _thread: libc::pthread_t) {}
+
+    pub fn before_run(&self, _id: usize, _vcpu: &VcpuFd) {}
+
+    pub fn call(&self, _id: usize, _vcpu: &VcpuFd, function: u64, _kick: impl Fn(libc::pthread_t)) {
+        tracing::debug!(function, "unhandled exit: a hypercall");
+    }
+}
+
+pub fn watch(
+    _presence: &crate::vm::processors::Presence,
+    _memory: &GuestMemoryMmap,
+    _vm: &Arc<VmFd>,
+) {
+}
 pub const PROCESSORS_FIRST: bool = false;
 
 pub struct Irqchip;

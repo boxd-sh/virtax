@@ -414,7 +414,13 @@ PYTHON
     # checkout whose build-host-dkms takes host.c from a module's build gets the tree module's.
     local package="" package_source="" package_version
     package_version=0.0.0+r${sha:0:12}
-    if grep -q 'usage: release/build-host-dkms <version> <out directory>' "$src/release/build-host-dkms" 2>/dev/null; then
+    local package_source_arm64=""
+    if grep -qF 'usage: release/build-host-dkms <version> <out directory> [<sources file>]' "$src/release/build-host-dkms" 2>/dev/null; then
+        # Each architecture's identity: x86-64's printed, as before; arm64's in the sources file.
+        package_source=$("$src/release/build-host-dkms" "$package_version" "$out.part" "$out.part.sources" | tail -n 1)
+        package_source_arm64=$(sed -n 's/^arm64 //p' "$out.part.sources")
+        rm -f "$out.part.sources"
+    elif grep -q 'usage: release/build-host-dkms <version> <out directory>' "$src/release/build-host-dkms" 2>/dev/null; then
         package_source=$("$src/release/build-host-dkms" "$package_version" "$out.part" | tail -n 1)
     elif [ -x "$src/release/build-host-dkms" ] && [ -f "$home/tree-module/host.c" ]; then
         package_source=$("$src/release/build-host-dkms" "$package_version" "$home/tree-module" "$out.part" | tail -n 1)
@@ -494,6 +500,7 @@ PYTHON
         [ -z "$tree_release" ] || echo "tree=$tree_release"
         [ -z "$package" ] || echo "package=$package"
         [ -z "$package_source" ] || echo "package_source=$package_source"
+        [ -z "$package_source_arm64" ] || echo "package_source_arm64=$package_source_arm64"
         echo "library=$library"
         echo "cluster=$cluster"
         [ -z "$rules" ] || echo "rules=$rules"
@@ -1531,7 +1538,7 @@ verify_worker() {
         ;;
     package)
         ! module_differs "$new" "$bin" && echo "ok: the host module loaded is built here from ${sha:0:12}'s package ($(module_loaded_from "$bin"))" ||
-            echo "DIFFERS: the host module loaded is not built from ${sha:0:12}'s package (source $(sed -n 's/^package_source=//p' "$new/manifest" | cut -c1-16)): $(module_loaded_from "$bin")"
+            echo "DIFFERS: the host module loaded is not built from ${sha:0:12}'s package (source $(package_source_here "$new" | cut -c1-16)): $(module_loaded_from "$bin")"
         ;;
     *) echo "DIFFERS: ${sha:0:12} has no module for kernel $(uname -r) and no package of the module's source: $(module_loaded_from "$bin")" ;;
     esac
@@ -1772,6 +1779,14 @@ module_way() {
 # On a worker, read only: whether a roll with --module changes the module in BIN for SHA's (staged at NEW): for the
 # tree kernel, when the file differs; for the package, when the loaded module is not bin/'s file or that file does not
 # say the package's source (a module built ahead of time says none, and counts as another).
+# On a worker: the identity of the package's source for this host's architecture (package_source x86-64's,
+# package_source_arm64 arm64's), as the build's manifest says it.
+package_source_here() {
+    case "$(uname -m)" in
+    aarch64) sed -n 's/^package_source_arm64=//p' "$1/manifest" ;;
+    *) sed -n 's/^package_source=//p' "$1/manifest" ;;
+    esac
+}
 module_differs() {
     local new=$1 bin=$2 sys=${VIRTAX_MODULE_SYS:-/sys/module/virtax_host}
     grep -q '^virtax_host ' "${VIRTAX_PROC_MODULES:-/proc/modules}" || return 0
@@ -1779,7 +1794,7 @@ module_differs() {
     tree) ! cmp -s "$new/virtax_host.ko" "$bin/virtax_host.ko" ;;
     package)
         [ "$(cat "$sys/srcversion" 2>/dev/null)" != "$(modinfo -F srcversion "$bin/virtax_host.ko" 2>/dev/null)" ] ||
-            [ "$(modinfo -F virtax_source "$bin/virtax_host.ko" 2>/dev/null)" != "$(sed -n 's/^package_source=//p' "$new/manifest")" ]
+            [ "$(modinfo -F virtax_source "$bin/virtax_host.ko" 2>/dev/null)" != "$(package_source_here "$new")" ]
         ;;
     *) return 0 ;;
     esac
@@ -1864,7 +1879,7 @@ package_needs() {
 package_module_ready() {
     local new=$1 bin=$2 package source needs built running
     package=$(sed -n 's/^package=//p' "$new/manifest")
-    source=$(sed -n 's/^package_source=//p' "$new/manifest")
+    source=$(package_source_here "$new")
     running=$(uname -r)
     needs=$(package_needs) || return 1
     if [ -n "$needs" ]; then
@@ -1901,7 +1916,7 @@ package_module_ready() {
 package_module_built() {
     local new=$1 bin=$2
     [ -f "$bin/staged/virtax_host.ko" ] &&
-        [ "$(modinfo -F virtax_source "$bin/staged/virtax_host.ko" 2>/dev/null)" = "$(sed -n 's/^package_source=//p' "$new/manifest")" ] &&
+        [ "$(modinfo -F virtax_source "$bin/staged/virtax_host.ko" 2>/dev/null)" = "$(package_source_here "$new")" ] &&
         [ "$(modinfo -F vermagic "$bin/staged/virtax_host.ko" 2>/dev/null | cut -d' ' -f1)" = "$(uname -r)" ]
 }
 
@@ -2008,7 +2023,7 @@ worker_plan() {
     package)
         local needs
         printf '  %s: kernel %s is not the build'"'"'s tree kernel: the module comes from the package %s (source %s), built here by DKMS%s\n' "$host" "$(uname -r)" \
-            "$(sed -n 's/^package=//p' "$new/manifest")" "$(sed -n 's/^package_source=//p' "$new/manifest" | cut -c1-16)" \
+            "$(sed -n 's/^package=//p' "$new/manifest")" "$(package_source_here "$new" | cut -c1-16)" \
             "$(if ! module_differs "$new" "$bin"; then echo ' (the loaded module says that source: not touched)'; elif [ -n "$module" ]; then echo ''; else echo ' (NOT swapped: no --module)'; fi)"
         if [ -n "$module" ] && module_differs "$new" "$bin"; then
             if needs=$(package_needs 2>&1); then
