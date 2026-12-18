@@ -6,7 +6,6 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-acpi_tables.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
 clap.workspace = true
@@ -14,7 +13,6 @@ hyper-util.workspace = true
 kvm-bindings = { workspace = true, features = ["serde"] }
 kvm-ioctls.workspace = true
 libc.workspace = true
-linux-loader.workspace = true
 prost.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
@@ -38,6 +36,10 @@ vm-memory.workspace = true
 vm-superio.workspace = true
 vmm-sys-util.workspace = true
 zerocopy.workspace = true
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+acpi_tables.workspace = true
+linux-loader.workspace = true
 
 [build-dependencies]
 protox.workspace = true
