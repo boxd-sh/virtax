@@ -28,6 +28,8 @@ pub enum ConfigError {
     Identifier(String),
     #[error("the pool volume {0} is an NVMe namespace, so the configuration needs a [target]")]
     NoTarget(String),
+    #[error("the pool volume {0} is a bucket, and {1}")]
+    Bucket(String, String),
     #[error("a chunk is a multiple of 4096 bytes: {0}")]
     Chunk(u64),
     #[error("invalid telemetry configuration: {0}")]
@@ -73,8 +75,16 @@ pub struct Target {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolSource {
-    Namespace { target: Target, nguid: Identifier },
-    File { path: PathBuf, size: u64 },
+    Namespace {
+        target: Target,
+        nguid: Identifier,
+    },
+    File {
+        path: PathBuf,
+        size: u64,
+    },
+    /// A bucket of an S3-compatible store, or the part of it under `prefix`.
+    Bucket(virtax_bucket::Source),
 }
 
 /// How long a storage server told to stop pushes before it stops, unless
@@ -131,8 +141,28 @@ struct WrittenTarget {
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum WrittenPool {
-    Namespace { nguid: String },
-    File { file: PathBuf, size: u64 },
+    Namespace {
+        nguid: String,
+    },
+    File {
+        file: PathBuf,
+        size: u64,
+    },
+    Bucket {
+        endpoint: String,
+        bucket: String,
+        prefix: String,
+        region: String,
+        size: u64,
+        key: Option<WrittenKey>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WrittenKey {
+    id: String,
+    secret: String,
 }
 
 impl Config {
@@ -179,6 +209,41 @@ impl Config {
             .map(|(name, pool)| {
                 let source = match pool {
                     WrittenPool::File { file, size } => PoolSource::File { path: file, size },
+                    WrittenPool::Bucket {
+                        endpoint,
+                        bucket,
+                        prefix,
+                        region,
+                        size,
+                        key,
+                    } => {
+                        if !endpoint.starts_with("https://") {
+                            return Err(ConfigError::Bucket(
+                                name.clone(),
+                                format!("its endpoint must be an https:// URL (got {endpoint:?})"),
+                            ));
+                        }
+                        if bucket.is_empty() || prefix.is_empty() || region.is_empty() || size == 0
+                        {
+                            return Err(ConfigError::Bucket(
+                                name.clone(),
+                                String::from(
+                                    "it needs a bucket, a prefix of its own, a region and a size",
+                                ),
+                            ));
+                        }
+                        PoolSource::Bucket(virtax_bucket::Source {
+                            endpoint,
+                            bucket,
+                            prefix,
+                            region,
+                            size,
+                            key: key.map(|key| virtax_bucket::BucketKey {
+                                id: key.id,
+                                secret: key.secret,
+                            }),
+                        })
+                    }
                     WrittenPool::Namespace { nguid } => PoolSource::Namespace {
                         target: target
                             .clone()
@@ -344,6 +409,39 @@ mod tests {
         assert!(matches!(
             with_push(Some(101)),
             Err(Parsed::Config(ConfigError::PushBeforeStop(101)))
+        ));
+    }
+
+    /// A bucket pool volume is read with its key, or without one where the
+    /// host has its own; its endpoint is https, and it has a prefix.
+    #[test]
+    fn a_bucket_pool_is_read_with_its_key_or_without_one() {
+        let text = |key: &str, endpoint: &str| {
+            format!(
+                "node = \"w\"\nlocal = \"/l\"\n\n[pools.b]\nendpoint = \"{endpoint}\"\nbucket = \"bk\"\nprefix = \"cluster/b\"\nregion = \"eu-central-1\"\nsize = 1099511627776\n{key}"
+            )
+        };
+        let keyed = Config::parse(&text(
+            "key = { id = \"AKIDEXAMPLE\", secret = \"not-a-real-secret\" }",
+            "https://store.example",
+        ))
+        .unwrap_or_else(|_| panic!("valid"));
+        let PoolSource::Bucket(virtax_bucket::Source { key, prefix, .. }) = &keyed.pools["b"]
+        else {
+            panic!("a bucket");
+        };
+        assert_eq!(prefix, "cluster/b");
+        assert_eq!(key.as_ref().map(|key| key.id.as_str()), Some("AKIDEXAMPLE"));
+        assert!(!format!("{keyed:?}").contains("not-a-real-secret"));
+        let own =
+            Config::parse(&text("", "https://store.example")).unwrap_or_else(|_| panic!("valid"));
+        assert!(matches!(
+            &own.pools["b"],
+            PoolSource::Bucket(virtax_bucket::Source { key: None, .. })
+        ));
+        assert!(matches!(
+            Config::parse(&text("", "http://store.example")),
+            Err(Parsed::Config(ConfigError::Bucket(..)))
         ));
     }
 }

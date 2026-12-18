@@ -109,6 +109,20 @@ impl Pools {
         })
     }
 
+    /// Lets each pool of `segments` go of it, before it is told given back:
+    /// a pool that cannot is said, and the segment is given back all the
+    /// same, as what is left of it is written over when it is used again.
+    pub fn give_back(&self, segments: &[(PoolName, u64)]) {
+        for (name, at) in segments {
+            let Some(pool) = self.pools.get(name) else {
+                continue;
+            };
+            if let Err(failure) = pool.give_back(*at, self.segment) {
+                tracing::warn!(pool = %name, at, %failure, "a segment given back is not let go of in its pool: what is left of it is written over when it is used again");
+            }
+        }
+    }
+
     pub fn mark(&self) -> Mark {
         Mark(self.losses.load(Ordering::Acquire))
     }

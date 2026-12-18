@@ -191,6 +191,9 @@ impl Shared {
         {
             tracing::error!(%volume, %error, "the store's identity cannot be written: the volume stays refused here until it is dropped again");
         }
+        if let Told::GivenBack { segments, .. } = &told {
+            self.pools.give_back(segments);
+        }
         if !self.is_stopped() {
             self.cluster.tell(told);
         }

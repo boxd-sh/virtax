@@ -119,6 +119,14 @@ pub struct BucketPool {
     inner: Arc<Inner>,
 }
 
+/// The smallest write the engine makes, and so the smallest append: a tail
+/// grows by whole blocks, and one grown by less is written whole.
+const BLOCK: u32 = 4096;
+
+/// The most parts an object may be made of by appends (S3 Express One Zone):
+/// a piece of 4 MiB grown a block at a time takes 1,024.
+const MOST_APPENDS: u64 = 10_000;
+
 pub type ReadDone = Box<dyn FnOnce(Result<Vec<u8>, BucketError>) + Send>;
 
 impl BucketPool {
@@ -126,6 +134,10 @@ impl BucketPool {
         assert!(
             settings.piece > 0 && settings.segment.is_multiple_of(settings.piece),
             "a piece divides a segment"
+        );
+        assert!(
+            settings.piece / u64::from(BLOCK) <= MOST_APPENDS,
+            "a piece grown by appends of a block at least never meets the store's {MOST_APPENDS} parts"
         );
         Self {
             inner: Arc::new(Inner {
@@ -142,12 +154,60 @@ impl BucketPool {
     }
 
     pub fn block(&self) -> u32 {
-        4096
+        BLOCK
     }
 
     /// The object that holds piece `id`: its segment, and its place in it.
     pub fn key(&self, id: u64) -> String {
         self.inner.key(id)
+    }
+
+    /// Lets go of the pieces of `[at, at + len)`, a segment given back:
+    /// waits for any put of them still on its way, so that none lands after
+    /// another worker writes there, forgets what it holds of them, and
+    /// deletes them all at once, each asked again within the patience.
+    pub fn give_back(&self, at: u64, len: u64) -> Result<(), BucketError> {
+        let piece = self.inner.settings.piece;
+        let ids: Vec<u64> = (at / piece..(at + len).div_ceil(piece)).collect();
+        let until = Instant::now() + self.inner.settings.patience * 2;
+        {
+            let mut state = self.inner.lock();
+            while ids
+                .iter()
+                .any(|id| state.pieces.get(id).is_some_and(|piece| piece.putting))
+            {
+                let now = Instant::now();
+                if now >= until {
+                    return Err(BucketError(String::from(
+                        "a put of a segment given back is still on its way",
+                    )));
+                }
+                state = self
+                    .inner
+                    .changed
+                    .wait_timeout(state, until - now)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            for id in &ids {
+                state.pieces.remove(id);
+            }
+            state.kept.retain(|kept| !ids.contains(kept));
+        }
+        let (sent, came) = mpsc::channel();
+        for id in &ids {
+            Inner::delete(&self.inner, *id, Instant::now(), sent.clone());
+        }
+        drop(sent);
+        let failed: Vec<String> = came.iter().filter_map(Result::err).collect();
+        match failed.first() {
+            None => Ok(()),
+            Some(first) => Err(BucketError(format!(
+                "{} of {} pieces not deleted, the first: {first}",
+                failed.len(),
+                ids.len()
+            ))),
+        }
     }
 
     pub fn write(&self, at: u64, data: &[u8]) -> Result<(), BucketError> {
@@ -414,7 +474,7 @@ impl Inner {
             && !piece.whole_next
             && piece.put_len > 0
             && piece.changed_from >= piece.put_len
-            && piece.len > piece.put_len;
+            && piece.len - piece.put_len >= BLOCK as usize;
         let (from, append) = match appended {
             true => (piece.put_len, Some(piece.put_len as u64)),
             false => (0, None),
@@ -533,6 +593,35 @@ impl Inner {
             }
         }
         self.changed.notify_all();
+    }
+
+    /// Deletes piece `id`, asking again within the volume's patience, and
+    /// answers on `done`.
+    fn delete(inner: &Arc<Self>, id: u64, first: Instant, done: mpsc::Sender<Result<(), String>>) {
+        let key = inner.key(id);
+        let by = Instant::now() + inner.settings.request;
+        let again = Arc::clone(inner);
+        let asked = key.clone();
+        inner.objects.delete(
+            &asked,
+            by,
+            Box::new(move |deleted| match deleted {
+                Ok(()) => {
+                    let _ = done.send(Ok(()));
+                }
+                Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+                    if first.elapsed() < again.settings.patience =>
+                {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(AGAIN_AFTER);
+                        Inner::delete(&again, id, first, done);
+                    });
+                }
+                Err(failure) => {
+                    let _ = done.send(Err(format!("{key}: {failure}")));
+                }
+            }),
+        );
     }
 
     /// Reads part of piece `id` from the bucket into `into`, asking again

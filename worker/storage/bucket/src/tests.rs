@@ -305,3 +305,79 @@ fn a_store_with_latency_is_waited_for_and_reads_in_parallel() {
         started.elapsed()
     );
 }
+
+#[test]
+fn a_segment_given_back_has_its_pieces_deleted_and_reads_as_zeroes_after() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    pool.write(SEGMENT, &pattern(4, (5 * MIB) as usize))
+        .unwrap();
+    pool.write(0, &pattern(5, 4096)).unwrap();
+    pool.flush().unwrap();
+    assert_eq!(objects.keys().len(), 3);
+    pool.give_back(SEGMENT, SEGMENT).unwrap();
+    assert_eq!(
+        objects.keys(),
+        vec!["cluster/pool-a/00000000/00"],
+        "only the segment given back is let go of"
+    );
+    let mut read = vec![1; 8192];
+    pool.read(SEGMENT + 4 * MIB, &mut read).unwrap();
+    assert!(
+        read.iter().all(|byte| *byte == 0),
+        "the tail it held is forgotten with the segment"
+    );
+}
+
+#[test]
+fn a_give_back_the_store_does_not_take_is_said_once_its_patience_is_spent() {
+    let objects = Arc::new(MemoryObjects::default());
+    let mut settings = Settings::new("p", SEGMENT, SEGMENT);
+    settings.patience = Duration::from_millis(500);
+    let pool = BucketPool::new(Arc::new(Arc::clone(&objects)), settings);
+    pool.write(0, &pattern(1, 4096)).unwrap();
+    pool.flush().unwrap();
+    objects.set_broken(true);
+    let started = Instant::now();
+    let failed = pool.give_back(0, SEGMENT).expect_err("the store is broken");
+    assert!(
+        failed.0.contains("16 pieces not deleted") || failed.0.contains("of 16"),
+        "{failed}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_tail_grown_by_less_than_a_block_is_written_whole_not_appended() {
+    let objects = Arc::new(MemoryObjects::appending());
+    let pool = appending_pool(Arc::new(Arc::clone(&objects)));
+    pool.write(0, &pattern(1, 4096)).unwrap();
+    pool.flush().unwrap();
+    pool.write(4096, &pattern(2, 512)).unwrap();
+    pool.flush().unwrap();
+    assert_eq!(objects.appended(), 0, "less than a block is not appended");
+    assert_eq!(objects.get(TAIL).unwrap().len(), 4096 + 512);
+}
+
+#[test]
+fn a_piece_grown_a_block_at_a_time_stays_well_within_the_stores_parts() {
+    let objects = Arc::new(MemoryObjects::appending());
+    let pool = appending_pool(Arc::new(Arc::clone(&objects)));
+    let blocks = PIECE / 4096;
+    for block in 0..blocks {
+        pool.write(block * 4096, &pattern(block as u8, 4096))
+            .unwrap();
+        pool.flush().unwrap();
+    }
+    assert_eq!(
+        objects.appended(),
+        blocks - 1,
+        "the first writing whole, every block after appended"
+    );
+    assert!(objects.appended() < 10_000);
+    assert_eq!(objects.get(TAIL).unwrap().len() as u64, PIECE);
+}

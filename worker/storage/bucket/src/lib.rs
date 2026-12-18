@@ -5,10 +5,12 @@
 //! waits.
 
 mod client;
+mod credentials;
 mod fetch;
 mod host;
 mod memory;
 mod objects;
+mod open;
 mod pool;
 mod probe;
 mod remote;
@@ -20,10 +22,12 @@ use std::fmt;
 use std::time::Duration;
 
 pub use client::{Addressing, Client, Config, Endpoint, Traffic};
+pub use credentials::{BucketKey, provider};
 pub use fetch::{Counts, Failed, FetchSettings, Fetcher, Hedge, InFlight, Want};
 pub use host::{HostCredentials, METADATA, NoHostKey};
 pub use memory::MemoryObjects;
 pub use objects::{Condition, DeleteAnswer, ETag, Failure, Objects, Read, ReadAnswer, WriteAnswer};
+pub use open::{Source, open, service};
 pub use pool::{BucketError, BucketPool, PIECE, ReadDone, Settings};
 pub use probe::{Probed, Refusal, probe};
 pub use remote::Remote;
