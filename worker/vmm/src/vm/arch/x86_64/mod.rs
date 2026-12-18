@@ -42,6 +42,15 @@ pub const PROCESSORS: u64 = layout::PROCESSORS;
 
 pub const PINS: u32 = 24;
 
+/// A machine with nothing but its interrupt controller, for tests that make
+/// devices against KVM.
+#[cfg(test)]
+pub fn machine_for_tests() -> VmFd {
+    let vm = Kvm::new().expect("KVM").create_vm().expect("a VM");
+    vm.create_irq_chip().expect("an interrupt chip");
+    vm
+}
+
 pub struct Psci;
 
 impl Psci {
