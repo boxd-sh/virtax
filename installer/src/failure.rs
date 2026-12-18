@@ -133,6 +133,10 @@ impl Failure {
                             })
                             .collect(),
                     ));
+                    details.push((
+                        "stays",
+                        "the packages a first run installed from the distribution (ca-certificates, curl, nftables): a new run takes them as they are".to_owned(),
+                    ));
                 }
                 details
             }

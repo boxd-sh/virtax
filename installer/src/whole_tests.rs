@@ -723,7 +723,7 @@ fn not_this_cluster_names_every_such_node_as_a_conflict() {
     .expect_err("refused");
     assert_eq!(
         refused.downcast::<Failure>().expect("named").problem(false),
-        "error: the state is not the one this cluster was made with\n  nodes: ctl-0\n  leftovers:\n    ctl-0: the service virtax-control: sudo systemctl disable --now virtax-control.service\n    ctl-0: its configuration, with the other state's keys: sudo rm -rf /etc/virtax\n"
+        "error: the state is not the one this cluster was made with\n  nodes: ctl-0\n  leftovers:\n    ctl-0: the service virtax-control: sudo systemctl disable --now virtax-control.service\n    ctl-0: its configuration, with the other state's keys: sudo rm -rf /etc/virtax\n  stays: the packages a first run installed from the distribution (ca-certificates, curl, nftables): a new run takes them as they are\n"
     );
 }
 
@@ -780,7 +780,6 @@ fn a_host_that_holds_only_a_first_run_s_control_node_is_told_what_to_take_off() 
         "its programs: sudo rm -f /usr/local/bin/virtax-control",
         "its configuration, with the other state's keys: sudo rm -rf /etc/virtax",
         "what it recorded: sudo rm -rf /var/lib/virtax",
-        "nothing else: the packages it installed from the distribution (ca-certificates, curl, nftables) stay, and a new run takes them as they are",
     ];
     assert_eq!(
         left(false, None),
