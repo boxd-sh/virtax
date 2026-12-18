@@ -132,6 +132,7 @@ pub fn save_processor(vcpu: &VcpuFd, host: &Host) -> anyhow::Result<saved::Proce
             .collect(),
         events: bytes(&events),
         tsc_khz,
+        registers: Vec::new(),
     })
 }
 
@@ -263,7 +264,7 @@ pub fn restore_processor(
     Ok(())
 }
 
-pub fn save_chips(vm: &VmFd) -> anyhow::Result<saved::Chips> {
+pub fn save_chips(vm: &VmFd, _irqchip: &super::Irqchip) -> anyhow::Result<saved::Chips> {
     let clock = vm.get_clock()?;
     let irqchips = CHIPS
         .iter()
@@ -279,10 +280,15 @@ pub fn save_chips(vm: &VmFd) -> anyhow::Result<saved::Chips> {
     Ok(saved::Chips {
         clock: bytes(&clock),
         irqchips,
+        gic: Vec::new(),
     })
 }
 
-pub fn restore_chips(vm: &VmFd, saved: &saved::Chips) -> anyhow::Result<()> {
+pub fn restore_chips(
+    vm: &VmFd,
+    _irqchip: &super::Irqchip,
+    saved: &saved::Chips,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         saved.irqchips.len() == CHIPS.len(),
         "the state has {} interrupt controllers where a machine has {}",

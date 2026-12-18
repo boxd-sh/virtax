@@ -3,17 +3,15 @@ use std::io;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use kvm_bindings::{
-    KVM_IRQ_ROUTING_IRQCHIP, KVM_IRQ_ROUTING_MSI, KVM_IRQCHIP_IOAPIC, KvmIrqRouting,
-    kvm_irq_routing_entry,
-};
+use kvm_bindings::KvmIrqRouting;
 use kvm_ioctls::VmFd;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
+use super::arch;
 use super::bus::{lock, read_le, write_le};
 use crate::proto::saved;
 
-pub const PINS: u32 = 24;
+pub const PINS: u32 = arch::PINS;
 const ENTRY: u64 = 16;
 const VECTOR_MASKED: u32 = 1;
 
@@ -22,6 +20,7 @@ struct Msi {
     address_lo: u32,
     address_hi: u32,
     data: u32,
+    device: u32,
 }
 
 pub struct Routes {
@@ -50,26 +49,15 @@ impl Routes {
     }
 
     fn commit(&self, msi: &BTreeMap<u32, Msi>) -> io::Result<()> {
-        let pins = (0..PINS).map(|pin| {
-            let mut entry = kvm_irq_routing_entry {
-                gsi: pin,
-                type_: KVM_IRQ_ROUTING_IRQCHIP,
-                ..Default::default()
-            };
-            entry.u.irqchip.irqchip = KVM_IRQCHIP_IOAPIC;
-            entry.u.irqchip.pin = pin;
-            entry
-        });
+        let pins = (0..PINS).map(arch::pin_route);
         let messages = msi.iter().map(|(gsi, route)| {
-            let mut entry = kvm_irq_routing_entry {
-                gsi: *gsi,
-                type_: KVM_IRQ_ROUTING_MSI,
-                ..Default::default()
-            };
-            entry.u.msi.address_lo = route.address_lo;
-            entry.u.msi.address_hi = route.address_hi;
-            entry.u.msi.data = route.data;
-            entry
+            arch::message_route(
+                *gsi,
+                route.address_lo,
+                route.address_hi,
+                route.data,
+                route.device,
+            )
         });
         let entries: Vec<_> = pins.chain(messages).collect();
         let routing = KvmIrqRouting::from_entries(&entries)
@@ -108,11 +96,12 @@ struct Entry {
 }
 
 impl Entry {
-    fn message(&self) -> Msi {
+    fn message(&self, device: u32) -> Msi {
         Msi {
             address_lo: self.address_lo,
             address_hi: self.address_hi,
             data: self.data,
+            device,
         }
     }
 }
@@ -126,12 +115,13 @@ struct State {
 
 pub struct Msix {
     routes: Arc<Routes>,
+    device: u32,
     vectors: Vec<Vector>,
     state: Mutex<State>,
 }
 
 impl Msix {
-    pub fn new(routes: Arc<Routes>, count: u16) -> io::Result<Self> {
+    pub fn new(routes: Arc<Routes>, count: u16, device: u32) -> io::Result<Self> {
         let vectors = (0..count)
             .map(|_| {
                 let vector = Vector {
@@ -148,6 +138,7 @@ impl Msix {
         let count = usize::from(count);
         Ok(Self {
             routes,
+            device,
             vectors,
             state: Mutex::new(State {
                 enabled: false,
@@ -286,7 +277,7 @@ impl Msix {
         let mut changes = Vec::new();
         for index in 0..state.entries.len() {
             let entry = state.entries[index];
-            let route = deliverable(state, &entry).then(|| entry.message());
+            let route = deliverable(state, &entry).then(|| entry.message(self.device));
             if route != entry.msi {
                 state.entries[index].msi = route;
                 changes.push((self.vectors[index].gsi, route));

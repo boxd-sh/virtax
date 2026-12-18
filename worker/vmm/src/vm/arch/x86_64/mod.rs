@@ -10,7 +10,10 @@ mod state;
 
 use std::sync::{Arc, Mutex};
 
-use kvm_bindings::kvm_msi;
+use kvm_bindings::{
+    KVM_IRQ_ROUTING_IRQCHIP, KVM_IRQ_ROUTING_MSI, KVM_IRQCHIP_IOAPIC, kvm_irq_routing_entry,
+    kvm_msi,
+};
 use kvm_ioctls::{Kvm, VcpuFd, VmFd};
 use tokio::sync::mpsc::UnboundedSender;
 use vm_memory::GuestMemoryMmap;
@@ -37,10 +40,48 @@ pub const EVENT_INTERRUPT: u32 = layout::EVENT_IRQ;
 pub const HOTPLUG: u64 = layout::HOTPLUG;
 pub const PROCESSORS: u64 = layout::PROCESSORS;
 
-pub fn create(vm: &VmFd) -> anyhow::Result<()> {
+pub const PINS: u32 = 24;
+pub const PROCESSORS_FIRST: bool = false;
+
+pub struct Irqchip;
+
+pub fn create(vm: &VmFd) -> anyhow::Result<Irqchip> {
     vm.set_tss_address(0xfffb_d000)?;
     vm.create_irq_chip()?;
+    Ok(Irqchip)
+}
+
+pub fn ready(_vm: &VmFd, _irqchip: &Irqchip, _vcpus: &[VcpuFd]) -> anyhow::Result<()> {
     Ok(())
+}
+
+pub fn pin_route(pin: u32) -> kvm_irq_routing_entry {
+    let mut entry = kvm_irq_routing_entry {
+        gsi: pin,
+        type_: KVM_IRQ_ROUTING_IRQCHIP,
+        ..Default::default()
+    };
+    entry.u.irqchip.irqchip = KVM_IRQCHIP_IOAPIC;
+    entry.u.irqchip.pin = pin;
+    entry
+}
+
+pub fn message_route(
+    gsi: u32,
+    low: u32,
+    high: u32,
+    data: u32,
+    _device: u32,
+) -> kvm_irq_routing_entry {
+    let mut entry = kvm_irq_routing_entry {
+        gsi,
+        type_: KVM_IRQ_ROUTING_MSI,
+        ..Default::default()
+    };
+    entry.u.msi.address_lo = low;
+    entry.u.msi.address_hi = high;
+    entry.u.msi.data = data;
+    entry
 }
 
 const FIRST_PROCESSOR: u32 = layout::LAPIC as u32;

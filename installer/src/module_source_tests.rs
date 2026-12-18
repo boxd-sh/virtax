@@ -26,7 +26,8 @@ fn preflight_package(
 }
 
 /// As [`preflight_package`], with the kernel's configuration `config`, dkms
-/// installed at `dkms_installed` (none: not installed) and apt's candidate
+/// installed at `dkms_installed` (none: not installed; "rc VERSION": removed and
+/// not purged, as dpkg still knows its version) and apt's candidate
 /// for it `dkms_candidate`.
 fn preflight_package_with(
     running: &str,
@@ -95,8 +96,13 @@ fn preflight_package_reaching(
     );
     crate::stubs::executable(
         &bin.join("dpkg-query"),
-        &dkms_installed.map_or("#!/bin/sh\nexit 1\n".to_owned(), |version| {
-            format!("#!/bin/sh\necho {version}\n")
+        &dkms_installed.map_or("#!/bin/sh\nexit 1\n".to_owned(), |said| {
+            let (status, version) = said
+                .split_once("rc ")
+                .map_or(("ii", said), |(_, version)| ("rc", version));
+            format!(
+                "#!/bin/sh\ncase \"$3\" in\n*Status-Abbrev*) printf '%s ' {status} ;;\n*) echo {version} ;;\nesac\n"
+            )
         }),
     );
     for (command, major) in here {
@@ -363,6 +369,7 @@ fn a_host_whose_archive_does_not_answer_apt_is_refused_before_anything_is_change
     for (here, dkms) in [
         (&[][..], Some("3.2.2-1ubuntu1")),
         (&[("gcc-15", 15)][..], None),
+        (&[("gcc-15", 15)][..], Some("rc 3.2.2-1ubuntu1")),
     ] {
         let (ok, said, _) = preflight_package_reaching(
             "7.0.0-44-generic-other",
