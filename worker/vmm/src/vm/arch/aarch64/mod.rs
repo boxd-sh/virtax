@@ -116,13 +116,17 @@ mod machine {
         Ok(irqchip)
     }
 
-    /// Has the machine told, through the comeback page, each change of the
-    /// processors it is given.
+    /// Writes the processors the machine is given into the comeback page at
+    /// once, and tells it of each change: a machine carried on in the middle
+    /// of a resize is told the set this vmm holds, and ends at it.
     pub fn watch(
         presence: &crate::vm::processors::Presence,
         memory: &GuestMemoryMmap,
         vm: &Arc<VmFd>,
     ) {
+        if let Err(error) = psci::write(memory, &presence.given_all()) {
+            tracing::warn!(%error, "cannot tell the machine which processors it has");
+        }
         let (memory, vm) = (memory.clone(), vm.clone());
         presence.watch(Box::new(move |given| psci::tell(&memory, &vm, given)));
     }

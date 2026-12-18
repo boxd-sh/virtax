@@ -57,12 +57,16 @@ impl Presence {
 
     fn changed(&self) {
         if let Some(watch) = self.watch.get() {
-            let given: Vec<bool> = lock(&self.flags)
-                .iter()
-                .map(|flags| flags & PRESENT != 0 && flags & REMOVING == 0)
-                .collect();
-            watch(&given);
+            watch(&self.given_all());
         }
+    }
+
+    /// Each processor, whether the machine is given it.
+    pub fn given_all(&self) -> Vec<bool> {
+        lock(&self.flags)
+            .iter()
+            .map(|flags| flags & PRESENT != 0 && flags & REMOVING == 0)
+            .collect()
     }
 
     /// Whether processor `id` is the machine's and not being taken away.
