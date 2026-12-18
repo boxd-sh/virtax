@@ -124,6 +124,13 @@ async fn stand_in(control: &str, name: &str, at: &str, arch: &str, to: &str) -> 
     let mut disks = DiskClient::with_interceptor(api.clone(), proof.clone());
     let mut machines = MachineClient::with_interceptor(api, proof);
     let maker = std::env::var("MAKER").is_ok_and(|maker| maker == name);
+    // The x86-64 stand-in has four times the room, so that a placement by
+    // room alone would choose it: only the architecture keeps an arm64
+    // machine off it.
+    let room: (u32, u64) = match has.architecture == Architecture::Arm64 as i32 {
+        true => (8, 16 << 30),
+        false => (32, 64 << 30),
+    };
     loop {
         let rules = cluster
             .version(api::VersionRequest {})
@@ -137,8 +144,8 @@ async fn stand_in(control: &str, name: &str, at: &str, arch: &str, to: &str) -> 
                 from: String::from(name),
                 usage: Some(cluster::Usage {
                     has: Some(has),
-                    cpus: 8,
-                    memory_total: 16 << 30,
+                    cpus: room.0,
+                    memory_total: room.1,
                     memory_in_use: Some(1 << 30),
                     ..Default::default()
                 }),
@@ -184,6 +191,9 @@ async fn stand_in(control: &str, name: &str, at: &str, arch: &str, to: &str) -> 
                         model::Phase::Running
                     }
                     (model::Phase::Stopped, model::Phase::Running) => model::Phase::Stopped,
+                    (model::Phase::Hibernated, model::Phase::Running | model::Phase::Paused) => {
+                        model::Phase::Hibernated
+                    }
                     _ => continue,
                 };
                 report(
@@ -467,6 +477,58 @@ async fn at_seven(driving: &mut Driving, x86: &str, arm: &str) -> Result<(), Fai
 }
 
 /// From the eighth rules: everything the proof names.
+/// An arm64 machine hibernated on the arm64 worker wakes there again, with
+/// another arm64 machine running there and the x86-64 worker beside it. A
+/// wake is placed by what the machine needs, never by one guest of the
+/// cluster's; on real hosts the x86-64 worker has other guest files, and the
+/// arm64 worker carries the machine on over the assets its state was taken
+/// on. The stand-ins give the x86-64 worker more room, so that a wake placed
+/// by room alone would land there.
+async fn hibernated_and_woken(driving: &mut Driving, id: &str, arm: &str) -> Result<(), Failed> {
+    let disk = driving.image_disk(Some(Architecture::Arm64)).await?;
+    let beside = driving.running(&disk.id, None).await?;
+    let beside = driving.runs(&beside.id).await?;
+    if beside.on.as_deref() != Some(arm) {
+        return Err(format!("a second machine of arm64 runs on {:?}", beside.on).into());
+    }
+    driving
+        .machines
+        .hibernate(machine::HibernateRequest {
+            machine: String::from(id),
+        })
+        .await?;
+    let machines = &driving.machines;
+    until(&format!("machine {id} hibernated"), || {
+        let mut machines = machines.clone();
+        async move {
+            let one = machines
+                .get(machine::GetRequest {
+                    machine: String::from(id),
+                })
+                .await
+                .ok()?
+                .into_inner();
+            (one.phase() == model::Phase::Hibernated).then_some(())
+        }
+    })
+    .await?;
+    ok(&format!("machine {id} of arm64 is hibernated on {arm}"));
+    driving
+        .machines
+        .wake(machine::WakeRequest {
+            machine: String::from(id),
+        })
+        .await?;
+    let woken = driving.runs(id).await?;
+    if woken.on.as_deref() != Some(arm) {
+        return Err(format!("machine {id} of arm64 woke on {:?}", woken.on).into());
+    }
+    ok(&format!(
+        "machine {id} of arm64 wakes on {arm} again, the x86-64 worker beside it"
+    ));
+    Ok(())
+}
+
 async fn at_eight(driving: &mut Driving, x86: &str, arm: &str) -> Result<(), Failed> {
     let arm_member = until(&format!("{arm} no longer held up"), || {
         let cluster = driving.cluster.clone();
@@ -623,6 +685,8 @@ async fn at_eight(driving: &mut Driving, x86: &str, arm: &str) -> Result<(), Fai
         "a move across architectures: {}",
         no_room(&moved)?.why.unwrap_or_default()
     ));
+
+    hibernated_and_woken(driving, &arm_runs.id, arm).await?;
 
     driving
         .cluster
