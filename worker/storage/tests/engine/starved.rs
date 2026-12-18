@@ -51,7 +51,12 @@ fn writes_to_a_pool_with_no_free_segment_wait_say_so_and_go_on_once_one_is_freed
         thread::sleep(Duration::from_millis(50));
     }
     let waiting = stats(&engine, "v-0");
-    assert!(waiting.short, "the pool is known short: {waiting:?}");
+    // Known short either way the engine learns it: its share of the pool
+    // found short, or a segment asked for and refused, whichever comes first.
+    assert!(
+        waiting.short || waiting.pool_short,
+        "the pool is known short: {waiting:?}"
+    );
     assert!(
         waiting.end - waiting.pushed.min(waiting.end) <= 4 * MIB,
         "the writes wait before they reach past what the layer holds, not at the bound: {waiting:?}"
