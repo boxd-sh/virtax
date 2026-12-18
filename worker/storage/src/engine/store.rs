@@ -43,8 +43,82 @@ enum PieceState {
 }
 
 struct FetchState {
-    data: Vec<u8>,
+    /// The chunk's parts as the pool reads them, each in a buffer of its own
+    /// in order of where it begins, none until it has come.
+    parts: Vec<(u64, Option<Vec<u8>>)>,
     pieces: Vec<PieceState>,
+}
+
+/// A whole chunk's parts, each in the buffer the pool read it into, in order
+/// of where it begins; given back to be used again once no one holds it.
+struct Whole(Vec<(u64, Vec<u8>)>);
+
+impl Whole {
+    fn copy(&self, within: u64, into: &mut [u8]) {
+        copy_parts(
+            self.0.iter().map(|(from, data)| (*from, &data[..])),
+            within,
+            into,
+        );
+    }
+}
+
+impl Drop for Whole {
+    fn drop(&mut self) {
+        for (_, data) in self.0.drain(..) {
+            BUFFERS.give(data);
+        }
+    }
+}
+
+/// Copies bytes `within ..` of a chunk from those of its parts that cover them.
+fn copy_parts<'a>(parts: impl Iterator<Item = (u64, &'a [u8])>, within: u64, into: &mut [u8]) {
+    let end = within + into.len() as u64;
+    for (from, data) in parts {
+        let to = from + data.len() as u64;
+        let (start, stop) = (from.max(within), to.min(end));
+        if start < stop {
+            into[(start - within) as usize..(stop - within) as usize]
+                .copy_from_slice(&data[(start - from) as usize..(stop - from) as usize]);
+        }
+    }
+}
+
+/// The most buffers of a piece kept for fetches to come: what one reader in
+/// order uses again, not what a burst held.
+const BUFFERS_KEPT: usize = 64;
+
+/// Buffers of a piece, used again rather than allocated and zeroed for each
+/// chunk fetched.
+struct Buffers {
+    free: Mutex<Vec<Vec<u8>>>,
+}
+
+static BUFFERS: Buffers = Buffers {
+    free: Mutex::new(Vec::new()),
+};
+
+impl Buffers {
+    fn take(&self, len: usize) -> Vec<u8> {
+        let mut buffer = self
+            .free
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(PIECE as usize));
+        buffer.resize(len, 0);
+        buffer
+    }
+
+    fn give(&self, buffer: Vec<u8>) {
+        if buffer.capacity() < PIECE as usize {
+            return;
+        }
+        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        if free.len() < BUFFERS_KEPT {
+            free.push(buffer);
+        }
+    }
 }
 
 pub struct Fetch {
@@ -55,7 +129,7 @@ pub struct Fetch {
     arrived: Condvar,
     /// The chunk's bytes once every piece has come: read by its readers and
     /// written by the keeper with no lock between them.
-    whole: std::sync::OnceLock<Arc<Vec<u8>>>,
+    whole: std::sync::OnceLock<Whole>,
 }
 
 pub struct Stored {
@@ -895,9 +969,8 @@ impl LayerStore {
             true => Came::Fetched(asked.elapsed()),
             false => Came::Joined,
         };
-        let from = within as usize;
         if let Some(whole) = fetch.whole.get() {
-            into.copy_from_slice(&whole[from..from + into.len()]);
+            whole.copy(within, into);
             return Ok(came);
         }
         let first = (within / GRAIN) as usize;
@@ -914,8 +987,15 @@ impl LayerStore {
             }
             if ready {
                 match fetch.whole.get() {
-                    Some(whole) => into.copy_from_slice(&whole[from..from + into.len()]),
-                    None => into.copy_from_slice(&state.data[from..from + into.len()]),
+                    Some(whole) => whole.copy(within, into),
+                    None => copy_parts(
+                        state
+                            .parts
+                            .iter()
+                            .filter_map(|(from, data)| Some((*from, data.as_deref()?))),
+                        within,
+                        into,
+                    ),
                 }
                 return Ok(came);
             }
@@ -942,12 +1022,16 @@ impl LayerStore {
         let ordinal = self.ordinal(address);
         let place = self.place(ordinal).ok_or(StoreError::NoSegment(address))?;
         let grains = self.chunk.div_ceil(GRAIN) as usize;
+        let commands = commands(self.chunk, within, len);
+        let mut parts: Vec<(u64, Option<Vec<u8>>)> =
+            commands.iter().map(|(from, _)| (*from, None)).collect();
+        parts.sort_by_key(|(from, _)| *from);
         let fetch = Arc::new(Fetch {
             chunk,
             started: Instant::now(),
             recorded: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(FetchState {
-                data: vec![0; self.chunk as usize],
+                parts,
                 pieces: vec![PieceState::Waiting; grains],
             }),
             arrived: Condvar::new(),
@@ -963,12 +1047,12 @@ impl LayerStore {
         fetching.insert(chunk, Arc::clone(&fetch));
         drop(fetching);
         let start = place.at + address % self.segment;
-        for (from, to) in commands(self.chunk, within, len) {
+        for (from, to) in commands {
             let store = Arc::clone(self);
             let fetch_then = Arc::clone(&fetch);
-            place.pool.read_then(
+            place.pool.read_into_then(
                 start + from,
-                (to - from) as usize,
+                BUFFERS.take((to - from) as usize),
                 Box::new(move |read| store.arrived(&fetch_then, from, read)),
             );
         }
@@ -987,10 +1071,12 @@ impl LayerStore {
         let first = (from / GRAIN) as usize;
         let mut fetched = None;
         let whole = match read {
-            Ok(data) => {
-                let at = from as usize;
-                let len = data.len().min(state.data.len() - at);
-                state.data[at..at + len].copy_from_slice(&data[..len]);
+            Ok(mut data) => {
+                data.truncate((self.chunk - from) as usize);
+                let len = data.len();
+                if let Some((_, part)) = state.parts.iter_mut().find(|(at, _)| *at == from) {
+                    *part = Some(data);
+                }
                 let last = (from + len as u64).div_ceil(GRAIN) as usize;
                 for grain in &mut state.pieces[first..last] {
                     *grain = PieceState::Here;
@@ -1005,7 +1091,11 @@ impl LayerStore {
                         .swap(true, std::sync::atomic::Ordering::AcqRel)
                 {
                     fetched = Some(crate::metered::Moved::Bytes(self.chunk));
-                    let _ = fetch.whole.set(Arc::new(std::mem::take(&mut state.data)));
+                    let parts = std::mem::take(&mut state.parts)
+                        .into_iter()
+                        .filter_map(|(from, data)| Some((from, data?)))
+                        .collect();
+                    let _ = fetch.whole.set(Whole(parts));
                 }
                 done
             }
@@ -1107,7 +1197,9 @@ impl LayerStore {
     fn write_chunk(&self, fetch: &Fetch) -> Result<u32, StoreError> {
         let address = fetch.chunk * self.chunk;
         let whole = fetch.whole.get().ok_or(StoreError::Stopped)?;
-        self.write_local(address, whole)?;
+        for (from, data) in &whole.0 {
+            self.write_local(address + from, data)?;
+        }
         Ok(self.ordinal(address))
     }
 
@@ -1858,6 +1950,28 @@ mod tests {
         );
         drop(held);
         assert_eq!(reading.join().expect("the read"), bytes[8192..8192 + 4096]);
+    }
+
+    /// A read of a fetched chunk takes its bytes from each part that covers
+    /// them, across the parts' edges.
+    #[test]
+    fn a_read_across_parts_takes_each_parts_bytes() {
+        let parts: Vec<(u64, Vec<u8>)> =
+            vec![(0, vec![1; 10]), (10, vec![2; 5]), (15, vec![3; 20])];
+        let mut into = [0; 12];
+        copy_parts(
+            parts.iter().map(|(from, data)| (*from, &data[..])),
+            8,
+            &mut into,
+        );
+        assert_eq!(into, [1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3]);
+        let mut inside = [0; 3];
+        copy_parts(
+            parts.iter().map(|(from, data)| (*from, &data[..])),
+            16,
+            &mut inside,
+        );
+        assert_eq!(inside, [3; 3]);
     }
 
     #[test]

@@ -26,6 +26,7 @@ fn byte_at(address: u64) -> u8 {
 struct Asked {
     due: Instant,
     at: u64,
+    into: Option<Vec<u8>>,
     len: usize,
     done: ReadDone,
 }
@@ -63,13 +64,23 @@ impl Rated {
                         std::thread::sleep(asked.due - now);
                     }
                     let from = (asked.at % 251) as usize;
-                    let mut data = Vec::with_capacity(asked.len);
-                    let mut left = asked.len;
-                    while left > 0 {
-                        let step = left.min(PIECE as usize);
-                        data.extend_from_slice(&pattern[from..from + step]);
-                        left -= step;
-                    }
+                    let data = match asked.into {
+                        Some(mut into) => {
+                            let len = into.len().min(PIECE as usize);
+                            into[..len].copy_from_slice(&pattern[from..from + len]);
+                            into
+                        }
+                        None => {
+                            let mut data = Vec::with_capacity(asked.len);
+                            let mut left = asked.len;
+                            while left > 0 {
+                                let step = left.min(PIECE as usize);
+                                data.extend_from_slice(&pattern[from..from + step]);
+                                left -= step;
+                            }
+                            data
+                        }
+                    };
                     (asked.done)(Ok(data));
                 }
             });
@@ -114,6 +125,21 @@ impl PoolIo for Rated {
     }
 
     fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        self.asked(at, None, len, done);
+    }
+
+    fn read_into_then(&self, at: u64, into: Vec<u8>, done: ReadDone) {
+        let len = into.len();
+        self.asked(at, Some(into), len, done);
+    }
+
+    fn write_then(&self, _: u64, _: Arc<[u8]>, done: WriteDone) {
+        done(Err(PoolFailure("the rated pool is read only".to_owned())));
+    }
+}
+
+impl Rated {
+    fn asked(&self, at: u64, into: Option<Vec<u8>>, len: usize, done: ReadDone) {
         let due = {
             let mut free_at = self.free_at.lock().unwrap_or_else(PoisonError::into_inner);
             let due =
@@ -125,12 +151,14 @@ impl PoolIo for Rated {
         waiting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push_back(Asked { due, at, len, done });
+            .push_back(Asked {
+                due,
+                at,
+                into,
+                len,
+                done,
+            });
         more.notify_one();
-    }
-
-    fn write_then(&self, _: u64, _: Arc<[u8]>, done: WriteDone) {
-        done(Err(PoolFailure("the rated pool is read only".to_owned())));
     }
 }
 
