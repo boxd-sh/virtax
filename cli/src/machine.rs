@@ -312,6 +312,10 @@ pub fn machine_item(machine: &Placed) -> View {
             ("ID", machine.id.to_string().into()),
             ("Name", present(machine.name.clone())),
             ("Kind", shape.kind.as_str().into()),
+            (
+                "Architecture",
+                machine.needs.architecture.to_string().into(),
+            ),
             ("Phase", phase(machine).into()),
             ("Waiting for", machine.waiting.clone().into()),
             (
@@ -396,6 +400,7 @@ pub fn point_item(point: &virtax::Point) -> View {
                 shown::yes(matches!(point.state, virtax::PointState::Ready)).into(),
             ),
             ("Kind", point.shape.kind.as_str().into()),
+            ("Architecture", point.needs.architecture.to_string().into()),
             ("Processors", point.shape.cpus.to_string().into()),
             ("Memory", shown::bytes(point.shape.memory.get()).into()),
             (
@@ -509,8 +514,15 @@ impl Create {
                 let builder = with_devices!(described!(builder, &self.describe), devices, on);
                 builder.await?
             }
-            Start::Efi { disk, size } => {
-                let builder = machines.create_efi(disk, size);
+            Start::Efi {
+                disk,
+                size,
+                architecture,
+            } => {
+                let mut builder = machines.create_efi(disk, size);
+                if let Some(architecture) = architecture {
+                    builder = builder.architecture(architecture);
+                }
                 with_devices!(described!(builder, &self.describe), devices, on).await?
             }
             Start::Point { point, disk } => {

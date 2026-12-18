@@ -230,6 +230,8 @@ function words(type: protobuf.Type, value: Record<string, unknown>): Record<stri
         return prefix;
       }, names[0] ?? "");
       out[name] = raw.slice(shared.length).toLowerCase().replaceAll("_", "-");
+    } else if (kind instanceof protobuf.Type && Array.isArray(raw)) {
+      out[name] = raw.map((one) => words(kind, one as Record<string, unknown>));
     } else if (kind instanceof protobuf.Type && raw && typeof raw === "object" && !(raw instanceof Uint8Array)) {
       out[name] = words(kind, raw as Record<string, unknown>);
     } else {

@@ -764,3 +764,14 @@ mod tests {
 
 #[cfg(test)]
 mod brief_tests;
+
+/// An architecture as the spec writes it: x86-64 or arm64; nothing for one
+/// this build does not know.
+pub fn architecture(value: i32) -> Option<&'static str> {
+    Some(
+        match virtax_machine::proto::Architecture::try_from(value).ok()? {
+            virtax_machine::proto::Architecture::X8664 => "x86-64",
+            virtax_machine::proto::Architecture::Arm64 => "arm64",
+        },
+    )
+}

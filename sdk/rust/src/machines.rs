@@ -80,6 +80,7 @@ impl Machines {
             common: Common::new(self.client.clone()),
             boot: boot.into(),
             size,
+            architecture: None,
         }
     }
 
@@ -962,6 +963,7 @@ pub struct CreateEfi {
     common: Common,
     boot: DiskId,
     size: Size,
+    architecture: Option<crate::Architecture>,
 }
 
 impl CreateEfi {
@@ -973,11 +975,27 @@ impl CreateEfi {
         self
     }
 
+    /// The architecture of the system on its boot disk, which a disk that brings its own system does not say; unless
+    /// said, what the cluster chooses.
+    ///
+    /// # Errors
+    ///
+    /// When awaited, [`Conflict::OtherArchitecture`](crate::Conflict::OtherArchitecture) for a boot disk of another
+    /// architecture, [`Unavailable::NoFirmwareThere`](crate::Unavailable::NoFirmwareThere) for arm64 while virtax
+    /// carries no firmware for it, and [`Unavailable::RulesNotAgreed`](crate::Unavailable::RulesNotAgreed) for any but
+    /// x86-64 while the cluster's rules do not know architectures.
+    pub fn architecture(mut self, architecture: crate::Architecture) -> Self {
+        self.architecture = Some(architecture);
+        self
+    }
+
     fn into_request(self) -> Result<(Client, api::CreateRequest), Error> {
         let size = self.size.wire("start.efi.size")?;
         Ok(self.common.request(virtax_machine::proto::start::From::Efi(
             virtax_machine::proto::FromEfi {
-                architecture: None,
+                architecture: self
+                    .architecture
+                    .map(|architecture| architecture.wire() as i32),
                 disk: self.boot.into(),
                 size: Some(size),
             },
