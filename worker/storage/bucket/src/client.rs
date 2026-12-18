@@ -17,15 +17,8 @@ use crate::transport::{self, Pool, Wire};
 use crate::xml::{self, Code};
 use crate::{Condition, Deadlines, ETag, Error, Head, Key, Listed, Page, Phase, Range};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Scheme {
-    Http,
-    Https,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Endpoint {
-    pub scheme: Scheme,
     pub host: String,
     pub port: u16,
 }
@@ -465,9 +458,9 @@ impl Inner {
     }
 
     fn host_header(&self) -> String {
-        let default = match self.config.endpoint.scheme {
-            Scheme::Http => 80,
-            Scheme::Https => 443,
+        let default = match self.config.wire {
+            Wire::Plain => 80,
+            Wire::Tls(_) => 443,
         };
         match self.config.endpoint.port == default {
             true => self.host.clone(),

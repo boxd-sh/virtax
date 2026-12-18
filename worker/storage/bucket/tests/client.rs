@@ -4,7 +4,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use virtax_bucket::{
     Addressing, Client, Condition, Config, Credentials, Deadlines, Endpoint, Error, Key, Range,
-    Scheme, Secret, Service, Wire,
+    Secret, Service, Wire,
 };
 use virtax_bucket_store::{ACCESS_KEY, BUCKET, SECRET_KEY, Store};
 
@@ -13,7 +13,6 @@ async fn client_of(store: &Store, service: Service) -> Client {
     std::mem::forget(_task);
     Client::connect(Config {
         endpoint: Endpoint {
-            scheme: Scheme::Http,
             host: at.ip().to_string(),
             port: at.port(),
         },

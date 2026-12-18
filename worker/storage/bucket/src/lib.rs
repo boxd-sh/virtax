@@ -12,7 +12,7 @@ pub mod xml;
 use std::fmt;
 use std::time::Duration;
 
-pub use client::{Addressing, Client, Config, Endpoint, Scheme};
+pub use client::{Addressing, Client, Config, Endpoint};
 pub use sign::{Credentials, Secret, Service, Token};
 pub use transport::Wire;
 
