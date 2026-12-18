@@ -13,6 +13,7 @@ const Page = extern struct {
     reserved: u32,
     resumes: u64,
     resumed: u64,
+    processors: [4]u64,
 };
 
 const knows_resumes: u32 = 1;
@@ -73,4 +74,16 @@ export fn virtax_guest_why(why: u32) callconv(.c) [*:0]const u8 {
 
 export fn virtax_guest_forget(taken: *volatile Taken) callconv(.c) void {
     for (&taken.random) |*byte| byte.* = 0;
+}
+
+// The processors the machine is to run, one bit each (the device tree's cpu n
+// is bit n), as the vmm keeps them at this offset of the page (its
+// comeback.rs): read on arm64 alone, where no ACPI tells the guest of them.
+fn virtax_guest_processors(page: *const volatile Page, set: *[4]u64) callconv(.c) void {
+    for (set, 0..) |*word, at| word.* = page.processors[at];
+}
+
+comptime {
+    if (@offsetOf(Page, "processors") != 120) @compileError("the vmm keeps the processors at offset 120 of the page");
+    if (@import("builtin").cpu.arch == .aarch64) @export(&virtax_guest_processors, .{ .name = "virtax_guest_processors" });
 }

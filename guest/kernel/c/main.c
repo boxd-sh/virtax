@@ -22,6 +22,7 @@
 #include <linux/interrupt.h>
 #include <linux/mod_devicetable.h>
 #include <linux/platform_device.h>
+#include <linux/string.h>
 #endif
 #define VIRTAX_SIGNAL 40
 #define VIRTAX_RANDOM 64
@@ -204,16 +205,44 @@ module_exit(virtax_guest_exit);
 /*
  * On arm64 the vmm names the page and its notice in the device tree, a node
  * "virtax,comeback": the page is its first region and the notice an edge
- * interrupt, where x86 has a page at a fixed address and an NMI.
+ * interrupt, where x86 has a page at a fixed address and an NMI. The page
+ * also holds the processors the machine is to run, which init reads as
+ * /sys/kernel/virtax/processors and follows.
  */
+#define VIRTAX_PROCESSORS 256
+
+void virtax_guest_processors(const struct virtax_page *page, u64 set[VIRTAX_PROCESSORS / 64]);
+
+static u64 given[VIRTAX_PROCESSORS / 64];
+
+static ssize_t processors_show(struct kobject *object, struct kobj_attribute *attribute,
+			       char *buffer)
+{
+	u64 set[VIRTAX_PROCESSORS / 64];
+
+	virtax_guest_processors(page, set);
+	return sysfs_emit(buffer, "%*pbl\n", VIRTAX_PROCESSORS, (unsigned long *)set);
+}
+
+static struct kobj_attribute processors = __ATTR_RO_MODE(processors, 0444);
+
 static irqreturn_t notice(int irq, void *unused)
 {
 	bool carried = changed(&seen, virtax_guest_sequence(page));
 	bool resumed = changed(&seen_resumes, virtax_guest_resumes(page));
+	u64 now[VIRTAX_PROCESSORS / 64];
+	bool regiven;
 
-	if (!carried && !resumed)
+	virtax_guest_processors(page, now);
+	regiven = memcmp(now, given, sizeof(now)) != 0;
+	if (regiven) {
+		memcpy(given, now, sizeof(now));
+		sysfs_notify(directory, NULL, "processors");
+	}
+	if (!carried && !resumed && !regiven)
 		return IRQ_NONE;
-	schedule_work(&restoring);
+	if (carried || resumed)
+		schedule_work(&restoring);
 	return IRQ_HANDLED;
 }
 
@@ -245,6 +274,10 @@ static int virtax_guest_probe(struct platform_device *device)
 		goto unmap;
 	}
 	error = sysfs_create_file(directory, &restored.attr);
+	if (error)
+		goto remove;
+	virtax_guest_processors(page, given);
+	error = sysfs_create_file(directory, &processors.attr);
 	if (error)
 		goto remove;
 	error = request_irq(irq, notice, 0, "virtax", NULL);
