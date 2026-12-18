@@ -856,8 +856,11 @@ async fn run_loaded(
     match flags.record.clone() {
         Some(record) => {
             let nodes = virtax_cluster::Cluster::new(node, common)?;
+            // A record made anew places layers on the stretches given, as a
+            // worker of the cluster does; one there already keeps its own.
+            let stretches = flags.stretch.clone();
             let local = Arc::new(Local::open(name, record, || {
-                State::new(virtax_storage::engine::SEGMENT, Vec::new())
+                State::new(virtax_storage::engine::SEGMENT, stretches)
             })?);
             let control = control::serve(local.clone(), flags.control.clone(), stop.clone());
             let serving = serve(local, None, &nodes, &own, flags, vmm_telemetry, stop);
