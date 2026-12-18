@@ -104,7 +104,7 @@ mod machine {
         for (id, vcpu) in vcpus.iter().enumerate() {
             cpu::init(vm, vcpu, id == 0)?;
         }
-        gic::ready(irqchip)
+        gic::ready(irqchip, u8::try_from(vcpus.len())?)
     }
 
     pub use super::clock::Clock;
