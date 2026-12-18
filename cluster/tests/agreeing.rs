@@ -863,6 +863,7 @@ fn captured_and_taken() -> Vec<Change> {
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
                     disk: String::from("dsk-1"),
                     size: Some(model::Size {
                         cpus: 2,
@@ -939,6 +940,7 @@ fn a_machine() -> Vec<Change> {
             id: "mch_1".to_owned(),
             start: Some(model::Start {
                 from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
                     disk: "dsk_1".to_owned(),
                     size: Some(model::Size {
                         cpus: 1,
@@ -993,6 +995,7 @@ fn a_machine_with_its_regions() -> Vec<Change> {
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
                     disk: String::from("dsk-r"),
                     size: Some(model::Size {
                         cpus: 1,

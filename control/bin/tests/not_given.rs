@@ -367,6 +367,7 @@ async fn machine_requests_name_what_they_leave_out() {
     let efi = |disk: &str, size: Option<model::Size>| {
         create(Some(model::Start {
             from: Some(model::start::From::Efi(model::FromEfi {
+                architecture: None,
                 disk: s(disk),
                 size,
             })),

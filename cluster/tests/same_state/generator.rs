@@ -329,6 +329,7 @@ impl Log {
         });
         let from = match self.dice.chance() {
             true => model::start::From::Efi(model::FromEfi {
+                architecture: None,
                 disk: disk.clone(),
                 size,
             }),
@@ -2059,6 +2060,7 @@ impl Log {
                 made: self.time(),
                 start: Some(model::Start {
                     from: Some(model::start::From::Efi(model::FromEfi {
+                        architecture: None,
                         disk: format!("d{i}"),
                         size: Some(model::Size {
                             cpus: 1,
@@ -2213,6 +2215,7 @@ impl Log {
                 made: self.time(),
                 start: Some(model::Start {
                     from: Some(model::start::From::Efi(model::FromEfi {
+                        architecture: None,
                         disk: format!("d{i}"),
                         size: Some(model::Size {
                             cpus: 1,
@@ -2350,6 +2353,7 @@ impl Log {
                 let described = self.described();
                 self.from_image.push((format!("d{i}"), image));
                 self.push(C::DiskFromImage(proto::DiskFromImage {
+                    architecture: None,
                     id: format!("d{i}"),
                     made: self.time(),
                     image: format!("registry.example/image{image}:1"),
@@ -2707,6 +2711,7 @@ fn stuck_images(beside: &mut Beside, names: &[&str]) {
             ..Default::default()
         });
         beside.making.push(proto::Making {
+            architecture: None,
             disk,
             from: Some(proto::making::From::Image(format!(
                 "registry.example/image{name}:1"
@@ -2801,6 +2806,10 @@ fn seeded_beside(state: &mut proto::State) -> Beside {
     reason = "read by same_state alone of the generator's users"
 )]
 pub const NOT_MADE: &[(&str, &str)] = &[
+    (
+        "HasSaid",
+        "of the eighth rules, and the fixtures are logs at rules 5: below them it is refused as an empty change, as by every build before; eighth_rules.rs and apply's architecture tests apply it at 8",
+    ),
     (
         "EndpointSaid",
         "of the seventh rules, and the fixtures are logs at rules 5: below them it is refused as an empty change; seventh_rules.rs mixes it into logs at 6 and apply's fabric_tests apply it at 7",
@@ -3492,6 +3501,7 @@ impl Log {
         self.disks += 1;
         let disk = format!("d{from_image}");
         self.push(C::DiskFromImage(proto::DiskFromImage {
+            architecture: None,
             id: disk.clone(),
             made: self.time(),
             image: format!("registry.example/covered{round}:1"),
@@ -3562,6 +3572,7 @@ impl Log {
             base: format!("{disk}-base{round}"),
         }));
         self.push(C::DiskFromImage(proto::DiskFromImage {
+            architecture: None,
             id: disk.clone(),
             made: self.time(),
             image: String::from("registry.example/image0:1"),
@@ -4251,6 +4262,7 @@ impl Log {
             let at = self.disks;
             self.disks += 1;
             self.push(C::DiskFromImage(proto::DiskFromImage {
+                architecture: None,
                 id: format!("d{at}"),
                 made: self.time(),
                 image: format!("registry0.example/private{round}:1"),
@@ -4266,6 +4278,7 @@ impl Log {
         let at = self.disks;
         self.disks += 1;
         self.push(C::DiskFromImage(proto::DiskFromImage {
+            architecture: None,
             id: format!("d{at}"),
             made: self.time(),
             image: format!("registry0.example/private{round}:1"),
@@ -4469,6 +4482,7 @@ impl Log {
     fn covered_images(&mut self, round: u64) {
         let made_from = |log: &mut Log, disk: &str, image: &str| {
             log.push(C::DiskFromImage(proto::DiskFromImage {
+                architecture: None,
                 id: String::from(disk),
                 made: log.time(),
                 image: String::from(image),

@@ -162,6 +162,7 @@ fn two_points_failed() -> Vec<proto::change::Change> {
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
                     disk: String::from("dsk_1"),
                     size: Some(model::Size {
                         cpus: 2,

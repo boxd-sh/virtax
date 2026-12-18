@@ -676,7 +676,11 @@ fn table() -> Vec<Sent> {
             code: Code::ResourceExhausted,
             sentence: "no worker has room for the machine",
             name: "virtax.machine.NoRoom",
-            detail: model::NoRoom { why: None }.encode_to_vec(),
+            detail: model::NoRoom {
+                why: None,
+                lacks: Vec::new(),
+            }
+            .encode_to_vec(),
             shown: &[],
             class: Class::Exhausted,
             is: |e| matches!(e, Error::Exhausted(Exhausted::NoRoom { why: None })),
@@ -687,6 +691,7 @@ fn table() -> Vec<Sent> {
             name: "virtax.machine.NoRoom",
             detail: model::NoRoom {
                 why: Some("every worker lacks memory".into()),
+                lacks: Vec::new(),
             }
             .encode_to_vec(),
             shown: &["why every worker lacks memory"],

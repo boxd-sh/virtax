@@ -94,6 +94,7 @@ fn made_on(state: &mut State, id: &str, address: Option<&str>, worker: &str) -> 
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
                     disk,
                     size: Some(model::Size {
                         cpus: 1,
@@ -496,6 +497,7 @@ fn a_change_that_writes_a_machine_in_place_answers_the_machine_as_it_wrote_it() 
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
                     disk: String::from("mch_e-disk"),
                     size: Some(size()),
                 })),

@@ -74,6 +74,7 @@ impl Service for Api {
             })
             .transpose()?;
         self.propose(Change::DiskFromImage(DiskFromImage {
+            architecture: None,
             id: new_id(Kind::Disk)?,
             made: Some(now()),
             image: request.image,

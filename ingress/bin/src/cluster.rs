@@ -871,6 +871,7 @@ mod tests {
                 start: Some(virtax_machine::proto::Start {
                     from: Some(virtax_machine::proto::start::From::Efi(
                         virtax_machine::proto::FromEfi {
+                            architecture: None,
                             disk,
                             size: Some(virtax_machine::proto::Size {
                                 cpus: 1,

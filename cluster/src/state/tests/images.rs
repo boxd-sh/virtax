@@ -219,6 +219,7 @@ fn resolved(disk: &str, digest: &str) -> Reported {
 /// from being forgotten.
 fn waits_for(state: &mut State, disk: &str, digest: &str) {
     let Ok(_) = state.put::<Makings>(proto::Making {
+        architecture: None,
         disk: String::from(disk),
         from: Some(proto::making::From::Image(String::from("alpine:3.20"))),
         credentials: None,

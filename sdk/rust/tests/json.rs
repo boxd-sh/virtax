@@ -127,6 +127,7 @@ fn inside_of_everything() -> model::Inside {
 
 fn machines() -> Vec<cluster::Placed> {
     let everything = cluster::Placed {
+        needs: None,
         arriving: None,
         id: "mch_1".into(),
         name: "web".into(),
@@ -208,6 +209,7 @@ async fn a_disk_a_network_and_a_point_are_the_same_json_as_the_apis() {
     let (fake, client) = Fake::start().await;
     let disks = [
         model::Disk {
+            architecture: None,
             id: "dsk_1".into(),
             size: 20 << 30,
             ready: false,
@@ -271,6 +273,7 @@ async fn a_disk_a_network_and_a_point_are_the_same_json_as_the_apis() {
 
     let points = [
         model::Point {
+            needs: None,
             id: "pnt_1".into(),
             of: "mch_1".into(),
             shape: Some(shape_of_everything()),

@@ -350,6 +350,7 @@ fn usage_request(
     cluster::UsageRequest {
         from: node.0.clone(),
         usage: Some(cluster::Usage {
+            has: None,
             endpoint: None,
             networks: Vec::new(),
             load: usage.load,
@@ -3698,6 +3699,7 @@ mod tests {
                 },
                 Vec::new(),
                 vec![cluster::Making {
+                    architecture: None,
                     disk: "dsk_a".into(),
                     from: Some(cluster::making::From::Image("alpine".into())),
                     credentials: None,
@@ -4463,6 +4465,7 @@ mod tests {
 
     fn from_image(disk: &str, digest: &str) -> cluster::Making {
         cluster::Making {
+            architecture: None,
             disk: disk.into(),
             from: Some(cluster::making::From::Image("alpine".into())),
             credentials: None,

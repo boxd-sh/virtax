@@ -323,6 +323,7 @@ fn made(state: &mut State, n: u64, network: &str) -> Outcome {
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
                     disk,
                     size: Some(model::Size {
                         cpus: 1,
