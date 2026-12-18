@@ -49,11 +49,16 @@ pub struct Credentials {
 /// Where the key comes from, asked at each request: the one way a key reaches
 /// the client, so it is held only where the provider keeps it.
 #[derive(Clone)]
-pub struct Provider(std::sync::Arc<dyn Fn() -> Result<Credentials, String> + Send + Sync>);
+pub enum Provider {
+    /// A key given: the configuration's, or one a function finds.
+    Given(std::sync::Arc<dyn Fn() -> Result<Credentials, String> + Send + Sync>),
+    /// The host's own, from its instance role, kept fresh by the client.
+    Host(std::sync::Arc<crate::host::HostCredentials>),
+}
 
 impl Provider {
     pub fn new(provide: impl Fn() -> Result<Credentials, String> + Send + Sync + 'static) -> Self {
-        Self(std::sync::Arc::new(provide))
+        Self::Given(std::sync::Arc::new(provide))
     }
 
     #[must_use]
@@ -61,17 +66,30 @@ impl Provider {
         Self::new(move || Ok(credentials.clone()))
     }
 
+    /// The host's credentials from the metadata service at `metadata`
+    /// ([`crate::METADATA`] on an EC2 instance).
+    #[must_use]
+    pub fn host(metadata: std::net::SocketAddr) -> Self {
+        Self::Host(crate::host::HostCredentials::new(metadata))
+    }
+
     /// # Errors
     ///
     /// When the provider has no key to give.
     pub fn get(&self) -> Result<Credentials, String> {
-        (self.0)()
+        match self {
+            Self::Given(provide) => provide(),
+            Self::Host(host) => host.get(),
+        }
     }
 }
 
 impl std::fmt::Debug for Provider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Provider")
+        match self {
+            Self::Given(_) => f.write_str("Provider::Given"),
+            Self::Host(_) => f.write_str("Provider::Host"),
+        }
     }
 }
 

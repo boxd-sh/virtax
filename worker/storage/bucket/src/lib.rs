@@ -6,6 +6,7 @@
 
 mod client;
 mod fetch;
+mod host;
 mod objects;
 pub mod sign;
 mod transport;
@@ -16,6 +17,7 @@ use std::time::Duration;
 
 pub use client::{Addressing, Client, Config, Endpoint};
 pub use fetch::{Counts, Failed, Fetcher, Hedge, InFlight, Settings, Want};
+pub use host::{HostCredentials, METADATA, NoHostKey};
 pub use objects::{
     DeleteDone, Failure, Held, Objects, Probed, Read, ReadDone, Remote, WriteDone, probe,
 };
@@ -178,6 +180,8 @@ pub enum Error {
     SlowDown { retry_after: Option<Duration> },
     #[error("the write offset is not the object's size")]
     WrongOffset,
+    #[error("the object has as many parts as it may (10,000 in a directory bucket)")]
+    TooManyParts,
     #[error("the store does not do this: {0}")]
     Unsupported(&'static str),
     #[error("the store answered {status}: {code:?} {message:?}")]
@@ -206,6 +210,8 @@ pub enum Error {
     NoSession(String),
     #[error("no key: {0}")]
     NoKey(String),
+    #[error("no key from the host: {0}")]
+    NoHostKey(#[from] host::NoHostKey),
     #[error("the object ends at {size}, before the range does")]
     Beyond { size: u64 },
 }
@@ -227,12 +233,14 @@ impl Error {
             Self::NotFound
             | Self::PreconditionFailed
             | Self::WrongOffset
+            | Self::TooManyParts
             | Self::Beyond { .. }
             | Self::Unsupported(_)
             | Self::LongBody { .. }
             | Self::Request(_)
             | Self::Reply(_)
-            | Self::Sign(_) => false,
+            | Self::Sign(_)
+            | Self::NoHostKey(_) => false,
         }
     }
 }

@@ -55,6 +55,7 @@ pub(crate) struct Pool {
 
 #[derive(Default)]
 struct Addresses {
+    fixed: Option<SocketAddr>,
     known: Vec<SocketAddr>,
     next: usize,
     resolved: Option<Instant>,
@@ -65,14 +66,23 @@ const MOST_IDLE: usize = 1024;
 const RESOLVE_AGAIN: Duration = Duration::from_secs(60);
 
 impl Pool {
-    pub(crate) fn new(host: String, port: u16, wire: Wire, deadlines: Deadlines) -> Self {
+    pub(crate) fn new(
+        host: String,
+        address: Option<SocketAddr>,
+        port: u16,
+        wire: Wire,
+        deadlines: Deadlines,
+    ) -> Self {
         Self {
             host,
             port,
             wire,
             deadlines,
             idle: Mutex::new(Vec::new()),
-            addresses: Mutex::new(Addresses::default()),
+            addresses: Mutex::new(Addresses {
+                fixed: address,
+                ..Addresses::default()
+            }),
         }
     }
 
@@ -125,6 +135,9 @@ impl Pool {
                 .addresses
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(fixed) = addresses.fixed {
+                return Ok(fixed);
+            }
             let fresh = addresses
                 .resolved
                 .is_some_and(|at| at.elapsed() < RESOLVE_AGAIN);

@@ -22,6 +22,35 @@ use crate::{Condition, Deadlines, ETag, Error, Head, Key, Listed, Page, Phase, P
 pub struct Endpoint {
     pub host: String,
     pub port: u16,
+    /// Where to connect in place of what the name gives: the name is still
+    /// what requests are signed for and TLS is checked against.
+    pub address: Option<std::net::SocketAddr>,
+}
+
+impl Endpoint {
+    /// A directory bucket's zonal endpoint, from its name
+    /// (`base--zone--x-s3`): `s3express-<zone>.<region>.amazonaws.com`.
+    ///
+    /// # Errors
+    ///
+    /// When the name is not a directory bucket's.
+    pub fn zonal(bucket: &str, region: &str) -> Result<Self, Error> {
+        let zone = bucket
+            .strip_suffix("--x-s3")
+            .and_then(|rest| rest.rsplit_once("--"))
+            .map(|(_, zone)| zone)
+            .filter(|zone| !zone.is_empty())
+            .ok_or_else(|| {
+                Error::Request(format!(
+                    "{bucket:?} is not a directory bucket's name (base--zone--x-s3)"
+                ))
+            })?;
+        Ok(Self {
+            host: format!("s3express-{zone}.{region}.amazonaws.com"),
+            port: 443,
+            address: None,
+        })
+    }
 }
 
 /// Where the bucket's name goes: in the path (`host/bucket/key`), or in the host
@@ -56,6 +85,8 @@ struct Inner {
     pool: Pool,
     keys: Keys,
     batch_refused: AtomicBool,
+    /// Asks for a new session at once, as when the store says the last ended.
+    renew: Arc<tokio::sync::Notify>,
 }
 
 enum Keys {
@@ -87,12 +118,22 @@ impl Client {
     ///
     /// When the first session cannot be made.
     pub async fn connect(config: Config) -> Result<Self, Error> {
+        if let Provider::Host(host) = &config.credentials {
+            let expires = host.refresh().await?;
+            tokio::spawn(crate::host::refreshing(Arc::downgrade(host), expires));
+        }
+        if config.service == Service::S3Express && config.addressing == Addressing::Path {
+            return Err(Error::Request(
+                "a directory bucket is reached with its name in the host, not the path".to_owned(),
+            ));
+        }
         let host = match config.addressing {
             Addressing::Path => config.endpoint.host.clone(),
             Addressing::VirtualHosted => format!("{}.{}", config.bucket, config.endpoint.host),
         };
         let pool = Pool::new(
             host.clone(),
+            config.endpoint.address,
             config.endpoint.port,
             config.wire.clone(),
             config.deadlines,
@@ -104,13 +145,19 @@ impl Client {
             pool,
             keys: fixed,
             batch_refused: AtomicBool::new(false),
+            renew: Arc::new(tokio::sync::Notify::new()),
         };
         if inner.config.service == Service::S3Express {
             let (first, expires) = inner.session().await?;
             let (send, receive) = watch::channel(first);
             inner.keys = Keys::Sessions(receive);
             let inner = Arc::new(inner);
-            tokio::spawn(sessions(Arc::downgrade(&inner), send, expires));
+            tokio::spawn(sessions(
+                Arc::downgrade(&inner),
+                Arc::clone(&inner.renew),
+                send,
+                expires,
+            ));
             return Ok(Self { inner });
         }
         Ok(Self {
@@ -620,6 +667,11 @@ impl Inner {
             (StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS, _)
             | (_, Some(Code::SlowDown)) => Error::SlowDown { retry_after },
             (_, Some(Code::InvalidWriteOffset)) => Error::WrongOffset,
+            (_, Some(Code::TooManyParts)) => Error::TooManyParts,
+            (_, Some(Code::ExpiredToken)) => {
+                self.renew.notify_one();
+                Error::NoSession("the session has ended".to_owned())
+            }
             (StatusCode::NOT_IMPLEMENTED, _) => Error::Unsupported("this request"),
             (status, code) => Error::Status {
                 status: status.as_u16(),
@@ -674,15 +726,21 @@ impl Inner {
 /// the last expires, and asked again each second while the store refuses.
 async fn sessions(
     inner: std::sync::Weak<Inner>,
+    renew: Arc<tokio::sync::Notify>,
     send: watch::Sender<Credentials>,
     mut expires: Timestamp,
 ) {
     loop {
-        let wait = Timestamp::now()
-            .duration_until(expires)
-            .unsigned_abs()
-            .saturating_sub(SESSION_EARLY);
-        tokio::time::sleep(wait.max(SESSION_AGAIN)).await;
+        let left = Timestamp::now().duration_until(expires);
+        let left = match left.is_negative() {
+            true => Duration::ZERO,
+            false => left.unsigned_abs(),
+        };
+        let wait = left.saturating_sub(SESSION_EARLY).min(left / 2);
+        tokio::select! {
+            () = tokio::time::sleep(wait.max(SESSION_AGAIN)) => {}
+            () = renew.notified() => {}
+        }
         let Some(inner) = inner.upgrade() else {
             return;
         };
@@ -693,7 +751,7 @@ async fn sessions(
             }
             Err(error) => {
                 tracing::warn!(%error, "a new session was not made; the last is used while it lasts");
-                expires = Timestamp::now() + SESSION_EARLY + SESSION_AGAIN;
+                expires = Timestamp::now() + SESSION_AGAIN + SESSION_AGAIN;
             }
         }
     }

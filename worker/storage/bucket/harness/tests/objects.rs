@@ -33,6 +33,7 @@ fn rig_with(faults: Faults, secret: &str) -> Rig {
             endpoint: Endpoint {
                 host: proxy.at().ip().to_string(),
                 port: proxy.at().port(),
+                address: None,
             },
             bucket: BUCKET.to_owned(),
             region: "us-east-1".to_owned(),
@@ -269,7 +270,12 @@ fn a_store_out_of_reach_is_gone_at_the_deadline() {
         _runtime,
         ..
     } = rig(Faults::default());
+    let at = proxy.at();
     drop(proxy);
+    let closing = Instant::now() + Duration::from_secs(5);
+    while std::net::TcpStream::connect(at).is_ok() && Instant::now() < closing {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let by = Instant::now() + Duration::from_millis(400);
     let written =
         wait(|done| objects.write("p/a", Bytes::from_static(b"x"), Condition::Always, by, done));

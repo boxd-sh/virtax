@@ -3,13 +3,15 @@
 //! bandwidth per connection and in all, and answers SlowDown or resets a
 //! connection on purpose, behind plain TCP or TLS.
 
+mod metadata;
 mod proxy;
 mod shape;
 mod tls;
 
 use std::time::Duration;
 
-pub use proxy::{Counts, Faults, Front, Proxy};
+pub use metadata::{Metadata, ROLE, key_of};
+pub use proxy::{Counts, Faults, Front, Proxy, Upstream};
 pub use shape::Rate;
 pub use tls::{Certified, NotCertified, certified, trusting};
 

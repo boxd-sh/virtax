@@ -2,13 +2,7 @@
 //! a process of their own so each side's processor time is its own, and prints
 //! the tables in Markdown. `bucket-bench serve …` is that other process.
 //!
-//! `bucket-bench real [OUT] [SECTION…]` runs it against a real endpoint instead:
-//! `VIRTAX_BENCH_ENDPOINT` (host[:port], https; `http://` before it for a local
-//! store), `VIRTAX_BENCH_BUCKET`,
-//! `VIRTAX_BENCH_REGION`, `VIRTAX_BENCH_PREFIX` (where its objects go, all
-//! deleted after), optionally `VIRTAX_BENCH_SERVICE` (s3 or s3express) and
-//! `VIRTAX_BENCH_ADDRESSING` (virtual or path), and the key in
-//! `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`.
+//! A real store is measured by `bucket-real`.
 
 use std::fmt::Write as _;
 use std::net::SocketAddr;
@@ -21,14 +15,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use rustls::pki_types::CertificateDer;
-use rustls_platform_verifier::BuilderVerifierExt as _;
 use sha2::Digest as _;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
 use virtax_bucket::{
     Addressing, Client, Condition, Config, Credentials, Deadlines, Endpoint, Failed, Fetcher,
-    Hedge, InFlight, Key, Provider, Secret, Service, Settings, Token, Want, Wire,
+    Hedge, InFlight, Key, Provider, Secret, Service, Settings, Want, Wire,
 };
 use virtax_bucket_harness::{Faults, Front, Latency, Proxy, Rate, Share, certified, trusting};
 use virtax_bucket_store::{ACCESS_KEY, BUCKET, SECRET_KEY, Store};
@@ -168,109 +161,8 @@ fn unhex(text: &str) -> Result<Vec<u8>, Failure> {
         .collect()
 }
 
-/// A real endpoint, from the environment, for `bucket-bench real`: the
-/// harness's faults do not apply and only the rows that make sense there run.
-struct Real {
-    host: String,
-    port: u16,
-    bucket: String,
-    region: String,
-    prefix: String,
-    service: Service,
-    addressing: Addressing,
-    wire: Wire,
-}
-
-static REAL: std::sync::OnceLock<Real> = std::sync::OnceLock::new();
-
-fn variable(name: &str) -> Result<String, Failure> {
-    std::env::var(name).map_err(|_| format!("{name} is not set").into())
-}
-
-impl Real {
-    fn from_env() -> Result<Self, Failure> {
-        let endpoint = variable("VIRTAX_BENCH_ENDPOINT")?;
-        let (endpoint, plain) = match endpoint.strip_prefix("http://") {
-            Some(local) => (local.to_owned(), true),
-            None => (endpoint, false),
-        };
-        let (host, port) = match endpoint.rsplit_once(':') {
-            Some((host, port)) => (host.to_owned(), port.parse()?),
-            None => (endpoint, 443),
-        };
-        let service = match variable("VIRTAX_BENCH_SERVICE").as_deref() {
-            Ok("s3express") => Service::S3Express,
-            Ok("s3") | Err(_) => Service::S3,
-            Ok(other) => {
-                return Err(format!("VIRTAX_BENCH_SERVICE is s3 or s3express, not {other}").into());
-            }
-        };
-        let addressing = match variable("VIRTAX_BENCH_ADDRESSING").as_deref() {
-            Ok("path") => Addressing::Path,
-            Ok("virtual") | Err(_) => Addressing::VirtualHosted,
-            Ok(other) => {
-                return Err(
-                    format!("VIRTAX_BENCH_ADDRESSING is path or virtual, not {other}").into(),
-                );
-            }
-        };
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()?
-        .with_platform_verifier()?
-        .with_no_client_auth();
-        Ok(Self {
-            host,
-            port,
-            bucket: variable("VIRTAX_BENCH_BUCKET")?,
-            region: variable("VIRTAX_BENCH_REGION")?,
-            prefix: variable("VIRTAX_BENCH_PREFIX")?,
-            service,
-            addressing,
-            wire: match plain {
-                true => Wire::Plain,
-                false => Wire::Tls(Arc::new(tls)),
-            },
-        })
-    }
-
-    fn config(&self) -> Config {
-        Config {
-            endpoint: Endpoint {
-                host: self.host.clone(),
-                port: self.port,
-            },
-            bucket: self.bucket.clone(),
-            region: self.region.clone(),
-            addressing: self.addressing,
-            service: self.service,
-            credentials: Provider::new(|| {
-                Ok(Credentials {
-                    access_key: std::env::var("AWS_ACCESS_KEY_ID")
-                        .map_err(|_| "AWS_ACCESS_KEY_ID is not set".to_owned())?,
-                    secret: Secret::new(
-                        std::env::var("AWS_SECRET_ACCESS_KEY")
-                            .map_err(|_| "AWS_SECRET_ACCESS_KEY is not set".to_owned())?,
-                    ),
-                    token: std::env::var("AWS_SESSION_TOKEN")
-                        .ok()
-                        .map(|token| Token::Security(Secret::new(token))),
-                })
-            }),
-            wire: self.wire.clone(),
-            deadlines: Deadlines::default(),
-        }
-    }
-}
-
-fn real() -> bool {
-    REAL.get().is_some()
-}
-
 fn key(name: &str) -> Result<Key, Failure> {
-    let prefix = REAL.get().map_or("", |real| real.prefix.as_str());
-    Ok(Key::new(format!("{prefix}{name}"))?)
+    Ok(Key::new(name)?)
 }
 
 enum Server {
@@ -279,14 +171,10 @@ enum Server {
         at: SocketAddr,
         wire: Wire,
     },
-    Real(&'static Real),
 }
 
 impl Server {
     async fn start(spec: Spec) -> Result<Self, Failure> {
-        if let Some(real) = REAL.get() {
-            return Ok(Self::Real(real));
-        }
         let mut child = Command::new(std::env::current_exe()?)
             .args(spec.args())
             .stdin(Stdio::piped())
@@ -318,17 +206,16 @@ impl Server {
             Self::Local { child, .. } => child
                 .id()
                 .map_or(0.0, |pid| cpu_of(&format!("/proc/{pid}/stat"))),
-            Self::Real(_) => 0.0,
         }
     }
 
     async fn client(&self) -> Result<Client, Failure> {
         let config = match self {
-            Self::Real(real) => real.config(),
             Self::Local { at, wire, .. } => Config {
                 endpoint: Endpoint {
                     host: at.ip().to_string(),
                     port: at.port(),
+                    address: None,
                 },
                 bucket: BUCKET.to_owned(),
                 region: "us-east-1".to_owned(),
@@ -345,37 +232,6 @@ impl Server {
         };
         Ok(Client::connect(config).await?)
     }
-}
-
-/// On a real endpoint the segment is written first and everything the run
-/// wrote is deleted after it.
-async fn stage(object_mib: u64) -> Result<(), Failure> {
-    if let Some(real) = REAL.get() {
-        let client = Client::connect(real.config()).await?;
-        client
-            .put(
-                &key(SEGMENT)?,
-                pattern(object_mib * MIB),
-                &Condition::Always,
-            )
-            .await?;
-    }
-    Ok(())
-}
-
-async fn clean() -> Result<(), Failure> {
-    if let Some(real) = REAL.get() {
-        let client = Client::connect(real.config()).await?;
-        let mut keys = vec![key(SEGMENT)?];
-        for n in 0..PUT_KEYS {
-            keys.push(key(&format!("bench/put/{n}"))?);
-        }
-        let failed = client.delete_many(&keys).await?;
-        if !failed.is_empty() {
-            return Err(format!("{} keys were not deleted", failed.len()).into());
-        }
-    }
-    Ok(())
 }
 
 #[expect(clippy::cast_precision_loss, reason = "ticks far below 2^53")]
@@ -504,9 +360,6 @@ async fn throughput(out: &mut String) -> Result<(), Failure> {
         (20, 64, 8 * GIB),
         (20, 256, 8 * GIB),
     ] {
-        if real() && median_ms > 0 {
-            continue;
-        }
         let server = Server::start(Spec::object(256).latency(median_ms)).await?;
         let fetcher = Fetcher::new(server.client().await?, settings(in_flight, Hedge::Off));
         let took = measured(&server, bring(&fetcher, 256 * MIB, total, in_flight)).await?;
@@ -522,9 +375,6 @@ async fn throughput(out: &mut String) -> Result<(), Failure> {
 }
 
 fn first_byte(median_ms: u64) -> String {
-    if real() {
-        return "the store's own".to_owned();
-    }
     match median_ms {
         0 => "none".to_owned(),
         ms => format!("{ms} ms (p99 {} ms)", ms * 4),
@@ -541,11 +391,7 @@ async fn cold(out: &mut String) -> Result<(), Failure> {
         out,
         "\n### Cold 4 KiB reads, 16 at a time, 2000 of them\n\n| first byte | hedging | p50 ms | p99 ms | worst ms | extra requests |\n|---|---|---|---|---|---|"
     )?;
-    let medians: &[u64] = match real() {
-        true => &[0],
-        false => &[5, 20, 100],
-    };
-    for &median_ms in medians {
+    for median_ms in [5, 20, 100] {
         for hedge in [Hedge::Off, hedged()] {
             let server = Server::start(Spec::object(256).latency(median_ms)).await?;
             let fetcher = Fetcher::new(server.client().await?, settings(16, hedge));
@@ -665,12 +511,8 @@ async fn puts(out: &mut String) -> Result<(), Failure> {
 async fn segments(out: &mut String) -> Result<(), Failure> {
     writeln!(
         out,
-        "\n### A 64 MiB segment, first byte {}, {}, 8 times\n\n| read as | ms a segment | MiB/s |\n|---|---|---|",
-        first_byte(20),
-        match real() {
-            true => "the store's own bandwidth",
-            false => "each connection capped at 96 MiB/s",
-        }
+        "\n### A 64 MiB segment, first byte {}, each connection capped at 96 MiB/s, 8 times\n\n| read as | ms a segment | MiB/s |\n|---|---|---|",
+        first_byte(20)
     )?;
     let spec = Spec {
         per_connection_mibps: 96,
@@ -764,9 +606,6 @@ async fn joins(out: &mut String) -> Result<(), Failure> {
 }
 
 async fn faults(out: &mut String) -> Result<(), Failure> {
-    if real() {
-        return Ok(());
-    }
     writeln!(
         out,
         "\n### Under faults: 2 GiB of 4 MiB pieces, 64 readers, adaptive in flight, 60 s deadline\n\n| faults | errors | GiB/s | requests a piece | retries | limit at the end |\n|---|---|---|---|---|---|"
@@ -901,12 +740,8 @@ fn hashing(out: &mut String) {
 }
 
 async fn bench(only: &[String]) -> Result<String, Failure> {
-    let mut out = String::from(match real() {
-        true => "## Object store client against a real endpoint\n",
-        false => "## Object store client on loopback\n",
-    });
+    let mut out = String::from("## Object store client on loopback\n");
     let started = Instant::now();
-    stage(256).await?;
     let runs = |name: &str| only.is_empty() || only.iter().any(|asked| asked == name);
     if runs("throughput") {
         throughput(&mut out).await?;
@@ -932,7 +767,6 @@ async fn bench(only: &[String]) -> Result<String, Failure> {
     if runs("hashing") {
         hashing(&mut out);
     }
-    clean().await?;
     writeln!(
         out,
         "\n{} cores; the whole run took {:.0} s.",
@@ -949,19 +783,6 @@ fn main() -> Result<(), Failure> {
         .build()?;
     match args.first().map(String::as_str) {
         Some("serve") => runtime.block_on(serve(Spec::parse(&args[1..])?)),
-        Some("real") => {
-            REAL.set(Real::from_env()?)
-                .map_err(|_| "the endpoint is set once")?;
-            let (path, only) = args[1..]
-                .split_first()
-                .map_or((None, &[][..]), |(path, only)| (Some(path), only));
-            let out = runtime.block_on(bench(only))?;
-            println!("{out}");
-            if let Some(path) = path {
-                std::fs::write(PathBuf::from(path), out)?;
-            }
-            Ok(())
-        }
         _ => {
             let (path, only) = args
                 .split_first()

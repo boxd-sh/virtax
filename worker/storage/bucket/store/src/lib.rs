@@ -29,10 +29,36 @@ pub const ACCESS_KEY: &str = "AKIDTESTSTORE";
 pub const SECRET_KEY: &str = "test-store-secret";
 pub const BUCKET: &str = "bucket";
 const MOST_LISTED: usize = 1000;
+/// The most parts an object of a directory bucket has: its first writing and
+/// each append after it (AWS's "Appending data to objects in directory
+/// buckets").
+pub const MOST_PARTS: u32 = 10_000;
+/// The header a directory bucket's requests carry their session's token in.
+const SESSION_TOKEN: &str = "x-amz-s3session-token";
+
+/// What kind of bucket the store is, as AWS documents them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    /// Signed for `s3`; no sessions, no appends.
+    #[default]
+    General,
+    /// An S3 Express One Zone directory bucket: signed for `s3express`, every
+    /// request but CreateSession with a session's key and its token in
+    /// `x-amz-s3session-token`, each session lasting `sessions_last`; appends
+    /// at the object's size.
+    Directory { sessions_last: std::time::Duration },
+}
+
+struct Session {
+    secret: String,
+    token: String,
+    until: std::time::Instant,
+}
 
 #[derive(Clone)]
 struct Kept {
     data: Bytes,
+    parts: u32,
     tag: String,
     /// What the next read gives in place of `data`, while reads lag writes.
     stale: Option<Bytes>,
@@ -64,8 +90,12 @@ impl Wrong {
 
 #[derive(Default)]
 struct State {
+    kind: Kind,
     objects: Mutex<BTreeMap<String, Kept>>,
-    sessions: Mutex<BTreeMap<String, String>>,
+    sessions: Mutex<BTreeMap<String, Session>>,
+    sessions_made: AtomicU64,
+    keys: Mutex<BTreeMap<String, String>>,
+    seen: Mutex<std::collections::BTreeSet<String>>,
     versions: AtomicU64,
     refuse_batch: AtomicBool,
     refuse_append: AtomicBool,
@@ -87,6 +117,89 @@ impl Store {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A directory bucket's store, whose sessions last `sessions_last` (five
+    /// minutes on AWS).
+    #[must_use]
+    pub fn directory(sessions_last: std::time::Duration) -> Self {
+        Self {
+            state: Arc::new(State {
+                kind: Kind::Directory { sessions_last },
+                ..State::default()
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> Kind {
+        self.state.kind
+    }
+
+    /// Takes requests signed with `access` and `secret` too, as with a host
+    /// role's credentials.
+    pub fn accept_key(&self, access: &str, secret: &str) {
+        locked(&self.state.keys).insert(access.to_owned(), secret.to_owned());
+    }
+
+    /// Every access key a request was signed with.
+    #[must_use]
+    pub fn keys_seen(&self) -> Vec<String> {
+        locked(&self.state.seen).iter().cloned().collect()
+    }
+
+    fn own_key(&self, access: &str) -> bool {
+        access == ACCESS_KEY || locked(&self.state.keys).contains_key(access)
+    }
+
+    /// How many sessions CreateSession has made.
+    #[must_use]
+    pub fn sessions_made(&self) -> u64 {
+        self.state.sessions_made.load(Ordering::Relaxed)
+    }
+
+    /// Whether a request may do what it asks: signed for the kind's service,
+    /// and in a directory bucket with a session still open and its token.
+    fn allowed<T>(&self, request: &S3Request<T>) -> S3Result<()> {
+        if let Some(credentials) = &request.credentials {
+            locked(&self.state.seen).insert(credentials.access_key.clone());
+        }
+        let service = request.service.as_deref();
+        match self.state.kind {
+            Kind::General if service == Some("s3") => Ok(()),
+            Kind::General => Err(s3_error!(
+                AccessDenied,
+                "a general purpose bucket is signed for s3"
+            )),
+            Kind::Directory { .. } => {
+                if service != Some("s3express") {
+                    return Err(s3_error!(
+                        AccessDenied,
+                        "a directory bucket is signed for s3express"
+                    ));
+                }
+                let access = request
+                    .credentials
+                    .as_ref()
+                    .map(|credentials| credentials.access_key.as_str())
+                    .ok_or_else(|| s3_error!(AccessDenied))?;
+                let sessions = locked(&self.state.sessions);
+                let session = sessions.get(access).ok_or_else(|| {
+                    s3_error!(AccessDenied, "a directory bucket takes a session's key")
+                })?;
+                let token = request
+                    .headers
+                    .get(SESSION_TOKEN)
+                    .and_then(|token| token.to_str().ok());
+                if token != Some(session.token.as_str()) {
+                    return Err(s3_error!(AccessDenied, "the session's token is not there"));
+                }
+                if session.until <= std::time::Instant::now() {
+                    return Err(s3_error!(ExpiredToken, "the session has ended"));
+                }
+                Ok(())
+            }
+        }
     }
 
     /// DeleteObjects answered 501, as a store that only deletes one at a time.
@@ -130,6 +243,7 @@ impl Store {
             key.to_owned(),
             Kept {
                 data,
+                parts: 1,
                 tag,
                 stale: None,
             },
@@ -160,9 +274,29 @@ impl Store {
     ///
     /// When no port can be bound.
     pub async fn serve(&self) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
+        self.serve_named(None).await
+    }
+
+    /// As [`Store::serve`], taking bucket names in the host too, under
+    /// `domain` (`bucket.domain/key`), as a directory bucket's zonal endpoint
+    /// is reached.
+    ///
+    /// # Errors
+    ///
+    /// When no port can be bound or `domain` is not a domain.
+    pub async fn serve_named(
+        &self,
+        domain: Option<&str>,
+    ) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let at = listener.local_addr()?;
         let mut builder = S3ServiceBuilder::new(self.clone());
+        if let Some(domain) = domain {
+            builder.set_host(
+                s3s::host::SingleDomain::new(domain)
+                    .map_err(|error| std::io::Error::other(error.to_string()))?,
+            );
+        }
         builder.set_auth(Auth {
             state: Arc::clone(&self.state),
         });
@@ -199,9 +333,12 @@ impl S3Auth for Auth {
         if access_key == ACCESS_KEY {
             return Ok(SecretKey::from(SECRET_KEY));
         }
+        if let Some(secret) = locked(&self.state.keys).get(access_key) {
+            return Ok(SecretKey::from(secret.as_str()));
+        }
         locked(&self.state.sessions)
             .get(access_key)
-            .map(|secret| SecretKey::from(secret.as_str()))
+            .map(|session| SecretKey::from(session.secret.as_str()))
             .ok_or_else(|| s3_error!(InvalidAccessKeyId))
     }
 }
@@ -236,6 +373,7 @@ impl S3 for Store {
         req: S3Request<GetObjectInput>,
     ) -> S3Result<S3Response<GetObjectOutput>> {
         self.counted();
+        self.allowed(&req)?;
         let input = req.input;
         let kept = {
             let mut objects = locked(&self.state.objects);
@@ -278,6 +416,7 @@ impl S3 for Store {
         req: S3Request<HeadObjectInput>,
     ) -> S3Result<S3Response<HeadObjectOutput>> {
         self.counted();
+        self.allowed(&req)?;
         let kept = locked(&self.state.objects)
             .get(&req.input.key)
             .cloned()
@@ -294,6 +433,7 @@ impl S3 for Store {
         req: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
         self.counted();
+        self.allowed(&req)?;
         let PutObjectInput {
             body,
             key,
@@ -302,10 +442,22 @@ impl S3 for Store {
             write_offset_bytes,
             ..
         } = req.input;
-        if write_offset_bytes.is_some() && self.state.refuse_append.load(Ordering::Relaxed) {
-            return Err(s3_error!(NotImplemented));
+        if write_offset_bytes.is_some()
+            && (self.state.refuse_append.load(Ordering::Relaxed)
+                || self.state.kind == Kind::General)
+        {
+            return Err(s3_error!(
+                NotImplemented,
+                "a write offset is a directory bucket's"
+            ));
         }
         let data = read(body).await?;
+        if write_offset_bytes.is_some() && data.is_empty() {
+            return Err(s3_error!(
+                InvalidRequest,
+                "Request body cannot be empty when 'write offset' is specified"
+            ));
+        }
         let tag = self.tag();
         let mut objects = locked(&self.state.objects);
         let there = objects.get(&key);
@@ -332,6 +484,12 @@ impl S3 for Store {
                         "the offset is not the object's size",
                     ));
                 }
+                if there.is_some_and(|kept| kept.parts >= MOST_PARTS) {
+                    return Err(S3Error::with_message(
+                        S3ErrorCode::Custom("TooManyParts".into()),
+                        "the object has as many parts as it may",
+                    ));
+                }
                 let mut joined = there.map(|kept| kept.data.to_vec()).unwrap_or_default();
                 joined.extend_from_slice(&data);
                 Bytes::from(joined)
@@ -340,10 +498,15 @@ impl S3 for Store {
         let stale = there
             .filter(|_| self.wrong(Wrong::StaleReads))
             .map(|kept| kept.data.clone());
+        let parts = match write_offset_bytes {
+            Some(_) => there.map_or(1, |kept| kept.parts + 1),
+            None => 1,
+        };
         objects.insert(
             key,
             Kept {
                 data,
+                parts,
                 tag: tag.clone(),
                 stale,
             },
@@ -360,6 +523,7 @@ impl S3 for Store {
         req: S3Request<DeleteObjectInput>,
     ) -> S3Result<S3Response<DeleteObjectOutput>> {
         self.counted();
+        self.allowed(&req)?;
         locked(&self.state.objects).remove(&req.input.key);
         Ok(S3Response::new(DeleteObjectOutput::default()))
     }
@@ -369,6 +533,7 @@ impl S3 for Store {
         req: S3Request<DeleteObjectsInput>,
     ) -> S3Result<S3Response<DeleteObjectsOutput>> {
         self.counted();
+        self.allowed(&req)?;
         if self.state.refuse_batch.load(Ordering::Relaxed) {
             return Err(s3_error!(NotImplemented));
         }
@@ -399,6 +564,7 @@ impl S3 for Store {
         req: S3Request<ListObjectsV2Input>,
     ) -> S3Result<S3Response<ListObjectsV2Output>> {
         self.counted();
+        self.allowed(&req)?;
         let input = req.input;
         let prefix = input.prefix.unwrap_or_default();
         let after = input.continuation_token.unwrap_or_default();
@@ -432,19 +598,49 @@ impl S3 for Store {
 
     async fn create_session(
         &self,
-        _req: S3Request<CreateSessionInput>,
+        req: S3Request<CreateSessionInput>,
     ) -> S3Result<S3Response<CreateSessionOutput>> {
         self.counted();
+        let Kind::Directory { sessions_last } = self.state.kind else {
+            return Err(s3_error!(
+                NotImplemented,
+                "only a directory bucket makes sessions"
+            ));
+        };
+        let own = req
+            .credentials
+            .as_ref()
+            .is_some_and(|credentials| self.own_key(&credentials.access_key));
+        if let Some(credentials) = &req.credentials {
+            locked(&self.state.seen).insert(credentials.access_key.clone());
+        }
+        if req.service.as_deref() != Some("s3express") || !own {
+            return Err(s3_error!(
+                AccessDenied,
+                "a session is asked for with the bucket's own key, signed for s3express"
+            ));
+        }
         let n = self.state.versions.fetch_add(1, Ordering::Relaxed);
-        let (access, secret) = (format!("SESSION{n}"), format!("session-secret-{n}"));
-        locked(&self.state.sessions).insert(access.clone(), secret.clone());
-        let expiration =
-            Timestamp::from(std::time::SystemTime::now() + std::time::Duration::from_secs(300));
+        self.state.sessions_made.fetch_add(1, Ordering::Relaxed);
+        let (access, secret, token) = (
+            format!("SESSION{n}"),
+            format!("session-secret-{n}"),
+            format!("token-{n}"),
+        );
+        locked(&self.state.sessions).insert(
+            access.clone(),
+            Session {
+                secret: secret.clone(),
+                token: token.clone(),
+                until: std::time::Instant::now() + sessions_last,
+            },
+        );
+        let expiration = Timestamp::from(std::time::SystemTime::now() + sessions_last);
         Ok(S3Response::new(CreateSessionOutput {
             credentials: SessionCredentials {
                 access_key_id: access,
                 secret_access_key: secret,
-                session_token: format!("token-{n}"),
+                session_token: token,
                 expiration,
             },
             ..Default::default()

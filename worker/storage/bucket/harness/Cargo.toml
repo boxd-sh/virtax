@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 bytes.workspace = true
 http.workspace = true
+jiff.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "server", "http1"] }
@@ -30,6 +31,10 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 [[bin]]
 name = "bucket-bench"
 path = "src/bin/bench.rs"
+
+[[bin]]
+name = "bucket-real"
+path = "src/bin/real.rs"
 
 [lints]
 workspace = true

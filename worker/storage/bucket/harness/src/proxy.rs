@@ -34,6 +34,18 @@ pub struct Faults {
     pub reset: Share,
 }
 
+/// Where the proxy sends what it passes on: a store on plain TCP, or one
+/// reached by TLS under its name, as a real endpoint is.
+#[derive(Clone)]
+pub enum Upstream {
+    Plain(SocketAddr),
+    Tls {
+        at: SocketAddr,
+        name: String,
+        config: Arc<rustls::ClientConfig>,
+    },
+}
+
 #[derive(Clone)]
 pub enum Front {
     Plain,
@@ -71,7 +83,7 @@ impl Counters {
 }
 
 pub(crate) struct Shared {
-    upstream: SocketAddr,
+    upstream: Upstream,
     front: Front,
     faults: Mutex<Faults>,
     random: Mutex<Random>,
@@ -131,6 +143,18 @@ impl Proxy {
     /// When no port can be bound.
     pub async fn start(
         upstream: SocketAddr,
+        front: Front,
+        faults: Faults,
+        seed: u64,
+    ) -> io::Result<Self> {
+        Self::start_to(Upstream::Plain(upstream), front, faults, seed).await
+    }
+
+    /// # Errors
+    ///
+    /// When no port can be bound.
+    pub async fn start_to(
+        upstream: Upstream,
         front: Front,
         faults: Faults,
         seed: u64,
@@ -214,14 +238,14 @@ where
     }
 }
 
-type Upstream = Arc<tokio::sync::Mutex<Option<SendRequest<Incoming>>>>;
+type Held = Arc<tokio::sync::Mutex<Option<SendRequest<Incoming>>>>;
 
 const SLOW_DOWN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message></Error>"#;
 
 async fn answer(
     shared: Arc<Shared>,
-    upstream: Upstream,
+    upstream: Held,
     request: Request<Incoming>,
 ) -> Result<Response<Answer>, Cut> {
     Counters::bump(&shared.counts.requests);
@@ -241,7 +265,7 @@ async fn answer(
         let mut held = upstream.lock().await;
         let send = match held.take() {
             Some(send) if !send.is_closed() => send,
-            _ => open(shared.upstream).await?,
+            _ => open(&shared.upstream).await?,
         };
         let send = held.insert(send);
         send.ready().await.map_err(Cut::Upstream)?;
@@ -268,9 +292,30 @@ async fn answer(
     Ok(Response::from_parts(parts, Answer::Carried { body, left }))
 }
 
-async fn open(upstream: SocketAddr) -> Result<SendRequest<Incoming>, Cut> {
-    let stream = TcpStream::connect(upstream).await.map_err(Cut::Reach)?;
+async fn open(upstream: &Upstream) -> Result<SendRequest<Incoming>, Cut> {
+    let at = match upstream {
+        Upstream::Plain(at) | Upstream::Tls { at, .. } => *at,
+    };
+    let stream = TcpStream::connect(at).await.map_err(Cut::Reach)?;
     let _ = stream.set_nodelay(true);
+    match upstream {
+        Upstream::Plain(_) => handshake(stream).await,
+        Upstream::Tls { name, config, .. } => {
+            let name = rustls::pki_types::ServerName::try_from(name.clone())
+                .map_err(|error| Cut::Reach(io::Error::other(error.to_string())))?;
+            let stream = tokio_rustls::TlsConnector::from(Arc::clone(config))
+                .connect(name, stream)
+                .await
+                .map_err(Cut::Reach)?;
+            handshake(stream).await
+        }
+    }
+}
+
+async fn handshake<S>(stream: S) -> Result<SendRequest<Incoming>, Cut>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (send, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(Cut::Upstream)?;

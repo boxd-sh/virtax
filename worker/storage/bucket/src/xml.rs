@@ -14,6 +14,8 @@ pub enum Code {
     NotImplemented,
     MethodNotAllowed,
     InvalidWriteOffset,
+    TooManyParts,
+    ExpiredToken,
     Other(String),
 }
 
@@ -30,6 +32,8 @@ impl Code {
             "NotImplemented" => Self::NotImplemented,
             "MethodNotAllowed" => Self::MethodNotAllowed,
             "InvalidWriteOffset" => Self::InvalidWriteOffset,
+            "TooManyParts" => Self::TooManyParts,
+            "ExpiredToken" => Self::ExpiredToken,
             other => Self::Other(other.to_owned()),
         }
     }

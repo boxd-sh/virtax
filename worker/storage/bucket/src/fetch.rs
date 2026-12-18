@@ -269,6 +269,86 @@ impl Fetcher {
         }
     }
 
+    /// `body` at the end of `key`, which is `offset` bytes long, by `by`
+    /// (S3 Express One Zone's write offset). A try cut after the store may
+    /// have taken it is settled by reading back: ours if the object is now
+    /// `offset` and `body` long and ends with `body`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Fetcher::fetch`]; `Refused(Error::WrongOffset)` when the object
+    /// is not `offset` long and not ours.
+    pub async fn append(
+        &self,
+        key: &Key,
+        offset: u64,
+        body: Bytes,
+        by: Instant,
+    ) -> Result<ETag, Failed> {
+        let inner = &self.inner;
+        let mut tries = 0;
+        let mut last = None;
+        let mut maybe_written = false;
+        loop {
+            let attempt = timeout_at(by, async {
+                let _permit = inner.limit.acquire().await;
+                bump(&inner.counts.requests);
+                inner.client.append(key, offset, body.clone()).await
+            })
+            .await;
+            match attempt {
+                Err(_) => return Err(Failed::Deadline { tries, last }),
+                Ok(Ok(tag)) => {
+                    inner.limit.answered();
+                    return Ok(tag);
+                }
+                Ok(Err(Error::WrongOffset)) if maybe_written => {
+                    return self.appended(key, offset, &body, by).await;
+                }
+                Ok(Err(error)) if !error.retryable() => return Err(Failed::Refused(error)),
+                Ok(Err(error)) => {
+                    maybe_written |= !matches!(error, Error::SlowDown { .. });
+                    tries += 1;
+                    if let Waited::PastDeadline = inner.wait(&error, tries, by).await {
+                        return Err(Failed::Deadline {
+                            tries,
+                            last: Some(error),
+                        });
+                    }
+                    last = Some(error);
+                }
+            }
+        }
+    }
+
+    async fn appended(
+        &self,
+        key: &Key,
+        offset: u64,
+        body: &Bytes,
+        by: Instant,
+    ) -> Result<ETag, Failed> {
+        let client = &self.inner.client;
+        let late = || Failed::Deadline {
+            tries: 0,
+            last: None,
+        };
+        let head = timeout_at(by, client.head(key))
+            .await
+            .map_err(|_| late())?
+            .map_err(Failed::Refused)?;
+        let end = offset + len(body);
+        let Some(head) = head.filter(|head| head.size == end) else {
+            return Err(Failed::Refused(Error::WrongOffset));
+        };
+        let mut there = vec![0; body.len()];
+        let count = self.fetch_whole(key, offset, &mut there, by).await?;
+        match count == body.len() && there == body[..] {
+            true => head.etag.ok_or(Failed::Refused(Error::WrongOffset)),
+            false => Err(Failed::Refused(Error::WrongOffset)),
+        }
+    }
+
     /// `key` gone by `by`; an absent key counts as deleted.
     ///
     /// # Errors

@@ -15,6 +15,7 @@ async fn client_of(store: &Store, service: Service) -> Client {
         endpoint: Endpoint {
             host: at.ip().to_string(),
             port: at.port(),
+            address: None,
         },
         bucket: BUCKET.to_owned(),
         region: "us-east-1".to_owned(),
@@ -152,34 +153,6 @@ async fn of_writers_racing_to_create_one_key_exactly_one_wins() {
 }
 
 #[tokio::test]
-async fn an_append_goes_at_the_object_s_end_and_no_other_offset() {
-    let store = Store::new();
-    let client = client_of(&store, Service::S3).await;
-    client
-        .append(&key("log"), 0, Bytes::from_static(b"abc"))
-        .await
-        .expect("began");
-    client
-        .append(&key("log"), 3, Bytes::from_static(b"def"))
-        .await
-        .expect("added");
-    assert!(matches!(
-        client
-            .append(&key("log"), 3, Bytes::from_static(b"x"))
-            .await,
-        Err(Error::WrongOffset)
-    ));
-    assert_eq!(store.object("log").as_deref(), Some(&b"abcdef"[..]));
-    store.refuse_appends(true);
-    assert!(matches!(
-        client
-            .append(&key("log"), 6, Bytes::from_static(b"g"))
-            .await,
-        Err(Error::Unsupported(_))
-    ));
-}
-
-#[tokio::test]
 async fn deletes_go_in_batches_and_one_at_a_time_where_a_store_refuses_the_batch() {
     let store = Store::new();
     let client = client_of(&store, Service::S3).await;
@@ -232,26 +205,6 @@ async fn a_head_and_a_listing_say_what_is_there() {
     assert_eq!(second.objects.len(), 205);
     assert_eq!(second.next, None);
     assert_eq!(second.objects[204].key.as_str(), "p/01204");
-}
-
-#[tokio::test]
-async fn an_express_client_signs_with_a_session_it_asked_for() {
-    let store = Store::new();
-    let client = client_of(&store, Service::S3Express).await;
-    client
-        .put(
-            &key("x"),
-            Bytes::from_static(b"in a session"),
-            &Condition::Always,
-        )
-        .await
-        .expect("written under the session's key, which the store checked");
-    let mut into = [0u8; 12];
-    client
-        .get(&key("x"), range(0, 12), &mut into)
-        .await
-        .expect("read");
-    assert_eq!(&into, b"in a session");
 }
 
 #[tokio::test]

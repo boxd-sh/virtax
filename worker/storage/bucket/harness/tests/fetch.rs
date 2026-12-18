@@ -18,6 +18,7 @@ async fn client_at(at: SocketAddr) -> Client {
         endpoint: Endpoint {
             host: at.ip().to_string(),
             port: at.port(),
+            address: None,
         },
         bucket: BUCKET.to_owned(),
         region: "us-east-1".to_owned(),

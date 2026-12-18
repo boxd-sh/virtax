@@ -64,6 +64,9 @@ impl From<Failed> for Failure {
 }
 
 /// [`Objects`] over a [`Fetcher`], on a runtime of its own.
+///
+/// Beside the trait, [`Remote::append`]: the tail written by appending to it,
+/// where a directory bucket takes it.
 pub struct Remote {
     fetcher: Fetcher,
     handle: Handle,
@@ -107,6 +110,28 @@ impl Remote {
             handle,
             runtime: None,
         }
+    }
+}
+
+impl Remote {
+    /// `data` at the end of `key`, which is `offset` long (a directory
+    /// bucket's write offset): a wrong offset is `Refused`, a store that does
+    /// not append `Denied`.
+    pub fn append(&self, key: &str, offset: u64, data: Bytes, by: Instant, done: WriteDone) {
+        let (fetcher, key) = (self.fetcher.clone(), key_of(key));
+        self.handle.spawn(async move {
+            let appended = match key {
+                Err(failure) => Err(failure),
+                Ok(key) => fetcher
+                    .append(&key, offset, data, tokio::time::Instant::from_std(by))
+                    .await
+                    .map_err(|failed| match failed {
+                        Failed::Refused(Error::WrongOffset) => Failure::Refused,
+                        other => other.into(),
+                    }),
+            };
+            done(appended);
+        });
     }
 }
 
