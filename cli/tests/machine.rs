@@ -445,11 +445,23 @@ impl m::machine_server::Machine for Fake {
         if let Some(shape) = machine.shape.as_mut() {
             shape.devices = request.devices;
         }
-        if let Some(model::start::From::Oci(oci)) = request.start.and_then(|start| start.from)
-            && let (Some(inside), Some(given)) = (machine.inside.as_mut(), oci.inside)
-        {
-            inside.run = given.run;
-            inside.environment = given.environment;
+        match request.start.and_then(|start| start.from) {
+            Some(model::start::From::Oci(oci)) => {
+                if let (Some(inside), Some(given)) = (machine.inside.as_mut(), oci.inside) {
+                    inside.run = given.run;
+                    inside.environment = given.environment;
+                }
+            }
+            Some(model::start::From::Efi(efi)) => {
+                note(
+                    &ORDER,
+                    format!("create efi architecture={:?}", efi.architecture),
+                );
+                machine.needs = efi
+                    .architecture
+                    .map(|architecture| model::Needs { architecture });
+            }
+            _ => {}
         }
         Ok(Response::new(machine))
     }
@@ -858,6 +870,62 @@ fn a_machine_from_a_point_takes_no_size() {
 }
 
 #[test]
+fn an_oci_machine_and_one_from_a_point_take_no_architecture() {
+    let output = offline(&["machine", "create", "d-1", "--architecture", "arm64"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        text(&output.stderr),
+        "error: an oci machine is of its boot disk's architecture: --architecture is for an efi machine\n  flag: --architecture\n"
+    );
+    let output = offline(&[
+        "machine",
+        "create",
+        "d-1",
+        "--point",
+        "p-1",
+        "--architecture",
+        "arm64",
+        "--cpus",
+        "2",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        text(&output.stderr),
+        "error: a machine made from a point takes its kind, its size and what it runs from the point\n  flag: --architecture\n",
+        "--architecture comes after --kind and before --cpus in what is named first"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_efi_machine_is_made_of_the_architecture_said() {
+    let api = serve(41).await;
+    let output = vx(
+        api,
+        &[
+            "machine",
+            "create",
+            "d-1",
+            "--kind",
+            "efi",
+            "--architecture",
+            "arm64",
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("\nArchitecture: arm64\n"),
+        "{}",
+        text(&output.stdout)
+    );
+    let output = vx(api, &["machine", "create", "d-1", "--kind", "efi"], b"").await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(has(&ORDER, "create efi architecture=Some(1)"));
+    assert!(has(&ORDER, "create efi architecture=None"));
+}
+
+#[test]
 fn an_efi_machine_runs_nothing_of_virtax() {
     let output = offline(&["machine", "create", "d-1", "--kind", "efi", "--", "-x"]);
     assert_eq!(output.status.code(), Some(2));
@@ -956,6 +1024,7 @@ async fn get_shows_a_machine() {
         "          ID: m-1
         Name: web
         Kind: oci
+Architecture: x86-64
        Phase: stopped → running
       Worker: worker-1
   Processors: 2 of at most 4
@@ -1419,7 +1488,7 @@ async fn a_machine_is_made_with_a_stop_signal_and_get_shows_it() {
     .await;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert!(
-        text(&output.stdout).contains("\nStop signal: RTMIN+3\n"),
+        text(&output.stdout).contains("\n Stop signal: RTMIN+3\n"),
         "{}",
         text(&output.stdout)
     );

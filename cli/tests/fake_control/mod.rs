@@ -93,6 +93,12 @@ fn member(kind: learner::Kind, membership: Membership, placement: Option<Placeme
     }
 }
 
+fn has(architecture: virtax_machine::proto::Architecture) -> virtax_machine::proto::Has {
+    virtax_machine::proto::Has {
+        architecture: architecture.into(),
+    }
+}
+
 fn worker(name: &str) -> learner::Kind {
     learner::Kind::Worker(Worker {
         name: name.to_owned(),
@@ -182,26 +188,38 @@ impl Cluster for Answers {
 
     async fn nodes(&self, _: Request<NodesRequest>) -> Result<Response<NodesAnswer>, Status> {
         Ok(Response::new(NodesAnswer {
-            controls: vec![control("c-2", "10.0.0.2"), control("c-1", &self.at)],
+            controls: vec![
+                control("c-2", "10.0.0.2"),
+                Control {
+                    has: Some(has(virtax_machine::proto::Architecture::X8664)),
+                    ..control("c-1", &self.at)
+                },
+            ],
             members: vec![
                 member(
                     worker("w-2"),
                     Membership::Draining,
                     Some(Placement::Excluded),
                 ),
-                member(
-                    learner::Kind::Ingress(Ingress {
-                        name: "i-1".to_owned(),
-                        at: "i-1.example".to_owned(),
-                    }),
-                    Membership::Serving,
-                    None,
-                ),
-                member(
-                    worker("w-1"),
-                    Membership::Serving,
-                    Some(Placement::Included),
-                ),
+                Member {
+                    has: Some(has(virtax_machine::proto::Architecture::Arm64)),
+                    ..member(
+                        learner::Kind::Ingress(Ingress {
+                            name: "i-1".to_owned(),
+                            at: "i-1.example".to_owned(),
+                        }),
+                        Membership::Serving,
+                        None,
+                    )
+                },
+                Member {
+                    has: Some(has(virtax_machine::proto::Architecture::Arm64)),
+                    ..member(
+                        worker("w-1"),
+                        Membership::Serving,
+                        Some(Placement::Included),
+                    )
+                },
             ],
             leader: Some("c-1".to_owned()),
         }))
@@ -232,6 +250,9 @@ impl Cluster for Answers {
             found.overcommit = Some(Overcommit {
                 most: Some(overcommit::Most::Times(1.5)),
             });
+        }
+        if name == "w-5" {
+            found.has = Some(has(virtax_machine::proto::Architecture::Arm64));
         }
         if name == "w-4" {
             found.endpoint = Some(virtax_cluster_proto::EndpointSeen {
@@ -366,6 +387,10 @@ impl Disk for Answers {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<model::Disk>, Status> {
         match request.into_inner().disk.as_str() {
             "d-1" => Ok(Response::new(disk("d-1"))),
+            "d-arm" => Ok(Response::new(model::Disk {
+                architecture: Some(model::Architecture::Arm64.into()),
+                ..disk("d-arm")
+            })),
             "d-4" => Ok(Response::new(model::Disk {
                 ready: false,
                 waiting: Some("the pool has no room for its layer".to_owned()),
@@ -396,8 +421,12 @@ impl Disk for Answers {
             format!("{} {password}", given.username)
         });
         self.heard(format!(
-            "disk.from_image {} credential={:?} inline={inline:?}",
-            request.image, request.credential
+            "disk.from_image {} credential={:?} inline={inline:?} architecture={:?}",
+            request.image,
+            request.credential,
+            request
+                .architecture
+                .and_then(|value| model::Architecture::try_from(value).ok())
         ));
         match request.credential.as_deref() {
             Some("rgc-other") => Err(virtax_program::failure(

@@ -223,6 +223,23 @@ function describedOf(request: W): W {
   return { name: given["name"] ?? "", labels: given["labels"]?.["labels"] ?? {}, tags: given["tags"]?.["tags"] ?? [] };
 }
 
+/**
+ * What a machine made from `boot` needs, as control judges it (cluster/src/apply/architecture.rs machine_needs): a point's needs,
+ * an efi machine's architecture as said, or an oci machine's boot disk's; x86-64 when none says. An efi machine of arm64 is refused,
+ * and so is a boot disk of another architecture than the machine.
+ */
+function needsOf(boot: W, efi: boolean, said: string | undefined, point: W | undefined): W {
+  const ofDisk: string | undefined = boot["architecture"] ?? undefined;
+  const architecture: string = point !== undefined ? (point["architecture"] ?? "ARCHITECTURE_X86_64") : efi ? (said ?? "ARCHITECTURE_X86_64") : (ofDisk ?? "ARCHITECTURE_X86_64");
+  if (efi && point === undefined && architecture === "ARCHITECTURE_ARM64") {
+    throw new Failed("unavailable", "efi machines of arm64 are not there yet: the firmware for them is not part of virtax", { architecture }, "virtax.machine.NoFirmwareThere");
+  }
+  if (ofDisk !== undefined && ofDisk !== architecture) {
+    throw new Failed("conflict", "the boot disk is of another architecture than the machine", { disk: boot["id"], disk_architecture: ofDisk, machine: architecture }, "virtax.machine.OtherArchitecture");
+  }
+  return { architecture };
+}
+
 function inherit(given: W, from: W): W {
   const described = describedOf(given);
   if (Object.keys(described["labels"]).length === 0) described["labels"] = { ...from["labels"] };
@@ -510,10 +527,11 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     files: new Map<string, Map<string, W>>(),
     events: [] as W[],
     listeners: new Set<(event: W) => void>(),
-    controls: [{ name: "control-1", at: "127.0.0.1" }],
+    controls: [{ name: "control-1", at: "127.0.0.1", has: { architecture: "ARCHITECTURE_X86_64" } }],
     members: [
       {
         node: { worker: { name: "worker-1", at: "10.0.0.11" } },
+        has: { architecture: "ARCHITECTURE_X86_64" },
         membership: "MEMBERSHIP_SERVING",
         placement: "PLACEMENT_INCLUDED",
         health: "HEALTH_ALIVE",
@@ -532,8 +550,8 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
         disk_cached: 150 * 1024 ** 3,
         overcommit: { times: 1.5 },
       },
-      { node: { worker: { name: "worker-2", at: "10.0.0.12" } }, membership: "MEMBERSHIP_SERVING", placement: "PLACEMENT_INCLUDED", health: "HEALTH_ALIVE" },
-      { node: { ingress: { name: "ingress-1", at: "10.0.0.21" } }, membership: "MEMBERSHIP_SERVING", health: "HEALTH_ALIVE" },
+      { node: { worker: { name: "worker-2", at: "10.0.0.12" } }, has: { architecture: "ARCHITECTURE_X86_64" }, membership: "MEMBERSHIP_SERVING", placement: "PLACEMENT_INCLUDED", health: "HEALTH_ALIVE" },
+      { node: { ingress: { name: "ingress-1", at: "10.0.0.21" } }, has: { architecture: "ARCHITECTURE_X86_64" }, membership: "MEMBERSHIP_SERVING", health: "HEALTH_ALIVE" },
     ] as W[],
   };
   let nextAddress = 2;
@@ -676,7 +694,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       state.disks.set(frozen["id"], frozen);
       disks.push({ name: device["block"]["name"], disk: frozen["id"] });
     }
-    const point: W = { id: newId("pnt"), of: m["id"], shape: structuredClone(m["shape"]), disks, ready: false, ...inherit(request, m), made: now(), inside: m["inside"] };
+    const point: W = { id: newId("pnt"), of: m["id"], shape: structuredClone(m["shape"]), disks, ready: false, ...inherit(request, m), made: now(), inside: m["inside"], needs: m["needs"] };
     state.points.set(point.id, point);
     settling.add(
       setTimeout(() => {
@@ -916,15 +934,32 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       throw new Failed("missing", "the cluster has no license", {}, "virtax.control.license.NoLicense");
     },
     "UsageReports.Get": () => ({ sent: false, because: "BECAUSE_NO_CLUSTER_ID" }),
-    "Cluster.Totals": () => ({
-      workers: state.members.filter((member: W) => member["node"]["worker"]).length,
-      machines: state.machines.size,
-      cpus: state.members.reduce((all: number, member: W) => all + (member["cpus"] ?? 0), 0),
-      memory: state.members.reduce((all: number, member: W) => all + (member["memory_total"] ?? 0), 0),
-      memory_used: state.members.reduce((all: number, member: W) => all + (member["memory_in_use"] ?? 0), 0),
-      pool: 64 * 1024 ** 3,
-      pool_used: 16 * 1024 ** 3,
-    }),
+    "Cluster.Totals": () => {
+      // As control adds them up (control/bin/src/cluster.rs totals): the whole, then x86-64 and each other architecture the cluster's workers or machines are of.
+      const workers = state.members.filter((member: W) => member["node"]["worker"]);
+      const of = (architecture: string) => workers.filter((member: W) => (member["has"]?.["architecture"] ?? "ARCHITECTURE_X86_64") === architecture);
+      const sum = (members: W[], field: string) => members.reduce((all: number, member: W) => all + (member[field] ?? 0), 0);
+      const needing = (architecture: string) => [...state.machines.values()].filter((m: W) => (m["needs"]?.["architecture"] ?? "ARCHITECTURE_X86_64") === architecture).length;
+      return {
+        workers: workers.length,
+        machines: state.machines.size,
+        cpus: sum(workers, "cpus"),
+        memory: sum(workers, "memory_total"),
+        memory_used: sum(workers, "memory_in_use"),
+        pool: 64 * 1024 ** 3,
+        pool_used: 16 * 1024 ** 3,
+        by_architecture: ["ARCHITECTURE_X86_64", "ARCHITECTURE_ARM64"]
+          .filter((architecture) => architecture === "ARCHITECTURE_X86_64" || of(architecture).length > 0 || needing(architecture) > 0)
+          .map((architecture) => ({
+            architecture,
+            workers: of(architecture).length,
+            machines: needing(architecture),
+            cpus: sum(of(architecture), "cpus"),
+            memory: sum(of(architecture), "memory_total"),
+            memory_used: sum(of(architecture), "memory_in_use"),
+          })),
+      };
+    },
     "Cluster.Pool": () => ({
       volumes: [
         {
@@ -1089,6 +1124,8 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       const name = reference.split("/").pop()!.split(":")[0]!;
       return newDisk(request, {
         size: 1024 ** 3,
+        // Of the variant asked for, and x86-64 when none is (cluster/src/apply.rs, architecture::not_said).
+        architecture: request["architecture"] ?? "ARCHITECTURE_X86_64",
         says: { image: reference, command: [`/usr/bin/${name}`], args: [], env: { PATH: "/usr/local/bin:/usr/bin:/bin" }, workdir: "/" },
       });
     },
@@ -1099,7 +1136,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       if (disk(request["disk"])["ready"] === false) throw new Failed("conflict", "it is still being made", { disk: request["disk"] });
       const source = disk(request["disk"]);
       inDoubt([source["id"]]);
-      return newDisk(request, { size: source["size"], says: source["says"], ...inherit(request, source) });
+      return newDisk(request, { size: source["size"], says: source["says"], ...(source["architecture"] !== undefined ? { architecture: source["architecture"] } : {}), ...inherit(request, source) });
     },
     "Disk.Grow": ({ request }) => {
       const d = disk(request["disk"]);
@@ -1181,6 +1218,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
           for (const name of inside["environment"]?.["env_from"] ?? []) store(name);
         }
       }
+      m["needs"] = needsOf(disk(bootDisk), start["from"] === "efi", start["efi"]?.["architecture"] ?? undefined, start["from"] === "point" ? get("point", state.points, start["point"]["point"])["needs"] : undefined);
       plugDevice(m, { block: { name: "boot", disk: bootDisk } });
       for (const device of request["devices"] ?? []) {
         const name = (device["block"] ?? device["net"])["name"];

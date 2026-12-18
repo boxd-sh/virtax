@@ -56,6 +56,91 @@ words! {
     }
 }
 
+words! {
+    /// The architecture of a host's processors, and of what runs on them: a machine runs only on a worker of its own.
+    Architecture, "architecture" {
+        /// 64-bit x86.
+        X86_64 => "x86-64",
+        /// 64-bit Arm.
+        Arm64 => "arm64",
+    }
+}
+
+impl Architecture {
+    /// An architecture as the wire carries it; none for one this build does not know.
+    pub(crate) fn of_wire(value: i32) -> Option<Self> {
+        model::Architecture::try_from(value)
+            .ok()
+            .map(Self::from_wire)
+    }
+
+    pub(crate) fn from_wire(architecture: model::Architecture) -> Self {
+        match architecture {
+            model::Architecture::X8664 => Self::X86_64,
+            model::Architecture::Arm64 => Self::Arm64,
+        }
+    }
+
+    pub(crate) fn wire(self) -> model::Architecture {
+        match self {
+            Self::X86_64 => model::Architecture::X8664,
+            Self::Arm64 => model::Architecture::Arm64,
+        }
+    }
+}
+
+/// What a machine needs of the worker it runs on, key by key: its architecture, for now alone. Fixed when the machine
+/// is made, never changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Needs {
+    /// The architecture of what the machine is made from: an oci machine's is its boot disk's, an efi machine's is the
+    /// one said when it was made, and a machine made from a point needs what the point's machine needed.
+    pub architecture: Architecture,
+}
+
+impl Needs {
+    /// What a machine or a point needs, as the cluster says it: x86-64 when it says nothing, as of everything made
+    /// before the cluster knew architectures.
+    pub(crate) fn from_wire(needs: Option<model::Needs>) -> Self {
+        Self {
+            architecture: needs.map_or(Architecture::X86_64, |needs| {
+                Architecture::from_wire(needs.architecture())
+            }),
+        }
+    }
+}
+
+/// One key of what a machine needs that a worker does not cover, with what the worker has and what the machine needs
+/// of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Lacking {
+    /// The worker is of another architecture than the machine.
+    Architecture {
+        /// The worker's.
+        has: Architecture,
+        /// The machine's.
+        needs: Architecture,
+    },
+}
+
+/// What a worker has of what a machine can need, key by key, in the shape of [`Needs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Has {
+    /// The architecture of the worker's host.
+    pub architecture: Architecture,
+}
+
+impl Has {
+    pub(crate) fn from_wire(has: &model::Has) -> Self {
+        Self {
+            architecture: Architecture::from_wire(has.architecture()),
+        }
+    }
+}
+
 impl Kind {
     pub(crate) fn from_wire(kind: model::Kind) -> Self {
         match kind {
@@ -1038,6 +1123,8 @@ pub struct Machine {
     pub gently: Option<Duration>,
     /// The last move, hibernation or start of it that was called off.
     pub called_off: Option<CalledOff>,
+    /// What it needs of the worker it runs on.
+    pub needs: Needs,
 }
 
 impl Machine {
@@ -1070,6 +1157,7 @@ impl Machine {
                 at: wire::time(off.at.as_ref()),
                 why: off.why,
             }),
+            needs: Needs::from_wire(placed.needs),
         })
     }
 }

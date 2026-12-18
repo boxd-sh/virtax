@@ -78,9 +78,45 @@ async fn nodes_list_controls_then_members_by_name() {
         .filter_map(|line| line.split_whitespace().next())
         .collect();
     assert_eq!(names, ["NAME", "c-1", "c-2", "i-1", "w-1", "w-2"]);
+    assert_eq!(
+        listed.lines().next(),
+        Some(
+            "NAME  KIND     ARCHITECTURE  ADDRESS      MEMBERSHIP  PLACEMENT  HEALTH  BUILD  RULES"
+        )
+    );
+    let lines: Vec<&str> = listed.lines().collect();
     assert!(
-        listed.contains("w-2   worker   w-2.example  draining    excluded   alive"),
+        lines.contains(&"c-1   control  x86-64        127.42.0.1"),
         "{listed}"
+    );
+    assert!(
+        lines.contains(&"c-2   control                10.0.0.2"),
+        "{listed}"
+    );
+    assert!(
+        lines.contains(&"i-1   ingress  arm64         i-1.example  serving                alive"),
+        "{listed}"
+    );
+    assert!(
+        lines.contains(&"w-2   worker                 w-2.example  draining    excluded   alive"),
+        "a worker that has not said its architecture shows none: {listed}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_shows_its_architecture_when_it_has_said_one() {
+    let fake = serve("127.42.0.41").await;
+    let output = fake.vx(&["node", "get", "w-5"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).starts_with("        Name: w-5\n        Kind: worker\nArchitecture: arm64\n     Address: w-5.example\n"),
+        "{}",
+        text(&output.stdout)
+    );
+    let output = fake.vx(&["node", "get", "w-1"]).await;
+    assert!(
+        !text(&output.stdout).contains("Architecture"),
+        "a worker that has not said has no such line"
     );
 }
 

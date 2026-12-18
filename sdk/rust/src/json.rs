@@ -286,6 +286,37 @@ impl Serialize for Machine {
         )?;
         out.maybe("gently", self.gently.map(Seconds))?;
         out.maybe("calledOff", self.called_off.as_ref())?;
+        out.field("needs", &self.needs)?;
+        out.end()
+    }
+}
+
+impl Serialize for crate::Needs {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("architecture", &self.architecture)?;
+        out.end()
+    }
+}
+
+impl Serialize for crate::Has {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("architecture", &self.architecture)?;
+        out.end()
+    }
+}
+
+impl Serialize for crate::Lacking {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        match self {
+            Self::Architecture { has, needs } => {
+                out.field("key", "architecture")?;
+                out.field("has", has)?;
+                out.field("needs", needs)?;
+            }
+        }
         out.end()
     }
 }
@@ -326,6 +357,7 @@ impl Serialize for Disk {
         out.field("ready", &matches!(self.state, DiskState::Ready))?;
         out.field("frozen", &self.frozen)?;
         out.maybe("says", self.says.as_ref())?;
+        out.maybe("architecture", self.architecture.as_ref())?;
         match &self.state {
             DiskState::Failed { why } => out.field("failed", why)?,
             DiskState::Making {
@@ -426,6 +458,7 @@ impl Serialize for Point {
             out.field("failed", why)?;
         }
         out.maybe("doubtful", self.doubtful.as_ref())?;
+        out.field("needs", &self.needs)?;
         out.end()
     }
 }
@@ -444,7 +477,15 @@ impl Serialize for Error {
             Self::Invalid(failure) => invalid(failure, &mut out)?,
             Self::Missing(failure) => missing(failure, &mut out)?,
             Self::Conflict(failure) => conflict(failure, &mut out)?,
-            Self::Exhausted(Exhausted::NoRoom { why }) => out.maybe("why", why.as_ref())?,
+            Self::Exhausted(Exhausted::NoRoom { why, lacks }) => {
+                out.maybe("why", why.as_ref())?;
+                if !lacks.is_empty() {
+                    out.field("lacks", lacks)?;
+                }
+            }
+            Self::Unavailable(Unavailable::NoFirmwareThere { architecture }) => {
+                out.field("architecture", architecture)?
+            }
             Self::Forbidden(Forbidden::ReservedInTheFabric { vni, targets }) => {
                 out.maybe("vni", vni.as_ref())?;
                 out.field("targets", targets)?
@@ -675,6 +716,15 @@ fn conflict<M: SerializeMap>(failure: &Conflict, out: &mut Object<M>) -> Result<
         Conflict::NetConnected { machine, net } => {
             out.field("machine", machine)?;
             out.field("net", net)
+        }
+        Conflict::OtherArchitecture {
+            disk,
+            disk_architecture,
+            machine,
+        } => {
+            out.field("disk", disk)?;
+            out.field("diskArchitecture", disk_architecture)?;
+            out.field("machine", machine)
         }
         Conflict::NoEndpointThere { node } => out.field("node", node),
         Conflict::NoInit { machine } => out.field("machine", machine),
