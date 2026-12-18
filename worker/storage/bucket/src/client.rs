@@ -310,6 +310,29 @@ impl Client {
         self.written(key, body, headers).await
     }
 
+    /// As [`Client::append`], only if the object there is still the writing
+    /// `tag` names (`If-Match`): the tail's fence kept on an append.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::append`]; [`Error::PreconditionFailed`] when the object
+    /// is another writing.
+    pub async fn append_if(
+        &self,
+        key: &Key,
+        offset: u64,
+        body: Bytes,
+        tag: &ETag,
+    ) -> Result<ETag, Error> {
+        let mut headers = whole(&body)?;
+        headers.insert(
+            HeaderName::from_static("x-amz-write-offset-bytes"),
+            header(&offset.to_string())?,
+        );
+        headers.insert(http::header::IF_MATCH, header(tag.as_str())?);
+        self.written(key, body, headers).await
+    }
+
     async fn written(&self, key: &Key, body: Bytes, headers: HeaderMap) -> Result<ETag, Error> {
         let (status, answer, response) = self
             .inner

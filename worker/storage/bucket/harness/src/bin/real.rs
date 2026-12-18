@@ -329,7 +329,7 @@ async fn by_in_flight(store: &Store, segment: &Key, out: &mut String) -> Result<
         out,
         "\n#### Reads of 4 KiB by requests in flight, as many connections opened ahead\n\n| in flight | reads/s | {HEADS} | 4 MiB pieces GiB/s | their {HEADS} |\n|---|---|{HEADS_RULE}|---|{HEADS_RULE}|"
     )?;
-    for in_flight in [1_u64, 16, 64, 256] {
+    for in_flight in [1_u64, 16, 64, 96, 128, 192, 256] {
         let fetcher = store
             .fetcher(fixed(usize::try_from(in_flight).unwrap_or(1), Hedge::Off))
             .await?;
@@ -516,10 +516,25 @@ async fn appends_asked(
     );
     let present = store.key("asked/present")?;
     written.push(present.clone());
-    client
+    let first = client
         .put(&present, Bytes::from_static(b"12345"), &Condition::Always)
         .await?;
     let wrong = told(client.append(&present, 3, Bytes::from_static(b"x")).await);
+    let matching = client
+        .append_if(&present, 5, Bytes::from_static(b"6"), &first)
+        .await;
+    let next = matching.as_ref().ok().cloned();
+    let matched = told(matching);
+    let stale = told(
+        client
+            .append_if(&present, 6, Bytes::from_static(b"7"), &first)
+            .await,
+    );
+    let tag_moved = match next {
+        Some(next) if next != first => "a new tag",
+        Some(_) => "the same tag",
+        None => "no tag",
+    };
     let empty = told(client.append(&present, 5, Bytes::new()).await);
     let absent_past = store.key("asked/absent-past")?;
     written.push(absent_past.clone());
@@ -530,7 +545,7 @@ async fn appends_asked(
     );
     writeln!(
         out,
-        "\n#### Appends the documents leave open\n\n| asked | answer |\n|---|---|\n| append at 0 to an absent object | {at_zero} |\n| append at 5 to an absent object | {past} |\n| append at 3 to an object of 5 bytes | {wrong} |\n| an empty append | {empty} |"
+        "\n#### Appends the documents leave open\n\n| asked | answer |\n|---|---|\n| append at 0 to an absent object | {at_zero} |\n| append at 5 to an absent object | {past} |\n| append at 3 to an object of 5 bytes | {wrong} |\n| an empty append | {empty} |\n| append on If-Match of the tag there | {matched}, {tag_moved} |\n| append on If-Match of an older tag | {stale} |"
     )?;
     Ok(())
 }

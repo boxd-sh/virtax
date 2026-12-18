@@ -476,6 +476,12 @@ impl S3 for Store {
         }
         let data = match write_offset_bytes {
             None => data,
+            Some(offset) if there.is_none() && offset > 0 => {
+                return Err(s3_error!(
+                    NoSuchKey,
+                    "an append past 0 to no object (as AWS answers)"
+                ));
+            }
             Some(offset) => {
                 let had = there.map_or(0, |kept| size(&kept.data));
                 if offset != had {
