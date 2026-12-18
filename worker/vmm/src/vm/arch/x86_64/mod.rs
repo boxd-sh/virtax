@@ -80,6 +80,7 @@ pub fn watch(
 ) {
 }
 pub const PROCESSORS_FIRST: bool = false;
+pub const CHIPS_BEFORE_DEVICES: bool = false;
 
 pub struct Irqchip;
 
