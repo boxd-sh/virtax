@@ -1117,5 +1117,6 @@ impl Drop for Transport {
 }
 
 #[cfg(test)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 #[path = "transport_tests.rs"]
 mod tests;

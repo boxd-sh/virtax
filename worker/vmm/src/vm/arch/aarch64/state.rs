@@ -5,21 +5,84 @@
 //! it was saved.
 
 use anyhow::Context;
-use kvm_bindings::{KVM_REG_SIZE_MASK, KVM_REG_SIZE_SHIFT, RegList, kvm_mp_state};
+use kvm_bindings::{
+    KVM_REG_ARM64, KVM_REG_ARM64_SYSREG, KVM_REG_SIZE_MASK, KVM_REG_SIZE_SHIFT, KVM_REG_SIZE_U64,
+    RegList, kvm_mp_state,
+};
 use kvm_ioctls::{Kvm, VcpuFd, VmFd};
 
+use super::cpu;
 use super::gic::{self, Irqchip};
-use super::shown::Shown;
+use super::shown::{REGISTERS, Register, Shown};
 use crate::proto::saved;
 
 const MOST_REGISTERS: usize = 500;
 
-pub struct Host;
+pub struct Host {
+    shown: Shown,
+}
 
 impl Host {
-    pub fn new(_kvm: &Kvm) -> anyhow::Result<Self> {
-        Ok(Self)
+    pub fn new(kvm: &Kvm) -> anyhow::Result<Self> {
+        Ok(Self {
+            shown: offered(kvm)?,
+        })
     }
+}
+
+fn identity(register: Register) -> u64 {
+    let (op0, op1, crn, crm, op2) = register.encoding();
+    KVM_REG_ARM64
+        | KVM_REG_SIZE_U64
+        | u64::from(KVM_REG_ARM64_SYSREG)
+        | (op0 << 14)
+        | (op1 << 11)
+        | (crn << 7)
+        | (crm << 3)
+        | op2
+}
+
+/// What a processor of this host is given when it is made: every ID register
+/// as KVM sets it for a new machine, which shows it all this host has.
+fn offered(kvm: &Kvm) -> anyhow::Result<Shown> {
+    static OFFERED: std::sync::OnceLock<Shown> = std::sync::OnceLock::new();
+    if let Some(shown) = OFFERED.get() {
+        return Ok(shown.clone());
+    }
+    let shown = read_offered(kvm)?;
+    Ok(OFFERED.get_or_init(|| shown).clone())
+}
+
+fn read_offered(kvm: &Kvm) -> anyhow::Result<Shown> {
+    let vm = kvm
+        .create_vm()
+        .context("cannot make a machine to read this host's processor")?;
+    let vcpu = vm.create_vcpu(0)?;
+    cpu::init(&vm, &vcpu, true)?;
+    let mut values = Vec::new();
+    for register in REGISTERS {
+        let mut value = [0; 8];
+        if vcpu.get_one_reg(identity(register), &mut value).is_ok() {
+            values.push((register, u64::from_le_bytes(value)));
+        }
+    }
+    Ok(Shown::of(values))
+}
+
+impl Shown {
+    /// All this host can show a machine, as its KVM says.
+    pub fn here() -> anyhow::Result<Self> {
+        offered(&Kvm::new()?)
+    }
+}
+
+fn shown_of(processor: &saved::Processor) -> Shown {
+    Shown::of(REGISTERS.into_iter().filter_map(|register| {
+        let id = identity(register);
+        let saved = processor.registers.iter().find(|saved| saved.id == id)?;
+        let bytes: [u8; 8] = saved.value.as_slice().try_into().ok()?;
+        Some((register, u64::from_le_bytes(bytes)))
+    }))
 }
 
 fn width(id: u64) -> usize {
@@ -52,11 +115,17 @@ pub fn save_processor(vcpu: &VcpuFd, _host: &Host) -> anyhow::Result<saved::Proc
 pub fn restore_processor(
     vcpu: &VcpuFd,
     saved: &saved::Processor,
-    _host: &Host,
+    host: &Host,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         !saved.registers.is_empty(),
         "the state holds no registers of an arm64 processor"
+    );
+    let missing = shown_of(saved).lacks(&host.shown);
+    anyhow::ensure!(
+        missing.is_empty(),
+        "this host's processor lacks what the machine was shown: {}",
+        missing.join(", ")
     );
     for register in &saved.registers {
         vcpu.set_one_reg(register.id, &register.value)
@@ -98,12 +167,31 @@ pub fn restore_chips(_vm: &VmFd, irqchip: &Irqchip, saved: &saved::Chips) -> any
     gic::saved::restore(irqchip, &saved.gic)
 }
 
-pub fn shown_here(_kvm: &Kvm, _count: u8) -> anyhow::Result<Shown> {
-    Ok(Shown)
+pub fn shown_here(kvm: &Kvm, _count: u8) -> anyhow::Result<Shown> {
+    offered(kvm)
 }
 
 pub fn shown_saved<'a>(
-    _saved: impl IntoIterator<Item = &'a saved::Processor>,
+    saved: impl IntoIterator<Item = &'a saved::Processor>,
 ) -> anyhow::Result<Shown> {
-    Ok(Shown)
+    saved
+        .into_iter()
+        .next()
+        .map(shown_of)
+        .context("the state holds no processor")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "reads this host's processor: needs KVM on arm64"]
+    fn this_host_shows_its_processor_and_lacks_nothing_of_it() {
+        let here = Shown::here().unwrap();
+        println!("this host shows: {here}");
+        assert!(here.to_string().starts_with("MIDR_EL1 0x"));
+        assert!(here.lacks(&here).is_empty());
+        assert_eq!(here.to_string().parse::<Shown>().unwrap(), here);
+    }
 }

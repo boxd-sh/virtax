@@ -1500,4 +1500,5 @@ mod reached {
 mod untouched_tests;
 
 #[cfg(test)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, unused_imports))]
 mod mend_tests;
