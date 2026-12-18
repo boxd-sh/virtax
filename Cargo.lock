@@ -5653,6 +5653,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-s3-spike"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "jiff",
+ "reqwest",
+ "rustls",
+ "sha2 0.11.1",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "virtax-services-try"
 version = "0.0.0"
 dependencies = [

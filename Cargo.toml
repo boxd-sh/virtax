@@ -34,6 +34,7 @@ members = [
     "worker/storage/pool",
     "worker/storage/pool/read",
     "worker/storage/pool/try",
+    "worker/storage/try/s3-spike",
     "worker/try/stand-in",
     "worker/vmm",
     "worker/vmm/try/channel-guest",
