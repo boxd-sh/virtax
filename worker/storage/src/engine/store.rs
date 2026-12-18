@@ -344,6 +344,26 @@ impl KeepQueue {
         }
     }
 
+    /// Takes out every chunk of `store` waiting to be kept, ending its
+    /// fetch: a copy of what the pool has, fetched again when it is read.
+    fn withdraw(&self, store: &LayerStore) {
+        let mut taken = Vec::new();
+        {
+            let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            let all = std::mem::take(&mut waiting.0);
+            for stored in all {
+                match std::ptr::eq(Arc::as_ptr(&stored.store), store) {
+                    true => taken.push(stored),
+                    false => waiting.0.push_back(stored),
+                }
+            }
+        }
+        for stored in taken {
+            self.went(stored.store.chunk);
+            store.fetch_ended(stored.fetch.chunk);
+        }
+    }
+
     fn went(&self, bytes: u64) {
         self.bytes.fetch_sub(bytes, Ordering::AcqRel);
     }
@@ -381,6 +401,9 @@ pub struct LayerStore {
     have_file: Mutex<Option<File>>,
     fetching: Mutex<HashMap<u64, Arc<Fetch>>>,
     fetched: Condvar,
+    /// Set while a drop lets go of local copies: a chunk that comes whole is
+    /// handed to its readers and not kept.
+    dropping: std::sync::atomic::AtomicBool,
     writer: Keeping,
 }
 
@@ -515,6 +538,7 @@ impl LayerStore {
             have_file: Mutex::new(None),
             fetching: Mutex::new(HashMap::new()),
             fetched: Condvar::new(),
+            dropping: std::sync::atomic::AtomicBool::new(false),
             writer,
         });
         if keep {
@@ -680,9 +704,13 @@ impl LayerStore {
     /// it, and every fetched chunk is forgotten. The new record is on the disk
     /// and the files below `to` are set aside before this answers, so a chunk
     /// fetched after it is kept in a file of its own; it answers the files
-    /// set aside, which the caller deletes.
+    /// set aside, which the caller deletes. Chunks still waiting to be kept
+    /// are let go of, not kept: it waits only for those a keeper has in hand.
     pub fn drop_below(&self, to: u64) -> Result<Vec<PathBuf>, StoreError> {
+        self.dropping.store(true, Ordering::Release);
+        self.writer.handle.queue.withdraw(self);
         self.fetches_ended();
+        self.dropping.store(false, Ordering::Release);
         let from = self.local_from();
         let local_from = if from == u64::MAX { from } else { from.max(to) };
         if local_from != from {
@@ -1122,7 +1150,7 @@ impl LayerStore {
                 store: Arc::clone(self),
                 fetch: Arc::clone(fetch),
             };
-            if self.writer.offer(stored).is_err() {
+            if self.dropping.load(Ordering::Acquire) || self.writer.offer(stored).is_err() {
                 self.fetch_ended(fetch.chunk);
             }
         }
@@ -1979,6 +2007,54 @@ mod tests {
             &mut inside,
         );
         assert_eq!(inside, [3; 3]);
+    }
+
+    /// A drop does not wait for chunks still waiting to be kept: it takes
+    /// them out, they are not kept, and a read after it fetches them again.
+    #[test]
+    fn a_drop_takes_out_the_chunks_waiting_to_be_kept_and_does_not_wait_for_them() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let bytes = layer_bytes();
+        let (kept, _queue) = Keeping::new(u64::MAX);
+        let (store, _pool) = pooled_store(root.path(), kept.clone(), &bytes);
+        let mut read = vec![0; bytes.len()];
+        store.read(0, &mut read).expect("a read of every chunk");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while kept.held().0 < bytes.len() as u64 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            kept.held().0,
+            bytes.len() as u64,
+            "every chunk waits, and no keeper takes it"
+        );
+        let dropping = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || store.drop_below(0).expect("the drop"))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dropping.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            dropping.is_finished(),
+            "the drop did not wait for the queue"
+        );
+        for path in dropping.join().expect("the drop") {
+            let _ = fs::remove_file(path);
+        }
+        assert_eq!(kept.held().0, 0, "nothing waits to be kept");
+        assert!(
+            kept.next(Duration::from_millis(50)).is_none(),
+            "the queue is empty"
+        );
+        assert!(
+            (0..4).all(|chunk| !store.has(chunk)),
+            "none of them was kept"
+        );
+        let mut again = vec![0; 4096];
+        store.read(8192, &mut again).expect("a read after the drop");
+        assert_eq!(again, bytes[8192..8192 + 4096], "the pool's bytes again");
     }
 
     #[test]
