@@ -5095,6 +5095,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-bucket"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "virtax-cli"
 version = "0.0.0"
 dependencies = [
@@ -5724,6 +5733,7 @@ dependencies = [
  "tower",
  "tracing",
  "vhost",
+ "virtax-bucket",
  "virtax-host-module",
  "virtax-machine",
  "virtax-pool",

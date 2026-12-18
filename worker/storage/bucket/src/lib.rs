@@ -1,0 +1,575 @@
+//! A pool volume that is a bucket of an S3-compatible object store. Its
+//! places are the cluster's segments, as on any pool volume; each segment is
+//! kept as pieces of [`Settings::piece`] bytes, one object each. A piece is
+//! only ever written whole: what the engine writes is merged into the piece
+//! it falls in, here, and the piece is put when it is full or when the
+//! engine flushes. The one piece a live layer's log is still filling, its
+//! tail, is put again each time it grows, on the condition that it is still
+//! the writing this worker made last.
+
+mod memory;
+mod objects;
+mod probe;
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::time::{Duration, Instant};
+
+pub use memory::MemoryObjects;
+pub use objects::{Condition, ETag, Failure, Objects, Read};
+pub use probe::{Probed, Refusal, probe};
+
+/// What a bucket pool volume did not do.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct BucketError(pub String);
+
+/// How a bucket pool volume is laid out and how long it waits.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// Where in the bucket this pool volume's objects are.
+    pub prefix: String,
+    /// How much of the bucket the cluster hands out as this volume.
+    pub size: u64,
+    /// The cluster's segment, which pieces divide.
+    pub segment: u64,
+    /// One object's bytes.
+    pub piece: u64,
+    /// How long one request may take, its client's own retries within it.
+    pub request: Duration,
+    /// How long the volume goes on asking before what it was asked fails:
+    /// as long as a pool volume's paths may take to change.
+    pub patience: Duration,
+    /// Whether the store keeps conditional writes, as its probe found.
+    pub conditional: bool,
+    /// How many tails this worker keeps once they are in the bucket, so
+    /// that the next writing of each needs no read of it.
+    pub tails_kept: usize,
+}
+
+/// One object's bytes, unless a pool volume says otherwise.
+pub const PIECE: u64 = 4 << 20;
+const REQUEST: Duration = Duration::from_secs(30);
+const PATIENCE: Duration = Duration::from_secs(150);
+const TAILS_KEPT: usize = 64;
+const AGAIN_AFTER: Duration = Duration::from_secs(1);
+
+impl Settings {
+    pub fn new(prefix: impl Into<String>, size: u64, segment: u64) -> Self {
+        Self {
+            prefix: prefix.into(),
+            size,
+            segment,
+            piece: PIECE,
+            request: REQUEST,
+            patience: PATIENCE,
+            conditional: true,
+            tails_kept: TAILS_KEPT,
+        }
+    }
+}
+
+/// A piece this worker writes: its bytes as far as written, and what the
+/// bucket last took of it.
+struct Piece {
+    data: Vec<u8>,
+    len: usize,
+    etag: Option<ETag>,
+    /// Written since its last put began.
+    dirty: bool,
+    putting: bool,
+}
+
+#[derive(Default)]
+struct State {
+    pieces: HashMap<u64, Piece>,
+    /// The tails in the bucket that are kept, oldest first.
+    kept: VecDeque<u64>,
+    putting: usize,
+    /// Why a put failed since the last flush; that flush fails, once.
+    failed: Option<String>,
+    /// Why a put was refused on its condition: another worker wrote the
+    /// tail, and nothing more of it is written here.
+    fenced: Option<String>,
+}
+
+struct Inner {
+    objects: Arc<dyn Objects>,
+    settings: Settings,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+/// A put to begin once the state's lock is let go.
+struct Put {
+    id: u64,
+    data: bytes::Bytes,
+    condition: Condition,
+}
+
+#[derive(Clone)]
+pub struct BucketPool {
+    inner: Arc<Inner>,
+}
+
+pub type ReadDone = Box<dyn FnOnce(Result<Vec<u8>, BucketError>) + Send>;
+
+impl BucketPool {
+    pub fn new(objects: Arc<dyn Objects>, settings: Settings) -> Self {
+        assert!(
+            settings.piece > 0 && settings.segment % settings.piece == 0,
+            "a piece divides a segment"
+        );
+        Self {
+            inner: Arc::new(Inner {
+                objects,
+                settings,
+                state: Mutex::default(),
+                changed: Condvar::new(),
+            }),
+        }
+    }
+
+    pub fn size(&self) -> u64 {
+        self.inner.settings.size
+    }
+
+    pub fn block(&self) -> u32 {
+        4096
+    }
+
+    /// The object that holds piece `id`: its segment, and its place in it.
+    pub fn key(&self, id: u64) -> String {
+        self.inner.key(id)
+    }
+
+    pub fn write(&self, at: u64, data: &[u8]) -> Result<(), BucketError> {
+        let mut puts = Vec::new();
+        for (id, within, from, len) in self.inner.spans(at, data.len()) {
+            self.inner
+                .ensure(id, within == 0 && len == self.inner.piece())?;
+            let mut state = self.inner.lock();
+            if let Some(why) = &state.fenced {
+                return Err(BucketError(why.clone()));
+            }
+            let piece = state.pieces.get_mut(&id).expect("ensured");
+            piece.data[within..within + len].copy_from_slice(&data[from..from + len]);
+            piece.len = piece.len.max(within + len);
+            piece.dirty = true;
+            let full = piece.len == piece.data.len();
+            state.kept.retain(|kept| *kept != id);
+            if full && let Some(put) = self.inner.begin(&mut state, id) {
+                puts.push(put);
+            }
+        }
+        for put in puts {
+            Inner::issue(&self.inner, put, Instant::now());
+        }
+        Ok(())
+    }
+
+    pub fn write_zeroes(&self, at: u64, len: u64) -> Result<(), BucketError> {
+        let mut done = 0u64;
+        while done < len {
+            let step = (len - done).min(self.inner.settings.piece);
+            let zeroes = vec![0u8; usize::try_from(step).expect("a piece fits")];
+            self.write(at + done, &zeroes)?;
+            done += step;
+        }
+        Ok(())
+    }
+
+    /// Makes every write before it safe: each piece written since its last
+    /// put is put, and the flush waits for every put to be answered.
+    pub fn flush(&self) -> Result<(), BucketError> {
+        let until = Instant::now() + self.inner.settings.patience * 2;
+        loop {
+            let puts = {
+                let mut state = self.inner.lock();
+                if let Some(why) = &state.fenced {
+                    return Err(BucketError(why.clone()));
+                }
+                if let Some(why) = state.failed.take() {
+                    return Err(BucketError(why));
+                }
+                let ids: Vec<u64> = state
+                    .pieces
+                    .iter()
+                    .filter(|(_, piece)| piece.dirty && !piece.putting)
+                    .map(|(id, _)| *id)
+                    .collect();
+                if ids.is_empty() && state.putting == 0 {
+                    return Ok(());
+                }
+                let puts: Vec<Put> = ids
+                    .into_iter()
+                    .filter_map(|id| self.inner.begin(&mut state, id))
+                    .collect();
+                if puts.is_empty() {
+                    let (state, _) = self
+                        .inner
+                        .changed
+                        .wait_timeout(state, Duration::from_millis(100))
+                        .unwrap_or_else(PoisonError::into_inner);
+                    drop(state);
+                }
+                puts
+            };
+            for put in puts {
+                Inner::issue(&self.inner, put, Instant::now());
+            }
+            if Instant::now() > until {
+                return Err(BucketError(String::from(
+                    "the bucket did not take what was written in time",
+                )));
+            }
+        }
+    }
+
+    pub fn read(&self, at: u64, into: &mut [u8]) -> Result<(), BucketError> {
+        let (sent, came) = mpsc::channel();
+        self.read_into_then(
+            at,
+            vec![0; into.len()],
+            Box::new(move |read| {
+                let _ = sent.send(read);
+            }),
+        );
+        let read = came
+            .recv()
+            .map_err(|_| BucketError(String::from("the read was never answered")))??;
+        into.copy_from_slice(&read);
+        Ok(())
+    }
+
+    pub fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        self.read_into_then(at, vec![0; len], done);
+    }
+
+    /// Reads `into.len()` bytes at `at` into `into`. A read within one piece
+    /// goes into `into` itself; one across pieces reads each and joins them.
+    pub fn read_into_then(&self, at: u64, mut into: Vec<u8>, done: ReadDone) {
+        // What this worker is writing is read from what it holds, as the
+        // bucket has it or will; only the rest is asked of the bucket.
+        let asked: Vec<(u64, usize, usize, usize)> = {
+            let state = self.inner.lock();
+            self.inner
+                .spans(at, into.len())
+                .into_iter()
+                .filter(|(id, within, from, len)| match state.pieces.get(id) {
+                    Some(piece) => {
+                        into[*from..*from + *len]
+                            .copy_from_slice(&piece.data[*within..*within + *len]);
+                        false
+                    }
+                    None => true,
+                })
+                .collect()
+        };
+        match asked.as_slice() {
+            [] => done(Ok(into)),
+            [(id, within, 0, len)] if *len == into.len() => {
+                Inner::fetch(&self.inner, *id, *within as u64, into, Instant::now(), done);
+            }
+            _ => {
+                let total = asked.len();
+                let joined = Arc::new(Mutex::new((into, 0usize, None::<BucketError>, Some(done))));
+                for (id, within, from, len) in asked {
+                    let joined = Arc::clone(&joined);
+                    Inner::fetch(
+                        &self.inner,
+                        id,
+                        within as u64,
+                        vec![0; len],
+                        Instant::now(),
+                        Box::new(move |read| {
+                            let mut joined = joined.lock().unwrap_or_else(PoisonError::into_inner);
+                            match read {
+                                Ok(bytes) => joined.0[from..from + len].copy_from_slice(&bytes),
+                                Err(error) => joined.2 = Some(error),
+                            }
+                            joined.1 += 1;
+                            if joined.1 == total
+                                && let Some(done) = joined.3.take()
+                            {
+                                let into = std::mem::take(&mut joined.0);
+                                let failed = joined.2.take();
+                                drop(joined);
+                                done(match failed {
+                                    Some(error) => Err(error),
+                                    None => Ok(into),
+                                });
+                            }
+                        }),
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Inner {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn piece(&self) -> usize {
+        usize::try_from(self.settings.piece).expect("a piece fits in memory")
+    }
+
+    fn key(&self, id: u64) -> String {
+        let pieces = self.settings.segment / self.settings.piece;
+        format!(
+            "{}/{:08x}/{:02x}",
+            self.settings.prefix,
+            id / pieces,
+            id % pieces
+        )
+    }
+
+    /// The pieces `[at, at + len)` falls in: each piece's id, where in it,
+    /// where in the caller's bytes, and how many.
+    fn spans(&self, at: u64, len: usize) -> Vec<(u64, usize, usize, usize)> {
+        let piece = self.settings.piece;
+        let mut spans = Vec::new();
+        let mut done = 0usize;
+        while done < len {
+            let place = at + done as u64;
+            let within = place % piece;
+            let step =
+                usize::try_from((piece - within).min((len - done) as u64)).expect("a span fits");
+            spans.push((
+                place / piece,
+                usize::try_from(within).expect("a piece fits"),
+                done,
+                step,
+            ));
+            done += step;
+        }
+        spans
+    }
+
+    /// Has piece `id` held here, read from the bucket first unless it is
+    /// to be written whole.
+    fn ensure(self: &Arc<Self>, id: u64, whole: bool) -> Result<(), BucketError> {
+        if self.lock().pieces.contains_key(&id) {
+            return Ok(());
+        }
+        let (data, len) = match whole {
+            true => (vec![0; self.piece()], 0),
+            false => {
+                let (sent, came) = mpsc::channel();
+                Inner::fetch_counted(
+                    self,
+                    id,
+                    0,
+                    vec![0; self.piece()],
+                    Instant::now(),
+                    Box::new(move |read| {
+                        let _ = sent.send(read);
+                    }),
+                );
+                came.recv()
+                    .map_err(|_| BucketError(String::from("the read was never answered")))??
+            }
+        };
+        self.lock().pieces.entry(id).or_insert(Piece {
+            data,
+            len,
+            etag: None,
+            dirty: false,
+            putting: false,
+        });
+        Ok(())
+    }
+
+    /// Begins the put of piece `id`, unless one is under way.
+    fn begin(&self, state: &mut State, id: u64) -> Option<Put> {
+        let piece = state.pieces.get_mut(&id)?;
+        if piece.putting {
+            return None;
+        }
+        piece.putting = true;
+        piece.dirty = false;
+        let condition = match (&piece.etag, self.settings.conditional) {
+            (Some(etag), true) => Condition::IfMatch(etag.clone()),
+            _ => Condition::Always,
+        };
+        let data = bytes::Bytes::copy_from_slice(&piece.data[..piece.len]);
+        state.putting += 1;
+        Some(Put {
+            id,
+            data,
+            condition,
+        })
+    }
+
+    fn issue(inner: &Arc<Self>, put: Put, first: Instant) {
+        let key = inner.key(put.id);
+        let by = Instant::now() + inner.settings.request;
+        let again = Arc::clone(inner);
+        let (data, condition, id) = (put.data.clone(), put.condition.clone(), put.id);
+        inner.objects.write(
+            &key,
+            put.data,
+            put.condition,
+            by,
+            Box::new(move |written| {
+                again.put(
+                    Put {
+                        id,
+                        data,
+                        condition,
+                    },
+                    first,
+                    written,
+                )
+            }),
+        );
+    }
+
+    fn put(self: Arc<Self>, put: Put, first: Instant, written: Result<ETag, Failure>) {
+        let retry = match written {
+            Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+                if first.elapsed() < self.settings.patience =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if retry {
+            let inner = Arc::clone(&self);
+            std::thread::spawn(move || {
+                std::thread::sleep(AGAIN_AFTER);
+                Inner::issue(&inner, put, first);
+            });
+            return;
+        }
+        let mut state = self.lock();
+        state.putting -= 1;
+        let key = self.key(put.id);
+        let tails_kept = self.settings.tails_kept;
+        let Some(piece) = state.pieces.get_mut(&put.id) else {
+            self.changed.notify_all();
+            return;
+        };
+        piece.putting = false;
+        let (clean, refusal) = match written {
+            Ok(etag) => {
+                piece.etag = Some(etag);
+                (!piece.dirty, None)
+            }
+            Err(Failure::Refused) => {
+                piece.dirty = true;
+                (
+                    false,
+                    Some((
+                        true,
+                        format!(
+                            "the bucket refused to write {key} again: another worker wrote it since this one did, so this one writes no more of it"
+                        ),
+                    )),
+                )
+            }
+            Err(failure) => {
+                piece.dirty = true;
+                (
+                    false,
+                    Some((false, format!("the bucket did not take {key}: {failure}"))),
+                )
+            }
+        };
+        let full = piece.len == piece.data.len();
+        match refusal {
+            Some((true, why)) => state.fenced = Some(why),
+            Some((false, why)) => state.failed = Some(why),
+            None => {}
+        }
+        if clean {
+            match full {
+                true => {
+                    state.pieces.remove(&put.id);
+                }
+                false => {
+                    state.kept.push_back(put.id);
+                    while state.kept.len() > tails_kept {
+                        let Some(oldest) = state.kept.pop_front() else {
+                            break;
+                        };
+                        if state
+                            .pieces
+                            .get(&oldest)
+                            .is_some_and(|piece| !piece.dirty && !piece.putting)
+                        {
+                            state.pieces.remove(&oldest);
+                        }
+                    }
+                }
+            }
+        }
+        self.changed.notify_all();
+    }
+
+    /// Reads part of piece `id` from the bucket into `into`, asking again
+    /// within the volume's patience; what the object does not have reads as
+    /// zeroes.
+    fn fetch(inner: &Arc<Self>, id: u64, from: u64, into: Vec<u8>, first: Instant, done: ReadDone) {
+        Inner::fetch_counted(
+            inner,
+            id,
+            from,
+            into,
+            first,
+            Box::new(move |read| done(read.map(|(into, _)| into))),
+        );
+    }
+
+    /// As [`Inner::fetch`], answering too how many bytes the object had there.
+    fn fetch_counted(
+        inner: &Arc<Self>,
+        id: u64,
+        from: u64,
+        into: Vec<u8>,
+        first: Instant,
+        done: CountedDone,
+    ) {
+        let key = inner.key(id);
+        let by = Instant::now() + inner.settings.request;
+        let again = Arc::clone(inner);
+        let len = into.len();
+        let asked = key.clone();
+        inner.objects.read(
+            &asked,
+            from,
+            into,
+            by,
+            Box::new(move |read| match read {
+                Ok((mut into, Read::Bytes(got))) => {
+                    let got = got.min(len);
+                    into[got..].fill(0);
+                    done(Ok((into, got)));
+                }
+                Ok((mut into, Read::Absent)) => {
+                    into.fill(0);
+                    done(Ok((into, 0)));
+                }
+                Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+                    if first.elapsed() < again.settings.patience =>
+                {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(AGAIN_AFTER);
+                        Inner::fetch_counted(&again, id, from, vec![0; len], first, done);
+                    });
+                }
+                Err(failure) => done(Err(BucketError(format!(
+                    "the bucket did not give {key}: {failure}"
+                )))),
+            }),
+        );
+    }
+}
+
+type CountedDone = Box<dyn FnOnce(Result<(Vec<u8>, usize), BucketError>) + Send>;
+
+#[cfg(test)]
+mod tests;

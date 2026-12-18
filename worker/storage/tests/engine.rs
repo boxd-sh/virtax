@@ -324,9 +324,40 @@ impl Cluster for View {
 struct Place {
     dir: tempfile::TempDir,
     pool: Arc<FilePool>,
+    /// With `VIRTAX_TEST_POOL=bucket`, the bucket every worker of the place
+    /// has a pool volume of, each worker its own: a bucket held in memory,
+    /// with `VIRTAX_TEST_BUCKET_MS` of latency a request.
+    bucket: Option<(
+        Arc<virtax_storage::bucket::MemoryObjects>,
+        virtax_storage::bucket::Settings,
+    )>,
     record: Record,
     segment: u64,
     chunk: u64,
+}
+
+/// The bucket a place's workers share when the suite runs on a bucket pool:
+/// pieces of a quarter of the place's segment, so that a segment has several.
+fn bucket_for(
+    size: u64,
+    segment: u64,
+) -> Option<(
+    Arc<virtax_storage::bucket::MemoryObjects>,
+    virtax_storage::bucket::Settings,
+)> {
+    if std::env::var("VIRTAX_TEST_POOL").as_deref() != Ok("bucket") {
+        return None;
+    }
+    let latency = std::env::var("VIRTAX_TEST_BUCKET_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(Duration::ZERO, Duration::from_millis);
+    let mut settings = virtax_storage::bucket::Settings::new("test/pool-a", size, segment);
+    settings.piece = (segment / 4).max(4096);
+    Some((
+        Arc::new(virtax_storage::bucket::MemoryObjects::with_latency(latency)),
+        settings,
+    ))
 }
 
 impl Place {
@@ -339,6 +370,7 @@ impl Place {
             record: Record::new("pool-a", pool_size, segment),
             dir,
             pool,
+            bucket: bucket_for(pool_size, segment),
             segment,
             chunk,
         }
@@ -349,7 +381,14 @@ impl Place {
     }
 
     fn worker(&self, node: &str) -> Arc<Engine> {
-        self.worker_on(node, Arc::clone(&self.pool) as Arc<dyn PoolIo>)
+        let pool: Arc<dyn PoolIo> = match &self.bucket {
+            Some((objects, settings)) => Arc::new(virtax_storage::bucket::BucketPool::new(
+                Arc::new(Arc::clone(objects)),
+                settings.clone(),
+            )),
+            None => Arc::clone(&self.pool) as Arc<dyn PoolIo>,
+        };
+        self.worker_on(node, pool)
     }
 
     fn worker_on(&self, node: &str, pool: Arc<dyn PoolIo>) -> Arc<Engine> {

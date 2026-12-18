@@ -1,4 +1,5 @@
 mod blocks;
+pub use virtax_bucket as bucket;
 pub mod config;
 pub mod engine;
 pub mod identity;

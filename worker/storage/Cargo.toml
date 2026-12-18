@@ -25,6 +25,7 @@ tracing.workspace = true
 vhost = { workspace = true, features = ["vhost-user-backend"] }
 virtax-host-module.workspace = true
 virtax-machine.workspace = true
+virtax-bucket.workspace = true
 virtax-pool.workspace = true
 opentelemetry.workspace = true
 tower.workspace = true
