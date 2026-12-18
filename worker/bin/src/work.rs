@@ -451,6 +451,47 @@ pub struct HeldMachine {
     /// for as long as it holds the disks.
     #[serde(default)]
     pub left: Vec<(VolumeName, crate::state::LiveLeft)>,
+    /// The volumes this worker's storage server has served for the machine:
+    /// only those can have writes that only a store gone with it had.
+    #[serde(default = "Served::by_a_build_before")]
+    pub served: Served,
+}
+
+/// The volumes of a held machine its storage server served. A held file of a
+/// build before keeps none, so every volume of its machines counts as
+/// served: the safe side, as a KnownStore of that build named them all.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Served(Option<Vec<VolumeName>>);
+
+impl Default for Served {
+    fn default() -> Self {
+        Self(Some(Vec::new()))
+    }
+}
+
+impl Served {
+    fn by_a_build_before() -> Self {
+        Self(None)
+    }
+
+    fn has(&self, volume: &VolumeName) -> bool {
+        self.0.as_ref().is_none_or(|served| served.contains(volume))
+    }
+
+    /// Adds `volumes`; says whether any was not there.
+    fn add(&mut self, volumes: &[VolumeName]) -> bool {
+        let Some(served) = self.0.as_mut() else {
+            return false;
+        };
+        let before = served.len();
+        for volume in volumes {
+            if !served.contains(volume) {
+                served.push(volume.clone());
+            }
+        }
+        served.len() != before
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -3477,21 +3518,28 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     }
 
     /// Tells a storage server whose store is new to it that the store is
-    /// known, naming every volume the record has open here: one whose live
-    /// layer is not in that store is not served from then
-    /// on, and its machine is stopped here.
+    /// known, naming every volume the record has open here that a storage
+    /// server served here before: one whose live layer is not in that store
+    /// is not served from then on, and its machine is stopped here. A disk
+    /// made or plugged since, never served, has nothing a store could have
+    /// taken with it, and is opened as any new disk once the store is known.
     fn know_store(&self, state: &State, node: &NodeName) {
         let heard = &self.shared.parts.link.heard;
         let Some(store) = heard.take_fresh_store() else {
             return;
         };
-        let volumes: Vec<VolumeName> = state
-            .volumes
-            .iter()
-            .filter(|(_, volume)| volume.open.as_ref() == Some(node))
-            .map(|(name, _)| name.clone())
-            .collect();
-        tracing::warn!(%store, open = volumes.len(), "the storage server's store is new to it: it is told the store is known, with every volume open here");
+        let volumes: Vec<VolumeName> = {
+            let held = lock(&self.shared.held);
+            state
+                .volumes
+                .iter()
+                .filter(|(_, volume)| volume.open.as_ref() == Some(node))
+                .map(|(name, _)| name)
+                .filter(|name| served_before(&held.0, name))
+                .cloned()
+                .collect()
+        };
+        tracing::warn!(%store, open = volumes.len(), "the storage server's store is new to it: it is told the store is known, with every volume open here that it served before");
         self.shared
             .parts
             .link
@@ -4931,7 +4979,32 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     /// Keeps held.json as the worker holds now: its bytes and generation
     /// taken under the guard, the file written once the guard is let go.
+    /// Notes as served every volume of a held machine that its storage
+    /// server says is warm; says whether any was not noted yet.
+    pub(super) fn mark_served(&self) -> bool {
+        let warm = self.parts.link.heard.read(|heard| heard.warm.clone());
+        let mut held = lock(&self.held);
+        let mut added = false;
+        for entry in held.0.values_mut() {
+            let serving: Vec<VolumeName> = entry
+                .volumes
+                .iter()
+                .filter(|volume| warm.contains(*volume))
+                .cloned()
+                .collect();
+            added |= entry.served.add(&serving);
+        }
+        added
+    }
+
+    /// Keeps what this worker holds, what its storage server has served noted
+    /// first: a volume served and not noted would not be named to a new store.
+    /// Every write of it before a machine can write its disks is synced: a
+    /// start's and a plug's at once, one in a held-still window as the window
+    /// ends (an arriving machine, whose disks the record has left by the
+    /// worker they came from, which no new store refuses).
     fn keep_held(&self, keeping: durable::Keeping) {
+        self.mark_served();
         let (bytes, generation, left) = {
             let held = lock(&self.held);
             (
@@ -5135,6 +5208,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// here: what this opens takes no write until it is resumed.
     async fn warm_as(&self, id: &MachineId, disks: &[Disk], held: bool) -> anyhow::Result<()> {
         let volumes: Vec<VolumeName> = disks.iter().map(|disk| disk.volume.clone()).collect();
+        self.until_heard(
+            WARMING,
+            "the storage server to say its store is known",
+            |_| false,
+            |heard| !heard.warms_wait(),
+        )
+        .await?;
         let behind = self.behind();
         if let Some((volume, live)) = volumes
             .iter()
@@ -10664,6 +10744,16 @@ fn steps(frozen: &[LayerName], here: Option<&LayerName>, named: &LayerName) -> V
         .and_then(|here| frozen.iter().position(|layer| layer == here))
         .map_or(&[][..], |at| &frozen[at + 1..]);
     after.iter().chain([named]).cloned().collect()
+}
+
+/// Whether a storage server served `volume` here before: so held for a
+/// machine, or held for none, which this worker cannot tell (the safe side).
+fn served_before(held: &BTreeMap<MachineId, HeldMachine>, volume: &VolumeName) -> bool {
+    let mut holding = held
+        .values()
+        .filter(|machine| machine.volumes.contains(volume))
+        .peekable();
+    holding.peek().is_none() || holding.any(|machine| machine.served.has(volume))
 }
 
 fn idle_volumes(

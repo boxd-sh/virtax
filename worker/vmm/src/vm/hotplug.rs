@@ -139,7 +139,6 @@ impl Device for Registers {
 }
 
 #[cfg(test)]
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 mod tests {
     use super::*;
     use crate::proto::saved;
@@ -189,15 +188,16 @@ mod tests {
     /// where the machine's driver of the old one may still reach, and that
     /// late eject never takes it away.
     #[test]
-    #[cfg(target_arch = "x86_64")]
     #[ignore = "needs /dev/kvm"]
     fn a_disk_plugged_again_by_the_same_name_is_neither_put_where_the_old_one_was_let_go_late_nor_ejected_with_it()
      {
-        let kvm = kvm_ioctls::Kvm::new().expect("KVM");
-        let vm = kvm.create_vm().expect("a VM");
-        vm.create_irq_chip().expect("an interrupt chip");
+        let vm = crate::vm::arch::machine_for_tests();
         let root = Arc::new(Mutex::new(Root::new()));
-        let hotplug = Arc::new(Hotplug::new(root.clone(), Arc::new(vm), 5));
+        let hotplug = Arc::new(Hotplug::new(
+            root.clone(),
+            Arc::new(vm),
+            crate::vm::arch::EVENT_INTERRUPT,
+        ));
         let mut registers = Registers(hotplug.clone());
         let old = lock(&root).free().expect("a free slot");
         assert!(lock(&root).place(old, disk("data")));

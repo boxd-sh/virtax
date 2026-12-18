@@ -35,6 +35,11 @@ pub struct Page {
 
 pub const KNOWS_RESUMES: u32 = 1;
 
+/// Where in the page an arm64 machine finds the processors it is given (256
+/// bits, four little-endian u64): right after the page's fields.
+pub const PROCESSORS_AT: u64 = std::mem::size_of::<Page>() as u64;
+const _: () = assert!(PROCESSORS_AT == 120);
+
 fn random<const N: usize>() -> anyhow::Result<[u8; N]> {
     let mut bytes = [0; N];
     let mut filled = 0;
@@ -136,7 +141,8 @@ mod tests {
     use super::*;
 
     fn memory() -> GuestMemoryMmap {
-        GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap()
+        GuestMemoryMmap::from_ranges(&[(GuestAddress(arch::COMEBACK & !0xf_ffff), 1 << 20)])
+            .unwrap()
     }
 
     fn generation(memory: &GuestMemoryMmap) -> [u8; GENERATION] {

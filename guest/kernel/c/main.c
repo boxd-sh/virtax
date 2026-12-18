@@ -14,9 +14,15 @@
 #include <linux/time64.h>
 #include <linux/timekeeping.h>
 #include <linux/workqueue.h>
+#ifdef CONFIG_X86
 #include <asm/nmi.h>
 
 #define VIRTAX_PAGE 0xd0000UL
+#else
+#include <linux/interrupt.h>
+#include <linux/mod_devicetable.h>
+#include <linux/platform_device.h>
+#endif
 #define VIRTAX_SIGNAL 40
 #define VIRTAX_RANDOM 64
 
@@ -102,12 +108,14 @@ static void restore(struct work_struct *work)
 
 static DECLARE_WORK(restoring, restore);
 
+#ifdef CONFIG_X86
 static void queue(struct irq_work *work)
 {
 	schedule_work(&restoring);
 }
 
 static DEFINE_IRQ_WORK(queueing, queue);
+#endif
 
 static bool changed(atomic64_t *seen_value, u64 now)
 {
@@ -116,6 +124,7 @@ static bool changed(atomic64_t *seen_value, u64 now)
 	return now != before && atomic64_cmpxchg(seen_value, before, now) == before;
 }
 
+#ifdef CONFIG_X86
 static int nmi(unsigned int type, struct pt_regs *regs)
 {
 	bool carried = changed(&seen, virtax_guest_sequence(page));
@@ -126,6 +135,8 @@ static int nmi(unsigned int type, struct pt_regs *regs)
 	irq_work_queue(&queueing);
 	return NMI_HANDLED;
 }
+
+#endif
 
 static ssize_t restored_show(struct kobject *object, struct kobj_attribute *attribute,
 			     char *buffer)
@@ -139,6 +150,8 @@ static ssize_t restored_show(struct kobject *object, struct kobj_attribute *attr
 }
 
 static struct kobj_attribute restored = __ATTR_RO_MODE(restored, 0444);
+
+#ifdef CONFIG_X86
 
 static int __init virtax_guest_init(void)
 {
@@ -187,5 +200,89 @@ static void __exit virtax_guest_exit(void)
 
 module_init(virtax_guest_init);
 module_exit(virtax_guest_exit);
+#else
+/*
+ * On arm64 the vmm names the page and its notice in the device tree, a node
+ * "virtax,comeback": the page is its first region and the notice an edge
+ * interrupt, where x86 has a page at a fixed address and an NMI.
+ */
+static irqreturn_t notice(int irq, void *unused)
+{
+	bool carried = changed(&seen, virtax_guest_sequence(page));
+	bool resumed = changed(&seen_resumes, virtax_guest_resumes(page));
+
+	if (!carried && !resumed)
+		return IRQ_NONE;
+	schedule_work(&restoring);
+	return IRQ_HANDLED;
+}
+
+static int virtax_guest_probe(struct platform_device *device)
+{
+	struct resource *region;
+	int irq, error;
+
+	region = platform_get_resource(device, IORESOURCE_MEM, 0);
+	if (!region || resource_size(region) < PAGE_SIZE)
+		return -ENODEV;
+	irq = platform_get_irq(device, 0);
+	if (irq < 0)
+		return irq;
+	page = memremap(region->start, PAGE_SIZE, MEMREMAP_WB);
+	if (!page)
+		return -ENOMEM;
+	if (!virtax_guest_ready(page)) {
+		error = -ENODEV;
+		goto unmap;
+	}
+	atomic64_set(&seen, virtax_guest_sequence(page));
+	last_sequence = atomic64_read(&seen);
+	atomic64_set(&seen_resumes, virtax_guest_resumes(page));
+	last_resumes = atomic64_read(&seen_resumes);
+	directory = kobject_create_and_add("virtax", kernel_kobj);
+	if (!directory) {
+		error = -ENOMEM;
+		goto unmap;
+	}
+	error = sysfs_create_file(directory, &restored.attr);
+	if (error)
+		goto remove;
+	error = request_irq(irq, notice, 0, "virtax", NULL);
+	if (error)
+		goto remove;
+	virtax_guest_know_resumes(page);
+	pr_info("ready at sequence %llu\n", last_sequence);
+	return 0;
+remove:
+	kobject_put(directory);
+unmap:
+	memunmap(page);
+	return error;
+}
+
+static void virtax_guest_remove(struct platform_device *device)
+{
+	free_irq(platform_get_irq(device, 0), NULL);
+	cancel_work_sync(&restoring);
+	kobject_put(directory);
+	memunmap(page);
+}
+
+static const struct of_device_id virtax_guest_ids[] = {
+	{ .compatible = "virtax,comeback" },
+	{}
+};
+MODULE_DEVICE_TABLE(of, virtax_guest_ids);
+
+static struct platform_driver virtax_guest_driver = {
+	.probe = virtax_guest_probe,
+	.remove = virtax_guest_remove,
+	.driver = {
+		.name = "virtax",
+		.of_match_table = virtax_guest_ids,
+	},
+};
+module_platform_driver(virtax_guest_driver);
+#endif
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("virtax in an oci machine: puts the clock and randomness right when the machine is carried on, then tells init; puts the clock right alone when it is resumed");

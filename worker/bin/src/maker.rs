@@ -243,6 +243,10 @@ impl Maker for Images {
                 digest: virtax_images::ImageDigest::new(digest.0.as_str()),
                 credentials: credentials(image),
                 size: image.size,
+                // The architecture the disk is asked for; until it comes with
+                // the making (Making.architecture), absent, which is x86-64:
+                // any worker makes the disk of any machine.
+                architecture: virtax_images::Architecture::X86_64,
             },
             Source::Url { url } => virtax_images::Source::Url { url: url.clone() },
         };
@@ -267,11 +271,13 @@ impl Maker for Images {
                             digest,
                             credentials,
                             size: _,
+                            architecture,
                         } => virtax_images::Source::Image {
                             image,
                             digest,
                             credentials,
                             size: (needs + ROOM).max(LEAST).next_multiple_of(MIB),
+                            architecture,
                         },
                         other => other,
                     };

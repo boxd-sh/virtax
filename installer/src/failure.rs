@@ -28,6 +28,14 @@ pub struct Applies {
     pub to: u32,
 }
 
+/// What a host holds of a first run that stopped before its cluster was whole, made with a state the run was not
+/// given: each thing to take off it with the command that removes it, in the order to run them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leftovers {
+    pub node: String,
+    pub take_off: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
     StateNotWhole {
@@ -36,6 +44,7 @@ pub enum Failure {
     },
     NotThisCluster {
         nodes: Vec<String>,
+        leftovers: Vec<Leftovers>,
     },
     NotTaken {
         why: virtax_license::Rejection,
@@ -110,7 +119,23 @@ impl Failure {
                         .join(", "),
                 ),
             ],
-            Self::NotThisCluster { nodes } => vec![("nodes", nodes.join(", "))],
+            Self::NotThisCluster { nodes, leftovers } => {
+                let mut details = vec![("nodes", nodes.join(", "))];
+                if !leftovers.is_empty() {
+                    details.push((
+                        "leftovers",
+                        leftovers
+                            .iter()
+                            .flat_map(|left| {
+                                left.take_off
+                                    .iter()
+                                    .map(move |thing| format!("\n    {}: {thing}", left.node))
+                            })
+                            .collect(),
+                    ));
+                }
+                details
+            }
             Self::NotTaken { why } => vec![("why", why.name().to_owned())],
             Self::RulesNotAgreed {
                 needs,
@@ -162,7 +187,8 @@ impl Failure {
         };
         let mut text = format!("{lead} {}\n", self.reason());
         for (name, value) in self.details() {
-            text.push_str(&format!("  {name}: {value}\n"));
+            let between = if value.starts_with('\n') { "" } else { " " };
+            text.push_str(&format!("  {name}:{between}{value}\n"));
         }
         text
     }

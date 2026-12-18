@@ -7,19 +7,52 @@ use virtax_vmm::vm::arch::Shown;
 use super::handover::{Handed, hand_over_ending, hand_over_named};
 use super::*;
 
+/// What processors show, in this architecture's words: x86-64's cpuid
+/// leaves, arm64's ID registers. The same cases in each: what the moving
+/// machine is shown, a worker that shows less, one that shows more, what the
+/// one that shows less lacks and what it does not, and a form this worker
+/// cannot read.
+#[cfg(not(target_arch = "aarch64"))]
+mod words {
+    pub const SHOWN: &str =
+        "leaf 0x7.0 Ebx 0x1, leaf 0x7.0 Ecx 0x80, leaf 0x80000008.0 Ebx 0x100000";
+    pub const LESS: &str = "leaf 0x7.0 Ebx 0xffffffff, leaf 0x80000008.0 Ebx 0x1";
+    pub const MORE: &str =
+        "leaf 0x7.0 Ebx 0xffffffff, leaf 0x7.0 Ecx 0xffffffff, leaf 0x80000008.0 Ebx 0xffffffff";
+    pub const LACKING: [&str; 2] = [
+        "leaf 0x7.0 Ecx 0x80 (bit 7)",
+        "leaf 0x80000008.0 Ebx 0x100000 (bit 20)",
+    ];
+    pub const NOT_LACKING: &str = "Ebx 0x1 ";
+    pub const UNREADABLE: &str = "leaf 0x7.0 Ecx 0x80 avx512f";
+}
+
+#[cfg(target_arch = "aarch64")]
+mod words {
+    pub const SHOWN: &str = "ID_AA64ISAR0_EL1 0x10, ID_AA64ISAR1_EL1 0x1, ID_AA64MMFR2_EL1 0x100";
+    pub const LESS: &str = "ID_AA64ISAR0_EL1 0x0, ID_AA64ISAR1_EL1 0x1, ID_AA64MMFR2_EL1 0x0";
+    pub const MORE: &str = "ID_AA64ISAR0_EL1 0x20, ID_AA64ISAR1_EL1 0x2, ID_AA64MMFR2_EL1 0x200";
+    pub const LACKING: [&str; 2] = [
+        "ID_AA64ISAR0_EL1 bits 4..7 0x1 (this host has 0x0)",
+        "ID_AA64MMFR2_EL1 bits 8..11 0x1 (this host has 0x0)",
+    ];
+    pub const NOT_LACKING: &str = "ID_AA64ISAR1_EL1";
+    pub const UNREADABLE: &str = "ID_AA64ISAR0_EL1 0x10 aes";
+}
+
 /// What the moving machine's processors show it where it runs.
-const SHOWN: &str = "leaf 0x7.0 Ebx 0x1, leaf 0x7.0 Ecx 0x80, leaf 0x80000008.0 Ebx 0x100000";
+const SHOWN: &str = words::SHOWN;
 
 /// What worker-1's processors can show a machine, for a machine named so:
 /// less than [`SHOWN`], the same, or more. `None` for every other machine,
 /// whose worker-1 does not know and so compares nothing.
 pub(super) fn here_for(machine: &str) -> Option<Shown> {
     let here = if machine.contains("shows-less") {
-        "leaf 0x7.0 Ebx 0xffffffff, leaf 0x80000008.0 Ebx 0x1"
+        words::LESS
     } else if machine.contains("shows-same") {
         SHOWN
     } else if machine.contains("shows-more") {
-        "leaf 0x7.0 Ebx 0xffffffff, leaf 0x7.0 Ecx 0xffffffff, leaf 0x80000008.0 Ebx 0xffffffff"
+        words::MORE
     } else {
         return None;
     };
@@ -83,8 +116,8 @@ async fn a_worker_whose_processors_show_less_refuses_the_machine_at_once_and_it_
     };
     for named in [
         "worker-1 can never run the machine",
-        "leaf 0x7.0 Ecx 0x80 (bit 7)",
-        "leaf 0x80000008.0 Ebx 0x100000 (bit 20)",
+        words::LACKING[0],
+        words::LACKING[1],
     ] {
         assert!(
             why.contains(named),
@@ -92,7 +125,7 @@ async fn a_worker_whose_processors_show_less_refuses_the_machine_at_once_and_it_
         );
     }
     assert!(
-        !why.contains("Ebx 0x1 "),
+        !why.contains(words::NOT_LACKING),
         "what worker-1 can show is not named: {why}"
     );
     assert!(
@@ -140,11 +173,8 @@ async fn a_machine_whose_worker_does_not_say_what_it_is_shown_moves_as_before() 
 /// one cannot read: it is not compared, and the restore decides.
 #[tokio::test]
 async fn a_machine_whose_shown_this_worker_cannot_read_moves_and_its_restore_decides() {
-    let Handed { expected, .. } = hand_over_named(
-        "shows-less-unread",
-        Some(built("leaf 0x7.0 Ecx 0x80 avx512f")),
-    )
-    .await;
+    let Handed { expected, .. } =
+        hand_over_named("shows-less-unread", Some(built(words::UNREADABLE))).await;
     assert_eq!(
         expected.len(),
         1,

@@ -866,9 +866,11 @@ impl Built {
             processors::SIZE,
             Arc::new(Mutex::new(processors::Registers(presence.clone()))),
         );
+        arch::watch(&presence, &guest, &vm);
         let buses = Arc::new(Buses {
             ports,
             memory: mmio,
+            psci: arch::Psci::new(&vm, room.cpus, presence.clone())?,
         });
 
         steps.mark("devices");
@@ -1500,5 +1502,4 @@ mod reached {
 mod untouched_tests;
 
 #[cfg(test)]
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, unused_imports))]
 mod mend_tests;

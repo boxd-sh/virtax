@@ -14,6 +14,8 @@ mod cpu;
 #[cfg(target_arch = "aarch64")]
 mod gic;
 #[cfg(target_arch = "aarch64")]
+mod psci;
+#[cfg(target_arch = "aarch64")]
 mod state;
 
 #[cfg(target_arch = "aarch64")]
@@ -33,12 +35,13 @@ mod machine {
 
     pub use super::gic::Irqchip;
     pub use super::layout::{COMEBACK, GENERATION, Stretch, ram};
+    pub use super::psci::Psci;
     pub use super::shown::{NotShown, Shown};
     pub use super::state::{
         Host, processor_as, restore_chips, restore_processor, save_chips, save_processor,
         shown_here, shown_saved,
     };
-    use super::{boot as loading, cpu, gic, layout};
+    use super::{boot as loading, cpu, gic, layout, psci};
     use crate::fitting::Boot;
     use crate::vm::bus::{Bus, Shared};
     use crate::vm::hotplug::{Event, Hotplug};
@@ -49,6 +52,18 @@ mod machine {
         crate::proto::saved::Architecture::Arm64;
 
     pub const PINS: u32 = gic::LINES;
+
+    /// A machine with nothing but its interrupt controller and one
+    /// processor (KVM takes no irqfd before its GIC is set up), for tests
+    /// that make devices against KVM.
+    #[cfg(test)]
+    pub fn machine_for_tests() -> VmFd {
+        let vm = Kvm::new().expect("KVM").create_vm().expect("a VM");
+        let irqchip = create(&vm).expect("a GICv3");
+        let vcpu = vm.create_vcpu(0).expect("a processor");
+        ready(&vm, &irqchip, &[vcpu]).expect("the GICv3 set up");
+        vm
+    }
     pub const PROCESSORS_FIRST: bool = true;
     pub const SERIAL_INTERRUPT: u32 = layout::SERIAL_SPI;
     pub const EVENT_INTERRUPT: u32 = line(layout::EVENT_SPI);
@@ -96,7 +111,24 @@ mod machine {
     }
 
     pub fn create(vm: &VmFd) -> anyhow::Result<Irqchip> {
-        gic::create(vm)
+        let irqchip = gic::create(vm)?;
+        psci::forward(vm)?;
+        Ok(irqchip)
+    }
+
+    /// Writes the processors the machine is given into the comeback page at
+    /// once, and tells it of each change: a machine carried on in the middle
+    /// of a resize is told the set this vmm holds, and ends at it.
+    pub fn watch(
+        presence: &crate::vm::processors::Presence,
+        memory: &GuestMemoryMmap,
+        vm: &Arc<VmFd>,
+    ) {
+        if let Err(error) = psci::write(memory, &presence.given_all()) {
+            tracing::warn!(%error, "cannot tell the machine which processors it has");
+        }
+        let (memory, vm) = (memory.clone(), vm.clone());
+        presence.watch(Box::new(move |given| psci::tell(&memory, &vm, given)));
     }
 
     pub fn ready(vm: &VmFd, irqchip: &Irqchip, vcpus: &[VcpuFd]) -> anyhow::Result<()> {
@@ -197,10 +229,12 @@ mod machine {
                 command_line,
                 initramfs,
             } => {
+                let given: Vec<bool> = (0..room.cpus).map(|id| id < cpus).collect();
+                psci::write(memory, &given)?;
                 let loaded = loading::load(
                     memory,
                     size,
-                    cpus,
+                    room.cpus,
                     &windows(size, room),
                     &loading::Kernel {
                         kernel,

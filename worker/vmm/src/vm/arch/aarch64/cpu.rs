@@ -17,10 +17,15 @@ pub fn core(index: u64) -> u64 {
     KVM_REG_ARM64 | KVM_REG_SIZE_U64 | u64::from(KVM_REG_ARM_CORE) | (index * 8 / 4)
 }
 
-pub fn init(vm: &VmFd, vcpu: &VcpuFd, first: bool) -> anyhow::Result<()> {
+pub fn preferred(vm: &VmFd) -> anyhow::Result<kvm_vcpu_init> {
     let mut init = kvm_vcpu_init::default();
     vm.get_preferred_target(&mut init)
         .context("this host's KVM names no processor to give a machine")?;
+    Ok(init)
+}
+
+pub fn init(vm: &VmFd, vcpu: &VcpuFd, first: bool) -> anyhow::Result<()> {
+    let mut init = preferred(vm)?;
     init.features[0] |= 1 << KVM_ARM_VCPU_PSCI_0_2;
     if !first {
         init.features[0] |= 1 << KVM_ARM_VCPU_POWER_OFF;
