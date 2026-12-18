@@ -4,7 +4,7 @@
 //! them does, or ignores them as one that has none.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -16,11 +16,14 @@ use crate::objects::{
 pub struct MemoryObjects {
     kept: Mutex<HashMap<String, (bytes::Bytes, ETag)>>,
     writings: AtomicU64,
-    /// How long each request takes to be answered.
-    pub latency: Duration,
+    /// How long each request takes to be answered, in nanoseconds.
+    latency: AtomicU64,
     /// Whether it keeps If-None-Match and If-Match.
-    pub ignores_conditions: bool,
+    ignores_conditions: bool,
+    /// While set, every request fails as a store that cannot be reached.
+    broken: AtomicBool,
     requests: AtomicU64,
+    read_bytes: AtomicU64,
 }
 
 impl MemoryObjects {
@@ -33,10 +36,46 @@ impl MemoryObjects {
     }
 
     pub fn with_latency(latency: Duration) -> Self {
-        Self {
-            latency,
-            ..Self::default()
-        }
+        let objects = Self::default();
+        objects.set_latency(latency);
+        objects
+    }
+
+    /// Sets how long each request from now on takes to be answered.
+    pub fn set_latency(&self, latency: Duration) {
+        let nanos = u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX);
+        self.latency.store(nanos, Ordering::Relaxed);
+    }
+
+    /// Makes every request fail, as a store that cannot be reached, or not.
+    pub fn set_broken(&self, broken: bool) {
+        self.broken.store(broken, Ordering::Relaxed);
+    }
+
+    /// How many bytes of objects it has given.
+    pub fn read_bytes(&self) -> u64 {
+        self.read_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Keeps `data` as the object `key`, as another writer would.
+    pub fn put(&self, key: &str, data: bytes::Bytes) {
+        let etag = ETag(format!(
+            "\"{}\"",
+            self.writings.fetch_add(1, Ordering::Relaxed)
+        ));
+        self.lock().insert(key.to_owned(), (data, etag));
+    }
+
+    /// Every object kept, by key in order: what a test compares before and
+    /// after to see that nothing was written.
+    pub fn snapshot(&self) -> Vec<(String, bytes::Bytes)> {
+        let mut all: Vec<(String, bytes::Bytes)> = self
+            .lock()
+            .iter()
+            .map(|(key, (data, _))| (key.clone(), data.clone()))
+            .collect();
+        all.sort();
+        all
     }
 
     /// The object `key` as kept, if any.
@@ -64,7 +103,7 @@ impl MemoryObjects {
     /// made and never past its deadline.
     fn later(&self, by: Instant, answer: impl FnOnce(bool) + Send + 'static) {
         self.requests.fetch_add(1, Ordering::Relaxed);
-        let latency = self.latency;
+        let latency = Duration::from_nanos(self.latency.load(Ordering::Relaxed));
         if latency.is_zero() {
             answer(Instant::now() <= by);
             return;
@@ -79,7 +118,15 @@ impl MemoryObjects {
 
 impl Objects for MemoryObjects {
     fn read(&self, key: &str, from: u64, mut into: Vec<u8>, by: Instant, done: ReadAnswer) {
+        if self.broken.load(Ordering::Relaxed) {
+            return done(Err(Failure::Gone(String::from("broken on purpose"))));
+        }
         let found = self.get(key);
+        if let Some(data) = &found {
+            let from = usize::try_from(from).unwrap_or(usize::MAX).min(data.len());
+            let got = (data.len() - from).min(into.len()) as u64;
+            self.read_bytes.fetch_add(got, Ordering::Relaxed);
+        }
         self.later(by, move |in_time| {
             if !in_time {
                 return done(Err(Failure::Late));
@@ -102,6 +149,9 @@ impl Objects for MemoryObjects {
         by: Instant,
         done: WriteAnswer,
     ) {
+        if self.broken.load(Ordering::Relaxed) {
+            return done(Err(Failure::Gone(String::from("broken on purpose"))));
+        }
         let written = {
             let mut kept = self.lock();
             let held = kept.get(key).map(|(_, etag)| etag.clone());
@@ -131,6 +181,9 @@ impl Objects for MemoryObjects {
     }
 
     fn delete(&self, key: &str, by: Instant, done: DeleteAnswer) {
+        if self.broken.load(Ordering::Relaxed) {
+            return done(Err(Failure::Gone(String::from("broken on purpose"))));
+        }
         self.lock().remove(key);
         self.later(by, move |in_time| {
             done(match in_time {

@@ -388,8 +388,7 @@ fn a_disk_refused_for_less_than_was_left_leaves_nothing_behind_and_stays_refused
     switched(&place, "v-0", "worker-0", "worker-1");
     left_at(&place, "v-0", released.tail.end, released.tail.seq + 1);
     let stray = held_stray(&place, "worker-1", "v-0");
-    let pool_file = place.dir.path().join("pool");
-    let before = std::fs::read(&pool_file).expect("the pool");
+    let before = place.pool_snapshot();
     let segments_before = place.record.state.lock().expect("record").segments.clone();
     let since = place.record.state.lock().expect("record").told.len();
     let refused = place.worker("worker-1");
@@ -421,7 +420,7 @@ fn a_disk_refused_for_less_than_was_left_leaves_nothing_behind_and_stays_refused
         "a worker refused a disk takes no segment of the pool"
     );
     assert!(
-        std::fs::read(&pool_file).expect("the pool") == before,
+        place.pool_snapshot() == before,
         "a worker refused a disk writes nothing into the pool"
     );
     left_at(&place, "v-0", released.tail.end, released.tail.seq);
@@ -480,8 +479,6 @@ fn files_under(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
 
 /// The pool's place of the last segment of `live`'s log, and its header.
 fn last_log_header(place: &Place, live: &str) -> (u64, Vec<u8>) {
-    use std::os::unix::fs::FileExt;
-    let pool = std::fs::File::open(place.dir.path().join("pool")).expect("the pool's file");
     let ats: Vec<u64> = place
         .record
         .state
@@ -495,7 +492,7 @@ fn last_log_header(place: &Place, live: &str) -> (u64, Vec<u8>) {
     ats.into_iter()
         .filter_map(|at| {
             let mut block = vec![0u8; 4096];
-            pool.read_exact_at(&mut block, at).ok()?;
+            place.pool_read(at, &mut block);
             let len = usize::from(u16::from_le_bytes([block[40], block[41]]));
             let log =
                 &block[..4] == b"VXSG" && block[6] == 1 && &block[48..48 + len] == live.as_bytes();
@@ -508,13 +505,7 @@ fn last_log_header(place: &Place, live: &str) -> (u64, Vec<u8>) {
 }
 
 fn write_pool(place: &Place, at: u64, bytes: &[u8]) {
-    use std::os::unix::fs::FileExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(place.dir.path().join("pool"))
-        .expect("the pool's file")
-        .write_all_at(bytes, at)
-        .expect("a write to the pool's file");
+    place.pool_write(at, bytes);
 }
 
 #[test]
@@ -602,11 +593,11 @@ fn a_copy_a_crashed_open_held_aside_never_replaces_what_was_written_after_it() {
         .take_over(&volume, &released.tail, false)
         .expect("a take over");
     source.give_up_volume(&volume).expect("given up");
-    place.pool.set_delay(Duration::from_millis(200));
+    place.set_delay(Duration::from_millis(200));
     scribble(&mut model, &taken, 15, 300);
     taken.flush().expect("a flush");
     destination.stop();
-    place.pool.set_delay(Duration::ZERO);
+    place.set_delay(Duration::ZERO);
     let again = place.worker("worker-1");
     model.check(&again.warm(&volume).expect("warm again after a restart"));
     assert!(
@@ -640,11 +631,11 @@ fn written_and_stopped(place: &Place, model: &mut Model, engine: &Arc<Engine>, d
     disk.flush().expect("a flush");
     settle(engine);
     // The pool answers late: what is written next is not in it at the stop.
-    place.pool.set_delay(Duration::from_millis(200));
+    place.set_delay(Duration::from_millis(200));
     scribble(model, disk, 18, 300);
     disk.flush().expect("a flush");
     engine.stop();
-    place.pool.set_delay(Duration::ZERO);
+    place.set_delay(Duration::ZERO);
 }
 
 #[test]
@@ -1068,11 +1059,9 @@ fn a_follower_behind_the_grants_reads_on_from_the_places_the_writer_named() {
         "the log goes on past its newest checkpoint, which a follower reads from: {:?}",
         released.tail
     );
-    let pool = std::fs::File::open(place.dir.path().join("pool")).expect("the pool's file");
     let log_ordinal = |at: u64| -> Option<u64> {
-        use std::os::unix::fs::FileExt;
         let mut block = vec![0u8; 4096];
-        pool.read_exact_at(&mut block, at).ok()?;
+        place.pool_read(at, &mut block);
         let layer_len = usize::from(u16::from_le_bytes([block[40], block[41]]));
         let log = &block[..4] == b"VXSG" && block[6] == 1 && &block[48..48 + layer_len] == b"v-0";
         log.then(|| {
@@ -1137,7 +1126,7 @@ fn contents(place: &Place, places: &[(PoolName, u64)]) -> Vec<(PoolName, u64, u6
     places
         .iter()
         .map(|(on, at)| {
-            place.pool.read(*at, &mut held).expect("a place's bytes");
+            place.pool_read(*at, &mut held);
             let mut digest = DefaultHasher::new();
             held.hash(&mut digest);
             (on.clone(), *at, digest.finish())
@@ -1631,7 +1620,7 @@ fn a_held_takeover_given_up_after_a_storage_restart_is_never_frozen() {
         .expect("a take over");
     assert!(taken.held());
     destination.stop();
-    let pool = std::fs::read(place.dir.path().join("pool")).expect("the pool");
+    let pool = place.pool_snapshot();
     let told = place.record.told().len();
     let restarted = place.worker("worker-1");
     restarted.give_up_volume(&volume).expect("given up");
@@ -1646,7 +1635,7 @@ fn a_held_takeover_given_up_after_a_storage_restart_is_never_frozen() {
         "nothing frozen, sealed, pushed or given back: {after:?}"
     );
     assert!(
-        std::fs::read(place.dir.path().join("pool")).expect("the pool") == pool,
+        place.pool_snapshot() == pool,
         "the pool is byte for byte as it was"
     );
     switched(&place, "v-0", "worker-1", "worker-0");
@@ -1721,7 +1710,7 @@ fn a_volume_only_followed_here_is_dropped_unopened() {
         "the follow left a frozen layer of the volume here"
     );
     let segments = place.record.state.lock().expect("record").segments.clone();
-    let pool = std::fs::read(place.dir.path().join("pool")).expect("the pool");
+    let pool = place.pool_snapshot();
     let since = place.record.state.lock().expect("record").told.len();
     destination.drop_volume(&volume).expect("dropped");
     let told: Vec<Told> = place.record.state.lock().expect("record").told[since..]
@@ -1739,7 +1728,7 @@ fn a_volume_only_followed_here_is_dropped_unopened() {
         "no segment is taken or given back"
     );
     assert!(
-        std::fs::read(place.dir.path().join("pool")).expect("the pool") == pool,
+        place.pool_snapshot() == pool,
         "nothing is written into the pool"
     );
     destination.stop();

@@ -117,7 +117,7 @@ pub type ReadDone = Box<dyn FnOnce(Result<Vec<u8>, BucketError>) + Send>;
 impl BucketPool {
     pub fn new(objects: Arc<dyn Objects>, settings: Settings) -> Self {
         assert!(
-            settings.piece > 0 && settings.segment % settings.piece == 0,
+            settings.piece > 0 && settings.segment.is_multiple_of(settings.piece),
             "a piece divides a segment"
         );
         Self {
@@ -429,14 +429,11 @@ impl Inner {
     }
 
     fn put(self: Arc<Self>, put: Put, first: Instant, written: Result<ETag, Failure>) {
-        let retry = match written {
+        let retry = matches!(
+            written,
             Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
-                if first.elapsed() < self.settings.patience =>
-            {
-                true
-            }
-            _ => false,
-        };
+                if first.elapsed() < self.settings.patience
+        );
         if retry {
             let inner = Arc::clone(&self);
             std::thread::spawn(move || {

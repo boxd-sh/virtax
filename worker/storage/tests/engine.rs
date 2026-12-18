@@ -354,6 +354,10 @@ fn bucket_for(
         .map_or(Duration::ZERO, Duration::from_millis);
     let mut settings = virtax_storage::bucket::Settings::new("test/pool-a", size, segment);
     settings.piece = (segment / 4).max(4096);
+    // A store broken on purpose fails what waits on it soon, as a file pool
+    // broken on purpose does at once.
+    settings.request = Duration::from_secs(5);
+    settings.patience = Duration::from_secs(2);
     Some((
         Arc::new(virtax_storage::bucket::MemoryObjects::with_latency(latency)),
         settings,
@@ -397,8 +401,89 @@ impl Place {
     }
 
     /// Whether the place's pool is the file, which a test may look at itself.
+    #[allow(dead_code)]
     fn on_the_file(&self) -> bool {
         self.bucket.is_none()
+    }
+
+    /// Reads the pool's bytes at `at`, as the pool has them, past any worker.
+    fn pool_read(&self, at: u64, into: &mut [u8]) {
+        match &self.bucket {
+            None => {
+                use std::os::unix::fs::FileExt;
+                std::fs::File::open(self.dir.path().join("pool"))
+                    .expect("the pool's file")
+                    .read_exact_at(into, at)
+                    .expect("a read of the pool's file");
+            }
+            Some(_) => self.base().read(at, into).expect("a read of the bucket"),
+        }
+    }
+
+    /// Writes `bytes` into the pool at `at`, past any worker.
+    fn pool_write(&self, at: u64, bytes: &[u8]) {
+        match &self.bucket {
+            None => {
+                use std::os::unix::fs::FileExt;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(self.dir.path().join("pool"))
+                    .expect("the pool's file")
+                    .write_all_at(bytes, at)
+                    .expect("a write to the pool's file");
+            }
+            Some(_) => {
+                let pool = self.base();
+                pool.write(at, bytes).expect("a write to the bucket");
+                pool.flush().expect("the bucket takes it");
+            }
+        }
+    }
+
+    /// Everything the pool holds, to compare before and after.
+    fn pool_snapshot(&self) -> Vec<u8> {
+        match &self.bucket {
+            None => std::fs::read(self.dir.path().join("pool")).expect("the pool"),
+            Some((objects, _)) => objects
+                .snapshot()
+                .into_iter()
+                .flat_map(|(key, data)| {
+                    let mut entry = key.into_bytes();
+                    entry.push(0);
+                    entry.extend_from_slice(&(data.len() as u64).to_le_bytes());
+                    entry.extend_from_slice(&data);
+                    entry
+                })
+                .collect(),
+        }
+    }
+
+    fn set_delay(&self, delay: Duration) {
+        match &self.bucket {
+            None => self.pool.set_delay(delay),
+            Some((objects, _)) => objects.set_latency(delay),
+        }
+    }
+
+    fn set_broken(&self, broken: bool) {
+        match &self.bucket {
+            None => self.pool.set_broken(broken),
+            Some((objects, _)) => objects.set_broken(broken),
+        }
+    }
+
+    fn read_bytes(&self) -> u64 {
+        match &self.bucket {
+            None => self.pool.read_bytes(),
+            Some((objects, _)) => objects.read_bytes(),
+        }
+    }
+
+    fn commands(&self) -> u64 {
+        match &self.bucket {
+            None => self.pool.commands(),
+            Some((objects, _)) => objects.requests(),
+        }
     }
 
     fn worker_on(&self, node: &str, pool: Arc<dyn PoolIo>) -> Arc<Engine> {
@@ -825,16 +910,16 @@ fn a_chain_four_deep_reads_the_same_on_another_worker() {
     let copy = second
         .warm(&VolumeName::from("copy"))
         .expect("warm the copy");
-    let read_before = place.pool.read_bytes();
+    let read_before = place.read_bytes();
     model.check(&copy);
     assert!(
-        place.pool.read_bytes() > read_before,
+        place.read_bytes() > read_before,
         "the copy read nothing from the pool"
     );
-    let read_once = place.pool.read_bytes();
+    let read_once = place.read_bytes();
     model.check(&copy);
     assert_eq!(
-        place.pool.read_bytes(),
+        place.read_bytes(),
         read_once,
         "kept chunks were read from the pool again"
     );
@@ -850,10 +935,10 @@ fn a_chain_four_deep_reads_the_same_on_another_worker() {
     let same = second
         .warm(&VolumeName::from("same"))
         .expect("warm a second copy");
-    let read_twice = place.pool.read_bytes();
+    let read_twice = place.read_bytes();
     model.check(&same);
     assert_eq!(
-        place.pool.read_bytes(),
+        place.read_bytes(),
         read_twice,
         "a second volume did not share kept chunks"
     );
@@ -1006,7 +1091,7 @@ fn readers_of_one_chunk_share_one_fetch_and_the_first_bytes_come_first() {
     let gate = Arc::new(Gated::new(place.base()));
     let reader = place.worker_on("worker-1", Arc::clone(&gate) as Arc<dyn PoolIo>);
     let copy = reader.warm(&VolumeName::from("copy")).expect("warm");
-    place.pool.set_delay(Duration::from_millis(25));
+    place.set_delay(Duration::from_millis(25));
     let mut readers = Vec::new();
     for index in 0..12u64 {
         let copy = Arc::clone(&copy);
@@ -1027,7 +1112,7 @@ fn readers_of_one_chunk_share_one_fetch_and_the_first_bytes_come_first() {
         1,
         "the readers of one chunk did not share one fetch"
     );
-    place.pool.set_delay(Duration::ZERO);
+    place.set_delay(Duration::ZERO);
 
     gate.hold_all_but_the_next();
     let at = 16 * MIB + 9 * MIB;
@@ -1070,11 +1155,11 @@ fn a_live_log_comes_back_after_the_storage_server_stops() {
         scribble(&mut model, &disk, 7, 300);
         disk.flush().expect("a flush");
         settle(&engine);
-        place.pool.set_delay(Duration::from_millis(200));
+        place.set_delay(Duration::from_millis(200));
         scribble(&mut model, &disk, 8, 300);
         disk.flush().expect("a flush");
         engine.stop();
-        place.pool.set_delay(Duration::ZERO);
+        place.set_delay(Duration::ZERO);
     }
     let local = place.dir.path().join("worker-0/layers/v-0");
     let last = std::fs::read_dir(&local)
@@ -1519,11 +1604,11 @@ fn write_kept_locally(place: &Place, node: &str, model: &mut Model, at: u64, see
     let engine = place.worker(node);
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     model.check(&disk);
-    place.pool.set_broken(true);
+    place.set_broken(true);
     model.write(&disk, at * MIB, &pattern(seed, MIB as usize));
     disk.flush().expect("a flush, kept on this worker's disk");
     engine.stop();
-    place.pool.set_broken(false);
+    place.set_broken(false);
 }
 
 fn open_on(place: &Place, node: &str) {
@@ -1675,14 +1760,14 @@ fn a_warm_right_behind_a_drop_on_one_storage_server_opens_the_volume_whole_again
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     scribble(&mut model, &disk, 41, 200);
     disk.flush().expect("a flush");
-    place.pool.set_delay(Duration::from_millis(100));
+    place.set_delay(Duration::from_millis(100));
     let told_before = place.record.told().len();
     let started = std::time::Instant::now();
     engine
         .drop_volume(&VolumeName::from("v"))
         .expect("the drop");
     let held = started.elapsed();
-    place.pool.set_delay(Duration::ZERO);
+    place.set_delay(Duration::ZERO);
     let live = place.record.told()[told_before..]
         .iter()
         .find_map(|told| match told {
@@ -1714,7 +1799,7 @@ fn a_storage_server_told_to_stop_pushes_what_was_written_first() {
     {
         let engine = place.worker("worker-0");
         let disk = engine.warm(&VolumeName::from("v")).expect("warm");
-        place.pool.set_delay(Duration::from_millis(50));
+        place.set_delay(Duration::from_millis(50));
         scribble(&mut model, &disk, 51, 300);
         disk.flush().expect("a flush");
         assert!(
@@ -1725,7 +1810,7 @@ fn a_storage_server_told_to_stop_pushes_what_was_written_first() {
             engine.push_then_stop(Duration::from_secs(60)),
             "everything is pushed before it stops"
         );
-        place.pool.set_delay(Duration::ZERO);
+        place.set_delay(Duration::ZERO);
     }
     std::fs::remove_dir_all(place.dir.path().join("worker-0")).expect("worker-0's disk is gone");
     open_on(&place, "worker-1");
@@ -1774,18 +1859,15 @@ fn a_sealed_segment_that_holds_another_layer_is_said_given_twice_naming_both() {
             .into_iter()
             .find(|at| {
                 let mut header = vec![0; 4096];
-                place.pool.read(*at, &mut header).expect("a header");
+                place.pool_read(*at, &mut header);
                 header[..4] == *b"VXSG" && header[6] == MAP_KIND
             })
             .expect("the sealed segment of the layer's map")
     };
     let (ours, theirs) = (map_at("v-0"), map_at("w-0"));
     let mut header = vec![0; 4096];
-    place.pool.read(theirs, &mut header).expect("w-0's header");
-    place
-        .pool
-        .write(ours, &header)
-        .expect("w-0's header over v-0's segment");
+    place.pool_read(theirs, &mut header);
+    place.pool_write(ours, &header);
     place
         .record
         .put("copy", size, &["v-0"], Some("copy-0"), None);
@@ -1813,14 +1895,14 @@ fn a_frozen_layer_left_unfinished_is_finished_after_a_restart() {
         let engine = place.worker("worker-0");
         let disk = engine.warm(&VolumeName::from("v")).expect("warm");
         scribble(&mut model, &disk, 21, 400);
-        place.pool.set_broken(true);
+        place.set_broken(true);
         scribble(&mut model, &disk, 22, 100);
         engine
             .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
             .expect("freeze");
         thread::sleep(Duration::from_millis(100));
         engine.stop();
-        place.pool.set_broken(false);
+        place.set_broken(false);
     }
     assert!(!place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))));
     place
@@ -2474,11 +2556,11 @@ fn an_imported_file_is_a_base_layer() {
     let local = engine
         .warm(&VolumeName::from("w"))
         .expect("warm where it was imported");
-    let read_before = place.pool.read_bytes();
+    let read_before = place.read_bytes();
     let mut whole = vec![0; size as usize];
     local.read(0, &mut whole).expect("a read");
     assert_eq!(
-        place.pool.read_bytes(),
+        place.read_bytes(),
         read_before,
         "the importing worker read the pool"
     );
@@ -4438,12 +4520,12 @@ fn a_worker_that_took_a_live_layer_over_never_reads_a_cached_chunk_its_writer_pu
         model.write(&disk, 0, &pattern(3, 9 * MIB as usize));
         disk.flush().expect("a flush");
         settle(&engine);
-        place.pool.set_broken(true);
+        place.set_broken(true);
         model.write(&disk, 4 * MIB + 512 * 1024, &pattern(4, 256 * 1024));
         disk.flush().expect("a flush");
         thread::sleep(Duration::from_millis(100));
         engine.stop();
-        place.pool.set_broken(false);
+        place.set_broken(false);
     }
     {
         let (engine, disk) = warm_on(&place, "worker-1", size);
@@ -4880,11 +4962,8 @@ fn only_a_layer_begun_at_a_freeze_names_its_places_when_it_is_whole() {
 /// Whether the segment of the pool at `at` holds a segment of a layer's log,
 /// as its header says.
 fn holds_log(place: &Place, at: u64) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut pool = std::fs::File::open(place.dir.path().join("pool")).expect("the pool file");
-    pool.seek(SeekFrom::Start(at + 6)).expect("a seek");
     let mut kind = [0u8; 1];
-    pool.read_exact(&mut kind).expect("a read");
+    place.pool_read(at + 6, &mut kind);
     kind[0] == 1
 }
 

@@ -461,7 +461,6 @@ impl Run {
     fn stop_while_cleaning(&mut self) {
         self.burst();
         self.place
-            .pool
             .set_delay(Duration::from_micros(self.random.below(3000)));
         let after = Duration::from_millis(self.random.below(60));
         let engine = Arc::clone(&self.engine);
@@ -470,7 +469,7 @@ impl Run {
             engine.stop();
         });
         stopping.join().expect("a stop");
-        self.place.pool.set_delay(Duration::ZERO);
+        self.place.set_delay(Duration::ZERO);
         self.reopen(self.node);
         self.compare("replayed after a stop in the middle of pushing and cleaning");
     }
@@ -645,7 +644,6 @@ impl Run {
         let at = self.random.below(14) as usize;
         let lose = self.random.chance(30);
         self.place
-            .pool
             .set_delay(Duration::from_micros(self.random.below(1500)));
         *self.faults.halting.lock().expect("halting") = Some(Halting { at, seen: 0, lose });
         self.faults.halt.store(false, Ordering::Release);
@@ -668,7 +666,7 @@ impl Run {
             .expect("halting")
             .take()
             .map_or(0, |halting| halting.seen);
-        self.place.pool.set_delay(Duration::ZERO);
+        self.place.set_delay(Duration::ZERO);
         let halted = self.faults.halt.swap(false, Ordering::AcqRel);
         eprintln!(
             "seed {} step {}: a drop that told {seen} things, stopped at tell {at} ({}, the tells from there on {}): {dropped:?}",
@@ -715,7 +713,6 @@ impl Run {
         let to_node = self.target();
         let to = format!("worker-{to_node}");
         self.place
-            .pool
             .set_delay(Duration::from_micros(self.random.below(1500)));
         let wait = Duration::from_millis(self.random.below(40));
         let writes: Vec<(u64, u64, u64)> = (0..self.random.below(20) + 1)
@@ -757,7 +754,7 @@ impl Run {
             };
             (dropping.join().expect("a drop does not panic"), taken)
         });
-        self.place.pool.set_delay(Duration::ZERO);
+        self.place.set_delay(Duration::ZERO);
         let (disk, after) = taken;
         eprintln!(
             "seed {} step {}: {to} was refused {refused} times while {from} dropped the volume, and warmed it {} the drop ended: {dropped:?}",
@@ -889,7 +886,6 @@ impl Run {
         std::fs::write(&image, &content).expect("an image");
         let wait = Duration::from_millis(self.random.below(30));
         self.place
-            .pool
             .set_delay(Duration::from_micros(self.random.below(1500)));
         let makers = [self.name("maker"), self.name("maker")];
         let engines: Vec<Arc<Engine>> = makers
@@ -909,7 +905,7 @@ impl Run {
                 })
                 .collect()
         });
-        self.place.pool.set_delay(Duration::ZERO);
+        self.place.set_delay(Duration::ZERO);
         for engine in engines {
             engine.stop();
         }
