@@ -708,9 +708,13 @@ impl LayerStore {
     /// are let go of, not kept: it waits only for those a keeper has in hand.
     pub fn drop_below(&self, to: u64) -> Result<Vec<PathBuf>, StoreError> {
         self.dropping.store(true, Ordering::Release);
-        self.writer.handle.queue.withdraw(self);
-        self.fetches_ended();
-        self.dropping.store(false, Ordering::Release);
+        {
+            let _dropping = std::mem::DropGuard::new(&self.dropping, |dropping| {
+                dropping.store(false, Ordering::Release);
+            });
+            self.writer.handle.queue.withdraw(self);
+            self.fetches_ended();
+        }
         let from = self.local_from();
         let local_from = if from == u64::MAX { from } else { from.max(to) };
         if local_from != from {
