@@ -223,6 +223,10 @@ enum Want {
         image: String,
         #[arg(long)]
         size_mib: u64,
+        /// The architecture whose variant of the image the disk holds:
+        /// x86-64 unless said.
+        #[arg(long, value_parser = architecture)]
+        architecture: Option<crate::state::Architecture>,
     },
     MakeUrl {
         volume: VolumeName,
@@ -291,6 +295,14 @@ enum Until {
     Made { volume: VolumeName },
 }
 
+fn architecture(text: &str) -> Result<crate::state::Architecture, String> {
+    match text {
+        "x86-64" => Ok(crate::state::Architecture::X86_64),
+        "arm64" => Ok(crate::state::Architecture::Arm64),
+        other => Err(format!("{other} is no architecture: x86-64 or arm64")),
+    }
+}
+
 fn disk(text: &str) -> Result<Disk, String> {
     let (name, volume) = text
         .split_once('=')
@@ -351,12 +363,14 @@ impl From<Want> for Request {
                 volume,
                 image,
                 size_mib,
+                architecture,
             } => Request::Make {
                 volume,
                 wanted: Wanted::Image(Image {
                     image,
                     size: size_mib * MIB,
                     credentials: None,
+                    architecture,
                 }),
             },
             Want::MakeUrl { volume, url } => Request::Make {

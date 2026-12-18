@@ -3305,6 +3305,7 @@ fn alpine() -> Image {
         image: "alpine".into(),
         size: 0,
         credentials: None,
+        architecture: None,
     }
 }
 

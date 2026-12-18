@@ -3104,6 +3104,7 @@ fn makings_of(
                         .credentials
                         .as_ref()
                         .and_then(|credentials| credentials_of(credentials, secrets)),
+                    architecture: None,
                 },
             )),
             cluster::making::From::Url(url) => made_of(Source::Url { url: url.clone() }),
@@ -3822,6 +3823,7 @@ mod tests {
                 image: "alpine".into(),
                 size: 3 << 30,
                 credentials: None,
+                architecture: None,
             })
         );
     }
@@ -4499,6 +4501,7 @@ mod tests {
             image: "alpine".into(),
             size: 0,
             credentials: None,
+            architecture: None,
         }
     }
 
