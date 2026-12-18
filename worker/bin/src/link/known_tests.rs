@@ -149,9 +149,26 @@ fn sizes(fresh: bool) -> wire::talk_answer::Said {
     }))
 }
 
+/// A storage server's word that a KnownStore of `store` failed.
+fn failed_known(store: &str) -> wire::talk_answer::Said {
+    let order = Order::KnownStore {
+        store: store.to_owned(),
+        volumes: Vec::new(),
+    };
+    told(wire::told::Told::Failed(wire::TellFailed {
+        order: Some(wire::Ordered {
+            order: Some(ordered_wire(order, None).order.expect("an order")),
+            trace: None,
+        }),
+        why: "the store's identity was not written".into(),
+        ..Default::default()
+    }))
+}
+
 /// A KnownStore the storage server fails (its identity not written, a pool
-/// read that failed) is ordered again at the next look: warms wait while it
-/// is not answered, and open once the store is told known.
+/// read that failed) is ordered again after a pause that grows with each
+/// failure in a row, not at every look: warms wait while it is not answered,
+/// and open once the store is told known.
 #[tokio::test]
 async fn a_known_store_that_fails_is_ordered_again_and_warms_open_after_it() {
     let directory = tempfile::tempdir().unwrap();
@@ -190,9 +207,29 @@ async fn a_known_store_that_fails_is_ordered_again_and_warms_open_after_it() {
     );
     assert_eq!(
         heard.take_fresh_store(),
-        Some(store),
-        "the failed KnownStore is ordered again"
+        None,
+        "not at the very next look: after a pause"
     );
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(
+        heard.take_fresh_store(),
+        Some(store.clone()),
+        "the failed KnownStore is ordered again after its pause"
+    );
+
+    hear(&cluster, &heard, failed_known(&store)).await;
+    let pause = heard.read(|heard| {
+        heard
+            .store
+            .as_ref()
+            .and_then(|kept| kept.again_at)
+            .map(|again_at| again_at.saturating_duration_since(Instant::now()))
+    });
+    assert!(
+        pause.is_some_and(|pause| pause > Duration::from_millis(1500)),
+        "a second failure in a row waits twice as long: {pause:?}"
+    );
+    assert_eq!(heard.take_fresh_store(), None);
 
     hear(&cluster, &heard, sizes(false)).await;
     assert!(

@@ -573,8 +573,8 @@ fn packages_for(role: &str, single_node: bool) -> String {
         .expect("env");
     }
     sh(&format!(
-        "role={role}\nsingle_node_root={root}\nsay() {{ :; }}\ndpkg() {{ return 1; }}\napt_get() {{ [ \"$1\" != install ] || echo \"${{*:5}}\" >> {root}/asked; }}\n{}ensure_packages\ncat {root}/asked",
-        function("ensure_packages"),
+        "role={role}\nsingle_node_root={root}\nsay() {{ :; }}\nno_side_upgrade() {{ :; }}\npackaging() {{ echo deb; }}\ndpkg() {{ return 1; }}\napt_get() {{ [ \"$1\" != install ] || echo \"${{*:5}}\" >> {root}/asked; }}\n{}ensure_packages\ncat {root}/asked",
+        [function("base_packages"), function("ensure_packages")].concat(),
         root = root.path().display(),
     ))
 }
@@ -595,4 +595,180 @@ fn on_a_single_node_the_control_node_s_run_brings_nft_which_makes_the_network() 
         packages_for("ingress", false),
         "ca-certificates curl nftables\n"
     );
+}
+
+#[test]
+fn a_host_that_takes_the_rpm_has_its_missing_packages_installed_by_dnf() {
+    let root = TempDir::new().expect("a directory");
+    let said = sh(&format!(
+        "role=worker\nsingle_node_root={root}\nsay() {{ :; }}\nno_side_upgrade() {{ :; }}\npackaging() {{ echo rpm; }}\nrpm() {{ [ \"$2\" = curl ]; }}\ndnf_do() {{ echo \"$*\" >> {root}/asked; }}\n{}ensure_packages\ncat {root}/asked",
+        [function("base_packages"), function("ensure_packages")].concat(),
+        root = root.path().display(),
+    ));
+    assert_eq!(
+        said, "install ca-certificates kmod nftables e2fsprogs\n",
+        "what rpm says is installed is not asked again"
+    );
+}
+
+/// What ensure_packages does on a host of Debian's family whose dry run, asked again after apt's update, says
+/// `refused` (nothing when it brings nothing by the way): each step in order, and whether the run went on.
+fn packages_after_update(refused: &str) -> (bool, String) {
+    let root = TempDir::new().expect("a directory");
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "role=ingress\nsingle_node_root={root}\nsay() {{ :; }}\npackaging() {{ echo deb; }}\ndpkg() {{ return 1; }}\napt_get() {{ echo \"apt-get $1\" >> {root}/asked; }}\nno_side_upgrade() {{ echo \"checked $*\" >> {root}/asked; [ -z '{refused}' ] || {{ echo '{refused}' >&2; return 1; }}; }}\n{}(ensure_packages); status=$?\ncat {root}/asked\nexit $status",
+            [function("base_packages"), function("ensure_packages")].concat(),
+            root = root.path().display(),
+        ))
+        .output()
+        .expect("bash runs");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+#[test]
+fn the_packages_are_asked_again_after_apt_s_update_and_nothing_is_installed_when_they_would_bring_an_upgrade()
+ {
+    assert_eq!(
+        packages_after_update(""),
+        (
+            true,
+            "apt-get update\nchecked ca-certificates curl nftables\napt-get install\n".to_owned()
+        ),
+        "after the update, before the install"
+    );
+    assert_eq!(
+        packages_after_update("installing what the run needs would also bring this host libc6"),
+        (
+            false,
+            "apt-get update\nchecked ca-certificates curl nftables\n".to_owned()
+        ),
+        "new lists that would bring libc6: nothing is installed"
+    );
+}
+
+/// How a worker's program answers check-config --help.
+#[derive(Clone, Copy)]
+enum Help {
+    /// It has check-config --as.
+    WithAs,
+    /// It has check-config, without --as.
+    WithoutAs,
+    /// It has no check-config: a release before it.
+    None,
+    /// It does not run at all.
+    Broken,
+}
+
+/// What programs_read_their_configurations does with a worker's program that answers its help as `help`, and that
+/// reads storage.toml unless `storage_unread`: whether the run goes on, and its words.
+fn configurations_read(help: Help, storage_unread: bool) -> (bool, String) {
+    let dir = TempDir::new().expect("a directory");
+    let program = dir.path().join("virtax-worker");
+    let answer = match help {
+        Help::WithAs => "echo '      --as <READ_AS>'",
+        Help::WithoutAs => "echo '      --config <CONFIG>'",
+        Help::None => "echo \"error: unrecognized subcommand 'check-config'\" >&2; exit 2",
+        Help::Broken => {
+            "echo 'virtax-worker: error while loading shared libraries: libgcc_s.so.1' >&2; exit 127"
+        }
+    };
+    executable(
+        &program,
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n*--help*) {answer} ;;\n*'--as storage'*) {} ;;\n*) exit 0 ;;\nesac\n",
+            if storage_unread {
+                "echo 'error: the pool local names no file' >&2; exit 1"
+            } else {
+                "echo ok"
+            }
+        ),
+    );
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "set -euo pipefail\nvirtax_etc={d}\nvirtax_lib={d}\n{}status=0\n(programs_read_their_configurations {}) || status=$?\necho \"went on $status\"; ls -A {d} | grep -c '^\\.reading' || true",
+            function("programs_read_their_configurations"),
+            program.display(),
+            d = dir.path().display(),
+        ))
+        .output()
+        .expect("bash runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.trim_end().ends_with("\n0"),
+        "the run's own directory is removed whatever the answer: {stdout}"
+    );
+    (
+        stdout.contains("went on 0"),
+        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    )
+}
+
+#[test]
+fn the_release_s_program_reads_storage_s_and_the_worker_s_configurations_before_anything_is_stopped()
+ {
+    assert_eq!(
+        configurations_read(Help::WithAs, false),
+        (true, String::new())
+    );
+    let (went_on, said) = configurations_read(Help::WithAs, true);
+    assert!(!went_on);
+    assert!(
+        said.starts_with("the storage server's program cannot read ")
+            && said.contains("storage.toml (error: the pool local names no file): the storage server and the worker are not started again, and run as they were, though this run's storage.toml and worker.toml are in place in ")
+            && said.ends_with("put the cluster file back as it was and run up again"),
+        "{said}"
+    );
+    assert_eq!(
+        configurations_read(Help::WithoutAs, true),
+        (true, String::new()),
+        "a program of a release before check-config --as is not asked"
+    );
+    assert_eq!(
+        configurations_read(Help::None, true),
+        (true, String::new()),
+        "nor one before check-config"
+    );
+    let (went_on, said) = configurations_read(Help::Broken, false);
+    assert!(
+        !went_on,
+        "a program that does not run is refused, not taken for an old one"
+    );
+    assert!(
+        said.contains("does not run (virtax-worker: error while loading shared libraries"),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_configurations_are_read_before_the_module_s_swap_kvm_s_reload_and_the_units_enabled() {
+    let at = |text: &str| {
+        INSTALL_NODE
+            .find(text)
+            .unwrap_or_else(|| panic!("install-node.sh has {text}"))
+    };
+    let read = at("        programs_read_their_configurations \"$unpack/bin/virtax-worker\"\n");
+    let in_place =
+        at("                programs_read_their_configurations /usr/local/bin/virtax-worker\n");
+    for later in [
+        "        install_package_module \"$package\" \"$source\"\n",
+        "        install_binary \"$unpack/bin/virtax-worker\" virtax-worker\n",
+        "    ensure_amd_avic\n",
+        "    ensure_intel_apicv\n",
+        "    systemctl enable virtax-storage.service virtax-worker.service >/dev/null\n",
+    ] {
+        assert!(
+            read < at(later),
+            "the release's program reads first: {later}"
+        );
+        assert!(
+            in_place < at(later),
+            "and the program in place too: {later}"
+        );
+    }
 }

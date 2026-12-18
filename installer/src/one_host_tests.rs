@@ -543,3 +543,30 @@ fn a_single_node_s_range_for_ports_names_its_ports_and_none_of_the_api_s_or_the_
     );
     assert!(refused(&console).contains("which holds the console's port 7480"));
 }
+
+#[test]
+fn a_host_where_firewalld_runs_is_warned_with_the_firewall_cmd_lines_that_let_the_single_node_through()
+ {
+    use crate::one_host::firewall_warnings;
+    let spans = [(30000, 32767), (25565, 25565)];
+    assert!(
+        firewall_warnings(
+            "ufw \nforward \nfirewalld not running\n",
+            &spans,
+            "10.64.0.0/10"
+        )
+        .is_empty(),
+        "firewalld that does not run drops nothing"
+    );
+    let warned = firewall_warnings(
+        "ufw \nforward -P FORWARD ACCEPT\nfirewalld running\n",
+        &spans,
+        "10.64.0.0/10",
+    );
+    assert_eq!(
+        warned,
+        [
+            "firewalld runs: its zone for the host's card lets in only the services it names, so it drops, with no word, the API's callers, what reaches the public ports and hosts, and what machines send out; let them: firewall-cmd --permanent --add-port=7400/tcp --add-port=80/tcp --add-port=443/tcp --add-port=30000-32767/tcp --add-port=30000-32767/udp --add-port=25565/tcp --add-port=25565/udp; firewall-cmd --permanent --zone=trusted --add-interface=vx-ing; firewall-cmd --permanent --zone=trusted --add-source=10.64.0.0/10; firewall-cmd --reload"
+        ]
+    );
+}

@@ -575,7 +575,7 @@ pub(crate) fn cluster_blocks(spec: &ClusterSpec) -> Result<Vec<(Prefix, String)>
 
 /// What the host is asked of the firewalls already on it: ufw's state, the policy of iptables' FORWARD chain, and
 /// whether Docker's own chain for rules of the host's is there.
-pub(crate) const FIREWALL_LOOK: &str = "echo \"ufw $(sudo -n ufw status 2>/dev/null | head -n 1)\"; echo \"forward $(sudo -n iptables -S FORWARD 2>/dev/null | head -n 1)\"; echo \"docker-user $(sudo -n iptables -S DOCKER-USER 2>/dev/null | head -n 1)\"";
+pub(crate) const FIREWALL_LOOK: &str = "echo \"ufw $(sudo -n ufw status 2>/dev/null | head -n 1)\"; echo \"forward $(sudo -n iptables -S FORWARD 2>/dev/null | head -n 1)\"; echo \"docker-user $(sudo -n iptables -S DOCKER-USER 2>/dev/null | head -n 1)\"; echo \"firewalld $(sudo -n firewall-cmd --state 2>/dev/null)\"";
 
 /// What a single node's host's firewalls would do to it, in words, from what [`FIREWALL_LOOK`] said: each a warning
 /// with what to add. Nothing of the firewalls is changed.
@@ -616,6 +616,25 @@ pub(crate) fn firewall_warnings(said: &str, spans: &[(u16, u16)], machines: &str
         warnings.push(format!(
             "ufw is on: with its defaults it drops, with no word, the API's callers, what reaches the public ports and hosts, and what machines send out; allow them: {}",
             rules.join("; ")
+        ));
+    }
+    if line("firewalld") == "running" {
+        let mut ports = vec![
+            "--add-port=7400/tcp".to_owned(),
+            "--add-port=80/tcp".to_owned(),
+            "--add-port=443/tcp".to_owned(),
+        ];
+        for (from, to) in spans {
+            let span = match from == to {
+                true => from.to_string(),
+                false => format!("{from}-{to}"),
+            };
+            ports.push(format!("--add-port={span}/tcp"));
+            ports.push(format!("--add-port={span}/udp"));
+        }
+        warnings.push(format!(
+            "firewalld runs: its zone for the host's card lets in only the services it names, so it drops, with no word, the API's callers, what reaches the public ports and hosts, and what machines send out; let them: firewall-cmd --permanent {}; firewall-cmd --permanent --zone=trusted --add-interface={HOST_END}; firewall-cmd --permanent --zone=trusted --add-source={machines}; firewall-cmd --reload",
+            ports.join(" ")
         ));
     }
     if line("forward") == "-P FORWARD DROP" {

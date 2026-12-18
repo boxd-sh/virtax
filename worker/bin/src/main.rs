@@ -600,7 +600,7 @@ async fn storage_server(flags: StorageFlags) -> ExitCode {
         Err(error) => return refused(anyhow::Error::from(error)),
     };
     let ran = async {
-        ending::within(ending::STOPPING_AT_MOST)
+        ending::within(config.stopping_at_most())
             .map_err(|error| anyhow::anyhow!("listening for the signals to stop: {error}"))?;
         let stop = virtax_program::stop_on_signals()?;
         let sockets = virtax_storage::Sockets {
