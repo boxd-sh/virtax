@@ -45,7 +45,6 @@ fn pair(at: u64, size: u64) -> Vec<u32> {
 
 pub fn write(machine: &Machine<'_>) -> Result<Vec<u8>, Unfinished> {
     let mut tree = Tree::default();
-    tree.reserve(layout::COMEBACK, layout::RESERVED_SIZE);
     tree.begin("");
     tree.text("compatible", "linux,dummy-virt");
     tree.text("model", "virtax");
@@ -61,6 +60,16 @@ pub fn write(machine: &Machine<'_>) -> Result<Vec<u8>, Unfinished> {
         tree.quad("linux,initrd-start", start);
         tree.quad("linux,initrd-end", end);
     }
+    tree.end();
+
+    tree.begin("reserved-memory");
+    tree.cell("#address-cells", 2);
+    tree.cell("#size-cells", 2);
+    tree.empty("ranges");
+    tree.begin(&format!("virtax@{:x}", layout::COMEBACK));
+    tree.cells("reg", &pair(layout::COMEBACK, layout::RESERVED_SIZE));
+    tree.empty("no-map");
+    tree.end();
     tree.end();
 
     tree.begin(&format!("memory@{:x}", layout::RAM));
@@ -244,11 +253,11 @@ mod tests {
     }
 
     #[test]
-    fn the_comeback_pages_are_reserved() {
+    fn the_comeback_pages_are_kept_out_of_the_kernel_s_memory() {
         let bytes = write(&machine(&[])).unwrap();
-        let reserved = &bytes[40..56];
-        assert_eq!(&reserved[..8], &layout::COMEBACK.to_be_bytes());
-        assert_eq!(&reserved[8..], &layout::RESERVED_SIZE.to_be_bytes());
+        assert!(contains(&bytes, b"virtax@80000000\0"));
+        assert!(contains(&bytes, b"no-map\0"));
+        assert_eq!(&bytes[40..56], &[0; 16]);
     }
 
     #[test]

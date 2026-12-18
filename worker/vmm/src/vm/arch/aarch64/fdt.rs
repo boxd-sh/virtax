@@ -17,7 +17,6 @@ pub struct Tree {
     structure: Vec<u8>,
     strings: Vec<u8>,
     names: BTreeMap<String, u32>,
-    reserved: Vec<(u64, u64)>,
     open: usize,
 }
 
@@ -30,10 +29,6 @@ pub enum Unfinished {
 }
 
 impl Tree {
-    pub fn reserve(&mut self, at: u64, size: u64) {
-        self.reserved.push((at, size));
-    }
-
     pub fn begin(&mut self, name: &str) {
         self.word(BEGIN_NODE);
         self.structure.extend_from_slice(name.as_bytes());
@@ -92,7 +87,7 @@ impl Tree {
         }
         self.word(END);
         let reserved_at = HEADER;
-        let reserved_size = (self.reserved.len() + 1) * 16;
+        let reserved_size = 16;
         let structure_at = reserved_at + reserved_size;
         let strings_at = structure_at + self.structure.len();
         let total = strings_at + self.strings.len();
@@ -112,10 +107,7 @@ impl Tree {
         ] {
             out.extend_from_slice(&word.to_be_bytes());
         }
-        for (at, length) in self.reserved.iter().copied().chain([(0, 0)]) {
-            out.extend_from_slice(&at.to_be_bytes());
-            out.extend_from_slice(&length.to_be_bytes());
-        }
+        out.extend_from_slice(&[0; 16]);
         out.extend_from_slice(&self.structure);
         out.extend_from_slice(&self.strings);
         Ok(out)
@@ -157,9 +149,8 @@ mod tests {
     }
 
     #[test]
-    fn a_root_with_one_property_is_laid_out_as_the_format_says() {
+    fn a_root_with_one_property_is_laid_out_as_the_format_says_with_no_reservations() {
         let mut tree = Tree::default();
-        tree.reserve(0x8000_0000, 0x2000);
         tree.begin("");
         tree.cell("#size-cells", 2);
         tree.end();
@@ -170,8 +161,8 @@ mod tests {
             [
                 MAGIC,
                 u32::try_from(bytes.len()).unwrap(),
-                72,
-                104,
+                56,
+                88,
                 40,
                 17,
                 16,
@@ -180,16 +171,12 @@ mod tests {
                 32
             ]
         );
+        assert_eq!(&bytes[40..56], &[0; 16]);
         assert_eq!(
-            &bytes[40..56],
-            &[0, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20, 0]
-        );
-        assert_eq!(&bytes[56..72], &[0; 16]);
-        assert_eq!(
-            words(&bytes[72..104]),
+            words(&bytes[56..88]),
             [BEGIN_NODE, 0, PROPERTY, 4, 0, 2, END_NODE, END]
         );
-        assert_eq!(&bytes[104..], strings);
+        assert_eq!(&bytes[88..], strings);
     }
 
     #[test]
