@@ -12,7 +12,25 @@ repository=$(cd "$here/../../.." && pwd)
 cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
 work=/var/tmp/virtax-inside/comeback
 
-"$here/guest" "$cache" >/dev/null
+# An arm64 guest kernel's tree: its Image and Alpine's aarch64 root of the same
+# release, run here on the arm64 machine (the test is built for this one).
+if grep -qx 'CONFIG_ARM64=y' "$tree/.config"; then
+    image=arch/arm64/boot/Image
+    [ "$host" = here ] && [ "$(uname -m)" = aarch64 ] ||
+        { echo "an arm64 guest's comeback runs here, on an arm64 machine: comeback-on-worker TREE here" >&2; exit 1; }
+    alpine=$cache/alpine-aarch64.tar.gz
+    alpine_sha256=4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de
+    mkdir -p "$cache"
+    if ! echo "$alpine_sha256  $alpine" | sha256sum --check --status 2>/dev/null; then
+        curl -fsSL --retry 3 -o "$alpine" \
+            https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/aarch64/alpine-minirootfs-3.24.4-aarch64.tar.gz
+        echo "$alpine_sha256  $alpine" | sha256sum --check --quiet
+    fi
+else
+    image=arch/x86/boot/bzImage
+    alpine=$cache/alpine.tar.gz
+    "$here/guest" "$cache" >/dev/null
+fi
 cd "$repository"
 VIRTAX_KERNEL_HEADERS=$tree cargo build --package virtax-guest-module
 target=$(cargo metadata --format-version 1 --no-deps | grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4)
@@ -30,7 +48,7 @@ comeback=$(cargo test --release --package virtax-vmm --test comeback --no-run --
 
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
-tar -xzf "$cache/alpine.tar.gz" -C "$root"
+tar -xzf "$alpine" -C "$root"
 cp "$module" "$root/virtax_guest.ko"
 cat >"$root/init" <<'INIT'
 #!/bin/sh
@@ -55,7 +73,7 @@ if [ "$host" = here ]; then
     here_work=$(mktemp -d)
     trap 'rm -rf "$root" "$here_work"' EXIT
     cp "$comeback" "$here_work/"
-    cp "$tree/arch/x86/boot/bzImage" "$here_work/bzImage"
+    cp "$tree/$image" "$here_work/bzImage"
     mv "$root.ext4" "$here_work/root.ext4"
     cd "$here_work"
     tests=$(basename "$comeback")
