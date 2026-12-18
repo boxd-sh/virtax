@@ -148,7 +148,7 @@ pub fn processor_as(
     _id: u8,
     _count: u8,
 ) -> anyhow::Result<()> {
-    anyhow::bail!("an arm64 machine gains no processor while it is saved")
+    Ok(())
 }
 
 pub fn save_chips(_vm: &VmFd, irqchip: &Irqchip) -> anyhow::Result<saved::Chips> {

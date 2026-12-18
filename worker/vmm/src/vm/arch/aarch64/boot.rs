@@ -21,7 +21,6 @@ const PAGE: u64 = 0x1000;
 pub fn load(
     memory: &GuestMemoryMmap,
     size: u64,
-    cpus: u8,
     made: u8,
     windows: &[(u64, u64)],
     kernel: &Kernel<'_>,
@@ -67,7 +66,7 @@ pub fn load(
         }
     };
     let bytes = tree::write(&tree::Machine {
-        cpus,
+        cpus: made,
         made,
         size,
         command_line: kernel.command_line,
