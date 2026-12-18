@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { BlockName } from "@/api/types/machine";
-import type { DiskId, NetDevice, Point, PointId } from "@/api/types/model";
+import { needed, type DiskId, type NetDevice, type Point, type PointId } from "@/api/types/model";
 import { Button } from "@/ui/button";
 import { ByteCount } from "@/ui/byte-count";
 import { Callout } from "@/ui/callout";
@@ -132,6 +132,7 @@ export function PointSheet({ id }: { id: PointId }) {
                   </Button>
                 ),
                 Kind: (one) => one.shape.kind,
+                Architecture: (one) => needed(one),
                 Processors: (one) => one.shape.cpus,
                 Memory: (one) => <ByteCount of={one.shape.memory} />,
                 "Can grow to": (one) =>
