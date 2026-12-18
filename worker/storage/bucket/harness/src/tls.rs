@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 
 /// A self-signed certificate for `127.0.0.1`: the proxy's side, and a client's
@@ -8,6 +8,7 @@ use rustls::{ClientConfig, RootCertStore, ServerConfig};
 pub struct Certified {
     pub server: Arc<ServerConfig>,
     pub client: Arc<ClientConfig>,
+    pub certificate: CertificateDer<'static>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -30,14 +31,25 @@ pub fn certified() -> Result<Certified, NotCertified> {
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(vec![der.clone()], key)?;
-    let mut roots = RootCertStore::empty();
-    roots.add(der)?;
-    let client = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
     Ok(Certified {
         server: Arc::new(server),
-        client: Arc::new(client),
+        client: trusting(der.clone())?,
+        certificate: der,
     })
+}
+
+/// A client's side that trusts only `certificate`, made in another process.
+///
+/// # Errors
+///
+/// When rustls cannot take the certificate.
+pub fn trusting(certificate: CertificateDer<'static>) -> Result<Arc<ClientConfig>, NotCertified> {
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate)?;
+    let client =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    Ok(Arc::new(client))
 }

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 pub use proxy::{Counts, Faults, Front, Proxy};
 pub use shape::Rate;
-pub use tls::{Certified, NotCertified, certified};
+pub use tls::{Certified, NotCertified, certified, trusting};
 
 /// A share of requests, in thousandths.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
