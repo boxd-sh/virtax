@@ -1090,6 +1090,13 @@ impl LayerStore {
         self.fetched.notify_all();
     }
 
+    /// Waits until no chunk of this store is being fetched or waits to be
+    /// kept: a keeper has written and recorded each one, or let it go.
+    ///
+    /// `drop_below` is safe only because its caller holds the layer's
+    /// `readers` lock across it, so no read starts a fetch while it waits and
+    /// after: a caller without that lock would let a keeper write a chunk into
+    /// a file the drop has set aside, and record it kept.
     pub fn fetches_ended(&self) {
         let Ok(mut fetching) = self.fetching.lock() else {
             return;
