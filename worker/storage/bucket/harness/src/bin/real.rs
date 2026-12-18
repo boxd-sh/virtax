@@ -550,6 +550,85 @@ async fn appends_asked(
     Ok(())
 }
 
+/// What a follower reads of a tail while it is appended to: readers GET the
+/// whole object again and again while 64 KiB is appended at a time; each read
+/// must be the object as of a completed append, never a part of one.
+async fn reads_during_appends(
+    store: &Store,
+    written: &mut Vec<Key>,
+    out: &mut String,
+) -> Result<(), Failure> {
+    if !store.appends() {
+        return Ok(());
+    }
+    let client = store.client().await?;
+    let key = store.key("tail/followed")?;
+    written.push(key.clone());
+    let whole = pattern(PIECE);
+    let step = usize::try_from(TAIL_STEP).unwrap_or(0);
+    client
+        .put(&key, whole.slice(..step), &Condition::Always)
+        .await?;
+    let appending = {
+        let (client, key, whole) = (client.clone(), key.clone(), whole.clone());
+        tokio::spawn(async move {
+            let mut at = step;
+            while at < whole.len() {
+                client
+                    .append(&key, at as u64, whole.slice(at..at + step))
+                    .await?;
+                at += step;
+            }
+            Ok::<(), Error>(())
+        })
+    };
+    let readers: Vec<_> = (0..8)
+        .map(|_| {
+            let (client, key, whole) = (client.clone(), key.clone(), whole.clone());
+            tokio::spawn(async move {
+                let (mut reads, mut torn, mut sizes) =
+                    (0_u64, 0_u64, std::collections::BTreeSet::new());
+                let mut into = vec![0; whole.len()];
+                loop {
+                    let size = match client.head(&key).await? {
+                        Some(head) => head.size,
+                        None => continue,
+                    };
+                    let got = client
+                        .get_pieces(
+                            &key,
+                            &mut [virtax_bucket::Piece {
+                                at: 0,
+                                into: &mut into,
+                            }],
+                        )
+                        .await?;
+                    let len = usize::try_from(got).unwrap_or(0);
+                    reads += 1;
+                    sizes.insert(len);
+                    torn += u64::from(len % step != 0 || into[..len] != whole[..len]);
+                    if size == whole.len() as u64 && len == whole.len() {
+                        return Ok::<_, Error>((reads, torn, sizes.len()));
+                    }
+                }
+            })
+        })
+        .collect();
+    appending.await??;
+    let (mut reads, mut torn, mut sizes) = (0, 0, 0);
+    for reader in readers {
+        let (r, t, s) = reader.await??;
+        reads += r;
+        torn += t;
+        sizes = sizes.max(s);
+    }
+    writeln!(
+        out,
+        "\n#### A tail read while it is appended to\n\n8 readers read the whole object again and again while 64 appends of 64 KiB went on: {reads} reads, {sizes} sizes seen by one reader at most, **{torn} reads that were not the object as of a completed append**."
+    )?;
+    Ok(())
+}
+
 async fn conditional(
     store: &Store,
     written: &mut Vec<Key>,
@@ -771,6 +850,7 @@ async fn one(store: &Store, out: &mut String) -> Result<(), Failure> {
         ranged(store, &segment, out).await?;
         tail(store, &mut written, out).await?;
         appends_asked(store, &mut written, out).await?;
+        reads_during_appends(store, &mut written, out).await?;
         conditional(store, &mut written, out).await?;
         throttled(store, &segment, out).await
     }
