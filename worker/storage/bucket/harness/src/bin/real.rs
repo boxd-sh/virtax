@@ -213,6 +213,24 @@ fn quantiles(mut took: Vec<Duration>) -> (f64, f64, f64) {
     }
 }
 
+/// The first bytes' times as `p50 | p90 | p99 | worst`, in ms.
+fn heads(mut took: Vec<Duration>) -> String {
+    took.sort_unstable();
+    match took.len() {
+        0 => "| | | |".to_owned(),
+        n => format!(
+            "{:.1} | {:.1} | {:.1} | {:.1}",
+            ms(took[n / 2]),
+            ms(took[(n * 9 / 10).min(n - 1)]),
+            ms(took[(n * 99 / 100).min(n - 1)]),
+            ms(took[n - 1])
+        ),
+    }
+}
+
+const HEADS: &str = "first byte p50 | p90 | p99 | worst ms";
+const HEADS_RULE: &str = "---|---|---|---";
+
 fn pattern(len: u64) -> Bytes {
     Bytes::from((0..len).map(|n| (n % 251) as u8).collect::<Vec<_>>())
 }
@@ -273,9 +291,10 @@ async fn reads(
 async fn by_size(store: &Store, segment: &Key, out: &mut String) -> Result<(), Failure> {
     writeln!(
         out,
-        "\n#### Reads by size, one at a time\n\n| size | reads | p50 ms | p99 ms | worst ms | MiB/s |\n|---|---|---|---|---|---|"
+        "\n#### Reads by size, one at a time\n\n| size | reads | whole p50 ms | whole p99 ms | {HEADS} | MiB/s |\n|---|---|---|---|{HEADS_RULE}|---|"
     )?;
     let fetcher = store.fetcher(fixed(1, Hedge::Off)).await?;
+    let client = store.client().await?;
     for (size, count) in [
         (4 * KIB, 200),
         (64 * KIB, 200),
@@ -283,12 +302,14 @@ async fn by_size(store: &Store, segment: &Key, out: &mut String) -> Result<(), F
         (4 * MIB, 50),
         (16 * MIB, 20),
     ] {
+        client.record_first_bytes();
         let took = reads(&fetcher, segment, size, count, 1).await?;
+        let first = heads(client.first_bytes());
         let total: f64 = took.iter().map(Duration::as_secs_f64).sum();
-        let (p50, p99, worst) = quantiles(took);
+        let (p50, p99, _) = quantiles(took);
         writeln!(
             out,
-            "| {} | {count} | {p50:.1} | {p99:.1} | {worst:.1} | {:.0} |",
+            "| {} | {count} | {p50:.1} | {p99:.1} | {first} | {:.0} |",
             size_name(size),
             (size * count) as f64 / MIB as f64 / total
         )?;
@@ -306,9 +327,9 @@ fn size_name(size: u64) -> String {
 async fn by_in_flight(store: &Store, segment: &Key, out: &mut String) -> Result<(), Failure> {
     writeln!(
         out,
-        "\n#### Reads by requests in flight, as many connections opened ahead\n\n| in flight | 4 KiB p50 ms | 4 KiB p99 ms | 4 KiB reads/s | 4 MiB GiB/s |\n|---|---|---|---|---|"
+        "\n#### Reads of 4 KiB by requests in flight, as many connections opened ahead\n\n| in flight | reads/s | {HEADS} | 4 MiB pieces GiB/s | their {HEADS} |\n|---|---|{HEADS_RULE}|---|{HEADS_RULE}|"
     )?;
-    for in_flight in [1_u64, 16, 64, 256] {
+    for in_flight in [1_u64, 16, 64, 96, 128, 192, 256] {
         let fetcher = store
             .fetcher(fixed(usize::try_from(in_flight).unwrap_or(1), Hedge::Off))
             .await?;
@@ -316,18 +337,21 @@ async fn by_in_flight(store: &Store, segment: &Key, out: &mut String) -> Result<
             .client()
             .warm(usize::try_from(in_flight).unwrap_or(1))
             .await;
+        let client = store.client().await?;
         let count = (in_flight * 20).max(200);
+        client.record_first_bytes();
         let started = Instant::now();
-        let took = reads(&fetcher, segment, 4 * KIB, count, in_flight).await?;
+        reads(&fetcher, segment, 4 * KIB, count, in_flight).await?;
         let rate = count as f64 / started.elapsed().as_secs_f64();
-        let (p50, p99, _) = quantiles(took);
+        let small = heads(client.first_bytes());
         let pieces = (in_flight * 4).max(64);
         let started = Instant::now();
         reads(&fetcher, segment, PIECE, pieces, in_flight).await?;
         let gib = (pieces * PIECE) as f64 / GIB as f64 / started.elapsed().as_secs_f64();
+        let large = heads(client.first_bytes());
         writeln!(
             out,
-            "| {in_flight} | {p50:.1} | {p99:.1} | {rate:.0} | {gib:.2} |"
+            "| {in_flight} | {rate:.0} | {small} | {gib:.2} | {large} |"
         )?;
     }
     Ok(())
@@ -336,7 +360,7 @@ async fn by_in_flight(store: &Store, segment: &Key, out: &mut String) -> Result<
 async fn ranged(store: &Store, segment: &Key, out: &mut String) -> Result<(), Failure> {
     writeln!(
         out,
-        "\n#### A 64 MiB segment read whole, 4 times\n\n| read as | ms a segment | MiB/s |\n|---|---|---|"
+        "\n#### A 64 MiB segment read whole, 4 times\n\n| read as | ms a segment | MiB/s | {HEADS} |\n|---|---|---|{HEADS_RULE}|"
     )?;
     for part in [64 * MIB, 16 * MIB, 8 * MIB, 4 * MIB] {
         let fetcher = store
@@ -348,6 +372,8 @@ async fn ranged(store: &Store, segment: &Key, out: &mut String) -> Result<(), Fa
             })
             .await?;
         let mut into = vec![0; usize::try_from(SEGMENT).unwrap_or(0)];
+        let client = store.client().await?;
+        client.record_first_bytes();
         let started = Instant::now();
         for _ in 0..4 {
             fetcher
@@ -362,9 +388,10 @@ async fn ranged(store: &Store, segment: &Key, out: &mut String) -> Result<(), Fa
                 .await?;
         }
         let each = started.elapsed().as_secs_f64() / 4.0;
+        let first = heads(client.first_bytes());
         writeln!(
             out,
-            "| {} | {:.0} | {:.0} |",
+            "| {} | {:.0} | {:.0} | {first} |",
             match part {
                 _ if part == SEGMENT => "one GET".to_owned(),
                 part => format!("{} GETs of {} MiB", SEGMENT / part, part / MIB),
@@ -461,6 +488,68 @@ async fn tail(store: &Store, written: &mut Vec<Key>, out: &mut String) -> Result
     Ok(())
 }
 
+/// What a directory bucket answers to the appends its documents leave open.
+async fn appends_asked(
+    store: &Store,
+    written: &mut Vec<Key>,
+    out: &mut String,
+) -> Result<(), Failure> {
+    if !store.appends() {
+        return Ok(());
+    }
+    let client = store.client().await?;
+    let told = |answer: Result<ETag, Error>| match answer {
+        Ok(_) => "taken".to_owned(),
+        Err(Error::Status {
+            status,
+            code,
+            message,
+        }) => format!("{status} {code:?} {message:?}"),
+        Err(error) => format!("refused: {error}"),
+    };
+    let absent = store.key("asked/absent")?;
+    written.push(absent.clone());
+    let at_zero = told(
+        client
+            .append(&absent, 0, Bytes::from_static(b"first"))
+            .await,
+    );
+    let present = store.key("asked/present")?;
+    written.push(present.clone());
+    let first = client
+        .put(&present, Bytes::from_static(b"12345"), &Condition::Always)
+        .await?;
+    let wrong = told(client.append(&present, 3, Bytes::from_static(b"x")).await);
+    let matching = client
+        .append_if(&present, 5, Bytes::from_static(b"6"), &first)
+        .await;
+    let next = matching.as_ref().ok().cloned();
+    let matched = told(matching);
+    let stale = told(
+        client
+            .append_if(&present, 6, Bytes::from_static(b"7"), &first)
+            .await,
+    );
+    let tag_moved = match next {
+        Some(next) if next != first => "a new tag",
+        Some(_) => "the same tag",
+        None => "no tag",
+    };
+    let empty = told(client.append(&present, 5, Bytes::new()).await);
+    let absent_past = store.key("asked/absent-past")?;
+    written.push(absent_past.clone());
+    let past = told(
+        client
+            .append(&absent_past, 5, Bytes::from_static(b"x"))
+            .await,
+    );
+    writeln!(
+        out,
+        "\n#### Appends the documents leave open\n\n| asked | answer |\n|---|---|\n| append at 0 to an absent object | {at_zero} |\n| append at 5 to an absent object | {past} |\n| append at 3 to an object of 5 bytes | {wrong} |\n| an empty append | {empty} |\n| append on If-Match of the tag there | {matched}, {tag_moved} |\n| append on If-Match of an older tag | {stale} |"
+    )?;
+    Ok(())
+}
+
 async fn conditional(
     store: &Store,
     written: &mut Vec<Key>,
@@ -471,14 +560,21 @@ async fn conditional(
         "\n#### Conditional writes of 4 KiB, 50 each\n\n| write | kept | p50 ms | p99 ms |\n|---|---|---|---|"
     )?;
     let client = store.client().await?;
-    let body = pattern(4 * KIB);
+    let writings = AtomicU64::new(0);
+    // Each writing's bytes its own: a general purpose bucket's ETag is the
+    // MD5 of the bytes, so the same bytes again would keep the same tag.
+    let fresh_body = || {
+        let mut body = pattern(4 * KIB).to_vec();
+        body[..8].copy_from_slice(&writings.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        Bytes::from(body)
+    };
     let mut created = Vec::new();
     let (mut took, mut kept) = (Vec::new(), 0);
     for n in 0..50 {
         let key = store.key(&format!("cond/{n}"))?;
         written.push(key.clone());
         let at = Instant::now();
-        let tag = client.put(&key, body.clone(), &Condition::IfAbsent).await?;
+        let tag = client.put(&key, fresh_body(), &Condition::IfAbsent).await?;
         took.push(at.elapsed());
         kept += 1;
         created.push((key, tag));
@@ -491,7 +587,7 @@ async fn conditional(
     let (mut took, mut refused) = (Vec::new(), 0);
     for (key, _) in &created {
         let at = Instant::now();
-        let again = client.put(key, body.clone(), &Condition::IfAbsent).await;
+        let again = client.put(key, fresh_body(), &Condition::IfAbsent).await;
         took.push(at.elapsed());
         refused += u32::from(matches!(again, Err(Error::PreconditionFailed)));
     }
@@ -504,7 +600,7 @@ async fn conditional(
     for (key, tag) in &created {
         let at = Instant::now();
         let new = client
-            .put(key, body.clone(), &Condition::IfMatch(tag.clone()))
+            .put(key, fresh_body(), &Condition::IfMatch(tag.clone()))
             .await?;
         took.push(at.elapsed());
         fresh.push((key.clone(), tag.clone(), new));
@@ -518,7 +614,7 @@ async fn conditional(
     for (key, old, _) in &fresh {
         let at = Instant::now();
         let stale = client
-            .put(key, body.clone(), &Condition::IfMatch(old.clone()))
+            .put(key, fresh_body(), &Condition::IfMatch(old.clone()))
             .await;
         took.push(at.elapsed());
         refused += u32::from(matches!(stale, Err(Error::PreconditionFailed)));
@@ -531,7 +627,7 @@ async fn conditional(
     let (key, _, tag) = fresh.first().ok_or("no object")?.clone();
     let racers: Vec<_> = (0..16)
         .map(|_| {
-            let (client, key, tag, body) = (client.clone(), key.clone(), tag.clone(), body.clone());
+            let (client, key, tag, body) = (client.clone(), key.clone(), tag.clone(), fresh_body());
             tokio::spawn(async move { client.put(&key, body, &Condition::IfMatch(tag)).await })
         })
         .collect();
@@ -554,19 +650,19 @@ async fn conditional(
 async fn throttled(store: &Store, segment: &Key, out: &mut String) -> Result<(), Failure> {
     writeln!(
         out,
-        "\n#### Through a proxy that answers 5 % SlowDown: 512 MiB of 4 MiB pieces, 64 readers, adaptive in flight\n\n| SlowDown | errors | GiB/s | requests a piece | retries | limit at the end |\n|---|---|---|---|---|---|"
+        "\n#### Through a proxy that answers 5 % SlowDown: 512 MiB of 4 MiB pieces, 64 readers, adaptive in flight\n\n| SlowDown | errors | GiB/s | requests a piece | retries | limit at the end | {HEADS} |\n|---|---|---|---|---|---|{HEADS_RULE}|"
     )?;
     let endpoint = &store.config.endpoint;
-    let at = match endpoint.address {
-        Some(at) => at,
-        None => tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
-            .await?
-            .next()
-            .ok_or("the endpoint's name gives no address")?,
-    };
     let named = match store.config.addressing {
         Addressing::VirtualHosted => format!("{}.{}", store.config.bucket, endpoint.host),
         Addressing::Path => endpoint.host.clone(),
+    };
+    let at = match endpoint.address {
+        Some(at) => at,
+        None => tokio::net::lookup_host((named.as_str(), endpoint.port))
+            .await?
+            .next()
+            .ok_or("the endpoint's name gives no address")?,
     };
     let upstream = match &store.wire_tls {
         None => Upstream::Plain(at),
@@ -592,6 +688,7 @@ async fn throttled(store: &Store, segment: &Key, out: &mut String) -> Result<(),
         config.endpoint.port = 80;
         config.wire = Wire::Plain;
         let proxied = Client::connect(config).await?;
+        proxied.record_first_bytes();
         let fetcher = Fetcher::new(
             proxied.clone(),
             FetchSettings {
@@ -634,9 +731,10 @@ async fn throttled(store: &Store, segment: &Key, out: &mut String) -> Result<(),
         }
         let counts = fetcher.counts();
         store.add_beside(proxied.traffic());
+        let first = heads(proxied.first_bytes());
         writeln!(
             out,
-            "| {:.0} % | {errors} | {:.2} | {:.2} | {} | {} |",
+            "| {:.0} % | {errors} | {:.2} | {:.2} | {} | {} | {first} |",
             f64::from(slow_down) / 10.0,
             total as f64 / GIB as f64 / started.elapsed().as_secs_f64(),
             counts.requests as f64 / (total / PIECE) as f64,
@@ -672,6 +770,7 @@ async fn one(store: &Store, out: &mut String) -> Result<(), Failure> {
         by_in_flight(store, &segment, out).await?;
         ranged(store, &segment, out).await?;
         tail(store, &mut written, out).await?;
+        appends_asked(store, &mut written, out).await?;
         conditional(store, &mut written, out).await?;
         throttled(store, &segment, out).await
     }

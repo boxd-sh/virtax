@@ -94,6 +94,8 @@ struct Inner {
     batch_refused: AtomicBool,
     /// Asks for a new session at once, as when the store says the last ended.
     renew: Arc<tokio::sync::Notify>,
+    /// While recorded: how long each GET waited for its answer's head.
+    first_bytes: std::sync::Mutex<Option<Vec<Duration>>>,
 }
 
 enum Keys {
@@ -153,6 +155,7 @@ impl Client {
             keys: fixed,
             batch_refused: AtomicBool::new(false),
             renew: Arc::new(tokio::sync::Notify::new()),
+            first_bytes: std::sync::Mutex::new(None),
         };
         if inner.config.service == Service::S3Express {
             let (first, expires) = inner.session().await?;
@@ -304,6 +307,29 @@ impl Client {
             HeaderName::from_static("x-amz-write-offset-bytes"),
             header(&offset.to_string())?,
         );
+        self.written(key, body, headers).await
+    }
+
+    /// As [`Client::append`], only if the object there is still the writing
+    /// `tag` names (`If-Match`): the tail's fence kept on an append.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::append`]; [`Error::PreconditionFailed`] when the object
+    /// is another writing.
+    pub async fn append_if(
+        &self,
+        key: &Key,
+        offset: u64,
+        body: Bytes,
+        tag: &ETag,
+    ) -> Result<ETag, Error> {
+        let mut headers = whole(&body)?;
+        headers.insert(
+            HeaderName::from_static("x-amz-write-offset-bytes"),
+            header(&offset.to_string())?,
+        );
+        headers.insert(http::header::IF_MATCH, header(tag.as_str())?);
         self.written(key, body, headers).await
     }
 
@@ -559,6 +585,29 @@ impl Client {
         self.inner.pool.warm(&self.inner.host, count).await
     }
 
+    /// Records from now on how long each GET waits for its answer's head,
+    /// the first byte's time; what was recorded before is let go of.
+    pub fn record_first_bytes(&self) {
+        *self
+            .inner
+            .first_bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+    }
+
+    /// The first bytes' times recorded since `record_first_bytes`, which
+    /// goes on recording.
+    #[must_use]
+    pub fn first_bytes(&self) -> Vec<Duration> {
+        self.inner
+            .first_bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
     /// Requests asked of the store so far, and the bytes of the bodies sent
     /// and read.
     #[must_use]
@@ -655,8 +704,19 @@ impl Inner {
                 .map_or(0, |len| usize::try_from(len).unwrap_or(usize::MAX)),
         );
         let mut connection = self.pool.take(&self.host).await?;
+        let reading = request.method() == Method::GET;
+        let sent = std::time::Instant::now();
         let response =
             transport::exchange(&mut connection, request, self.config.deadlines.first_byte).await?;
+        if reading
+            && let Some(heads) = self
+                .first_bytes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+        {
+            heads.push(sent.elapsed());
+        }
         let (parts, body) = response.into_parts();
         Ok((
             parts.status,
