@@ -3,7 +3,7 @@
 # any and uses no register a kernel keeps from modules; the register rules themselves (general registers only, x18 for
 # the shadow call stack) are the kernel's compiler's, which compiles this C with the kernel's own flags. One job (-j1):
 # with more, Zig numbers the C's types in the order its threads reach them, and one write in four under load came out
-# numbered otherwise. ../zig-as-c has none: it would write x86-64's C otherwise than every release has.
+# numbered otherwise. ../zig-as-c has none, only because it would change x86-64's identity (0.1.14's); see there.
 build-obj
 -ofmt=c
 -target
