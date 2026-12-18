@@ -22,7 +22,7 @@
 #      release when given); up --dry-run; up.
 #   2. The API from this computer, at the host's address: the three nodes, each at an address of its own.
 #   3. A machine made from an OCI image answers through a public port of the host's address, through a host by
-#      name over HTTPS, and reaches the outside itself.
+#      name over HTTPS, reaches the outside itself, and reaches its own public port at the host's address.
 #   4. The host restarts: the three nodes, the port and the host by name come back by themselves.
 #   5. up again changes nothing.
 #   6. The single node's network stopped is taken off the host whole: no namespace, no pair, no table, no pins,
@@ -91,6 +91,9 @@ answers() {
 answers
 vx machine exec "$machine" -- sh -c 'wget -qO /dev/null -T 10 http://example.com' || fail "the machine reaches nothing outside"
 echo "the machine reaches the outside"
+vx machine exec "$machine" -- sh -c "wget -qO /dev/null -T 10 http://$address:$port/" ||
+    fail "the machine does not reach its own public port at $address:$port"
+echo "the machine reaches its own public port at $address:$port"
 
 step "4. the host restarts"
 on_host sudo systemctl reboot || true
