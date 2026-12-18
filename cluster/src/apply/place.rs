@@ -291,9 +291,9 @@ fn no_worker_of(state: &State, architecture: i32, need: Need, not: Option<&str>)
         })
         .filter_map(|member| {
             let name = member_name(member)?;
-            let why = match not == Some(name) {
-                true => "where the machine is",
-                false => why_not(state, member, need),
+            let why = match (not == Some(name), member.membership()) {
+                (true, proto::Membership::Serving) => "where the machine is",
+                _ => why_not(state, member, need),
             };
             Some(format!("{name} is {why}"))
         })

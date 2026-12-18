@@ -388,7 +388,7 @@ fn a_draining_worker_s_machine_that_no_other_worker_covers_stays_and_says_why() 
     assert_eq!(
         stays.waiting.as_deref(),
         Some(
-            "it stays where it is while its worker drains: no worker of arm64 can take the machine: w-arm is where the machine is"
+            "it stays where it is while its worker drains: no worker of arm64 can take the machine: w-arm is draining"
         )
     );
     let member = state
