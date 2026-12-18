@@ -359,3 +359,61 @@ fn a_host_whose_c_library_is_older_than_the_programs_need_is_refused_in_words() 
         "a release that does not say asks nothing"
     );
 }
+
+/// Runs the preflight's check of the host's architecture for the release `manifest`, on a host whose uname -m says
+/// `machine` and whose getconf says glibc `glibc`: whether it passed, and what it said.
+fn kind(manifest: &str, machine: &str, glibc: &str) -> (bool, String) {
+    let manifest: crate::up::ReleaseManifest = serde_json::from_str(manifest).expect("a manifest");
+    let dir = TempDir::new().expect("a directory");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    executable(&bin.join("uname"), &format!("#!/bin/sh\necho {machine}\n"));
+    executable(
+        &bin.join("getconf"),
+        &format!("#!/bin/sh\necho 'glibc {glibc}'\n"),
+    );
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "set -eu\nexport PATH={}:$PATH\n{}",
+            bin.display(),
+            crate::up::host_check(&manifest.version, &manifest.carried())
+        ))
+        .output()
+        .expect("sh runs");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    )
+}
+
+#[test]
+fn a_host_of_an_architecture_the_release_does_not_carry_is_refused_in_words() {
+    let before = r#"{"version":"0.1.15","guest_library":"g","glibc":"2.34"}"#;
+    assert_eq!(kind(before, "x86_64", "2.39"), (true, String::new()));
+    assert_eq!(
+        kind(before, "aarch64", "2.39"),
+        (
+            false,
+            "this host is aarch64, and release 0.1.15 carries virtax's programs for x86-64 alone: install a release that carries this host's architecture".to_owned()
+        ),
+        "a release that says no architectures carries x86-64's alone"
+    );
+    let both = r#"{"version":"0.1.16","guest_library":"g","glibc":"2.34",
+        "architectures":{"x86-64":{"glibc":"2.34"},"arm64":{"glibc":"2.35"},"riscv64":{"glibc":"2.40"}}}"#;
+    assert_eq!(kind(both, "aarch64", "2.39"), (true, String::new()));
+    assert_eq!(
+        kind(both, "aarch64", "2.34"),
+        (
+            false,
+            "this host has glibc 2.34, and virtax's programs need 2.35 or later".to_owned()
+        ),
+        "each architecture's own floor"
+    );
+    assert_eq!(kind(both, "x86_64", "2.34"), (true, String::new()));
+    assert_eq!(
+        kind(both, "riscv64", "2.41").1,
+        "this host is riscv64, and release 0.1.16 carries virtax's programs for x86-64 and arm64 alone: install a release that carries this host's architecture",
+        "an architecture this installer does not know is none the release carries for it"
+    );
+}

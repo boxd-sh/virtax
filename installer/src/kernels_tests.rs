@@ -56,7 +56,7 @@ fn the_preflight_refuses_a_release_without_the_modules_package_whatever_the_kern
     }
 }
 
-/// Runs install-node.sh as a worker with stand-in commands: `uname` answers `running`, `curl` serves a release whose
+/// Runs install-node.sh as a worker with stand-in commands: `uname` answers `running` (and x86_64 for `-m`), `curl` serves a release whose
 /// manifest names the module's package `package` (none: a release from before packages), and every command that
 /// changes a host only records that it was called.
 pub(crate) fn install_node_as_worker(
@@ -88,7 +88,10 @@ pub(crate) fn install_node_as_worker(
     };
     let record = |name: &str| format!("echo {name} \"$@\" >> {}; exit 0", called.display());
     script("id", "echo 0");
-    script("uname", &format!("echo {running}"));
+    script(
+        "uname",
+        &format!("[ \"${{1:-}}\" = -m ] && echo x86_64 || echo {running}"),
+    );
     script("dpkg", "exit 0");
     script(
         "curl",

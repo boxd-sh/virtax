@@ -41,11 +41,71 @@ pub(crate) struct ReleaseManifest {
     /// it, weak requirements left out; none before releases said it, and then nothing is asked of the host's.
     #[serde(default)]
     pub(crate) glibc: Option<String>,
+    /// What the release carries for each architecture, by the word the spec gives it; none before releases carried
+    /// more than x86-64's, which the fields above then say.
+    #[serde(default)]
+    architectures: Option<BTreeMap<String, Carried>>,
     /// The rules the release's build applies, as its built program says
     /// them; none before releases said it, taken as from the first rules to
     /// rules not known.
     #[serde(default)]
     pub(crate) applies: Option<crate::failure::Applies>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct Carried {
+    #[serde(default)]
+    glibc: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Architecture {
+    X86_64,
+    Arm64,
+}
+
+impl Architecture {
+    fn parse(word: &str) -> Option<Self> {
+        match word {
+            "x86-64" => Some(Self::X86_64),
+            "arm64" => Some(Self::Arm64),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn word(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86-64",
+            Self::Arm64 => "arm64",
+        }
+    }
+
+    pub(crate) const fn machine(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Arm64 => "aarch64",
+        }
+    }
+}
+
+impl ReleaseManifest {
+    /// Each architecture the release carries, with the C library its programs need there.
+    pub(crate) fn carried(&self) -> Vec<(Architecture, Option<&str>)> {
+        match &self.architectures {
+            None => vec![(Architecture::X86_64, self.glibc.as_deref())],
+            Some(each) => {
+                let mut carried: Vec<_> = each
+                    .iter()
+                    .filter_map(|(word, carried)| {
+                        Architecture::parse(word)
+                            .map(|architecture| (architecture, carried.glibc.as_deref()))
+                    })
+                    .collect();
+                carried.sort_by_key(|(architecture, _)| *architecture);
+                carried
+            }
+        }
+    }
 }
 
 /// The key of a range that says how the answers to its public ports leave.
@@ -554,7 +614,7 @@ async fn preflight(
     for node in &spec.control {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let check = strict_checks("control") + &glibc_check(manifest.glibc.as_deref());
+        let check = strict_checks("control") + &host_check(&manifest.version, &manifest.carried());
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, None, &check).await?;
@@ -575,7 +635,7 @@ async fn preflight(
         if let Some(outside) = &node.outside {
             check.push_str(&outside_check(&name, outside));
         }
-        let strict = strict_checks("worker") + &glibc_check(manifest.glibc.as_deref());
+        let strict = strict_checks("worker") + &host_check(&manifest.version, &manifest.carried());
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, Some(&check), &strict).await?;
@@ -587,7 +647,7 @@ async fn preflight(
     for node in &spec.ingress {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let check = strict_checks("ingress") + &glibc_check(manifest.glibc.as_deref());
+        let check = strict_checks("ingress") + &host_check(&manifest.version, &manifest.carried());
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, None, &check).await?;
@@ -1305,6 +1365,40 @@ fi
     )
 }
 
+/// A host's check that the release carries virtax's programs for its architecture, and that its C library is as new
+/// as they need there; refused in words before any host is changed.
+pub(crate) fn host_check(version: &str, carried: &[(Architecture, Option<&str>)]) -> String {
+    let mut script = format!(
+        "release={}\ncase \"$(uname -m)\" in\n",
+        shell_quote(version)
+    );
+    for (architecture, glibc) in carried {
+        script.push_str(&format!(
+            "{})\n{}    ;;\n",
+            architecture.machine(),
+            glibc_check(*glibc)
+        ));
+    }
+    let words: Vec<&str> = carried
+        .iter()
+        .map(|(architecture, _)| architecture.word())
+        .collect();
+    let carries = match words.split_last() {
+        None => String::from("for no architecture this installer knows"),
+        Some((last, [])) => format!("for {last} alone"),
+        Some((last, rest)) => format!("for {} and {last} alone", rest.join(", ")),
+    };
+    script.push_str(&format!(
+        r#"*)
+    echo "this host is $(uname -m), and release $release carries virtax's programs {carries}: install a release that carries this host's architecture" >&2
+    exit 1
+    ;;
+esac
+"#
+    ));
+    script
+}
+
 /// A host's check that it is of a kind the installer knows: a distribution of Debian's family, as it says of itself
 /// (its id, or an id it says it is like, is debian or ubuntu), that installs packages with apt and dpkg. Another is
 /// refused with what it says it is. Read from `$osrelease` (the host's /etc/os-release, else /usr/lib/os-release,
@@ -1354,8 +1448,6 @@ async fn preflight_host(
     let mut script = String::from(
         r#"set -eu
 sudo -n true >/dev/null 2>&1 || { echo "passwordless sudo is required" >&2; exit 1; }
-arch=$(uname -m)
-[ "$arch" = "x86_64" ] || { echo "unsupported architecture: $arch (need x86_64)" >&2; exit 1; }
 "#,
     );
     script.push_str(DISTRIBUTION_CHECK);
