@@ -76,6 +76,7 @@ fn the_single_node_s_network_runs_its_set_up_after_the_host_s_network_and_takes_
         "RemainAfterExit=yes",
         "EnvironmentFile=/etc/virtax/single-node.env",
         "ExecStart=/usr/local/bin/virtax-ingress single-node up $VIRTAX_SINGLE_NODE_ARGS",
+        "ExecReload=/usr/local/bin/virtax-ingress single-node up $VIRTAX_SINGLE_NODE_ARGS",
         "ExecStop=/usr/local/bin/virtax-ingress single-node down $VIRTAX_SINGLE_NODE_ARGS",
         "Before=docker.service",
         "WantedBy=multi-user.target",
@@ -208,6 +209,116 @@ fn the_network_is_made_once_made_again_when_what_it_is_given_changes_and_taken_o
     assert_eq!(calls(root.path()), "");
 }
 
+#[test]
+fn the_network_made_by_another_program_is_made_again_in_place_by_the_release_s() {
+    let (root, prefix) = host();
+    std::fs::write(
+        root.path().join("etc/virtax/single-node.env"),
+        "VIRTAX_SINGLE_NODE_ARGS=\"--card eth0\"\n",
+    )
+    .expect("env");
+    let program = root.path().join("usr/local/bin/virtax-ingress");
+    std::fs::create_dir_all(program.parent().expect("bin")).expect("bin");
+    std::fs::write(&program, "the build before").expect("program");
+    sh(&format!("{prefix}ensure_single_node"));
+    calls(root.path());
+
+    std::fs::write(&program, "the release's").expect("program");
+    assert_eq!(
+        sh(&format!("{prefix}ensure_single_node")),
+        "the single node's network is made again by the release's program\n"
+    );
+    assert_eq!(
+        calls(root.path()),
+        "enable virtax-single-node.service\nis-active --quiet virtax-single-node.service\nreload virtax-single-node.service\n",
+        "made again in place: never taken off under the nodes"
+    );
+    assert_eq!(
+        sh(&format!("{prefix}ensure_single_node")),
+        "the single node's network is already up to date\n"
+    );
+
+    let record = root.path().join("var/lib/virtax/single-node.applied");
+    let first = std::fs::read_to_string(&record).expect("the record");
+    let first = first.lines().next().expect("its first line").to_owned();
+    std::fs::write(&record, format!("{first}\n")).expect("an earlier installer's record");
+    assert_eq!(
+        sh(&format!("{prefix}ensure_single_node")),
+        "the single node's network is made again by the release's program\n",
+        "a record that names no program is made whole once"
+    );
+}
+
+/// A host where virtax-ingress.service's main process runs a copy of this machine's program `ran`, and the release's
+/// file is a copy of `release`: what the run and the probe say of it. The copies are made by `cp`, so that this
+/// process never holds a program open for writing (see [`executable`]).
+fn judged(ran: &str, release: &str) -> (String, String) {
+    let dir = TempDir::new().expect("a directory");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let running = dir.path().join("running");
+    let file = dir.path().join("virtax-ingress");
+    for (from, to) in [(ran, &running), (release, &file)] {
+        assert!(
+            Command::new("cp")
+                .arg(from)
+                .arg(to)
+                .status()
+                .expect("cp runs")
+                .success()
+        );
+    }
+    let mut child = Command::new(&running)
+        .arg("30")
+        .spawn()
+        .expect("the program runs");
+    executable(
+        &bin.join("systemctl"),
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in show) echo {} ;; is-active) exit 0 ;; esac\n",
+            child.id()
+        ),
+    );
+    let run = |script: String| {
+        sh(&format!(
+            "export PATH={}:$PATH\nsay() {{ echo \"$*\"; }}\n{script}",
+            bin.display()
+        ))
+    };
+    let said = run(format!(
+        "{}{}restarts_for_its_program virtax-ingress.service {} || true\n",
+        function("runs_another"),
+        function("restarts_for_its_program"),
+        file.display()
+    ));
+    let probed = run(format!(
+        "{}\ncheck_service virtax-ingress.service {}\n",
+        crate::up::probe_helpers(),
+        file.display()
+    ));
+    drop(child.kill());
+    drop(child.wait());
+    (said, probed)
+}
+
+#[test]
+fn a_service_is_started_again_by_what_it_runs_not_by_whether_its_run_changed_the_file() {
+    assert_eq!(
+        judged("/bin/sleep", "/bin/sleep"),
+        (String::new(), String::new()),
+        "it runs the release's program"
+    );
+    let (said, probed) = judged("/bin/sleep", "/bin/true");
+    assert!(
+        said.starts_with("virtax-ingress.service runs another program than the release's "),
+        "{said}"
+    );
+    assert!(
+        probed.starts_with("drain:virtax-ingress.service runs another program than the release's "),
+        "{probed}"
+    );
+}
+
 fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -264,6 +375,7 @@ fn as_root_a_node_starts_once_the_single_node_s_network_is_made_and_outlives_its
                 mark.display()
             )
         }
+        l if l.starts_with("ExecReload=") => format!("ExecReload=/bin/touch {}", mark.display()),
         l if l.starts_with("ExecStop=") => format!("ExecStop=/bin/rm -f {}", mark.display()),
         l => l.to_owned(),
     })

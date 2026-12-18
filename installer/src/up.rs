@@ -1758,19 +1758,30 @@ check_record() {
 }
 check_service() {
     unit=$1
+    program=${2:-}
     if ! systemctl is-active --quiet "$unit" 2>/dev/null; then
         echo "start:$unit inactive"
+    elif [ -n "$program" ] && runs_another "$unit" "$program"; then
+        echo "drain:$unit runs another program than the release's $program"
     fi
 }
 "#;
 
+/// The probe's helpers, with install-node.sh's own judgement of whether a service runs its program.
+fn probe_start() -> String {
+    format!(
+        "{PROBE_HELPERS}{}",
+        install_node_function("runs_another").unwrap_or_default()
+    )
+}
+
 #[cfg(test)]
-pub(crate) fn probe_helpers() -> &'static str {
-    PROBE_HELPERS
+pub(crate) fn probe_helpers() -> String {
+    probe_start()
 }
 
 pub(crate) fn control_probe_script(version: &str, files: &RenderedControl) -> String {
-    let mut script = String::from(PROBE_HELPERS);
+    let mut script = probe_start();
     script.push_str(&file_check_snippet(
         "/etc/virtax/control.toml",
         &files.control_toml,
@@ -1790,13 +1801,13 @@ pub(crate) fn control_probe_script(version: &str, files: &RenderedControl) -> St
     script.push_str(
         "[ -x /usr/local/bin/virtax-control ] && [ -x /usr/local/bin/virtax-console ] || echo 'drain:control binaries missing'\n",
     );
-    script.push_str("check_service virtax-control.service\n");
-    script.push_str("check_service virtax-console.service\n");
+    script.push_str("check_service virtax-control.service /usr/local/bin/virtax-control\n");
+    script.push_str("check_service virtax-console.service /usr/local/bin/virtax-console\n");
     script
 }
 
 pub(crate) fn worker_probe_script(version: &str, files: &RenderedWorker) -> String {
-    let mut script = String::from(PROBE_HELPERS);
+    let mut script = probe_start();
     script.push_str(&file_check_snippet(
         "/etc/virtax/worker.toml",
         &files.worker_toml,
@@ -1833,8 +1844,8 @@ pub(crate) fn worker_probe_script(version: &str, files: &RenderedWorker) -> Stri
         "grep -q '^virtax_host ' /proc/modules || echo 'drain:virtax_host module not loaded'\n",
     );
     script.push_str("mountpoint -q /sys/fs/bpf || echo 'start:/sys/fs/bpf not mounted'\n");
-    script.push_str("check_service virtax-storage.service\n");
-    script.push_str("check_service virtax-worker.service\n");
+    script.push_str("check_service virtax-storage.service /usr/local/bin/virtax-worker\n");
+    script.push_str("check_service virtax-worker.service /usr/local/bin/virtax-worker\n");
     script.push_str(&endpoint_probe(files));
     script
 }
@@ -1875,12 +1886,12 @@ pub(crate) fn endpoint_probe(files: &RenderedWorker) -> String {
         shell_quote(&at.to_string()),
         shell_quote(&endpoint.address.to_string()),
     ));
-    script.push_str("check_service virtax-speaker.service\n");
+    script.push_str("check_service virtax-speaker.service /usr/local/bin/virtax-worker\n");
     script
 }
 
 pub(crate) fn ingress_probe_script(version: &str, files: &RenderedIngress) -> String {
-    let mut script = String::from(PROBE_HELPERS);
+    let mut script = probe_start();
     script.push_str(&file_check_snippet(
         "/etc/virtax/ingress.toml",
         &files.ingress_toml,
@@ -1900,7 +1911,7 @@ pub(crate) fn ingress_probe_script(version: &str, files: &RenderedIngress) -> St
     script
         .push_str("[ -x /usr/local/bin/virtax-ingress ] || echo 'drain:ingress binary missing'\n");
     script.push_str("mountpoint -q /sys/fs/bpf || echo 'start:/sys/fs/bpf not mounted'\n");
-    script.push_str("check_service virtax-ingress.service\n");
+    script.push_str("check_service virtax-ingress.service /usr/local/bin/virtax-ingress\n");
     script
 }
 

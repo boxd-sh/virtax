@@ -683,6 +683,7 @@ Type=oneshot
 RemainAfterExit=yes
 EnvironmentFile=/etc/virtax/single-node.env
 ExecStart=/usr/local/bin/virtax-ingress single-node up $VIRTAX_SINGLE_NODE_ARGS
+ExecReload=/usr/local/bin/virtax-ingress single-node up $VIRTAX_SINGLE_NODE_ARGS
 ExecStop=/usr/local/bin/virtax-ingress single-node down $VIRTAX_SINGLE_NODE_ARGS
 
 [Install]
@@ -722,7 +723,7 @@ single_node_put() {
 # Brings the host to the single node's network /etc/virtax/single-node.env says: the unit that makes it, each node
 # unit's drop-in, and the network itself, made again when what it is given changed.
 ensure_single_node() {
-    local unit applied
+    local unit applied program record
     single_node_changed=0
     single_node_put "$single_node_root/etc/systemd/system/virtax-single-node.service" "$(single_node_unit)"$'\n'
     for unit in $single_node_units; do
@@ -734,13 +735,23 @@ ensure_single_node() {
     fi
     systemctl enable virtax-single-node.service >/dev/null
     applied=$(sha256sum <"$single_node_root/etc/virtax/single-node.env" | awk '{print $1}')
+    program=$(sha256sum 2>/dev/null <"$single_node_root/usr/local/bin/virtax-ingress" | awk '{print $1}' || true)
+    record="$single_node_root/var/lib/virtax/single-node.applied"
     if systemctl is-active --quiet virtax-single-node.service &&
-        [ "$(cat "$single_node_root/var/lib/virtax/single-node.applied" 2>/dev/null || true)" = "$applied" ]; then
-        say "the single node's network is already up to date"
+        [ "$(sed -n 1p "$record" 2>/dev/null || true)" = "$applied" ]; then
+        if [ "$(sed -n 2p "$record" 2>/dev/null || true)" = "$program" ]; then
+            say "the single node's network is already up to date"
+            return 0
+        fi
+        # Made by another program: made again in place by the release's, which keeps what is there, so that nothing
+        # of the nodes' network is taken from under them.
+        systemctl reload virtax-single-node.service
+        put_text "$record" 0644 "$applied"$'\n'"$program"$'\n'
+        say "the single node's network is made again by the release's program"
         return 0
     fi
     systemctl restart virtax-single-node.service
-    put_text "$single_node_root/var/lib/virtax/single-node.applied" 0644 "$applied"$'\n'
+    put_text "$record" 0644 "$applied"$'\n'"$program"$'\n'
     say "the single node's network is made"
 }
 
@@ -1853,6 +1864,23 @@ if [ "$daemon_reload" -eq 1 ]; then
     systemctl daemon-reload
 fi
 
+# Whether UNIT runs another program than FILE: its main process's program is not FILE's bytes. A run before, or another
+# node's run on the same host, may have put FILE in place under it without starting it again.
+runs_another() {
+    local pid
+    pid=$(systemctl show -p MainPID --value "$1" 2>/dev/null || true)
+    [ -n "$pid" ] && [ "$pid" != 0 ] && [ -e "/proc/$pid/exe" ] && ! cmp -s "/proc/$pid/exe" "$2"
+}
+
+# Says that UNIT runs another program than FILE, and whether it does.
+restarts_for_its_program() {
+    if runs_another "$1" "$2"; then
+        say "$1 runs another program than the release's $2"
+        return 0
+    fi
+    return 1
+}
+
 ensure_service() {
     local unit=$1 should_restart=$2
     systemctl enable "$unit" >/dev/null
@@ -1866,6 +1894,36 @@ ensure_service() {
         say "$unit is already up to date"
     fi
 }
+
+# A service is started again by what it runs, not by whether this run changed its file: on a single node each node's
+# run puts the ingress node's program in place for the network, and only the ingress node's run starts it again.
+case "$role" in
+control)
+    if restarts_for_its_program virtax-control.service /usr/local/bin/virtax-control; then
+        restart_control=1
+    fi
+    if restarts_for_its_program virtax-console.service /usr/local/bin/virtax-console; then
+        restart_console=1
+    fi
+    ;;
+worker)
+    if restarts_for_its_program virtax-storage.service /usr/local/bin/virtax-worker; then
+        restart_storage=1
+        restart_worker=1
+    fi
+    if restarts_for_its_program virtax-worker.service /usr/local/bin/virtax-worker; then
+        restart_worker=1
+    fi
+    if restarts_for_its_program virtax-speaker.service /usr/local/bin/virtax-worker; then
+        restart_speaker=1
+    fi
+    ;;
+ingress)
+    if restarts_for_its_program virtax-ingress.service /usr/local/bin/virtax-ingress; then
+        restart_ingress=1
+    fi
+    ;;
+esac
 
 case "$role" in
 control)

@@ -469,6 +469,7 @@ fn run_service_convergence_holding(
     let calls = std::fs::read_to_string(&log)
         .unwrap_or_default()
         .lines()
+        .filter(|call| !call.starts_with("show "))
         .map(str::to_owned)
         .collect();
     (output.status.success(), calls)
