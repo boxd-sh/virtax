@@ -1,0 +1,730 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use base64::Engine as _;
+use bytes::Bytes;
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG, HOST, HeaderName, HeaderValue, RANGE};
+use http::{HeaderMap, Method, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use jiff::Timestamp;
+use tokio::sync::watch;
+use tokio::time::timeout;
+
+use crate::sign::{self, Credentials, Payload, Secret, Service, Signer, Token};
+use crate::transport::{self, Pool, Wire};
+use crate::xml::{self, Code};
+use crate::{Condition, Deadlines, ETag, Error, Head, Key, Listed, Page, Phase, Range};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scheme {
+    Http,
+    Https,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    pub scheme: Scheme,
+    pub host: String,
+    pub port: u16,
+}
+
+/// Where the bucket's name goes: in the path (`host/bucket/key`), or in the host
+/// (`bucket.host/key`), as a directory bucket's zonal endpoint wants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Addressing {
+    Path,
+    VirtualHosted,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub endpoint: Endpoint,
+    pub bucket: String,
+    pub region: String,
+    pub addressing: Addressing,
+    /// [`Service::S3Express`] asks for sessions (`CreateSession`) and signs with them.
+    pub service: Service,
+    pub credentials: Credentials,
+    pub wire: Wire,
+    pub deadlines: Deadlines,
+}
+
+#[derive(Clone)]
+pub struct Client {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    config: Config,
+    host: String,
+    pool: Pool,
+    keys: Keys,
+    batch_refused: AtomicBool,
+}
+
+enum Keys {
+    Fixed(Credentials),
+    Sessions(watch::Receiver<Credentials>),
+}
+
+const MOST_ERROR_BODY: usize = 64 * 1024;
+const MOST_LISTING_BODY: usize = 16 * 1024 * 1024;
+const SESSION_EARLY: Duration = Duration::from_secs(60);
+const SESSION_AGAIN: Duration = Duration::from_secs(1);
+const SINGLE_DELETES: usize = 32;
+
+struct Asked<'a> {
+    method: Method,
+    key: Option<&'a Key>,
+    query: &'a [(&'a str, &'a str)],
+    headers: HeaderMap,
+    body: Bytes,
+    payload: Payload<'a>,
+}
+
+impl Client {
+    /// A client of `config`'s bucket. For S3 Express One Zone the first session
+    /// is asked for here, so a key that cannot make one fails at once, and a task
+    /// keeps a session fresh from then on.
+    ///
+    /// # Errors
+    ///
+    /// When the first session cannot be made.
+    pub async fn connect(config: Config) -> Result<Self, Error> {
+        let host = match config.addressing {
+            Addressing::Path => config.endpoint.host.clone(),
+            Addressing::VirtualHosted => format!("{}.{}", config.bucket, config.endpoint.host),
+        };
+        let pool = Pool::new(
+            host.clone(),
+            config.endpoint.port,
+            config.wire.clone(),
+            config.deadlines,
+        );
+        let fixed = Keys::Fixed(config.credentials.clone());
+        let mut inner = Inner {
+            config,
+            host,
+            pool,
+            keys: fixed,
+            batch_refused: AtomicBool::new(false),
+        };
+        if inner.config.service == Service::S3Express {
+            let (first, expires) = inner.session().await?;
+            let (send, receive) = watch::channel(first);
+            inner.keys = Keys::Sessions(receive);
+            let inner = Arc::new(inner);
+            tokio::spawn(sessions(Arc::downgrade(&inner), send, expires));
+            return Ok(Self { inner });
+        }
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Bytes `range` of `key` into `into`, which is exactly as long as the range.
+    ///
+    /// # Errors
+    ///
+    /// When the object is not there, or not all of the range came.
+    pub async fn get(&self, key: &Key, range: Range, into: &mut [u8]) -> Result<(), Error> {
+        if u64::try_from(into.len()).ok() != Some(range.length()) {
+            return Err(Error::Request(format!(
+                "a buffer of {} bytes for a range of {}",
+                into.len(),
+                range.length()
+            )));
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(RANGE, header(&range.header())?);
+        let (status, answer, mut body) = self
+            .inner
+            .send(Asked {
+                method: Method::GET,
+                key: Some(key),
+                query: &[],
+                headers,
+                body: Bytes::new(),
+                payload: Payload::Empty,
+            })
+            .await?;
+        match status {
+            StatusCode::PARTIAL_CONTENT | StatusCode::OK => {
+                fill(&mut body, into, self.inner.config.deadlines.stall).await?;
+                self.inner.done(body);
+                Ok(())
+            }
+            other => Err(self.inner.failed(other, &answer, body).await),
+        }
+    }
+
+    /// The whole object `body` at `key`, if `condition` holds.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::PreconditionFailed`] when the condition does not hold,
+    /// [`Error::Conflict`] when another write raced it.
+    pub async fn put(&self, key: &Key, body: Bytes, condition: &Condition) -> Result<ETag, Error> {
+        let mut headers = whole(&body)?;
+        match condition {
+            Condition::Always => {}
+            Condition::IfAbsent => {
+                headers.insert(http::header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+            }
+            Condition::IfMatch(tag) => {
+                headers.insert(http::header::IF_MATCH, header(tag.as_str())?);
+            }
+        }
+        self.written(key, body, headers).await
+    }
+
+    /// `body` added at the end of `key`, which is `offset` bytes long now
+    /// (S3 Express One Zone's `x-amz-write-offset-bytes`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WrongOffset`] when the object is not `offset` bytes long,
+    /// [`Error::Unsupported`] on a store that does not append.
+    pub async fn append(&self, key: &Key, offset: u64, body: Bytes) -> Result<ETag, Error> {
+        let mut headers = whole(&body)?;
+        headers.insert(
+            HeaderName::from_static("x-amz-write-offset-bytes"),
+            header(&offset.to_string())?,
+        );
+        self.written(key, body, headers).await
+    }
+
+    async fn written(&self, key: &Key, body: Bytes, headers: HeaderMap) -> Result<ETag, Error> {
+        let (status, answer, response) = self
+            .inner
+            .send(Asked {
+                method: Method::PUT,
+                key: Some(key),
+                query: &[],
+                headers,
+                body,
+                payload: Payload::Unsigned,
+            })
+            .await?;
+        if status != StatusCode::OK {
+            return Err(self.inner.failed(status, &answer, response).await);
+        }
+        let tag = answer
+            .get(ETAG)
+            .and_then(|tag| tag.to_str().ok())
+            .map(ETag::new)
+            .ok_or_else(|| Error::Request("a written object came with no ETag".to_owned()))?;
+        self.inner.drained(response).await;
+        Ok(tag)
+    }
+
+    /// # Errors
+    ///
+    /// When the store refuses; a key that is not there is deleted already.
+    pub async fn delete(&self, key: &Key) -> Result<(), Error> {
+        let (status, answer, body) = self
+            .inner
+            .send(Asked {
+                method: Method::DELETE,
+                key: Some(key),
+                query: &[],
+                headers: HeaderMap::new(),
+                body: Bytes::new(),
+                payload: Payload::Empty,
+            })
+            .await?;
+        match status {
+            StatusCode::NO_CONTENT | StatusCode::OK | StatusCode::NOT_FOUND => {
+                self.inner.drained(body).await;
+                Ok(())
+            }
+            other => Err(self.inner.failed(other, &answer, body).await),
+        }
+    }
+
+    /// Every key of `keys` deleted, at most 1,000 a request; on a store that
+    /// refuses DeleteObjects, one DELETE each, and every later call goes so too.
+    /// What is answered is the keys that were not deleted, with why.
+    ///
+    /// # Errors
+    ///
+    /// When a request as a whole fails.
+    pub async fn delete_many(&self, keys: &[Key]) -> Result<Vec<(Key, Error)>, Error> {
+        let mut left = Vec::new();
+        for chunk in keys.chunks(1000) {
+            if !self.inner.batch_refused.load(Ordering::Relaxed) {
+                match self.batch(chunk).await {
+                    Ok(not) => {
+                        left.extend(not);
+                        continue;
+                    }
+                    Err(Error::Unsupported(_)) => {
+                        tracing::info!(
+                            "the store refuses DeleteObjects: keys are deleted one at a time"
+                        );
+                        self.inner.batch_refused.store(true, Ordering::Relaxed);
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+            left.extend(self.singles(chunk).await);
+        }
+        Ok(left)
+    }
+
+    async fn batch(&self, keys: &[Key]) -> Result<Vec<(Key, Error)>, Error> {
+        let names: Vec<&str> = keys.iter().map(Key::as_str).collect();
+        let body = Bytes::from(xml::delete_request(&names));
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+        headers.insert(CONTENT_LENGTH, header(&body.len().to_string())?);
+        headers.insert(
+            HeaderName::from_static("x-amz-checksum-crc32c"),
+            header(&crc(&body))?,
+        );
+        let hashed = body.clone();
+        let (status, answer, response) = self
+            .inner
+            .send(Asked {
+                method: Method::POST,
+                key: None,
+                query: &[("delete", "")],
+                headers,
+                body,
+                payload: Payload::Hashed(&hashed),
+            })
+            .await?;
+        match status {
+            StatusCode::OK => {
+                let read = collect(
+                    response,
+                    MOST_LISTING_BODY,
+                    self.inner.config.deadlines.stall,
+                )
+                .await?;
+                Ok(xml::not_deleted(&read)?
+                    .into_iter()
+                    .filter_map(|not| {
+                        let key = Key::new(not.key).ok()?;
+                        Some((
+                            key,
+                            Error::Status {
+                                status: 200,
+                                code: not.code,
+                                message: not.message,
+                            },
+                        ))
+                    })
+                    .collect())
+            }
+            StatusCode::NOT_IMPLEMENTED | StatusCode::METHOD_NOT_ALLOWED => {
+                self.inner.drained(response).await;
+                Err(Error::Unsupported("DeleteObjects"))
+            }
+            other => match self.inner.failed(other, &answer, response).await {
+                Error::Status {
+                    code: Some(Code::NotImplemented | Code::MethodNotAllowed),
+                    ..
+                } => Err(Error::Unsupported("DeleteObjects")),
+                failed => Err(failed),
+            },
+        }
+    }
+
+    async fn singles(&self, keys: &[Key]) -> Vec<(Key, Error)> {
+        let mut left = Vec::new();
+        for group in keys.chunks(SINGLE_DELETES) {
+            let mut running = tokio::task::JoinSet::new();
+            for key in group {
+                let (client, key) = (self.clone(), key.clone());
+                running.spawn(async move {
+                    let deleted = client.delete(&key).await;
+                    (key, deleted)
+                });
+            }
+            while let Some(joined) = running.join_next().await {
+                match joined {
+                    Ok((_, Ok(()))) => {}
+                    Ok((key, Err(error))) => left.push((key, error)),
+                    Err(error) => tracing::warn!(%error, "a delete's task ended"),
+                }
+            }
+        }
+        left
+    }
+
+    /// What is at `key`, or nothing.
+    ///
+    /// # Errors
+    ///
+    /// When the store refuses.
+    pub async fn head(&self, key: &Key) -> Result<Option<Head>, Error> {
+        let (status, answer, body) = self
+            .inner
+            .send(Asked {
+                method: Method::HEAD,
+                key: Some(key),
+                query: &[],
+                headers: HeaderMap::new(),
+                body: Bytes::new(),
+                payload: Payload::Empty,
+            })
+            .await?;
+        match status {
+            StatusCode::OK => {
+                let size = answer
+                    .get(CONTENT_LENGTH)
+                    .and_then(|length| length.to_str().ok())
+                    .and_then(|length| length.parse().ok())
+                    .ok_or_else(|| Error::Request("a HEAD came with no length".to_owned()))?;
+                let etag = answer
+                    .get(ETAG)
+                    .and_then(|tag| tag.to_str().ok())
+                    .map(ETag::new);
+                self.inner.drained(body).await;
+                Ok(Some(Head { size, etag }))
+            }
+            StatusCode::NOT_FOUND => {
+                self.inner.drained(body).await;
+                Ok(None)
+            }
+            other => Err(Error::Status {
+                status: other.as_u16(),
+                code: None,
+                message: None,
+            }),
+        }
+    }
+
+    /// One page of the keys under `prefix`, from `after` (the last page's
+    /// `next`). For sweeps only: the engine itself never lists.
+    ///
+    /// # Errors
+    ///
+    /// When the store refuses.
+    pub async fn list(&self, prefix: &str, after: Option<&str>) -> Result<Page, Error> {
+        let mut query = vec![("list-type", "2"), ("prefix", prefix)];
+        if let Some(after) = after {
+            query.push(("continuation-token", after));
+        }
+        let (status, answer, body) = self
+            .inner
+            .send(Asked {
+                method: Method::GET,
+                key: None,
+                query: &query,
+                headers: HeaderMap::new(),
+                body: Bytes::new(),
+                payload: Payload::Empty,
+            })
+            .await?;
+        if status != StatusCode::OK {
+            return Err(self.inner.failed(status, &answer, body).await);
+        }
+        let read = collect(body, MOST_LISTING_BODY, self.inner.config.deadlines.stall).await?;
+        let listing = xml::listing(&read)?;
+        Ok(Page {
+            objects: listing
+                .objects
+                .into_iter()
+                .filter_map(|listed| {
+                    Some(Listed {
+                        key: Key::new(listed.key).ok()?,
+                        size: listed.size,
+                    })
+                })
+                .collect(),
+            next: listing.next,
+        })
+    }
+
+    /// How many connections wait idle, warm.
+    #[must_use]
+    pub fn idle(&self) -> usize {
+        self.inner.pool.idle_count()
+    }
+}
+
+impl Inner {
+    fn credentials(&self) -> Credentials {
+        match &self.keys {
+            Keys::Fixed(credentials) => credentials.clone(),
+            Keys::Sessions(receive) => receive.borrow().clone(),
+        }
+    }
+
+    fn path(&self, key: Option<&Key>) -> String {
+        match (self.config.addressing, key) {
+            (Addressing::Path, Some(key)) => format!("/{}/{}", self.config.bucket, key.as_str()),
+            (Addressing::Path, None) => format!("/{}", self.config.bucket),
+            (Addressing::VirtualHosted, Some(key)) => format!("/{}", key.as_str()),
+            (Addressing::VirtualHosted, None) => "/".to_owned(),
+        }
+    }
+
+    fn host_header(&self) -> String {
+        let default = match self.config.endpoint.scheme {
+            Scheme::Http => 80,
+            Scheme::Https => 443,
+        };
+        match self.config.endpoint.port == default {
+            true => self.host.clone(),
+            false => format!("{}:{}", self.host, self.config.endpoint.port),
+        }
+    }
+
+    async fn send(&self, asked: Asked<'_>) -> Result<(StatusCode, HeaderMap, Returned<'_>), Error> {
+        let credentials = self.credentials();
+        self.signed_send(asked, &credentials).await
+    }
+
+    async fn signed_send(
+        &self,
+        asked: Asked<'_>,
+        credentials: &Credentials,
+    ) -> Result<(StatusCode, HeaderMap, Returned<'_>), Error> {
+        let path = self.path(asked.key);
+        let mut headers = asked.headers;
+        headers.insert(HOST, header(&self.host_header())?);
+        Signer {
+            region: &self.config.region,
+            service: self.config.service,
+            credentials,
+        }
+        .sign(
+            &sign::Request {
+                method: &asked.method,
+                path: &path,
+                query: asked.query,
+                payload: asked.payload,
+            },
+            &mut headers,
+            Timestamp::now(),
+        )?;
+        let query = sign::encoded_query(asked.query);
+        let target = match query.is_empty() {
+            true => sign::encoded_path(&path),
+            false => format!("{}?{query}", sign::encoded_path(&path)),
+        };
+        let mut request = http::Request::builder()
+            .method(asked.method)
+            .uri(target)
+            .body(Full::new(asked.body))
+            .map_err(|error| Error::Request(error.to_string()))?;
+        *request.headers_mut() = headers;
+        let mut connection = self.pool.take(&self.host).await?;
+        let response =
+            transport::exchange(&mut connection, request, self.config.deadlines.first_byte).await?;
+        let (parts, body) = response.into_parts();
+        Ok((
+            parts.status,
+            parts.headers,
+            Returned {
+                body,
+                connection: Some(connection),
+                pool: &self.pool,
+            },
+        ))
+    }
+
+    fn done(&self, returned: Returned<'_>) {
+        drop(returned);
+    }
+
+    async fn drained(&self, returned: Returned<'_>) {
+        let _ = collect(returned, MOST_ERROR_BODY, self.config.deadlines.stall).await;
+    }
+
+    async fn failed(&self, status: StatusCode, answer: &HeaderMap, body: Returned<'_>) -> Error {
+        let retry_after = answer
+            .get(http::header::RETRY_AFTER)
+            .and_then(|after| after.to_str().ok())
+            .and_then(|after| after.parse().ok())
+            .map(Duration::from_secs);
+        let read = collect(body, MOST_ERROR_BODY, self.config.deadlines.stall)
+            .await
+            .unwrap_or_default();
+        let problem = xml::problem(&read).unwrap_or_default();
+        match (status, problem.code) {
+            (StatusCode::NOT_FOUND, _) => Error::NotFound,
+            (StatusCode::PRECONDITION_FAILED, _) => Error::PreconditionFailed,
+            (StatusCode::CONFLICT, Some(Code::ConditionalRequestConflict) | None) => {
+                Error::Conflict
+            }
+            (StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS, _)
+            | (_, Some(Code::SlowDown)) => Error::SlowDown { retry_after },
+            (_, Some(Code::InvalidWriteOffset)) => Error::WrongOffset,
+            (StatusCode::NOT_IMPLEMENTED, _) => Error::Unsupported("this request"),
+            (status, code) => Error::Status {
+                status: status.as_u16(),
+                code,
+                message: problem.message,
+            },
+        }
+    }
+
+    async fn session(&self) -> Result<(Credentials, Timestamp), Error> {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("x-amz-create-session-mode"),
+            HeaderValue::from_static("ReadWrite"),
+        );
+        let base = self.config.credentials.clone();
+        let (status, answer, body) = self
+            .signed_send(
+                Asked {
+                    method: Method::GET,
+                    key: None,
+                    query: &[("session", "")],
+                    headers,
+                    body: Bytes::new(),
+                    payload: Payload::Empty,
+                },
+                &base,
+            )
+            .await?;
+        if status != StatusCode::OK {
+            let failed = self.failed(status, &answer, body).await;
+            return Err(Error::NoSession(failed.to_string()));
+        }
+        let read = collect(body, MOST_ERROR_BODY, self.config.deadlines.stall).await?;
+        let session = xml::session(&read)?;
+        let expires: Timestamp = session
+            .expiration
+            .parse()
+            .map_err(|_| Error::NoSession("its expiration is not a time".to_owned()))?;
+        Ok((
+            Credentials {
+                access_key: session.access_key,
+                secret: Secret::new(session.secret),
+                token: Some(Token::Session(Secret::new(session.token))),
+            },
+            expires,
+        ))
+    }
+}
+
+/// Keeps a session fresh until the client is dropped: a new one a minute before
+/// the last expires, and asked again each second while the store refuses.
+async fn sessions(
+    inner: std::sync::Weak<Inner>,
+    send: watch::Sender<Credentials>,
+    mut expires: Timestamp,
+) {
+    loop {
+        let wait = Timestamp::now()
+            .duration_until(expires)
+            .unsigned_abs()
+            .saturating_sub(SESSION_EARLY);
+        tokio::time::sleep(wait.max(SESSION_AGAIN)).await;
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        match inner.session().await {
+            Ok((credentials, until)) => {
+                send.send_replace(credentials);
+                expires = until;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "a new session was not made; the last is used while it lasts");
+                expires = Timestamp::now() + SESSION_EARLY + SESSION_AGAIN;
+            }
+        }
+    }
+}
+
+/// A reply's body, and the connection it came on, given back to the pool once
+/// the body has been read to its end.
+struct Returned<'a> {
+    body: Incoming,
+    connection: Option<transport::Connection>,
+    pool: &'a Pool,
+}
+
+impl Returned<'_> {
+    fn ended(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            self.pool.give(connection);
+        }
+    }
+}
+
+async fn fill(body: &mut Returned<'_>, into: &mut [u8], stall: Duration) -> Result<(), Error> {
+    let expected = into.len();
+    let mut at = 0;
+    loop {
+        let frame = timeout(stall, body.body.frame())
+            .await
+            .map_err(|_| Error::Timeout(Phase::Stall))?;
+        match frame {
+            None => break,
+            Some(frame) => {
+                let frame = frame.map_err(Error::Transport)?;
+                if let Ok(data) = frame.into_data() {
+                    let end = at + data.len();
+                    if end > expected {
+                        return Err(Error::LongBody {
+                            expected: u64::try_from(expected).unwrap_or(u64::MAX),
+                        });
+                    }
+                    into[at..end].copy_from_slice(&data);
+                    at = end;
+                }
+            }
+        }
+    }
+    if at != expected {
+        return Err(Error::ShortBody {
+            expected: u64::try_from(expected).unwrap_or(u64::MAX),
+            got: u64::try_from(at).unwrap_or(u64::MAX),
+        });
+    }
+    body.ended();
+    Ok(())
+}
+
+async fn collect(mut body: Returned<'_>, most: usize, stall: Duration) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    loop {
+        let frame = timeout(stall, body.body.frame())
+            .await
+            .map_err(|_| Error::Timeout(Phase::Stall))?;
+        match frame {
+            None => break,
+            Some(frame) => {
+                let frame = frame.map_err(Error::Transport)?;
+                if let Ok(data) = frame.into_data() {
+                    if out.len() + data.len() > most {
+                        return Err(Error::LongBody {
+                            expected: u64::try_from(most).unwrap_or(u64::MAX),
+                        });
+                    }
+                    out.extend_from_slice(&data);
+                }
+            }
+        }
+    }
+    body.ended();
+    Ok(out)
+}
+
+fn whole(body: &Bytes) -> Result<HeaderMap, Error> {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_LENGTH, header(&body.len().to_string())?);
+    headers.insert(
+        HeaderName::from_static("x-amz-checksum-crc32c"),
+        header(&crc(body))?,
+    );
+    Ok(headers)
+}
+
+fn crc(body: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(crc32c::crc32c(body).to_be_bytes())
+}
+
+fn header(text: &str) -> Result<HeaderValue, Error> {
+    HeaderValue::from_str(text)
+        .map_err(|_| Error::Request(format!("not a header's value: {text:?}")))
+}
