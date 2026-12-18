@@ -18,10 +18,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("cargo::rerun-if-changed={}", headers.join(built).display());
     }
     let clang = clang_version()?;
-    let status = Command::new("make")
-        .arg("-C")
+    let config = std::fs::read_to_string(headers.join(".config"))?;
+    let mut make = Command::new("make");
+    make.arg("-C")
         .arg(&headers)
-        .arg(format!("M={}", out.display()))
+        .arg(format!("M={}", out.display()));
+    // An arm64 guest kernel's module, built wherever the build runs: clang
+    // takes its target from ARCH. An x86-64 one is built as it always was.
+    if config.lines().any(|line| line == "CONFIG_ARM64=y") {
+        make.arg("ARCH=arm64");
+    }
+    let status = make
         .arg(format!("LLVM=-{}", clang.major))
         .args([
             "CONFIG_CC_IS_GCC=",

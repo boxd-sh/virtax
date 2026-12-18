@@ -7,8 +7,24 @@ url=https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$version.tar.xz
 
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../.." && pwd)
-fragment=$here/config
-work=${1:-$repository/target/linux}
+# The guest's architecture: x86-64 (bzImage, from guest/linux/config) unless
+# arm64 is asked for (Image, from guest/linux/config-arm64), built from the
+# same source with the same choices.
+architecture=${2:-x86-64}
+case "$architecture" in
+x86-64) fragment=$here/config defconfig=x86_64_defconfig image=bzImage made=arch/x86/boot/bzImage words=() targets=(all) default=linux ;;
+arm64)
+    # The compiler by its full name on every builder, an arm64 one too: the
+    # kernel's version string names it, so the same name gives the same bytes.
+    # No Rust compiler is asked about (the guest kernel has no Rust), so that
+    # one on a builder's PATH changes nothing of the configuration it keeps.
+    fragment=$here/config-arm64 defconfig=defconfig default=linux-arm64 image=Image made=arch/arm64/boot/Image
+    words=(ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- RUSTC=no-rustc) targets=(Image modules)
+    ;;
+*) echo "usage: guest/linux/build [DIRECTORY] [x86-64|arm64]" >&2; exit 2 ;;
+esac
+# Each architecture's tree is its own: the default directory differs.
+work=${1:-$repository/target/$default}
 mkdir -p "$work"
 work=$(cd "$work" && pwd)
 archive=$work/linux-$version.tar.xz
@@ -18,21 +34,21 @@ say() {
     printf 'linux: %s\n' "$*"
 }
 
-# What a bzImage is built from, kept beside it: the kernel's version, this
-# script and the configuration's fragment. A bzImage is current only when its
+# What an image is built from, kept beside it: the kernel's version, this
+# script and the configuration's fragment. An image is current only when its
 # record says the same and its tree, which modules build against, is there;
 # one with no record (every cache made before it) is built again.
-record=$work/bzImage.from
+record=$work/$image.from
 from=$(printf 'version %s\nbuild %s\nconfig %s\n' "$version" \
     "$(sha256sum <"$here/build" | cut -d' ' -f1)" "$(sha256sum <"$fragment" | cut -d' ' -f1)")
-if [ -f "$work/bzImage" ] && [ -f "$source/Makefile" ] && [ "$(cat "$record" 2>/dev/null)" = "$from" ]; then
-    say "bzImage is current for this configuration"
+if [ -f "$work/$image" ] && [ -f "$source/Makefile" ] && [ "$(cat "$record" 2>/dev/null)" = "$from" ]; then
+    say "$image is current for this configuration"
     exit 0
 fi
 if [ -f "$record" ]; then
     say "the configuration changed: building"
 else
-    say "no bzImage recorded for this configuration: building"
+    say "no $image recorded for this configuration: building"
 fi
 rm -f "$record"
 
@@ -54,9 +70,9 @@ export KBUILD_BUILD_USER=virtax KBUILD_BUILD_HOST=virtax KBUILD_BUILD_VERSION=1
 KBUILD_BUILD_TIMESTAMP=$(date -u -d "@$(stat -c %Y Makefile)")
 export KBUILD_BUILD_TIMESTAMP
 say "configuring"
-make -s x86_64_defconfig
+make -s "${words[@]}" "$defconfig"
 scripts/kconfig/merge_config.sh -m -Q .config "$fragment" >/dev/null
-make -s olddefconfig
+make -s "${words[@]}" olddefconfig
 
 wrong=0
 while IFS= read -r line; do
@@ -76,9 +92,9 @@ if [ "$wrong" -ne 0 ]; then
     exit 1
 fi
 
-say "building bzImage and Module.symvers with $(nproc) jobs"
-make -s -j"$(nproc)" all
-cp arch/x86/boot/bzImage "$work/bzImage"
+say "building $image and Module.symvers with $(nproc) jobs"
+make -s -j"$(nproc)" "${words[@]}" "${targets[@]}"
+cp "$made" "$work/$image"
 printf '%s\n' "$from" >"$record.part"
 mv "$record.part" "$record"
-say "built $(cat include/config/kernel.release) at $work/bzImage; modules build against $source"
+say "built $(cat include/config/kernel.release) at $work/$image; modules build against $source"
