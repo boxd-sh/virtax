@@ -170,6 +170,21 @@ if [ "$("$virtme_venv/bin/vng" --version 2>/dev/null || true)" != "virtme-ng $vi
         -r worker/kernel/try/virtme-requirements.txt
     cp worker/kernel/try/virtme-requirements.txt "$virtme_venv/requirements.txt"
 fi
+# virtme-ng's wheel carries its init built for x86-64 alone: on arm64 the same release's init is built from its source,
+# pinned by its commit, and put in the wheel's place.
+if [ "$(uname -m)" = aarch64 ]; then
+    virtme_commit=a89f3d39428720e953843900edcdd0246c272856
+    init=$("$virtme_venv/bin/python" -c 'import os, virtme; print(os.path.dirname(virtme.__file__))')/guest/bin/virtme-ng-init
+    if ! file "$init" | grep -q aarch64; then
+        git -c advice.detachedHead=false clone -q --branch "v$virtme_version" --depth 1 https://github.com/arighi/virtme-ng.git "$scratch/virtme-ng"
+        [ "$(git -C "$scratch/virtme-ng" rev-parse HEAD)" = "$virtme_commit" ] || {
+            say "virtme-ng v$virtme_version is not the commit $virtme_commit"
+            exit 1
+        }
+        (cd "$scratch/virtme-ng/virtme_ng_init" && CARGO_TARGET_DIR="$scratch/virtme-init" cargo build --release --locked --quiet)
+        install -m 755 "$scratch/virtme-init/release/virtme-ng-init" "$init"
+    fi
+fi
 mkdir -p "$HOME/.local/bin"
 ln -sfn "$virtme_venv/bin/vng" "$HOME/.local/bin/vng"
 
