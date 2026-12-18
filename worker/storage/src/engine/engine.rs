@@ -2308,7 +2308,14 @@ impl Engine {
         pushed
     }
 
+    /// Stops the engine: see [`Self::stop_within`], with [`STOP_WAITS_MOST`].
     pub fn stop(&self) {
+        self.stop_within(STOP_WAITS_MOST);
+    }
+
+    /// Stops the engine, waiting at most `within` for its threads: one held
+    /// in a pool write that never answers is left to end with the program.
+    pub fn stop_within(&self, within: Duration) {
         self.shared.halt();
         let pushing = self
             .pushing
@@ -2318,9 +2325,14 @@ impl Engine {
         for layer in &pushing {
             layer.wake();
         }
-        self.shared.join();
+        self.shared.join(within);
     }
 }
+
+/// How long a stop waits for the engine's threads after it halts them:
+/// within the storage server's own stop (systemd's `TimeoutStopSec`), so a
+/// pool that stops answering costs a stop this much and no more.
+pub const STOP_WAITS_MOST: Duration = Duration::from_secs(10);
 
 const WRITING: &str = ".new";
 /// Where a copy of a live layer that may not be read as the layer waits while

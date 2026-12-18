@@ -483,6 +483,11 @@ impl WritesHeld {
         }
     }
 
+    /// How many writes it holds now.
+    fn holds(&self) -> usize {
+        self.held.lock().expect("held").as_ref().map_or(0, Vec::len)
+    }
+
     fn let_go(&self) {
         let held = self.held.lock().expect("held").take();
         for (at, data, done) in held.into_iter().flatten() {
@@ -6014,4 +6019,42 @@ fn a_drop_a_known_store_overtakes_between_its_looks_is_refused_unless_for_a_remo
         .drop_volume_for(&volume, DropFor::Removal)
         .expect("a Drop for a removal lets it go");
     assert!(told_dropped(&place, &volume));
+}
+
+/// A pool that stops answering while a push waits on it: the engine's stop
+/// waits its bound for its threads and returns, leaving the push held in the
+/// pool's answer to end with the program. What it had not pushed stays on
+/// this worker's disk.
+#[test]
+fn a_stop_with_a_push_held_by_a_silent_pool_returns_within_its_bound() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let gated = Arc::new(WritesHeld::new(Arc::clone(&place.pool)));
+    let engine = place.worker_on("worker-0", Arc::clone(&gated) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&volume).expect("warm");
+    disk.write(0, &pattern(31, 64 * 1024)).expect("a write");
+    disk.flush().expect("a flush");
+    drop(disk);
+    let waited = Instant::now();
+    while gated.holds() == 0 {
+        assert!(
+            waited.elapsed() < Duration::from_secs(30),
+            "a push reaches the pool"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let started = Instant::now();
+    engine.stop_within(Duration::from_millis(500));
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_secs(5),
+        "the stop returns within its bound, not when the pool answers: {took:?}"
+    );
+    assert!(gated.holds() > 0, "the push is still held");
+    // The push left behind ends here, as the program's end would end it.
+    gated.fail();
 }
