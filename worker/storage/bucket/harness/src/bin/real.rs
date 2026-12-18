@@ -213,6 +213,24 @@ fn quantiles(mut took: Vec<Duration>) -> (f64, f64, f64) {
     }
 }
 
+/// The first bytes' times as `p50 | p90 | p99 | worst`, in ms.
+fn heads(mut took: Vec<Duration>) -> String {
+    took.sort_unstable();
+    match took.len() {
+        0 => "| | | |".to_owned(),
+        n => format!(
+            "{:.1} | {:.1} | {:.1} | {:.1}",
+            ms(took[n / 2]),
+            ms(took[(n * 9 / 10).min(n - 1)]),
+            ms(took[(n * 99 / 100).min(n - 1)]),
+            ms(took[n - 1])
+        ),
+    }
+}
+
+const HEADS: &str = "first byte p50 | p90 | p99 | worst ms";
+const HEADS_RULE: &str = "---|---|---|---";
+
 fn pattern(len: u64) -> Bytes {
     Bytes::from((0..len).map(|n| (n % 251) as u8).collect::<Vec<_>>())
 }
@@ -273,9 +291,10 @@ async fn reads(
 async fn by_size(store: &Store, segment: &Key, out: &mut String) -> Result<(), Failure> {
     writeln!(
         out,
-        "\n#### Reads by size, one at a time\n\n| size | reads | p50 ms | p99 ms | worst ms | MiB/s |\n|---|---|---|---|---|---|"
+        "\n#### Reads by size, one at a time\n\n| size | reads | whole p50 ms | whole p99 ms | {HEADS} | MiB/s |\n|---|---|---|---|{HEADS_RULE}|---|"
     )?;
     let fetcher = store.fetcher(fixed(1, Hedge::Off)).await?;
+    let client = store.client().await?;
     for (size, count) in [
         (4 * KIB, 200),
         (64 * KIB, 200),
@@ -283,12 +302,14 @@ async fn by_size(store: &Store, segment: &Key, out: &mut String) -> Result<(), F
         (4 * MIB, 50),
         (16 * MIB, 20),
     ] {
+        client.record_first_bytes();
         let took = reads(&fetcher, segment, size, count, 1).await?;
+        let first = heads(client.first_bytes());
         let total: f64 = took.iter().map(Duration::as_secs_f64).sum();
-        let (p50, p99, worst) = quantiles(took);
+        let (p50, p99, _) = quantiles(took);
         writeln!(
             out,
-            "| {} | {count} | {p50:.1} | {p99:.1} | {worst:.1} | {:.0} |",
+            "| {} | {count} | {p50:.1} | {p99:.1} | {first} | {:.0} |",
             size_name(size),
             (size * count) as f64 / MIB as f64 / total
         )?;
@@ -306,7 +327,7 @@ fn size_name(size: u64) -> String {
 async fn by_in_flight(store: &Store, segment: &Key, out: &mut String) -> Result<(), Failure> {
     writeln!(
         out,
-        "\n#### Reads by requests in flight, as many connections opened ahead\n\n| in flight | 4 KiB p50 ms | 4 KiB p99 ms | 4 KiB reads/s | 4 MiB GiB/s |\n|---|---|---|---|---|"
+        "\n#### Reads of 4 KiB by requests in flight, as many connections opened ahead\n\n| in flight | reads/s | {HEADS} | 4 MiB pieces GiB/s | their {HEADS} |\n|---|---|{HEADS_RULE}|---|{HEADS_RULE}|"
     )?;
     for in_flight in [1_u64, 16, 64, 256] {
         let fetcher = store
@@ -336,7 +357,7 @@ async fn by_in_flight(store: &Store, segment: &Key, out: &mut String) -> Result<
 async fn ranged(store: &Store, segment: &Key, out: &mut String) -> Result<(), Failure> {
     writeln!(
         out,
-        "\n#### A 64 MiB segment read whole, 4 times\n\n| read as | ms a segment | MiB/s |\n|---|---|---|"
+        "\n#### A 64 MiB segment read whole, 4 times\n\n| read as | ms a segment | MiB/s | {HEADS} |\n|---|---|---|{HEADS_RULE}|"
     )?;
     for part in [64 * MIB, 16 * MIB, 8 * MIB, 4 * MIB] {
         let fetcher = store
@@ -348,6 +369,8 @@ async fn ranged(store: &Store, segment: &Key, out: &mut String) -> Result<(), Fa
             })
             .await?;
         let mut into = vec![0; usize::try_from(SEGMENT).unwrap_or(0)];
+        let client = store.client().await?;
+        client.record_first_bytes();
         let started = Instant::now();
         for _ in 0..4 {
             fetcher
@@ -362,9 +385,10 @@ async fn ranged(store: &Store, segment: &Key, out: &mut String) -> Result<(), Fa
                 .await?;
         }
         let each = started.elapsed().as_secs_f64() / 4.0;
+        let first = heads(client.first_bytes());
         writeln!(
             out,
-            "| {} | {:.0} | {:.0} |",
+            "| {} | {:.0} | {:.0} | {first} |",
             match part {
                 _ if part == SEGMENT => "one GET".to_owned(),
                 part => format!("{} GETs of {} MiB", SEGMENT / part, part / MIB),
@@ -554,7 +578,7 @@ async fn conditional(
 async fn throttled(store: &Store, segment: &Key, out: &mut String) -> Result<(), Failure> {
     writeln!(
         out,
-        "\n#### Through a proxy that answers 5 % SlowDown: 512 MiB of 4 MiB pieces, 64 readers, adaptive in flight\n\n| SlowDown | errors | GiB/s | requests a piece | retries | limit at the end |\n|---|---|---|---|---|---|"
+        "\n#### Through a proxy that answers 5 % SlowDown: 512 MiB of 4 MiB pieces, 64 readers, adaptive in flight\n\n| SlowDown | errors | GiB/s | requests a piece | retries | limit at the end | {HEADS} |\n|---|---|---|---|---|---|{HEADS_RULE}|"
     )?;
     let endpoint = &store.config.endpoint;
     let at = match endpoint.address {
@@ -592,6 +616,7 @@ async fn throttled(store: &Store, segment: &Key, out: &mut String) -> Result<(),
         config.endpoint.port = 80;
         config.wire = Wire::Plain;
         let proxied = Client::connect(config).await?;
+        proxied.record_first_bytes();
         let fetcher = Fetcher::new(
             proxied.clone(),
             Settings {
@@ -634,9 +659,10 @@ async fn throttled(store: &Store, segment: &Key, out: &mut String) -> Result<(),
         }
         let counts = fetcher.counts();
         store.add_beside(proxied.traffic());
+        let first = heads(proxied.first_bytes());
         writeln!(
             out,
-            "| {:.0} % | {errors} | {:.2} | {:.2} | {} | {} |",
+            "| {:.0} % | {errors} | {:.2} | {:.2} | {} | {} | {first} |",
             f64::from(slow_down) / 10.0,
             total as f64 / GIB as f64 / started.elapsed().as_secs_f64(),
             counts.requests as f64 / (total / PIECE) as f64,
