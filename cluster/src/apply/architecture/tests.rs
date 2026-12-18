@@ -350,3 +350,55 @@ fn below_the_eighth_rules_nothing_of_them_is_kept_and_their_change_is_refused_as
         assert_eq!(member.has, None, "rules {rules}");
     }
 }
+
+#[test]
+fn a_draining_worker_s_machine_that_no_other_worker_covers_stays_and_says_why() {
+    let mut state = at(8);
+    worker(&mut state, "w-x86", X86);
+    worker(&mut state, "w-arm", ARM);
+    image_disk(&mut state, "dsk-arm", Some(ARM));
+    done::<proto::Placed>(&oci(&mut state, "m-1", "dsk-arm", ""));
+    done::<proto::Placed>(&apply_to(
+        &mut state,
+        change(Change::Reported(proto::Reported {
+            reported: Some(proto::reported::Reported::Transition(proto::Transition {
+                machine: String::from("m-1"),
+                to: Phase::Running as i32,
+                on: String::from("w-arm"),
+            })),
+            ..Default::default()
+        })),
+    ));
+    done::<proto::Member>(&apply_to(
+        &mut state,
+        change(Change::Drain(proto::DrainNode {
+            node: String::from("w-arm"),
+        })),
+    ));
+    let stays: proto::Placed = done(&apply_to(
+        &mut state,
+        change(Change::MoveMachine(proto::MoveMachine {
+            machine: String::from("m-1"),
+            draining: String::from("w-arm"),
+            ..Default::default()
+        })),
+    ));
+    assert_eq!(stays.moving, None, "it stays where it is");
+    assert_eq!(stays.on.as_deref(), Some("w-arm"));
+    assert_eq!(
+        stays.waiting.as_deref(),
+        Some(
+            "it stays where it is while its worker drains: no worker of arm64 can take the machine: w-arm is where the machine is"
+        )
+    );
+    let member = state
+        .table::<Members>()
+        .get(&String::from("w-arm"))
+        .cloned()
+        .expect("a member");
+    assert_eq!(
+        member.membership(),
+        proto::Membership::Draining,
+        "and the worker is not drained while it has the machine"
+    );
+}
