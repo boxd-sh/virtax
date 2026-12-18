@@ -201,6 +201,7 @@ mod machine {
                     memory,
                     size,
                     cpus,
+                    room.cpus,
                     &windows(size, room),
                     &loading::Kernel {
                         kernel,

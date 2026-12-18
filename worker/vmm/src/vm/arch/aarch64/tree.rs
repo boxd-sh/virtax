@@ -23,6 +23,7 @@ const SERIAL_CLOCK: u32 = 1_843_200;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Machine<'a> {
     pub cpus: u8,
+    pub made: u8,
     pub size: u64,
     pub command_line: &'a str,
     pub initramfs: Option<(u64, u64)>,
@@ -115,7 +116,7 @@ pub fn write(machine: &Machine<'_>) -> Result<Vec<u8>, Unfinished> {
     let mut reg = pair(layout::GIC_DISTRIBUTOR, layout::GIC_DISTRIBUTOR_SIZE);
     reg.extend(pair(
         layout::GIC_REDISTRIBUTORS,
-        layout::redistributors(machine.cpus),
+        layout::redistributors(machine.made),
     ));
     tree.cells("reg", &reg);
     tree.cell("phandle", GIC);
@@ -202,6 +203,7 @@ mod tests {
     fn machine(windows: &[(u64, u64)]) -> Machine<'_> {
         Machine {
             cpus: 18,
+            made: 24,
             size: 1 << 30,
             command_line: "console=ttyS0",
             initramfs: Some((0xa000_0000, 0xa010_0000)),
@@ -250,6 +252,16 @@ mod tests {
             );
         }
         assert!(!contains(&bytes, b"cpu@102\0"));
+    }
+
+    #[test]
+    fn the_redistributors_cover_every_processor_made_not_only_those_present() {
+        let bytes = write(&machine(&[])).unwrap();
+        let mut reg = Vec::new();
+        for cell in pair(layout::GIC_REDISTRIBUTORS, layout::redistributors(24)) {
+            reg.extend_from_slice(&cell.to_be_bytes());
+        }
+        assert!(contains(&bytes, &reg));
     }
 
     #[test]
