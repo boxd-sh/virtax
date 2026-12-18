@@ -104,13 +104,15 @@ fn scan(root: &Path, seen: Option<&BTreeSet<u32>>) -> BTreeSet<u32> {
 
 /// Each processor `given` lists is brought online and each other one taken
 /// offline, but processor 0, which always runs. Returns the list read, so
-/// that what is said of it is said once; with no list (no guest module, or
-/// one too old to say) nothing changes.
+/// that what is said of it is said once. With no list (no guest module) or an
+/// empty one (a vmm that keeps no processors in the page, whose bits are all
+/// zero) nothing changes.
 #[cfg(any(target_arch = "aarch64", test))]
 fn follow(root: &Path, given: &Path, seen: Option<&BTreeSet<u32>>) -> BTreeSet<u32> {
     let Some(wanted) = std::fs::read_to_string(given)
         .ok()
         .and_then(|list| listed(&list))
+        .filter(|wanted| !wanted.is_empty())
     else {
         return BTreeSet::new();
     };
@@ -223,9 +225,13 @@ mod given_tests {
         assert_eq!(online(&root, 0), "1\n");
         assert_eq!(online(&root, 1), "1");
 
-        std::fs::remove_file(&given).unwrap();
-        std::fs::write(root.join("cpu1/online"), "0\n").unwrap();
+        std::fs::write(root.join("cpu1/online"), "1\n").unwrap();
+        std::fs::write(&given, "\n").unwrap();
         assert_eq!(follow(&root, &given, None), BTreeSet::new());
-        assert_eq!(online(&root, 1), "0\n");
+        assert_eq!(online(&root, 1), "1\n");
+
+        std::fs::remove_file(&given).unwrap();
+        assert_eq!(follow(&root, &given, None), BTreeSet::new());
+        assert_eq!(online(&root, 1), "1\n");
     }
 }
