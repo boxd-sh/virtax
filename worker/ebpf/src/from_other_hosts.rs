@@ -5,9 +5,9 @@ use virtax_network_maps::{
 
 use crate::decision::{self, Decision, Reason};
 use crate::egress::{self, Leaving};
+use crate::hairpin::{self, Hairpin};
 use crate::packet::{self, End, Frame, IPV4, Packet, same};
 use crate::wrap::{self, NO_INGRESS, NO_PUBLIC, Wrapping};
-use crate::hairpin::{self, Hairpin};
 use crate::{connected, deliver, maps, nodes};
 
 /// What this program does with a packet: what any program decides, or send
