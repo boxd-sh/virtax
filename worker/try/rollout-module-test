@@ -79,11 +79,13 @@ mkdir -p "$(dirname "$DKMS_BUILT")"
 case "$DKMS_BUILT" in *.zst) echo pkg-module | zstd -q > "$DKMS_BUILT" ;; *) echo pkg-module > "$DKMS_BUILT" ;; esac
 STUB
 printf '#!/bin/bash\necho "apt-get $*" >> "$CALLS"\n' > "$stubs/apt-get"
+# uname -m says MACHINE, x86_64 when unset, on any host: each case's manifest names the source of the architecture
+# it is about (package_source x86-64's, package_source_arm64 arm64's), so a case runs the same on an arm64 host.
 # For package_needs: uname -r says KERNEL (the real one when unset); apt-cache policy has a candidate for each package
 # APT_HAS names (dkms at DKMS_CANDIDATE); dpkg-query says dkms DKMS_INSTALLED; gcc says GCC_MAJOR.
 cat > "$stubs/uname" <<'STUB'
 #!/bin/bash
-if [ "$*" = -r ] && [ -n "${KERNEL:-}" ]; then echo "$KERNEL"; elif [ "$*" = -m ] && [ -n "${MACHINE:-}" ]; then echo "$MACHINE"; else /usr/bin/uname "$@"; fi
+if [ "$*" = -r ] && [ -n "${KERNEL:-}" ]; then echo "$KERNEL"; elif [ "$*" = -m ]; then echo "${MACHINE:-x86_64}"; else /usr/bin/uname "$@"; fi
 STUB
 cat > "$stubs/apt-cache" <<'STUB'
 #!/bin/bash
