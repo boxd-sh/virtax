@@ -1,10 +1,10 @@
 # What arm64's tree adds to the module's Kbuild (../Kbuild), after it: an arm64 kernel's build reads both, an x86-64
 # one reads ../Kbuild alone, so that x86-64's source and its identity stay what they are.
 
-# zig.h's atomics are the compiler's builtins, which gcc and clang would call out of the module to libgcc's helpers
-# (__aarch64_cas8_acq_rel and the like), which no kernel exports; written in place instead, as ARMv8.0's exclusive
-# loads and stores, which run on every arm64 processor.
-CFLAGS_zig.o += $(call cc-option,-mno-outline-atomics)
+# The compiler's atomic builtins (zig.h's, and any the C may use) would be called out of the module to libgcc's
+# helpers (__aarch64_cas8_acq_rel and the like), which no kernel exports: written in place instead, in every object
+# of the module, as ARMv8.0's exclusive loads and stores, which run on every arm64 processor.
+ccflags-y += $(call cc-option,-mno-outline-atomics)
 
 # The module's Zig counts in pages of 4 KiB (zig/kernel.zig's page_size), and so do the ABI's page-sized records: a
 # kernel of 16 KiB or 64 KiB pages is refused, in words, until they take the kernel's size.
