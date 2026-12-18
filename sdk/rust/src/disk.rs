@@ -462,6 +462,7 @@ sends!(FromImage => Disk, |this| {
         credentials,
         credential,
         described: this.described.wire(),
+        architecture: None,
     };
     let disk = this.client.services.disk.clone().from_image(request).await?;
     Ok(Disk::from_wire(disk.into_inner()))

@@ -426,6 +426,15 @@ impl Service for Api {
             self.known_services(oci.inside.iter().flat_map(|inside| &inside.services))?;
         }
         stops_by_a_signal(&state, request.start.as_ref())?;
+        if let Some(start::From::Efi(efi)) =
+            request.start.as_ref().and_then(|start| start.from.as_ref())
+            && efi.architecture.is_some_and(|architecture| {
+                architecture != virtax_machine::proto::Architecture::X8664 as i32
+            })
+            && !virtax_cluster::rules::eighth(&state)
+        {
+            return Err(self.rules_not_agreed(&state, virtax_cluster::rules::EIGHTH));
+        }
         let devices = self.new_devices(&state, kinds)?;
         self.propose(Change::CreateMachine(CreateMachine {
             id: new_id(Kind::Machine)?,

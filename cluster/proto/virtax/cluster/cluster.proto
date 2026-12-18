@@ -20,6 +20,8 @@ message Control {
   // How many processors and how much memory its host has, once it has said.
   optional uint32 cpus = 6;
   optional uint64 memory_total = 7;
+  // From rules 8: what its host has, once it has said.
+  optional virtax.machine.Has has = 8;
 }
 
 message Ingress {

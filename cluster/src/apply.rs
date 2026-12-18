@@ -3550,15 +3550,45 @@ fn move_machine(state: &mut State, change: proto::MoveMachine) -> Applied {
         return Ok(Answer::of(machine));
     }
     let need = place::Need::of_machine(state, machine);
-    let to = place::on(state, &change.to, need, from.as_deref())?;
+    let to = match place::on(state, &change.to, need, from.as_deref()) {
+        Ok(to) => to,
+        Err(refusal) if !change.draining.is_empty() && crate::rules::eighth(state) => {
+            let why: Option<model::NoRoom> = (refusal.detail_type == "virtax.machine.NoRoom")
+                .then(|| refusal.decode().ok())
+                .flatten();
+            let stays = why
+                .and_then(|why| why.why)
+                .map(|why| format!("{DRAIN_STAYS}{why}"));
+            return match stays {
+                Some(stays) => change_machine(state, &change.machine, |machine| {
+                    machine.waiting = Some(stays);
+                    Answer::of(&*machine)
+                }),
+                None => Err(refusal),
+            };
+        }
+        Err(refusal) => return Err(refusal),
+    };
     change_machine(state, &change.machine, |machine| {
         machine.moving = Some(to);
         machine.arriving = None;
         machine.held_still_at_most = change.held_still_at_most;
         machine.called_off = None;
+        if machine
+            .waiting
+            .as_deref()
+            .is_some_and(|waiting| waiting.starts_with(DRAIN_STAYS))
+        {
+            machine.waiting = None;
+        }
         Answer::of(&*machine)
     })
 }
+
+/// How a machine says, from the eighth rules, why its draining worker cannot
+/// move it, before the words of the refusal its move met: it stays, running,
+/// until a worker can take it.
+pub const DRAIN_STAYS: &str = "it stays where it is while its worker drains: ";
 
 fn moved(state: &mut State, moved: proto::reported::Moved) -> Applied {
     given(&moved.to, "the worker the machine moved to")?;
