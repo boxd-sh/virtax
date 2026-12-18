@@ -83,7 +83,59 @@ fn virtax_guest_processors(page: *const volatile Page, set: *[4]u64) callconv(.c
     for (set, 0..) |*word, at| word.* = page.processors[at];
 }
 
+// Whether a set names no processor: a vmm that keeps none, whose bits are all
+// zero, says nothing of them, and every processor stays as it is.
+fn virtax_guest_none_given(set: *const [4]u64) callconv(.c) bool {
+    for (set) |word| {
+        if (word != 0) return false;
+    }
+    return true;
+}
+
+// Whether processor `cpu` is to run: processor 0 always, whatever the set
+// says; any other when its bit is set.
+fn virtax_guest_given(set: *const [4]u64, cpu: u32) callconv(.c) bool {
+    if (cpu == 0) return true;
+    if (cpu >= 256) return false;
+    return set[cpu / 64] >> @intCast(cpu % 64) & 1 == 1;
+}
+
 comptime {
     if (@offsetOf(Page, "processors") != 120) @compileError("the vmm keeps the processors at offset 120 of the page");
-    if (@import("builtin").cpu.arch == .aarch64) @export(&virtax_guest_processors, .{ .name = "virtax_guest_processors" });
+    if (@import("builtin").cpu.arch == .aarch64) {
+        @export(&virtax_guest_processors, .{ .name = "virtax_guest_processors" });
+        @export(&virtax_guest_none_given, .{ .name = "virtax_guest_none_given" });
+        @export(&virtax_guest_given, .{ .name = "virtax_guest_given" });
+    }
+}
+
+test "processor 0 runs whatever the set says" {
+    const std = @import("std");
+    try std.testing.expect(virtax_guest_given(&.{ 0, 0, 0, 0 }, 0));
+    try std.testing.expect(virtax_guest_given(&.{ 0b10, 0, 0, 0 }, 0));
+}
+
+test "a processor runs when its bit is set, in any of the four words" {
+    const std = @import("std");
+    const set = [4]u64{ 0b1011, 1 << 1, 0, 1 << 63 };
+    try std.testing.expect(virtax_guest_given(&set, 1));
+    try std.testing.expect(!virtax_guest_given(&set, 2));
+    try std.testing.expect(virtax_guest_given(&set, 3));
+    try std.testing.expect(!virtax_guest_given(&set, 4));
+    try std.testing.expect(virtax_guest_given(&set, 65));
+    try std.testing.expect(!virtax_guest_given(&set, 64));
+    try std.testing.expect(virtax_guest_given(&set, 255));
+    try std.testing.expect(!virtax_guest_given(&set, 256));
+}
+
+test "a set of no processor says nothing" {
+    const std = @import("std");
+    try std.testing.expect(virtax_guest_none_given(&.{ 0, 0, 0, 0 }));
+    try std.testing.expect(!virtax_guest_none_given(&.{ 0, 0, 1, 0 }));
+}
+
+test "the processors sit at offset 120 of the page" {
+    const std = @import("std");
+    try std.testing.expectEqual(@as(usize, 120), @offsetOf(Page, "processors"));
+    try std.testing.expectEqual(@as(usize, 152), @sizeOf(Page));
 }

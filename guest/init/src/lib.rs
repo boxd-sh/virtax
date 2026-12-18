@@ -18,6 +18,10 @@ mod machine;
 #[allow(dead_code)]
 mod mount;
 mod nets;
+#[cfg(not(target_arch = "aarch64"))]
+mod processors;
+#[cfg(target_arch = "aarch64")]
+#[path = "processors_arm64.rs"]
 mod processors;
 mod services;
 mod signals;

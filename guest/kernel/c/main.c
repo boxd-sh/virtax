@@ -214,6 +214,8 @@ module_exit(virtax_guest_exit);
 #define VIRTAX_PROCESSORS 256
 
 void virtax_guest_processors(const struct virtax_page *page, u64 set[VIRTAX_PROCESSORS / 64]);
+bool virtax_guest_none_given(const u64 set[VIRTAX_PROCESSORS / 64]);
+bool virtax_guest_given(const u64 set[VIRTAX_PROCESSORS / 64], u32 cpu);
 
 static u64 given[VIRTAX_PROCESSORS / 64];
 
@@ -245,10 +247,10 @@ static void follow(struct work_struct *work)
 	bool again = false;
 
 	virtax_guest_processors(page, set);
-	if (!memchr_inv(set, 0, sizeof(set)))
+	if (virtax_guest_none_given(set))
 		return;
 	for_each_possible_cpu(cpu) {
-		bool wanted = cpu == 0 || (cpu < VIRTAX_PROCESSORS && (set[cpu / 64] >> (cpu % 64) & 1));
+		bool wanted = virtax_guest_given(set, cpu);
 		int error;
 
 		if (wanted == cpu_online(cpu))
