@@ -4,6 +4,7 @@ mod clock;
 mod fdt;
 mod image;
 mod layout;
+mod shown;
 mod tree;
 
 #[cfg(target_arch = "aarch64")]
@@ -12,8 +13,6 @@ mod boot;
 mod cpu;
 #[cfg(target_arch = "aarch64")]
 mod gic;
-#[cfg(target_arch = "aarch64")]
-mod shown;
 #[cfg(target_arch = "aarch64")]
 mod state;
 
