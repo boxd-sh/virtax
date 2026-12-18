@@ -190,7 +190,7 @@ async fn the_totals_say_each_architecture_when_the_cluster_does() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(
         text(&output.stdout),
-        "        Workers: 2\n       Machines: 7\n     Processors: 64\n         Memory: 40 GiB of 256 GiB in use\n           Pool: 1 TiB of 4 TiB in use\nBy architecture: x86-64: 1 workers, 5 machines, 32 processors, 20 GiB of 128 GiB in use; arm64: 1 workers, 2 machines, 32 processors, 20 GiB of 128 GiB in use\n\n"
+        "        Workers: 2\n       Machines: 7\n     Processors: 64\n         Memory: 40 GiB of 256 GiB in use\n           Pool: 1 TiB of 4 TiB in use\nBy architecture: x86-64: workers 1, machines 5, processors 32, memory 20 GiB of 128 GiB in use; arm64: workers 1, machines 2, processors 32, memory 20 GiB of 128 GiB in use\n\n"
     );
     let output = vx(api, &["--json", "cluster", "totals"]).await;
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");

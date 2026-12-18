@@ -631,7 +631,7 @@ fn totals(all: &api::Totals) -> View {
 }
 
 /// What the workers of each architecture have and use, each as in
-/// arm64: 2 workers, 3 machines, 128 processors, 12 GiB of 512 GiB in use;
+/// arm64: workers 2, machines 3, processors 128, memory 12 GiB of 512 GiB in use;
 /// joined by "; ", and nothing when the control API says none.
 fn by_architecture(each: &[api::ArchitectureTotals]) -> Shown {
     if each.is_empty() {
@@ -640,7 +640,7 @@ fn by_architecture(each: &[api::ArchitectureTotals]) -> Shown {
     each.iter()
         .map(|one| {
             format!(
-                "{}: {} workers, {} machines, {} processors, {} of {} in use",
+                "{}: workers {}, machines {}, processors {}, memory {} of {} in use",
                 words::architecture(one.architecture).unwrap_or_default(),
                 one.workers,
                 one.machines,
