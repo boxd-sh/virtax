@@ -312,6 +312,9 @@ impl Network {
         if settings.answered_from.len() > MOST_BLOCKS {
             return Err(Error::AnsweredFrom(settings.answered_from.len()));
         }
+        if settings.single_node.is_some() && !settings.answered_from.is_empty() {
+            return Err(Error::AnsweredFromOnASingleNode);
+        }
         if !settings.addresses.holds_host(settings.gateway) {
             return Err(Error::Gateway {
                 gateway: settings.gateway,

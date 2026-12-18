@@ -57,6 +57,10 @@ pub enum Error {
     NameServers(usize),
     #[error("{0} blocks have their answers leave from the worker, at most {MOST_BLOCKS}")]
     AnsweredFrom(usize),
+    #[error(
+        "a single node's ranges are answered through its ingress node: a range whose answers leave from the worker would send a machine's answer to a machine of this host out of the card"
+    )]
+    AnsweredFromOnASingleNode,
     #[error("the egress rules of {address} make {entries} entries, at most {MOST_RULES}")]
     Rules { address: Ipv4Addr, entries: usize },
     #[error("the egress of {address} says nothing")]

@@ -55,15 +55,15 @@ pub fn at_the_machine(mut ctx: TcContext, config: &Config) -> i32 {
             return action;
         }
         let sender_hardware = ethernet.source;
-        let (frame, packet) = match hairpin::answered_to_itself(&ctx, &packet, tap.address) {
-            Hairpin::Untouched => (frame, packet),
-            Hairpin::Readdressed => {
-                match Frame::headers(&ctx).and_then(|frame| Some((frame, frame.ipv4()?))) {
-                    Some(read) => read,
-                    None => return Decision::Drop(Reason::Short).conclude(&ctx, config),
-                }
-            }
-            Hairpin::Spoilt => return Decision::Drop(Reason::Rewriting).conclude(&ctx, config),
+        if let Hairpin::Spoilt = hairpin::answered_to_itself(&ctx, &packet, tap.address) {
+            return Decision::Drop(Reason::Rewriting).conclude(&ctx, config);
+        }
+        // Read again whether it was readdressed or not: one way into route,
+        // which the verifier then goes through once and not once a way.
+        let Some((frame, packet)) =
+            Frame::headers(&ctx).and_then(|frame| Some((frame, frame.ipv4()?)))
+        else {
+            return Decision::Drop(Reason::Short).conclude(&ctx, config);
         };
         route(&ctx, frame, &packet, config, tap.address, sender_hardware)
     } else {

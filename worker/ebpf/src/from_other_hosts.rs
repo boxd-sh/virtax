@@ -135,18 +135,16 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 5]) -> Outcome {
         };
     }
     let sender = maps::net(packet.ip.source);
-    let frame = match (wrapping.wrapped, through) {
-        (wrapped::PUBLIC, through) if through != NO_INGRESS => {
-            match hairpin::called_by_itself(ctx, &packet) {
-                Hairpin::Untouched => frame,
-                Hairpin::Readdressed => match Frame::headers(ctx) {
-                    Some(frame) => frame,
-                    None => return Decision::Drop(Reason::Short).into(),
-                },
-                Hairpin::Spoilt => return Decision::Drop(Reason::Rewriting).into(),
-            }
-        }
-        _ => frame,
+    if wrapping.wrapped == wrapped::PUBLIC
+        && through != NO_INGRESS
+        && let Hairpin::Spoilt = hairpin::called_by_itself(ctx, &packet)
+    {
+        return Decision::Drop(Reason::Rewriting).into();
+    }
+    // Read again whether it was readdressed or not: one way on, which the
+    // verifier then goes through once.
+    let Some(frame) = Frame::headers(ctx) else {
+        return Decision::Drop(Reason::Short).into();
     };
     match sender {
         Some(sender) if sender.network != net.network => Decision::Drop(Reason::OtherNetwork),

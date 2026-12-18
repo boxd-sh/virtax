@@ -273,6 +273,32 @@ fn programs(hooks: &[(u32, TcAttachType)]) -> Vec<u32> {
 }
 
 #[test]
+fn a_single_node_refuses_a_range_whose_answers_leave_from_the_worker() {
+    let opened = Network::open(Settings {
+        addresses: "10.64.0.0/10".parse().expect("a block"),
+        gateway: Ipv4Addr::new(10, 64, 0, 1),
+        this: THIS,
+        mtu: 1450,
+        name_servers: Vec::new(),
+        underlay: THIS,
+        pins: PathBuf::from("/nowhere"),
+        outside: None,
+        edges: Vec::new(),
+        answered_from: vec![
+            crate::Block::new(Ipv4Addr::new(198, 51, 100, 10), 32).expect("a block"),
+        ],
+        largest_segments: Vec::new(),
+        endpoint: None,
+        single_node: Some(PathBuf::from("/nowhere/single-node")),
+    });
+    assert!(
+        matches!(opened, Err(Error::AnsweredFromOnASingleNode)),
+        "{:?}",
+        opened.err()
+    );
+}
+
+#[test]
 fn the_network_opens_only_with_a_gateway_among_the_hosts_of_the_range() {
     for (addresses, gateway) in [
         ("10.64.0.0/10", Ipv4Addr::new(10, 128, 0, 1)),
