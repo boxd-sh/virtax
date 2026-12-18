@@ -38,6 +38,7 @@ export function Nodes({ place }: { place: Here }) {
   const nodes = useKept(() => api.cluster.nodes({}), about.node, []);
   const totals = useKept(() => api.cluster.totals({}), about.node, []);
   const byArchitecture: Loading<ArchitectureTotals[]> = totals.state === "ready" ? { ...totals, value: totals.value.byArchitecture ?? [] } : totals;
+  const saysByArchitecture = totals.state !== "ready" || totals.value.byArchitecture !== undefined;
   const [architectureOrder, setArchitectureOrder] = useState<Order>({ by: "Architecture", going: "up" });
   const leader: Control | undefined = nodes.state === "ready" ? nodes.value.controls.find((control) => control.name === nodes.value.leader) : undefined;
   const more = place.narrowed?.more ?? {};
@@ -183,37 +184,39 @@ export function Nodes({ place }: { place: Here }) {
             />
           </div>
         </Section>
-        <Section title="By architecture" says="A machine runs only on workers of its own architecture: what each architecture has to place machines on.">
-          <div className="flex flex-col">
-            <Behind since={totals.behind} />
-            <DataTable<ArchitectureTotals>
-              rows={byArchitecture}
-              noun={["architecture", "architectures"]}
-              id={(one) => one.architecture}
-              columns={[
-                { heading: "Architecture", shows: (one) => one.architecture, waits: "word" },
-                { heading: "Workers", shows: (one) => one.workers, waits: "word" },
-                { heading: "Machines", shows: (one) => one.machines, waits: "word" },
-                { heading: "Processors", shows: (one) => one.cpus, waits: "word" },
-                {
-                  heading: "Memory in use",
-                  shows: (one) => (
-                    <span>
-                      <ByteCount of={one.memoryUsed} />
-                      {" of "}
-                      <ByteCount of={one.memory} />
-                    </span>
-                  ),
-                  waits: "word",
-                },
-              ]}
-              order={architectureOrder}
-              sort={setArchitectureOrder}
-              empty={{ title: "No workers yet", says: "Each architecture the cluster's workers are of shows here once a worker has joined." }}
-              again={totals.again}
-            />
-          </div>
-        </Section>
+        {saysByArchitecture && (
+          <Section title="By architecture" says="A machine runs only on workers of its own architecture: what each architecture has to place machines on.">
+            <div className="flex flex-col">
+              <Behind since={totals.behind} />
+              <DataTable<ArchitectureTotals>
+                rows={byArchitecture}
+                noun={["architecture", "architectures"]}
+                id={(one) => one.architecture}
+                columns={[
+                  { heading: "Architecture", shows: (one) => one.architecture, waits: "word" },
+                  { heading: "Workers", shows: (one) => one.workers, waits: "word" },
+                  { heading: "Machines", shows: (one) => one.machines, waits: "word" },
+                  { heading: "Processors", shows: (one) => one.cpus, waits: "word" },
+                  {
+                    heading: "Memory in use",
+                    shows: (one) => (
+                      <span>
+                        <ByteCount of={one.memoryUsed} />
+                        {" of "}
+                        <ByteCount of={one.memory} />
+                      </span>
+                    ),
+                    waits: "word",
+                  },
+                ]}
+                order={architectureOrder}
+                sort={setArchitectureOrder}
+                empty={{ title: "No workers yet", says: "Each architecture the cluster's workers are of shows here once a worker has joined." }}
+                again={totals.again}
+              />
+            </div>
+          </Section>
+        )}
       </div>
       {place.open === "new" ? <JoinNode /> : place.open && <NodeSheet key={place.open} name={place.open as NodeName} />}
     </div>

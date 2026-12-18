@@ -357,6 +357,16 @@ fn secret_or(oneof: &OneofDescriptor) -> Option<FieldDescriptor> {
     }
 }
 
+/// A list a control node of a build from before it never sends, which a
+/// later one always sends with something in it: an empty one is a build that
+/// says none of it, and is left out, never written as an empty list.
+fn said_when_any(field: &FieldDescriptor) -> bool {
+    matches!(
+        (field.parent_message().full_name(), field.name()),
+        ("virtax.control.cluster.Totals", "by_architecture")
+    )
+}
+
 /// A member's `has` is a worker's own field, under that name; for an
 /// ingress node what its host has stands beside the node's other fields, as
 /// it does for a control node.
@@ -534,6 +544,9 @@ fn fields(message: &DynamicMessage, out: &mut Map<String, Value>) {
         .filter(|field| !in_oneof(field) && !unsaid(field))
     {
         if field.supports_presence() && !message.has_field(&field) {
+            continue;
+        }
+        if said_when_any(&field) && !message.has_field(&field) {
             continue;
         }
         let value = message.get_field(&field);
@@ -2285,6 +2298,31 @@ mod tests {
         assert_eq!(
             answer(&lacking, "virtax.machine.Lacking"),
             json!({ "key": "architecture", "has": "arm64", "needs": "x86-64" })
+        );
+    }
+
+    #[test]
+    fn totals_of_a_build_that_says_none_by_architecture_leave_it_out() {
+        let older = api::cluster::Totals {
+            workers: 2,
+            ..Default::default()
+        };
+        assert!(
+            answer(&older, "virtax.control.cluster.Totals")
+                .get("byArchitecture")
+                .is_none()
+        );
+        let later = api::cluster::Totals {
+            workers: 2,
+            by_architecture: vec![api::cluster::ArchitectureTotals {
+                workers: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            answer(&later, "virtax.control.cluster.Totals")["byArchitecture"][0]["architecture"],
+            "x86-64"
         );
     }
 }

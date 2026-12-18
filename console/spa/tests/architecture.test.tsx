@@ -129,12 +129,22 @@ describe("the nodes page", () => {
     await done();
   });
 
-  test("an older control that gives no totals by architecture shows the table empty, without a fault", async () => {
+  test("a control of an older build that says nothing by architecture leaves the part out", async () => {
     const { byArchitecture: _, ...older } = totals;
-    answering("cluster", { nodes: async () => ({ controls: [{ kind: "control", name: "ctl-0", at: "10.0.0.10" }], members: [], leader: "ctl-0" }), totals: async () => older });
+    answering("cluster", { nodes: async () => ({ controls: [{ kind: "control", name: "ctl-0", at: "10.0.0.10" }], members, leader: "ctl-0" }), totals: async () => older });
+    const { done } = await shown(kit.React.createElement(kit.Nodes, { place: { at: "nodes" } }));
+    expect(words()).toContain("wrk-x");
+    expect(words()).not.toContain("By architecture");
+    expect(words()).not.toContain("No workers yet");
+    await done();
+  });
+
+  test("an answer that carries the part empty shows the spec's empty words", async () => {
+    answering("cluster", { nodes: async () => ({ controls, members: [], leader: "ctl-0" }), totals: async () => ({ ...totals, byArchitecture: [] }) });
     const { done } = await shown(kit.React.createElement(kit.Nodes, { place: { at: "nodes" } }));
     expect(words()).toContain("By architecture");
     expect(words()).toContain("No workers yet");
+    expect(words()).toContain("Each architecture the cluster's workers are of shows here once a worker has joined.");
     await done();
   });
 
