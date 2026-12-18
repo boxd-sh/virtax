@@ -18,6 +18,13 @@ use crate::transport::{self, Pool, Wire};
 use crate::xml::{self, Code};
 use crate::{Condition, Deadlines, ETag, Error, Head, Key, Listed, Page, Phase, Piece, Range};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Traffic {
+    pub requests: u64,
+    pub sent: u64,
+    pub received: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Endpoint {
     pub host: String,
@@ -552,6 +559,21 @@ impl Client {
         self.inner.pool.warm(&self.inner.host, count).await
     }
 
+    /// Requests asked of the store so far, and the bytes of the bodies sent
+    /// and read.
+    #[must_use]
+    pub fn traffic(&self) -> Traffic {
+        let counted = &self.inner.pool.traffic;
+        let load = |counter: &std::sync::atomic::AtomicU64| {
+            counter.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        Traffic {
+            requests: load(&counted.requests),
+            sent: load(&counted.sent),
+            received: load(&counted.received),
+        }
+    }
+
     #[must_use]
     pub fn idle(&self) -> usize {
         self.inner.pool.idle_count()
@@ -625,6 +647,13 @@ impl Inner {
             .body(Full::new(asked.body))
             .map_err(|error| Error::Request(error.to_string()))?;
         *request.headers_mut() = headers;
+        transport::Counted::add(&self.pool.traffic.requests, 1);
+        transport::Counted::add(
+            &self.pool.traffic.sent,
+            hyper::body::Body::size_hint(request.body())
+                .exact()
+                .map_or(0, |len| usize::try_from(len).unwrap_or(usize::MAX)),
+        );
         let mut connection = self.pool.take(&self.host).await?;
         let response =
             transport::exchange(&mut connection, request, self.config.deadlines.first_byte).await?;
@@ -839,6 +868,7 @@ async fn fill(
         let Ok(mut data) = frame.map_err(Error::Transport)?.into_data() else {
             continue;
         };
+        transport::Counted::add(&body.pool.traffic.received, data.len());
         if at + u64::try_from(data.len()).unwrap_or(u64::MAX) > end {
             return Err(Error::LongBody {
                 expected: end - start,
@@ -893,6 +923,7 @@ async fn collect(mut body: Returned<'_>, most: usize, stall: Duration) -> Result
                             expected: u64::try_from(most).unwrap_or(u64::MAX),
                         });
                     }
+                    transport::Counted::add(&body.pool.traffic.received, data.len());
                     out.extend_from_slice(&data);
                 }
             }

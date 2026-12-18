@@ -45,6 +45,7 @@ impl Connection {
 /// Idle connections kept warm, and every address the endpoint's name gives,
 /// taken in turn when a new one is opened.
 pub(crate) struct Pool {
+    pub(crate) traffic: Counted,
     host: String,
     port: u16,
     wire: Wire,
@@ -62,6 +63,24 @@ struct Addresses {
 }
 
 const MOST_IDLE: usize = 1024;
+
+/// What a client has asked of the store, and the bytes of the bodies it sent
+/// and read.
+#[derive(Default)]
+pub(crate) struct Counted {
+    pub(crate) requests: std::sync::atomic::AtomicU64,
+    pub(crate) sent: std::sync::atomic::AtomicU64,
+    pub(crate) received: std::sync::atomic::AtomicU64,
+}
+
+impl Counted {
+    pub(crate) fn add(counter: &std::sync::atomic::AtomicU64, by: usize) {
+        counter.fetch_add(
+            u64::try_from(by).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
 /// A store's name may give other addresses as it grows; new connections follow.
 const RESOLVE_AGAIN: Duration = Duration::from_secs(60);
 
@@ -74,6 +93,7 @@ impl Pool {
         deadlines: Deadlines,
     ) -> Self {
         Self {
+            traffic: Counted::default(),
             host,
             port,
             wire,

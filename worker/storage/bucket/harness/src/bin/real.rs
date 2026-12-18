@@ -27,8 +27,8 @@ use rustls_platform_verifier::BuilderVerifierExt as _;
 use tokio::time::Instant;
 use virtax_bucket::{
     Addressing, Client, Condition, Config, Credentials, Deadlines, ETag, Endpoint, Error, Failed,
-    Fetcher, Hedge, InFlight, Key, METADATA, Provider, Secret, Service, Settings, Token, Want,
-    Wire,
+    Fetcher, Hedge, InFlight, Key, METADATA, Provider, Secret, Service, Settings, Token, Traffic,
+    Want, Wire,
 };
 use virtax_bucket_harness::{Faults, Front, Proxy, Share, Upstream};
 
@@ -47,6 +47,10 @@ struct Store {
     config: Config,
     prefix: String,
     wire_tls: Option<Arc<rustls::ClientConfig>>,
+    /// One client for every table of the store, so that its traffic is
+    /// counted in one place; and what the proxied ones sent beside it.
+    shared: tokio::sync::OnceCell<Client>,
+    beside: std::sync::Mutex<Traffic>,
 }
 
 impl Store {
@@ -66,7 +70,34 @@ impl Store {
     }
 
     async fn client(&self) -> Result<Client, Failure> {
-        Ok(Client::connect(self.config.clone()).await?)
+        Ok(self
+            .shared
+            .get_or_try_init(|| Client::connect(self.config.clone()))
+            .await?
+            .clone())
+    }
+
+    fn add_beside(&self, traffic: Traffic) {
+        let mut beside = self
+            .beside
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        beside.requests += traffic.requests;
+        beside.sent += traffic.sent;
+        beside.received += traffic.received;
+    }
+
+    fn traffic(&self) -> Traffic {
+        let own = self.shared.get().map(Client::traffic).unwrap_or_default();
+        let beside = *self
+            .beside
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Traffic {
+            requests: own.requests + beside.requests,
+            sent: own.sent + beside.sent,
+            received: own.received + beside.received,
+        }
     }
 
     async fn fetcher(&self, settings: Settings) -> Result<Fetcher, Failure> {
@@ -159,6 +190,8 @@ fn stores_from_env() -> Result<Vec<Store>, Failure> {
             },
             prefix: var("PREFIX")?,
             wire_tls: tls,
+            shared: tokio::sync::OnceCell::new(),
+            beside: std::sync::Mutex::new(Traffic::default()),
         });
     }
     Ok(stores)
@@ -558,8 +591,9 @@ async fn throttled(store: &Store, segment: &Key, out: &mut String) -> Result<(),
         config.endpoint.address = Some(proxy.at());
         config.endpoint.port = 80;
         config.wire = Wire::Plain;
+        let proxied = Client::connect(config).await?;
         let fetcher = Fetcher::new(
-            Client::connect(config).await?,
+            proxied.clone(),
             Settings {
                 part: NonZeroU64::new(PIECE).unwrap_or(NonZeroU64::MIN),
                 hedge: Hedge::Off,
@@ -599,6 +633,7 @@ async fn throttled(store: &Store, segment: &Key, out: &mut String) -> Result<(),
             errors += u32::from(task.await?.is_err());
         }
         let counts = fetcher.counts();
+        store.add_beside(proxied.traffic());
         writeln!(
             out,
             "| {:.0} % | {errors} | {:.2} | {:.2} | {} | {} |",
@@ -642,15 +677,19 @@ async fn one(store: &Store, out: &mut String) -> Result<(), Failure> {
     }
     .await;
     let failed = store.client().await?.delete_many(&written).await?;
+    let traffic = store.traffic();
     writeln!(
         out,
-        "\n{} objects written and deleted{}; {:.0} s.",
+        "\n{} objects written and deleted{}; {:.0} s; {} requests, {:.0} MiB sent, {:.0} MiB read.",
         written.len(),
         match failed.len() {
             0 => String::new(),
             n => format!(", {n} not deleted"),
         },
-        started.elapsed().as_secs_f64()
+        started.elapsed().as_secs_f64(),
+        traffic.requests,
+        traffic.sent as f64 / MIB as f64,
+        traffic.received as f64 / MIB as f64
     )?;
     measured
 }
@@ -711,6 +750,8 @@ async fn dry() -> Result<Vec<Store>, Failure> {
             },
             prefix: "virtax-real/".to_owned(),
             wire_tls: None,
+            shared: tokio::sync::OnceCell::new(),
+            beside: std::sync::Mutex::new(Traffic::default()),
         });
     }
     Ok(stores)
