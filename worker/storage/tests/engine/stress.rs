@@ -176,10 +176,8 @@ impl Cluster for Control {
 }
 
 fn engine_for(place: &Place, node: &str, faults: &Arc<Faults>) -> Arc<Engine> {
-    let pools: HashMap<PoolName, Arc<dyn PoolIo>> = HashMap::from([(
-        PoolName::from("pool-a"),
-        Arc::clone(&place.pool) as Arc<dyn PoolIo>,
-    )]);
+    let pools: HashMap<PoolName, Arc<dyn PoolIo>> =
+        HashMap::from([(PoolName::from("pool-a"), place.base() as Arc<dyn PoolIo>)]);
     Engine::new(EngineConfig {
         node: NodeName::from(node),
         local: place.dir.path().join(node),

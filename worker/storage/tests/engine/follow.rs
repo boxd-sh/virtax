@@ -1033,10 +1033,7 @@ fn a_follower_behind_the_grants_reads_on_from_the_places_the_writer_named() {
     let destination = Engine::new(EngineConfig {
         node: NodeName::from("worker-1"),
         local: place.dir.path().join("worker-1"),
-        pools: HashMap::from([(
-            PoolName::from("pool-a"),
-            Arc::clone(&place.pool) as Arc<dyn PoolIo>,
-        )]),
+        pools: HashMap::from([(PoolName::from("pool-a"), place.base() as Arc<dyn PoolIo>)]),
         chunk: place.chunk,
         segment: place.segment,
         cluster: Arc::clone(&behind) as Arc<dyn Cluster>,
@@ -2006,10 +2003,7 @@ fn a_layer_whose_whole_was_lost_is_told_whole_again_before_the_volume_is_dropped
     let worker = Engine::new(EngineConfig {
         node: NodeName::from("worker-0"),
         local: place.dir.path().join("worker-0"),
-        pools: HashMap::from([(
-            PoolName::from("pool-a"),
-            Arc::clone(&place.pool) as Arc<dyn PoolIo>,
-        )]),
+        pools: HashMap::from([(PoolName::from("pool-a"), place.base() as Arc<dyn PoolIo>)]),
         chunk: place.chunk,
         segment: place.segment,
         cluster: Arc::clone(&cluster) as Arc<dyn Cluster>,
@@ -2437,7 +2431,7 @@ fn follow_under_writes(keeping: bool, small: bool) -> UnderWrites {
     scribble(&mut model, &disk, 1, 100);
     disk.flush().expect("a flush");
     let counted = Arc::new(ReadsCounted {
-        pool: Arc::clone(&place.pool),
+        pool: place.base(),
         reads: AtomicU64::new(0),
     });
     let destination = place.worker_on("worker-1", Arc::clone(&counted) as Arc<dyn PoolIo>);
@@ -2944,7 +2938,7 @@ fn a_short_pool_gives_the_log_kept_for_a_follower_back_before_writes_wait() {
 
 /// A pool that counts the reads made of it.
 struct ReadsCounted {
-    pool: Arc<FilePool>,
+    pool: Arc<dyn PoolIo>,
     reads: AtomicU64,
 }
 
@@ -3005,7 +2999,7 @@ fn a_follower_reads_a_log_of_small_batches_in_a_few_large_reads() {
     let source = place.worker("worker-0");
     let disk = source.warm(&volume).expect("warm");
     let counted = Arc::new(ReadsCounted {
-        pool: Arc::clone(&place.pool),
+        pool: place.base(),
         reads: AtomicU64::new(0),
     });
     let destination = place.worker_on("worker-1", Arc::clone(&counted) as Arc<dyn PoolIo>);
@@ -3052,7 +3046,7 @@ fn a_follower_reads_a_log_of_small_batches_in_a_few_large_reads() {
 
 /// A pool that keeps the length of each read.
 struct Counted {
-    pool: Arc<FilePool>,
+    pool: Arc<dyn PoolIo>,
     reads: Mutex<Vec<usize>>,
 }
 
@@ -3117,7 +3111,7 @@ fn moved_once() -> MovedOnce {
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
     let counted = Arc::new(Counted {
-        pool: Arc::clone(&place.pool),
+        pool: place.base(),
         reads: Mutex::new(Vec::new()),
     });
     let first = place.worker_on("worker-0", Arc::clone(&counted) as Arc<dyn PoolIo>);
