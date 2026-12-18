@@ -866,9 +866,11 @@ impl Built {
             processors::SIZE,
             Arc::new(Mutex::new(processors::Registers(presence.clone()))),
         );
+        arch::watch(&presence, &guest, &vm);
         let buses = Arc::new(Buses {
             ports,
             memory: mmio,
+            psci: arch::Psci::new(&vm, room.cpus, presence.clone())?,
         });
 
         steps.mark("devices");
