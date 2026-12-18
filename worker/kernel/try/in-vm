@@ -12,7 +12,8 @@ case "$(uname -m)" in
 aarch64)
     root_url=https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/aarch64/alpine-minirootfs-3.24.4-aarch64.tar.gz
     root_sha256=4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de
-    qemu=(qemu-system-aarch64 -machine virt,gic-version=3 -enable-kvm -cpu host)
+    # No network card: the rig needs none, and virt's default one wants an option ROM a host may not have.
+    qemu=(qemu-system-aarch64 -machine virt,gic-version=3 -enable-kvm -cpu host -nic none)
     console=ttyAMA0
     ;;
 *)
