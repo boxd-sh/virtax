@@ -25,6 +25,8 @@ use virtax_vmm::vm::{Backing, Beginning, Ending, Setup, Vm, memory};
 const PATIENCE: Duration = Duration::from_secs(60);
 const GIB: u64 = 1 << 30;
 
+static LOGS: std::sync::Once = std::sync::Once::new();
+
 fn wanted(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
 }
@@ -194,7 +196,7 @@ async fn resize(vm: &Arc<Vm>, cpus: u8) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine with init and the guest module from its assets: needs KVM, VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT, VIRTAX_TRY_ASSETS and VIRTAX_TRY_LIBRARY"]
 async fn init_runs_a_machine_resized_and_carried_on_at_its_size() {
-    virtax_program::logs();
+    LOGS.call_once(virtax_program::logs);
     let directory = tempfile::tempdir().expect("a directory");
     let disk = directory.path().join("boot.ext4");
     std::fs::copy(wanted("VIRTAX_TRY_ROOT"), &disk).expect("the root is copied");
@@ -241,6 +243,81 @@ async fn init_runs_a_machine_resized_and_carried_on_at_its_size() {
     until(&channel, &vm, "carried on at 4", "0-3").await;
     resize(&vm, 1).await;
     until(&channel, &vm, "shrunk after carrying on", "0").await;
+    tokio::task::spawn_blocking(move || drop(vm))
+        .await
+        .expect("the machine ends");
+}
+
+/// A machine saved while its vmm waits for it to give up a processor, then
+/// carried on, ends at the processors the carrying vmm holds: never at
+/// something in between. The machine is paused first, so the shrink is
+/// caught in the middle for certain.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine with init and the guest module from its assets: needs KVM, VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT, VIRTAX_TRY_ASSETS and VIRTAX_TRY_LIBRARY"]
+async fn a_machine_saved_in_the_middle_of_a_shrink_ends_at_the_processors_its_vmm_holds() {
+    LOGS.call_once(virtax_program::logs);
+    let directory = tempfile::tempdir().expect("a directory");
+    let disk = directory.path().join("boot.ext4");
+    std::fs::copy(wanted("VIRTAX_TRY_ROOT"), &disk).expect("the root is copied");
+    let fittings = fittings(&disk);
+    let shown = fittings
+        .assets
+        .as_ref()
+        .expect("the machine is given assets")
+        .shown(&directory.path().join("assets-cache"))
+        .expect("the assets are shown");
+    let backing = Backing::File(Arc::new(memory::plain(GIB).expect("its memory")));
+
+    let vm = Arc::new(start(machine(4), fittings.clone(), &shown, backing.clone(), None).await);
+    let channel = reached(&vm).await;
+    InitClient::new(channel.clone())
+        .begin(BeginRequest {
+            run: Some(Run {
+                command: vec!["/bin/sleep".into(), "3600".into()],
+                ..Run::default()
+            }),
+            machine: "virtax-inside-resized".into(),
+            ..BeginRequest::default()
+        })
+        .await
+        .expect("the machine begins");
+    until(&channel, &vm, "booted at 4", "0-3").await;
+
+    vm.pause();
+    let shrinking = {
+        let vm = vm.clone();
+        tokio::task::spawn_blocking(move || vm.resize_processors(1))
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
+        &vm.save()
+            .expect("the machine is saved in the middle of its shrink"),
+    ))
+    .expect("the state comes back as it was saved");
+    shrinking
+        .await
+        .expect("the shrink ends")
+        .expect("a shrink the paused machine never answers ends all the same");
+    println!(
+        "virtax-try: the paused machine gave nothing up; its vmm has {} processors after the shrink",
+        vm.size().cpus
+    );
+    drop(channel);
+    tokio::task::spawn_blocking(move || drop(vm))
+        .await
+        .expect("the machine ends");
+
+    let vm = Arc::new(start(machine(4), fittings, &shown, backing, Some(state)).await);
+    let channel = reached(&vm).await;
+    let held = vm.size().cpus;
+    println!(
+        "virtax-try: carried on from the state taken mid-shrink: the vmm holds {held} processors"
+    );
+    let online = match held {
+        1 => "0".to_owned(),
+        held => format!("0-{}", held - 1),
+    };
+    until(&channel, &vm, "carried on mid-shrink", &online).await;
     tokio::task::spawn_blocking(move || drop(vm))
         .await
         .expect("the machine ends");
