@@ -65,6 +65,11 @@ mod machine {
         vm
     }
     pub const PROCESSORS_FIRST: bool = true;
+    /// A restored machine's GIC and ITS are set back before its devices take
+    /// their message routes and their backends their call fds: an MSI the
+    /// ITS cannot yet translate is lost (arm-vgic-its.rst, ITS Restore
+    /// Sequence: irqfds last).
+    pub const CHIPS_BEFORE_DEVICES: bool = true;
     pub const SERIAL_INTERRUPT: u32 = layout::SERIAL_SPI;
     pub const EVENT_INTERRUPT: u32 = line(layout::EVENT_SPI);
     pub const HOTPLUG: u64 = layout::HOTPLUG;
