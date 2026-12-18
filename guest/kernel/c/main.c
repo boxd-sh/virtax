@@ -19,6 +19,7 @@
 
 #define VIRTAX_PAGE 0xd0000UL
 #else
+#include <linux/cpu.h>
 #include <linux/interrupt.h>
 #include <linux/mod_devicetable.h>
 #include <linux/platform_device.h>
@@ -206,8 +207,9 @@ module_exit(virtax_guest_exit);
  * On arm64 the vmm names the page and its notice in the device tree, a node
  * "virtax,comeback": the page is its first region and the notice an edge
  * interrupt, where x86 has a page at a fixed address and an NMI. The page
- * also holds the processors the machine is to run, which init reads as
- * /sys/kernel/virtax/processors and follows.
+ * also holds the processors the machine is to run: the module brings each of
+ * them online and takes each other one offline, as the kernel does on x86 on
+ * ACPI's notice, and shows the set as /sys/kernel/virtax/processors.
  */
 #define VIRTAX_PROCESSORS 256
 
@@ -226,6 +228,44 @@ static ssize_t processors_show(struct kobject *object, struct kobj_attribute *at
 
 static struct kobj_attribute processors = __ATTR_RO_MODE(processors, 0444);
 
+static void follow(struct work_struct *work);
+
+static DECLARE_DELAYED_WORK(following, follow);
+
+/*
+ * Each processor the page gives is brought online and each other one taken
+ * offline, but processor 0, which always runs. A set of no processor is a vmm
+ * that keeps none, and changes nothing. What the kernel refuses (a processor
+ * busy to take offline) is tried again a second later.
+ */
+static void follow(struct work_struct *work)
+{
+	u64 set[VIRTAX_PROCESSORS / 64];
+	unsigned int cpu;
+	bool again = false;
+
+	virtax_guest_processors(page, set);
+	if (!memchr_inv(set, 0, sizeof(set)))
+		return;
+	for_each_possible_cpu(cpu) {
+		bool wanted = cpu == 0 || (cpu < VIRTAX_PROCESSORS && (set[cpu / 64] >> (cpu % 64) & 1));
+		int error;
+
+		if (wanted == cpu_online(cpu))
+			continue;
+		error = wanted ? add_cpu(cpu) : remove_cpu(cpu);
+		if (error) {
+			again = true;
+			pr_warn_ratelimited("processor %u not %s: %d, tried again\n", cpu,
+					    wanted ? "brought online" : "taken offline", error);
+			continue;
+		}
+		pr_info("processor %u %s, as given\n", cpu, wanted ? "online" : "offline");
+	}
+	if (again)
+		mod_delayed_work(system_wq, &following, HZ);
+}
+
 static irqreturn_t notice(int irq, void *unused)
 {
 	bool carried = changed(&seen, virtax_guest_sequence(page));
@@ -238,6 +278,7 @@ static irqreturn_t notice(int irq, void *unused)
 	if (regiven) {
 		memcpy(given, now, sizeof(now));
 		sysfs_notify(directory, NULL, "processors");
+		mod_delayed_work(system_wq, &following, 0);
 	}
 	if (!carried && !resumed && !regiven)
 		return IRQ_NONE;
@@ -285,6 +326,7 @@ static int virtax_guest_probe(struct platform_device *device)
 		goto remove;
 	virtax_guest_know_resumes(page);
 	pr_info("ready at sequence %llu\n", last_sequence);
+	mod_delayed_work(system_wq, &following, 0);
 	return 0;
 remove:
 	kobject_put(directory);
@@ -296,6 +338,7 @@ unmap:
 static void virtax_guest_remove(struct platform_device *device)
 {
 	free_irq(platform_get_irq(device, 0), NULL);
+	cancel_delayed_work_sync(&following);
 	cancel_work_sync(&restoring);
 	kobject_put(directory);
 	memunmap(page);
