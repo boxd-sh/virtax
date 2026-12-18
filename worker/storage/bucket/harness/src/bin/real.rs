@@ -337,18 +337,21 @@ async fn by_in_flight(store: &Store, segment: &Key, out: &mut String) -> Result<
             .client()
             .warm(usize::try_from(in_flight).unwrap_or(1))
             .await;
+        let client = store.client().await?;
         let count = (in_flight * 20).max(200);
+        client.record_first_bytes();
         let started = Instant::now();
-        let took = reads(&fetcher, segment, 4 * KIB, count, in_flight).await?;
+        reads(&fetcher, segment, 4 * KIB, count, in_flight).await?;
         let rate = count as f64 / started.elapsed().as_secs_f64();
-        let (p50, p99, _) = quantiles(took);
+        let small = heads(client.first_bytes());
         let pieces = (in_flight * 4).max(64);
         let started = Instant::now();
         reads(&fetcher, segment, PIECE, pieces, in_flight).await?;
         let gib = (pieces * PIECE) as f64 / GIB as f64 / started.elapsed().as_secs_f64();
+        let large = heads(client.first_bytes());
         writeln!(
             out,
-            "| {in_flight} | {p50:.1} | {p99:.1} | {rate:.0} | {gib:.2} |"
+            "| {in_flight} | {rate:.0} | {small} | {gib:.2} | {large} |"
         )?;
     }
     Ok(())
@@ -495,14 +498,21 @@ async fn conditional(
         "\n#### Conditional writes of 4 KiB, 50 each\n\n| write | kept | p50 ms | p99 ms |\n|---|---|---|---|"
     )?;
     let client = store.client().await?;
-    let body = pattern(4 * KIB);
+    let writings = AtomicU64::new(0);
+    // Each writing's bytes its own: a general purpose bucket's ETag is the
+    // MD5 of the bytes, so the same bytes again would keep the same tag.
+    let fresh_body = || {
+        let mut body = pattern(4 * KIB).to_vec();
+        body[..8].copy_from_slice(&writings.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        Bytes::from(body)
+    };
     let mut created = Vec::new();
     let (mut took, mut kept) = (Vec::new(), 0);
     for n in 0..50 {
         let key = store.key(&format!("cond/{n}"))?;
         written.push(key.clone());
         let at = Instant::now();
-        let tag = client.put(&key, body.clone(), &Condition::IfAbsent).await?;
+        let tag = client.put(&key, fresh_body(), &Condition::IfAbsent).await?;
         took.push(at.elapsed());
         kept += 1;
         created.push((key, tag));
@@ -515,7 +525,7 @@ async fn conditional(
     let (mut took, mut refused) = (Vec::new(), 0);
     for (key, _) in &created {
         let at = Instant::now();
-        let again = client.put(key, body.clone(), &Condition::IfAbsent).await;
+        let again = client.put(key, fresh_body(), &Condition::IfAbsent).await;
         took.push(at.elapsed());
         refused += u32::from(matches!(again, Err(Error::PreconditionFailed)));
     }
@@ -528,7 +538,7 @@ async fn conditional(
     for (key, tag) in &created {
         let at = Instant::now();
         let new = client
-            .put(key, body.clone(), &Condition::IfMatch(tag.clone()))
+            .put(key, fresh_body(), &Condition::IfMatch(tag.clone()))
             .await?;
         took.push(at.elapsed());
         fresh.push((key.clone(), tag.clone(), new));
@@ -542,7 +552,7 @@ async fn conditional(
     for (key, old, _) in &fresh {
         let at = Instant::now();
         let stale = client
-            .put(key, body.clone(), &Condition::IfMatch(old.clone()))
+            .put(key, fresh_body(), &Condition::IfMatch(old.clone()))
             .await;
         took.push(at.elapsed());
         refused += u32::from(matches!(stale, Err(Error::PreconditionFailed)));
@@ -555,7 +565,7 @@ async fn conditional(
     let (key, _, tag) = fresh.first().ok_or("no object")?.clone();
     let racers: Vec<_> = (0..16)
         .map(|_| {
-            let (client, key, tag, body) = (client.clone(), key.clone(), tag.clone(), body.clone());
+            let (client, key, tag, body) = (client.clone(), key.clone(), tag.clone(), fresh_body());
             tokio::spawn(async move { client.put(&key, body, &Condition::IfMatch(tag)).await })
         })
         .collect();
