@@ -305,7 +305,11 @@ pub async fn serve(
         let marked = Arc::clone(&marked);
         async move {
             stop.cancelled().await;
-            let until = *signalled.get_or_init(Instant::now) + push_before_stop;
+            // The push leaves room for the blocks' own stop after it, so
+            // that push, blocks and the engine's stop end before the
+            // server ends itself, with a margin: see Config::stopping_at_most.
+            let until = *signalled.get_or_init(Instant::now)
+                + push_before_stop.saturating_sub(blocks::SERVED);
             let _ = marked.set(engine.mark());
             let waiting = link.clone();
             let _ = tokio::task::spawn_blocking(move || {

@@ -2283,6 +2283,19 @@ impl Engine {
         )
     }
 
+    /// Every layer marked past its log's end, so that only a layer dropped
+    /// since settles: for tests of what a dropped layer does to a stop.
+    #[cfg(feature = "testing")]
+    pub fn mark_past_the_end(&self) -> Marks {
+        Marks(
+            self.mark()
+                .0
+                .into_iter()
+                .map(|(layer, _)| (layer, u64::MAX))
+                .collect(),
+        )
+    }
+
     /// Waits at most `timeout` for every layer marked to be in the pool as
     /// far as its mark; what was written since is not waited for. Answers
     /// whether it is.

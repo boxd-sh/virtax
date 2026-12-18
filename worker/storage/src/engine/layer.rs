@@ -1597,7 +1597,9 @@ impl Layer {
     pub fn settled_to(&self, mark: u64, until: Instant) -> bool {
         let mut log = self.log();
         loop {
-            if log.phase == Phase::Whole || log.pushed >= mark {
+            // A layer dropped since the mark (given up for a switch, its
+            // log the next holder's) has nothing more to push here.
+            if log.phase == Phase::Whole || log.dropped || log.pushed >= mark {
                 return true;
             }
             let now = Instant::now();

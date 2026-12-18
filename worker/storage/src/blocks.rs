@@ -64,7 +64,8 @@ struct Attachment {
     watcher: Option<tokio::task::AbortHandle>,
 }
 
-const SERVED: Duration = Duration::from_secs(5);
+/// How long a stop waits for the serving threads of all its attachments.
+pub const SERVED: Duration = Duration::from_secs(5);
 
 impl Attachment {
     fn end(self) {

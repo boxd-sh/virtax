@@ -6118,3 +6118,39 @@ fn a_push_settles_at_what_was_written_when_it_was_told_whatever_comes_after() {
     assert!(took < Duration::from_secs(10), "{took:?}");
     place.pool.set_delay(Duration::ZERO);
 }
+
+/// A layer dropped after a stop's mark, given up for a switch, has its log
+/// in the next holder's hands: the stop does not wait for it to reach a
+/// mark it never will.
+#[test]
+fn a_layer_given_up_after_the_mark_counts_as_settled() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", 64 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm");
+    disk.write(0, &pattern(1, MIB as usize)).expect("a write");
+    disk.flush().expect("a flush");
+    let past = engine.mark_past_the_end();
+    assert!(
+        !engine.settle_to(&past, Duration::from_millis(200)),
+        "a live layer never reaches a mark past its end"
+    );
+    drop(disk);
+    engine
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    engine.give_up_volume(&volume).expect("given up");
+    let started = Instant::now();
+    assert!(
+        engine.settle_to(&past, Duration::from_secs(10)),
+        "the layer given up counts as settled"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+}

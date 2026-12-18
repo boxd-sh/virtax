@@ -222,7 +222,18 @@ impl Config {
     /// itself: its push, its engine's stop, and its own ending. Within its
     /// unit's own time to stop, as the most push allowed makes sure.
     pub fn stopping_at_most(&self) -> Duration {
-        self.push_before_stop + crate::engine::STOP_WAITS_MOST + ENDING_MARGIN
+        self.push_before_stop.max(crate::blocks::SERVED)
+            + crate::engine::STOP_WAITS_MOST
+            + ENDING_MARGIN
+    }
+
+    /// The most a stop's own bounds add up to: the push, less the blocks'
+    /// time it leaves for them, the blocks' stop, and the engine's stop. It
+    /// is [`ENDING_MARGIN`] under [`Self::stopping_at_most`], whatever the push.
+    pub fn stop_bounds(&self) -> Duration {
+        self.push_before_stop.saturating_sub(crate::blocks::SERVED)
+            + crate::blocks::SERVED
+            + crate::engine::STOP_WAITS_MOST
     }
 }
 
@@ -317,6 +328,15 @@ mod tests {
             assert!(
                 config.stopping_at_most() <= UNIT_STOPS_AT_MOST,
                 "{:?}",
+                config.stopping_at_most()
+            );
+        }
+        for push in [None, Some(0), Some(1), Some(5), Some(30), Some(100)] {
+            let config = with_push(push).unwrap_or_else(|_| panic!("valid"));
+            assert!(
+                config.stop_bounds() + ENDING_MARGIN <= config.stopping_at_most(),
+                "push {push:?}: the stop's bounds {:?} leave its ending no margin under {:?}",
+                config.stop_bounds(),
                 config.stopping_at_most()
             );
         }
