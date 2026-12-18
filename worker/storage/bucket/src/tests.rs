@@ -1,0 +1,193 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::*;
+
+const MIB: u64 = 1 << 20;
+const SEGMENT: u64 = 64 * MIB;
+
+fn pool(objects: &Arc<MemoryObjects>) -> BucketPool {
+    BucketPool::new(
+        Arc::new(Arc::clone(objects)),
+        Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT),
+    )
+}
+
+/// Where two runs of bytes first differ, if they do.
+fn differs(left: &[u8], right: &[u8]) -> Option<(usize, u8, u8)> {
+    if left.len() != right.len() {
+        return Some((usize::MAX, 0, 0));
+    }
+    left.iter()
+        .zip(right)
+        .position(|(a, b)| a != b)
+        .map(|at| (at, left[at], right[at]))
+}
+
+fn pattern(seed: u8, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|at| seed.wrapping_add((at % 251) as u8))
+        .collect()
+}
+
+#[test]
+fn a_place_is_a_piece_of_its_segment_and_reads_back_across_pieces() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    assert_eq!(pool.key(0), "cluster/pool-a/00000000/00");
+    assert_eq!(pool.key(17), "cluster/pool-a/00000001/01");
+    let at = SEGMENT + 4 * MIB - 4096;
+    let written = pattern(3, 8192);
+    pool.write(at, &written).unwrap();
+    let mut read = vec![0; 8192];
+    pool.read(at, &mut read).unwrap();
+    assert_eq!(
+        differs(&read, &written),
+        None,
+        "what is written reads back before any flush"
+    );
+    pool.flush().unwrap();
+    assert_eq!(
+        objects.keys(),
+        vec!["cluster/pool-a/00000001/00", "cluster/pool-a/00000001/01"]
+    );
+    let fresh = self::pool(&objects);
+    let mut again = vec![0; 8192];
+    fresh.read(at, &mut again).unwrap();
+    assert_eq!(
+        differs(&again, &written),
+        None,
+        "another worker reads what the bucket has"
+    );
+    let mut never = vec![1; 4096];
+    fresh.read(3 * SEGMENT, &mut never).unwrap();
+    assert!(
+        never.iter().all(|byte| *byte == 0),
+        "a piece never written reads as zeroes"
+    );
+}
+
+#[test]
+fn a_full_piece_is_put_at_once_and_a_tail_only_at_a_flush() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    pool.write(0, &pattern(1, 4 * MIB as usize)).unwrap();
+    pool.write(4 * MIB, &pattern(2, 4096)).unwrap();
+    let waited = Instant::now();
+    while objects.get("cluster/pool-a/00000000/00").is_none() {
+        assert!(
+            waited.elapsed() < Duration::from_secs(5),
+            "a full piece is put"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        objects.get("cluster/pool-a/00000000/01").is_none(),
+        "a tail waits for a flush"
+    );
+    pool.flush().unwrap();
+    assert_eq!(
+        objects
+            .get("cluster/pool-a/00000000/01")
+            .map(|tail| tail.len()),
+        Some(4096),
+        "a tail is put as far as written"
+    );
+}
+
+#[test]
+fn a_tail_written_again_grows_and_is_fenced_once_another_worker_writes_it() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    pool.write(0, &pattern(1, 4096)).unwrap();
+    pool.flush().unwrap();
+    pool.write(4096, &pattern(2, 4096)).unwrap();
+    pool.flush().unwrap();
+    let tail = objects.get("cluster/pool-a/00000000/00").unwrap();
+    assert_eq!(tail.len(), 8192);
+    assert_eq!(&tail[4096..], &pattern(2, 4096)[..]);
+
+    let other = self::pool(&objects);
+    other.write(8192, &pattern(9, 4096)).unwrap();
+    other.flush().unwrap();
+    pool.write(8192, &pattern(3, 4096)).unwrap();
+    let fenced = pool
+        .flush()
+        .expect_err("the tail is not this worker's writing any more");
+    assert!(fenced.0.contains("another worker wrote it"), "{fenced}");
+    assert_eq!(
+        &objects.get("cluster/pool-a/00000000/00").unwrap()[8192..],
+        &pattern(9, 4096)[..],
+        "the other worker's writing stands"
+    );
+}
+
+#[test]
+fn a_worker_started_again_goes_on_from_the_tail_the_bucket_has() {
+    let objects = Arc::new(MemoryObjects::default());
+    let first = pool(&objects);
+    first.write(0, &pattern(1, 12288)).unwrap();
+    first.flush().unwrap();
+    drop(first);
+    let again = pool(&objects);
+    again.write(12288, &pattern(2, 4096)).unwrap();
+    again.flush().unwrap();
+    let tail = objects.get("cluster/pool-a/00000000/00").unwrap();
+    assert_eq!(
+        &tail[..12288],
+        &pattern(1, 12288)[..],
+        "what was there stays"
+    );
+    assert_eq!(&tail[12288..], &pattern(2, 4096)[..]);
+}
+
+#[test]
+fn a_store_that_keeps_the_conditions_is_probed_so_and_one_that_does_not_is_served_without_them() {
+    let keeps = MemoryObjects::default();
+    assert_eq!(probe(&keeps, "p"), Ok(Probed { conditional: true }));
+    assert!(keeps.keys().is_empty(), "the probe leaves nothing");
+    let ignores = MemoryObjects::without_conditions();
+    assert_eq!(probe(&ignores, "p"), Ok(Probed { conditional: false }));
+}
+
+#[test]
+fn a_store_slower_than_the_volumes_patience_fails_what_waits_on_it() {
+    let objects = Arc::new(MemoryObjects::with_latency(Duration::from_millis(300)));
+    let mut settings = Settings::new("p", SEGMENT, SEGMENT);
+    settings.request = Duration::from_millis(100);
+    settings.patience = Duration::from_millis(500);
+    let pool = BucketPool::new(Arc::new(Arc::clone(&objects)), settings);
+    let mut read = vec![0; 4096];
+    let failed = pool.read(0, &mut read).expect_err("never answered in time");
+    assert!(failed.0.contains("did not answer in time"), "{failed}");
+    assert!(objects.requests() > 1, "asked again within its patience");
+}
+
+#[test]
+fn a_store_with_latency_is_waited_for_and_reads_in_parallel() {
+    let objects = Arc::new(MemoryObjects::with_latency(Duration::from_millis(20)));
+    let pool = pool(&objects);
+    pool.write(0, &pattern(5, 16 * MIB as usize)).unwrap();
+    pool.flush().unwrap();
+    let fresh = self::pool(&objects);
+    let (sent, came) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    for piece in 0..4u64 {
+        let sent = sent.clone();
+        fresh.read_then(
+            piece * 4 * MIB,
+            (4 * MIB) as usize,
+            Box::new(move |read| {
+                let _ = sent.send(read.map(|bytes| bytes.len()));
+            }),
+        );
+    }
+    for _ in 0..4 {
+        assert_eq!(came.recv().unwrap(), Ok((4 * MIB) as usize));
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(60),
+        "four reads in flight at once take one latency, not four: {:?}",
+        started.elapsed()
+    );
+}

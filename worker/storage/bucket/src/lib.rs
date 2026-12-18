@@ -7,7 +7,11 @@
 mod client;
 mod fetch;
 mod host;
+mod memory;
 mod objects;
+mod pool;
+mod probe;
+mod remote;
 pub mod sign;
 mod transport;
 pub mod xml;
@@ -16,11 +20,15 @@ use std::fmt;
 use std::time::Duration;
 
 pub use client::{Addressing, Client, Config, Endpoint, Traffic};
-pub use fetch::{Counts, Failed, Fetcher, Hedge, InFlight, Settings, Want};
+pub use fetch::{Counts, Failed, FetchSettings, Fetcher, Hedge, InFlight, Want};
 pub use host::{HostCredentials, METADATA, NoHostKey};
+pub use memory::MemoryObjects;
 pub use objects::{
-    DeleteDone, Failure, Held, Objects, Probed, Read, ReadDone, Remote, WriteDone, probe,
+    Condition, DeleteAnswer, ETag, Failure, Objects, Read, ReadAnswer, WriteAnswer,
 };
+pub use pool::{BucketError, BucketPool, PIECE, ReadDone, Settings};
+pub use probe::{Probed, Refusal, probe};
+pub use remote::Remote;
 pub use sign::{Credentials, Provider, Secret, Service, Token};
 pub use transport::Wire;
 
@@ -55,22 +63,6 @@ impl fmt::Display for Key {
 #[derive(Debug, thiserror::Error)]
 #[error("a key is 1 to 1024 bytes: {0:?}")]
 pub struct NotAKey(String);
-
-/// An object's entity tag, quotes and all, as the store gives it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ETag(pub String);
-
-impl ETag {
-    #[must_use]
-    pub fn new(tag: impl Into<String>) -> Self {
-        Self(tag.into())
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
 
 /// Bytes `start .. start + len` of an object; `len` is never 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,16 +101,6 @@ impl Range {
 pub struct Piece<'a> {
     pub at: u64,
     pub into: &'a mut [u8],
-}
-
-/// When a PUT may replace what is there.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Condition {
-    Always,
-    /// Only if no object has the key (`If-None-Match: *`).
-    IfAbsent,
-    /// Only if the object there has this tag (`If-Match`).
-    IfMatch(ETag),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -326,10 +326,7 @@ fn at_a_pool_with_no_reserve_left_writes_wait_without_spinning() {
     let source = Engine::new(EngineConfig {
         node: NodeName::from("worker-0"),
         local: place.dir.path().join("worker-0"),
-        pools: HashMap::from([(
-            PoolName::from("pool-a"),
-            Arc::clone(&place.pool) as Arc<dyn PoolIo>,
-        )]),
+        pools: HashMap::from([(PoolName::from("pool-a"), place.base() as Arc<dyn PoolIo>)]),
         chunk: place.chunk,
         segment: place.segment,
         cluster: counting,
@@ -665,7 +662,7 @@ fn a_layer_that_only_grows_is_lent_nothing_and_says_what_it_waits_for() {
     place
         .record
         .put("v", 32 * MIB, &[], Some("v-0"), Some("worker-0"));
-    let held = Arc::new(WritesHeld::new(Arc::clone(&place.pool)));
+    let held = Arc::new(WritesHeld::new(place.base()));
     let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
     let disk = source.warm(&volume).expect("warm");
     let _watch = watch(
@@ -761,7 +758,7 @@ fn a_loan_met(ending: Ending) -> bool {
     place
         .record
         .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
-    let held = Arc::new(WritesHeld::new(Arc::clone(&place.pool)));
+    let held = Arc::new(WritesHeld::new(place.base()));
     held.let_go();
     let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
     let disk = source.warm(&volume).expect("warm");

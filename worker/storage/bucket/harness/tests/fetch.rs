@@ -6,7 +6,7 @@ use bytes::Bytes;
 use tokio::time::Instant;
 use virtax_bucket::{
     Addressing, Client, Condition, Config, Credentials, Deadlines, Endpoint, Failed, Fetcher,
-    Hedge, InFlight, Key, Provider, Secret, Service, Settings, Want, Wire,
+    Hedge, InFlight, Key, Provider, Secret, Service, FetchSettings, Want, Wire,
 };
 use virtax_bucket_harness::{Faults, Front, Latency, Proxy, Share};
 use virtax_bucket_store::{ACCESS_KEY, BUCKET, SECRET_KEY, Store};
@@ -46,7 +46,7 @@ struct Rig {
     fetcher: Fetcher,
 }
 
-async fn rig(faults: Faults, settings: Settings) -> Rig {
+async fn rig(faults: Faults, settings: FetchSettings) -> Rig {
     let store = Store::new();
     let (upstream, task) = store.serve().await.expect("served");
     std::mem::forget(task);
@@ -81,9 +81,9 @@ fn soon(seconds: u64) -> Instant {
 async fn a_long_want_is_read_in_parts_and_near_small_ones_together() {
     let rig = rig(
         Faults::default(),
-        Settings {
+        FetchSettings {
             part: NonZeroU64::new(4 << 20).expect("not 0"),
-            ..Settings::default()
+            ..FetchSettings::default()
         },
     )
     .await;
@@ -130,9 +130,9 @@ async fn slow_downs_and_resets_are_ridden_out_before_the_deadline() {
             reset: Share::per_mille(100).expect("a share"),
             ..Faults::default()
         },
-        Settings {
+        FetchSettings {
             part: NonZeroU64::new(1 << 20).expect("not 0"),
-            ..Settings::default()
+            ..FetchSettings::default()
         },
     )
     .await;
@@ -168,9 +168,9 @@ async fn a_store_that_only_slows_down_gets_the_deadline_and_no_storm() {
             slow_down: Share::ALL,
             ..Faults::default()
         },
-        Settings {
+        FetchSettings {
             part: NonZeroU64::new(1 << 20).expect("not 0"),
-            ..Settings::default()
+            ..FetchSettings::default()
         },
     )
     .await;
@@ -212,14 +212,14 @@ async fn a_slow_read_is_hedged_after_the_learned_delay() {
             },
             ..Faults::default()
         },
-        Settings {
+        FetchSettings {
             in_flight: InFlight::Fixed(NonZeroUsize::new(4).expect("not 0")),
             hedge: Hedge::After {
                 quantile: 0.9,
                 least: Duration::from_millis(1),
                 most_size: 1 << 20,
             },
-            ..Settings::default()
+            ..FetchSettings::default()
         },
     )
     .await;
@@ -256,7 +256,7 @@ async fn a_conditional_write_retried_after_a_reset_is_unsure() {
             reset: Share::ALL,
             ..Faults::default()
         },
-        Settings::default(),
+        FetchSettings::default(),
     )
     .await;
     let written = {

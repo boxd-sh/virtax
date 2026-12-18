@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use virtax_bucket::{
-    Addressing, Condition, Config, Credentials, Deadlines, ETag, Endpoint, Failure, Held, Objects,
-    Probed, Provider, Read, Remote, Secret, Service, Settings, Wire, probe,
+    Addressing, Condition, Config, Credentials, Deadlines, ETag, Endpoint, Failure, Objects,
+    Probed, Provider, Read, Refusal, Remote, Secret, Service, FetchSettings, Wire, probe,
 };
 use virtax_bucket_harness::{Faults, Front, Latency, Proxy, Share};
 use virtax_bucket_store::{ACCESS_KEY, BUCKET, SECRET_KEY, Store, Wrong};
@@ -53,7 +53,7 @@ fn rig_with(faults: Faults, secret: &str) -> Rig {
                 stall: Duration::from_secs(1),
             },
         },
-        Settings::default(),
+        FetchSettings::default(),
         NonZeroUsize::new(2).expect("not 0"),
     )
     .expect("started");
@@ -213,53 +213,29 @@ fn a_create_that_went_through_before_its_answer_was_cut_is_ours() {
     assert_eq!(receive.recv().expect("answered"), Err(Failure::Refused));
 }
 
-fn probed(wrong: Option<Wrong>) -> Probed {
+fn probed(wrong: Option<Wrong>) -> Result<Probed, Refusal> {
     let rig = rig(Faults::default());
     if let Some(wrong) = wrong {
         rig.store.answer_wrongly(wrong, true);
     }
-    let probed = probe(&rig.objects, "p/probe", soon()).expect("probed");
-    assert_eq!(rig.store.object("p/probe"), None, "the probe cleans up");
+    let probed = probe(&rig.objects, "p");
+    assert!(
+        rig.store.keys().iter().all(|key| !key.starts_with("p/probe-")),
+        "the probe cleans up"
+    );
     probed
 }
 
 #[test]
 fn the_probe_finds_each_question_a_store_answers_wrongly() {
-    let kept = Probed {
-        ranged_read: Held::Kept,
-        read_after_overwrite: Held::Kept,
-        create_if_absent: Held::Kept,
-        write_if_match: Held::Kept,
-    };
-    assert_eq!(probed(None), kept);
-    assert_eq!(
-        probed(Some(Wrong::Ranges)),
-        Probed {
-            ranged_read: Held::Broken,
-            ..kept
-        }
-    );
-    assert_eq!(
+    assert_eq!(probed(None), Ok(Probed { conditional: true }));
+    assert!(matches!(probed(Some(Wrong::Ranges)), Err(Refusal::RangedRead(_))));
+    assert!(matches!(
         probed(Some(Wrong::StaleReads)),
-        Probed {
-            read_after_overwrite: Held::Broken,
-            ..kept
-        }
-    );
-    assert_eq!(
-        probed(Some(Wrong::IfAbsent)),
-        Probed {
-            create_if_absent: Held::Broken,
-            ..kept
-        }
-    );
-    assert_eq!(
-        probed(Some(Wrong::IfMatch)),
-        Probed {
-            write_if_match: Held::Broken,
-            ..kept
-        }
-    );
+        Err(Refusal::ReadAfterOverwrite(_))
+    ));
+    assert_eq!(probed(Some(Wrong::IfAbsent)), Ok(Probed { conditional: false }));
+    assert_eq!(probed(Some(Wrong::IfMatch)), Ok(Probed { conditional: false }));
 }
 
 #[test]

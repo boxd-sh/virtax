@@ -13,7 +13,7 @@ fn a_save_of_memory_beside_disks_pushing_on_a_slow_pool() {
     let delay = number("VIRTAX_MEASURE_DELAY_MS", 10);
     let memory_size = 1024 * MIB;
     let place = Place::new(8192 * MIB, 64 * MIB, 2 * MIB);
-    place.pool.set_delay(Duration::from_millis(delay));
+    place.set_delay(Duration::from_millis(delay));
     let engine = place.worker("worker-0");
     let mut opened = Vec::new();
     for index in 0..disks {
@@ -55,11 +55,11 @@ fn a_save_of_memory_beside_disks_pushing_on_a_slow_pool() {
         reads: AtomicU64::new(0),
     };
     let layer = MemoryLayerName::try_from("measured").expect("a name");
-    let commands = place.pool.commands();
+    let commands = place.commands();
     let started = Instant::now();
     engine.save_memory(&layer, &source).expect("save");
     let saved = started.elapsed();
-    let during = place.pool.commands() - commands;
+    let during = place.commands() - commands;
     let written = written * disks;
     let unpushed: u64 = (0..disks)
         .filter_map(|index| engine.log_stats(&LayerName::from(format!("d{index}-0").as_str())))

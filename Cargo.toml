@@ -70,6 +70,7 @@ virtax-fabric-maps = { path = "fabric/maps" }
 virtax-network = { path = "worker/network" }
 virtax-network-maps = { path = "worker/network/maps" }
 virtax-machine = { path = "machine" }
+virtax-bucket = { path = "worker/storage/bucket" }
 virtax-pool = { path = "worker/storage/pool" }
 virtax-program = { path = "program" }
 virtax = { path = "sdk/rust" }

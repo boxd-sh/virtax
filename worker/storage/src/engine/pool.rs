@@ -376,3 +376,61 @@ impl PoolIo for virtax_pool::PoolVolume {
         });
     }
 }
+
+fn bucket_failure(error: virtax_bucket::BucketError) -> PoolFailure {
+    PoolFailure(error.0)
+}
+
+/// A pool volume in a bucket: its own writes are merged into whole pieces
+/// and put as the engine flushes; see [`virtax_bucket`].
+impl PoolIo for virtax_bucket::BucketPool {
+    fn size(&self) -> u64 {
+        virtax_bucket::BucketPool::size(self)
+    }
+
+    fn block(&self) -> u32 {
+        virtax_bucket::BucketPool::block(self)
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        virtax_bucket::BucketPool::read(self, at, into).map_err(bucket_failure)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        virtax_bucket::BucketPool::write(self, at, data).map_err(bucket_failure)
+    }
+
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        virtax_bucket::BucketPool::write_zeroes(self, at, len).map_err(bucket_failure)
+    }
+
+    fn flush(&self) -> Result<(), PoolFailure> {
+        virtax_bucket::BucketPool::flush(self).map_err(bucket_failure)
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        virtax_bucket::BucketPool::read_then(
+            self,
+            at,
+            len,
+            Box::new(move |read| done(read.map_err(bucket_failure))),
+        );
+    }
+
+    fn read_into_then(&self, at: u64, into: Vec<u8>, done: ReadDone) {
+        virtax_bucket::BucketPool::read_into_then(
+            self,
+            at,
+            into,
+            Box::new(move |read| done(read.map_err(bucket_failure))),
+        );
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        done(virtax_bucket::BucketPool::write(self, at, &data).map_err(bucket_failure));
+    }
+
+    fn write_bytes_then(&self, at: u64, data: Bytes, done: WriteDone) {
+        done(virtax_bucket::BucketPool::write(self, at, &data).map_err(bucket_failure));
+    }
+}

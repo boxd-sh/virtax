@@ -94,6 +94,7 @@ struct State {
     objects: Mutex<BTreeMap<String, Kept>>,
     sessions: Mutex<BTreeMap<String, Session>>,
     sessions_made: AtomicU64,
+    read_bytes: AtomicU64,
     keys: Mutex<BTreeMap<String, String>>,
     seen: Mutex<std::collections::BTreeSet<String>>,
     versions: AtomicU64,
@@ -150,6 +151,21 @@ impl Store {
 
     fn own_key(&self, access: &str) -> bool {
         access == ACCESS_KEY || locked(&self.state.keys).contains_key(access)
+    }
+
+    /// How many bytes of objects GETs have given.
+    #[must_use]
+    pub fn read_bytes(&self) -> u64 {
+        self.state.read_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Every object kept, by key in order.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<(String, Bytes)> {
+        locked(&self.state.objects)
+            .iter()
+            .map(|(key, kept)| (key.clone(), kept.data.clone()))
+            .collect()
     }
 
     /// How many sessions CreateSession has made.
@@ -402,6 +418,10 @@ impl S3 for Store {
                 )
             }
         };
+        self.state.read_bytes.fetch_add(
+            u64::try_from(data.len()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
         Ok(S3Response::new(GetObjectOutput {
             content_length: Some(size(&data)),
             body: Some(StreamingBlob::from(data)),

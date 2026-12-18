@@ -21,7 +21,7 @@ use tokio::process::{Child, Command};
 use tokio::time::Instant;
 use virtax_bucket::{
     Addressing, Client, Condition, Config, Credentials, Deadlines, Endpoint, Failed, Fetcher,
-    Hedge, InFlight, Key, Provider, Secret, Service, Settings, Want, Wire,
+    Hedge, InFlight, Key, Provider, Secret, Service, FetchSettings, Want, Wire,
 };
 use virtax_bucket_harness::{Faults, Front, Latency, Proxy, Rate, Share, certified, trusting};
 use virtax_bucket_store::{ACCESS_KEY, BUCKET, SECRET_KEY, Store};
@@ -285,12 +285,12 @@ async fn measured<F: Future<Output = Result<(), Failure>>>(
     })
 }
 
-fn settings(in_flight: usize, hedge: Hedge) -> Settings {
-    Settings {
+fn settings(in_flight: usize, hedge: Hedge) -> FetchSettings {
+    FetchSettings {
         part: NonZeroU64::new(PIECE).unwrap_or(NonZeroU64::MIN),
         in_flight: InFlight::Fixed(NonZeroUsize::new(in_flight).unwrap_or(NonZeroUsize::MIN)),
         hedge,
-        ..Settings::default()
+        ..FetchSettings::default()
     }
 }
 
@@ -522,11 +522,11 @@ async fn segments(out: &mut String) -> Result<(), Failure> {
         let server = Server::start(spec).await?;
         let fetcher = Fetcher::new(
             server.client().await?,
-            Settings {
+            FetchSettings {
                 part: NonZeroU64::new(part_mib * MIB).unwrap_or(NonZeroU64::MIN),
                 in_flight: InFlight::Fixed(NonZeroUsize::new(64).unwrap_or(NonZeroUsize::MIN)),
                 hedge: Hedge::Off,
-                ..Settings::default()
+                ..FetchSettings::default()
             },
         );
         let key = segment();
@@ -569,7 +569,7 @@ async fn joins(out: &mut String) -> Result<(), Failure> {
         let server = Server::start(Spec::object(64).latency(20)).await?;
         let fetcher = Fetcher::new(
             server.client().await?,
-            Settings {
+            FetchSettings {
                 join_gap: gap,
                 ..settings(16, Hedge::Off)
             },
@@ -619,10 +619,10 @@ async fn faults(out: &mut String) -> Result<(), Failure> {
         .await?;
         let fetcher = Fetcher::new(
             server.client().await?,
-            Settings {
+            FetchSettings {
                 part: NonZeroU64::new(PIECE).unwrap_or(NonZeroU64::MIN),
                 hedge: Hedge::Off,
-                ..Settings::default()
+                ..FetchSettings::default()
             },
         );
         let total = 2 * GIB;
@@ -651,10 +651,10 @@ async fn faults(out: &mut String) -> Result<(), Failure> {
     .await?;
     let fetcher = Fetcher::new(
         server.client().await?,
-        Settings {
+        FetchSettings {
             part: NonZeroU64::new(PIECE).unwrap_or(NonZeroU64::MIN),
             hedge: Hedge::Off,
-            ..Settings::default()
+            ..FetchSettings::default()
         },
     );
     let started = Instant::now();

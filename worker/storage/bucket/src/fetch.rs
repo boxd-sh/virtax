@@ -43,7 +43,7 @@ pub enum Hedge {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Settings {
+pub struct FetchSettings {
     /// A longer want is split into reads of this size, in parallel.
     pub part: NonZeroU64,
     pub in_flight: InFlight,
@@ -54,7 +54,7 @@ pub struct Settings {
     pub most_back_off: Duration,
 }
 
-impl Default for Settings {
+impl Default for FetchSettings {
     fn default() -> Self {
         Self {
             part: NonZeroU64::new(8 << 20).unwrap_or(NonZeroU64::MIN),
@@ -106,7 +106,7 @@ pub struct Fetcher {
 
 struct Inner {
     client: Client,
-    settings: Settings,
+    settings: FetchSettings,
     limit: Arc<Limit>,
     learned: Mutex<Learned>,
     random: Mutex<u64>,
@@ -156,7 +156,7 @@ fn len(bytes: &[u8]) -> u64 {
 
 impl Fetcher {
     #[must_use]
-    pub fn new(client: Client, settings: Settings) -> Self {
+    pub fn new(client: Client, settings: FetchSettings) -> Self {
         Self {
             inner: Arc::new(Inner {
                 limit: Arc::new(Limit::new(
@@ -405,7 +405,7 @@ impl Fetcher {
     }
 }
 
-fn plan<'a, 'b>(wants: &'b mut [Want<'a>], settings: &Settings) -> Vec<Read<'a, 'b>> {
+fn plan<'a, 'b>(wants: &'b mut [Want<'a>], settings: &FetchSettings) -> Vec<Read<'a, 'b>> {
     let part = usize::try_from(settings.part.get()).unwrap_or(usize::MAX);
     let mut parts: Vec<(&'a Key, Piece<'b>)> = Vec::new();
     for want in wants.iter_mut() {

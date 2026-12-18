@@ -27,7 +27,7 @@ use rustls_platform_verifier::BuilderVerifierExt as _;
 use tokio::time::Instant;
 use virtax_bucket::{
     Addressing, Client, Condition, Config, Credentials, Deadlines, ETag, Endpoint, Error, Failed,
-    Fetcher, Hedge, InFlight, Key, METADATA, Provider, Secret, Service, Settings, Token, Traffic,
+    Fetcher, Hedge, InFlight, Key, METADATA, Provider, Secret, Service, FetchSettings, Token, Traffic,
     Want, Wire,
 };
 use virtax_bucket_harness::{Faults, Front, Proxy, Share, Upstream};
@@ -100,7 +100,7 @@ impl Store {
         }
     }
 
-    async fn fetcher(&self, settings: Settings) -> Result<Fetcher, Failure> {
+    async fn fetcher(&self, settings: FetchSettings) -> Result<Fetcher, Failure> {
         Ok(Fetcher::new(self.client().await?, settings))
     }
 }
@@ -217,12 +217,12 @@ fn pattern(len: u64) -> Bytes {
     Bytes::from((0..len).map(|n| (n % 251) as u8).collect::<Vec<_>>())
 }
 
-fn fixed(in_flight: usize, hedge: Hedge) -> Settings {
-    Settings {
+fn fixed(in_flight: usize, hedge: Hedge) -> FetchSettings {
+    FetchSettings {
         part: NonZeroU64::new(PIECE).unwrap_or(NonZeroU64::MIN),
         in_flight: InFlight::Fixed(NonZeroUsize::new(in_flight).unwrap_or(NonZeroUsize::MIN)),
         hedge,
-        ..Settings::default()
+        ..FetchSettings::default()
     }
 }
 
@@ -340,11 +340,11 @@ async fn ranged(store: &Store, segment: &Key, out: &mut String) -> Result<(), Fa
     )?;
     for part in [64 * MIB, 16 * MIB, 8 * MIB, 4 * MIB] {
         let fetcher = store
-            .fetcher(Settings {
+            .fetcher(FetchSettings {
                 part: NonZeroU64::new(part).unwrap_or(NonZeroU64::MIN),
                 in_flight: InFlight::Fixed(NonZeroUsize::new(64).unwrap_or(NonZeroUsize::MIN)),
                 hedge: Hedge::Off,
-                ..Settings::default()
+                ..FetchSettings::default()
             })
             .await?;
         let mut into = vec![0; usize::try_from(SEGMENT).unwrap_or(0)];
@@ -594,10 +594,10 @@ async fn throttled(store: &Store, segment: &Key, out: &mut String) -> Result<(),
         let proxied = Client::connect(config).await?;
         let fetcher = Fetcher::new(
             proxied.clone(),
-            Settings {
+            FetchSettings {
                 part: NonZeroU64::new(PIECE).unwrap_or(NonZeroU64::MIN),
                 hedge: Hedge::Off,
-                ..Settings::default()
+                ..FetchSettings::default()
             },
         );
         let total = 512 * MIB;

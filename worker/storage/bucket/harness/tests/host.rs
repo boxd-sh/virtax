@@ -5,7 +5,7 @@ use bytes::Bytes;
 use tokio::time::Instant;
 use virtax_bucket::{
     Addressing, Client, Condition, Config, Deadlines, Endpoint, Error, Fetcher, Key, Provider,
-    Service, Settings, Wire,
+    Service, FetchSettings, Wire,
 };
 use virtax_bucket_harness::{Faults, Front, Metadata, Proxy, Share, key_of};
 use virtax_bucket_store::Store;
@@ -165,7 +165,7 @@ async fn an_append_cut_after_the_store_took_it_is_ours() {
         )
         .await
         .expect("a session"),
-        Settings::default(),
+        FetchSettings::default(),
     );
     let by = Instant::now() + Duration::from_secs(10);
     fetcher

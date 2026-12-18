@@ -40,10 +40,10 @@ fn reads_join_near_wants_of_a_key_and_split_long_ones() {
             into: other,
         },
     ];
-    let settings = Settings {
+    let settings = FetchSettings {
         part: NonZeroU64::new(20).expect("not 0"),
         join_gap: 20,
-        ..Settings::default()
+        ..FetchSettings::default()
     };
     let reads: Vec<(String, Vec<(u64, usize)>)> = plan(&mut wants, &settings)
         .iter()
@@ -68,9 +68,9 @@ fn reads_join_near_wants_of_a_key_and_split_long_ones() {
             ("b".to_owned(), vec![(0, 4)]),
         ]
     );
-    let settings = Settings {
+    let settings = FetchSettings {
         join_gap: 20,
-        ..Settings::default()
+        ..FetchSettings::default()
     };
     let joined = plan(&mut wants, &settings);
     assert_eq!(joined[0].pieces.len(), 2, "0..10 and 30..40 are 20 apart");
