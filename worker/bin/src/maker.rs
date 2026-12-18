@@ -243,6 +243,9 @@ impl Maker for Images {
                 digest: virtax_images::ImageDigest::new(digest.0.as_str()),
                 credentials: credentials(image),
                 size: image.size,
+                // Until a machine's architecture comes with its disk: this
+                // worker's own, as before.
+                architecture: virtax_images::Architecture::of_this_host(),
             },
             Source::Url { url } => virtax_images::Source::Url { url: url.clone() },
         };
@@ -267,11 +270,13 @@ impl Maker for Images {
                             digest,
                             credentials,
                             size: _,
+                            architecture,
                         } => virtax_images::Source::Image {
                             image,
                             digest,
                             credentials,
                             size: (needs + ROOM).max(LEAST).next_multiple_of(MIB),
+                            architecture,
                         },
                         other => other,
                     };
