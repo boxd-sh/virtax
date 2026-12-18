@@ -612,7 +612,13 @@ install_server_bundle() {
         ;;
     worker)
         local source package
-        source=$(manifest_string host_module_source)
+        # The identity of the source this host builds the module from, of its own architecture: x86-64's is
+        # host_module_source, as every release has said it; arm64's host_module_source_arm64. A release that names
+        # none for an arm64 host is refused below, as one without the package is.
+        case "$(uname -m)" in
+        aarch64) source=$(manifest_string host_module_source_arm64) ;;
+        *) source=$(manifest_string host_module_source) ;;
+        esac
         package=$(manifest_string host_module_deb)
         # Both become a file's name under root and a line of a record: nothing but what a release writes.
         if [ -n "$source" ] && ! [[ "$source" =~ ^[0-9a-f]{64}$ ]]; then
@@ -626,7 +632,7 @@ install_server_bundle() {
         # The module comes from the release's package alone, built here by DKMS (check_worker_kernel refused a
         # release without one, and a host it cannot be built on, before anything was changed).
         if [ -z "$package" ] || [ -z "$source" ]; then
-            echo "release $version's manifest names no package of the host module's source, or not its source" >&2
+            echo "release $version's manifest names no package of the host module's source, or not its source for this host's architecture ($(uname -m))" >&2
             exit 1
         fi
         if ! module_swap_waited "$holds_wait" "$source"; then

@@ -21,10 +21,24 @@ const ZIG_VERSION: &str = "0.17.1";
 /// How the module's Zig is written out as C (`host.c`), as release/build-host-dkms
 /// writes it too: the words of zig-as-c.
 const ZIG_AS_C: &str = include_str!("zig-as-c");
+/// arm64's: its own words (arm64/zig-as-c) and what it adds to Kbuild
+/// (arm64/Kbuild), as release/build-host-dkms builds arm64's tree.
+const ZIG_AS_C_ARM64: &str = include_str!("arm64/zig-as-c");
+const KBUILD_ARM64: &str = include_str!("arm64/Kbuild");
 
-fn zig_as_c() -> impl Iterator<Item = &'static str> {
-    ZIG_AS_C
-        .lines()
+/// The processor of the kernel the module is built for, from its headers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arch {
+    X86_64,
+    Arm64,
+}
+
+fn zig_as_c(arch: Arch) -> impl Iterator<Item = &'static str> {
+    match arch {
+        Arch::X86_64 => ZIG_AS_C,
+        Arch::Arm64 => ZIG_AS_C_ARM64,
+    }
+    .lines()
         .filter(|line| !line.starts_with('#'))
         .flat_map(str::split_whitespace)
 }
@@ -45,9 +59,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-changed=src/externs.rs");
     println!("cargo::rerun-if-changed=zig");
     println!("cargo::rerun-if-changed=zig-as-c");
+    println!("cargo::rerun-if-changed=arm64");
+    let headers = headers()?;
+    let arch = arch(&headers)?;
     for source in SOURCES {
         println!("cargo::rerun-if-changed={source}");
         copy(Path::new(source), &out.join(source))?;
+    }
+    if arch == Arch::Arm64 {
+        let kbuild = std::fs::read_to_string("Kbuild")?;
+        std::fs::write(out.join("Kbuild"), format!("{kbuild}{KBUILD_ARM64}"))?;
     }
     for stale in ["zig.o", ".zig.o.cmd", "host.c"] {
         match std::fs::remove_file(out.join(stale)) {
@@ -65,7 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
     let written = Command::new("zig")
-        .args(zig_as_c())
+        .args(zig_as_c(arch))
         .arg(format!("-femit-bin={}", out.join("host.c").display()))
         .arg("zig/host.zig")
         .status()?;
@@ -90,7 +111,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "{crossing} functions between {MODULE}'s Zig and its C, each as c/virtax.h has it\n"
         ),
     )?;
-    let headers = headers()?;
     for built in [
         "include/config/kernel.release",
         "include/config/auto.conf",
@@ -125,7 +145,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Every build reads the frames of the module it made, and fails on one
     // larger than the kernels' mark or one it cannot read (src/frames.rs);
     // what it read is said in `frames` beside the module.
-    let read = frames::read(&disassembled(&module, &objdumps(&headers)?)?)
+    let disassembly = disassembled(&module, &objdumps(&headers)?)?;
+    let read = match arch {
+        Arch::X86_64 => frames::read(&disassembly),
+        Arch::Arm64 => frames::read_arm64(&disassembly),
+    }
         .map_err(|unreadable| format!("{}: {unreadable}", module.display()))?;
     let said = format!(
         "{MODULE}.ko: {} functions read, {} with a frame, {} of them moving the stack pointer, largest {}\n",
@@ -223,6 +247,25 @@ fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
         copy(&entry.path(), &to.join(entry.file_name()))?;
     }
     Ok(())
+}
+
+/// The processor the kernel at `headers` is built for: x86-64 or arm64, and
+/// no other.
+fn arch(headers: &Path) -> Result<Arch, Box<dyn std::error::Error>> {
+    let config = std::fs::read_to_string(headers.join("include/config/auto.conf"))
+        .map_err(|error| format!("{} has no include/config/auto.conf: {error}", headers.display()))?;
+    let set = |key: &str| config.lines().any(|line| line == format!("{key}=y"));
+    if set("CONFIG_X86_64") {
+        Ok(Arch::X86_64)
+    } else if set("CONFIG_ARM64") {
+        Ok(Arch::Arm64)
+    } else {
+        Err(format!(
+            "the kernel at {} is neither x86-64 nor arm64, and {MODULE} is built for those alone",
+            headers.display()
+        )
+        .into())
+    }
 }
 
 fn headers() -> Result<PathBuf, Box<dyn std::error::Error>> {
