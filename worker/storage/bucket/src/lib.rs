@@ -7,6 +7,7 @@
 //! tail, is put again each time it grows, on the condition that it is still
 //! the writing this worker made last.
 
+mod credentials;
 mod memory;
 mod objects;
 mod probe;
@@ -15,6 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
+pub use credentials::{Credentials, Key, credentials};
 pub use memory::MemoryObjects;
 pub use objects::{Condition, ETag, Failure, Objects, Read};
 pub use probe::{Probed, Refusal, probe};
@@ -141,6 +143,54 @@ impl BucketPool {
     /// The object that holds piece `id`: its segment, and its place in it.
     pub fn key(&self, id: u64) -> String {
         self.inner.key(id)
+    }
+
+    /// Lets go of the pieces of `[at, at + len)`, a segment given back:
+    /// waits for any put of them still on its way, so that none lands after
+    /// another worker writes there, forgets what it holds of them, and
+    /// deletes them all at once, each asked again within the patience.
+    pub fn give_back(&self, at: u64, len: u64) -> Result<(), BucketError> {
+        let piece = self.inner.settings.piece;
+        let ids: Vec<u64> = (at / piece..(at + len).div_ceil(piece)).collect();
+        let until = Instant::now() + self.inner.settings.patience * 2;
+        {
+            let mut state = self.inner.lock();
+            while ids
+                .iter()
+                .any(|id| state.pieces.get(id).is_some_and(|piece| piece.putting))
+            {
+                let now = Instant::now();
+                if now >= until {
+                    return Err(BucketError(String::from(
+                        "a put of a segment given back is still on its way",
+                    )));
+                }
+                state = self
+                    .inner
+                    .changed
+                    .wait_timeout(state, until - now)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            for id in &ids {
+                state.pieces.remove(id);
+            }
+            state.kept.retain(|kept| !ids.contains(kept));
+        }
+        let (sent, came) = mpsc::channel();
+        for id in &ids {
+            Inner::delete(&self.inner, *id, Instant::now(), sent.clone());
+        }
+        drop(sent);
+        let failed: Vec<String> = came.iter().filter_map(Result::err).collect();
+        match failed.first() {
+            None => Ok(()),
+            Some(first) => Err(BucketError(format!(
+                "{} of {} pieces not deleted, the first: {first}",
+                failed.len(),
+                ids.len()
+            ))),
+        }
     }
 
     pub fn write(&self, at: u64, data: &[u8]) -> Result<(), BucketError> {
@@ -505,6 +555,35 @@ impl Inner {
             }
         }
         self.changed.notify_all();
+    }
+
+    /// Deletes piece `id`, asking again within the volume's patience, and
+    /// answers on `done`.
+    fn delete(inner: &Arc<Self>, id: u64, first: Instant, done: mpsc::Sender<Result<(), String>>) {
+        let key = inner.key(id);
+        let by = Instant::now() + inner.settings.request;
+        let again = Arc::clone(inner);
+        let asked = key.clone();
+        inner.objects.delete(
+            &asked,
+            by,
+            Box::new(move |deleted| match deleted {
+                Ok(()) => {
+                    let _ = done.send(Ok(()));
+                }
+                Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+                    if first.elapsed() < again.settings.patience =>
+                {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(AGAIN_AFTER);
+                        Inner::delete(&again, id, first, done);
+                    });
+                }
+                Err(failure) => {
+                    let _ = done.send(Err(format!("{key}: {failure}")));
+                }
+            }),
+        );
     }
 
     /// Reads part of piece `id` from the bucket into `into`, asking again

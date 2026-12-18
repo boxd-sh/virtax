@@ -17,6 +17,10 @@ pub enum PoolsError {
     },
     #[error("cannot reach the pool volume {name}: {reason}")]
     Namespace { name: String, reason: String },
+    #[error(
+        "the pool volume {name} is a bucket, which this build cannot reach yet: its client is not in it"
+    )]
+    Bucket { name: String },
 }
 
 /// Opens every pool volume the configuration names, all at once: each pool
@@ -54,6 +58,14 @@ fn open_one(name: &str, source: &PoolSource) -> Result<Arc<dyn PoolIo>, PoolsErr
                     source,
                 }
             })?)
+        }
+        // Its credentials are settled here, in the one place that decides
+        // them, once the store's client is in this build.
+        PoolSource::Bucket { key, .. } => {
+            let _credentials = virtax_bucket::credentials(key.clone());
+            return Err(PoolsError::Bucket {
+                name: name.to_owned(),
+            });
         }
         PoolSource::Namespace { target, nguid } => Arc::new(
             virtax_pool::PoolVolume::connect(&namespace(target, nguid.0)).map_err(|error| {

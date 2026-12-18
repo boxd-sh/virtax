@@ -28,6 +28,14 @@ pub trait PoolIo: Send + Sync {
     fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure>;
     fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure>;
     fn flush(&self) -> Result<(), PoolFailure>;
+
+    /// Lets go of the segment `[at, at + len)`, given back to the cluster:
+    /// done before the cluster is told, so that nothing of it is let go of
+    /// once another worker may write there. Nothing, for a pool that keeps
+    /// nothing apart from the bytes in place.
+    fn give_back(&self, _at: u64, _len: u64) -> Result<(), PoolFailure> {
+        Ok(())
+    }
     fn read_then(&self, at: u64, len: usize, done: ReadDone);
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone);
 
@@ -406,6 +414,10 @@ impl PoolIo for virtax_bucket::BucketPool {
 
     fn flush(&self) -> Result<(), PoolFailure> {
         virtax_bucket::BucketPool::flush(self).map_err(bucket_failure)
+    }
+
+    fn give_back(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        virtax_bucket::BucketPool::give_back(self, at, len).map_err(bucket_failure)
     }
 
     fn read_then(&self, at: u64, len: usize, done: ReadDone) {
