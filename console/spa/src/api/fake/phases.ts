@@ -1,11 +1,19 @@
+import type { Architecture } from "../types/machine";
+import { needed } from "../types/model";
 import type { NodeName, Placed, Wanted } from "../types/cluster";
 import type { Phase } from "../types/machine";
 import { log, seedLogs, startLines, flavour } from "./logs";
 import { between, changed, emit, type World } from "./state";
 
-export function place(world: World, avoid?: NodeName): NodeName | undefined {
+export function place(world: World, avoid?: NodeName, architecture: Architecture = "x86-64"): NodeName | undefined {
   const workers = world.members.filter(
-    (member) => member.kind === "worker" && member.membership === "serving" && member.placement === "included" && member.health === "alive" && member.name !== avoid,
+    (member) =>
+      member.kind === "worker" &&
+      member.membership === "serving" &&
+      member.placement === "included" &&
+      member.health === "alive" &&
+      member.name !== avoid &&
+      (member.has?.architecture ?? "x86-64") === architecture,
   );
   if (workers.length === 0) return undefined;
   const load = (name: NodeName): number => world.machines.filter((machine) => machine.on === name && machine.phase !== "stopped").length;
@@ -22,7 +30,7 @@ export function settle(world: World, machine: Placed, low = 900, high = 2200): v
     const from = now.phase;
     now.phase = now.wanted;
     if (now.phase === "hibernated") delete now.on;
-    if (now.phase === "running" && !now.on) now.on = place(world);
+    if (now.phase === "running" && !now.on) now.on = place(world, undefined, needed(now));
     if (now.phase === "running" && (from === "stopped")) {
       delete now.ended;
       if (!world.logs.has(now.id)) seedLogs(world, now, 0);
@@ -39,7 +47,7 @@ export function settle(world: World, machine: Placed, low = 900, high = 2200): v
 
 export function want(world: World, machine: Placed, to: Phase): Wanted {
   machine.wanted = to;
-  if (to === "running" && !machine.on) machine.on = place(world);
+  if (to === "running" && !machine.on) machine.on = place(world, undefined, needed(machine));
   changed(world, "machine", machine.id);
   settle(world, machine);
   return { machine: machine.id, wanted: to };
