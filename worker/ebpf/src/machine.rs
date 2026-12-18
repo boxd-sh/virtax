@@ -7,6 +7,7 @@ use virtax_network_maps::{
 use crate::answer::{self, NotSent};
 use crate::decision::{Decision, Reason};
 use crate::egress::{self, Leaving};
+use crate::hairpin::{self, Hairpin};
 use crate::nodes::{Claim, Destination};
 use crate::packet::{self, ARP, End, Frame, IPV4, Packet, same};
 use crate::{arp, deliver, dhcp, maps, nodes};
@@ -53,7 +54,18 @@ pub fn at_the_machine(mut ctx: TcContext, config: &Config) -> i32 {
             );
             return action;
         }
-        route(&ctx, frame, &packet, config, tap.address, ethernet.source)
+        let sender_hardware = ethernet.source;
+        let (frame, packet) = match hairpin::answered_to_itself(&ctx, &packet, tap.address) {
+            Hairpin::Untouched => (frame, packet),
+            Hairpin::Readdressed => {
+                match Frame::headers(&ctx).and_then(|frame| Some((frame, frame.ipv4()?))) {
+                    Some(read) => read,
+                    None => return Decision::Drop(Reason::Short).conclude(&ctx, config),
+                }
+            }
+            Hairpin::Spoilt => return Decision::Drop(Reason::Rewriting).conclude(&ctx, config),
+        };
+        route(&ctx, frame, &packet, config, tap.address, sender_hardware)
     } else {
         Decision::Drop(Reason::Short)
     };

@@ -639,6 +639,10 @@ fn carries(names: &Names, what: &str) {
         answers(machine, at(HTTPS), "machine"),
         "{what}: a machine reaches a host through the ingress node on the host's own address"
     );
+    assert!(
+        answers(machine, at(PORT), "machine"),
+        "{what}: a machine reaches its own public port on the host's own address"
+    );
     assert_eq!(
         asked(machine, at(HOSTS_OWN)),
         None,

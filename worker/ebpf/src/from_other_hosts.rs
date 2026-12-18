@@ -7,6 +7,7 @@ use crate::decision::{self, Decision, Reason};
 use crate::egress::{self, Leaving};
 use crate::packet::{self, End, Frame, IPV4, Packet, same};
 use crate::wrap::{self, NO_INGRESS, NO_PUBLIC, Wrapping};
+use crate::hairpin::{self, Hairpin};
 use crate::{connected, deliver, maps, nodes};
 
 /// What this program does with a packet: what any program decides, or send
@@ -133,7 +134,21 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 5]) -> Outcome {
             )
         };
     }
-    match maps::net(packet.ip.source) {
+    let sender = maps::net(packet.ip.source);
+    let frame = match (wrapping.wrapped, through) {
+        (wrapped::PUBLIC, through) if through != NO_INGRESS => {
+            match hairpin::called_by_itself(ctx, &packet) {
+                Hairpin::Untouched => frame,
+                Hairpin::Readdressed => match Frame::headers(ctx) {
+                    Some(frame) => frame,
+                    None => return Decision::Drop(Reason::Short).into(),
+                },
+                Hairpin::Spoilt => return Decision::Drop(Reason::Rewriting).into(),
+            }
+        }
+        _ => frame,
+    };
+    match sender {
         Some(sender) if sender.network != net.network => Decision::Drop(Reason::OtherNetwork),
         _ => deliver::to_net(
             frame,

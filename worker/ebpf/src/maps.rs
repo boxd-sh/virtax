@@ -27,6 +27,13 @@ static SINGLE_NODE_PORTS: HashMap<u32, u8> = HashMap::pinned(most::SINGLE_NODE_P
 /// Where a packet for `address` on `port` of `protocol` goes when a single
 /// node's host hands it across: the host's end of the veth and the ingress
 /// node's hardware address. None anywhere else.
+pub fn single_node_address() -> Option<Address> {
+    SINGLE_NODE_CONFIG
+        .get(0)
+        .filter(|config| config.veth != 0)
+        .map(|config| config.address)
+}
+
 pub fn single_node(address: Address, protocol: u8, port: u16) -> Option<(u32, [u8; 6])> {
     let config = SINGLE_NODE_CONFIG.get(0)?;
     if config.address != address || config.veth == 0 {
