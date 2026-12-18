@@ -234,8 +234,9 @@ outside = "eth0"
 # Local directory on each worker for write-back segment caching before flushing to
 # NVMe-oF. Said once for every worker; a worker's own `local` wins.
 local = "/var/lib/virtax/storage"
-# Optional: seconds to keep flushing unpushed writes to the pool on shutdown (defaults to 100;
-# virtax-storage.service has TimeoutStopSec=120s). Said once for every worker; a worker's own wins.
+# Optional: seconds to keep flushing unpushed writes to the pool on shutdown, from the signal
+# to stop (defaults to 100, at most 100: virtax-storage.service has TimeoutStopSec=120s, and the
+# engine's own stop takes up to 10 more). Said once for every worker; a worker's own wins.
 # push_before_stop = 100
 
 # The shared NVMe-oF TCP target every worker reaches (required for `nguid` pools).

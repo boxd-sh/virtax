@@ -400,6 +400,7 @@ async fn boots_a_machine_and_follows_what_it_does() {
         optional("VIRTAX_TRY_RESTARTS").map_or(1, |restarts| restarts.parse().unwrap());
     for _ in 0..restarts {
         console.type_line("reboot -f").await;
+        assert_eq!(phase(&mut changes).await, machine::Phase::Running);
         let up = console.wait(UP, BOOT).await;
         println!("\nvirtax-try: restarted itself in the same vmm: {up}");
     }

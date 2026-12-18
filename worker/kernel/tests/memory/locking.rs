@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use std::os::fd::AsRawFd;
 
-use virtax_host_module::{Control, Memory, MemoryLayerName, PAGE, Pages, RegionName};
+use virtax_host_module::{Memory, MemoryLayerName, PAGE, Pages, RegionName};
 use virtax_machine::Bytes;
 
 use crate::abi::{self, Plain};
@@ -127,7 +127,7 @@ fn threads_of_this_process(all: bool) -> Vec<String> {
 
 struct Shared {
     stop: AtomicBool,
-    control: Control,
+    control: crate::common::Opened,
     region: RegionName,
     memory: String,
     own: MemoryLayerName,
@@ -346,7 +346,7 @@ fn write_from(shared: &Shared) {
 /// writers queue on the mmap lock; no thread may stop making progress.
 fn beside(asker: Asker, label: &str) {
     let run = std::process::id();
-    let control = Control::open().expect("the host module is loaded");
+    let control = crate::common::open().expect("the host module is loaded");
     let base = Base::imported(&control, &format!("locking-{label}"), REGION);
     let file = File::made(&format!("locking-{label}"), 2 * REGION * PAGE);
     let away = put_away(&control, &file, KEEP);
@@ -358,7 +358,7 @@ fn beside(asker: Asker, label: &str) {
     );
     let shared = Arc::new(Shared {
         stop: AtomicBool::new(false),
-        control: Control::open().expect("the host module is loaded"),
+        control: crate::common::open().expect("the host module is loaded"),
         region: region.name.clone(),
         memory: format!("locking-{label}-{run}"),
         own: region.chain.own.clone(),

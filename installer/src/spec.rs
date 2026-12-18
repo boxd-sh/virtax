@@ -557,6 +557,7 @@ impl ClusterSpec {
         for node in &self.worker {
             check_unique_name(&mut names, &node.name, "worker")?;
             check_non_empty(&node.ssh, "worker.ssh", &node.name)?;
+            check_push_before_stop(&node.name, node.storage.push_before_stop_seconds)?;
             if let Some(outside) = &node.outside {
                 check_non_empty(outside, "worker.outside", &node.name)?;
                 if outside.chars().any(char::is_whitespace) {
@@ -889,6 +890,22 @@ fn check_move_still(still: Option<f64>, at_most: Option<f64>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The most `push_before_stop` a worker's storage server takes: the 120
+/// seconds virtax-storage.service gives it to stop, less its engine's own
+/// stop and its ending. The server itself refuses more when it reads its
+/// configuration, so a file that says more is refused here, before any
+/// change, and not by a worker that does not start again.
+const PUSH_BEFORE_STOP_MOST_SECONDS: u64 = 100;
+
+fn check_push_before_stop(worker: &str, seconds: Option<u64>) -> Result<()> {
+    match seconds {
+        Some(seconds) if seconds > PUSH_BEFORE_STOP_MOST_SECONDS => bail!(
+            "worker '{worker}' says push_before_stop = {seconds}: it is at most {PUSH_BEFORE_STOP_MOST_SECONDS} seconds, since virtax-storage.service gives the storage server 120 seconds to stop and its engine's own stop takes up to 10 more. A release before 0.1.15 took it and cut it short; from 0.1.15 the storage server refuses it and does not start. Set it to {PUSH_BEFORE_STOP_MOST_SECONDS} or less"
+        ),
+        _ => Ok(()),
+    }
 }
 
 fn check_unique_name(names: &mut BTreeSet<String>, name: &str, role: &str) -> Result<()> {

@@ -72,7 +72,7 @@ sudo ip link set $bridge up
 sudo ip tuntap add dev $tap mode tap multi_queue vnet_hdr
 sudo ip link set $tap master $bridge
 sudo ip link set $tap up
-run boot VIRTAX_TRY_RESTARTS=0 VIRTAX_TRY_CPUS=4 VIRTAX_TRY_TAP=$tap VIRTAX_TRY_ADDRESS=$network.2 VIRTAX_TRY_HOST=$network.1
+run boot VIRTAX_TRY_CPUS=4 VIRTAX_TRY_TAP=$tap VIRTAX_TRY_ADDRESS=$network.2 VIRTAX_TRY_HOST=$network.1
 run carry
 run assets VIRTAX_TRY_BUSYBOX="$work/busybox/usr/bin/busybox"
 run resize
