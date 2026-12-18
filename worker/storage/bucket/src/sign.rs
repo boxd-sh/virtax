@@ -46,6 +46,35 @@ pub struct Credentials {
     pub token: Option<Token>,
 }
 
+/// Where the key comes from, asked at each request: the one way a key reaches
+/// the client, so it is held only where the provider keeps it.
+#[derive(Clone)]
+pub struct Provider(std::sync::Arc<dyn Fn() -> Result<Credentials, String> + Send + Sync>);
+
+impl Provider {
+    pub fn new(provide: impl Fn() -> Result<Credentials, String> + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(provide))
+    }
+
+    #[must_use]
+    pub fn fixed(credentials: Credentials) -> Self {
+        Self::new(move || Ok(credentials.clone()))
+    }
+
+    /// # Errors
+    ///
+    /// When the provider has no key to give.
+    pub fn get(&self) -> Result<Credentials, String> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Provider")
+    }
+}
+
 /// The name a request is signed for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Service {

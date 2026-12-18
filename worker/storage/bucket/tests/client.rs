@@ -4,9 +4,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use virtax_bucket::{
     Addressing, Client, Condition, Config, Credentials, Deadlines, Endpoint, Error, Key, Piece,
-    Range, Secret, Service, Wire,
+    Provider, Range, Secret, Service, Wire,
 };
-use virtax_bucket_store::{ACCESS_KEY, BUCKET, SECRET_KEY, Store};
+use virtax_bucket_store::{ACCESS_KEY, BUCKET, SECRET_KEY, Store, Wrong};
 
 async fn client_of(store: &Store, service: Service) -> Client {
     let (at, _task) = store.serve().await.expect("served");
@@ -20,11 +20,11 @@ async fn client_of(store: &Store, service: Service) -> Client {
         region: "us-east-1".to_owned(),
         addressing: Addressing::Path,
         service,
-        credentials: Credentials {
+        credentials: Provider::fixed(Credentials {
             access_key: ACCESS_KEY.to_owned(),
             secret: Secret::new(SECRET_KEY.to_owned()),
             token: None,
-        },
+        }),
         wire: Wire::Plain,
         deadlines: Deadlines {
             connect: Duration::from_secs(2),
@@ -312,7 +312,7 @@ async fn a_store_that_ignores_ranges_is_refused_unless_the_range_is_the_object()
     let store = Store::new();
     let client = client_of(&store, Service::S3).await;
     store.insert("p/a", pattern(4096));
-    store.ignore_ranges(true);
+    store.answer_wrongly(Wrong::Ranges, true);
     let mut into = vec![0; 16];
     let read = client.get(&key("p/a"), range(16, 16), &mut into).await;
     assert!(matches!(read, Err(Error::Unsupported(_))), "{read:?}");

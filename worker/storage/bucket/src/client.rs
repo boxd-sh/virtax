@@ -13,7 +13,7 @@ use jiff::Timestamp;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-use crate::sign::{self, Credentials, Payload, Secret, Service, Signer, Token};
+use crate::sign::{self, Credentials, Payload, Provider, Secret, Service, Signer, Token};
 use crate::transport::{self, Pool, Wire};
 use crate::xml::{self, Code};
 use crate::{Condition, Deadlines, ETag, Error, Head, Key, Listed, Page, Phase, Piece, Range};
@@ -40,7 +40,7 @@ pub struct Config {
     pub addressing: Addressing,
     /// [`Service::S3Express`] asks for sessions (`CreateSession`) and signs with them.
     pub service: Service,
-    pub credentials: Credentials,
+    pub credentials: Provider,
     pub wire: Wire,
     pub deadlines: Deadlines,
 }
@@ -59,7 +59,7 @@ struct Inner {
 }
 
 enum Keys {
-    Fixed(Credentials),
+    Provided(Provider),
     Sessions(watch::Receiver<Credentials>),
 }
 
@@ -97,7 +97,7 @@ impl Client {
             config.wire.clone(),
             config.deadlines,
         );
-        let fixed = Keys::Fixed(config.credentials.clone());
+        let fixed = Keys::Provided(config.credentials.clone());
         let mut inner = Inner {
             config,
             host,
@@ -131,24 +131,32 @@ impl Client {
                 range.length()
             )));
         }
-        self.get_pieces(
-            key,
-            &mut [Piece {
-                at: range.start(),
-                into,
-            }],
-        )
-        .await
+        let end = range.start() + range.length();
+        match self
+            .get_pieces(
+                key,
+                &mut [Piece {
+                    at: range.start(),
+                    into,
+                }],
+            )
+            .await?
+        {
+            reached if reached >= end => Ok(()),
+            size => Err(Error::Beyond { size }),
+        }
     }
 
     /// One ranged read from the first piece's start to the last one's end, each
     /// piece's bytes straight into its buffer and the bytes between them dropped.
+    /// Gives where the object's bytes stop, if before the range's end: the
+    /// pieces past it are left as they were.
     ///
     /// # Errors
     ///
     /// When the pieces are empty, out of order or overlap, when the object is
     /// not there, or not all of the range came.
-    pub async fn get_pieces(&self, key: &Key, pieces: &mut [Piece<'_>]) -> Result<(), Error> {
+    pub async fn get_pieces(&self, key: &Key, pieces: &mut [Piece<'_>]) -> Result<u64, Error> {
         let range = span(pieces)?;
         let mut headers = HeaderMap::new();
         headers.insert(RANGE, header(&range.header())?);
@@ -163,11 +171,43 @@ impl Client {
                 payload: Payload::Empty,
             })
             .await?;
+        let end = range.start() + range.length();
         match (status, range.start()) {
-            (StatusCode::PARTIAL_CONTENT, _) | (StatusCode::OK, 0) => {
-                fill(&mut body, range, pieces, self.inner.config.deadlines.stall).await?;
+            (StatusCode::PARTIAL_CONTENT, _) => {
+                let until = content_range(&answer)?.min(end);
+                fill(
+                    &mut body,
+                    range.start(),
+                    until,
+                    pieces,
+                    self.inner.config.deadlines.stall,
+                )
+                .await?;
                 self.inner.done(body);
-                Ok(())
+                Ok(until)
+            }
+            (StatusCode::OK, 0) => {
+                let until = content_length(&answer).unwrap_or(end);
+                if until > end {
+                    return Err(Error::LongBody {
+                        expected: range.length(),
+                    });
+                }
+                fill(
+                    &mut body,
+                    0,
+                    until,
+                    pieces,
+                    self.inner.config.deadlines.stall,
+                )
+                .await?;
+                self.inner.done(body);
+                Ok(until)
+            }
+            (StatusCode::RANGE_NOT_SATISFIABLE, _) => {
+                let size = content_range(&answer).ok();
+                self.inner.drained(body).await;
+                size.map_or_else(|| Ok(range.start()), Ok)
             }
             (StatusCode::OK, _) => {
                 drop(body);
@@ -472,10 +512,10 @@ impl Client {
 }
 
 impl Inner {
-    fn credentials(&self) -> Credentials {
+    fn credentials(&self) -> Result<Credentials, Error> {
         match &self.keys {
-            Keys::Fixed(credentials) => credentials.clone(),
-            Keys::Sessions(receive) => receive.borrow().clone(),
+            Keys::Provided(provider) => provider.get().map_err(Error::NoKey),
+            Keys::Sessions(receive) => Ok(receive.borrow().clone()),
         }
     }
 
@@ -500,7 +540,7 @@ impl Inner {
     }
 
     async fn send(&self, asked: Asked<'_>) -> Result<(StatusCode, HeaderMap, Returned<'_>), Error> {
-        let credentials = self.credentials();
+        let credentials = self.credentials()?;
         self.signed_send(asked, &credentials).await
     }
 
@@ -595,7 +635,7 @@ impl Inner {
             HeaderName::from_static("x-amz-create-session-mode"),
             HeaderValue::from_static("ReadWrite"),
         );
-        let base = self.config.credentials.clone();
+        let base = self.config.credentials.get().map_err(Error::NoKey)?;
         let (status, answer, body) = self
             .signed_send(
                 Asked {
@@ -675,6 +715,35 @@ impl Returned<'_> {
     }
 }
 
+/// Where an answer's bytes stop: `bytes a-b/size` gives `b + 1`, and
+/// `bytes */size` (a range past the end) gives the size.
+fn content_range(answer: &HeaderMap) -> Result<u64, Error> {
+    let text = answer
+        .get(http::header::CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .ok_or(Error::Unsupported("a ranged answer without Content-Range"))?;
+    let unreadable = || Error::Request(format!("a Content-Range of {text:?}"));
+    let (span, size) = text
+        .strip_prefix("bytes ")
+        .and_then(|rest| rest.split_once('/'))
+        .ok_or_else(unreadable)?;
+    match span {
+        "*" => size.parse().map_err(|_| unreadable()),
+        span => span
+            .split_once('-')
+            .and_then(|(_, last)| last.parse::<u64>().ok())
+            .map(|last| last + 1)
+            .ok_or_else(unreadable),
+    }
+}
+
+fn content_length(answer: &HeaderMap) -> Option<u64> {
+    answer
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+}
+
 fn span(pieces: &[Piece<'_>]) -> Result<Range, Error> {
     let mut end = None::<u64>;
     for piece in pieces {
@@ -697,12 +766,12 @@ fn span(pieces: &[Piece<'_>]) -> Result<Range, Error> {
 
 async fn fill(
     body: &mut Returned<'_>,
-    range: Range,
+    start: u64,
+    end: u64,
     pieces: &mut [Piece<'_>],
     stall: Duration,
 ) -> Result<(), Error> {
-    let mut at = range.start();
-    let end = range.start() + range.length();
+    let mut at = start;
     let mut next = 0;
     loop {
         let frame = timeout(stall, body.body.frame())
@@ -714,7 +783,7 @@ async fn fill(
         };
         if at + u64::try_from(data.len()).unwrap_or(u64::MAX) > end {
             return Err(Error::LongBody {
-                expected: range.length(),
+                expected: end - start,
             });
         }
         while !data.is_empty() {
@@ -742,8 +811,8 @@ async fn fill(
     }
     if at != end {
         return Err(Error::ShortBody {
-            expected: range.length(),
-            got: at - range.start(),
+            expected: end - start,
+            got: at - start,
         });
     }
     body.ended();

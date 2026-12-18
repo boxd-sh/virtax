@@ -136,6 +136,12 @@ struct Read<'a, 'b> {
 }
 
 impl Read<'_, '_> {
+    fn end(&self) -> u64 {
+        self.pieces
+            .last()
+            .map_or(0, |last| last.at + len(last.into))
+    }
+
     fn span(&self) -> u64 {
         match (self.pieces.first(), self.pieces.last()) {
             (Some(first), Some(last)) => last.at + len(last.into) - first.at,
@@ -153,7 +159,11 @@ impl Fetcher {
     pub fn new(client: Client, settings: Settings) -> Self {
         Self {
             inner: Arc::new(Inner {
-                limit: Arc::new(Limit::new(settings.in_flight)),
+                limit: Arc::new(Limit::new(
+                    settings.in_flight,
+                    settings.first_back_off,
+                    settings.most_back_off,
+                )),
                 client,
                 settings,
                 learned: Mutex::new(Learned::default()),
@@ -172,13 +182,42 @@ impl Fetcher {
     /// again cannot change; [`Failed::Deadline`] when `by` comes first.
     pub async fn fetch(&self, wants: &mut [Want<'_>], by: Instant) -> Result<(), Failed> {
         let reads = plan(wants, &self.inner.settings);
-        try_join_all(
-            reads
-                .into_iter()
-                .map(|mut read| async move { self.inner.read(&mut read, by).await }),
-        )
+        try_join_all(reads.into_iter().map(|mut read| async move {
+            let end = read.end();
+            match self.inner.read(&mut read, by).await? {
+                reached if reached >= end => Ok(()),
+                size => Err(Failed::Refused(Error::Beyond { size })),
+            }
+        }))
         .await
         .map(|_| ())
+    }
+
+    /// Bytes `from ..` of `key` into `into` in one GET, so that they are all of
+    /// one writing of the object, never split; how many there were, fewer than
+    /// `into` holds where the object ends first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Fetcher::fetch`]; an absent object is `Refused(Error::NotFound)`.
+    pub async fn fetch_whole(
+        &self,
+        key: &Key,
+        from: u64,
+        into: &mut [u8],
+        by: Instant,
+    ) -> Result<usize, Failed> {
+        if into.is_empty() {
+            return Ok(0);
+        }
+        let mut read = Read {
+            key,
+            pieces: vec![Piece { at: from, into }],
+        };
+        let reached = self.inner.read(&mut read, by).await?;
+        Ok(usize::try_from(reached.saturating_sub(from))
+            .unwrap_or(usize::MAX)
+            .min(read.pieces[0].into.len()))
     }
 
     /// `body` at `key` by `by`.
@@ -228,6 +267,48 @@ impl Fetcher {
                 }
             }
         }
+    }
+
+    /// `key` gone by `by`; an absent key counts as deleted.
+    ///
+    /// # Errors
+    ///
+    /// As [`Fetcher::fetch`].
+    pub async fn delete(&self, key: &Key, by: Instant) -> Result<(), Failed> {
+        let inner = &self.inner;
+        let mut tries = 0;
+        let mut last = None;
+        loop {
+            let attempt = timeout_at(by, async {
+                let _permit = inner.limit.acquire().await;
+                bump(&inner.counts.requests);
+                inner.client.delete(key).await
+            })
+            .await;
+            match attempt {
+                Err(_) => return Err(Failed::Deadline { tries, last }),
+                Ok(Ok(())) => {
+                    inner.limit.answered();
+                    return Ok(());
+                }
+                Ok(Err(error)) if !error.retryable() => return Err(Failed::Refused(error)),
+                Ok(Err(error)) => {
+                    tries += 1;
+                    if let Waited::PastDeadline = inner.wait(&error, tries, by).await {
+                        return Err(Failed::Deadline {
+                            tries,
+                            last: Some(error),
+                        });
+                    }
+                    last = Some(error);
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn client(&self) -> &Client {
+        &self.inner.client
     }
 
     #[must_use]
@@ -282,7 +363,7 @@ fn plan<'a, 'b>(wants: &'b mut [Want<'a>], settings: &Settings) -> Vec<Read<'a, 
 }
 
 impl Inner {
-    async fn read(&self, read: &mut Read<'_, '_>, by: Instant) -> Result<(), Failed> {
+    async fn read(&self, read: &mut Read<'_, '_>, by: Instant) -> Result<u64, Failed> {
         let mut tries = 0;
         let mut last = None;
         loop {
@@ -293,9 +374,9 @@ impl Inner {
             .await;
             match attempt {
                 Err(_) => return Err(Failed::Deadline { tries, last }),
-                Ok(Ok(())) => {
+                Ok(Ok(reached)) => {
                     self.limit.answered();
-                    return Ok(());
+                    return Ok(reached);
                 }
                 Ok(Err(error)) if !error.retryable() => return Err(Failed::Refused(error)),
                 Ok(Err(error)) => {
@@ -366,7 +447,7 @@ impl Inner {
         }
     }
 
-    async fn attempt(&self, read: &mut Read<'_, '_>) -> Result<(), Error> {
+    async fn attempt(&self, read: &mut Read<'_, '_>) -> Result<u64, Error> {
         let span = read.span();
         let started = Instant::now();
         bump(&self.counts.requests);
@@ -396,19 +477,23 @@ impl Inner {
             }
             bump(&self.counts.hedges);
             bump(&self.counts.requests);
-            let second = self.client.get(read.key, range, &mut scratch);
+            let mut hedge = [Piece {
+                at: range.start(),
+                into: &mut scratch,
+            }];
+            let second = self.client.get_pieces(read.key, &mut hedge);
             tokio::pin!(second);
             let mut first_failed = None;
             let mut second_failed = None;
             loop {
                 tokio::select! {
                     done = &mut first, if first_failed.is_none() => match done {
-                        Ok(()) => break Ok(Won::First),
+                        Ok(reached) => break Ok(Won::First(reached)),
                         Err(error) if second_failed.is_some() => break Err(error),
                         Err(error) => first_failed = Some(error),
                     },
                     done = &mut second, if second_failed.is_none() => match done {
-                        Ok(()) => break Ok(Won::Second),
+                        Ok(reached) => break Ok(Won::Second(reached)),
                         Err(error) => match first_failed.take() {
                             Some(first) => break Err(first),
                             None => second_failed = Some(error),
@@ -419,24 +504,29 @@ impl Inner {
         };
         locked(&self.learned).add(span, started.elapsed());
         match won? {
-            Won::First => Ok(()),
-            Won::Second => {
+            Won::First(reached) => Ok(reached),
+            Won::Second(reached) => {
                 bump(&self.counts.hedges_won);
                 let base = range.start();
+                let held = usize::try_from(reached.saturating_sub(base))
+                    .unwrap_or(usize::MAX)
+                    .min(scratch.len());
                 for piece in &mut read.pieces {
-                    let from = usize::try_from(piece.at - base).unwrap_or(0);
-                    let to = from + piece.into.len();
-                    piece.into.copy_from_slice(&scratch[from..to]);
+                    let from = usize::try_from(piece.at - base).unwrap_or(usize::MAX);
+                    let to = (from + piece.into.len()).min(held);
+                    if from < to {
+                        piece.into[..to - from].copy_from_slice(&scratch[from..to]);
+                    }
                 }
-                Ok(())
+                Ok(reached)
             }
         }
     }
 }
 
 enum Won {
-    First,
-    Second,
+    First(u64),
+    Second(u64),
 }
 
 enum Waited {
@@ -489,10 +579,13 @@ impl Learned {
 }
 
 /// A semaphore whose size can shrink: a permit given back while the limit is
-/// over its new size is kept back instead.
+/// over its new size is kept back instead. After a SlowDown no request starts
+/// until a pause has passed, the longer the more SlowDowns come in a row.
 struct Limit {
     semaphore: Arc<Semaphore>,
     mode: InFlight,
+    first_pause: Duration,
+    most_pause: Duration,
     state: Mutex<LimitState>,
 }
 
@@ -501,6 +594,8 @@ struct LimitState {
     owed: usize,
     answered: usize,
     cut: Option<Instant>,
+    pause: Duration,
+    quiet_until: Option<Instant>,
 }
 
 /// After one cut, a burst of SlowDowns from requests already in flight does not
@@ -528,7 +623,7 @@ impl Drop for Permit {
 }
 
 impl Limit {
-    fn new(mode: InFlight) -> Self {
+    fn new(mode: InFlight, first_pause: Duration, most_pause: Duration) -> Self {
         let first = match mode {
             InFlight::Fixed(fixed) => fixed.get(),
             InFlight::Adaptive { first, .. } => first.get(),
@@ -536,11 +631,15 @@ impl Limit {
         Self {
             semaphore: Arc::new(Semaphore::new(first)),
             mode,
+            first_pause,
+            most_pause,
             state: Mutex::new(LimitState {
                 limit: first,
                 owed: 0,
                 answered: 0,
                 cut: None,
+                pause: Duration::ZERO,
+                quiet_until: None,
             }),
         }
     }
@@ -550,18 +649,36 @@ impl Limit {
     }
 
     async fn acquire(self: &Arc<Self>) -> Permit {
-        let permit = Arc::clone(&self.semaphore).acquire_owned().await.ok();
-        Permit {
-            permit,
-            limit: Arc::clone(self),
+        loop {
+            self.quiet().await;
+            let permit = Permit {
+                permit: Arc::clone(&self.semaphore).acquire_owned().await.ok(),
+                limit: Arc::clone(self),
+            };
+            if self.quiet_until().is_none() {
+                return permit;
+            }
+        }
+    }
+
+    fn quiet_until(&self) -> Option<Instant> {
+        locked(&self.state)
+            .quiet_until
+            .filter(|until| *until > Instant::now())
+    }
+
+    async fn quiet(&self) {
+        while let Some(until) = self.quiet_until() {
+            tokio::time::sleep_until(until).await;
         }
     }
 
     fn answered(&self) {
+        let mut state = locked(&self.state);
+        state.pause = Duration::ZERO;
         let InFlight::Adaptive { most, .. } = self.mode else {
             return;
         };
-        let mut state = locked(&self.state);
         state.answered += 1;
         if state.answered >= state.limit && state.limit < most.get() {
             state.answered = 0;
@@ -574,19 +691,26 @@ impl Limit {
     }
 
     fn slowed(&self) {
-        if let InFlight::Fixed(_) = self.mode {
-            return;
-        }
         let now = Instant::now();
         let mut state = locked(&self.state);
+        if state.quiet_until.is_none_or(|until| until <= now) {
+            state.pause = match state.pause.is_zero() {
+                true => self.first_pause,
+                false => state.pause.saturating_mul(2).min(self.most_pause),
+            };
+            state.quiet_until = Some(now + state.pause);
+        }
         if state.cut.is_some_and(|cut| now - cut < CUT_AGAIN) {
+            return;
+        }
+        state.cut = Some(now);
+        if let InFlight::Fixed(_) = self.mode {
             return;
         }
         let kept = (state.limit / 2).max(1);
         state.owed += state.limit - kept;
         state.limit = kept;
         state.answered = 0;
-        state.cut = Some(now);
         while state.owed > 0 {
             let Ok(idle) = self.semaphore.try_acquire() else {
                 break;

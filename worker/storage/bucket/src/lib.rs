@@ -6,6 +6,7 @@
 
 mod client;
 mod fetch;
+mod objects;
 pub mod sign;
 mod transport;
 pub mod xml;
@@ -15,7 +16,10 @@ use std::time::Duration;
 
 pub use client::{Addressing, Client, Config, Endpoint};
 pub use fetch::{Counts, Failed, Fetcher, Hedge, InFlight, Settings, Want};
-pub use sign::{Credentials, Secret, Service, Token};
+pub use objects::{
+    DeleteDone, Failure, Held, Objects, Probed, Read, ReadDone, Remote, WriteDone, probe,
+};
+pub use sign::{Credentials, Provider, Secret, Service, Token};
 pub use transport::Wire;
 
 /// A key of the bucket, at most 1024 bytes and never empty.
@@ -52,7 +56,7 @@ pub struct NotAKey(String);
 
 /// An object's entity tag, quotes and all, as the store gives it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ETag(String);
+pub struct ETag(pub String);
 
 impl ETag {
     #[must_use]
@@ -200,6 +204,10 @@ pub enum Error {
     Sign(#[from] sign::SignError),
     #[error("no session: {0}")]
     NoSession(String),
+    #[error("no key: {0}")]
+    NoKey(String),
+    #[error("the object ends at {size}, before the range does")]
+    Beyond { size: u64 },
 }
 
 impl Error {
@@ -212,12 +220,14 @@ impl Error {
             | Self::Connect(_)
             | Self::Transport(_)
             | Self::ShortBody { .. }
-            | Self::NoSession(_) => true,
+            | Self::Conflict
+            | Self::NoSession(_)
+            | Self::NoKey(_) => true,
             Self::Status { status, .. } => *status >= 500,
             Self::NotFound
             | Self::PreconditionFailed
-            | Self::Conflict
             | Self::WrongOffset
+            | Self::Beyond { .. }
             | Self::Unsupported(_)
             | Self::LongBody { .. }
             | Self::Request(_)

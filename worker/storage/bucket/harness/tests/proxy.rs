@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use virtax_bucket::{
-    Addressing, Client, Condition, Config, Credentials, Deadlines, Endpoint, Error, Key, Range,
-    Secret, Service, Wire,
+    Addressing, Client, Condition, Config, Credentials, Deadlines, Endpoint, Error, Key, Provider,
+    Range, Secret, Service, Wire,
 };
 use virtax_bucket_harness::{Faults, Front, Latency, Proxy, Rate, Share, certified};
 use virtax_bucket_store::{ACCESS_KEY, BUCKET, SECRET_KEY, Store};
@@ -22,11 +22,11 @@ async fn client_at(at: SocketAddr, wire: Wire) -> Client {
         region: "us-east-1".to_owned(),
         addressing: Addressing::Path,
         service: Service::S3,
-        credentials: Credentials {
+        credentials: Provider::fixed(Credentials {
             access_key: ACCESS_KEY.to_owned(),
             secret: Secret::new(SECRET_KEY.to_owned()),
             token: None,
-        },
+        }),
         wire,
         deadlines: Deadlines {
             connect: Duration::from_secs(2),

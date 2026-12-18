@@ -19,7 +19,7 @@ use tokio::process::{Child, Command};
 use tokio::time::Instant;
 use virtax_bucket::{
     Addressing, Client, Condition, Config, Credentials, Deadlines, Endpoint, Failed, Fetcher,
-    Hedge, InFlight, Key, Secret, Service, Settings, Want, Wire,
+    Hedge, InFlight, Key, Provider, Secret, Service, Settings, Want, Wire,
 };
 use virtax_bucket_harness::{Faults, Front, Latency, Proxy, Rate, Share, certified, trusting};
 use virtax_bucket_store::{ACCESS_KEY, BUCKET, SECRET_KEY, Store};
@@ -209,11 +209,11 @@ impl Server {
             region: "us-east-1".to_owned(),
             addressing: Addressing::Path,
             service: Service::S3,
-            credentials: Credentials {
+            credentials: Provider::fixed(Credentials {
                 access_key: ACCESS_KEY.to_owned(),
                 secret: Secret::new(SECRET_KEY.to_owned()),
                 token: None,
-            },
+            }),
             wire: self.wire.clone(),
             deadlines: Deadlines::default(),
         })
@@ -679,7 +679,7 @@ async fn warm(out: &mut String) -> Result<(), Failure> {
     for warmed in [false, true] {
         let server = Server::start(Spec {
             tls: true,
-            ..Spec::object(64).latency(5)
+            ..Spec::object(256).latency(5)
         })
         .await?;
         let client = server.client().await?;
@@ -767,7 +767,9 @@ fn main() -> Result<(), Failure> {
     match args.first().map(String::as_str) {
         Some("serve") => runtime.block_on(serve(Spec::parse(&args[1..])?)),
         _ => {
-            let (path, only) = args.split_first().map_or((None, &[][..]), |(path, only)| (Some(path), only));
+            let (path, only) = args
+                .split_first()
+                .map_or((None, &[][..]), |(path, only)| (Some(path), only));
             let out = runtime.block_on(bench(only))?;
             println!("{out}");
             if let Some(path) = path {

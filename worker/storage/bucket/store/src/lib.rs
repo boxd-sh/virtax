@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
@@ -34,6 +34,32 @@ const MOST_LISTED: usize = 1000;
 struct Kept {
     data: Bytes,
     tag: String,
+    /// What the next read gives in place of `data`, while reads lag writes.
+    stale: Option<Bytes>,
+}
+
+/// One of the probe's questions the store answers wrongly when asked to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wrong {
+    /// A ranged GET is answered with the whole object.
+    Ranges,
+    /// The first read after an overwrite gives the writing before.
+    StaleReads,
+    /// `If-None-Match: *` is not kept: a create over an object succeeds.
+    IfAbsent,
+    /// `If-Match` is not kept: a write over another tag succeeds.
+    IfMatch,
+}
+
+impl Wrong {
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Ranges => 1,
+            Self::StaleReads => 2,
+            Self::IfAbsent => 4,
+            Self::IfMatch => 8,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -43,7 +69,7 @@ struct State {
     versions: AtomicU64,
     refuse_batch: AtomicBool,
     refuse_append: AtomicBool,
-    ignore_ranges: AtomicBool,
+    wrong: AtomicU8,
     requests: AtomicU64,
 }
 
@@ -73,9 +99,17 @@ impl Store {
         self.state.refuse_append.store(refuse, Ordering::Relaxed);
     }
 
-    /// Answers a ranged GET with the whole object, as a store without ranges does.
-    pub fn ignore_ranges(&self, ignore: bool) {
-        self.state.ignore_ranges.store(ignore, Ordering::Relaxed);
+    /// Answers one of the probe's questions wrongly, as some stores do, or
+    /// rightly again.
+    pub fn answer_wrongly(&self, wrong: Wrong, wrongly: bool) {
+        match wrongly {
+            true => self.state.wrong.fetch_or(wrong.bit(), Ordering::Relaxed),
+            false => self.state.wrong.fetch_and(!wrong.bit(), Ordering::Relaxed),
+        };
+    }
+
+    fn wrong(&self, wrong: Wrong) -> bool {
+        self.state.wrong.load(Ordering::Relaxed) & wrong.bit() != 0
     }
 
     #[must_use]
@@ -92,7 +126,14 @@ impl Store {
 
     pub fn insert(&self, key: &str, data: Bytes) {
         let tag = self.tag();
-        locked(&self.state.objects).insert(key.to_owned(), Kept { data, tag });
+        locked(&self.state.objects).insert(
+            key.to_owned(),
+            Kept {
+                data,
+                tag,
+                stale: None,
+            },
+        );
     }
 
     /// How many requests the store has answered.
@@ -196,14 +237,19 @@ impl S3 for Store {
     ) -> S3Result<S3Response<GetObjectOutput>> {
         self.counted();
         let input = req.input;
-        let kept = locked(&self.state.objects)
-            .get(&input.key)
-            .cloned()
-            .ok_or_else(|| s3_error!(NoSuchKey))?;
+        let kept = {
+            let mut objects = locked(&self.state.objects);
+            let kept = objects
+                .get_mut(&input.key)
+                .ok_or_else(|| s3_error!(NoSuchKey))?;
+            let mut read = kept.clone();
+            if let Some(stale) = kept.stale.take() {
+                read.data = stale;
+            }
+            read
+        };
         let len = u64::try_from(kept.data.len()).unwrap_or(u64::MAX);
-        let range = input
-            .range
-            .filter(|_| !self.state.ignore_ranges.load(Ordering::Relaxed));
+        let range = input.range.filter(|_| !self.wrong(Wrong::Ranges));
         let (data, content_range) = match range {
             None => (kept.data.clone(), None),
             Some(range) => {
@@ -264,12 +310,13 @@ impl S3 for Store {
         let mut objects = locked(&self.state.objects);
         let there = objects.get(&key);
         if let Some(condition) = &if_none_match
+            && !self.wrong(Wrong::IfAbsent)
             && there.is_some()
             && matches(condition, there.map_or("", |kept| kept.tag.as_str()))
         {
             return Err(s3_error!(PreconditionFailed, "an object has the key"));
         }
-        if let Some(condition) = &if_match {
+        if let Some(condition) = if_match.as_ref().filter(|_| !self.wrong(Wrong::IfMatch)) {
             match there {
                 Some(kept) if matches(condition, &kept.tag) => {}
                 _ => return Err(s3_error!(PreconditionFailed, "the tag does not match")),
@@ -290,11 +337,15 @@ impl S3 for Store {
                 Bytes::from(joined)
             }
         };
+        let stale = there
+            .filter(|_| self.wrong(Wrong::StaleReads))
+            .map(|kept| kept.data.clone());
         objects.insert(
             key,
             Kept {
                 data,
                 tag: tag.clone(),
+                stale,
             },
         );
         drop(objects);

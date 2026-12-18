@@ -6,7 +6,7 @@ use bytes::Bytes;
 use tokio::time::Instant;
 use virtax_bucket::{
     Addressing, Client, Condition, Config, Credentials, Deadlines, Endpoint, Failed, Fetcher,
-    Hedge, InFlight, Key, Secret, Service, Settings, Want, Wire,
+    Hedge, InFlight, Key, Provider, Secret, Service, Settings, Want, Wire,
 };
 use virtax_bucket_harness::{Faults, Front, Latency, Proxy, Share};
 use virtax_bucket_store::{ACCESS_KEY, BUCKET, SECRET_KEY, Store};
@@ -23,11 +23,11 @@ async fn client_at(at: SocketAddr) -> Client {
         region: "us-east-1".to_owned(),
         addressing: Addressing::Path,
         service: Service::S3,
-        credentials: Credentials {
+        credentials: Provider::fixed(Credentials {
             access_key: ACCESS_KEY.to_owned(),
             secret: Secret::new(SECRET_KEY.to_owned()),
             token: None,
-        },
+        }),
         wire: Wire::Plain,
         deadlines: Deadlines {
             connect: Duration::from_secs(1),

@@ -79,14 +79,22 @@ fn reads_join_near_wants_of_a_key_and_split_long_ones() {
 
 #[test]
 fn the_limit_halves_on_slow_down_once_a_burst_and_grows_back_one_at_a_time() {
-    let limit = Limit::new(InFlight::Adaptive {
-        first: NonZeroUsize::new(16).expect("not 0"),
-        most: NonZeroUsize::new(18).expect("not 0"),
-    });
+    let limit = Limit::new(
+        InFlight::Adaptive {
+            first: NonZeroUsize::new(16).expect("not 0"),
+            most: NonZeroUsize::new(18).expect("not 0"),
+        },
+        Duration::from_millis(20),
+        Duration::from_secs(1),
+    );
     limit.slowed();
     limit.slowed();
     assert_eq!(limit.limit(), 8);
     assert_eq!(limit.semaphore.available_permits(), 8);
+    assert!(
+        locked(&limit.state).quiet_until.is_some(),
+        "a pause after a SlowDown"
+    );
     for _ in 0..8 {
         limit.answered();
     }
