@@ -5,6 +5,7 @@ mod console;
 mod control;
 mod dns;
 mod ending;
+mod gic;
 mod inside;
 mod link;
 #[cfg(test)]
