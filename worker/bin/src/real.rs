@@ -151,6 +151,9 @@ pub struct Real {
     /// For tests: grants wait here before they are proposed.
     #[cfg(test)]
     grants_held: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// What holds this worker up for its interrupt controller, asked of the
+    /// host's KVM once, at start: on arm64 a host without a GICv3 and its ITS.
+    gic_held: Option<String>,
     /// For tests: grants the cluster agreed wait here before they are answered.
     #[cfg(test)]
     answers_held: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -522,6 +525,7 @@ impl Real {
             unknown_once: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             grants_held: Mutex::new(None),
+            gic_held: crate::gic::held(),
             #[cfg(test)]
             answers_held: Mutex::new(None),
             #[cfg(test)]
@@ -2579,12 +2583,17 @@ impl Cluster for Real {
             &self.stretches,
             &sizes,
         );
-        request.held = self.cluster.repository().said_held().or_else(|| {
-            virtax_cluster::held_for_architecture(
-                &self.cluster.repository().agreed().1,
-                virtax_cluster::host_has(),
-            )
-        });
+        request.held = self
+            .cluster
+            .repository()
+            .said_held()
+            .or_else(|| self.gic_held.clone())
+            .or_else(|| {
+                virtax_cluster::held_for_architecture(
+                    &self.cluster.repository().agreed().1,
+                    virtax_cluster::host_has(),
+                )
+            });
         if let (Some((said, configured)), Some(usage)) = (self.speaks.get(), request.usage.as_mut())
         {
             let (endpoint, networks) = crate::speaker::reported(said.borrow().as_ref(), configured);
