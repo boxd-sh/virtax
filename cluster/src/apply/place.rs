@@ -6,6 +6,9 @@ pub struct Need {
     pub cpus: u32,
     pub memory: u64,
     pub reach: Reach,
+    /// From the eighth rules: the architecture the machine needs of its
+    /// worker. None below them, where no worker is told apart by it.
+    pub architecture: Option<i32>,
 }
 
 /// What a machine's nets need of the worker it goes on: nothing, or an
@@ -41,7 +44,18 @@ impl Need {
                     .iter()
                     .filter_map(|device| device.kind.as_ref()),
             ),
+            architecture: None,
         })
+    }
+
+    /// The need of `machine` as the state has it: its shape, and from the
+    /// eighth rules what it needs of a worker.
+    pub fn of_machine(state: &State, machine: &proto::Placed) -> Self {
+        Self {
+            architecture: crate::rules::eighth(state)
+                .then(|| super::architecture::needs_of(machine).architecture),
+            ..Self::of(machine.shape.as_ref())
+        }
     }
 
     fn anywhere(self) -> Self {
@@ -84,6 +98,7 @@ fn fabric_why(state: &State, workers: &[&proto::Member], need: Need, of: Of) -> 
 fn no_session(state: &State, workers: &[&proto::Member], need: Need, of: Of) -> Refusal {
     model::NoRoom {
         why: Some(String::from(fabric_why(state, workers, need, of))),
+        lacks: Vec::new(),
     }
     .into()
 }
@@ -189,6 +204,11 @@ fn room(state: &State, member: &proto::Member, need: Need) -> Option<Room> {
     if need.reach == Reach::Fabric && !super::fabric::carries(state, member) {
         return None;
     }
+    if let Some(architecture) = need.architecture
+        && super::architecture::has_of(member).architecture != architecture
+    {
+        return None;
+    }
     Some(match member.memory_total {
         Some(total) => Room::Given {
             given: given_to(state, name),
@@ -214,8 +234,82 @@ pub fn grows(state: &State, worker: &str, cpus: u32, more: u64) -> Result<(), Re
     let member = worker_at(state, worker)?;
     match takes(state, worker, member, cpus, more) {
         true => Ok(()),
-        false => Err(model::NoRoom { why: None }.into()),
+        false => Err(model::NoRoom {
+            why: None,
+            lacks: Vec::new(),
+        }
+        .into()),
     }
+}
+
+/// Whether the architecture is what keeps a machine of `need` off: some
+/// worker of the cluster is of another architecture than the machine. In a
+/// cluster whose workers are all of the machine's, a refusal says what it
+/// said before the eighth rules.
+fn by_architecture(state: &State, need: Need) -> Option<i32> {
+    let architecture = need.architecture?;
+    state
+        .taken_order::<Members>()
+        .filter(|member| crate::state::is_worker(member))
+        .any(|member| super::architecture::has_of(member).architecture != architecture)
+        .then_some(architecture)
+}
+
+/// Why `member`, of the machine's architecture, cannot take a machine of
+/// `need`, in a word or two.
+fn why_not(state: &State, member: &proto::Member, need: Need) -> &'static str {
+    if member.health() == proto::Health::Dead {
+        return "dead";
+    }
+    if member.held.is_some() {
+        return "held up";
+    }
+    match member.membership() {
+        proto::Membership::Draining => return "draining",
+        proto::Membership::Drained => return "drained",
+        proto::Membership::Serving => {}
+    }
+    if member.placement == Some(proto::Placement::Excluded as i32) {
+        return "excluded";
+    }
+    if room(state, member, need.anywhere()).is_some() {
+        return fabric_why(state, &[member], need, Of::Named);
+    }
+    "full"
+}
+
+/// The answer when no worker of a machine's own architecture can take it,
+/// in a cluster with workers of another: the architecture, and why each of
+/// its workers cannot.
+fn no_worker_of(state: &State, architecture: i32, need: Need, not: Option<&str>) -> Refusal {
+    let word = super::architecture::word(super::architecture::of(architecture));
+    let ours: Vec<String> = state
+        .taken_order::<Members>()
+        .filter(|member| {
+            crate::state::is_worker(member)
+                && super::architecture::has_of(member).architecture == architecture
+        })
+        .filter_map(|member| {
+            let name = member_name(member)?;
+            let why = match not == Some(name) {
+                true => "where the machine is",
+                false => why_not(state, member, need),
+            };
+            Some(format!("{name} is {why}"))
+        })
+        .collect();
+    let why = match ours.is_empty() {
+        true => format!("no worker of {word} is a member"),
+        false => format!(
+            "no worker of {word} can take the machine: {}",
+            ours.join(", ")
+        ),
+    };
+    model::NoRoom {
+        why: Some(why),
+        lacks: Vec::new(),
+    }
+    .into()
 }
 
 pub fn pick(state: &State, need: Need, not: Option<&str>) -> Result<String, Refusal> {
@@ -234,6 +328,9 @@ pub fn pick(state: &State, need: Need, not: Option<&str>) -> Result<String, Refu
         .min_by(|(a, _, one), (b, _, other)| before(*one, *other).then(a.cmp(b)))
         .and_then(|(_, member, _)| member_name(member).map(String::from));
     picked.ok_or_else(|| {
+        if let Some(architecture) = by_architecture(state, need) {
+            return no_worker_of(state, architecture, need, not);
+        }
         let only_the_fabric = need.reach == Reach::Fabric
             && candidates
                 .iter()
@@ -244,7 +341,11 @@ pub fn pick(state: &State, need: Need, not: Option<&str>) -> Result<String, Refu
                     candidates.iter().map(|(_, member)| *member).collect();
                 no_session(state, &workers, need, Of::Any)
             }
-            false => model::NoRoom { why: None }.into(),
+            false => model::NoRoom {
+                why: None,
+                lacks: Vec::new(),
+            }
+            .into(),
         }
     })
 }
@@ -260,13 +361,33 @@ fn only_the_fabric(state: &State, worker: &str, need: Need) -> bool {
 
 pub fn check(state: &State, worker: &str, need: Need) -> Result<(), Refusal> {
     let member = worker_at(state, worker)?;
+    if let Some(architecture) = need.architecture {
+        let has = super::architecture::has_of(member);
+        let lacks = super::architecture::covers(has, model::Needs { architecture });
+        if !lacks.is_empty() {
+            let word = |number: i32| super::architecture::word(super::architecture::of(number));
+            return Err(model::NoRoom {
+                why: Some(format!(
+                    "{worker} is {} and the machine is {}",
+                    word(has.architecture),
+                    word(architecture)
+                )),
+                lacks,
+            }
+            .into());
+        }
+    }
     match (
         room(state, member, need),
         room(state, member, need.anywhere()),
     ) {
         (Some(_), _) => Ok(()),
         (None, Some(_)) => Err(no_session(state, &[member], need, Of::Named)),
-        (None, None) => Err(model::NoRoom { why: None }.into()),
+        (None, None) => Err(model::NoRoom {
+            why: None,
+            lacks: Vec::new(),
+        }
+        .into()),
     }
 }
 

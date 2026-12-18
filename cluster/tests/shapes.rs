@@ -58,6 +58,7 @@ pub fn machine(n: usize) -> Vec<Change> {
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
                     disk: disk.clone(),
                     size: Some(model::Size {
                         cpus: 2,

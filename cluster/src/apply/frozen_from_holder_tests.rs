@@ -87,6 +87,7 @@ fn cluster() -> State {
             id: String::from("m1"),
             start: Some(model::Start {
                 from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
                     disk: String::from("d1"),
                     size: Some(model::Size {
                         cpus: 1,

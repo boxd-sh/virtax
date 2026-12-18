@@ -4,7 +4,8 @@
 # guest module). It builds the vmm and the tests natively, and keeps what it makes under the work directory.
 #   worker/vmm/try/on-arm64 IMAGE [KERNEL-TREE]
 # IMAGE is an arm64 kernel Image with virtio, pmem, DAX and EROFS built in (guest/linux/build's); KERNEL-TREE is
-# the tree it was built in, to build the guest module against. Needs sudo, /dev/kvm, mkfs.ext4 and
+# the tree it was built in, to build the guest module against. With VIRTAX_TRY_INIT_ASSETS naming an arm64 build of
+# init's assets (guest/init/try/assets's), inside runs too: a machine started by virtax's init, reached over vsock. Needs sudo, /dev/kvm, mkfs.ext4 and
 # qemu-storage-daemon (qemu-utils).
 set -euo pipefail
 export PATH="$PATH:/usr/sbin:/sbin"
@@ -71,10 +72,34 @@ sudo ip link set $bridge up
 sudo ip tuntap add dev $tap mode tap multi_queue vnet_hdr
 sudo ip link set $tap master $bridge
 sudo ip link set $tap up
-run boot VIRTAX_TRY_RESTARTS=0 VIRTAX_TRY_CPUS=4 VIRTAX_TRY_TAP=$tap VIRTAX_TRY_ADDRESS=$network.2 VIRTAX_TRY_HOST=$network.1
+run boot VIRTAX_TRY_CPUS=4 VIRTAX_TRY_TAP=$tap VIRTAX_TRY_ADDRESS=$network.2 VIRTAX_TRY_HOST=$network.1
 run carry
 run assets VIRTAX_TRY_BUSYBOX="$work/busybox/usr/bin/busybox"
 run resize
+
+if [ -n "${VIRTAX_TRY_INIT_ASSETS:-}" ]; then
+    inside=$work/inside
+    rm -rf "$inside" && mkdir -p "$inside"
+    rm -rf "$made/root" && mkdir "$made/root" && tar -xzf "$work/alpine.tar.gz" -C "$made/root"
+    mkfs.ext4 -q -F -L virtax-boot -d "$made/root" "$inside/boot.ext4" 512M
+    mkfs.ext4 -q -F -L virtax-data "$inside/data.ext4" 64M
+    cp -a "$VIRTAX_TRY_INIT_ASSETS" "$inside/assets"
+    library=$(find "$inside/assets/init" -maxdepth 1 -type f -regextype posix-extended -regex '.*/[0-9a-f]{64}' -printf '%f\n' | head -1)
+    test -n "$library" || { say "no library of init in $VIRTAX_TRY_INIT_ASSETS/init" >&2; exit 1; }
+    mkdir -p "$inside/assets/services/mute"
+    echo '{"command":["/bin/missing"]}' >"$inside/assets/services/mute.json"
+    echo "a second build of init's library" >"$made/stamp"
+    objcopy --add-section .virtax.build="$made/stamp" "$inside/assets/init/$library" "$made/second.so"
+    next=$(sha256sum "$made/second.so" | cut -d' ' -f1)
+    cp "$made/second.so" "$inside/assets/init/$next"
+    echo "a third build of init's library, gained" >"$made/stamp"
+    objcopy --add-section .virtax.build="$made/stamp" "$inside/assets/init/$library" "$inside/gained.so"
+    gained=$(sha256sum "$inside/gained.so" | cut -d' ' -f1)
+    run inside VIRTAX_TRY_BOOT="$inside/boot.ext4" VIRTAX_TRY_DATA="$inside/data.ext4" \
+        VIRTAX_TRY_ASSETS="$inside/assets" VIRTAX_TRY_ASSETS_CACHE="$inside/assets-cache" \
+        VIRTAX_TRY_LIBRARY="$library" VIRTAX_TRY_NEXT_LIBRARY="$next" VIRTAX_TRY_GAINED="$inside/gained.so" \
+        VIRTAX_TRY_GAINED_LIBRARY="$gained" VIRTAX_TRY_WORK="$inside"
+fi
 
 if [ -n "$tree" ]; then
     VIRTAX_KERNEL_HEADERS=$tree cargo build --package virtax-guest-module

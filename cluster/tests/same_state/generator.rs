@@ -329,6 +329,7 @@ impl Log {
         });
         let from = match self.dice.chance() {
             true => model::start::From::Efi(model::FromEfi {
+                architecture: None,
                 disk: disk.clone(),
                 size,
             }),
@@ -888,6 +889,20 @@ pub fn generated_raising(seed: u64, steps: usize) -> (Vec<Change>, usize) {
 /// first saying its build applies them, and going on with the fabric's
 /// steps: the raise in the middle of a log. Also where the change at the
 /// raise is.
+/// The log of `seed` at the seventh rules raised to the eighth by its middle
+/// step, with what a build of the eighth may put in it before they are
+/// agreed and the steps of the eighth after: what an x86-64 build and an
+/// arm64 build must apply to the same state. Also where the change at the
+/// raise is.
+#[allow(dead_code, reason = "only the replay of two architectures uses it")]
+pub fn generated_raising_to_eighth(seed: u64, steps: usize) -> (Vec<Change>, usize) {
+    let (changes, _, raised) = logged(seed, steps, 7, false, 1, Some(steps / 2));
+    (
+        changes,
+        raised.expect("the log raises the rules to the eighth"),
+    )
+}
+
 #[allow(
     dead_code,
     reason = "only the tests of the raise to the seventh use it"
@@ -2059,6 +2074,7 @@ impl Log {
                 made: self.time(),
                 start: Some(model::Start {
                     from: Some(model::start::From::Efi(model::FromEfi {
+                        architecture: None,
                         disk: format!("d{i}"),
                         size: Some(model::Size {
                             cpus: 1,
@@ -2213,6 +2229,7 @@ impl Log {
                 made: self.time(),
                 start: Some(model::Start {
                     from: Some(model::start::From::Efi(model::FromEfi {
+                        architecture: None,
                         disk: format!("d{i}"),
                         size: Some(model::Size {
                             cpus: 1,
@@ -2350,6 +2367,7 @@ impl Log {
                 let described = self.described();
                 self.from_image.push((format!("d{i}"), image));
                 self.push(C::DiskFromImage(proto::DiskFromImage {
+                    architecture: None,
                     id: format!("d{i}"),
                     made: self.time(),
                     image: format!("registry.example/image{image}:1"),
@@ -2394,8 +2412,138 @@ impl Log {
     fn raised(&mut self) {
         match self.rules {
             6 => self.raised_to_seventh(),
+            7 => self.raised_to_eighth(),
             _ => self.raised_to_fifth(),
         }
+    }
+
+    /// What a build of the eighth rules may put in a log before they are
+    /// agreed, every node then saying its build applies them, the raise, and
+    /// the steps of the eighth rules: workers of two architectures, a disk
+    /// of arm64 made from an image, a machine of it placed, and the
+    /// refusals a machine of another architecture meets. Rolls no dice.
+    fn raised_to_eighth(&mut self) {
+        let arm = model::Architecture::Arm64 as i32;
+        let x86 = model::Architecture::X8664 as i32;
+        self.push(C::HasSaid(proto::HasSaid {
+            node: String::from(WORKERS[0]),
+            has: Some(model::Has { architecture: arm }),
+        }));
+        self.arm64_disk("d-arm-early");
+        let mut named: Vec<String> = Vec::new();
+        for change in &self.changes {
+            let node = match &change.change {
+                Some(C::Join(join)) => &join.name,
+                Some(C::Built(built)) => &built.node,
+                _ => continue,
+            };
+            if !named.contains(node) {
+                named.push(node.clone());
+            }
+        }
+        for node in named {
+            self.push(C::Health(proto::FoundHealth {
+                node: node.clone(),
+                found: proto::Found::Alive as i32,
+            }));
+            self.push(C::Built(proto::Built {
+                node,
+                build: String::from("build8"),
+                applies: Some(proto::Applies { from: 5, to: 8 }),
+                size: None,
+            }));
+        }
+        self.raised = Some(self.changes.len());
+        self.push(C::RaiseRules(proto::RaiseRules { to: 8 }));
+        self.rules = 8;
+        self.push(C::HasSaid(proto::HasSaid {
+            node: String::from(WORKERS[0]),
+            has: Some(model::Has { architecture: arm }),
+        }));
+        for worker in &WORKERS[1..] {
+            self.push(C::HasSaid(proto::HasSaid {
+                node: String::from(*worker),
+                has: Some(model::Has { architecture: x86 }),
+            }));
+        }
+        for disk in ["d-arm", "d-arm-named", "d-arm-efi"] {
+            self.arm64_disk(disk);
+        }
+        let oci = |disk: &str| {
+            model::start::From::Oci(Box::new(model::FromOci {
+                disk: String::from(disk),
+                size: Some(model::Size {
+                    cpus: 1,
+                    memory: 1 << 28,
+                    most: None,
+                }),
+                inside: None,
+            }))
+        };
+        for (id, disk, on) in [
+            ("m-arm", "d-arm", ""),
+            ("m-arm-named", "d-arm-named", WORKERS[1]),
+            ("m-arm-early", "d-arm-early", ""),
+        ] {
+            self.push(C::CreateMachine(proto::CreateMachine {
+                id: String::from(id),
+                made: None,
+                start: Some(model::Start {
+                    from: Some(oci(disk)),
+                }),
+                described: None,
+                devices: Vec::new(),
+                on: String::from(on),
+            }));
+        }
+        self.push(C::CreateMachine(proto::CreateMachine {
+            id: String::from("m-efi-arm"),
+            made: None,
+            start: Some(model::Start {
+                from: Some(model::start::From::Efi(model::FromEfi {
+                    disk: String::from("d-arm-efi"),
+                    size: Some(model::Size {
+                        cpus: 1,
+                        memory: 1 << 28,
+                        most: None,
+                    }),
+                    architecture: Some(arm),
+                })),
+            }),
+            described: None,
+            devices: Vec::new(),
+            on: String::new(),
+        }));
+        self.transition("m-arm", model::Phase::Running, WORKERS[0]);
+        self.push(C::MoveMachine(proto::MoveMachine {
+            machine: String::from("m-arm"),
+            to: String::from(WORKERS[1]),
+            ..Default::default()
+        }));
+    }
+
+    /// A disk of arm64 made from an image, and told ready with what the
+    /// image says to run.
+    fn arm64_disk(&mut self, id: &str) {
+        self.push(C::DiskFromImage(proto::DiskFromImage {
+            id: String::from(id),
+            made: None,
+            image: String::from("registry.example/arm64:1"),
+            credentials: None,
+            described: None,
+            live: format!("{id}-live"),
+            credential: String::new(),
+            architecture: Some(model::Architecture::Arm64 as i32),
+        }));
+        self.report(Reported::Ready(proto::ReadyDisk {
+            disk: String::from(id),
+            size: 1 << 30,
+            says: Some(model::ImageSays {
+                image: String::from("registry.example/arm64:1"),
+                command: vec![String::from("/bin/sh")],
+                ..Default::default()
+            }),
+        }));
     }
 
     /// At the seventh rules: one address held by a net of a network of the
@@ -2707,6 +2855,7 @@ fn stuck_images(beside: &mut Beside, names: &[&str]) {
             ..Default::default()
         });
         beside.making.push(proto::Making {
+            architecture: None,
             disk,
             from: Some(proto::making::From::Image(format!(
                 "registry.example/image{name}:1"
@@ -2801,6 +2950,10 @@ fn seeded_beside(state: &mut proto::State) -> Beside {
     reason = "read by same_state alone of the generator's users"
 )]
 pub const NOT_MADE: &[(&str, &str)] = &[
+    (
+        "HasSaid",
+        "of the eighth rules, and the fixtures are logs at rules 5: below them it is refused as an empty change, as by every build before; eighth_rules.rs and apply's architecture tests apply it at 8",
+    ),
     (
         "EndpointSaid",
         "of the seventh rules, and the fixtures are logs at rules 5: below them it is refused as an empty change; seventh_rules.rs mixes it into logs at 6 and apply's fabric_tests apply it at 7",
@@ -3492,6 +3645,7 @@ impl Log {
         self.disks += 1;
         let disk = format!("d{from_image}");
         self.push(C::DiskFromImage(proto::DiskFromImage {
+            architecture: None,
             id: disk.clone(),
             made: self.time(),
             image: format!("registry.example/covered{round}:1"),
@@ -3562,6 +3716,7 @@ impl Log {
             base: format!("{disk}-base{round}"),
         }));
         self.push(C::DiskFromImage(proto::DiskFromImage {
+            architecture: None,
             id: disk.clone(),
             made: self.time(),
             image: String::from("registry.example/image0:1"),
@@ -4251,6 +4406,7 @@ impl Log {
             let at = self.disks;
             self.disks += 1;
             self.push(C::DiskFromImage(proto::DiskFromImage {
+                architecture: None,
                 id: format!("d{at}"),
                 made: self.time(),
                 image: format!("registry0.example/private{round}:1"),
@@ -4266,6 +4422,7 @@ impl Log {
         let at = self.disks;
         self.disks += 1;
         self.push(C::DiskFromImage(proto::DiskFromImage {
+            architecture: None,
             id: format!("d{at}"),
             made: self.time(),
             image: format!("registry0.example/private{round}:1"),
@@ -4469,6 +4626,7 @@ impl Log {
     fn covered_images(&mut self, round: u64) {
         let made_from = |log: &mut Log, disk: &str, image: &str| {
             log.push(C::DiskFromImage(proto::DiskFromImage {
+                architecture: None,
                 id: String::from(disk),
                 made: log.time(),
                 image: String::from(image),

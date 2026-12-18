@@ -143,6 +143,7 @@ fn machine(state: &mut State, id: &str, network: &str) {
                 id: String::from(id),
                 start: Some(model::Start {
                     from: Some(model::start::From::Efi(model::FromEfi {
+                        architecture: None,
                         disk,
                         size: Some(model::Size {
                             cpus: 1,

@@ -920,20 +920,22 @@ impl Built {
             .legacy
             .as_ref()
             .context("the state has no legacy devices")?;
+        let chips = state
+            .chips
+            .as_ref()
+            .context("the state has no interrupt controllers")?;
+        if arch::CHIPS_BEFORE_DEVICES {
+            arch::restore_chips(&self.vm, &self.irqchip, chips)?;
+        }
         {
             let mut root = lock(&self.root);
             root.restore_owing(&state.devices, &state.owed)?;
             root.set_address(legacy.pci_address);
         }
         lock(&self.clock).set_index(u8::try_from(legacy.clock_index)?);
-        arch::restore_chips(
-            &self.vm,
-            &self.irqchip,
-            state
-                .chips
-                .as_ref()
-                .context("the state has no interrupt controllers")?,
-        )?;
+        if !arch::CHIPS_BEFORE_DEVICES {
+            arch::restore_chips(&self.vm, &self.irqchip, chips)?;
+        }
         let port = serial::Port::restore(
             legacy
                 .serial

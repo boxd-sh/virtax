@@ -259,6 +259,7 @@ impl Story {
                         start: Some(virtax_machine::proto::Start {
                             from: Some(virtax_machine::proto::start::From::Efi(
                                 virtax_machine::proto::FromEfi {
+                                    architecture: None,
                                     disk: disk.clone(),
                                     size: Some(virtax_machine::proto::Size {
                                         cpus: 1,
@@ -904,6 +905,7 @@ fn machine_with_a_sealed_region() -> Vec<Kind> {
             start: Some(virtax_machine::proto::Start {
                 from: Some(virtax_machine::proto::start::From::Efi(
                     virtax_machine::proto::FromEfi {
+                        architecture: None,
                         disk: String::from("d1"),
                         size: Some(virtax_machine::proto::Size {
                             cpus: 1,

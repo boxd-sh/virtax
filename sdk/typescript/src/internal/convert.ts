@@ -1,4 +1,5 @@
 import type { Described, Matching } from "../common.js";
+import type { Architecture, Needs } from "../machine.js";
 
 type Wire = Record<string, any>;
 
@@ -50,6 +51,17 @@ export function word(value: unknown, prefix: string): string {
   const upper = prefix.toUpperCase() + "_";
   const bare = value.startsWith(upper) ? value.slice(upper.length) : value;
   return bare.toLowerCase().replaceAll("_", "-");
+}
+
+/** An architecture as the wire carries it, in the spec's words; none for one this SDK does not know. */
+export function architectureOut(value: unknown): Architecture | undefined {
+  const said = word(value, "architecture");
+  return said === "x86-64" || said === "arm64" ? said : undefined;
+}
+
+/** What a machine or a point needs, as the wire carries it: x86-64 when it says nothing, as of everything made before the cluster knew architectures. */
+export function needsOut(wire: Wire | null | undefined): Needs {
+  return { architecture: (wire ? architectureOut(wire["architecture"]) : undefined) ?? "x86-64" };
 }
 
 export function enumValue(value: string, prefix: string): string {

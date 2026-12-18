@@ -306,6 +306,7 @@ fn made(n: u64) -> [Change; 4] {
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
                     disk,
                     size: Some(model::Size {
                         cpus: 1,
