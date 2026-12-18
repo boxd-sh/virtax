@@ -319,7 +319,7 @@ pub async fn run(
     if dry_run {
         print_dry_run(&spec, &state, &rendered);
         println!(
-            "virtax-install: a dry run reaches no host: the hosts were not looked at, and the cluster's rules were not asked, so whether the release can follow them is not known"
+            "virtax-install: a dry run reaches no host: the hosts were not looked at, nor whether each service runs its file's program, and the cluster's rules were not asked, so whether the release can follow them is not known"
         );
         return Ok(());
     }
@@ -1794,7 +1794,7 @@ check_service() {
     if ! systemctl is-active --quiet "$unit" 2>/dev/null; then
         echo "start:$unit inactive"
     elif [ -n "$program" ] && runs_another "$unit" "$program"; then
-        echo "drain:$unit runs another program than the release's $program"
+        echo "drain:$unit runs another program than its file in place, $program"
     fi
 }
 "#;

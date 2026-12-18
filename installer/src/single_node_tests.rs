@@ -249,16 +249,27 @@ fn the_network_made_by_another_program_is_made_again_in_place_by_the_release_s()
     );
 }
 
-/// A host where virtax-ingress.service's main process runs a copy of this machine's program `ran`, and the release's
-/// file is a copy of `release`: what the run and the probe say of it. The copies are made by `cp`, so that this
-/// process never holds a program open for writing (see [`executable`]).
-fn judged(ran: &str, release: &str) -> (String, String) {
+/// How virtax-ingress.service stands on a host, as far as its program goes.
+enum Stands {
+    /// Its main process runs a copy of this machine's program `ran`; the file in place is a copy of `file`.
+    Runs {
+        ran: &'static str,
+        file: &'static str,
+    },
+    /// Its main process runs the file in place, which was then replaced, as a run replaces it, by the same bytes.
+    Replaced,
+    /// It is stopped: no main process, and the file in place is another program.
+    Stopped,
+}
+
+/// What the run and the probe say of virtax-ingress.service standing so. Programs are copied by `cp`, so that this
+/// process never holds one open for writing (see [`executable`]).
+fn judged(stands: Stands) -> (String, String) {
     let dir = TempDir::new().expect("a directory");
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).expect("bin");
-    let running = dir.path().join("running");
     let file = dir.path().join("virtax-ingress");
-    for (from, to) in [(ran, &running), (release, &file)] {
+    let copy = |from: &Path, to: &Path| {
         assert!(
             Command::new("cp")
                 .arg(from)
@@ -267,17 +278,40 @@ fn judged(ran: &str, release: &str) -> (String, String) {
                 .expect("cp runs")
                 .success()
         );
-    }
-    let mut child = Command::new(&running)
-        .arg("30")
-        .spawn()
-        .expect("the program runs");
+    };
+    let start = |program: &Path| {
+        Command::new(program)
+            .arg("30")
+            .spawn()
+            .expect("the program runs")
+    };
+    let child = match stands {
+        Stands::Runs { ran, file: wanted } => {
+            let running = dir.path().join("running");
+            copy(Path::new(ran), &running);
+            copy(Path::new(wanted), &file);
+            Some(start(&running))
+        }
+        Stands::Replaced => {
+            copy(Path::new("/bin/sleep"), &file);
+            let child = start(&file);
+            let next = dir.path().join("virtax-ingress.new");
+            copy(Path::new("/bin/sleep"), &next);
+            std::fs::rename(&next, &file).expect("the file is replaced");
+            Some(child)
+        }
+        Stands::Stopped => {
+            copy(Path::new("/bin/true"), &file);
+            None
+        }
+    };
+    let (pid, active) = match &child {
+        Some(child) => (child.id(), "exit 0"),
+        None => (0, "exit 3"),
+    };
     executable(
         &bin.join("systemctl"),
-        &format!(
-            "#!/bin/sh\ncase \"$1\" in show) echo {} ;; is-active) exit 0 ;; esac\n",
-            child.id()
-        ),
+        &format!("#!/bin/sh\ncase \"$1\" in show) echo {pid} ;; is-active) {active} ;; esac\n"),
     );
     let run = |script: String| {
         sh(&format!(
@@ -296,26 +330,86 @@ fn judged(ran: &str, release: &str) -> (String, String) {
         crate::up::probe_helpers(),
         file.display()
     ));
-    drop(child.kill());
-    drop(child.wait());
+    if let Some(mut child) = child {
+        drop(child.kill());
+        drop(child.wait());
+    }
     (said, probed)
 }
 
 #[test]
 fn a_service_is_started_again_by_what_it_runs_not_by_whether_its_run_changed_the_file() {
     assert_eq!(
-        judged("/bin/sleep", "/bin/sleep"),
+        judged(Stands::Runs {
+            ran: "/bin/sleep",
+            file: "/bin/sleep"
+        }),
         (String::new(), String::new()),
-        "it runs the release's program"
+        "it runs its file's program"
     );
-    let (said, probed) = judged("/bin/sleep", "/bin/true");
+    let (said, probed) = judged(Stands::Runs {
+        ran: "/bin/sleep",
+        file: "/bin/true",
+    });
     assert!(
         said.starts_with("virtax-ingress.service runs another program than the release's "),
         "{said}"
     );
     assert!(
-        probed.starts_with("drain:virtax-ingress.service runs another program than the release's "),
+        probed.starts_with(
+            "drain:virtax-ingress.service runs another program than its file in place, "
+        ),
         "{probed}"
+    );
+}
+
+#[test]
+fn a_service_whose_file_was_replaced_by_the_same_bytes_or_that_is_stopped_is_left_alone() {
+    assert_eq!(
+        judged(Stands::Replaced),
+        (String::new(), String::new()),
+        "the same bytes under another file: it runs its file's program"
+    );
+    assert_eq!(
+        judged(Stands::Stopped),
+        (
+            String::new(),
+            "start:virtax-ingress.service inactive\n".to_owned()
+        ),
+        "a stopped unit runs nothing: it is started, not judged by its program"
+    );
+}
+
+/// The run's part of install-node.sh that judges each service by its program, with each judgement said, for ROLE.
+fn judged_by_role(role: &str) -> String {
+    let start = INSTALL_NODE
+        .find("# A service is started again by what it runs")
+        .expect("install-node.sh judges services by what they run");
+    let end = start
+        + INSTALL_NODE[start..]
+            .find("\nesac\n")
+            .expect("the judgement ends")
+        + 6;
+    sh(&format!(
+        "role={role}\nrestarts_for_its_program() {{ echo \"$1 $2\"; return 1; }}\n{}",
+        &INSTALL_NODE[start..end]
+    ))
+}
+
+#[test]
+fn each_role_judges_its_own_services_by_the_program_each_runs() {
+    assert_eq!(
+        judged_by_role("control"),
+        "virtax-control.service /usr/local/bin/virtax-control\nvirtax-console.service /usr/local/bin/virtax-console\n"
+    );
+    assert_eq!(
+        judged_by_role("worker"),
+        "virtax-storage.service /usr/local/bin/virtax-worker\nvirtax-worker.service /usr/local/bin/virtax-worker\nvirtax-speaker.service /usr/local/bin/virtax-worker\n",
+        "the storage server and the speaker are the worker's program"
+    );
+    assert_eq!(
+        judged_by_role("ingress"),
+        "virtax-ingress.service /usr/local/bin/virtax-ingress\n"
     );
 }
 
