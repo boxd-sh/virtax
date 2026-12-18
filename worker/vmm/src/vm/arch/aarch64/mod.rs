@@ -52,6 +52,18 @@ mod machine {
         crate::proto::saved::Architecture::Arm64;
 
     pub const PINS: u32 = gic::LINES;
+
+    /// A machine with nothing but its interrupt controller and one
+    /// processor (KVM takes no irqfd before its GIC is set up), for tests
+    /// that make devices against KVM.
+    #[cfg(test)]
+    pub fn machine_for_tests() -> VmFd {
+        let vm = Kvm::new().expect("KVM").create_vm().expect("a VM");
+        let irqchip = create(&vm).expect("a GICv3");
+        let vcpu = vm.create_vcpu(0).expect("a processor");
+        ready(&vm, &irqchip, &[vcpu]).expect("the GICv3 set up");
+        vm
+    }
     pub const PROCESSORS_FIRST: bool = true;
     pub const SERIAL_INTERRUPT: u32 = layout::SERIAL_SPI;
     pub const EVENT_INTERRUPT: u32 = line(layout::EVENT_SPI);

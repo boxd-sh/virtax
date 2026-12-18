@@ -136,7 +136,8 @@ mod tests {
     use super::*;
 
     fn memory() -> GuestMemoryMmap {
-        GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap()
+        GuestMemoryMmap::from_ranges(&[(GuestAddress(arch::COMEBACK & !0xf_ffff), 1 << 20)])
+            .unwrap()
     }
 
     fn generation(memory: &GuestMemoryMmap) -> [u8; GENERATION] {
