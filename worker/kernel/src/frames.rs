@@ -793,8 +793,14 @@ mod tests {
 
     #[test]
     fn an_arm64_move_by_a_register_cannot_be_read() {
-        for unknown in ["sub\tsp, sp, x1", "mov\tsp, x0", "and\tsp, x9, #0xfffffffffffffff0"] {
-            let text = format!("0000000000000000 <virtax_f>:\n   0:\tstp\tx29, x30, [sp, #-16]!\n   4:\t{unknown}\n");
+        for unknown in [
+            "sub\tsp, sp, x1",
+            "mov\tsp, x0",
+            "and\tsp, x9, #0xfffffffffffffff0",
+        ] {
+            let text = format!(
+                "0000000000000000 <virtax_f>:\n   0:\tstp\tx29, x30, [sp, #-16]!\n   4:\t{unknown}\n"
+            );
             assert!(read_arm64(&text).is_err(), "{unknown}");
         }
     }

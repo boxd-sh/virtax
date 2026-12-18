@@ -39,8 +39,8 @@ fn zig_as_c(arch: Arch) -> impl Iterator<Item = &'static str> {
         Arch::Arm64 => ZIG_AS_C_ARM64,
     }
     .lines()
-        .filter(|line| !line.starts_with('#'))
-        .flat_map(str::split_whitespace)
+    .filter(|line| !line.starts_with('#'))
+    .flat_map(str::split_whitespace)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -150,7 +150,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arch::X86_64 => frames::read(&disassembly),
         Arch::Arm64 => frames::read_arm64(&disassembly),
     }
-        .map_err(|unreadable| format!("{}: {unreadable}", module.display()))?;
+    .map_err(|unreadable| format!("{}: {unreadable}", module.display()))?;
     let said = format!(
         "{MODULE}.ko: {} functions read, {} with a frame, {} of them moving the stack pointer, largest {}\n",
         read.functions,
@@ -252,8 +252,13 @@ fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
 /// The processor the kernel at `headers` is built for: x86-64 or arm64, and
 /// no other.
 fn arch(headers: &Path) -> Result<Arch, Box<dyn std::error::Error>> {
-    let config = std::fs::read_to_string(headers.join("include/config/auto.conf"))
-        .map_err(|error| format!("{} has no include/config/auto.conf: {error}", headers.display()))?;
+    let config =
+        std::fs::read_to_string(headers.join("include/config/auto.conf")).map_err(|error| {
+            format!(
+                "{} has no include/config/auto.conf: {error}",
+                headers.display()
+            )
+        })?;
     let set = |key: &str| config.lines().any(|line| line == format!("{key}=y"));
     if set("CONFIG_X86_64") {
         Ok(Arch::X86_64)
