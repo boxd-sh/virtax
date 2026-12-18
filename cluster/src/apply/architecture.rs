@@ -17,9 +17,19 @@ pub fn not_said() -> Architecture {
 /// What `placed` needs of a worker: x86-64 for a machine made before the
 /// eighth rules, which says none.
 pub fn needs_of(placed: &proto::Placed) -> Needs {
-    placed.needs.unwrap_or(Needs {
-        architecture: Architecture::X8664 as i32,
-    })
+    placed.needs.unwrap_or(said_none())
+}
+
+/// What a machine made from `point` needs of a worker: x86-64 for a point
+/// captured before the eighth rules, which says none.
+pub fn point_needs_of(point: &model::Point) -> Needs {
+    point.needs.unwrap_or(said_none())
+}
+
+fn said_none() -> Needs {
+    Needs {
+        architecture: not_said() as i32,
+    }
 }
 
 /// What `member` has: x86-64 for a node that has not said.
