@@ -43,6 +43,7 @@ struct State {
     versions: AtomicU64,
     refuse_batch: AtomicBool,
     refuse_append: AtomicBool,
+    ignore_ranges: AtomicBool,
     requests: AtomicU64,
 }
 
@@ -70,6 +71,11 @@ impl Store {
     /// A write offset answered 501, as a store that does not append.
     pub fn refuse_appends(&self, refuse: bool) {
         self.state.refuse_append.store(refuse, Ordering::Relaxed);
+    }
+
+    /// Answers a ranged GET with the whole object, as a store without ranges does.
+    pub fn ignore_ranges(&self, ignore: bool) {
+        self.state.ignore_ranges.store(ignore, Ordering::Relaxed);
     }
 
     #[must_use]
@@ -195,7 +201,10 @@ impl S3 for Store {
             .cloned()
             .ok_or_else(|| s3_error!(NoSuchKey))?;
         let len = u64::try_from(kept.data.len()).unwrap_or(u64::MAX);
-        let (data, content_range) = match input.range {
+        let range = input
+            .range
+            .filter(|_| !self.state.ignore_ranges.load(Ordering::Relaxed));
+        let (data, content_range) = match range {
             None => (kept.data.clone(), None),
             Some(range) => {
                 let span = range.check(len)?;

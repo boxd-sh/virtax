@@ -1,9 +1,10 @@
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
-use bytes::Bytes;
+use bytes::{Buf as _, Bytes};
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG, HOST, HeaderName, HeaderValue, RANGE};
 use http::{HeaderMap, Method, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -15,7 +16,7 @@ use tokio::time::timeout;
 use crate::sign::{self, Credentials, Payload, Secret, Service, Signer, Token};
 use crate::transport::{self, Pool, Wire};
 use crate::xml::{self, Code};
-use crate::{Condition, Deadlines, ETag, Error, Head, Key, Listed, Page, Phase, Range};
+use crate::{Condition, Deadlines, ETag, Error, Head, Key, Listed, Page, Phase, Piece, Range};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Endpoint {
@@ -130,6 +131,25 @@ impl Client {
                 range.length()
             )));
         }
+        self.get_pieces(
+            key,
+            &mut [Piece {
+                at: range.start(),
+                into,
+            }],
+        )
+        .await
+    }
+
+    /// One ranged read from the first piece's start to the last one's end, each
+    /// piece's bytes straight into its buffer and the bytes between them dropped.
+    ///
+    /// # Errors
+    ///
+    /// When the pieces are empty, out of order or overlap, when the object is
+    /// not there, or not all of the range came.
+    pub async fn get_pieces(&self, key: &Key, pieces: &mut [Piece<'_>]) -> Result<(), Error> {
+        let range = span(pieces)?;
         let mut headers = HeaderMap::new();
         headers.insert(RANGE, header(&range.header())?);
         let (status, answer, mut body) = self
@@ -143,13 +163,17 @@ impl Client {
                 payload: Payload::Empty,
             })
             .await?;
-        match status {
-            StatusCode::PARTIAL_CONTENT | StatusCode::OK => {
-                fill(&mut body, into, self.inner.config.deadlines.stall).await?;
+        match (status, range.start()) {
+            (StatusCode::PARTIAL_CONTENT, _) | (StatusCode::OK, 0) => {
+                fill(&mut body, range, pieces, self.inner.config.deadlines.stall).await?;
                 self.inner.done(body);
                 Ok(())
             }
-            other => Err(self.inner.failed(other, &answer, body).await),
+            (StatusCode::OK, _) => {
+                drop(body);
+                Err(Error::Unsupported("ranged reads"))
+            }
+            (other, _) => Err(self.inner.failed(other, &answer, body).await),
         }
     }
 
@@ -435,6 +459,13 @@ impl Client {
 
     /// How many connections wait idle, warm.
     #[must_use]
+    /// Opens `count` connections ahead of need, spread over every address the
+    /// endpoint's name gives; how many opened.
+    pub async fn warm(&self, count: usize) -> usize {
+        self.inner.pool.warm(&self.inner.host, count).await
+    }
+
+    #[must_use]
     pub fn idle(&self) -> usize {
         self.inner.pool.idle_count()
     }
@@ -644,34 +675,75 @@ impl Returned<'_> {
     }
 }
 
-async fn fill(body: &mut Returned<'_>, into: &mut [u8], stall: Duration) -> Result<(), Error> {
-    let expected = into.len();
-    let mut at = 0;
+fn span(pieces: &[Piece<'_>]) -> Result<Range, Error> {
+    let mut end = None::<u64>;
+    for piece in pieces {
+        let len = u64::try_from(piece.into.len()).unwrap_or(u64::MAX);
+        if len == 0 || end.is_some_and(|end| piece.at < end) {
+            return Err(Error::Request(
+                "pieces are not empty, in order and apart".to_owned(),
+            ));
+        }
+        end = Some(piece.at.saturating_add(len));
+    }
+    match (pieces.first(), end) {
+        (Some(first), Some(end)) => Ok(Range::new(
+            first.at,
+            NonZeroU64::new(end - first.at).unwrap_or(NonZeroU64::MIN),
+        )),
+        _ => Err(Error::Request("no pieces".to_owned())),
+    }
+}
+
+async fn fill(
+    body: &mut Returned<'_>,
+    range: Range,
+    pieces: &mut [Piece<'_>],
+    stall: Duration,
+) -> Result<(), Error> {
+    let mut at = range.start();
+    let end = range.start() + range.length();
+    let mut next = 0;
     loop {
         let frame = timeout(stall, body.body.frame())
             .await
             .map_err(|_| Error::Timeout(Phase::Stall))?;
-        match frame {
-            None => break,
-            Some(frame) => {
-                let frame = frame.map_err(Error::Transport)?;
-                if let Ok(data) = frame.into_data() {
-                    let end = at + data.len();
-                    if end > expected {
-                        return Err(Error::LongBody {
-                            expected: u64::try_from(expected).unwrap_or(u64::MAX),
-                        });
-                    }
-                    into[at..end].copy_from_slice(&data);
-                    at = end;
+        let Some(frame) = frame else { break };
+        let Ok(mut data) = frame.map_err(Error::Transport)?.into_data() else {
+            continue;
+        };
+        if at + u64::try_from(data.len()).unwrap_or(u64::MAX) > end {
+            return Err(Error::LongBody {
+                expected: range.length(),
+            });
+        }
+        while !data.is_empty() {
+            let Some(piece) = pieces.get_mut(next) else {
+                break;
+            };
+            let within = usize::try_from(at.saturating_sub(piece.at)).unwrap_or(usize::MAX);
+            let step = match at < piece.at {
+                true => {
+                    usize::try_from(piece.at - at).map_or(data.len(), |gap| gap.min(data.len()))
                 }
-            }
+                false => {
+                    let room = &mut piece.into[within..];
+                    let step = room.len().min(data.len());
+                    room[..step].copy_from_slice(&data[..step]);
+                    if step == room.len() {
+                        next += 1;
+                    }
+                    step
+                }
+            };
+            data.advance(step);
+            at += u64::try_from(step).unwrap_or(u64::MAX);
         }
     }
-    if at != expected {
+    if at != end {
         return Err(Error::ShortBody {
-            expected: u64::try_from(expected).unwrap_or(u64::MAX),
-            got: u64::try_from(at).unwrap_or(u64::MAX),
+            expected: range.length(),
+            got: at - range.start(),
         });
     }
     body.ended();

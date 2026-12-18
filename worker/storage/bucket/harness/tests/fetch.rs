@@ -1,0 +1,285 @@
+use std::net::SocketAddr;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::time::Duration;
+
+use bytes::Bytes;
+use tokio::time::Instant;
+use virtax_bucket::{
+    Addressing, Client, Condition, Config, Credentials, Deadlines, Endpoint, Failed, Fetcher,
+    Hedge, InFlight, Key, Secret, Service, Settings, Want, Wire,
+};
+use virtax_bucket_harness::{Faults, Front, Latency, Proxy, Share};
+use virtax_bucket_store::{ACCESS_KEY, BUCKET, SECRET_KEY, Store};
+
+const MIB: usize = 1 << 20;
+
+async fn client_at(at: SocketAddr) -> Client {
+    Client::connect(Config {
+        endpoint: Endpoint {
+            host: at.ip().to_string(),
+            port: at.port(),
+        },
+        bucket: BUCKET.to_owned(),
+        region: "us-east-1".to_owned(),
+        addressing: Addressing::Path,
+        service: Service::S3,
+        credentials: Credentials {
+            access_key: ACCESS_KEY.to_owned(),
+            secret: Secret::new(SECRET_KEY.to_owned()),
+            token: None,
+        },
+        wire: Wire::Plain,
+        deadlines: Deadlines {
+            connect: Duration::from_secs(1),
+            first_byte: Duration::from_secs(1),
+            stall: Duration::from_secs(1),
+        },
+    })
+    .await
+    .expect("connected")
+}
+
+struct Rig {
+    store: Store,
+    proxy: Proxy,
+    fetcher: Fetcher,
+}
+
+async fn rig(faults: Faults, settings: Settings) -> Rig {
+    let store = Store::new();
+    let (upstream, task) = store.serve().await.expect("served");
+    std::mem::forget(task);
+    let proxy = Proxy::start(upstream, Front::Plain, faults, 3)
+        .await
+        .expect("proxied");
+    let fetcher = Fetcher::new(client_at(proxy.at()).await, settings);
+    Rig {
+        store,
+        proxy,
+        fetcher,
+    }
+}
+
+fn key(text: &str) -> Key {
+    Key::new(text).expect("a key")
+}
+
+fn pattern(len: usize) -> Bytes {
+    Bytes::from(
+        (0..len)
+            .map(|n| u8::try_from(n % 251).unwrap_or(0))
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn soon(seconds: u64) -> Instant {
+    Instant::now() + Duration::from_secs(seconds)
+}
+
+#[tokio::test]
+async fn a_long_want_is_read_in_parts_and_near_small_ones_together() {
+    let rig = rig(
+        Faults::default(),
+        Settings {
+            part: NonZeroU64::new(4 << 20).expect("not 0"),
+            ..Settings::default()
+        },
+    )
+    .await;
+    let object = pattern(64 * MIB);
+    rig.store.insert("p/segment", object.clone());
+    let segment = key("p/segment");
+    let mut whole = vec![0; 32 * MIB];
+    let (mut a, mut b, mut c) = (vec![0; 4096], vec![0; 4096], vec![0; 4096]);
+    let mut wants = [
+        Want {
+            key: &segment,
+            at: 16 << 20,
+            into: &mut whole,
+        },
+        Want {
+            key: &segment,
+            at: 60 << 20,
+            into: &mut a,
+        },
+        Want {
+            key: &segment,
+            at: (60 << 20) + 8192,
+            into: &mut b,
+        },
+        Want {
+            key: &segment,
+            at: 1 << 20,
+            into: &mut c,
+        },
+    ];
+    rig.fetcher.fetch(&mut wants, soon(10)).await.expect("read");
+    assert_eq!(whole, object[16 * MIB..48 * MIB]);
+    assert_eq!(a, object[60 * MIB..60 * MIB + 4096]);
+    assert_eq!(b, object[60 * MIB + 8192..60 * MIB + 12_288]);
+    assert_eq!(c, object[MIB..MIB + 4096]);
+    assert_eq!(rig.proxy.counts().requests, 8 + 1 + 1);
+}
+
+#[tokio::test]
+async fn slow_downs_and_resets_are_ridden_out_before_the_deadline() {
+    let rig = rig(
+        Faults {
+            slow_down: Share::per_mille(300).expect("a share"),
+            reset: Share::per_mille(100).expect("a share"),
+            ..Faults::default()
+        },
+        Settings {
+            part: NonZeroU64::new(1 << 20).expect("not 0"),
+            ..Settings::default()
+        },
+    )
+    .await;
+    let object = pattern(32 * MIB);
+    rig.store.insert("p/a", object.clone());
+    let a = key("p/a");
+    let mut into = vec![0; 32 * MIB];
+    rig.fetcher
+        .fetch(
+            &mut [Want {
+                key: &a,
+                at: 0,
+                into: &mut into,
+            }],
+            soon(20),
+        )
+        .await
+        .expect("read");
+    assert_eq!(into, object);
+    let counts = rig.fetcher.counts();
+    assert!(counts.retries > 0 && counts.slowed > 0, "{counts:?}");
+    assert!(
+        rig.proxy.counts().requests < 32 * 4,
+        "{:?}",
+        rig.proxy.counts()
+    );
+}
+
+#[tokio::test]
+async fn a_store_that_only_slows_down_gets_the_deadline_and_no_storm() {
+    let rig = rig(
+        Faults {
+            slow_down: Share::ALL,
+            ..Faults::default()
+        },
+        Settings {
+            part: NonZeroU64::new(1 << 20).expect("not 0"),
+            ..Settings::default()
+        },
+    )
+    .await;
+    let a = key("p/a");
+    let mut into = vec![0; 16 * MIB];
+    let started = Instant::now();
+    let read = rig
+        .fetcher
+        .fetch(
+            &mut [Want {
+                key: &a,
+                at: 0,
+                into: &mut into,
+            }],
+            started + Duration::from_millis(800),
+        )
+        .await;
+    assert!(
+        matches!(read, Err(Failed::Deadline { tries, .. }) if tries > 1),
+        "{read:?}"
+    );
+    assert!(started.elapsed() >= Duration::from_millis(790));
+    let counts = rig.fetcher.counts();
+    assert_eq!(counts.in_flight_limit, 1, "{counts:?}");
+    assert!(
+        rig.proxy.counts().requests < 16 * 8,
+        "{:?}",
+        rig.proxy.counts()
+    );
+}
+
+#[tokio::test]
+async fn a_slow_read_is_hedged_after_the_learned_delay() {
+    let rig = rig(
+        Faults {
+            first_byte: Latency::Tailed {
+                median: Duration::from_millis(2),
+                p99: Duration::from_millis(60),
+            },
+            ..Faults::default()
+        },
+        Settings {
+            in_flight: InFlight::Fixed(NonZeroUsize::new(4).expect("not 0")),
+            hedge: Hedge::After {
+                quantile: 0.9,
+                least: Duration::from_millis(1),
+                most_size: 1 << 20,
+            },
+            ..Settings::default()
+        },
+    )
+    .await;
+    let object = pattern(MIB);
+    rig.store.insert("p/a", object.clone());
+    let a = key("p/a");
+    for n in 0..200_usize {
+        let at = n * 4096;
+        let mut into = vec![0; 4096];
+        rig.fetcher
+            .fetch(
+                &mut [Want {
+                    key: &a,
+                    at: u64::try_from(at).expect("fits"),
+                    into: &mut into,
+                }],
+                soon(5),
+            )
+            .await
+            .expect("read");
+        assert_eq!(into, object[at..at + 4096]);
+    }
+    let counts = rig.fetcher.counts();
+    assert!(
+        (1..60).contains(&counts.hedges) && counts.hedges_won > 0,
+        "{counts:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_conditional_write_retried_after_a_reset_is_unsure() {
+    let rig = rig(
+        Faults {
+            reset: Share::ALL,
+            ..Faults::default()
+        },
+        Settings::default(),
+    )
+    .await;
+    let written = {
+        let fetcher = rig.fetcher.clone();
+        tokio::spawn(async move {
+            fetcher
+                .store(&key("p/a"), pattern(4096), &Condition::IfAbsent, soon(10))
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    rig.proxy.set(Faults::default());
+    let written = written.await.expect("joined");
+    assert!(matches!(written, Err(Failed::Unsure)), "{written:?}");
+    assert_eq!(rig.store.object("p/a"), Some(pattern(4096)));
+    let again = rig
+        .fetcher
+        .store(&key("p/a"), pattern(4096), &Condition::IfAbsent, soon(5))
+        .await;
+    assert!(
+        matches!(
+            again,
+            Err(Failed::Refused(virtax_bucket::Error::PreconditionFailed))
+        ),
+        "{again:?}"
+    );
+}

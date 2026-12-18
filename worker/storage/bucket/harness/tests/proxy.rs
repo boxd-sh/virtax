@@ -210,3 +210,22 @@ async fn the_client_reaches_the_store_over_tls() {
     assert_eq!(into, pattern(MIB));
     assert!(proxy.counts().sent > 1 << 20);
 }
+
+#[tokio::test]
+async fn warm_connections_serve_the_first_reads_without_opening_more() {
+    let rig = rig(Faults::default()).await;
+    rig.store.insert("p/a", pattern(4096));
+    assert_eq!(rig.client.warm(8).await, 8);
+    assert_eq!(rig.client.idle(), 8);
+    let reads = (0..8).map(|_| {
+        let client = rig.client.clone();
+        tokio::spawn(async move {
+            let mut into = vec![0; 4096];
+            client.get(&key("p/a"), whole(4096), &mut into).await
+        })
+    });
+    for read in reads.collect::<Vec<_>>() {
+        read.await.expect("joined").expect("read");
+    }
+    assert_eq!(rig.proxy.counts().connections, 8);
+}

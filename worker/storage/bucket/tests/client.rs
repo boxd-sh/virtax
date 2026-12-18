@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use virtax_bucket::{
-    Addressing, Client, Condition, Config, Credentials, Deadlines, Endpoint, Error, Key, Range,
-    Secret, Service, Wire,
+    Addressing, Client, Condition, Config, Credentials, Deadlines, Endpoint, Error, Key, Piece,
+    Range, Secret, Service, Wire,
 };
 use virtax_bucket_store::{ACCESS_KEY, BUCKET, SECRET_KEY, Store};
 
@@ -252,4 +252,76 @@ async fn an_express_client_signs_with_a_session_it_asked_for() {
         .await
         .expect("read");
     assert_eq!(&into, b"in a session");
+}
+
+#[tokio::test]
+async fn pieces_of_one_read_take_their_bytes_and_the_gaps_are_dropped() {
+    let store = Store::new();
+    let client = client_of(&store, Service::S3).await;
+    let object = pattern(1 << 20);
+    store.insert("p/a", object.clone());
+    let (mut first, mut second, mut third) = (vec![0; 100], vec![0; 70_000], vec![0; 1]);
+    client
+        .get_pieces(
+            &key("p/a"),
+            &mut [
+                Piece {
+                    at: 5,
+                    into: &mut first,
+                },
+                Piece {
+                    at: 105,
+                    into: &mut second,
+                },
+                Piece {
+                    at: 300_000,
+                    into: &mut third,
+                },
+            ],
+        )
+        .await
+        .expect("read");
+    assert_eq!(first, object[5..105]);
+    assert_eq!(second, object[105..70_105]);
+    assert_eq!(third, object[300_000..300_001]);
+    assert_eq!(store.requests(), 1);
+    let (mut one, mut two) = (vec![0; 10], vec![0; 10]);
+    let overlapping = client
+        .get_pieces(
+            &key("p/a"),
+            &mut [
+                Piece {
+                    at: 0,
+                    into: &mut one,
+                },
+                Piece {
+                    at: 5,
+                    into: &mut two,
+                },
+            ],
+        )
+        .await;
+    assert!(
+        matches!(overlapping, Err(Error::Request(_))),
+        "{overlapping:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_store_that_ignores_ranges_is_refused_unless_the_range_is_the_object() {
+    let store = Store::new();
+    let client = client_of(&store, Service::S3).await;
+    store.insert("p/a", pattern(4096));
+    store.ignore_ranges(true);
+    let mut into = vec![0; 16];
+    let read = client.get(&key("p/a"), range(16, 16), &mut into).await;
+    assert!(matches!(read, Err(Error::Unsupported(_))), "{read:?}");
+    let read = client.get(&key("p/a"), range(0, 16), &mut into).await;
+    assert!(matches!(read, Err(Error::LongBody { .. })), "{read:?}");
+    let mut whole = vec![0; 4096];
+    client
+        .get(&key("p/a"), range(0, 4096), &mut whole)
+        .await
+        .expect("read");
+    assert_eq!(whole, pattern(4096));
 }

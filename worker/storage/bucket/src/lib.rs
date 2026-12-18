@@ -5,6 +5,7 @@
 //! waits.
 
 mod client;
+mod fetch;
 pub mod sign;
 mod transport;
 pub mod xml;
@@ -13,6 +14,7 @@ use std::fmt;
 use std::time::Duration;
 
 pub use client::{Addressing, Client, Config, Endpoint};
+pub use fetch::{Counts, Failed, Fetcher, Hedge, InFlight, Settings, Want};
 pub use sign::{Credentials, Secret, Service, Token};
 pub use transport::Wire;
 
@@ -93,6 +95,14 @@ impl Range {
     fn header(self) -> String {
         format!("bytes={}-{}", self.start, self.start + self.len - 1)
     }
+}
+
+/// Where one part of a ranged read goes: `into` takes the object's bytes from
+/// `at` on.
+#[derive(Debug)]
+pub struct Piece<'a> {
+    pub at: u64,
+    pub into: &'a mut [u8],
 }
 
 /// When a PUT may replace what is there.

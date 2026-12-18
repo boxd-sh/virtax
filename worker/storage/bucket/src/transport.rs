@@ -1,7 +1,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::Full;
@@ -57,9 +57,12 @@ pub(crate) struct Pool {
 struct Addresses {
     known: Vec<SocketAddr>,
     next: usize,
+    resolved: Option<Instant>,
 }
 
 const MOST_IDLE: usize = 1024;
+/// A store's name may give other addresses as it grows; new connections follow.
+const RESOLVE_AGAIN: Duration = Duration::from_secs(60);
 
 impl Pool {
     pub(crate) fn new(host: String, port: u16, wire: Wire, deadlines: Deadlines) -> Self {
@@ -100,6 +103,18 @@ impl Pool {
         }
     }
 
+    /// `count` new connections opened at once, over every address in turn,
+    /// kept idle; how many opened.
+    pub(crate) async fn warm(&self, tls_name: &str, count: usize) -> usize {
+        let opened = futures_util::future::join_all((0..count).map(|_| self.open(tls_name))).await;
+        let mut kept = 0;
+        for connection in opened.into_iter().flatten() {
+            self.give(connection);
+            kept += 1;
+        }
+        kept
+    }
+
     pub(crate) fn idle_count(&self) -> usize {
         self.idle().len()
     }
@@ -110,7 +125,10 @@ impl Pool {
                 .addresses
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (!addresses.known.is_empty()).then(|| {
+            let fresh = addresses
+                .resolved
+                .is_some_and(|at| at.elapsed() < RESOLVE_AGAIN);
+            (fresh && !addresses.known.is_empty()).then(|| {
                 let at = addresses.known[addresses.next % addresses.known.len()];
                 addresses.next = addresses.next.wrapping_add(1);
                 at
@@ -136,6 +154,7 @@ impl Pool {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         addresses.known = found;
         addresses.next = 1;
+        addresses.resolved = Some(Instant::now());
         Ok(first)
     }
 
