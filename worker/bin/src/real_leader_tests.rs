@@ -812,6 +812,7 @@ async fn a_public_port_of_the_state_held_gives_the_worker_its_reply_route() {
             start: Some(virtax_machine::proto::Start {
                 from: Some(virtax_machine::proto::start::From::Efi(
                     virtax_machine::proto::FromEfi {
+                        architecture: None,
                         disk: "d1".to_owned(),
                         size: Some(virtax_machine::proto::Size {
                             cpus: 1,
@@ -926,6 +927,7 @@ async fn the_worker_reads_its_machines_through_its_calls_in_the_order_they_were_
                 id: id.to_owned(),
                 start: Some(model::Start {
                     from: Some(model::start::From::Efi(model::FromEfi {
+                        architecture: None,
                         disk,
                         size: Some(model::Size {
                             cpus: 1,

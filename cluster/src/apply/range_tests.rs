@@ -60,6 +60,7 @@ fn machine(state: &mut State, id: &str, network: &str, address: &str) -> Outcome
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Efi(model::FromEfi {
+                    architecture: None,
                     disk,
                     size: Some(model::Size {
                         cpus: 1,

@@ -337,6 +337,7 @@ impl Cluster for Answers {
 
 pub fn disk(id: &str) -> model::Disk {
     model::Disk {
+        architecture: None,
         id: id.to_owned(),
         size: 20 << 30,
         ready: true,

@@ -81,6 +81,7 @@ fn create(id: &str, disk: &str, network: &str) -> proto::Change {
         made: None,
         start: Some(model::Start {
             from: Some(model::start::From::Efi(model::FromEfi {
+                architecture: None,
                 disk: String::from(disk),
                 size: Some(model::Size {
                     cpus: 1,

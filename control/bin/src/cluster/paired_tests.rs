@@ -984,6 +984,7 @@ fn a_run_of_applied_changes_gives_the_events_it_gave_before() {
                         start: Some(virtax_machine::proto::Start {
                             from: Some(virtax_machine::proto::start::From::Efi(
                                 virtax_machine::proto::FromEfi {
+                                    architecture: None,
                                     disk,
                                     size: Some(virtax_machine::proto::Size {
                                         cpus: 1,
