@@ -138,3 +138,65 @@ async fn what_the_cluster_shows_already_is_not_reported_again_when_it_is_told_ag
         "though this worker hears every point kept"
     );
 }
+
+fn sizes(fresh: bool) -> wire::talk_answer::Said {
+    told(wire::told::Told::Sizes(wire::TellSizes {
+        pools: Vec::new(),
+        keeps_logs: true,
+        store: "store-new".into(),
+        fresh,
+        answers_known_store: true,
+    }))
+}
+
+/// A KnownStore the storage server fails (its identity not written, a pool
+/// read that failed) is ordered again at the next look: warms wait while it
+/// is not answered, and open once the store is told known.
+#[tokio::test]
+async fn a_known_store_that_fails_is_ordered_again_and_warms_open_after_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let heard = Arc::new(Hearing::default());
+    let cluster = Local::open(
+        "worker-0".into(),
+        directory.path().join("record.json"),
+        || State::new(64 << 20, Vec::new()),
+    )
+    .unwrap();
+    hear(&cluster, &heard, sizes(true)).await;
+    assert!(heard.read(Heard::warms_wait), "a new store not known yet");
+    let store = heard.take_fresh_store().expect("ordered once");
+    let order = Order::KnownStore {
+        store: store.clone(),
+        volumes: Vec::new(),
+    };
+    assert_eq!(heard.take_fresh_store(), None, "once a link");
+
+    hear(
+        &cluster,
+        &heard,
+        told(wire::told::Told::Failed(wire::TellFailed {
+            order: Some(wire::Ordered {
+                order: Some(ordered_wire(order, None).order.expect("an order")),
+                trace: None,
+            }),
+            why: "the store's identity was not written".into(),
+            ..Default::default()
+        })),
+    )
+    .await;
+    assert!(
+        heard.read(Heard::warms_wait),
+        "still waits: the store is not known"
+    );
+    assert_eq!(
+        heard.take_fresh_store(),
+        Some(store),
+        "the failed KnownStore is ordered again"
+    );
+
+    hear(&cluster, &heard, sizes(false)).await;
+    assert!(
+        !heard.read(Heard::warms_wait),
+        "warms open once the store is known"
+    );
+}

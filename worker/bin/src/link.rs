@@ -386,6 +386,9 @@ pub struct Heard {
     pub behind: BTreeMap<VolumeName, LayerName>,
     /// The storage server's store as it said on this link.
     pub store: Option<Store>,
+    /// Whether the storage server has told its Sizes on this conversation:
+    /// until it has, what it says of its store is not known.
+    pub sized: bool,
 }
 
 /// A storage server's local store, by its identity, and whether it is new to
@@ -394,6 +397,9 @@ pub struct Heard {
 pub struct Store {
     pub id: String,
     pub fresh: bool,
+    /// The server tells its Sizes again once a KnownStore makes its store
+    /// known, and has not said its store is known on this conversation yet.
+    pub unknown: bool,
 }
 
 impl Heard {
@@ -414,7 +420,17 @@ impl Heard {
     /// Forgets what the storage server said on the link before: a new
     /// conversation may be with a server of another build, which says again
     /// what it holds and whether it keeps logs, Sizes last of all.
+    /// Whether a warm waits: the storage server has not told its Sizes on
+    /// this conversation, or its store is new and the KnownStore that makes
+    /// it known is not answered yet. A first open on a new store is refused,
+    /// so a disk plugged or made while the worker's KnownStore is on its way
+    /// would be refused for good.
+    pub fn warms_wait(&self) -> bool {
+        !self.sized || self.store.as_ref().is_some_and(|store| store.unknown)
+    }
+
     fn forget_what_the_link_said(&mut self) {
+        self.sized = false;
         self.held.clear();
         self.behind.clear();
         self.store = None;
@@ -984,6 +1000,9 @@ async fn talk<C: Cluster>(
                 }
             }
         }
+        // A warm ordered while no conversation holds would go first on the
+        // next, before its storage server says what its store is.
+        heard.change(|heard| heard.sized = false);
         tokio::time::sleep(AGAIN).await;
     }
 }
@@ -1111,6 +1130,14 @@ async fn hear<C: Cluster>(
                     );
                     let answered = order.clone();
                     heard.change(|heard| {
+                        // A KnownStore that failed is ordered again at the
+                        // next look: until it is answered, warms wait.
+                        if let Order::KnownStore { store, .. } = &order
+                            && let Some(kept) =
+                                heard.store.as_mut().filter(|kept| kept.id == *store)
+                        {
+                            kept.fresh = true;
+                        }
                         if let Order::GiveUp(volume) = &order {
                             heard.giving_up.remove(volume);
                             if failed.takes_writes {
@@ -1285,10 +1312,16 @@ async fn hear<C: Cluster>(
                     tracing::info!(?sizes, "told the pool volumes' sizes");
                     heard.change(|heard| {
                         heard.keeps_logs = sizes.keeps_logs;
+                        let ordered = heard
+                            .store
+                            .as_ref()
+                            .is_some_and(|store| store.id == sizes.store && !store.fresh);
                         heard.store = (!sizes.store.is_empty()).then(|| Store {
                             id: sizes.store.clone(),
-                            fresh: sizes.fresh,
+                            fresh: sizes.fresh && !ordered,
+                            unknown: sizes.fresh && sizes.answers_known_store,
                         });
+                        heard.sized = true;
                     });
                     cluster.sizes(
                         sizes

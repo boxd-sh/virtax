@@ -345,7 +345,7 @@ pub async fn run(
             .unwrap_or("no package: this installer refuses its workers")
     );
 
-    let (changes_a_running_cluster, hosts) = preflight(&spec, &manifest, &state).await?;
+    let (changes_a_running_cluster, hosts, ours) = preflight(&spec, &manifest, &state).await?;
     if let Some(one) = crate::one_host::look(&spec, &hosts).await? {
         crate::one_host::place(&mut spec, one)?;
         spec.validate()?;
@@ -363,6 +363,8 @@ pub async fn run(
                 .unwrap_or_default()
         );
     }
+    let changes_a_running_cluster =
+        first_run_or_lost_key(&spec, &mut state, changes_a_running_cluster, &ours).await?;
     rules_followed(&spec, &manifest, &state, changes_a_running_cluster).await?;
     somewhere_to_move(&spec, &rendered, &manifest.version, &state).await?;
 
@@ -526,7 +528,7 @@ async fn preflight(
     spec: &ClusterSpec,
     manifest: &ReleaseManifest,
     state: &ClusterState,
-) -> Result<(bool, BTreeMap<String, String>)> {
+) -> Result<(bool, BTreeMap<String, String>, Vec<String>)> {
     println!("virtax-install: running preflight checks over SSH...");
     let mut checks = tokio::task::JoinSet::new();
     let mut asked = asking(spec)?;
@@ -597,13 +599,17 @@ async fn preflight(
 
     let mut others = Vec::new();
     let mut running = Vec::new();
+    let mut ours = Vec::new();
     let mut hosts = BTreeMap::new();
     while let Some(joined) = checks.join_next().await {
         match joined.context("preflight task panicked")? {
             Ok(((name, said, asked), host)) => {
                 match judge(&said, &asked.salt, state, asked.authority) {
                     Identity::Other => others.push(name.clone()),
-                    Identity::Same => running.push(installed_release(&said)),
+                    Identity::Same => {
+                        running.push(installed_release(&said));
+                        ours.push(name.clone());
+                    }
                     Identity::Fresh => {}
                 }
                 hosts.insert(name, host);
@@ -614,9 +620,115 @@ async fn preflight(
     failed.extend(endpoints_by_host(&hosts, &endpoints));
     failed.extend(addresses_by_host(&hosts, &addresses(spec)));
     preflight_refusal(failed)?;
-    not_this_cluster(others)?;
-    Ok((changes_release(&running, &manifest.version), hosts))
+    if !others.is_empty() {
+        let leftovers = leftovers_of(spec, &others).await;
+        not_this_cluster(others, leftovers)?;
+    }
+    Ok((changes_release(&running, &manifest.version), hosts, ours))
 }
+
+/// What a run says when the cluster the nodes `ours` run, with the keys of a state that held no API key, has no key
+/// of whoever runs it and no member but its control nodes: a first run made them and stopped before the cluster was
+/// whole.
+pub(crate) fn first_run_left(mut ours: Vec<String>) -> String {
+    ours.sort();
+    ours.dedup();
+    format!(
+        "virtax-install: {} {} this state's keys, and the cluster has no key of whoever runs it and no worker or ingress node: a first run stopped before the cluster was whole, and this run carries it on",
+        ours.join(", "),
+        if ours.len() == 1 { "holds" } else { "hold" }
+    )
+}
+
+/// How the run takes hosts `ours` that run with the keys of a state holding no API key, before it changes anything:
+/// whether it changes a running cluster, as the preflight found (`changes`), or carries a first run on. A first
+/// control node that was installed and never started made no cluster, and the run begins again on its host. One that
+/// ran is asked, as it runs, whether the cluster has a key of whoever runs it and whether it has a member (a worker or
+/// an ingress node). Neither, and a first run stopped before the cluster was whole (a run makes that key before any
+/// other node joins), so no rules are asked. Either, and it is a whole cluster, its key lost, its nodes gone or its
+/// keys all revoked: its rules are asked as any running cluster's. Both readings have a key made through it: the
+/// members are asked with it. A first control node that ran and does not answer is refused: whether the cluster was
+/// ever whole cannot be asked.
+async fn first_run_or_lost_key(
+    spec: &ClusterSpec,
+    state: &mut ClusterState,
+    changes: bool,
+    ours: &[String],
+) -> Result<bool> {
+    if state.api_key.is_some() || ours.is_empty() {
+        return Ok(changes);
+    }
+    let first = spec
+        .control
+        .first()
+        .context("cluster has no control nodes")?;
+    let looked = ssh::run(&first.ssh, CONTROL_STARTED)
+        .await
+        .with_context(|| format!("failed to look at control node '{}'", first.name))?;
+    if looked.stdout.trim() != "started" {
+        println!(
+            "virtax-install: control node '{}' was installed and never started, so it made no cluster: this run begins again on its host",
+            first.name
+        );
+        return Ok(false);
+    }
+    let Ok(keys) = ssh::run(&first.ssh, OPERATOR_KEYS).await else {
+        bail!(
+            "preflight refused the rollout before any node was changed:\n  {}: the state holds no API key, and the control node ran and does not answer now, so whether a first run stopped there or a whole cluster lost its key cannot be asked of it; look at the control node (systemctl status virtax-control on {}) and run up again",
+            first.name,
+            first.ssh
+        );
+    };
+    let none = keys.stdout.trim() == "0";
+    // Both readings need the key: the first run's own step makes it, and a whole cluster's has it made anew.
+    let key = mint_key(first, 30).await?;
+    state.save_api_key(&key)?;
+    if none {
+        let session = ControlSession::connect_leader(&spec.control, &key).await?;
+        let nodes = session.nodes().await;
+        session.close().await;
+        let members: Vec<String> = nodes?
+            .members
+            .iter()
+            .filter_map(|member| {
+                crate::control_api::member_name_and_kind(member).map(|(name, _)| name.to_owned())
+            })
+            .collect();
+        if members.is_empty() {
+            println!("{}", first_run_left(ours.to_vec()));
+            return Ok(false);
+        }
+        println!(
+            "virtax-install: the cluster has no key of whoever runs it but has members ({}): a whole cluster whose keys were all revoked; one is made anew through control node '{}' and saved to {}, and the cluster's rules are asked as any running cluster's",
+            members.join(", "),
+            first.name,
+            state.api_key_path().display()
+        );
+        return Ok(changes);
+    }
+    println!(
+        "virtax-install: the cluster has a key of whoever runs it, lost from the state: one is made anew through control node '{}' and saved to {}, and the cluster's rules are asked as any running cluster's",
+        first.name,
+        state.api_key_path().display()
+    );
+    Ok(changes)
+}
+
+/// Says how many keys of whoever runs the cluster the control node on this host has ever made and still lists, read
+/// as it runs and changing nothing; tried for up to 30 s, and fails when it does not answer.
+const OPERATOR_KEYS: &str = r#"sudo bash -euo pipefail -c '
+for _ in $(seq 1 30); do
+    if keys=$(/usr/local/bin/virtax-control --config /etc/virtax/control.toml keys 2>/dev/null); then
+        printf "%s\n" "$keys" | sed 1d | grep -c . || true
+        exit 0
+    fi
+    sleep 1
+done
+exit 1
+'"#;
+
+/// Says "started" on a control node's host where control ever ran: its data is there.
+const CONTROL_STARTED: &str = "sudo -n sh -c '[ -n \"$(ls -A /var/lib/virtax/control 2>/dev/null)\" ] && echo started || echo never'";
 
 /// Whether a run that installs `version` changes the release of a host
 /// that already runs the cluster, given the release each such host runs
@@ -868,12 +980,73 @@ async fn looked_at(name: String, target: &str, asked: Asked) -> Result<(String, 
 
 /// The refusal that names every host running with other keys than the
 /// state's, or none.
-pub(crate) fn not_this_cluster(mut nodes: Vec<String>) -> Result<()> {
+pub(crate) fn not_this_cluster(
+    mut nodes: Vec<String>,
+    leftovers: Vec<crate::failure::Leftovers>,
+) -> Result<()> {
     if nodes.is_empty() {
         return Ok(());
     }
     nodes.sort();
-    Err(crate::failure::Failure::NotThisCluster { nodes }.into())
+    Err(crate::failure::Failure::NotThisCluster { nodes, leftovers }.into())
+}
+
+/// The look at a control node's host that holds another state's keys: what to take off it, one `takeoff` line each,
+/// when all it holds is a first run's that stopped before its control node ever started (no data). A control node
+/// that ran is never named: whether its cluster has a key or a member cannot be asked of it without that cluster's
+/// key, and a cluster that has either is a whole one. It changes nothing.
+pub(crate) const LEFTOVERS_LOOK: &str = r#"set -u
+root=${leftovers_root:-}
+[ -e "$root/etc/virtax/control.toml" ] || exit 0
+[ -z "$(ls -A "$root/var/lib/virtax/control" 2>/dev/null)" ] || exit 0
+for unit in virtax-console virtax-control virtax-ingress virtax-worker virtax-storage virtax-single-node; do
+    [ ! -e "$root/etc/systemd/system/$unit.service" ] ||
+        echo "takeoff the service $unit: sudo systemctl disable --now $unit.service"
+done
+if ls "$root"/etc/systemd/system/virtax-* >/dev/null 2>&1; then
+    echo "takeoff its units: sudo rm -rf /etc/systemd/system/virtax-*.service /etc/systemd/system/virtax-*.service.d && sudo systemctl daemon-reload"
+fi
+programs=""
+for program in virtax-control virtax-console virtax-worker virtax-vmm virtax-ingress; do
+    [ ! -e "$root/usr/local/bin/$program" ] || programs="$programs /usr/local/bin/$program"
+done
+[ -z "$programs" ] || echo "takeoff its programs: sudo rm -f$programs"
+echo "takeoff its configuration, with the other state's keys: sudo rm -rf /etc/virtax"
+[ ! -e "$root/var/lib/virtax" ] || echo "takeoff what it recorded: sudo rm -rf /var/lib/virtax"
+[ ! -d "$root/usr/share/virtax" ] || echo "takeoff its empty /usr/share/virtax: sudo rmdir /usr/share/virtax"
+echo "takeoff nothing else: the packages it installed from the distribution (ca-certificates, curl, nftables) stay, and a new run takes them as they are"
+"#;
+
+/// What [`LEFTOVERS_LOOK`] said, as the things to take off a host.
+pub(crate) fn taken_off(said: &str) -> Vec<String> {
+    said.lines()
+        .filter_map(|line| line.strip_prefix("takeoff "))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The leftovers of the control nodes among `others`, the nodes that hold another state's keys, each as its host
+/// says them: none for a host that cannot be read.
+async fn leftovers_of(spec: &ClusterSpec, others: &[String]) -> Vec<crate::failure::Leftovers> {
+    let mut leftovers = Vec::new();
+    for node in spec
+        .control
+        .iter()
+        .filter(|node| others.contains(&node.name))
+    {
+        let Ok(said) = ssh::run_stdin(&node.ssh, "sudo -n sh -s", LEFTOVERS_LOOK.as_bytes()).await
+        else {
+            continue;
+        };
+        let take_off = taken_off(&said.stdout);
+        if !take_off.is_empty() {
+            leftovers.push(crate::failure::Leftovers {
+                node: node.name.clone(),
+                take_off,
+            });
+        }
+    }
+    leftovers
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1298,8 +1471,20 @@ async fn ensure_operator_key(spec: &ClusterSpec, state: &mut ClusterState) -> Re
         first.name
     );
 
-    let cmd = r#"sudo bash -euo pipefail -c '
-for _ in $(seq 1 60); do
+    let key = mint_key(first, 60).await?;
+    state.save_api_key(&key)?;
+    println!(
+        "  saved operator API key to {}",
+        state.api_key_path().display()
+    );
+    Ok(())
+}
+
+/// An operator's API key made through control node `first` as it runs, tried for up to `seconds`.
+async fn mint_key(first: &crate::spec::ControlNode, seconds: u32) -> Result<String> {
+    let cmd = format!(
+        r#"sudo bash -euo pipefail -c '
+for _ in $(seq 1 {seconds}); do
     if key=$(/usr/local/bin/virtax-control --config /etc/virtax/control.toml key --name virtax-install 2>/dev/null) && [ -n "$key" ]; then
         printf "%s\n" "$key"
         exit 0
@@ -1308,20 +1493,16 @@ for _ in $(seq 1 60); do
 done
 echo "failed to mint operator API key via virtax-control" >&2
 exit 1
-'"#;
-    let output = ssh::run(&first.ssh, cmd)
+'"#
+    );
+    let output = ssh::run(&first.ssh, &cmd)
         .await
         .with_context(|| format!("failed to mint operator API key on '{}'", first.name))?;
     let key = output.stdout.trim();
     if key.is_empty() {
         bail!("virtax-control returned an empty operator API key");
     }
-    state.save_api_key(key)?;
-    println!(
-        "  saved operator API key to {}",
-        state.api_key_path().display()
-    );
-    Ok(())
+    Ok(key.to_owned())
 }
 
 async fn reconcile_workers(
