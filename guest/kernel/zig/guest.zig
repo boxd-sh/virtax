@@ -13,7 +13,6 @@ const Page = extern struct {
     reserved: u32,
     resumes: u64,
     resumed: u64,
-    processors: [4]u64,
 };
 
 const knows_resumes: u32 = 1;
@@ -77,10 +76,11 @@ export fn virtax_guest_forget(taken: *volatile Taken) callconv(.c) void {
 }
 
 // The processors the machine is to run, one bit each (the device tree's cpu n
-// is bit n), as the vmm keeps them at this offset of the page (its
-// comeback.rs): read on arm64 alone, where no ACPI tells the guest of them.
+// is bit n), as the vmm keeps them right after the page (its arm64 psci.rs,
+// PROCESSORS_AT): read on arm64 alone, where no ACPI tells the guest of them.
 fn virtax_guest_processors(page: *const volatile Page, set: *[4]u64) callconv(.c) void {
-    for (set, 0..) |*word, at| word.* = page.processors[at];
+    const after: *const volatile [4]u64 = @ptrFromInt(@intFromPtr(page) + @sizeOf(Page));
+    for (set, 0..) |*word, at| word.* = after[at];
 }
 
 // Whether a set names no processor: a vmm that keeps none, whose bits are all
@@ -101,7 +101,7 @@ fn virtax_guest_given(set: *const [4]u64, cpu: u32) callconv(.c) bool {
 }
 
 comptime {
-    if (@offsetOf(Page, "processors") != 120) @compileError("the vmm keeps the processors at offset 120 of the page");
+    if (@sizeOf(Page) != 120) @compileError("the page is 120 bytes, and the vmm keeps the processors right after it");
     if (@import("builtin").cpu.arch == .aarch64) {
         @export(&virtax_guest_processors, .{ .name = "virtax_guest_processors" });
         @export(&virtax_guest_none_given, .{ .name = "virtax_guest_none_given" });
@@ -134,8 +134,13 @@ test "a set of no processor says nothing" {
     try std.testing.expect(!virtax_guest_none_given(&.{ 0, 0, 1, 0 }));
 }
 
-test "the processors sit at offset 120 of the page" {
+test "the processors are read right after the page" {
     const std = @import("std");
-    try std.testing.expectEqual(@as(usize, 120), @offsetOf(Page, "processors"));
-    try std.testing.expectEqual(@as(usize, 152), @sizeOf(Page));
+    var bytes: [160]u8 align(8) = @splat(0);
+    std.mem.writeInt(u64, bytes[120..128], 0b101, .little);
+    std.mem.writeInt(u64, bytes[144..152], 1 << 63, .little);
+    var set: [4]u64 = undefined;
+    virtax_guest_processors(@ptrCast(&bytes), &set);
+    try std.testing.expectEqual([4]u64{ 0b101, 0, 0, 1 << 63 }, set);
+    try std.testing.expectEqual(@as(usize, 120), @sizeOf(Page));
 }
