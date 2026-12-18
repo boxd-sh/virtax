@@ -1043,6 +1043,16 @@ pub fn not_said_yet_for_test(heard: &Hearing) {
     heard.change(Heard::forget_what_the_link_said);
 }
 
+/// A storage server that said what it holds, and that it does not serve
+/// `volume`, its live layer `live` not in its store: for tests.
+#[cfg(test)]
+pub fn not_served_for_test(heard: &Hearing, volume: VolumeName, live: LayerName) {
+    heard.change(|heard| {
+        heard.server_holds = Some(true);
+        heard.behind.insert(volume, live);
+    });
+}
+
 /// A layer of memory the storage server said whole in the pool, saved from
 /// here, as the link hears it: for tests.
 #[cfg(test)]

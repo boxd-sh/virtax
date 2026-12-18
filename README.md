@@ -209,7 +209,7 @@ The SDKs come with short programs for the things people build most:
 | `virtax` on npm | your programs | `sdk/typescript/` |
 | `virtax` on crates.io | your Rust programs | `sdk/rust/` |
 
-Every node runs a Debian-based Linux on x86-64, such as Ubuntu 24.04 or later or Debian 13; distributions that take the .rpm are coming. Workers need KVM and a kernel of 6.17 or later, which DKMS builds virtax's host module for. [Install a cluster](https://docs.virtax.dev/setup/install) says how to set up a cluster from a release. To build everything from this repository on Ubuntu 24.04, run `./setup` once to install what the build needs, then `./check`, which builds every program and runs its tests.
+Every node runs a Debian-based Linux on x86-64, such as Ubuntu 24.04 or later or Debian 13; distributions that take the .rpm are coming. Workers need KVM and a kernel of 6.17 or later, which DKMS builds virtax's host module for. Every node, and the computer `vx` and `virtax-install` run on, needs the GNU C library 2.34 or later (Ubuntu 22.04, Debian 12 and later); `up` refuses a node with an older one. On 2.34 to 2.38, `virtax-worker`, `virtax-ingress` and `vx` print "weak version \`GLIBC_2.39' not found" when they start: it is harmless, and names a function they use only where the library has it. [Install a cluster](https://docs.virtax.dev/setup/install) says how to set up a cluster from a release. To build everything from this repository on Ubuntu 24.04, run `./setup` once to install what the build needs, then `./check`, which builds every program and runs its tests.
 
 ## Documentation
 

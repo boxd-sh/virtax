@@ -843,7 +843,11 @@ module_buildable() {
             compiler_here=0
         fi
     fi
-    installed=$(dpkg-query -W -f '${Version}' dkms 2>/dev/null) || installed=""
+    # dkms installed is dkms dpkg says is installed (ii): one removed but not purged (rc) still has a version.
+    installed=""
+    if [ "$(dpkg-query -W -f '${db:Status-Abbrev}' dkms 2>/dev/null)" = "ii " ]; then
+        installed=$(dpkg-query -W -f '${Version}' dkms 2>/dev/null) || installed=""
+    fi
     dkms_here=0
     if [ -n "$installed" ] && dpkg --compare-versions "$installed" ge 3.0.11; then
         dkms_here=1

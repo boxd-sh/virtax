@@ -256,3 +256,77 @@ async fn the_store_that_comes_back_under_a_running_worker_starts_the_machine_aga
     );
     staged.down().await;
 }
+
+/// A second disk of a machine whose store is emptied under it: both disks
+/// are refused and the machine stopped. The second is unplugged from the
+/// stopped machine and removed alone, with the machine kept: it is let go
+/// as removed, so the store refuses it no longer, and the machine's own disk
+/// stays refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_not_served_removed_alone_is_let_go() {
+    let mut staged = Staged::up(46).await;
+    until("the new store is known", || !store_of(&staged).0).await;
+    staged.machine("mch-plugged", SMALL).await;
+    staged.disk("dsk-data", SMALL).await;
+    staged
+        .propose(cluster::change::Change::PlugDevice(cluster::PlugDevice {
+            machine: "mch-plugged".into(),
+            device: Some(cluster::NewDevice {
+                kind: Some(cluster::new_device::Kind::Block(model::BlockDevice {
+                    name: "data".into(),
+                    disk: "dsk-data".into(),
+                    mount_at: None,
+                })),
+            }),
+        }))
+        .await;
+    let open_here = |staged: &Staged| {
+        staged
+            .control
+            .repository()
+            .agreed()
+            .1
+            .table::<virtax_cluster::state::Volumes>()
+            .get(&String::from("dsk-data"))
+            .is_some_and(|volume| volume.open.as_deref() == Some("worker-0"))
+    };
+    until("the plugged disk is open here", || open_here(&staged)).await;
+
+    staged.restart_storage(true).await;
+    staged
+        .until_phase("mch-plugged", model::Phase::Stopped)
+        .await;
+    let refused = |staged: &Staged, disk: &str| {
+        store_of(staged)
+            .1
+            .values()
+            .any(|volume| volume.as_str() == Some(disk))
+    };
+    until("both disks are refused", || {
+        refused(&staged, "dsk-mch-plugged") && refused(&staged, "dsk-data")
+    })
+    .await;
+
+    staged
+        .propose(cluster::change::Change::UnplugDevice(
+            cluster::UnplugDevice {
+                machine: "mch-plugged".into(),
+                name: "data".into(),
+            },
+        ))
+        .await;
+    staged
+        .propose(cluster::change::Change::RemoveDisk(cluster::RemoveDisk {
+            disk: "dsk-data".into(),
+        }))
+        .await;
+    until("the disk removed alone is refused no longer", || {
+        !refused(&staged, "dsk-data")
+    })
+    .await;
+    assert!(
+        refused(&staged, "dsk-mch-plugged"),
+        "the machine's own disk stays refused"
+    );
+    staged.down().await;
+}
