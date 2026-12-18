@@ -350,7 +350,7 @@ fn usage_request(
     cluster::UsageRequest {
         from: node.0.clone(),
         usage: Some(cluster::Usage {
-            has: None,
+            has: Some(virtax_cluster::host_has()),
             endpoint: None,
             networks: Vec::new(),
             load: usage.load,
@@ -2579,7 +2579,12 @@ impl Cluster for Real {
             &self.stretches,
             &sizes,
         );
-        request.held = self.cluster.repository().said_held();
+        request.held = self.cluster.repository().said_held().or_else(|| {
+            virtax_cluster::held_for_architecture(
+                &self.cluster.repository().agreed().1,
+                virtax_cluster::host_has(),
+            )
+        });
         if let (Some((said, configured)), Some(usage)) = (self.speaks.get(), request.usage.as_mut())
         {
             let (endpoint, networks) = crate::speaker::reported(said.borrow().as_ref(), configured);
