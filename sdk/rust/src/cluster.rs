@@ -240,13 +240,15 @@ impl Client {
             by_architecture: totals
                 .by_architecture
                 .iter()
-                .map(|one| ArchitectureTotals {
-                    architecture: crate::Architecture::from_wire(one.architecture()),
-                    workers: one.workers,
-                    machines: one.machines,
-                    cpus: one.cpus,
-                    memory: Bytes::new(one.memory),
-                    memory_used: Bytes::new(one.memory_used),
+                .filter_map(|one| {
+                    Some(ArchitectureTotals {
+                        architecture: crate::Architecture::of_wire(one.architecture)?,
+                        workers: one.workers,
+                        machines: one.machines,
+                        cpus: one.cpus,
+                        memory: Bytes::new(one.memory),
+                        memory_used: Bytes::new(one.memory_used),
+                    })
                 })
                 .collect(),
         })

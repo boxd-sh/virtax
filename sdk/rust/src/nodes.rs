@@ -91,7 +91,8 @@ impl Control {
             architecture: control
                 .has
                 .as_ref()
-                .map(|has| crate::Has::from_wire(has).architecture),
+                .and_then(crate::Has::from_wire)
+                .map(|has| has.architecture),
         }
     }
 }
@@ -240,7 +241,8 @@ impl Member {
                 architecture: member
                     .has
                     .as_ref()
-                    .map(|has| crate::Has::from_wire(has).architecture),
+                    .and_then(crate::Has::from_wire)
+                    .map(|has| has.architecture),
             }),
             Some(cluster::learner::Kind::Worker(worker)) => Self::Worker(Box::new(Worker {
                 name: worker.name.into(),
@@ -270,7 +272,7 @@ impl Member {
                         cluster::overcommit::Most::Disabled(_) => Overcommit::Disabled,
                     })
                 }),
-                has: member.has.as_ref().map(crate::Has::from_wire),
+                has: member.has.as_ref().and_then(crate::Has::from_wire),
                 endpoint: member.endpoint.map(|endpoint| EndpointSeen {
                     r#as: endpoint.r#as,
                     endpoint: endpoint.endpoint,

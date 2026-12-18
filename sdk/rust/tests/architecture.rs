@@ -305,3 +305,33 @@ async fn an_architecture_is_written_in_json_by_the_spec_s_names() {
         "a field with no value is left out"
     );
 }
+
+#[tokio::test]
+async fn an_architecture_this_build_does_not_know_is_none_it_names() {
+    let (fake, client) = Fake::start().await;
+    let newer = model::Has { architecture: 7 };
+    fake.answer(
+        "Cluster.Nodes",
+        &c::NodesAnswer {
+            controls: vec![cluster::Control {
+                name: "ctl-0".into(),
+                has: Some(newer),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    assert_eq!(client.nodes().await.unwrap().controls[0].architecture, None);
+    fake.answer(
+        "Cluster.Totals",
+        &c::Totals {
+            by_architecture: vec![c::ArchitectureTotals {
+                architecture: 7,
+                workers: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    assert!(client.totals().await.unwrap().by_architecture.is_empty());
+}

@@ -134,10 +134,11 @@ pub struct Has {
 }
 
 impl Has {
-    pub(crate) fn from_wire(has: &model::Has) -> Self {
-        Self {
-            architecture: Architecture::from_wire(has.architecture()),
-        }
+    /// What a node said its host has; none for an architecture this build does not know.
+    pub(crate) fn from_wire(has: &model::Has) -> Option<Self> {
+        Some(Self {
+            architecture: Architecture::of_wire(has.architecture)?,
+        })
     }
 }
 
