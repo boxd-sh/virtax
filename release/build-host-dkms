@@ -67,8 +67,28 @@ if [ -z "$zig_wanted" ] || [ "$(zig version)" != "$zig_wanted" ]; then
     echo "release/build-host-dkms: zig-kernel/zig.h is the one of zig ${zig_wanted:-unknown}, and the zig here is $(zig version): the module's Zig is written out as C only by zig ${zig_wanted:-unknown}" >&2
     exit 1
 fi
-mapfile -t zig_as_c < <(grep -v '^#' "$kernel/zig-as-c" | tr -s ' \t' '\n' | sed '/^$/d')
-(cd "$kernel" && zig "${zig_as_c[@]}" "-femit-bin=$scratch/host.c" zig/host.zig)
+# write_c WORDS OUT: the module's Zig written out as C by the words of WORDS into OUT, twice, each time with a cache of
+# its own, and refused when the two differ: the source's identity, which decides on every worker whether its module is
+# swapped, must be the same for the same source.
+write_c() {
+    local words=$1 into=$2 first second
+    mapfile -t zig_as_c < <(grep -v '^#' "$words" | tr -s ' \t' '\n' | sed '/^$/d')
+    for attempt in 1 2; do
+        rm -rf "$scratch/zig-cache"
+        (cd "$kernel" && ZIG_GLOBAL_CACHE_DIR="$scratch/zig-cache/global" ZIG_LOCAL_CACHE_DIR="$scratch/zig-cache/local" \
+            zig "${zig_as_c[@]}" "-femit-bin=$scratch/written-$attempt.c" zig/host.zig)
+    done
+    rm -rf "$scratch/zig-cache"
+    first=$(sha256sum <"$scratch/written-1.c" | cut -d' ' -f1)
+    second=$(sha256sum <"$scratch/written-2.c" | cut -d' ' -f1)
+    if [ "$first" != "$second" ]; then
+        echo "release/build-host-dkms: zig wrote the module's Zig out as two different C files by the words of ${words#"$kernel"/} (sha256 $first, then $second): the source's identity would not be the same for the same source, so no package is made" >&2
+        exit 1
+    fi
+    mv "$scratch/written-1.c" "$into"
+    rm -f "$scratch/written-2.c"
+}
+write_c "$kernel/zig-as-c" "$scratch/host.c"
 cp -R "$kernel/Kbuild" "$kernel/zig.c" "$scratch/host.c" "$kernel/zig-kernel" "$stage/$source_dir/"
 mkdir "$stage/$source_dir/c"
 cp "$kernel"/c/*.[ch] "$stage/$source_dir/c/"
@@ -84,8 +104,7 @@ source_sha=$(sha256sum <"$scratch/source.sha256" | cut -d' ' -f1)
 # what its hosts build from. dkms.conf builds it on an arm64 host.
 arm="$stage/$source_dir/arm64"
 mkdir -p "$arm/c"
-mapfile -t zig_as_c < <(grep -v '^#' "$kernel/arm64/zig-as-c" | tr -s ' \t' '\n' | sed '/^$/d')
-(cd "$kernel" && zig "${zig_as_c[@]}" "-femit-bin=$arm/host.c" zig/host.zig)
+write_c "$kernel/arm64/zig-as-c" "$arm/host.c"
 cat "$kernel/Kbuild" "$kernel/arm64/Kbuild" >"$arm/Kbuild"
 cp -R "$kernel/zig.c" "$kernel/zig-kernel" "$arm/"
 cp "$kernel"/c/*.[ch] "$arm/c/"
