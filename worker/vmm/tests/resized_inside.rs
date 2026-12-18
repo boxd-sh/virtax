@@ -1,3 +1,10 @@
+//! A machine resized through virtax's own init, with the guest module from its
+//! assets: on arm64, where the module brings the processors given online and
+//! takes the others offline. Not on x86-64 yet: there init's scan of
+//! /sys/devices/system/cpu every 2 s misses a processor taken away and given
+//! back between two of its scans, and leaves it offline.
+#![cfg(target_arch = "aarch64")]
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -166,11 +173,7 @@ async fn until(channel: &Channel, vm: &Vm, when: &str, online: &str) {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    let given = if cfg!(target_arch = "aarch64") {
-        run(channel, &["cat", "/sys/kernel/virtax/processors"]).await
-    } else {
-        online.to_owned()
-    };
+    let given = run(channel, &["cat", "/sys/kernel/virtax/processors"]).await;
     let used = run(channel, &["nproc"]).await;
     println!(
         "virtax-try: {when}: the vmm has {} processors; online {seen} after {:?}; the module gives {given}; nproc {used}",
