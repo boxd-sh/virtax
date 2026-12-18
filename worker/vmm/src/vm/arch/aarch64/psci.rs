@@ -28,7 +28,6 @@ const SUCCESS: u64 = 0;
 const INVALID: u64 = (-2_i64) as u64;
 const DENIED: u64 = (-3_i64) as u64;
 const ALREADY_ON: u64 = (-4_i64) as u64;
-const PROCESSORS_AT: u64 = 120;
 
 /// Has KVM forward CPU_OFF, CPU_ON (32-bit) and CPU_ON (64-bit) to the
 /// vmm; set before any processor runs.
@@ -195,7 +194,10 @@ pub fn write(memory: &GuestMemoryMmap, given: &[bool]) -> anyhow::Result<()> {
     }
     let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     memory
-        .write_slice(&bytes, GuestAddress(layout::COMEBACK + PROCESSORS_AT))
+        .write_slice(
+            &bytes,
+            GuestAddress(layout::COMEBACK + crate::vm::comeback::PROCESSORS_AT),
+        )
         .context("cannot tell the machine which processors it has")
 }
 
