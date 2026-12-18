@@ -22,6 +22,7 @@
 #include <linux/cpu.h>
 #include <linux/interrupt.h>
 #include <linux/mod_devicetable.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/string.h>
 #endif
@@ -216,6 +217,7 @@ module_exit(virtax_guest_exit);
 void virtax_guest_processors(const struct virtax_page *page, u64 set[VIRTAX_PROCESSORS / 64]);
 bool virtax_guest_none_given(const u64 set[VIRTAX_PROCESSORS / 64]);
 bool virtax_guest_given(const u64 set[VIRTAX_PROCESSORS / 64], u32 cpu);
+u64 virtax_guest_affinity(u32 cpu);
 
 static u64 given[VIRTAX_PROCESSORS / 64];
 
@@ -232,6 +234,39 @@ static struct kobj_attribute processors = __ATTR_RO_MODE(processors, 0444);
 
 static void follow(struct work_struct *work);
 
+/*
+ * Whether each processor the kernel numbers n is the device tree's cpu with
+ * the hardware id of the vmm's processor n, as the set's bit n means it. When
+ * one is not, the set is not followed at all: no processor is ever brought
+ * online or taken offline for another's bit.
+ */
+static bool in_order(void)
+{
+	unsigned int cpu;
+
+	for_each_possible_cpu(cpu) {
+		struct device_node *node = of_get_cpu_node(cpu, NULL);
+		u64 id = U64_MAX;
+
+		if (node) {
+			int cells = of_n_addr_cells(node), length;
+			const __be32 *reg = of_get_property(node, "reg", &length);
+
+			if (reg && length >= cells * (int)sizeof(*reg))
+				id = of_read_number(reg, cells);
+			of_node_put(node);
+		}
+		if (id != virtax_guest_affinity(cpu)) {
+			pr_err("processor %u is %#llx in the device tree, not %#llx as the vmm numbers it: the processors given are not followed\n",
+			       cpu, id, virtax_guest_affinity(cpu));
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool followed;
+
 static DECLARE_DELAYED_WORK(following, follow);
 
 /*
@@ -246,6 +281,8 @@ static void follow(struct work_struct *work)
 	unsigned int cpu;
 	bool again = false;
 
+	if (!followed)
+		return;
 	virtax_guest_processors(page, set);
 	if (virtax_guest_none_given(set))
 		return;
@@ -320,6 +357,7 @@ static int virtax_guest_probe(struct platform_device *device)
 	if (error)
 		goto remove;
 	virtax_guest_processors(page, given);
+	followed = in_order();
 	error = sysfs_create_file(directory, &processors.attr);
 	if (error)
 		goto remove;

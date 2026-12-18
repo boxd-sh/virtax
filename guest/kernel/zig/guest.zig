@@ -100,12 +100,20 @@ fn virtax_guest_given(set: *const [4]u64, cpu: u32) callconv(.c) bool {
     return set[cpu / 64] >> @intCast(cpu % 64) & 1 == 1;
 }
 
+// The hardware id the vmm's processor `cpu` has, and the device tree names it
+// by: the affinity KVM gives a processor it makes (reset_mpidr), 16 to a
+// cluster.
+fn virtax_guest_affinity(cpu: u32) callconv(.c) u64 {
+    return (@as(u64, cpu >> 4) << 8) | (cpu & 0x0f);
+}
+
 comptime {
     if (@sizeOf(Page) != 120) @compileError("the page is 120 bytes, and the vmm keeps the processors right after it");
     if (@import("builtin").cpu.arch == .aarch64) {
         @export(&virtax_guest_processors, .{ .name = "virtax_guest_processors" });
         @export(&virtax_guest_none_given, .{ .name = "virtax_guest_none_given" });
         @export(&virtax_guest_given, .{ .name = "virtax_guest_given" });
+        @export(&virtax_guest_affinity, .{ .name = "virtax_guest_affinity" });
     }
 }
 
@@ -143,4 +151,13 @@ test "the processors are read right after the page" {
     virtax_guest_processors(@ptrCast(&bytes), &set);
     try std.testing.expectEqual([4]u64{ 0b101, 0, 0, 1 << 63 }, set);
     try std.testing.expectEqual(@as(usize, 120), @sizeOf(Page));
+}
+
+test "a processor's hardware id is the affinity KVM gives it" {
+    const std = @import("std");
+    try std.testing.expectEqual(@as(u64, 0x0), virtax_guest_affinity(0));
+    try std.testing.expectEqual(@as(u64, 0xf), virtax_guest_affinity(15));
+    try std.testing.expectEqual(@as(u64, 0x100), virtax_guest_affinity(16));
+    try std.testing.expectEqual(@as(u64, 0x101), virtax_guest_affinity(17));
+    try std.testing.expectEqual(@as(u64, 0xf0f), virtax_guest_affinity(255));
 }
