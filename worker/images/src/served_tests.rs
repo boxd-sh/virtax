@@ -376,9 +376,26 @@ fn an_image_of_one_manifest_for_another_architecture_is_refused_in_the_specs_wor
     ] {
         let (image, digest) = served_for(a_config(), vec![Layer::tar(a_tar())], built);
         let words = format!("is for linux/{built}, and the disk was asked for linux/{other}");
-        // Resolving refuses it, and so does making the disk by its digest.
+        // Found when it is fetched for the disk, as for its files.
         let refused = match asked {
-            Architecture::X86_64 => resolve_for(&image, None, &known(&image), asked).map(|_| ()),
+            Architecture::X86_64 => {
+                let directory = tempfile::tempdir().expect("a temporary directory");
+                unpack_for(
+                    &image,
+                    &digest,
+                    None,
+                    &known(&image),
+                    asked,
+                    &directory.path().join("f"),
+                )
+                .map(|_| ())
+                .map_err(|error| match error {
+                    UnpackError::NoSuchImage { image, reason } => {
+                        ImageError::NoSuchImage { image, reason }
+                    }
+                    other => panic!("{other:?}"),
+                })
+            }
             Architecture::Arm64 => {
                 let mut disk = super::tests::Memory(Vec::new());
                 convert_for(&image, &digest, None, &known(&image), asked, &mut disk).map(|_| ())

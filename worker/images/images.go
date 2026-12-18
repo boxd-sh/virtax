@@ -177,10 +177,12 @@ func authenticator(username, password string) authn.Authenticator {
 }
 
 // fetch takes the variant of reference for linux on architecture, as OCI
-// names it (amd64, arm64): of an index, the manifest for it; an image of one
-// manifest is taken as it is, so its config is held against architecture and
-// one built for another is refused.
-func fetch(ctx context.Context, reference name.Reference, username, password string, r *reach, architecture string) (v1.Image, error) {
+// names it (amd64, arm64): of an index, the manifest for it. An image of one
+// manifest is taken as it is: when checked, its config is held against
+// architecture and one built for another is refused. Resolving does not
+// check, so that it asks the registry nothing more than the manifest; the
+// fetch for a disk or for files does.
+func fetch(ctx context.Context, reference name.Reference, username, password string, r *reach, architecture string, checked bool) (v1.Image, error) {
 	options := []remote.Option{
 		remote.WithContext(ctx),
 		remote.WithTransport(r.transport()),
@@ -192,6 +194,9 @@ func fetch(ctx context.Context, reference name.Reference, username, password str
 			return nil, fmt.Errorf("%s has no variant for linux/%s; it has %s", reference, architecture, strings.Join(offered, ", "))
 		}
 		return nil, err
+	}
+	if !checked {
+		return img, nil
 	}
 	file, err := img.ConfigFile()
 	if err != nil {
@@ -266,7 +271,7 @@ func virtax_images_resolve(image, username, password, reachText, architecture *C
 	}
 	stalling := watchdog("the registry", stallMillis)
 	defer stalling.stop()
-	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password), r, C.GoString(architecture))
+	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password), r, C.GoString(architecture), false)
 	if err != nil {
 		*reason = C.CString(stalling.why(err).Error())
 		return unusable
@@ -293,7 +298,7 @@ func virtax_images_from_image(image, digest, username, password, reachText, arch
 	}
 	stalling := watchdog("the registry", stallMillis)
 	defer stalling.stop()
-	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password), r, C.GoString(architecture))
+	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password), r, C.GoString(architecture), true)
 	if err != nil {
 		return into.failed(stalling.why(err), reason)
 	}
@@ -334,7 +339,7 @@ func virtax_images_files(image, digest, username, password, reachText, architect
 	}
 	stalling := watchdog("the registry", stallMillis)
 	defer stalling.stop()
-	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password), r, C.GoString(architecture))
+	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password), r, C.GoString(architecture), true)
 	if err != nil {
 		return into.failed(stalling.why(err), reason)
 	}
