@@ -357,6 +357,17 @@ fn secret_or(oneof: &OneofDescriptor) -> Option<FieldDescriptor> {
     }
 }
 
+/// What a machine or a point needs, which a control node of a build from
+/// before rules 8 never sends: everything made then needs x86-64, and the
+/// answer says so, as the spec's type has it always.
+fn needs_of_old(field: &FieldDescriptor) -> bool {
+    field.name() == "needs"
+        && matches!(
+            field.parent_message().full_name(),
+            "virtax.cluster.Placed" | "virtax.machine.Point"
+        )
+}
+
 /// A list a control node of a build from before it never sends, which a
 /// later one always sends with something in it: an empty one is a build that
 /// says none of it, and is left out, never written as an empty list.
@@ -544,6 +555,12 @@ fn fields(message: &DynamicMessage, out: &mut Map<String, Value>) {
         .filter(|field| !in_oneof(field) && !unsaid(field))
     {
         if field.supports_presence() && !message.has_field(&field) {
+            if needs_of_old(&field) {
+                out.insert(
+                    field.json_name().to_owned(),
+                    serde_json::json!({ "architecture": "x86-64" }),
+                );
+            }
             continue;
         }
         if said_when_any(&field) && !message.has_field(&field) {
@@ -1155,7 +1172,9 @@ mod tests {
 
     fn placed() -> cluster::Placed {
         cluster::Placed {
-            needs: None,
+            needs: Some(machine::Needs {
+                architecture: machine::Architecture::X8664.into(),
+            }),
             arriving: None,
             id: "mac-1".into(),
             waiting: None,
@@ -1223,6 +1242,7 @@ mod tests {
             "labels": {"team": "web"},
             "tags": [],
             "made": "2026-11-30T01:03:12Z",
+            "needs": {"architecture": "x86-64"},
         })
     }
 
@@ -2323,6 +2343,36 @@ mod tests {
         assert_eq!(
             answer(&later, "virtax.control.cluster.Totals")["byArchitecture"][0]["architecture"],
             "x86-64"
+        );
+    }
+
+    #[test]
+    fn a_machine_or_a_point_an_older_control_says_no_needs_of_needs_x86_64() {
+        let older = cluster::Placed {
+            needs: None,
+            ..placed()
+        };
+        assert_eq!(
+            answer(&older, "virtax.cluster.Placed")["needs"],
+            json!({ "architecture": "x86-64" })
+        );
+        let point = machine::Point {
+            id: "p-1".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            answer(&point, "virtax.machine.Point")["needs"],
+            json!({ "architecture": "x86-64" })
+        );
+        let arm = cluster::Placed {
+            needs: Some(machine::Needs {
+                architecture: machine::Architecture::Arm64.into(),
+            }),
+            ..placed()
+        };
+        assert_eq!(
+            answer(&arm, "virtax.cluster.Placed")["needs"],
+            json!({ "architecture": "arm64" })
         );
     }
 }
