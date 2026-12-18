@@ -2265,6 +2265,67 @@ impl Engine {
         self.tight.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Where every layer's log ends now: what a stop told now is to push.
+    pub fn mark(&self) -> Marks {
+        let pushing = self
+            .pushing
+            .lock()
+            .map(|pushing| pushing.clone())
+            .unwrap_or_default();
+        Marks(
+            pushing
+                .into_iter()
+                .map(|layer| {
+                    let (_, end) = layer.pushed_and_end();
+                    (layer, end)
+                })
+                .collect(),
+        )
+    }
+
+    /// Every layer marked past its log's end, so that only a layer dropped
+    /// since settles: for tests of what a dropped layer does to a stop.
+    #[cfg(feature = "testing")]
+    pub fn mark_past_the_end(&self) -> Marks {
+        Marks(
+            self.mark()
+                .0
+                .into_iter()
+                .map(|(layer, _)| (layer, u64::MAX))
+                .collect(),
+        )
+    }
+
+    /// Waits at most `timeout` for every layer marked to be in the pool as
+    /// far as its mark; what was written since is not waited for. Answers
+    /// whether it is.
+    pub fn settle_to(&self, marks: &Marks, timeout: Duration) -> bool {
+        let until = Instant::now() + timeout;
+        marks
+            .0
+            .iter()
+            .all(|(layer, mark)| layer.settled_to(*mark, until))
+    }
+
+    /// As [`Self::push_then_stop`], pushing only as far as `marks`, then
+    /// writing out what was written since, on this worker's disk.
+    pub fn push_to_then_stop(&self, marks: &Marks, deadline: Duration) -> bool {
+        let started = Instant::now();
+        let pushed = self.settle_to(marks, deadline);
+        self.write_out();
+        match pushed {
+            true => {
+                tracing::info!(took = ?started.elapsed(), "what was written when the stop was told is in the pool; the engine stops")
+            }
+            false => tracing::warn!(
+                ?deadline,
+                "the engine stops with what was written when the stop was told not all in the pool; it is on this worker's disk and is pushed when opened here again"
+            ),
+        }
+        self.stop();
+        pushed
+    }
+
     pub fn settle(&self, timeout: Duration) -> bool {
         let until = Instant::now() + timeout;
         let pushing = self
@@ -2332,6 +2393,9 @@ impl Engine {
 /// How long a stop waits for the engine's threads after it halts them:
 /// within the storage server's own stop (systemd's `TimeoutStopSec`), so a
 /// pool that stops answering costs a stop this much and no more.
+/// Where each layer's log ended when a stop was told.
+pub struct Marks(Vec<(Arc<Layer>, u64)>);
+
 pub const STOP_WAITS_MOST: Duration = Duration::from_secs(10);
 
 const WRITING: &str = ".new";

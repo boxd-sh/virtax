@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -8,7 +8,7 @@ use super::EngineError;
 use super::cluster::{AnyLayer, Asking, Cluster, PoolFull, Segment, Told};
 use super::pieces::Pieces;
 use super::place::Pools;
-use super::store::{ChunkWriter, Stored};
+use super::store::ChunkWriter;
 
 pub struct Shared {
     pub layers_root: PathBuf,
@@ -17,7 +17,7 @@ pub struct Shared {
     pub cluster: Arc<dyn Cluster>,
     pub segment: u64,
     pub chunk: u64,
-    pub writer: Mutex<mpsc::Sender<Stored>>,
+    pub writer: Mutex<super::store::Keeping>,
     pub pieces: Pieces,
     stopped: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -100,7 +100,7 @@ impl Shared {
         let _ = identity;
     }
 
-    pub fn writer(&self) -> Result<mpsc::Sender<Stored>, EngineError> {
+    pub fn writer(&self) -> Result<super::store::Keeping, EngineError> {
         self.writer
             .lock()
             .map(|writer| writer.clone())

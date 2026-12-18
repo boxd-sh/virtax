@@ -5332,6 +5332,19 @@ impl Drop for Watched {
 
 /// Waits until `done` holds of what the room keeper did, or panics with what
 /// it did.
+/// Until the engine has seen the watcher's look of a disk tight or not: a
+/// figure the watcher set is the engine's only from its next look.
+fn until_seen(engine: &Engine, tight: bool) {
+    let started = std::time::Instant::now();
+    while engine.is_tight() != tight {
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the watcher's look did not come"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn until_kept(engine: &Engine, within: Duration, done: impl Fn(RoomKept) -> bool) -> RoomKept {
     let started = std::time::Instant::now();
     loop {
@@ -5941,9 +5954,10 @@ fn a_new_wait_after_a_turn_that_let_go_of_something_ends_the_back_off() {
     let first = until_kept(&engine, Duration::from_secs(3), |kept| kept.turns == 1);
     assert!(first.freed > 0, "the turn let go of something: {first:?}");
     watched.set(PLENTY);
-    thread::sleep(Duration::from_millis(150));
-    let waiting = std::time::Instant::now();
+    until_seen(&engine, false);
     watched.set(0);
+    until_seen(&engine, true);
+    let waiting = std::time::Instant::now();
     until_kept(&engine, Duration::from_secs(3), |kept| kept.turns == 2);
     assert!(
         waiting.elapsed() < Duration::from_millis(500),
@@ -6285,4 +6299,86 @@ fn a_stop_with_a_push_held_by_a_silent_pool_returns_within_its_bound() {
     assert!(gated.holds() > 0, "the push is still held");
     // The push left behind ends here, as the program's end would end it.
     gated.fail();
+}
+
+/// A stop told while a machine writes on, on a pool slower than the
+/// machine: what was written when it was told is pushed and the push ends,
+/// though the machine's later writes keep the log from ever being all in
+/// the pool. Waiting for that, as a stop did before, would wait for good.
+#[test]
+fn a_push_settles_at_what_was_written_when_it_was_told_whatever_comes_after() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", 64 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    disk.write(0, &pattern(1, (2 * MIB) as usize))
+        .expect("a write");
+    disk.flush().expect("a flush");
+    place.pool.set_delay(Duration::from_millis(50));
+    let marks = engine.mark();
+    let writing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let writer = std::thread::spawn({
+        let (disk, writing) = (disk.clone(), Arc::clone(&writing));
+        move || {
+            let mut at = 0u64;
+            while writing.load(std::sync::atomic::Ordering::SeqCst) {
+                disk.write(at % (32 * MIB), &pattern(at / MIB, (256 << 10) as usize))
+                    .expect("a write");
+                at += 256 << 10;
+            }
+        }
+    });
+    let started = Instant::now();
+    assert!(
+        engine.settle_to(&marks, Duration::from_secs(30)),
+        "what was written when the stop was told reaches the pool"
+    );
+    let took = started.elapsed();
+    assert!(
+        !engine.settle(Duration::from_secs(2)),
+        "the machine's later writes keep the log from being all in the pool"
+    );
+    writing.store(false, std::sync::atomic::Ordering::SeqCst);
+    writer.join().expect("the writer ran");
+    eprintln!("settled at the mark in {took:?}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    place.pool.set_delay(Duration::ZERO);
+}
+
+/// A layer dropped after a stop's mark, given up for a switch, has its log
+/// in the next holder's hands: the stop does not wait for it to reach a
+/// mark it never will.
+#[test]
+fn a_layer_given_up_after_the_mark_counts_as_settled() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", 64 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm");
+    disk.write(0, &pattern(1, MIB as usize)).expect("a write");
+    disk.flush().expect("a flush");
+    let past = engine.mark_past_the_end();
+    assert!(
+        !engine.settle_to(&past, Duration::from_millis(200)),
+        "a live layer never reaches a mark past its end"
+    );
+    drop(disk);
+    engine
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    engine.give_up_volume(&volume).expect("given up");
+    let started = Instant::now();
+    assert!(
+        engine.settle_to(&past, Duration::from_secs(10)),
+        "the layer given up counts as settled"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
 }
