@@ -488,6 +488,53 @@ async fn tail(store: &Store, written: &mut Vec<Key>, out: &mut String) -> Result
     Ok(())
 }
 
+/// What a directory bucket answers to the appends its documents leave open.
+async fn appends_asked(
+    store: &Store,
+    written: &mut Vec<Key>,
+    out: &mut String,
+) -> Result<(), Failure> {
+    if !store.appends() {
+        return Ok(());
+    }
+    let client = store.client().await?;
+    let told = |answer: Result<ETag, Error>| match answer {
+        Ok(_) => "taken".to_owned(),
+        Err(Error::Status {
+            status,
+            code,
+            message,
+        }) => format!("{status} {code:?} {message:?}"),
+        Err(error) => format!("refused: {error}"),
+    };
+    let absent = store.key("asked/absent")?;
+    written.push(absent.clone());
+    let at_zero = told(
+        client
+            .append(&absent, 0, Bytes::from_static(b"first"))
+            .await,
+    );
+    let present = store.key("asked/present")?;
+    written.push(present.clone());
+    client
+        .put(&present, Bytes::from_static(b"12345"), &Condition::Always)
+        .await?;
+    let wrong = told(client.append(&present, 3, Bytes::from_static(b"x")).await);
+    let empty = told(client.append(&present, 5, Bytes::new()).await);
+    let absent_past = store.key("asked/absent-past")?;
+    written.push(absent_past.clone());
+    let past = told(
+        client
+            .append(&absent_past, 5, Bytes::from_static(b"x"))
+            .await,
+    );
+    writeln!(
+        out,
+        "\n#### Appends the documents leave open\n\n| asked | answer |\n|---|---|\n| append at 0 to an absent object | {at_zero} |\n| append at 5 to an absent object | {past} |\n| append at 3 to an object of 5 bytes | {wrong} |\n| an empty append | {empty} |"
+    )?;
+    Ok(())
+}
+
 async fn conditional(
     store: &Store,
     written: &mut Vec<Key>,
@@ -591,16 +638,16 @@ async fn throttled(store: &Store, segment: &Key, out: &mut String) -> Result<(),
         "\n#### Through a proxy that answers 5 % SlowDown: 512 MiB of 4 MiB pieces, 64 readers, adaptive in flight\n\n| SlowDown | errors | GiB/s | requests a piece | retries | limit at the end | {HEADS} |\n|---|---|---|---|---|---|{HEADS_RULE}|"
     )?;
     let endpoint = &store.config.endpoint;
-    let at = match endpoint.address {
-        Some(at) => at,
-        None => tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
-            .await?
-            .next()
-            .ok_or("the endpoint's name gives no address")?,
-    };
     let named = match store.config.addressing {
         Addressing::VirtualHosted => format!("{}.{}", store.config.bucket, endpoint.host),
         Addressing::Path => endpoint.host.clone(),
+    };
+    let at = match endpoint.address {
+        Some(at) => at,
+        None => tokio::net::lookup_host((named.as_str(), endpoint.port))
+            .await?
+            .next()
+            .ok_or("the endpoint's name gives no address")?,
     };
     let upstream = match &store.wire_tls {
         None => Upstream::Plain(at),
@@ -708,6 +755,7 @@ async fn one(store: &Store, out: &mut String) -> Result<(), Failure> {
         by_in_flight(store, &segment, out).await?;
         ranged(store, &segment, out).await?;
         tail(store, &mut written, out).await?;
+        appends_asked(store, &mut written, out).await?;
         conditional(store, &mut written, out).await?;
         throttled(store, &segment, out).await
     }
