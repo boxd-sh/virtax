@@ -66,6 +66,12 @@ impl Remote {
         })
     }
 
+    /// The client under it: its traffic and its first bytes' times.
+    #[must_use]
+    pub fn client(&self) -> Client {
+        self.fetcher.client().clone()
+    }
+
     /// On a runtime the caller has, as the tests do.
     #[must_use]
     pub const fn on(fetcher: Fetcher, handle: Handle) -> Self {

@@ -352,6 +352,13 @@ fn bucket_for(size: u64, segment: u64) -> Option<(TestBucket, virtax_storage::bu
             virtax_storage::bucket::MemoryObjects::with_latency(latency),
         )),
         Ok("remote") => TestBucket::remote(latency),
+        Ok("real") => {
+            let (bucket, prefix) = TestBucket::real();
+            let mut settings =
+                virtax_storage::bucket::Settings::new(format!("{prefix}pool"), size, segment);
+            settings.piece = virtax_storage::bucket::PIECE;
+            return Some((bucket, settings));
+        }
         _ => return None,
     };
     Some((bucket, settings))
@@ -364,6 +371,9 @@ fn bucket_for(size: u64, segment: u64) -> Option<(TestBucket, virtax_storage::bu
 enum TestBucket {
     Memory(Arc<virtax_storage::bucket::MemoryObjects>),
     Remote(Box<RemoteBucket>),
+    /// With `VIRTAX_TEST_POOL=real`: the store `VIRTAX_REAL_POOL_*` names,
+    /// for the bench only; it is not slowed or broken on purpose.
+    Real(Arc<virtax_storage::bucket::Remote>),
 }
 
 struct RemoteBucket {
@@ -447,8 +457,21 @@ impl TestBucket {
         }))
     }
 
+    fn real() -> (Self, String) {
+        let (config, prefix) =
+            virtax_bucket_harness::real::store_from_env("pool").expect("the real store's settings");
+        let remote = virtax_storage::bucket::Remote::start(
+            config,
+            virtax_storage::bucket::FetchSettings::default(),
+            std::num::NonZeroUsize::new(8).expect("not 0"),
+        )
+        .expect("the client starts");
+        (Self::Real(Arc::new(remote)), prefix)
+    }
+
     fn objects(&self) -> Arc<dyn virtax_storage::bucket::Objects> {
         match self {
+            Self::Real(remote) => Arc::clone(remote) as Arc<dyn virtax_storage::bucket::Objects>,
             Self::Memory(objects) => Arc::new(Arc::clone(objects)),
             Self::Remote(remote) => {
                 Arc::clone(&remote.objects) as Arc<dyn virtax_storage::bucket::Objects>
@@ -458,6 +481,7 @@ impl TestBucket {
 
     fn set_latency(&self, latency: Duration) {
         match self {
+            Self::Real(_) => panic!("a real store is not slowed on purpose"),
             Self::Memory(objects) => objects.set_latency(latency),
             Self::Remote(remote) => remote.proxy.set(virtax_bucket_harness::Faults {
                 first_byte: virtax_bucket_harness::Latency::Fixed(latency),
@@ -468,6 +492,7 @@ impl TestBucket {
 
     fn set_broken(&self, broken: bool) {
         match self {
+            Self::Real(_) => panic!("a real store is not broken on purpose"),
             Self::Memory(objects) => objects.set_broken(broken),
             Self::Remote(remote) => remote.proxy.set(match broken {
                 true => virtax_bucket_harness::Faults {
@@ -481,6 +506,7 @@ impl TestBucket {
 
     fn read_bytes(&self) -> u64 {
         match self {
+            Self::Real(remote) => remote.client().traffic().received,
             Self::Memory(objects) => objects.read_bytes(),
             Self::Remote(remote) => remote.store.read_bytes(),
         }
@@ -488,6 +514,7 @@ impl TestBucket {
 
     fn snapshot(&self) -> Vec<(String, bytes::Bytes)> {
         match self {
+            Self::Real(_) => panic!("a real store is not listed whole"),
             Self::Memory(objects) => objects.snapshot(),
             Self::Remote(remote) => remote.store.snapshot(),
         }
@@ -495,6 +522,7 @@ impl TestBucket {
 
     fn requests(&self) -> u64 {
         match self {
+            Self::Real(remote) => remote.client().traffic().requests,
             Self::Memory(objects) => objects.requests(),
             Self::Remote(remote) => remote.store.requests(),
         }
@@ -3906,6 +3934,9 @@ mod grouped;
 
 #[path = "engine/starved.rs"]
 mod starved;
+
+#[path = "engine/bucket_bench.rs"]
+mod bucket_bench;
 
 #[path = "engine/shared_layer.rs"]
 mod shared_layer;

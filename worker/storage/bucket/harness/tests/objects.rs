@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use virtax_bucket::{
-    Addressing, Condition, Config, Credentials, Deadlines, ETag, Endpoint, Failure, Objects,
-    Probed, Provider, Read, Refusal, Remote, Secret, Service, FetchSettings, Wire, probe,
+    Addressing, Condition, Config, Credentials, Deadlines, ETag, Endpoint, Failure, FetchSettings,
+    Objects, Probed, Provider, Read, Refusal, Remote, Secret, Service, Wire, probe,
 };
 use virtax_bucket_harness::{Faults, Front, Latency, Proxy, Share};
 use virtax_bucket_store::{ACCESS_KEY, BUCKET, SECRET_KEY, Store, Wrong};
@@ -220,7 +220,10 @@ fn probed(wrong: Option<Wrong>) -> Result<Probed, Refusal> {
     }
     let probed = probe(&rig.objects, "p");
     assert!(
-        rig.store.keys().iter().all(|key| !key.starts_with("p/probe-")),
+        rig.store
+            .keys()
+            .iter()
+            .all(|key| !key.starts_with("p/probe-")),
         "the probe cleans up"
     );
     probed
@@ -229,13 +232,22 @@ fn probed(wrong: Option<Wrong>) -> Result<Probed, Refusal> {
 #[test]
 fn the_probe_finds_each_question_a_store_answers_wrongly() {
     assert_eq!(probed(None), Ok(Probed { conditional: true }));
-    assert!(matches!(probed(Some(Wrong::Ranges)), Err(Refusal::RangedRead(_))));
+    assert!(matches!(
+        probed(Some(Wrong::Ranges)),
+        Err(Refusal::RangedRead(_))
+    ));
     assert!(matches!(
         probed(Some(Wrong::StaleReads)),
         Err(Refusal::ReadAfterOverwrite(_))
     ));
-    assert_eq!(probed(Some(Wrong::IfAbsent)), Ok(Probed { conditional: false }));
-    assert_eq!(probed(Some(Wrong::IfMatch)), Ok(Probed { conditional: false }));
+    assert_eq!(
+        probed(Some(Wrong::IfAbsent)),
+        Ok(Probed { conditional: false })
+    );
+    assert_eq!(
+        probed(Some(Wrong::IfMatch)),
+        Ok(Probed { conditional: false })
+    );
 }
 
 #[test]

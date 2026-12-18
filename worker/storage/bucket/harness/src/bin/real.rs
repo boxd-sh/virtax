@@ -27,8 +27,8 @@ use rustls_platform_verifier::BuilderVerifierExt as _;
 use tokio::time::Instant;
 use virtax_bucket::{
     Addressing, Client, Condition, Config, Credentials, Deadlines, ETag, Endpoint, Error, Failed,
-    Fetcher, Hedge, InFlight, Key, METADATA, Provider, Secret, Service, FetchSettings, Token, Traffic,
-    Want, Wire,
+    FetchSettings, Fetcher, Hedge, InFlight, Key, METADATA, Provider, Secret, Service, Token,
+    Traffic, Want, Wire,
 };
 use virtax_bucket_harness::{Faults, Front, Proxy, Share, Upstream};
 
@@ -856,11 +856,34 @@ async fn dry() -> Result<Vec<Store>, Failure> {
     Ok(stores)
 }
 
+/// Serves a store under AWS's names on the loopback until killed: `general`
+/// (s3.eu-central-1.amazonaws.com) or `express` (a directory bucket in
+/// euc1-az1), for a dry run of what reaches real stores.
+async fn serve(kind: Option<&str>) -> Result<(), Failure> {
+    let (store, domain) = match kind {
+        Some("express") => (
+            virtax_bucket_store::Store::directory(Duration::from_secs(300)),
+            Endpoint::zonal("pool--euc1-az1--x-s3", "eu-central-1")?.host,
+        ),
+        _ => (
+            virtax_bucket_store::Store::new(),
+            "s3.eu-central-1.amazonaws.com".to_owned(),
+        ),
+    };
+    let (at, task) = store.serve_named(Some(&domain)).await?;
+    println!("serving {domain} at {at}");
+    task.await?;
+    Ok(())
+}
+
 fn main() -> Result<(), Failure> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    if let Some("serve") = args.first().map(String::as_str) {
+        return runtime.block_on(serve(args.get(1).map(String::as_str)));
+    }
     let (stores, out) = match args.first().map(String::as_str) {
         Some("dry") => (runtime.block_on(dry())?, args.get(1)),
         _ => (stores_from_env()?, args.first()),

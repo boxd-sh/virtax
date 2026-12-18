@@ -4,8 +4,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::time::Instant;
 use virtax_bucket::{
-    Addressing, Client, Condition, Config, Deadlines, Endpoint, Error, Fetcher, Key, Provider,
-    Service, FetchSettings, Wire,
+    Addressing, Client, Condition, Config, Deadlines, Endpoint, Error, FetchSettings, Fetcher, Key,
+    Provider, Service, Wire,
 };
 use virtax_bucket_harness::{Faults, Front, Metadata, Proxy, Share, key_of};
 use virtax_bucket_store::Store;

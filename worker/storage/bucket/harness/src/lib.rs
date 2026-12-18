@@ -5,6 +5,7 @@
 
 mod metadata;
 mod proxy;
+pub mod real;
 mod shape;
 mod tls;
 

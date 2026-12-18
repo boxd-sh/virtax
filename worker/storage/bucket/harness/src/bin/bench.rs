@@ -20,8 +20,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
 use virtax_bucket::{
-    Addressing, Client, Condition, Config, Credentials, Deadlines, Endpoint, Failed, Fetcher,
-    Hedge, InFlight, Key, Provider, Secret, Service, FetchSettings, Want, Wire,
+    Addressing, Client, Condition, Config, Credentials, Deadlines, Endpoint, Failed, FetchSettings,
+    Fetcher, Hedge, InFlight, Key, Provider, Secret, Service, Want, Wire,
 };
 use virtax_bucket_harness::{Faults, Front, Latency, Proxy, Rate, Share, certified, trusting};
 use virtax_bucket_store::{ACCESS_KEY, BUCKET, SECRET_KEY, Store};
