@@ -5446,6 +5446,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-bucket-harness"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "rustls",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "virtax-bucket",
+ "virtax-bucket-store",
+]
+
+[[package]]
 name = "virtax-bucket-store"
 version = "0.0.0"
 dependencies = [

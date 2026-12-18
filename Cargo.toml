@@ -33,6 +33,7 @@ members = [
     "worker/storage",
     "worker/storage/bucket",
     "worker/storage/bucket/store",
+    "worker/storage/bucket/harness",
     "worker/storage/pool",
     "worker/storage/pool/read",
     "worker/storage/pool/try",
