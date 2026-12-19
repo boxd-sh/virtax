@@ -791,25 +791,6 @@ fn table() -> Vec<Sent> {
         },
         Sent {
             code: Code::Unavailable,
-            sentence: "a device is not plugged into or taken from an arm64 machine while it runs yet",
-            name: "virtax.machine.NoPlugThere",
-            detail: model::NoPlugThere {
-                architecture: model::Architecture::Arm64 as i32,
-            }
-            .encode_to_vec(),
-            shown: &["architecture arm64"],
-            class: Class::Unavailable,
-            is: |e| {
-                matches!(
-                    e,
-                    Error::Unavailable(Unavailable::NoPlugThere {
-                        architecture: virtax::Architecture::Arm64
-                    })
-                )
-            },
-        },
-        Sent {
-            code: Code::Unavailable,
             sentence: "efi machines of arm64 are not there yet: the firmware for them is not part of virtax",
             name: "virtax.machine.NoFirmwareThere",
             detail: model::NoFirmwareThere {

@@ -1668,12 +1668,6 @@ pub enum Unavailable {
         /// The machine's architecture.
         architecture: Architecture,
     },
-    /// A device is not plugged into or taken from an arm64 machine while it runs yet: only while it is stopped, and
-    /// nothing is asked of it. Nothing was changed.
-    NoPlugThere {
-        /// The machine's architecture.
-        architecture: Architecture,
-    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -1711,9 +1705,6 @@ impl Unavailable {
             Self::NoFirmwareThere { .. } => {
                 "efi machines of arm64 are not there yet: the firmware for them is not part of virtax"
             }
-            Self::NoPlugThere { .. } => {
-                "a device is not plugged into or taken from an arm64 machine while it runs yet"
-            }
             Self::Other { reason, .. } => reason,
         }
     }
@@ -1750,7 +1741,7 @@ impl fmt::Display for Unavailable {
                 Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
             }
             Self::NoProvider => Said::new(self.reason()),
-            Self::NoFirmwareThere { architecture } | Self::NoPlugThere { architecture } => {
+            Self::NoFirmwareThere { architecture } => {
                 Said::new(self.reason()).field("architecture", architecture)
             }
             Self::Other { .. } => Said::new(self.reason()),
@@ -2589,12 +2580,6 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
                 disk: DiskId::from(it.disk.clone()),
                 disk_architecture: Architecture::of_wire(it.disk_architecture)?,
                 machine: Architecture::of_wire(it.machine)?,
-            })
-        }
-        "virtax.machine.NoPlugThere" => {
-            let it: model::NoPlugThere = decoded(bytes)?;
-            Error::Unavailable(Unavailable::NoPlugThere {
-                architecture: Architecture::of_wire(it.architecture)?,
             })
         }
         "virtax.machine.NoFirmwareThere" => {
