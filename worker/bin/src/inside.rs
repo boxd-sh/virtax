@@ -22,6 +22,9 @@ const FIRST_PAUSE: Duration = Duration::from_millis(50);
 /// again: a connection to init that went dead without a word never answers.
 const TRY: Duration = Duration::from_secs(20);
 const LONGEST: Duration = Duration::from_secs(60);
+/// The longest pause before a change init refused for now (a disk still in
+/// use inside the machine) is asked again: it may be free any moment.
+const REFUSED: Duration = Duration::from_secs(1);
 
 fn run(run: &model::Run) -> init::Run {
     init::Run {
@@ -179,14 +182,26 @@ pub async fn stop(socket: &std::path::Path, grace: Duration) -> anyhow::Result<(
     }
 }
 
-pub async fn tell(machine: String, socket: PathBuf, told: init::BeginRequest) {
+/// Tells init what the machine is to run: its first begin, or, once it has
+/// `begun`, a change of it (a disk or net that comes or goes).
+pub async fn tell(machine: String, socket: PathBuf, told: init::BeginRequest, begun: bool) {
     let begin = told.encode_to_vec();
-    keep_asking(machine, || once(&socket, &begin)).await;
+    keep_asking(machine, begun, || once(&socket, &begin)).await;
+}
+
+/// Whether init answered, refusing the change for now (FailedPrecondition:
+/// a disk still in use inside the machine): its words when it did.
+fn refused(error: &anyhow::Error) -> Option<&str> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<tonic::Status>())
+        .filter(|status| status.code() == tonic::Code::FailedPrecondition)
+        .map(tonic::Status::message)
 }
 
 /// Asks init to begin until it has, each try bounded by [`TRY`], whether the
 /// machine has just booted or was carried on from a point.
-async fn keep_asking<F, Asked>(machine: String, ask: F)
+async fn keep_asking<F, Asked>(machine: String, begun: bool, ask: F)
 where
     F: Fn() -> Asked,
     Asked: std::future::Future<Output = anyhow::Result<init::BeginAnswer>>,
@@ -212,8 +227,20 @@ where
                 }
                 return;
             }
-            Err(error) if tries == 1 => {
+            Err(error) if begun && refused(&error).is_some() => {
+                let said = refused(&error).unwrap_or_default();
+                match tries {
+                    1 => tracing::info!(%machine, "init refuses the change for now: {said}"),
+                    _ => {
+                        tracing::debug!(%machine, tries, "init refuses the change for now: {said}")
+                    }
+                }
+            }
+            Err(error) if tries == 1 && !begun => {
                 tracing::info!(%machine, "init did not answer the first begin; trying again: {error:#}");
+            }
+            Err(error) if tries == 1 => {
+                tracing::info!(%machine, "init did not take the change; trying again: {error:#}");
             }
             Err(error) if !warned && started.elapsed() < PATIENCE => {
                 tracing::info!(%machine, tries, "init does not answer yet: {error:#}");
@@ -237,6 +264,11 @@ where
         }
         tokio::time::sleep(pause).await;
         pause = longer(pause);
+        if begun {
+            // A change init refused for now is asked again soon: what held it
+            // (a writer on a disk going away) may end any moment.
+            pause = pause.min(REFUSED);
+        }
     }
 }
 
@@ -381,7 +413,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         tokio::time::timeout(
             Duration::from_secs(3600),
-            keep_asking("mch_carried".into(), ask),
+            keep_asking("mch_carried".into(), false, ask),
         )
         .await
         .expect("init is asked again after a try that hangs, and begins");
@@ -410,7 +442,7 @@ mod tests {
                 }
             }
         };
-        let asking = tokio::spawn(keep_asking("mch_silent".into(), ask));
+        let asking = tokio::spawn(keep_asking("mch_silent".into(), false, ask));
         tokio::time::sleep(PATIENCE + TRY * 2).await;
         let said =
             waiting::reason(&id, waiting::Source::Begin).expect("the machine says why it waits");
@@ -491,6 +523,37 @@ mod tests {
                     name_servers: vec!["10.64.0.1".into()],
                 },
             ]
+        );
+    }
+
+    /// A change init refuses for now (a disk still in use: FailedPrecondition)
+    /// is asked again within a second each time, not after a pause that grows
+    /// to a minute: once the disk is free it goes at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_init_refuses_for_now_is_asked_again_within_a_second() {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting = Arc::clone(&asked);
+        let ask = move || {
+            let tries = counting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                match tries {
+                    0..12 => Err(anyhow::Error::from(tonic::Status::failed_precondition(
+                        "the disk data at /data is in use inside the machine",
+                    ))),
+                    _ => Ok(init::BeginAnswer {
+                        began: "mch_changed".into(),
+                        unset: Vec::new(),
+                    }),
+                }
+            }
+        };
+        let started = tokio::time::Instant::now();
+        keep_asking("mch_changed".into(), true, ask).await;
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 13);
+        assert!(
+            started.elapsed() < Duration::from_secs(12),
+            "asked again within a second each time: {:?}",
+            started.elapsed()
         );
     }
 }
