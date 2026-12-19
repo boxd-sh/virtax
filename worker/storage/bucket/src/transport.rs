@@ -34,6 +34,10 @@ impl std::fmt::Debug for Wire {
 
 pub(crate) struct Connection {
     send: SendRequest<Full<Bytes>>,
+    /// Requests it answered whole before this one; 0 on a new connection.
+    pub(crate) served: u32,
+    /// When it was last given back to wait idle.
+    pub(crate) idle_since: Option<std::time::Instant>,
 }
 
 impl Connection {
@@ -126,7 +130,9 @@ impl Pool {
         self.open(tls_name).await
     }
 
-    pub(crate) fn give(&self, connection: Connection) {
+    pub(crate) fn give(&self, mut connection: Connection) {
+        connection.served = connection.served.saturating_add(1);
+        connection.idle_since = Some(std::time::Instant::now());
         if connection.is_open() {
             let mut idle = self.idle();
             if idle.len() < MOST_IDLE {
@@ -233,7 +239,11 @@ where
             tracing::debug!(%error, "a connection to the store ended");
         }
     });
-    Ok(Connection { send })
+    Ok(Connection {
+        send,
+        served: 0,
+        idle_since: None,
+    })
 }
 
 /// Sends a request and waits at most the first-byte deadline for its answer's head.

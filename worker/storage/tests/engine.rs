@@ -476,7 +476,11 @@ impl TestBucket {
         let remote = virtax_storage::bucket::Remote::start(
             config,
             settings,
-            std::num::NonZeroUsize::new(8).expect("not 0"),
+            std::env::var("VIRTAX_TEST_BUCKET_THREADS")
+                .ok()
+                .and_then(|threads| threads.parse().ok())
+                .and_then(std::num::NonZeroUsize::new)
+                .unwrap_or(std::num::NonZeroUsize::new(8).expect("not 0")),
         )
         .expect("the client starts");
         (Self::Real(Arc::new(remote)), prefix)
