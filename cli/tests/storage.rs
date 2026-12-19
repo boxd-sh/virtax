@@ -40,6 +40,8 @@ fn disk_lists_its_commands() {
         "get",
         "list",
         "update",
+        "pin",
+        "unpin",
         "wait",
         "remove",
     ] {
@@ -50,7 +52,7 @@ fn disk_lists_its_commands() {
 #[test]
 fn point_and_network_list_their_commands() {
     let points = usage(&["point", "--help"]);
-    for command in ["get", "list", "update", "wait", "remove"] {
+    for command in ["get", "list", "update", "pin", "unpin", "wait", "remove"] {
         assert!(points.contains(command), "{command}");
     }
     let networks = usage(&["network", "--help"]);
@@ -689,5 +691,75 @@ async fn a_connected_networks_targets_are_changed_and_a_networks_of_the_clusters
             && one.contains("import: None")
             && one.contains("export: Some(Targets { targets: [\"65000:7\"] })")),
         "{heard:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pinned_disk_says_how_far_the_cluster_has_got() {
+    let fake = serve("127.41.0.41").await;
+    let output = fake.vx(&["disk", "pin", "d-1"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("\n   Pinned: on 1 of 2 workers: worker-2 is fetching it\n"),
+        "{}",
+        text(&output.stdout)
+    );
+    let output = fake.vx(&["disk", "pin", "d-1", "--json"]).await;
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(
+        answer["pinned"],
+        serde_json::json!({ "on": ["worker-1"], "workers": 2, "waiting": "worker-2 is fetching it" })
+    );
+    let output = fake.vx(&["disk", "unpin", "d-1"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        !text(&output.stdout).contains("Pinned"),
+        "{}",
+        text(&output.stdout)
+    );
+    let output = fake.vx(&["disk", "unpin", "d-1", "--json"]).await;
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert!(answer.get("pinned").is_none(), "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pin_a_worker_has_no_room_for_is_refused_naming_the_worker() {
+    let fake = serve("127.41.0.42").await;
+    let output = fake.vx(&["disk", "pin", "d-full"]).await;
+    assert_eq!(output.status.code(), Some(5));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        text(&output.stderr),
+        "error: a worker's own disk has no room to keep all of it\n  lacks: 3221225472\n  worker: worker-2\n"
+    );
+    let output = fake.vx(&["disk", "pin", "d-full", "--json"]).await;
+    let problem: serde_json::Value = serde_json::from_slice(&output.stderr).expect("JSON");
+    assert_eq!(
+        problem,
+        serde_json::json!({
+            "failure": "exhausted",
+            "reason": "a worker's own disk has no room to keep all of it",
+            "worker": "worker-2",
+            "lacks": 3_221_225_472_u64,
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_point_pinned_on_every_worker_says_so() {
+    let fake = serve("127.41.0.43").await;
+    let output = fake.vx(&["point", "pin", "p-1"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("Pinned: on every worker\n"),
+        "{}",
+        text(&output.stdout)
+    );
+    let output = fake.vx(&["point", "unpin", "p-1"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        !text(&output.stdout).contains("Pinned"),
+        "{}",
+        text(&output.stdout)
     );
 }
