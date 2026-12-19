@@ -308,47 +308,47 @@ fn a_store_with_latency_is_waited_for_and_reads_in_parallel() {
 }
 
 #[test]
-fn a_segment_given_back_has_its_pieces_deleted_and_reads_as_zeroes_after() {
+fn a_segment_given_back_keeps_its_pieces_for_whoever_reads_it_still() {
     let objects = Arc::new(MemoryObjects::default());
     let pool = pool(&objects);
-    pool.write(SEGMENT, &pattern(4, (5 * MIB) as usize))
-        .unwrap();
+    let written = pattern(4, (5 * MIB) as usize);
+    pool.write(SEGMENT, &written).unwrap();
     pool.write(0, &pattern(5, 4096)).unwrap();
     pool.flush().unwrap();
     assert_eq!(objects.keys().len(), 3);
+    let requests = objects.requests();
     pool.give_back(SEGMENT, SEGMENT).unwrap();
     assert_eq!(
-        objects.keys(),
-        vec!["cluster/pool-a/00000000/00"],
-        "only the segment given back is let go of"
+        objects.requests(),
+        requests,
+        "nothing deleted, nothing asked"
     );
-    let mut read = vec![1; 8192];
-    pool.read(SEGMENT + 4 * MIB, &mut read).unwrap();
-    assert!(
-        read.iter().all(|byte| *byte == 0),
-        "the tail it held is forgotten with the segment"
+    assert_eq!(objects.keys().len(), 3, "the pieces stay in the bucket");
+    let follower = self::pool(&objects);
+    let mut read = vec![0; 8192];
+    follower.read(SEGMENT + 4 * MIB, &mut read).unwrap();
+    assert_eq!(
+        differs(&read, &written[4 * MIB as usize..4 * MIB as usize + 8192]),
+        None,
+        "one that has not learned of the give-back reads it as it was"
     );
 }
 
 #[test]
-fn a_give_back_the_store_does_not_take_is_said_once_its_patience_is_spent() {
+fn a_give_back_forgets_the_tail_it_held_and_answers_its_waiting_writes() {
     let objects = Arc::new(MemoryObjects::default());
-    let mut settings = Settings::new("p", SEGMENT, SEGMENT);
-    settings.patience = Duration::from_millis(500);
-    let pool = BucketPool::new(Arc::new(Arc::clone(&objects)), settings);
+    let pool = pool(&objects);
     pool.write(0, &pattern(1, 4096)).unwrap();
     pool.flush().unwrap();
-    objects.set_broken(true);
-    let started = Instant::now();
-    let failed = pool.give_back(0, SEGMENT).expect_err("the store is broken");
-    assert!(
-        failed.0.contains("16 pieces not deleted") || failed.0.contains("of 16"),
-        "{failed}"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        started.elapsed()
+    pool.write(4096, &pattern(2, 4096)).unwrap();
+    pool.give_back(0, SEGMENT).unwrap();
+    pool.flush().unwrap();
+    assert_eq!(
+        objects
+            .get("cluster/pool-a/00000000/00")
+            .map(|tail| tail.len()),
+        Some(4096),
+        "what it held of the segment given back is not put after"
     );
 }
 
