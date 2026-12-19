@@ -76,7 +76,13 @@ sudo ip link set $tap up
 run boot VIRTAX_TRY_CPUS=4 VIRTAX_TRY_TAP=$tap VIRTAX_TRY_ADDRESS=$network.2 VIRTAX_TRY_HOST=$network.1
 run carry
 run assets VIRTAX_TRY_BUSYBOX="$work/busybox/usr/bin/busybox"
-run resize
+# resize gets a root whose init brings each processor the vmm gives online, as resize-on-worker's does: the
+# machine's own count is what the test asserts.
+sed -n '/^cat >"\$root\/init" <<.INIT.$/,/^INIT$/p' "$here/resize-on-worker" | sed '1d;$d' >"$made/onlining"
+rm -rf "$made/resize" && mkdir "$made/resize" && tar -xzf "$work/alpine.tar.gz" -C "$made/resize"
+install -m 755 "$made/onlining" "$made/resize/init"
+mkfs.ext4 -q -F -L virtax-root -d "$made/resize" "$work/resize.ext4" 256M
+run resize VIRTAX_TRY_ROOT="$work/resize.ext4"
 
 if [ -n "${VIRTAX_TRY_INIT_ASSETS:-}" ]; then
     inside=$work/inside
