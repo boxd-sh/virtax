@@ -144,7 +144,9 @@ fn judged(now: Machine, until: Until, asked: Option<Doing>) -> Option<Arrival> {
             Some(Arrival::Overtaken(now))
         }
         Until::Moved
-            if now.moving.is_none() && matches!(now.phase, Phase::Running | Phase::Paused) =>
+            if now.moving.is_none()
+                && now.arriving.is_none()
+                && matches!(now.phase, Phase::Running | Phase::Paused) =>
         {
             Some(Arrival::Arrived(now))
         }

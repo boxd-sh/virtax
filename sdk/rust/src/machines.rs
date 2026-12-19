@@ -1317,7 +1317,9 @@ impl Move {
         })
     }
 
-    /// Asks, then waits until the machine runs, or is paused, where it went: see [`Arriving`].
+    /// Asks, then waits until the machine runs, or is paused, where it went: see [`Arriving`]. It has got there only
+    /// once the worker it went to no longer holds it as arriving: until then the worker it came from can still bring
+    /// it back, and a move brought back ends in its call-off.
     pub fn wait(self) -> Arriving {
         let request = match self.request() {
             Ok(request) => request,
