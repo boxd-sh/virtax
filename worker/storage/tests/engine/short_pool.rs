@@ -754,13 +754,16 @@ fn a_return_held_behind_a_tail_with_no_place_is_not_room_on_its_way() {
 /// reserve (its question for the tail's first place answered only then)
 /// and the guest's first two writes past the tail appended before the layer
 /// sees the pool short (the worker's room not looked at, no place refused it
-/// yet): they begin a segment of their own, and the third waits. A MiB a
-/// write fills three quarters of a segment, so what the layer holds then
-/// needs nine segments, copied or not, and it holds eight: the cleaner may
-/// copy into the room the waiting write needs, but nothing it copies makes
-/// a ninth. The write waits for room from outside and nothing spins: the
-/// log's end and what is pushed hold still, and the engine says the volume
-/// waits. One segment from outside lets every write end.
+/// yet): they begin a segment of their own, and the third waits. Copied in
+/// steps of 256 KiB, about 3.8 MiB to a segment, what the layer holds would
+/// fit in the eight segments it holds; reaching that takes a ninth place on
+/// the way. A loan places the whole tail at once: with four segments to
+/// place and two returns, each segment the cleaner begins empties about one
+/// and a third of the light ones and is one more to place, so the returns
+/// never reach what is needed. The write waits for room from outside and
+/// nothing spins: the log's end and what is pushed hold still, and the
+/// engine says the volume waits. One segment from outside lets every write
+/// end.
 #[test]
 fn a_layer_a_segment_short_of_its_room_when_its_push_lagged_waits_for_one_from_outside() {
     let place = short_place(32);
@@ -874,6 +877,7 @@ fn a_layer_a_segment_short_of_its_room_when_its_push_lagged_waits_for_one_from_o
         Some(true),
         "its tail lacks more than it gives back: {waits:?}"
     );
+    // The ninth place the way to the end state takes.
     hand_back(&place, 1);
     let model = within_a_minute("the guest's write once a segment came", move || {
         writing.join().expect("the writes")

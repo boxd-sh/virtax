@@ -1092,9 +1092,6 @@ impl Engine {
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
     }
 
-    /// Holds every live layer's cleaning, or lets it go on, for a test that
-    /// builds a log over its bound while the pool has room.
-    #[cfg(feature = "testing")]
     /// The last decisions about room of layer `name`, open here.
     #[cfg(feature = "testing")]
     pub fn traced(&self, name: &LayerName) -> Vec<String> {
@@ -1105,12 +1102,16 @@ impl Engine {
 
     /// Holds, for a test, the looks at the worker's room that tell live
     /// layers the pool is short; or lets them go on.
+    #[cfg(feature = "testing")]
     pub fn hold_looks(&self, held: bool) {
         self.shared
             .looks_held
             .store(held, std::sync::atomic::Ordering::Release);
     }
 
+    /// Holds every live layer's cleaning, or lets it go on, for a test that
+    /// builds a log over its bound while the pool has room.
+    #[cfg(feature = "testing")]
     pub fn hold_cleaning(&self, held: bool) {
         self.shared
             .cleaning_held
