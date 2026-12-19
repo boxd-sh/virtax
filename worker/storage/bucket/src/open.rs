@@ -62,6 +62,30 @@ fn endpoint(url: &str) -> Result<Endpoint, String> {
     })
 }
 
+/// Whether `host` is AWS S3, general purpose (`s3.<region>.amazonaws.com`,
+/// with or without the bucket's name before it) or S3 Express One Zone
+/// (`s3express-<zone>.<region>.amazonaws.com`): the stores measured.
+fn measured(host: &str) -> bool {
+    let Some(name) = host.strip_suffix(".amazonaws.com") else {
+        return false;
+    };
+    name.split('.')
+        .any(|label| label == "s3" || label.starts_with("s3express-"))
+}
+
+/// What the storage server says at each start of a bucket pool volume on a
+/// store that passed the probe but is not one of those measured.
+#[must_use]
+pub fn at_risk(source: &Source) -> Option<String> {
+    let host = endpoint(&source.endpoint).ok()?.host;
+    (!measured(&host)).then(|| {
+        format!(
+            "the bucket pool volume's store at {} is not AWS S3 (general purpose or Express One Zone), the stores measured: it passed the probe and is served at its operator's own risk",
+            source.endpoint
+        )
+    })
+}
+
 /// Opens the bucket pool volume `source` says, whose segments are `segment`
 /// bytes: refused when the bucket fails the probe.
 ///
@@ -96,6 +120,9 @@ pub fn open(source: &Source, segment: u64) -> Result<BucketPool, String> {
     )
     .map_err(|error| format!("the bucket's client cannot start: {error}"))?;
     let probed = crate::probe(&remote, &source.prefix).map_err(|refused| refused.to_string())?;
+    if let Some(said) = at_risk(source) {
+        tracing::warn!(endpoint = source.endpoint, bucket = source.bucket, "{said}");
+    }
     let mut settings = Settings::new(source.prefix.clone(), source.size, segment);
     settings.conditional = probed.conditional;
     Ok(BucketPool::new(Arc::new(remote), settings))
@@ -116,5 +143,37 @@ mod tests {
             443
         );
         assert!(endpoint("http://store.example").is_err());
+    }
+
+    #[test]
+    fn a_store_not_aws_s3_is_said_at_its_operators_own_risk() {
+        let at = |endpoint: &str| Source {
+            endpoint: endpoint.to_owned(),
+            bucket: String::from("pool"),
+            prefix: String::from("cluster/pool-a"),
+            region: String::from("eu-central-1"),
+            size: 1 << 30,
+            key: None,
+        };
+        for aws in [
+            "https://s3.eu-central-1.amazonaws.com",
+            "https://pool.s3.eu-central-1.amazonaws.com/",
+            "https://s3express-euc1-az1.eu-central-1.amazonaws.com",
+            "https://pool--euc1-az1--x-s3.s3express-euc1-az1.eu-central-1.amazonaws.com",
+        ] {
+            assert_eq!(at_risk(&at(aws)), None, "{aws} is a store measured");
+        }
+        for other in [
+            "https://store.example:9443",
+            "https://hp.latitude.sh",
+            "https://s3.eu-central-1.amazonaws.com.example",
+            "https://storage.googleapis.com",
+        ] {
+            let said = at_risk(&at(other)).expect("said");
+            assert!(
+                said.contains(other) && said.contains("operator's own risk"),
+                "{said}"
+            );
+        }
     }
 }
