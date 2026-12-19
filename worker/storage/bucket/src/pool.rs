@@ -194,6 +194,10 @@ struct State {
 
 struct Inner {
     objects: Arc<dyn Objects>,
+    /// Run once between a write's holding of a piece and its taking of it,
+    /// for a test that lets the piece go there.
+    #[cfg(test)]
+    between: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     settings: Settings,
     state: Mutex<State>,
     changed: Condvar,
@@ -241,6 +245,8 @@ impl BucketPool {
         Self {
             inner: Arc::new(Inner {
                 objects,
+                #[cfg(test)]
+                between: Mutex::new(None),
                 settings,
                 state: Mutex::default(),
                 changed: Condvar::new(),
@@ -442,9 +448,24 @@ impl BucketPool {
         }
         let mut puts = Vec::new();
         for (id, within, from, len) in spans {
-            self.inner
-                .ensure(id, within == 0 && len == self.inner.piece())?;
-            let mut state = self.inner.lock();
+            // Held, then taken under the lock it is written under: a piece let
+            // go of between the two (put whole and clean, a kept tail let go,
+            // forgotten) is held again.
+            let mut state = loop {
+                let fresh = self
+                    .inner
+                    .ensure(id, within == 0 && len == self.inner.piece())?;
+                #[cfg(test)]
+                self.inner.after_ensure();
+                let mut state = self.inner.lock();
+                if state.pieces.contains_key(&id) || state.fenced.is_some() {
+                    break state;
+                }
+                // Held as empty, it is empty still: never read from the bucket.
+                if fresh {
+                    state.fresh.insert(id);
+                }
+            };
             if let Some(why) = &state.fenced {
                 return Err(BucketError(why.clone()));
             }
@@ -613,6 +634,18 @@ impl BucketPool {
 }
 
 impl Inner {
+    #[cfg(test)]
+    fn after_ensure(&self) {
+        let between = self
+            .between
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(between) = between {
+            between();
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -685,11 +718,12 @@ impl Inner {
         }
     }
 
-    fn ensure(self: &Arc<Self>, id: u64, whole: bool) -> Result<(), BucketError> {
+    /// Answers whether it was held as empty, a fresh piece.
+    fn ensure(self: &Arc<Self>, id: u64, whole: bool) -> Result<bool, BucketError> {
         let fresh = {
             let mut state = self.lock();
             if state.pieces.contains_key(&id) {
-                return Ok(());
+                return Ok(false);
             }
             state.fresh.remove(&id)
         };
@@ -733,7 +767,7 @@ impl Inner {
             waiting: Vec::new(),
             answering: Vec::new(),
         });
-        Ok(())
+        Ok(fresh)
     }
 
     /// Begins the put of piece `id`, unless one is under way.
@@ -1062,3 +1096,16 @@ type CountedDone = Box<dyn FnOnce(Result<(Vec<u8>, usize), BucketError>) + Send>
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+impl BucketPool {
+    /// Runs `between` once, the next time a write has held a piece and not
+    /// yet taken it.
+    fn between_ensure_and_write(&self, between: impl FnOnce() + Send + 'static) {
+        *self
+            .inner
+            .between
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(between));
+    }
+}

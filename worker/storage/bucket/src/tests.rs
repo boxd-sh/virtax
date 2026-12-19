@@ -879,3 +879,50 @@ fn a_worker_that_let_go_writes_a_tail_again_on_what_another_worker_wrote() {
     );
     assert_eq!(differs(&tail[8192..], &pattern(3, 4096)), None);
 }
+
+#[test]
+fn a_piece_let_go_between_its_holding_and_its_write_is_held_again() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    pool.write(0, &pattern(1, 8192)).unwrap();
+    pool.flush().unwrap();
+    let letting_go = pool.clone();
+    pool.between_ensure_and_write(move || letting_go.forget(0, SEGMENT));
+    pool.write(8192, &pattern(2, 4096)).unwrap();
+    pool.flush().unwrap();
+    let tail = objects.get("cluster/pool-a/00000000/00").unwrap();
+    assert_eq!(
+        differs(&tail[..8192], &pattern(1, 8192)),
+        None,
+        "what was there stays"
+    );
+    assert_eq!(
+        differs(&tail[8192..], &pattern(2, 4096)),
+        None,
+        "the write is in"
+    );
+}
+
+#[test]
+fn a_fresh_piece_let_go_before_its_write_is_held_empty_again() {
+    let objects = Arc::new(MemoryObjects::default());
+    objects.put(
+        "cluster/pool-a/00000001/00",
+        bytes::Bytes::from(pattern(7, 4 * MIB as usize)),
+    );
+    let pool = pool(&objects);
+    pool.fresh(SEGMENT, SEGMENT);
+    let letting_go = pool.clone();
+    pool.between_ensure_and_write(move || letting_go.forget(SEGMENT, SEGMENT));
+    let gets = objects.gets();
+    pool.write(SEGMENT, &pattern(8, 4096)).unwrap();
+    pool.flush().unwrap();
+    assert_eq!(objects.gets(), gets, "nothing of the bucket is read");
+    assert_eq!(
+        objects
+            .get("cluster/pool-a/00000001/00")
+            .map(|piece| piece.len()),
+        Some(4096),
+        "only what was written"
+    );
+}
