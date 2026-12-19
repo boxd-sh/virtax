@@ -58,6 +58,32 @@ pub struct FetchSettings {
     pub join_gap: u64,
     pub first_back_off: Duration,
     pub most_back_off: Duration,
+    /// The most bytes of reads on their way at once: the store's own knee,
+    /// past which more in flight reads no faster and waits longer. Reads
+    /// under `SMALL_READ` are not counted against it; the count of requests
+    /// in flight grows, as it adapts, only as far as this lets it.
+    pub bytes_in_flight: u64,
+}
+
+/// A read under this many bytes is not held to `bytes_in_flight`: a header,
+/// a guest's small read.
+pub const SMALL_READ: u64 = 64 << 10;
+
+impl FetchSettings {
+    /// As measured on 19 December 2026 (notes/s3-pool.md): S3 Express One
+    /// Zone reads fastest with 64 pieces of 4 MiB in flight, 256 MiB, and
+    /// slower past it; a general purpose bucket still reads faster at 256,
+    /// 1 GiB.
+    #[must_use]
+    pub fn for_service(service: crate::Service) -> Self {
+        Self {
+            bytes_in_flight: match service {
+                crate::Service::S3Express => 256 << 20,
+                _ => 1 << 30,
+            },
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for FetchSettings {
@@ -78,6 +104,7 @@ impl Default for FetchSettings {
             join_gap: 64 << 10,
             first_back_off: Duration::from_millis(20),
             most_back_off: Duration::from_secs(1),
+            bytes_in_flight: 256 << 20,
         }
     }
 }
@@ -103,6 +130,9 @@ pub struct Counts {
     pub hedges: u64,
     pub hedges_won: u64,
     pub in_flight_limit: u64,
+    /// The most bytes of reads held to `bytes_in_flight` that were on their
+    /// way at once.
+    pub bytes_in_flight_most: u64,
 }
 
 /// Reads and writes with deadlines in place of errors: what can be asked again
@@ -116,6 +146,8 @@ struct Inner {
     client: Client,
     settings: FetchSettings,
     limit: Arc<Limit>,
+    /// `bytes_in_flight`, in KiB.
+    bytes: Arc<Semaphore>,
     learned: Arc<Mutex<Learned>>,
     random: Mutex<u64>,
     counts: Counters,
@@ -128,6 +160,8 @@ struct Counters {
     slowed: AtomicU64,
     hedges: AtomicU64,
     hedges_won: AtomicU64,
+    bytes_now: AtomicU64,
+    bytes_most: AtomicU64,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -171,6 +205,9 @@ impl Fetcher {
                     settings.in_flight,
                     settings.first_back_off,
                     settings.most_back_off,
+                )),
+                bytes: Arc::new(Semaphore::new(
+                    usize::try_from(settings.bytes_in_flight.div_ceil(1024)).unwrap_or(usize::MAX),
                 )),
                 client,
                 settings,
@@ -415,6 +452,7 @@ impl Fetcher {
             hedges: counts.hedges.load(Ordering::Relaxed),
             hedges_won: counts.hedges_won.load(Ordering::Relaxed),
             in_flight_limit: u64::try_from(self.inner.limit.limit()).unwrap_or(u64::MAX),
+            bytes_in_flight_most: counts.bytes_most.load(Ordering::Relaxed),
         }
     }
 }
@@ -456,12 +494,50 @@ fn plan<'a, 'b>(wants: &'b mut [Want<'a>], settings: &FetchSettings) -> Vec<Read
     reads
 }
 
+/// Bytes of a read held against `bytes_in_flight` until it ends.
+struct BytesHeld<'a> {
+    _permit: OwnedSemaphorePermit,
+    bytes: u64,
+    counts: &'a Counters,
+}
+
+impl Drop for BytesHeld<'_> {
+    fn drop(&mut self) {
+        self.counts
+            .bytes_now
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 impl Inner {
+    /// Waits for room for a read of `span` bytes under `bytes_in_flight`; a
+    /// small read takes none. A read larger than the bound takes all of it.
+    async fn bytes_for(&self, span: u64) -> Option<BytesHeld<'_>> {
+        if span < SMALL_READ {
+            return None;
+        }
+        let total = self.settings.bytes_in_flight.div_ceil(1024).max(1);
+        let units = span.div_ceil(1024).min(total);
+        let permit = Arc::clone(&self.bytes)
+            .acquire_many_owned(u32::try_from(units).unwrap_or(u32::MAX))
+            .await
+            .ok()?;
+        let bytes = units * 1024;
+        let now = self.counts.bytes_now.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        self.counts.bytes_most.fetch_max(now, Ordering::AcqRel);
+        Some(BytesHeld {
+            _permit: permit,
+            bytes,
+            counts: &self.counts,
+        })
+    }
+
     async fn read(&self, read: &mut Read<'_, '_>, by: Instant) -> Result<u64, Failed> {
         let mut tries = 0;
         let mut last = None;
         loop {
             let attempt = timeout_at(by, async {
+                let _bytes = self.bytes_for(read.span()).await;
                 let permit = self.limit.acquire().await;
                 self.attempt(read, permit).await
             })

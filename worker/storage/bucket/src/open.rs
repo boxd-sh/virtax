@@ -113,9 +113,10 @@ pub fn open(source: &Source, segment: u64) -> Result<BucketPool, String> {
         wire: Wire::Tls(Arc::new(tls)),
         deadlines: crate::Deadlines::default(),
     };
+    let settings = FetchSettings::for_service(config.service);
     let remote = Remote::start(
         config,
-        FetchSettings::default(),
+        settings,
         NonZeroUsize::new(THREADS).expect("not zero"),
     )
     .map_err(|error| format!("the bucket's client cannot start: {error}"))?;

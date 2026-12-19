@@ -435,3 +435,94 @@ async fn a_conditional_write_retried_after_a_reset_is_unsure() {
         "{again:?}"
     );
 }
+
+#[tokio::test]
+async fn reads_are_held_to_the_bytes_in_flight_and_small_ones_are_not() {
+    let rig = rig(
+        Faults {
+            first_byte: Latency::Fixed(Duration::from_millis(20)),
+            ..Faults::default()
+        },
+        FetchSettings {
+            part: NonZeroU64::new(MIB as u64).expect("not 0"),
+            in_flight: InFlight::Fixed(NonZeroUsize::new(64).expect("not 0")),
+            hedge: Hedge::Off,
+            bytes_in_flight: 8 << 20,
+            ..FetchSettings::default()
+        },
+    )
+    .await;
+    let object = pattern(32 * MIB);
+    rig.store.insert("p/a", object.clone());
+    let a = key("p/a");
+    let reads = (0..32).map(|n| {
+        let (a, object) = (&a, &object);
+        let fetcher = &rig.fetcher;
+        async move {
+            let mut into = vec![0; MIB];
+            fetcher
+                .fetch(
+                    &mut [Want {
+                        key: a,
+                        at: (n * MIB) as u64,
+                        into: &mut into,
+                    }],
+                    soon(10),
+                )
+                .await
+                .expect("read");
+            assert_eq!(into, object[n * MIB..(n + 1) * MIB]);
+        }
+    });
+    futures_util::future::join_all(reads).await;
+    let most = rig.fetcher.counts().bytes_in_flight_most;
+    assert!(
+        most > 0 && most <= 8 << 20,
+        "32 reads of 1 MiB at once, 64 allowed in flight: at most 8 MiB on their way, {most}"
+    );
+    // Small reads take nothing of the bound: 64 of them go at once.
+    let started = std::time::Instant::now();
+    let small = (0..64).map(|n| {
+        let a = &a;
+        let fetcher = &rig.fetcher;
+        async move {
+            let mut into = vec![0; 4096];
+            fetcher
+                .fetch(
+                    &mut [Want {
+                        key: a,
+                        at: (n * 4096) as u64,
+                        into: &mut into,
+                    }],
+                    soon(10),
+                )
+                .await
+                .expect("a small read");
+        }
+    });
+    futures_util::future::join_all(small).await;
+    assert_eq!(
+        rig.fetcher.counts().bytes_in_flight_most,
+        most,
+        "small reads are not counted"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(400),
+        "64 small reads of 20 ms each went at once, not in turn: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn each_store_kind_has_the_bytes_in_flight_measured_for_it() {
+    assert_eq!(
+        FetchSettings::for_service(virtax_bucket::Service::S3Express).bytes_in_flight,
+        256 << 20,
+        "S3 Express One Zone: its knee, 64 pieces of 4 MiB"
+    );
+    assert_eq!(
+        FetchSettings::for_service(virtax_bucket::Service::S3).bytes_in_flight,
+        1 << 30,
+        "a general purpose bucket: still faster at 256 pieces"
+    );
+}
