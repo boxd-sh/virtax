@@ -185,7 +185,7 @@ fn written(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Usage {
     pub load: f64,
     pub cpu: f64,
@@ -200,6 +200,9 @@ pub struct Usage {
     pub disk_used: Option<u64>,
     pub disk_unpushed: Option<u64>,
     pub disk_cached: Option<u64>,
+    /// How far each layer ordered pinned is on the worker's own disk, as its
+    /// storage server last told it.
+    pub pinned: Vec<crate::proto::PinnedHere>,
 }
 
 type Up = NodesClient<InterceptedService<crate::traced::Up, Carry>>;
@@ -1263,6 +1266,7 @@ impl nodes_server::Nodes for Nodes {
                     disk_used: usage.disk_used,
                     disk_unpushed: usage.disk_unpushed,
                     disk_cached: usage.disk_cached,
+                    pinned: usage.pinned.clone(),
                 },
             );
         }

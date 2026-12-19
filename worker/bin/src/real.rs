@@ -354,7 +354,7 @@ fn usage_request(
         from: node.0.clone(),
         usage: Some(cluster::Usage {
             has: Some(virtax_cluster::host_has()),
-            pinned: Vec::new(),
+            pinned: usage.pinned.clone(),
             endpoint: None,
             networks: Vec::new(),
             load: usage.load,
@@ -4914,6 +4914,7 @@ mod tests {
                     disk_used: None,
                     disk_unpushed: None,
                     disk_cached: None,
+                    pinned: Vec::new(),
                 },
                 overcommit,
                 &[],
@@ -4942,6 +4943,42 @@ mod tests {
     }
 
     #[test]
+    fn every_usage_report_carries_what_the_storage_server_said_of_each_pinned_layer() {
+        let pinned = vec![cluster::PinnedHere {
+            of: Some(cluster::StoredLayerName {
+                name: Some(cluster::stored_layer_name::Name::Disk("image".into())),
+            }),
+            whole: false,
+            lacks: Some(4096),
+        }];
+        let usage = usage_request(
+            &NodeName::from("worker-0"),
+            &Usage {
+                load: 0.0,
+                cpu: 0.0,
+                memory: 0.0,
+                cpus: 8,
+                memory_total: 32 << 30,
+                memory_in_use: None,
+                memory_reclaimable: None,
+                memory_put_away: None,
+                put_away_room: None,
+                disk: None,
+                disk_used: None,
+                disk_unpushed: None,
+                disk_cached: None,
+                pinned: pinned.clone(),
+            },
+            virtax_cluster::Overcommit::default(),
+            &[],
+            &BTreeMap::new(),
+        )
+        .usage
+        .expect("a usage");
+        assert_eq!(usage.pinned, pinned);
+    }
+
+    #[test]
     fn every_usage_report_carries_the_workers_stretches_of_the_pool_and_the_segment_size() {
         let usage = usage_request(
             &NodeName::from("worker-0"),
@@ -4959,6 +4996,7 @@ mod tests {
                 disk_used: None,
                 disk_unpushed: None,
                 disk_cached: None,
+                pinned: Vec::new(),
             },
             virtax_cluster::Overcommit::default(),
             &[Stretch {
@@ -5054,9 +5092,10 @@ mod tests {
             disk_used: Some(300 << 30),
             disk_unpushed: Some(2 << 30),
             disk_cached: Some(200 << 30),
+            pinned: Vec::new(),
         })
         .await;
-        let sent = usages.lock().unwrap().get("worker-0").copied();
+        let sent = usages.lock().unwrap().get("worker-0").cloned();
         assert_eq!(
             sent,
             Some(Usage {
@@ -5073,6 +5112,7 @@ mod tests {
                 disk_used: Some(300 << 30),
                 disk_unpushed: Some(2 << 30),
                 disk_cached: Some(200 << 30),
+                pinned: Vec::new(),
             })
         );
         stop.cancel();
@@ -5147,7 +5187,7 @@ mod tests {
             "the control node hears what the worker's build applies within a moment of its start, not {} s after",
             crate::measure::EVERY.as_secs()
         );
-        let told = control.usage().lock().unwrap().get("worker-0").copied();
+        let told = control.usage().lock().unwrap().get("worker-0").cloned();
         assert_eq!(told.map(|usage| usage.cpu), Some(0.0));
         stop.cancel();
         measuring.await.unwrap().unwrap();
