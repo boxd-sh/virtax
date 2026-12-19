@@ -845,6 +845,10 @@ mod tests {
             at: "10.0.0.7".to_owned(),
             kind: proto::NodeKind::Worker as i32,
             applies: Some(virtax_cluster::APPLIES),
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         }))
         .await;
         for id in ["mch_z", "mch_m", "mch_a"] {

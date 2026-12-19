@@ -190,12 +190,17 @@ impl Service for Api {
             learner::Kind::Ingress(ingress) => (NodeKind::Ingress, &ingress.name, &ingress.at),
             learner::Kind::Worker(worker) => (NodeKind::Worker, &worker.name, &worker.at),
         };
+        let has = self
+            .cluster
+            .has_said(name)
+            .filter(|_| virtax_cluster::rules::eighth(&self.state()));
         let member: Member = self
             .propose(Change::Join(JoinNode {
                 name: name.clone(),
                 at: at.clone(),
                 kind: kind as i32,
                 applies: Some(applies),
+                has,
             }))
             .await?;
         let learner = match node {
@@ -955,13 +960,17 @@ pub fn totals(state: &virtax_cluster::state::State) -> Totals {
 }
 
 /// The totals of each architecture the cluster's workers or machines are
-/// of, x86-64 first: what each architecture has to place machines on.
+/// of, x86-64 first: what each architecture has to place machines on. Every
+/// worker member counts, whatever its membership, placement or health; below
+/// the eighth rules, where every worker is x86-64, the x86-64 row is there
+/// with none.
 fn by_architecture(
     state: &virtax_cluster::state::State,
     workers: &[&virtax_cluster::proto::Member],
 ) -> Vec<virtax_control_api::cluster::ArchitectureTotals> {
     use virtax_cluster::apply::architecture::{has_of, needs_of};
     use virtax_machine::proto::Architecture;
+    let below_eighth = !virtax_cluster::rules::eighth(state);
     [Architecture::X8664, Architecture::Arm64]
         .into_iter()
         .map(|architecture| architecture as i32)
@@ -975,8 +984,9 @@ fn by_architecture(
                 .in_order()
                 .filter(|machine| needs_of(machine).architecture == architecture)
                 .count();
-            (!ours.is_empty() || machines > 0 || architecture == Architecture::X8664 as i32).then(
-                || virtax_control_api::cluster::ArchitectureTotals {
+            let x86 = architecture == Architecture::X8664 as i32;
+            (!ours.is_empty() || machines > 0 || (x86 && below_eighth)).then(|| {
+                virtax_control_api::cluster::ArchitectureTotals {
                     architecture,
                     workers: u32::try_from(ours.len()).unwrap_or(u32::MAX),
                     machines: u32::try_from(machines).unwrap_or(u32::MAX),
@@ -987,8 +997,8 @@ fn by_architecture(
                         .sum(),
                     memory: ours.iter().filter_map(|member| member.memory_total).sum(),
                     memory_used: ours.iter().filter_map(|member| member.memory_in_use).sum(),
-                },
-            )
+                }
+            })
         })
         .collect()
 }

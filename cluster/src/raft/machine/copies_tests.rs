@@ -49,6 +49,10 @@ fn change(index: u64, dice: &mut Dice) -> Kind {
             at: format!("10.0.{}.{}", index / 200, index % 200),
             kind: proto::NodeKind::Worker as i32,
             applies: Some(crate::APPLIES),
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         }),
         1 => Kind::Drain(proto::DrainNode {
             node: format!("w{}", earlier(dice)),
@@ -194,6 +198,10 @@ impl Story {
                 at: String::from("10.0.0.1"),
                 kind: proto::NodeKind::Worker as i32,
                 applies: Some(crate::APPLIES),
+                has: Some(virtax_machine::proto::Has {
+                    architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                    interrupt_controllers: Vec::new(),
+                }),
             }),
             Kind::Capacity(proto::Capacity {
                 node: String::from("w1"),
@@ -560,6 +568,10 @@ async fn a_raise_of_the_rules_is_in_both_copies() {
                 at: String::from("10.0.0.1"),
                 kind: proto::NodeKind::Worker as i32,
                 applies: Some(crate::APPLIES),
+                has: Some(virtax_machine::proto::Has {
+                    architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                    interrupt_controllers: Vec::new(),
+                }),
             }),
         ),
         entry(

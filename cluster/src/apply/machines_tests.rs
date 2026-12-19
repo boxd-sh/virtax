@@ -24,6 +24,10 @@ fn cluster() -> State {
             at: String::from("10.0.0.1"),
             kind: proto::NodeKind::Worker as i32,
             applies: None,
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         })),
     ));
     done(apply_to(
@@ -314,6 +318,10 @@ fn a_pass_that_stops_a_hibernated_machine_and_has_one_waiting_settles_both_as_be
             at: String::from("10.0.0.2"),
             kind: proto::NodeKind::Worker as i32,
             applies: None,
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         })),
     ));
     done(apply_to(
@@ -410,6 +418,10 @@ fn roomy(state: &mut State, worker: &str, at: &str) {
             at: String::from(at),
             kind: proto::NodeKind::Worker as i32,
             applies: None,
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         })),
     ));
     done(apply_to(

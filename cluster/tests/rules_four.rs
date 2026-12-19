@@ -331,6 +331,7 @@ fn generated() -> Vec<Change> {
             at: String::from(at),
             kind: proto::NodeKind::Worker as i32,
             applies: Some(proto::Applies { from: 1, to: 4 }),
+            has: None,
         }));
         log.push(C::Health(proto::FoundHealth {
             node: String::from(name),

@@ -56,6 +56,7 @@ fn worker(state: &mut State, name: &str, architecture: i32) {
             at: String::from("10.0.0.9"),
             kind: proto::NodeKind::Worker as i32,
             applies: Some(crate::APPLIES),
+            has: None,
         })),
     ));
     done::<proto::Member>(&apply_to(
@@ -457,3 +458,6 @@ mod gic;
 
 #[path = "plug_tests.rs"]
 mod plug;
+
+#[path = "has_tests.rs"]
+mod has_at_join;
