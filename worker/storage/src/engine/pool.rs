@@ -36,6 +36,11 @@ pub trait PoolIo: Send + Sync {
         16 << 20
     }
 
+    /// Takes `[at, at + len)`, a segment just granted to this worker, as
+    /// holding nothing anyone reads: a pool that would read a place before
+    /// it writes part of it (a bucket) need not. Nothing for the others.
+    fn fresh(&self, _at: u64, _len: u64) {}
+
     /// Lets go of the segment `[at, at + len)`, given back to the cluster:
     /// done before the cluster is told, so that nothing of it is let go of
     /// once another worker may write there. Nothing, for a pool that keeps
@@ -429,6 +434,10 @@ impl PoolIo for virtax_bucket::BucketPool {
 
     fn writes_in_flight(&self) -> u64 {
         virtax_bucket::BucketPool::writes_in_flight(self)
+    }
+
+    fn fresh(&self, at: u64, len: u64) {
+        virtax_bucket::BucketPool::fresh(self, at, len);
     }
 
     fn read_then(&self, at: u64, len: usize, done: ReadDone) {

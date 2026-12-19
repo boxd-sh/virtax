@@ -461,3 +461,32 @@ fn a_bucket_says_it_wants_more_writes_in_flight_than_a_disk() {
     let pool = pool(&Arc::new(MemoryObjects::default()));
     assert_eq!(pool.writes_in_flight(), 256 << 20);
 }
+
+#[test]
+fn a_first_write_into_a_fresh_segment_reads_nothing_from_the_bucket() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    // What a delete did not reach, left in a segment granted again.
+    objects.put(
+        "cluster/pool-a/00000001/00",
+        bytes::Bytes::from(vec![7u8; 8192]),
+    );
+    pool.fresh(SEGMENT, SEGMENT);
+    let asked = objects.requests();
+    pool.write(SEGMENT + 4096, &pattern(1, 4096)).unwrap();
+    assert_eq!(objects.requests(), asked, "nothing read before the write");
+    pool.flush().unwrap();
+    let kept = objects.get("cluster/pool-a/00000001/00").unwrap();
+    assert_eq!(kept.len(), 8192);
+    assert!(
+        kept[..4096].iter().all(|byte| *byte == 0),
+        "what was left is written over"
+    );
+    let asked = objects.requests();
+    pool.write(2 * SEGMENT + 4096, &pattern(2, 4096)).unwrap();
+    assert_eq!(
+        objects.requests(),
+        asked + 1,
+        "a piece not fresh is read first"
+    );
+}
