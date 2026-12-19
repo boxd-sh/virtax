@@ -935,7 +935,75 @@ fn check_control_count(count: usize) -> Result<()> {
 /// Two pool volumes of the file that name one bucket with the same prefix, or with one prefix under the other, both
 /// said: they would write over each other's objects. A pool is one volume by its name, so the same pool given to every
 /// worker is not two.
+/// A pool volume is one by its name in the whole cluster: every worker that names a bucket pool `NAME` names the
+/// same bucket, prefix, endpoint and region, and every worker that names `NAME` names it a bucket, or none does. A
+/// pool written otherwise on two workers is refused, naming both and what differs: the cluster holds one volume
+/// `NAME`, so a segment one worker wrote to its bucket would be looked for in another's, and a disk opened there
+/// would be read as new and empty. A key may differ, each worker reading the same bucket with its own.
+fn check_one_volume(workers: &[WorkerNode]) -> Result<()> {
+    type Said<'a> = (&'a str, Option<[(&'static str, String); 4]>);
+    let mut first: BTreeMap<&str, Said> = BTreeMap::new();
+    let mut differs = Vec::new();
+    for node in workers {
+        for (name, pool) in &node.storage.pools {
+            let said = match pool {
+                StoragePoolSpec::Bucket {
+                    endpoint,
+                    bucket,
+                    prefix,
+                    region,
+                    ..
+                } => Some([
+                    ("bucket", bucket.clone()),
+                    ("prefix", prefix.trim_end_matches('/').to_owned()),
+                    ("endpoint", endpoint.clone()),
+                    ("region", region.clone()),
+                ]),
+                _ => None,
+            };
+            let Some((earlier, earlier_said)) = first.get(name.as_str()) else {
+                first.insert(name.as_str(), (node.name.as_str(), said));
+                continue;
+            };
+            match (earlier_said, &said) {
+                (Some(before), Some(now)) => {
+                    for ((what, was), (_, is)) in before.iter().zip(now.iter()) {
+                        if was != is {
+                            differs.push(format!(
+                                "pool '{name}' names {what} {was} on worker '{earlier}' and {what} {is} on worker '{}'",
+                                node.name
+                            ));
+                        }
+                    }
+                }
+                (None, None) => {}
+                _ => differs.push(format!(
+                    "pool '{name}' is a bucket on worker '{}' and not on worker '{}'",
+                    if earlier_said.is_some() {
+                        earlier
+                    } else {
+                        node.name.as_str()
+                    },
+                    if earlier_said.is_some() {
+                        node.name.as_str()
+                    } else {
+                        earlier
+                    }
+                )),
+            }
+        }
+    }
+    if differs.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "{}: the cluster holds one pool volume by each name, so every worker names it alike (each may read it with a key of its own); give the pool the same bucket, prefix, endpoint and region on every worker, or give the other a name of its own",
+        differs.join("; ")
+    )
+}
+
 fn check_buckets(workers: &[WorkerNode]) -> Result<()> {
+    check_one_volume(workers)?;
     let mut volumes: BTreeMap<&str, (&str, String)> = BTreeMap::new();
     for node in workers {
         for (name, pool) in &node.storage.pools {

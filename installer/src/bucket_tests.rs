@@ -258,3 +258,83 @@ fn the_dry_run_says_each_bucket_s_name_and_prefix_and_never_its_key() {
         "the file as debugged says no key"
     );
 }
+
+/// One pool name is one volume: two workers that name `data` with another bucket, prefix, endpoint or region are
+/// refused before any host is changed, naming both and what differs; another key each is taken.
+#[test]
+fn one_pool_name_written_with_another_bucket_prefix_endpoint_or_region_on_two_workers_is_refused() {
+    let first = bucket("data", "virtax-pool", "cluster-a/data", false);
+    let differs = |second: String, what: &str, was: &str, is: &str| {
+        let said = parsed(&format!(
+            "{CONTROL}{}{}",
+            worker("worker-0", 2, &first),
+            worker("worker-1", 3, &second)
+        ))
+        .expect_err("one name, two volumes")
+        .to_string();
+        assert!(
+            said.starts_with(&format!(
+                "pool 'data' names {what} {was} on worker 'worker-0' and {what} {is} on worker 'worker-1': the cluster holds one pool volume by each name"
+            )),
+            "{said}"
+        );
+    };
+    differs(
+        bucket("data", "another-pool", "cluster-a/data", false),
+        "bucket",
+        "virtax-pool",
+        "another-pool",
+    );
+    differs(
+        bucket("data", "virtax-pool", "cluster-b/data", false),
+        "prefix",
+        "cluster-a/data",
+        "cluster-b/data",
+    );
+    differs(
+        first.replace(
+            "https://s3express-euc1-az1.eu-central-1.amazonaws.com",
+            "https://s3.eu-central-1.amazonaws.com",
+        ),
+        "endpoint",
+        "https://s3express-euc1-az1.eu-central-1.amazonaws.com",
+        "https://s3.eu-central-1.amazonaws.com",
+    );
+    differs(
+        first.replace("region = \"eu-central-1\"", "region = \"eu-west-1\""),
+        "region",
+        "eu-central-1",
+        "eu-west-1",
+    );
+
+    let keyed = bucket("data", "virtax-pool", "cluster-a/data", true);
+    let slash = bucket("data", "virtax-pool", "cluster-a/data/", false);
+    for second in [keyed, slash] {
+        assert!(
+            parsed(&format!(
+                "{CONTROL}{}{}",
+                worker("worker-0", 2, &first),
+                worker("worker-1", 3, &second)
+            ))
+            .is_ok(),
+            "a key of its own, or a trailing slash, names the same volume"
+        );
+    }
+}
+
+/// A pool that is a bucket on one worker and not on another is one name for two volumes too.
+#[test]
+fn one_pool_name_a_bucket_on_one_worker_and_not_on_another_is_refused() {
+    let namespace = "\n[worker.storage.target]\npaths = [\"10.0.0.10:4420\"]\nsubsystem = \"nqn.2024-08.example:block\"\nhost_nqn = \"nqn.2014-08.example:worker-1\"\nhost_id = \"00000000-0000-4000-8000-000000000003\"\n\n[worker.storage.pools.data]\nnguid = \"00000000-0000-4000-8000-0000000000aa\"\n";
+    let said = parsed(&format!(
+        "{CONTROL}{}{}",
+        worker("worker-0", 2, &bucket("data", "b", "p", false)),
+        worker("worker-1", 3, namespace)
+    ))
+    .expect_err("a bucket and a namespace under one name")
+    .to_string();
+    assert!(
+        said.contains("pool 'data' is a bucket on worker 'worker-0' and not on worker 'worker-1'"),
+        "{said}"
+    );
+}
