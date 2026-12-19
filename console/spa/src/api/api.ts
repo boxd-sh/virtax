@@ -67,7 +67,6 @@ import type {
   NoFirmwareThere,
   GicV2Processors,
   NoInterruptControllerThere,
-  NoPlugThere,
   OtherArchitecture,
   NotATarget,
   NotAVni,
@@ -236,8 +235,8 @@ export type Api = {
     resize(request: { machine: MachineId; cpus?: number; memory?: Bytes }): Answer<Placed | NoSuchMachine | WrongPhase | OverMost | NoLeader>;
     plug(
       request: { machine: MachineId; device: Device },
-    ): Answer<Placed | NoSuchMachine | WrongPhase | NameInUse | OverLimit | RuleNotRead | NoSuchDisk | NotReady | NeverReady | DiskInUse | DiskNotLetGo | DiskFrozen | NoSuchNetwork | AddressTaken | NotOfTheNetwork | NoAddressFree | NoEndpointThere | NetConnected | NoPlugThere | NoLeader>;
-    unplug(request: { machine: MachineId; name: BlockName | NetName }): Answer<Placed | NoSuchMachine | WrongPhase | NoSuchDevice | BootBlockStays | NetConnected | NoPlugThere | NoLeader>;
+    ): Answer<Placed | NoSuchMachine | WrongPhase | NameInUse | OverLimit | RuleNotRead | NoSuchDisk | NotReady | NeverReady | DiskInUse | DiskNotLetGo | DiskFrozen | NoSuchNetwork | AddressTaken | NotOfTheNetwork | NoAddressFree | NoEndpointThere | NetConnected | NoLeader>;
+    unplug(request: { machine: MachineId; name: BlockName | NetName }): Answer<Placed | NoSuchMachine | WrongPhase | NoSuchDevice | BootBlockStays | NetConnected | NoLeader>;
     egress(request: { machine: MachineId; net: NetName; egress: Egress }): Answer<Placed | NoSuchMachine | NoSuchDevice | NoLeader>;
     names(request: { machine: MachineId; net: NetName; names: InternalName[] }): Answer<Placed | NoSuchMachine | NoSuchDevice | OverLimit | NoLeader>;
     console(request: { machine: MachineId }): Stream<Chunk, Chunk, NoSuchMachine | WrongPhase | Unreachable>;
