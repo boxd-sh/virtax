@@ -834,9 +834,7 @@ fn a_layer_a_segment_short_of_its_room_when_its_push_lagged_waits_for_one_from_o
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let held = Arc::new(WritesHeld::new(Arc::clone(&place.pool)));
-    held.let_go();
-    let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
+    let source = place.worker("worker-0");
     let disk = source.warm(&volume).expect("warm");
     let _watch = watch(
         "a layer a segment short of its room when its push lagged waits for one from outside",
@@ -855,18 +853,17 @@ fn a_layer_a_segment_short_of_its_room_when_its_push_lagged_waits_for_one_from_o
         write(&mut model, at, at + 1);
     }
     settle(&source);
-    // While what the push writes is held and the layer looks at no room: a
-    // return, three segments read lightly, the tail of three segments, and
-    // two of the guest's writes past it, in a segment of their own.
-    held.hold();
+    // While the layer looks at no room and the cluster holds its answer to
+    // any question for a place: a return, three segments read lightly, the
+    // tail of three segments, the pool filled, and two of the guest's writes
+    // past the tail, in a segment of their own. Nothing the push writes is
+    // held, and nothing waits for the push to ask: whenever it asks for the
+    // tail's first place, before the answers are let go or after, it is
+    // answered only once the pool is at its reserve.
     source.hold_looks(true);
-    let asked = {
-        let mut state = place.record.state.lock().expect("record");
-        state.grants_held = true;
-        state.grants_asked
-    };
+    place.record.state.lock().expect("record").grants_held = true;
     model = mib_writes_within_a_minute(
-        "the tail's writes while the push is held",
+        "the tail's writes while the cluster's answers are held",
         &source,
         &disk,
         model,
@@ -875,14 +872,6 @@ fn a_layer_a_segment_short_of_its_room_when_its_push_lagged_waits_for_one_from_o
             .map(|at| (*at, at + 100))
             .collect(),
     );
-    let mut moving = Moving::traced(&source, "v-0");
-    while place.record.state.lock().expect("record").grants_asked == asked {
-        moving.goes_on(
-            "the push asking for the tail's first place",
-            &stats(&source, "v-0"),
-        );
-        thread::sleep(Duration::from_millis(2));
-    }
     fill_to(&place, KEPT);
     model = mib_writes_within_a_minute(
         "the guest's writes past the tail before the layer sees the pool short",
@@ -897,7 +886,6 @@ fn a_layer_a_segment_short_of_its_room_when_its_push_lagged_waits_for_one_from_o
         "the guest's writes went in before the layer saw the pool short: {begun:?}"
     );
     place.record.state.lock().expect("record").grants_held = false;
-    held.let_go();
     let mut moving = Moving::traced(&source, "v-0");
     loop {
         let now = stats(&source, "v-0");
