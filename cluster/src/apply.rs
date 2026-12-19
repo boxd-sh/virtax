@@ -214,6 +214,7 @@ failures! {
     proto::RunsThere => "virtax.cluster.RunsThere", Conflict, "the worker the machine moved to runs it";
     proto::NotArriving => "virtax.cluster.NotArriving", Conflict, "the machine is not between two workers";
     proto::CannotFollow => "virtax.cluster.CannotFollow", Conflict, "the node's build cannot apply the rules the cluster has agreed to";
+    proto::NodeNameTaken => "virtax.cluster.NodeNameTaken", Conflict, "a control node of the cluster has this name";
     proto::NoSuchKey => "virtax.cluster.NoSuchKey", Missing, "no such API key";
     proto::Malformed => "virtax.cluster.Malformed", Invalid, "the change does not carry what applying it needs";
     proto::NotWaiting => "virtax.cluster.NotWaiting", Missing, "nothing of that is waiting; it may have taken too long";

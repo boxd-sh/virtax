@@ -151,6 +151,16 @@ impl Service for Api {
             learner::Kind::Ingress(ingress) => ingress.name.clone(),
             learner::Kind::Worker(worker) => worker.name.clone(),
         };
+        if self
+            .cluster
+            .controls()
+            .iter()
+            .any(|control| control.name.as_str() == named)
+        {
+            return Err(failure::of_refusal(
+                virtax_cluster::proto::NodeNameTaken { node: named }.into(),
+            ));
+        }
         let applies = request
             .applies
             .or_else(|| self.cluster.applies_said(&named))

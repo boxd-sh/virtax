@@ -30,6 +30,12 @@ message CannotFollow {
   uint32 agreed = 2;
 }
 
+// The refusal of a worker or an ingress node that asks to join under the
+// name of one of the cluster's control nodes.
+message NodeNameTaken {
+  string node = 1;
+}
+
 message DrainNode {
   string node = 1;
 }
