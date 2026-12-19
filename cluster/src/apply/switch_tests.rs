@@ -1293,3 +1293,51 @@ fn a_mixed_roll_in_either_order_leaves_a_switched_machine_as_it_was() {
         );
     }
 }
+
+fn move_to(to: &str) -> proto::Change {
+    change(Change::MoveMachine(proto::MoveMachine {
+        machine: String::from("m1"),
+        to: String::from(to),
+        ..Default::default()
+    }))
+}
+
+#[test]
+fn from_the_ninth_rules_an_arriving_machine_is_refused_a_second_move_and_can_still_be_brought_back()
+{
+    for to in ["w1", ""] {
+        let mut state = switched(9);
+        let machine = held::machine(&state, 0);
+        assert_eq!(
+            (machine.on.as_deref(), machine.arriving.clone()),
+            (
+                Some("w2"),
+                Some(proto::Arriving {
+                    from: String::from("w1")
+                })
+            ),
+            "the switch is applied and the machine arrives"
+        );
+        let before = state.clone();
+        let Outcome::Refused(refusal) = apply(&mut state, move_to(to)) else {
+            panic!("a second move to {to:?} of an arriving machine is taken");
+        };
+        assert_eq!(refusal.detail_type, "virtax.machine.WrongPhase", "{to:?}");
+        assert!(state == before, "{to:?}: nothing changes");
+        let placed: proto::Placed = done(apply(&mut state, back_naming("w1", "w2")))
+            .decode()
+            .unwrap();
+        assert_eq!(placed.on.as_deref(), Some("w1"), "{to:?}: brought back");
+    }
+}
+
+#[test]
+fn below_the_ninth_rules_a_second_move_of_an_arriving_machine_is_applied_as_before() {
+    let mut state = switched(8);
+    let placed: proto::Placed = done(apply(&mut state, move_to("w1"))).decode().unwrap();
+    assert_eq!(
+        (placed.moving.as_deref(), placed.arriving),
+        (Some("w1"), None),
+        "every node applies a log at rules 8 with its own build alike"
+    );
+}
