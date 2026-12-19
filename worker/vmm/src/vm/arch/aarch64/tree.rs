@@ -149,6 +149,11 @@ pub fn write(machine: &Machine<'_>) -> Result<Vec<u8>, Unfinished> {
     tree.cells("interrupts", &[SPI, layout::COMEBACK_SPI, EDGE_RISING]);
     tree.end();
 
+    tree.begin(&format!("slots@{:x}", layout::HOTPLUG));
+    tree.text("compatible", "virtax,slots");
+    tree.cells("reg", &pair(layout::HOTPLUG, layout::HOTPLUG_SIZE));
+    tree.end();
+
     tree.begin(&format!("vmgenid@{:x}", layout::GENERATION));
     tree.text("compatible", "microsoft,vmgenid");
     tree.cells("reg", &pair(layout::GENERATION, 0x1000));
@@ -291,6 +296,8 @@ mod tests {
             b"linux,initrd-start\0",
             b"microsoft,vmgenid\0",
             b"arm,pl031\0",
+            b"slots@30100000\0",
+            b"virtax,slots\0",
         ] {
             assert!(
                 contains(&bytes, needle),

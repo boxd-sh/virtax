@@ -45,6 +45,8 @@ pub const GIC_REDISTRIBUTORS_END: u64 = 0x0c00_0000;
 pub const ECAM: u64 = 0x3000_0000;
 pub const ECAM_SIZE: u64 = 1 << 20;
 pub const HOTPLUG: u64 = ECAM + ECAM_SIZE;
+/// The slots' registers (vm::hotplug: UP, DOWN, EJECTED, EVENTS).
+pub const HOTPLUG_SIZE: u64 = 0x10;
 pub const PROCESSORS: u64 = HOTPLUG + 0x1000;
 pub const MMIO32: u64 = 0x4000_0000;
 pub const MMIO32_SIZE: u64 = 0x2000_0000;

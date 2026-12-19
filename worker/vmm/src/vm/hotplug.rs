@@ -34,12 +34,20 @@ pub struct Hotplug {
     root: Arc<Mutex<Root>>,
     vm: Arc<VmFd>,
     line: u32,
+    /// The line a change of the slots is raised on: `line`, unless the
+    /// architecture tells its slots elsewhere (arm64: the guest module's).
+    slots_line: u32,
+    /// Whether a device the machine does not give up in time is taken away
+    /// all the same (x86-64), or kept and the unplug refused (arm64).
+    takes_away: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ejected {
     ByTheMachine,
     TakenAway,
+    /// Not given up in time, and kept: never pulled from under its guest.
+    Kept,
 }
 
 impl Hotplug {
@@ -50,13 +58,29 @@ impl Hotplug {
             root,
             vm,
             line,
+            slots_line: line,
+            takes_away: true,
         }
     }
 
+    /// Tells a change of the slots on `line`, and takes a device the machine
+    /// does not give up in time away only when `takes_away`.
+    #[must_use]
+    pub fn slots_on(mut self, line: u32, takes_away: bool) -> Self {
+        self.slots_line = line;
+        self.takes_away = takes_away;
+        self
+    }
+
+    /// Notes `event` and raises its line, a new edge for each change.
     pub fn raise(&self, event: Event) -> std::io::Result<()> {
         lock(&self.pending).events |= event as u32;
-        self.vm.set_irq_line(self.line, true)?;
-        self.vm.set_irq_line(self.line, false)?;
+        let line = match event {
+            Event::Slots => self.slots_line,
+            Event::Generation | Event::Processors | Event::Power => self.line,
+        };
+        self.vm.set_irq_line(line, true)?;
+        self.vm.set_irq_line(line, false)?;
         Ok(())
     }
 
@@ -79,6 +103,9 @@ impl Hotplug {
             if left.is_zero() {
                 pending.down &= !bit(slot);
                 drop(pending);
+                if !self.takes_away {
+                    return Ok(Ejected::Kept);
+                }
                 lock(&self.root).take_away(slot);
                 return Ok(Ejected::TakenAway);
             }
@@ -244,5 +271,40 @@ mod tests {
         assert_eq!(bit(5), 32);
         assert_eq!(bit(31), 1 << 31);
         assert_eq!(bit(32), 0);
+    }
+
+    /// A hotplug that keeps a device the machine does not give up in time
+    /// (arm64's): the unplug says Kept, the device stays in its slot, and the
+    /// slot is no longer asked to go.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn a_device_not_given_up_in_time_is_kept_where_the_hotplug_never_takes_away() {
+        let vm = crate::vm::arch::machine_for_tests();
+        let root = Arc::new(Mutex::new(Root::new()));
+        let hotplug = Arc::new(
+            Hotplug::new(root.clone(), Arc::new(vm), crate::vm::arch::EVENT_INTERRUPT)
+                .slots_on(crate::vm::arch::EVENT_INTERRUPT, false),
+        );
+        let slot = lock(&root).free().expect("a free slot");
+        assert!(lock(&root).place(slot, disk("data")));
+        hotplug.plugged(slot).expect("raised");
+        assert_eq!(
+            hotplug
+                .eject(slot, Duration::from_millis(100))
+                .expect("asked"),
+            Ejected::Kept
+        );
+        assert_eq!(
+            lock(&root).slot_of(saved::Kind::Block, "data"),
+            Some(slot),
+            "the device stays where the machine's driver has it"
+        );
+        let mut read = [0u8; 4];
+        Registers(hotplug.clone()).read(DOWN, &mut read);
+        assert_eq!(
+            u32::from_le_bytes(read) & bit(slot),
+            0,
+            "the slot is no longer asked to go"
+        );
     }
 }

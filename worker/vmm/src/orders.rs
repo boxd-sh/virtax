@@ -281,11 +281,12 @@ fn other_assets(taken: &SeenName, handed: Option<&SeenName>) -> Status {
     )
 }
 
-/// Whether a device may be plugged into or taken from a machine that runs
-/// here: not on arm64, whose machine would not learn of it; refused before
-/// anything is touched.
-fn plugs_while_running() -> Result<(), Status> {
-    if crate::vm::arch::PLUGS {
+/// Whether a device may be plugged into or taken from the machine that runs
+/// here: on arm64 only while its guest module says it takes the slots'
+/// changes (asked at each plug and unplug); refused before anything is
+/// touched otherwise.
+fn plugs_while_running(plugs: bool) -> Result<(), Status> {
+    if plugs {
         return Ok(());
     }
     Err(failure(
@@ -1653,8 +1654,8 @@ impl vmm_server::Vmm for Orders {
                 (Phase::Stopped, _) => None,
                 (phase, _) => return Err(wrong_phase(phase)),
             };
-            if running.is_some() {
-                plugs_while_running()?;
+            if let Some(vm) = running {
+                plugs_while_running(vm.plugs())?;
             }
             match plug {
                 proto::plug_request::Plug::Block(proto::PlugBlock { block, file }) => {
@@ -1736,8 +1737,8 @@ impl vmm_server::Vmm for Orders {
                 (Phase::Stopped, _) => None,
                 (phase, _) => return Err(wrong_phase(phase)),
             };
-            if running.is_some() {
-                plugs_while_running()?;
+            if let Some(vm) = running {
+                plugs_while_running(vm.plugs())?;
             }
             let (kind, name) = match &unplug {
                 proto::unplug_request::Unplug::Block(name) => {
@@ -1776,6 +1777,11 @@ impl vmm_server::Vmm for Orders {
             };
             if let Some(vm) = running {
                 match vm.unplug(kind, name) {
+                    Ok(crate::vm::hotplug::Ejected::Kept) => {
+                        return Err(Status::unavailable(format!(
+                            "the machine did not give {name} up in time: it keeps it, and it may be asked again"
+                        )));
+                    }
                     Ok(ejected) => tracing::info!(device = %name, ?ejected, "unplugged"),
                     Err(crate::vm::Unplugging::Missing(_)) => {
                         tracing::warn!(device = %name, "the machine had no such device to unplug")

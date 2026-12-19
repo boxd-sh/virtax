@@ -73,6 +73,12 @@ mod machine {
     /// A running machine is not told of a device plugged in or taken away
     /// yet: plug and unplug are refused while it runs (NoPlugThere).
     pub const PLUGS: bool = false;
+    /// Changes of the slots are told on the guest module's line, and a
+    /// device not given up in time is kept (the unplug refused): a virtio
+    /// device pulled while its remove runs can hang the driver.
+    pub const SLOTS_INTERRUPT: u32 = COMEBACK_INTERRUPT;
+    pub const TAKES_AWAY: bool = false;
+    const _: () = assert!(layout::HOTPLUG_SIZE == crate::vm::hotplug::SIZE);
     /// A restored machine's GIC and ITS are set back before its devices take
     /// their message routes and their backends their call fds: an MSI the
     /// ITS cannot yet translate is lost (arm-vgic-its.rst, ITS Restore
@@ -82,7 +88,7 @@ mod machine {
     pub const EVENT_INTERRUPT: u32 = line(layout::EVENT_SPI);
     pub const HOTPLUG: u64 = layout::HOTPLUG;
     pub const PROCESSORS: u64 = layout::PROCESSORS;
-    const COMEBACK_INTERRUPT: u32 = line(layout::COMEBACK_SPI);
+    pub const COMEBACK_INTERRUPT: u32 = line(layout::COMEBACK_SPI);
 
     const fn line(spi: u32) -> u32 {
         (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | (layout::FIRST_SPI + spi)
