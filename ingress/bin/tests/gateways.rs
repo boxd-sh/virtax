@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -40,12 +41,25 @@ fn picking() -> MutexGuard<'static, ()> {
 }
 
 fn free_port(address: IpAddr) -> u16 {
+    free_ports::<1>(address)[0]
+}
+
+/// `N` ports free on `address`, each another: every one is held until all
+/// are picked, so the kernel cannot give one just let go again.
+fn free_ports<const N: usize>(address: IpAddr) -> [u16; N] {
     let _picking = picking();
-    std::net::TcpListener::bind(SocketAddr::new(address, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    let held = [(); N].map(|()| std::net::TcpListener::bind(SocketAddr::new(address, 0)).unwrap());
+    held.map(|listener| listener.local_addr().unwrap().port())
+}
+
+/// A loopback address of each test's own: the ports one test picks and lets
+/// go before its ingress takes them are never another test's on the same
+/// address, so no test's client reaches another test's gateway.
+fn own_address() -> IpAddr {
+    static STARTED: AtomicU32 = AtomicU32::new(1);
+    let [_, b, c, _] = loopback().octets();
+    let [d, ..] = STARTED.fetch_add(1, Ordering::Relaxed).to_le_bytes();
+    IpAddr::V4(Ipv4Addr::new(127, b, c, d.max(1)))
 }
 
 struct Gateways {
@@ -68,8 +82,8 @@ impl Gateways {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("inside");
         std::fs::create_dir(&root).unwrap();
-        let address = IpAddr::V4(loopback());
-        let [open, elsewhere, asleep, nowhere] = [(); 4].map(|()| free_port(address));
+        let address = own_address();
+        let [open, elsewhere, asleep, nowhere] = free_ports(address);
         let host = key(1);
         let known = key(2);
         let only_ops = key(3);
