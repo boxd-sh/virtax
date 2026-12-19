@@ -34,6 +34,9 @@ pub struct Behaviour {
     pub call_off: Option<String>,
     /// A move is answered and nothing more: the test changes the machine and tells of it itself.
     pub quiet: bool,
+    /// A move is answered as agreed, and the machine's record is left as it was before it, as a node behind the
+    /// move's agreement reads it; nothing more happens, as with `quiet`.
+    pub behind: bool,
 }
 
 #[derive(Default)]
@@ -712,14 +715,20 @@ impl m::machine_server::Machine for Fake {
         let request = request.into_inner();
         let to = request.to.unwrap_or_else(|| "worker-2".to_owned());
         let id = request.machine;
+        let behaviour = lock(&self.state.behaviour).clone();
+        let agreed = |placed: &mut cluster::Placed| {
+            placed.moving = Some(to.clone());
+            placed.called_off = None;
+        };
+        if behaviour.behind {
+            let mut placed = self.state.machine(&id).ok_or_else(|| not_found(&id))?;
+            agreed(&mut placed);
+            return Ok(Response::new(placed));
+        }
         let placed = self
             .state
-            .change(&id, |placed| {
-                placed.moving = Some(to.clone());
-                placed.called_off = None;
-            })
+            .change(&id, agreed)
             .ok_or_else(|| not_found(&id))?;
-        let behaviour = lock(&self.state.behaviour).clone();
         let state = self.state.clone();
         tokio::spawn(async move {
             if behaviour.quiet {

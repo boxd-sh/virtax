@@ -393,6 +393,9 @@ impl Engine {
             let before = layer
                 .pool_short
                 .swap(short, std::sync::atomic::Ordering::AcqRel);
+            if short != before {
+                layer.trace(|| format!("the pool is short: {short}"));
+            }
             if short && !before {
                 layer
                     .short_spells
@@ -697,6 +700,22 @@ impl Engine {
         drop(opening);
         self.unfollow(volume);
         Ok(disk)
+    }
+
+    /// The places in the pool of the log of layer `name`, open here, by
+    /// ordinal: for a test.
+    #[cfg(feature = "testing")]
+    pub fn log_places(&self, name: &LayerName) -> Vec<(u32, PoolName, u64)> {
+        self.known(name)
+            .map(|layer| {
+                layer
+                    .store
+                    .placed_at()
+                    .into_iter()
+                    .map(|(ordinal, place)| (ordinal, place.name, place.at))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// What the log of `name` holds, while this engine has the layer.
@@ -1215,6 +1234,35 @@ impl Engine {
             .between_store_reads
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
+    }
+
+    /// The last decisions about room of layer `name`, open here.
+    #[cfg(feature = "testing")]
+    pub fn traced(&self, name: &LayerName) -> Vec<String> {
+        self.known(name)
+            .map(|layer| layer.traced())
+            .unwrap_or_default()
+    }
+
+    /// Holds, for a test, the looks at the worker's room that tell live
+    /// layers the pool is short; or lets them go on. Held, every live layer
+    /// may begin what it begins, as one whose look is late: the share a look
+    /// gave before would else run out, and a write wait for a look that does
+    /// not come.
+    #[cfg(feature = "testing")]
+    pub fn hold_looks(&self, held: bool) {
+        self.shared
+            .looks_held
+            .store(held, std::sync::atomic::Ordering::Release);
+        if held {
+            // A look already under way ends within this.
+            std::thread::sleep(ROOM_EVERY * 2);
+            for layer in self.open_layers() {
+                layer
+                    .may_begin
+                    .store(u64::MAX, std::sync::atomic::Ordering::Release);
+            }
+        }
     }
 
     /// Holds every live layer's cleaning, or lets it go on, for a test that
@@ -2639,7 +2687,13 @@ fn watch_room(engine: &std::sync::Weak<Engine>) {
         if running.shared.is_stopped() {
             return;
         }
-        running.look_at_room();
+        if !running
+            .shared
+            .looks_held
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            running.look_at_room();
+        }
         let shared = Arc::clone(&running.shared);
         drop(running);
         if shared.pause(ROOM_EVERY) {

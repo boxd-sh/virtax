@@ -801,21 +801,23 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let started = Instant::now();
         // The switch let go of the machine's regions in the cluster's state;
         // the worker it moved to makes its regions for the pages from them.
-        let regions: Vec<crate::state::Region> = lock(&self.held)
+        // That worker, the one the machine is on, tells them to the cluster:
+        // they go with the expect.
+        let regions: Vec<crate::proto::SentRegion> = lock(&self.held)
             .0
             .get(id)
-            .map(|held| held.regions.iter().map(super::HeldRegion::region).collect())
+            .map(|held| {
+                held.regions
+                    .iter()
+                    .map(super::HeldRegion::region)
+                    .map(|region| crate::proto::SentRegion {
+                        at: region.at,
+                        size: region.size,
+                        layers: region.layers.into_iter().map(|layer| layer.0).collect(),
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
-        if !regions.is_empty() {
-            self.parts
-                .cluster
-                .decide(crate::state::Change::Regions {
-                    machine: id.clone(),
-                    regions,
-                })
-                .await
-                .map_err(|why| anyhow!("its regions are not told to the cluster again: {why}"))?;
-        }
         self.attempt = fresh(&id.0);
         self.again = 0;
         let mut peer = self
@@ -832,6 +834,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 built: None,
                 attempt: self.attempt.clone(),
                 position: self.parts.cluster.position(),
+                regions,
             }),
         )
         .await
@@ -1033,7 +1036,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
 
 /// What came of asking the cluster to have a machine back.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Back {
+pub(crate) enum Back {
     /// The cluster has it on this worker again.
     Brought,
     /// The worker it moved to runs it, or holds it paused.
@@ -1072,12 +1075,10 @@ pub(super) fn back_again(tries: u32) -> Duration {
 /// Asks `to` whether it runs `id`, and only when it says it does not (which
 /// it then keeps to), asks the cluster to have the machine back: never under
 /// rules that know no bringing back, and never while this worker is held up
-/// (its view is not to be acted on). The move is called off in the cluster
-/// before the machine is brought back, once for the move, so that nothing
-/// reads the machine back where it was as a move that ended without a reason,
-/// nor the switch before it as one that arrived: when the call-off is not
-/// agreed, nothing is brought back, and both are asked again later.
-pub(super) async fn ask_back<C: Cluster>(cluster: &C, id: &MachineId, to: &NodeName) -> Back {
+/// (its view is not to be acted on). The bring-back waits on nothing else:
+/// this worker reports nothing of a machine the cluster has on another
+/// worker, which the cluster takes from no worker but that one.
+pub(crate) async fn ask_back<C: Cluster>(cluster: &C, id: &MachineId, to: &NodeName) -> Back {
     if let Some(why) = cluster.held() {
         return Back::Unasked(format!(
             "this worker is held up and decides nothing from its view: {why}"
@@ -1093,24 +1094,6 @@ pub(super) async fn ask_back<C: Cluster>(cluster: &C, id: &MachineId, to: &NodeN
             tracing::warn!(%id, %to, "the worker the machine moved to cannot say whether it runs it: it is not brought back now; it stays held still here");
             return Back::Unasked(format!("{to} cannot say whether it runs the machine"));
         }
-    }
-    let called_off = cluster
-        .state()
-        .machines
-        .get(id)
-        .is_some_and(|machine| machine.move_called_off);
-    if !called_off
-        && let Err(refused) = cluster
-            .decide(Change::Stayed {
-                machine: id.clone(),
-                why: format!("{to} did not run it: it is brought back here"),
-                doing: crate::state::Doing::Move,
-                point: None,
-            })
-            .await
-    {
-        tracing::warn!(%id, %to, "the cluster did not take the move's call-off: it is not asked back yet: {refused}");
-        return Back::Unasked(format!("the move's call-off is not agreed yet: {refused}"));
     }
     match cluster.bring_back(id, to).await {
         Ok(()) => {

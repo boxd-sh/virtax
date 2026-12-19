@@ -515,15 +515,16 @@ impl Engine {
         // granted again since, read under its life before's header as a
         // segment of the log or another checkpoint slot) is taken as its
         // header says now, so that the layer carries on in the places and
-        // slots the pool has. The log below the replay is read no more.
-        let at = following.replay.at;
-        let segment = self.shared.segment;
+        // slots the pool has. Of what the follower read before, nothing is
+        // kept that is not read again: a place given back since, and free or
+        // granted again for another segment, is not the layer's under the
+        // ordinal it was read as, and carried on under it, it would be given
+        // back for that ordinal once judged dead, freeing whatever segment
+        // holds the place then.
         following.known.clear();
         following.unwritten.clear();
         following.checkpoint.clear();
-        following
-            .log
-            .retain(|ordinal, _| (u64::from(*ordinal) + 1) * segment > at);
+        following.log.clear();
         let (settled, given_up) = self.learned(&tail.live, following, &segments, true)?;
         self.catch_up(&tail.live, following, Some(tail.end), &segments)?;
         if following.replay.seq != tail.seq || following.replay.at < tail.end {

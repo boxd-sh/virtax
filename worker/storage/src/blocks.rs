@@ -53,6 +53,34 @@ impl Ending {
     }
 }
 
+/// Why a volume a vmm may still have is let go here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LetGo {
+    /// Dropped: its machine stopped, was removed or left it.
+    Dropped,
+    /// Given up: it was released at a move's switch and another worker has
+    /// it now; the vmm here is the one of a machine that left.
+    GivenUp,
+}
+
+impl LetGo {
+    /// How it is said when a vmm still has the volume: a drop under a vmm is
+    /// worth a warning; a give-up under the vmm of a machine that moved is
+    /// how every move ends here.
+    fn said(self) -> (tracing::Level, &'static str) {
+        match self {
+            Self::Dropped => (
+                tracing::Level::WARN,
+                "the volume is dropped while a vmm has it; it is no longer served, and its vmm must attach again to have it back",
+            ),
+            Self::GivenUp => (
+                tracing::Level::INFO,
+                "the volume another worker has now is given up while the vmm of the machine that moved from here still has it; it is no longer served here",
+            ),
+        }
+    }
+}
+
 struct Attachment {
     pid: Pid,
     generation: u64,
@@ -289,10 +317,14 @@ impl Blocks {
             .map_or(0, |attachment| attachment.ending.mapped.rings())
     }
 
-    pub fn let_go(&self, volume: &VolumeName) {
+    pub fn let_go(&self, volume: &VolumeName, why: LetGo) {
         let attachment = locked(&self.inner.attached).remove(volume);
         if let Some(attachment) = attachment {
-            tracing::warn!(%volume, pid = %attachment.pid, "the volume is dropped while a vmm has it; it is no longer served, and its vmm must attach again to have it back");
+            let (level, said) = why.said();
+            match level {
+                tracing::Level::WARN => tracing::warn!(%volume, pid = %attachment.pid, "{said}"),
+                _ => tracing::info!(%volume, pid = %attachment.pid, "{said}"),
+            }
             attachment.end();
         }
     }
@@ -723,6 +755,13 @@ mod tests {
             .unwrap_err();
         assert_eq!(refused.code(), tonic::Code::Internal, "{refused:?}");
         assert!(engine.warm_volumes().is_ok() && engine.followed_volumes().is_ok());
+    }
+
+    #[test]
+    fn a_volume_given_up_after_a_move_is_said_at_info_and_one_dropped_under_a_vmm_warns() {
+        assert_eq!(LetGo::GivenUp.said().0, tracing::Level::INFO);
+        assert!(LetGo::GivenUp.said().1.contains("moved"));
+        assert_eq!(LetGo::Dropped.said().0, tracing::Level::WARN);
     }
 
     #[test]

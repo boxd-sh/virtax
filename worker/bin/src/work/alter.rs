@@ -647,7 +647,6 @@ mod moving_tests {
             gently: None,
             held_still_at_most: None,
             arriving: None,
-            move_called_off: false,
             begin: None,
         };
         assert_eq!(resizing_waits(&machine), None);

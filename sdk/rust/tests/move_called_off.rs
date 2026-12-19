@@ -152,11 +152,12 @@ async fn a_move_arriving_after_the_switch_ends_in_its_call_off_when_brought_back
     }
 }
 
-/// A machine back on the worker it left, with no move under way, no arrival and no call-off said, as an older
-/// worker it left or a `back` leaves it, has not got where it was moving to: the wait reads again, and ends in the
-/// call-off that follows.
+/// The record a bring-back leaves on a cluster below rules 9 (the machine back on the worker it left, no move under way,
+/// no arrival, no call-off) is also the record from before the move, which a read from a node behind the move's
+/// agreement shows: it reads again until the switch was seen, here by the event that the machine moved to the worker
+/// it went to, and only then ends as undone, in the wait's own words.
 #[tokio::test]
-async fn a_move_back_on_its_source_without_a_call_off_is_not_taken_for_arrived() {
+async fn a_move_back_on_its_source_is_undone_only_once_the_switch_was_seen() {
     let (fake, client) = Fake::start().await;
     let mut placed = fake::placed("mch_1", model::Phase::Running);
     placed.on = Some("worker-0".into());
@@ -173,39 +174,55 @@ async fn a_move_back_on_its_source_without_a_call_off_is_not_taken_for_arrived()
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let mut back = fake.state.machine("mch_1").unwrap();
-    back.on = Some("worker-0".into());
-    back.moving = None;
-    back.arriving = None;
-    back.called_off = None;
-    fake.state.put(back.clone());
-    let changed = || {
-        c::event::What::Changed(c::Changed {
-            of: c::changed::Of::Machine.into(),
-            id: "mch_1".into(),
-            gone: false,
-        })
-    };
-    fake.state.emit(changed());
+    let mut stale = fake.state.machine("mch_1").unwrap();
+    stale.on = Some("worker-0".into());
+    stale.moving = None;
+    stale.arriving = None;
+    stale.called_off = None;
+    fake.state.put(stale);
+    fake.state.emit(c::event::What::Changed(c::Changed {
+        of: c::changed::Of::Machine.into(),
+        id: "mch_1".into(),
+        gone: false,
+    }));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         !waiting.is_finished(),
-        "back on its source is not where it was moving to"
+        "the record from before the move ends nothing"
     );
-    back.called_off = Some(cluster::LastCalledOff {
-        doing: cluster::Doing::Move.into(),
-        why: WHY.into(),
-        at: None,
-    });
-    fake.state.put(back);
-    fake.state.emit(changed());
+    fake.state
+        .emit(c::event::What::MachineMoved(c::MachineMoved {
+            machine: "mch_1".into(),
+            from: "worker-0".into(),
+            to: "worker-1".into(),
+        }));
     let arrival = tokio::time::timeout(Duration::from_secs(5), waiting)
         .await
         .expect("the wait ends")
         .unwrap()
         .unwrap();
     assert!(
-        matches!(&arrival, Arrival::CalledOff { doing: Doing::Move, why, .. } if why == WHY),
+        matches!(&arrival, Arrival::CalledOff { doing: Doing::Move, why, .. }
+            if why == "the move was undone: the machine is on worker-0 again"),
+        "{arrival:?}"
+    );
+}
+
+/// The switch seen by a read, the machine arriving where it went, makes the record back on its source undone.
+#[tokio::test]
+async fn a_move_seen_arriving_then_back_on_its_source_is_undone() {
+    let arrival = after_the_move(vec![
+        on("worker-1", |placed| {
+            placed.arriving = Some(cluster::Arriving {
+                from: "worker-0".into(),
+            });
+        }),
+        on("worker-0", |_| {}),
+    ])
+    .await;
+    assert!(
+        matches!(&arrival, Arrival::CalledOff { doing: Doing::Move, why, .. }
+            if why == "the move was undone: the machine is on worker-0 again"),
         "{arrival:?}"
     );
 }
@@ -340,6 +357,127 @@ async fn a_move_still_arriving_with_a_call_off_recorded_reads_again_and_ends_in_
     .await;
     assert!(
         matches!(&arrival, Arrival::CalledOff { doing: Doing::Move, why, .. } if why == WHY),
+        "{arrival:?}"
+    );
+}
+
+/// A machine on a third worker with nothing under way, nothing arriving and no call-off was moved on from where it
+/// went, or placed again, before a read saw it land: the wait ends as overtaken, never reading on.
+#[tokio::test]
+async fn a_move_found_on_a_third_worker_with_nothing_under_way_ends_as_overtaken() {
+    let arrival = after_the_move(vec![on("worker-2", |_| {})]).await;
+    assert!(
+        matches!(&arrival, Arrival::Overtaken(machine) if machine.on.as_ref().map(|on| on.as_str()) == Some("worker-2")),
+        "{arrival:?}"
+    );
+}
+
+/// A move asked of a cluster whose node answers reads from behind the move's agreement: the machine's record is left as
+/// it was before the move, here on worker-0 with `before` changed into it.
+async fn behind(
+    before: impl FnOnce(&mut cluster::Placed),
+) -> (
+    Fake,
+    tokio::task::JoinHandle<Result<Arrival, virtax::Error>>,
+) {
+    let (fake, client) = Fake::start().await;
+    let mut placed = fake::placed("mch_1", model::Phase::Running);
+    placed.on = Some("worker-0".into());
+    before(&mut placed);
+    fake.state.put(placed);
+    fake.behave(Behaviour {
+        behind: true,
+        ..Behaviour::default()
+    });
+    let waiting =
+        tokio::spawn(async move { client.machine("mch_1").move_().to("worker-1").wait().await });
+    while !fake.methods().iter().any(|method| method == "Machine.Move") {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    (fake, waiting)
+}
+
+fn changed() -> c::event::What {
+    c::event::What::Changed(c::Changed {
+        of: c::changed::Of::Machine.into(),
+        id: "mch_1".into(),
+        gone: false,
+    })
+}
+
+async fn ended(waiting: tokio::task::JoinHandle<Result<Arrival, virtax::Error>>) -> Arrival {
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the wait ends")
+        .unwrap()
+        .unwrap()
+}
+
+/// A record far behind, arriving on `from` from an earlier move, is no switch of this one: the record on `from` with
+/// nothing under way that follows it reads again, until this move's switch is seen.
+#[tokio::test]
+async fn a_record_arriving_from_an_earlier_move_is_no_switch_of_this_one() {
+    let (fake, waiting) = behind(|placed| {
+        placed.arriving = Some(cluster::Arriving {
+            from: "worker-9".into(),
+        });
+    })
+    .await;
+    let mut settled = fake.state.machine("mch_1").unwrap();
+    settled.arriving = None;
+    fake.state.put(settled);
+    fake.state.emit(changed());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !waiting.is_finished(),
+        "an earlier move's arrival is no switch of this one"
+    );
+    fake.state
+        .emit(c::event::What::MachineMoved(c::MachineMoved {
+            machine: "mch_1".into(),
+            from: "worker-0".into(),
+            to: "worker-1".into(),
+        }));
+    let arrival = ended(waiting).await;
+    assert!(
+        matches!(&arrival, Arrival::CalledOff { why, .. } if why == "the move was undone: the machine is on worker-0 again"),
+        "{arrival:?}"
+    );
+}
+
+/// A read from behind the move's agreement still shows the call-off of the move before it: it is not this move's,
+/// and reads again, until this move's own call-off is told.
+#[tokio::test]
+async fn the_call_off_of_the_move_before_ends_nothing_until_this_moves_is_told() {
+    let (fake, waiting) = behind(|placed| {
+        placed.called_off = Some(cluster::LastCalledOff {
+            doing: cluster::Doing::Move.into(),
+            why: "the move before".into(),
+            at: None,
+        });
+    })
+    .await;
+    assert!(
+        !waiting.is_finished(),
+        "the move before's call-off is not this move's"
+    );
+    let mut now = fake.state.machine("mch_1").unwrap();
+    now.called_off = Some(cluster::LastCalledOff {
+        doing: cluster::Doing::Move.into(),
+        why: WHY.into(),
+        at: None,
+    });
+    fake.state.put(now);
+    fake.state
+        .emit(c::event::What::MachineCalledOff(c::MachineCalledOff {
+            machine: "mch_1".into(),
+            doing: c::machine_called_off::Doing::Move.into(),
+            why: WHY.into(),
+        }));
+    let arrival = ended(waiting).await;
+    assert!(
+        matches!(&arrival, Arrival::CalledOff { why, .. } if why == WHY),
         "{arrival:?}"
     );
 }
