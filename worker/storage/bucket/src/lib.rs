@@ -21,7 +21,7 @@ pub mod xml;
 use std::fmt;
 use std::time::Duration;
 
-pub use client::{Addressing, Client, Config, Endpoint, Traffic};
+pub use client::{Addressing, Client, Config, Endpoint, ReadTimes, Traffic};
 pub use credentials::{BucketKey, provider};
 pub use fetch::{Counts, Failed, FetchSettings, Fetcher, Hedge, InFlight, Want};
 pub use host::{HostCredentials, METADATA, NoHostKey};

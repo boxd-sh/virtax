@@ -44,6 +44,60 @@ fn hedges(
     )
 }
 
+/// How a row's GETs went, one line: their bodies, the longest gaps between
+/// frames, the connections they went over, and how late the client's runtime
+/// woke a ready task meanwhile. Times in ms.
+fn shape(
+    name: &str,
+    reads: &[virtax_storage::bucket::ReadTimes],
+    lags: &std::sync::Mutex<Vec<Duration>>,
+) -> String {
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let spread = |mut v: Vec<Duration>| -> String {
+        v.sort_unstable();
+        match v.len() {
+            0 => String::from("none"),
+            n => format!(
+                "{:.1} / {:.1} / {:.1}",
+                ms(v[n / 2]),
+                ms(v[(n * 99 / 100).min(n - 1)]),
+                ms(v[n - 1])
+            ),
+        }
+    };
+    let slow: Vec<_> = reads
+        .iter()
+        .filter(|read| read.body >= Duration::from_millis(25))
+        .collect();
+    let lags = lags.lock().map(|lags| lags.clone()).unwrap_or_default();
+    let mut frames: Vec<u32> = reads.iter().map(|read| read.frames).collect();
+    frames.sort_unstable();
+    format!(
+        "SHAPE {name}: {} GETs | head p50/p99/worst {} | body {} | longest gap {} | frames p50 {} | {} on a new connection | {} bodies of 25 ms or more: {} on a new connection, {} after 100 ms idle or more, {} with a gap of 10 ms or more | runtime late {} ({} of {} wakes 5 ms or more late)",
+        reads.len(),
+        spread(reads.iter().map(|read| read.head).collect()),
+        spread(reads.iter().map(|read| read.body).collect()),
+        spread(reads.iter().map(|read| read.longest_gap).collect()),
+        frames.get(frames.len() / 2).copied().unwrap_or(0),
+        reads.iter().filter(|read| read.served == 0).count(),
+        slow.len(),
+        slow.iter().filter(|read| read.served == 0).count(),
+        slow.iter()
+            .filter(|read| read
+                .idle
+                .is_some_and(|idle| idle >= Duration::from_millis(100)))
+            .count(),
+        slow.iter()
+            .filter(|read| read.longest_gap >= Duration::from_millis(10))
+            .count(),
+        spread(lags.clone()),
+        lags.iter()
+            .filter(|lag| **lag >= Duration::from_millis(5))
+            .count(),
+        lags.len()
+    )
+}
+
 fn remote(place: &Place) -> Arc<virtax_storage::bucket::Remote> {
     match &place.bucket {
         Some((TestBucket::Real(remote), _)) => Arc::clone(remote),
@@ -157,6 +211,7 @@ fn bucket_bench() {
     client.record_first_bytes();
     let before = client.traffic();
     let hedged = remote.counts();
+    let lags = remote.lag_probe();
     let started = Instant::now();
     for at in (0..disk_size).step_by(MIB as usize) {
         disk.read(at, &mut into).expect("a read");
@@ -176,6 +231,8 @@ fn bucket_bench() {
         after.opened - before.opened
     )
     .expect("a row");
+    println!("{}", shape("the cold read", &client.reads(), &lags));
+    drop(lags);
     drop(disk);
     reader.stop();
 
@@ -190,6 +247,7 @@ fn bucket_bench() {
     client.record_first_bytes();
     let before = client.traffic();
     let hedged = remote.counts();
+    let lags = remote.lag_probe();
     let started = Instant::now();
     let threads: Vec<_> = (0..readers)
         .map(|n| {
@@ -219,6 +277,8 @@ fn bucket_bench() {
         after.opened - before.opened
     )
     .expect("a row");
+    println!("{}", shape("the burst", &client.reads(), &lags));
+    drop(lags);
     drop(disk);
     burst.stop();
 

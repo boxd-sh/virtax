@@ -18,6 +18,22 @@ use crate::transport::{self, Pool, Wire};
 use crate::xml::{self, Code};
 use crate::{Condition, Deadlines, ETag, Error, Head, Key, Listed, Page, Phase, Piece, Range};
 
+/// How one ranged GET went: the wait for its answer's head (a new
+/// connection's opening in it), its body's time and longest gap between
+/// frames, and the connection it went over.
+#[derive(Clone, Copy, Debug)]
+pub struct ReadTimes {
+    pub head: Duration,
+    pub body: Duration,
+    pub longest_gap: Duration,
+    pub frames: u32,
+    pub bytes: u64,
+    /// Requests the connection answered before; 0 for a new one.
+    pub served: u32,
+    /// How long the connection had waited idle, if it had.
+    pub idle: Option<Duration>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Traffic {
     pub requests: u64,
@@ -98,6 +114,7 @@ struct Inner {
     renew: Arc<tokio::sync::Notify>,
     /// While recorded: how long each GET waited for its answer's head.
     first_bytes: std::sync::Mutex<Option<Vec<Duration>>>,
+    reads: std::sync::Mutex<Option<Vec<ReadTimes>>>,
 }
 
 enum Keys {
@@ -158,6 +175,7 @@ impl Client {
             batch_refused: AtomicBool::new(false),
             renew: Arc::new(tokio::sync::Notify::new()),
             first_bytes: std::sync::Mutex::new(None),
+            reads: std::sync::Mutex::new(None),
         };
         if inner.config.service == Service::S3Express {
             let (first, expires) = inner.session().await?;
@@ -219,6 +237,7 @@ impl Client {
         let range = span(pieces)?;
         let mut headers = HeaderMap::new();
         headers.insert(RANGE, header(&range.header())?);
+        let asked = std::time::Instant::now();
         let (status, answer, mut body) = self
             .inner
             .send(Asked {
@@ -231,10 +250,20 @@ impl Client {
             })
             .await?;
         let end = range.start() + range.length();
+        let head = asked.elapsed();
+        let (served, idle) = body.connection.as_ref().map_or((0, None), |connection| {
+            (
+                connection.served,
+                connection
+                    .idle_since
+                    .map(|since| asked.saturating_duration_since(since)),
+            )
+        });
         match (status, range.start()) {
             (StatusCode::PARTIAL_CONTENT, _) => {
                 let until = content_range(&answer)?.min(end);
-                fill(
+                let filling = std::time::Instant::now();
+                let shape = fill(
                     &mut body,
                     range.start(),
                     until,
@@ -243,6 +272,15 @@ impl Client {
                 )
                 .await?;
                 self.inner.done(body);
+                self.inner.record(ReadTimes {
+                    head,
+                    body: filling.elapsed(),
+                    longest_gap: shape.longest_gap,
+                    frames: shape.frames,
+                    bytes: until - range.start(),
+                    served,
+                    idle,
+                });
                 Ok(until)
             }
             (StatusCode::OK, 0) => {
@@ -252,7 +290,7 @@ impl Client {
                         expected: range.length(),
                     });
                 }
-                fill(
+                let _ = fill(
                     &mut body,
                     0,
                     until,
@@ -592,9 +630,27 @@ impl Client {
     pub fn record_first_bytes(&self) {
         *self
             .inner
+            .reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+        *self
+            .inner
             .first_bytes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+    }
+
+    /// The ranged GETs recorded since `record_first_bytes`, which goes on
+    /// recording.
+    #[must_use]
+    pub fn reads(&self) -> Vec<ReadTimes> {
+        self.inner
+            .reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     /// The first bytes' times recorded since `record_first_bytes`, which
@@ -734,6 +790,17 @@ impl Inner {
 
     fn done(&self, returned: Returned<'_>) {
         drop(returned);
+    }
+
+    fn record(&self, times: ReadTimes) {
+        if let Some(reads) = self
+            .reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            reads.push(times);
+        }
     }
 
     async fn drained(&self, returned: Returned<'_>) {
@@ -920,13 +987,18 @@ async fn fill(
     end: u64,
     pieces: &mut [Piece<'_>],
     stall: Duration,
-) -> Result<(), Error> {
+) -> Result<Shape, Error> {
     let mut at = start;
     let mut next = 0;
+    let mut shape = Shape::default();
+    let mut last = std::time::Instant::now();
     loop {
         let frame = timeout(stall, body.body.frame())
             .await
             .map_err(|_| Error::Timeout(Phase::Stall))?;
+        shape.longest_gap = shape.longest_gap.max(last.elapsed());
+        last = std::time::Instant::now();
+        shape.frames = shape.frames.saturating_add(1);
         let Some(frame) = frame else { break };
         let Ok(mut data) = frame.map_err(Error::Transport)?.into_data() else {
             continue;
@@ -967,7 +1039,14 @@ async fn fill(
         });
     }
     body.ended();
-    Ok(())
+    Ok(shape)
+}
+
+/// How a body came: its longest wait between two frames, and how many.
+#[derive(Default)]
+struct Shape {
+    longest_gap: Duration,
+    frames: u32,
 }
 
 async fn collect(mut body: Returned<'_>, most: usize, stall: Duration) -> Result<Vec<u8>, Error> {

@@ -1,5 +1,6 @@
 use std::num::NonZeroUsize;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio::runtime::{Handle, Runtime};
@@ -74,6 +75,28 @@ impl Remote {
             handle: runtime.handle().clone(),
             runtime: Some(runtime),
         })
+    }
+
+    /// A task on the client's runtime that asks to wake every millisecond and
+    /// records how late it woke: how long a ready task waits for a thread.
+    #[must_use]
+    pub fn lag_probe(&self) -> Arc<std::sync::Mutex<Vec<Duration>>> {
+        let lags = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = Arc::clone(&lags);
+        self.handle.spawn(async move {
+            loop {
+                let asked = std::time::Instant::now();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let late = asked.elapsed().saturating_sub(Duration::from_millis(1));
+                kept.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(late);
+                if Arc::strong_count(&kept) == 1 {
+                    break;
+                }
+            }
+        });
+        lags
     }
 
     /// The client under it: its traffic and its first bytes' times.
