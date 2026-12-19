@@ -152,11 +152,12 @@ async fn a_move_arriving_after_the_switch_ends_in_its_call_off_when_brought_back
     }
 }
 
-/// A move undone by a bring-back that no call-off records, as a cluster below rules 9 leaves it (the machine back on
-/// the worker it left, no move under way, no arrival, no call-off), is not taken for arrived: it ends as called off,
-/// in the wait's own words. The read after the move's answer, still moving, ends nothing.
+/// The record a bring-back leaves on a cluster below rules 9 (the machine back on the worker it left, no move under way,
+/// no arrival, no call-off) is also the record from before the move, which a read from a node behind the move's
+/// agreement shows: it reads again until the switch was seen, here by the event that the machine moved to the worker
+/// it went to, and only then ends as undone, in the wait's own words.
 #[tokio::test]
-async fn a_move_undone_with_no_call_off_recorded_ends_as_undone() {
+async fn a_move_back_on_its_source_is_undone_only_once_the_switch_was_seen() {
     let (fake, client) = Fake::start().await;
     let mut placed = fake::placed("mch_1", model::Phase::Running);
     placed.on = Some("worker-0".into());
@@ -173,26 +174,52 @@ async fn a_move_undone_with_no_call_off_recorded_ends_as_undone() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(
-        !waiting.is_finished(),
-        "a machine still moving has not been undone"
-    );
-    let mut back = fake.state.machine("mch_1").unwrap();
-    back.on = Some("worker-0".into());
-    back.moving = None;
-    back.arriving = None;
-    back.called_off = None;
-    fake.state.put(back);
+    let mut stale = fake.state.machine("mch_1").unwrap();
+    stale.on = Some("worker-0".into());
+    stale.moving = None;
+    stale.arriving = None;
+    stale.called_off = None;
+    fake.state.put(stale);
     fake.state.emit(c::event::What::Changed(c::Changed {
         of: c::changed::Of::Machine.into(),
         id: "mch_1".into(),
         gone: false,
     }));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !waiting.is_finished(),
+        "the record from before the move ends nothing"
+    );
+    fake.state
+        .emit(c::event::What::MachineMoved(c::MachineMoved {
+            machine: "mch_1".into(),
+            from: "worker-0".into(),
+            to: "worker-1".into(),
+        }));
     let arrival = tokio::time::timeout(Duration::from_secs(5), waiting)
         .await
         .expect("the wait ends")
         .unwrap()
         .unwrap();
+    assert!(
+        matches!(&arrival, Arrival::CalledOff { doing: Doing::Move, why, .. }
+            if why == "the move was undone: the machine is on worker-0 again"),
+        "{arrival:?}"
+    );
+}
+
+/// The switch seen by a read, the machine arriving where it went, makes the record back on its source undone.
+#[tokio::test]
+async fn a_move_seen_arriving_then_back_on_its_source_is_undone() {
+    let arrival = after_the_move(vec![
+        on("worker-1", |placed| {
+            placed.arriving = Some(cluster::Arriving {
+                from: "worker-0".into(),
+            });
+        }),
+        on("worker-0", |_| {}),
+    ])
+    .await;
     assert!(
         matches!(&arrival, Arrival::CalledOff { doing: Doing::Move, why, .. }
             if why == "the move was undone: the machine is on worker-0 again"),

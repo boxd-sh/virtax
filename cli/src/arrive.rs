@@ -149,6 +149,15 @@ fn arrived(machine: &Machine, until: &Until) -> bool {
     }
 }
 
+/// What the next event says of the machine.
+enum Next {
+    About,
+    /// It moved to this worker: put there at the switch of a move.
+    Moved(String),
+    /// What was asked of it was called off.
+    CalledOff(Failure),
+}
+
 /// Whether a read shows the move to `to` landed: the machine on `to` and no longer arriving there, so that the move
 /// can no longer be undone, whether or not a later move takes it on from there; or already arriving elsewhere from
 /// `to`, which it can only be once it had landed there.
@@ -157,36 +166,47 @@ fn landed(machine: &Machine, to: &NodeName) -> bool {
     there || machine.arriving.as_ref() == Some(to)
 }
 
-/// A move over without the machine on the worker it was going to: nothing
-/// under way, nothing arriving and no call-off recorded, yet not on `to`.
-/// Back on the worker it was on when the move was asked, the move was undone
-/// by a bring-back no call-off records, as a cluster below rules 9 leaves it.
-/// On a third worker it moved on from there, or was placed again, before a
-/// read saw it land: the wait says where it is now, with no error. On no
-/// worker it is being placed again, and is read again.
-fn not_there(machine: &Machine, until: &Until) -> Option<NotThere> {
-    let Until::Moved { from, to: Some(to) } = until else {
+/// The one predicate of a waited move from `from` to `to`, the same as the SDKs', judged on each read in this order:
+/// landed (`Ok`), whatever is asked of the machine afterwards; a call-off the cluster recorded, counted only while the
+/// machine is not on `to`; undone, on `from` with nothing under way, nothing arriving and no call-off, as a bring-back
+/// leaves it on a cluster below rules 9, which records none, and only once the switch was seen (a read with it on `to`
+/// or arriving, or the event that it moved to `to`), since a read from a node behind the move's agreement shows the
+/// very same record from before the move; on a third worker with nothing under way and nothing arriving (`Ok`): moved
+/// on, or placed again, before a read saw it land, and the wait says where it is now, with no error; otherwise
+/// `None`, read again. The SDKs end a wait as overtaken when the machine is meanwhile wanted other than running or
+/// paused; vx has no such ending and reads on. Known and left so: a move that lands and a second that lands it back
+/// on `from` before any read saw the first reads as undone, since the switch was seen.
+fn moved(
+    machine: &Machine,
+    from: Option<&NodeName>,
+    to: &NodeName,
+    switched: bool,
+) -> Option<Result<(), Failure>> {
+    if landed(machine, to) {
+        return Some(Ok(()));
+    }
+    if let Some(off) = &machine.called_off
+        && off.doing == Doing::Move
+        && machine.on.as_ref() != Some(to)
+    {
+        return Some(Err(called_off_as(
+            machine.id.as_str(),
+            off.doing,
+            off.why.clone(),
+        )));
+    }
+    if machine.moving.is_some() || machine.arriving.is_some() {
         return None;
-    };
+    }
     match machine.on.as_ref() {
-        Some(on) if on == to => None,
-        Some(on) if Some(on) == from.as_ref() => Some(NotThere::Undone(on.clone())),
-        Some(_) => Some(NotThere::Elsewhere),
-        None => Some(NotThere::Unplaced),
+        Some(on) if Some(on) == from => switched.then(|| Err(undone(machine.id.as_str(), on))),
+        Some(on) if on != to => Some(Ok(())),
+        _ => None,
     }
 }
 
-enum NotThere {
-    Undone(NodeName),
-    Elsewhere,
-    Unplaced,
-}
-
-/// A move undone by a bring-back that no call-off records, as a cluster below
-/// rules 9 leaves it: the machine back on the worker it was on when the move
-/// was asked, with no move under way and no arrival. The move's answer had it
-/// moving, and it stays so until the switch or a call-off, so no read after
-/// the answer shows this record before the move was tried.
+/// The call-off of a move undone by a bring-back that no call-off records,
+/// in the wait's own words: see `moved`.
 fn undone(machine: &str, from: &NodeName) -> Failure {
     called_off_as(
         machine,
@@ -242,26 +262,29 @@ impl Following {
     pub async fn until(mut self, out: Out, doing: &str, until: Until) -> Result<Arrived, Failure> {
         out.status(Status::Doing, doing);
         let mut said: Option<String> = None;
+        let mut switched = false;
         loop {
             let mut machine = self.client.machines().get(self.machine.as_str()).await?;
-            if let Until::Moved { to: Some(to), .. } = &until
-                && landed(&machine, to)
-            {
-                machine.on = Some(to.clone());
-                return Ok(Arrived(machine));
-            }
-            let arriving_there = matches!(&until, Until::Moved { to: Some(to), .. } if machine.on.as_ref() == Some(to));
-            if let Some(off) = &machine.called_off
-                && until.called_off_by() == Some(off.doing)
-                && !arriving_there
-            {
-                return Err(called_off_as(&self.machine, off.doing, off.why.clone()));
-            }
-            if arrived(&machine, &until) {
-                match not_there(&machine, &until) {
-                    Some(NotThere::Undone(from)) => return Err(undone(&self.machine, &from)),
-                    Some(NotThere::Unplaced) => {}
-                    Some(NotThere::Elsewhere) | None => return Ok(Arrived(machine)),
+            if let Until::Moved { from, to: Some(to) } = &until {
+                switched |= machine.on.as_ref() == Some(to) || machine.arriving.is_some();
+                match moved(&machine, from.as_ref(), to, switched) {
+                    Some(Ok(())) => {
+                        if landed(&machine, to) {
+                            machine.on = Some(to.clone());
+                        }
+                        return Ok(Arrived(machine));
+                    }
+                    Some(Err(failure)) => return Err(failure),
+                    None => {}
+                }
+            } else {
+                if let Some(off) = &machine.called_off
+                    && until.called_off_by() == Some(off.doing)
+                {
+                    return Err(called_off_as(&self.machine, off.doing, off.why.clone()));
+                }
+                if arrived(&machine, &until) {
+                    return Ok(Arrived(machine));
                 }
             }
             if machine.waiting.is_some() && machine.waiting != said {
@@ -270,21 +293,28 @@ impl Following {
                     out.status(Status::Doing, &format!("Waiting for: {waiting}"));
                 }
             }
-            self.next().await?;
+            match (self.next().await?, &until) {
+                (Next::Moved(moved), Until::Moved { to: Some(to), .. }) => {
+                    switched |= moved == to.as_str();
+                }
+                (Next::CalledOff(off), Until::Phase(_)) => return Err(off),
+                _ => {}
+            }
         }
     }
 
-    /// Waits for the next event about the machine; a call-off ends the wait.
-    async fn next(&mut self) -> Result<(), Failure> {
+    /// Waits for the next event about the machine: that it moved, and where to; that what was asked of it was called
+    /// off; or anything else about it.
+    async fn next(&mut self) -> Result<Next, Failure> {
         if let Events::Opening(opening) = &mut self.events {
             let opened = opening
                 .await
                 .map_err(|_| Failure::unavailable("the cluster's events could not be followed"))?;
             self.events = Events::Open(Box::new(opened?));
-            return Ok(());
+            return Ok(Next::About);
         }
         let Events::Open(events) = &mut self.events else {
-            return Ok(());
+            return Ok(Next::About);
         };
         loop {
             let event = match events.message().await {
@@ -293,15 +323,18 @@ impl Following {
                     self.events = Events::Open(Box::new(
                         open(&mut self.cluster, Some(&self.machine), self.last).await?,
                     ));
-                    return Ok(());
+                    return Ok(Next::About);
                 }
             };
             self.last = Some(event.at);
             match &event.what {
                 Some(What::MachineCalledOff(off)) if off.machine == self.machine => {
-                    return Err(called_off(&self.machine, off));
+                    return Ok(Next::CalledOff(called_off(&self.machine, off)));
                 }
-                Some(what) if about(what, &self.machine) => return Ok(()),
+                Some(What::MachineMoved(moved)) if moved.machine == self.machine => {
+                    return Ok(Next::Moved(moved.to.clone()));
+                }
+                Some(what) if about(what, &self.machine) => return Ok(Next::About),
                 _ => {}
             }
         }

@@ -23,10 +23,15 @@ enum After {
     /// Still on worker-0, the move called off.
     #[default]
     CalledOff,
-    /// Back on worker-0, paused, with no move under way and no call-off
-    /// said, as a source that resumed it in place and could not resume it
-    /// leaves it.
-    PausedOnSource,
+    /// On worker-0 with nothing under way and no call-off when read, the
+    /// record from before the move as a node behind the move's agreement
+    /// answers it; then arriving on worker-1 (the switch, seen by a read);
+    /// then back on worker-0, paused, with no call-off recorded, as a
+    /// bring-back leaves it below rules 9.
+    StaleThenSwitchedThenBack,
+    /// Moved to worker-1 (the event says so, the switch seen by it), then
+    /// back on worker-0 with no call-off recorded when read.
+    SwitchEventThenBack,
     /// Moved to worker-1 (the event says so), and taken on to worker-2 by a
     /// drain before it is read again: arriving there from worker-1.
     DrainedOn,
@@ -57,6 +62,7 @@ impl After {
                 | Self::ArrivingThenBack
                 | Self::ArrivingThenSettled
                 | Self::ArrivingCalledOffThenBack
+                | Self::SwitchEventThenBack
         )
     }
 }
@@ -145,6 +151,15 @@ fn after_each_read(
     })
 }
 
+fn back_on_worker_0() -> cluster::Placed {
+    cluster::Placed {
+        phase: model::Phase::Paused.into(),
+        moving: None,
+        called_off: None,
+        ..placed(true)
+    }
+}
+
 fn arriving_on_worker_1() -> cluster::Placed {
     cluster::Placed {
         on: Some("worker-1".into()),
@@ -175,6 +190,11 @@ impl machine::machine_server::Machine for Fake {
             return Ok(Response::new(placed(true)));
         }
         Ok(Response::new(match (self.after, read) {
+            (After::StaleThenSwitchedThenBack, 1) => back_on_worker_0(),
+            (After::StaleThenSwitchedThenBack, 2) => arriving_on_worker_1(),
+            (After::StaleThenSwitchedThenBack | After::SwitchEventThenBack, _) => {
+                back_on_worker_0()
+            }
             (After::ArrivingThenBack | After::ArrivingThenSettled, 1) => arriving_on_worker_1(),
             (After::ArrivingCalledOffThenBack, 1) => cluster::Placed {
                 called_off: placed(false).called_off,
@@ -187,12 +207,6 @@ impl machine::machine_server::Machine for Fake {
             },
             (after, _) => match after {
                 After::CalledOff => placed(false),
-                After::PausedOnSource => cluster::Placed {
-                    phase: model::Phase::Paused.into(),
-                    moving: None,
-                    called_off: None,
-                    ..placed(true)
-                },
                 After::DrainedOn => cluster::Placed {
                     on: Some("worker-2".into()),
                     moving: None,
@@ -215,7 +229,9 @@ impl machine::machine_server::Machine for Fake {
                 },
                 After::ArrivingThenBack
                 | After::ArrivingThenSettled
-                | After::ArrivingCalledOffThenBack => unreachable!(),
+                | After::ArrivingCalledOffThenBack
+                | After::StaleThenSwitchedThenBack
+                | After::SwitchEventThenBack => unreachable!(),
             },
         }))
     }
@@ -294,34 +310,42 @@ async fn a_waited_move_called_off_at_its_bound_fails_with_the_workers_words() {
     );
 }
 
-/// A move undone by a bring-back that no call-off records, as a cluster
-/// below rules 9 leaves it (the machine on the worker it left, no move under
-/// way, no arrival, no call-off), ends the wait as called off, in the wait's
-/// own words, and never as one that succeeded.
+/// The record a bring-back leaves below rules 9 (the machine back on the
+/// worker it left, no move under way, no arrival, no call-off) is also the
+/// record from before the move, which a node behind the move's agreement
+/// answers: it reads again until the switch was seen, by a read or by the
+/// event that the machine moved, and only then ends as undone, in the wait's
+/// own words.
 #[tokio::test]
-async fn a_waited_move_undone_with_no_call_off_recorded_ends_as_undone() {
-    let fake = serve_as(After::PausedOnSource).await;
-    let output = vx(
-        &fake,
-        &["machine", "move", "mch_1", "--to", "worker-1", "--wait"],
-    )
-    .await;
-    let printed = String::from_utf8_lossy(&output.stdout);
-    let said = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(4), "out: {printed}\nerr: {said}");
-    assert!(
-        !printed.contains("is on"),
-        "no success is printed: {printed}"
-    );
-    assert!(said.contains("the operation was called off"), "{said}");
-    assert!(
-        said.contains("the move was undone: the machine is on worker-0 again"),
-        "{said}"
-    );
-    assert!(
-        fake.reads.load(Ordering::SeqCst) >= 2,
-        "read after the move was answered"
-    );
+async fn a_waited_move_back_on_its_source_is_undone_only_once_the_switch_was_seen() {
+    for (after, reads) in [
+        (After::StaleThenSwitchedThenBack, 4),
+        (After::SwitchEventThenBack, 2),
+    ] {
+        let fake = serve_as(after).await;
+        let output = vx(
+            &fake,
+            &["machine", "move", "mch_1", "--to", "worker-1", "--wait"],
+        )
+        .await;
+        let printed = String::from_utf8_lossy(&output.stdout);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(4), "out: {printed}\nerr: {said}");
+        assert!(
+            !printed.contains("is on"),
+            "no success is printed: {printed}"
+        );
+        assert!(said.contains("the operation was called off"), "{said}");
+        assert!(
+            said.contains("the move was undone: the machine is on worker-0 again"),
+            "{said}"
+        );
+        assert_eq!(
+            fake.reads.load(Ordering::SeqCst),
+            reads,
+            "the record from before the move ends nothing"
+        );
+    }
 }
 
 /// A move that landed is answered as one, whatever takes the machine on

@@ -307,30 +307,35 @@ function runIn(options: W): W {
 type Until = { phase: Phase } | { moved: NodeName | undefined; from: NodeName | undefined };
 type Doing = "move" | "hibernation" | "start";
 
-function judged(now: Machine, until: Until, asked: Doing | undefined): Arrival | undefined {
-  // A move's landing is judged before any call-off, whatever is asked of the machine afterwards: on the worker it went to and no longer arriving
-  // there, or arriving elsewhere from there, which it can only be once it had landed there. A call-off that stands with the machine landed is a later
-  // operation's, or this move's own before the worker it went to said it runs the machine there.
-  // While it is still arriving there nothing is decided: a call-off ends the wait only once it is brought back.
-  if ("moved" in until && until.moved !== undefined && ((now.on === until.moved && now.arriving === undefined) || now.arriving?.from === until.moved)) return { arrived: now };
-  const arrivingThere = "moved" in until && until.moved !== undefined && now.on === until.moved;
-  if (asked !== undefined && now.calledOff?.doing === asked && !arrivingThere) return { calledOff: now, doing: now.calledOff.doing, why: now.calledOff.why };
+function judged(now: Machine, until: Until, asked: Doing | undefined, switched = false): Arrival | undefined {
+  if ("moved" in until && until.moved !== undefined) return moved(now, until.from, until.moved, switched);
+  if (asked !== undefined && now.calledOff?.doing === asked) return { calledOff: now, doing: now.calledOff.doing, why: now.calledOff.why };
   if ("moved" in until) {
     if (now.wanted !== "running" && now.wanted !== "paused") return { overtaken: now };
-    // On a worker other than the one it went to, with nothing under way, nothing arriving and no call-off recorded. Back on the worker it was on
-    // when the move was asked, the move was undone by a bring-back no call-off records, as a cluster below rules 9 leaves it; on a third worker it
-    // was moved on from where it went, or placed again, before a read saw it land. The move's answer had it moving, and it stays so until the
-    // switch or a call-off, so no read after the answer shows this before the move was tried.
-    if (until.moved !== undefined && now.on !== undefined && now.on !== until.moved && now.moving === undefined && now.arriving === undefined) {
-      if (now.on === until.from) return { calledOff: now, doing: "move", why: `the move was undone: the machine is on ${until.from} again` };
-      return { overtaken: now };
-    }
-    // Not landed: still arriving where it went, which the worker it came from can still undo. Only a move whose answer did not say where it was
-    // going has got there once no move is under way and none arrives.
-    return until.moved === undefined && now.moving === undefined && now.arriving === undefined && (now.phase === "running" || now.phase === "paused") ? { arrived: now } : undefined;
+    // Only a move whose answer did not say where it was going: it has got there once no move is under way and none arrives.
+    return now.moving === undefined && now.arriving === undefined && (now.phase === "running" || now.phase === "paused") ? { arrived: now } : undefined;
   }
   if (now.wanted !== until.phase) return { overtaken: now };
   return now.phase === until.phase ? { arrived: now } : undefined;
+}
+
+/**
+ * The one predicate of a waited move from `from` to `to`, the same as vx's and the Rust SDK's, judged on each read in this order: landed, whatever is
+ * asked of the machine afterwards (on `to` and no longer arriving there, or arriving elsewhere from `to`, which it can only be once it had landed
+ * there); a call-off the cluster recorded, counted only while the machine is not on `to`; overtaken, when someone has meanwhile asked for it to be
+ * other than running or paused; undone, on `from` with nothing under way, nothing arriving and no call-off, as a bring-back leaves it on a cluster
+ * below rules 9, which records none, and only once the switch was seen (a read with it on `to` or arriving, or the event that it moved to `to`), since
+ * a read from a node behind the move's agreement shows the very same record from before the move; on a third worker with nothing under way and
+ * nothing arriving, moved on or placed again before a read saw it land: overtaken; otherwise, read again. Known and left so: a move that lands and a
+ * second that lands it back on `from` before any read saw the first reads as undone, since the switch was seen.
+ */
+function moved(now: Machine, from: NodeName | undefined, to: NodeName, switched: boolean): Arrival | undefined {
+  if ((now.on === to && now.arriving === undefined) || now.arriving?.from === to) return { arrived: now };
+  if (now.calledOff?.doing === "move" && now.on !== to) return { calledOff: now, doing: "move", why: now.calledOff.why };
+  if (now.wanted !== "running" && now.wanted !== "paused") return { overtaken: now };
+  if (now.moving !== undefined || now.arriving !== undefined || now.on === undefined) return undefined;
+  if (now.on === from) return switched ? { calledOff: now, doing: "move", why: `the move was undone: the machine is on ${from} again` } : undefined;
+  return now.on !== to ? { overtaken: now } : undefined;
 }
 
 /** Whether an event speaks of the machine; every one does when the events followed are the machine's own. */
@@ -540,7 +545,7 @@ export class Machines$ implements Machines {
    * from before `act`, and the machine is read again whenever one arrives, so the wait ends as soon as the cluster has
    * agreed; it is also read every few seconds, and the events followed again from where they stopped, in case they are lost.
    */
-  async #until<T>(id: MachineId | undefined, act: () => Promise<unknown>, check: (placed: W) => T | undefined, signal?: AbortSignal): Promise<T> {
+  async #until<T>(id: MachineId | undefined, act: () => Promise<unknown>, check: (placed: W) => T | undefined, signal?: AbortSignal, seen?: (event: W) => void): Promise<T> {
     let machine = id === undefined ? undefined : inward("machine", id);
     const ending = new AbortController();
     const end = () => ending.abort(signal?.reason);
@@ -582,6 +587,7 @@ export class Machines$ implements Machines {
           } else {
             if (got.next.value["at"] !== undefined) last = got.next.value["at"];
             if (!about(got.next.value, machine)) continue;
+            seen?.(got.next.value);
           }
         }
         done = await read();
@@ -637,7 +643,16 @@ export class Machines$ implements Machines {
         until.from = until.moved !== undefined ? answer["on"] || undefined : undefined;
         return answer;
       };
-      return this.#arrive(id, ask, until, "move", options.signal);
+      let switched = false;
+      const check = (placed: W) => {
+        const now = machineOut(placed);
+        if (until.moved !== undefined && (now.on === until.moved || now.arriving !== undefined)) switched = true;
+        return judged(now, until, "move", switched);
+      };
+      const seen = (event: W) => {
+        if (until.moved !== undefined && event["machine_moved"]?.["to"] === until.moved) switched = true;
+      };
+      return this.#until(id, ask, check, options.signal, seen);
     }
     return this.out(await this.wire.unary("Machine", "Move", request, options));
   }
