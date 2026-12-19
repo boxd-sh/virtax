@@ -168,9 +168,10 @@ fn landed(machine: &Machine, to: &NodeName) -> bool {
 
 /// The one predicate of a waited move from `from` to `to`, the same as the SDKs', judged on each read in this order:
 /// landed (`Ok`), whatever is asked of the machine afterwards; a call-off the cluster recorded, counted only while the
-/// machine is not on `to`; undone, on `from` with nothing under way, nothing arriving and no call-off, as a bring-back
-/// leaves it on a cluster below rules 9, which records none, and only once the switch was seen (a read with it on `to`
-/// or arriving, or the event that it moved to `to`), since a read from a node behind the move's agreement shows the
+/// machine is not on `to` and only once a read is known to be at or past this move (`Seen`), before which it may be
+/// the move's before it; undone, on `from` with nothing under way, nothing arriving and no call-off, as a bring-back
+/// leaves it on a cluster below rules 9, which records none, and only once the switch was seen (a read with it on `to`,
+/// or the event that it moved to `to`), since a read from a node behind the move's agreement shows the
 /// very same record from before the move; on a third worker with nothing under way and nothing arriving (`Ok`): moved
 /// on, or placed again, before a read saw it land, and the wait says where it is now, with no error; otherwise
 /// `None`, read again. The SDKs end a wait as overtaken when the machine is meanwhile wanted other than running or
@@ -180,7 +181,7 @@ fn moved(
     machine: &Machine,
     from: Option<&NodeName>,
     to: &NodeName,
-    switched: bool,
+    seen: Seen,
 ) -> Option<Result<(), Failure>> {
     if landed(machine, to) {
         return Some(Ok(()));
@@ -188,6 +189,7 @@ fn moved(
     if let Some(off) = &machine.called_off
         && off.doing == Doing::Move
         && machine.on.as_ref() != Some(to)
+        && seen.current
     {
         return Some(Err(called_off_as(
             machine.id.as_str(),
@@ -199,9 +201,31 @@ fn moved(
         return None;
     }
     match machine.on.as_ref() {
-        Some(on) if Some(on) == from => switched.then(|| Err(undone(machine.id.as_str(), on))),
+        Some(on) if Some(on) == from => seen.switched.then(|| Err(undone(machine.id.as_str(), on))),
         Some(on) if on != to => Some(Ok(())),
         _ => None,
+    }
+}
+
+/// What a move's wait has seen of the move so far.
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    /// Its switch: a read with the machine on `to`, or the event that it
+    /// moved there. A record merely arriving from elsewhere may be an earlier
+    /// move's, far behind.
+    switched: bool,
+    /// A read at or past the move's agreement: one with the machine moving to
+    /// `to`, or the switch, or a call-off's event since the events were
+    /// followed. Before that a read may still show the call-off of the move
+    /// before it, which this move cleared only once it was applied.
+    current: bool,
+}
+
+impl Seen {
+    fn read(&mut self, machine: &Machine, to: &NodeName) {
+        let switched = machine.on.as_ref() == Some(to);
+        self.switched |= switched;
+        self.current |= switched || machine.moving.as_ref() == Some(to);
     }
 }
 
@@ -262,12 +286,12 @@ impl Following {
     pub async fn until(mut self, out: Out, doing: &str, until: Until) -> Result<Arrived, Failure> {
         out.status(Status::Doing, doing);
         let mut said: Option<String> = None;
-        let mut switched = false;
+        let mut seen = Seen::default();
         loop {
             let mut machine = self.client.machines().get(self.machine.as_str()).await?;
             if let Until::Moved { from, to: Some(to) } = &until {
-                switched |= machine.on.as_ref() == Some(to) || machine.arriving.is_some();
-                match moved(&machine, from.as_ref(), to, switched) {
+                seen.read(&machine, to);
+                match moved(&machine, from.as_ref(), to, seen) {
                     Some(Ok(())) => {
                         if landed(&machine, to) {
                             machine.on = Some(to.clone());
@@ -294,10 +318,12 @@ impl Following {
                 }
             }
             match (self.next().await?, &until) {
-                (Next::Moved(moved), Until::Moved { to: Some(to), .. }) => {
-                    switched |= moved == to.as_str();
+                (Next::Moved(moved), Until::Moved { to: Some(to), .. }) if moved == to.as_str() => {
+                    seen.switched = true;
+                    seen.current = true;
                 }
                 (Next::CalledOff(off), Until::Phase(_)) => return Err(off),
+                (Next::CalledOff(_), Until::Moved { .. }) => seen.current = true,
                 _ => {}
             }
         }

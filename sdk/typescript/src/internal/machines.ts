@@ -307,8 +307,14 @@ function runIn(options: W): W {
 type Until = { phase: Phase } | { moved: NodeName | undefined; from: NodeName | undefined };
 type Doing = "move" | "hibernation" | "start";
 
-function judged(now: Machine, until: Until, asked: Doing | undefined, switched = false): Arrival | undefined {
-  if ("moved" in until && until.moved !== undefined) return moved(now, until.from, until.moved, switched);
+/** What a move's wait has seen of the move so far. `switched`: its switch, a read with the machine on `to` or the event that it moved there (a
+ * record merely arriving from elsewhere may be an earlier move's, far behind). `current`: a read at or past the move's agreement, one with the machine
+ * moving to `to`, or the switch, or a call-off's event since the events were followed; before that a read may still show the call-off of the move
+ * before it, which this move cleared only once it was applied. */
+type Seen = { switched: boolean; current: boolean };
+
+function judged(now: Machine, until: Until, asked: Doing | undefined, seen: Seen = { switched: false, current: false }): Arrival | undefined {
+  if ("moved" in until && until.moved !== undefined) return moved(now, until.from, until.moved, seen);
   if (asked !== undefined && now.calledOff?.doing === asked) return { calledOff: now, doing: now.calledOff.doing, why: now.calledOff.why };
   if ("moved" in until) {
     if (now.wanted !== "running" && now.wanted !== "paused") return { overtaken: now };
@@ -322,19 +328,20 @@ function judged(now: Machine, until: Until, asked: Doing | undefined, switched =
 /**
  * The one predicate of a waited move from `from` to `to`, the same as vx's and the Rust SDK's, judged on each read in this order: landed, whatever is
  * asked of the machine afterwards (on `to` and no longer arriving there, or arriving elsewhere from `to`, which it can only be once it had landed
- * there); a call-off the cluster recorded, counted only while the machine is not on `to`; overtaken, when someone has meanwhile asked for it to be
+ * there); a call-off the cluster recorded, counted only while the machine is not on `to` and only once a read is known to be at or past this move
+ * (`Seen`), before which it may be the move's before it; overtaken, when someone has meanwhile asked for it to be
  * other than running or paused; undone, on `from` with nothing under way, nothing arriving and no call-off, as a bring-back leaves it on a cluster
- * below rules 9, which records none, and only once the switch was seen (a read with it on `to` or arriving, or the event that it moved to `to`), since
+ * below rules 9, which records none, and only once the switch was seen (a read with it on `to`, or the event that it moved to `to`), since
  * a read from a node behind the move's agreement shows the very same record from before the move; on a third worker with nothing under way and
  * nothing arriving, moved on or placed again before a read saw it land: overtaken; otherwise, read again. Known and left so: a move that lands and a
  * second that lands it back on `from` before any read saw the first reads as undone, since the switch was seen.
  */
-function moved(now: Machine, from: NodeName | undefined, to: NodeName, switched: boolean): Arrival | undefined {
+function moved(now: Machine, from: NodeName | undefined, to: NodeName, seen: Seen): Arrival | undefined {
   if ((now.on === to && now.arriving === undefined) || now.arriving?.from === to) return { arrived: now };
-  if (now.calledOff?.doing === "move" && now.on !== to) return { calledOff: now, doing: "move", why: now.calledOff.why };
+  if (now.calledOff?.doing === "move" && now.on !== to && seen.current) return { calledOff: now, doing: "move", why: now.calledOff.why };
   if (now.wanted !== "running" && now.wanted !== "paused") return { overtaken: now };
   if (now.moving !== undefined || now.arriving !== undefined || now.on === undefined) return undefined;
-  if (now.on === from) return switched ? { calledOff: now, doing: "move", why: `the move was undone: the machine is on ${from} again` } : undefined;
+  if (now.on === from) return seen.switched ? { calledOff: now, doing: "move", why: `the move was undone: the machine is on ${from} again` } : undefined;
   return now.on !== to ? { overtaken: now } : undefined;
 }
 
@@ -643,14 +650,16 @@ export class Machines$ implements Machines {
         until.from = until.moved !== undefined ? answer["on"] || undefined : undefined;
         return answer;
       };
-      let switched = false;
+      const was: Seen = { switched: false, current: false };
       const check = (placed: W) => {
         const now = machineOut(placed);
-        if (until.moved !== undefined && (now.on === until.moved || now.arriving !== undefined)) switched = true;
-        return judged(now, until, "move", switched);
+        if (until.moved !== undefined && now.on === until.moved) was.switched = was.current = true;
+        if (until.moved !== undefined && now.moving === until.moved) was.current = true;
+        return judged(now, until, "move", was);
       };
       const seen = (event: W) => {
-        if (until.moved !== undefined && event["machine_moved"]?.["to"] === until.moved) switched = true;
+        if (until.moved !== undefined && event["machine_moved"]?.["to"] === until.moved) was.switched = was.current = true;
+        if (event["machine_called_off"] !== undefined && event["machine_called_off"] !== null) was.current = true;
       };
       return this.#until(id, ask, check, options.signal, seen);
     }

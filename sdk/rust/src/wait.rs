@@ -152,20 +152,43 @@ async fn settle(
     until: &Until,
     asked: Option<Doing>,
 ) -> Result<Arrival, Error> {
-    let mut switched = false;
+    let mut seen = Seen::default();
     loop {
         let now = client.machines().get(machine).await?;
         if let Until::Moved { to: Some(to), .. } = until {
-            switched |= now.on.as_ref() == Some(to) || now.arriving.is_some();
+            seen.read(&now, to);
         }
-        if let Some(arrival) = judged(now, until, asked, switched) {
+        if let Some(arrival) = judged(now, until, asked, seen) {
             return Ok(arrival);
         }
-        if let (Next::Moved(moved), Until::Moved { to: Some(to), .. }) =
-            (events.next(client).await?, until)
-        {
-            switched |= moved == to.as_str();
+        match (events.next(client).await?, until) {
+            (Next::Moved(moved), Until::Moved { to: Some(to), .. }) if moved == to.as_str() => {
+                seen.switched = true;
+                seen.current = true;
+            }
+            (Next::CalledOff, _) => seen.current = true,
+            _ => {}
         }
+    }
+}
+
+/// What a move's wait has seen of the move so far.
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    /// Its switch: a read with the machine on `to`, or the event that it moved there. A record merely arriving from
+    /// elsewhere may be an earlier move's, far behind.
+    switched: bool,
+    /// A read at or past the move's agreement: one with the machine moving to `to`, or the switch, or a call-off's
+    /// event since the events were followed. Before that a read may still show the call-off of the move before it, which
+    /// this move cleared only once it was applied.
+    current: bool,
+}
+
+impl Seen {
+    fn read(&mut self, now: &Machine, to: &NodeName) {
+        let switched = now.on.as_ref() == Some(to);
+        self.switched |= switched;
+        self.current |= switched || now.moving.as_ref() == Some(to);
     }
 }
 
@@ -176,9 +199,9 @@ fn landed(now: &Machine, to: &NodeName) -> bool {
     (now.on.as_ref() == Some(to) && now.arriving.is_none()) || now.arriving.as_ref() == Some(to)
 }
 
-fn judged(now: Machine, until: &Until, asked: Option<Doing>, switched: bool) -> Option<Arrival> {
+fn judged(now: Machine, until: &Until, asked: Option<Doing>, seen: Seen) -> Option<Arrival> {
     if let Until::Moved { from, to: Some(to) } = until {
-        return moved(now, from.as_ref(), to, switched);
+        return moved(now, from.as_ref(), to, seen);
     }
     if let Some(off) = &now.called_off
         && Some(off.doing) == asked
@@ -212,24 +235,26 @@ fn judged(now: Machine, until: &Until, asked: Option<Doing>, switched: bool) -> 
 /// read in this order:
 /// - landed, whatever is asked of the machine afterwards: on `to` and no longer arriving there, or arriving elsewhere
 ///   from `to`, which it can only be once it had landed there;
-/// - a call-off the cluster recorded, counted only while the machine is not on `to`: while it arrives there nothing is
-///   decided, and one that stands with it landed is a later operation's;
+/// - a call-off the cluster recorded, counted only while the machine is not on `to` (while it arrives there nothing is
+///   decided, and one that stands with it landed is a later operation's), and only once a read is known to be at or
+///   past this move (see [`Seen`]): before, it may be the move's before it;
 /// - overtaken: someone has meanwhile asked for it to be other than running or paused;
 /// - undone: on `from` with nothing under way, nothing arriving and no call-off, as a bring-back leaves it on a cluster
-///   below rules 9, which records none. Only once the switch was seen (a read with it on `to` or arriving, or the event
-///   that it moved to `to`): a read from a node whose state is behind the move's agreement shows the very same record
+///   below rules 9, which records none. Only once the switch was seen (a read with it on `to`, or the event that it
+///   moved to `to`): a read from a node whose state is behind the move's agreement shows the very same record
 ///   from before the move, and reads again. Known and left so: a move that lands and a second that lands it back on
 ///   `from` before any read saw the first reads as undone, since the switch was seen;
 /// - on a third worker with nothing under way and nothing arriving: moved on from `to`, or placed again, before a read
 ///   saw it land; the wait ends as overtaken, not as a failure;
 /// - otherwise, read again.
-fn moved(now: Machine, from: Option<&NodeName>, to: &NodeName, switched: bool) -> Option<Arrival> {
+fn moved(now: Machine, from: Option<&NodeName>, to: &NodeName, seen: Seen) -> Option<Arrival> {
     if landed(&now, to) {
         return Some(Arrival::Arrived(now));
     }
     if let Some(off) = &now.called_off
         && off.doing == Doing::Move
         && now.on.as_ref() != Some(to)
+        && seen.current
     {
         let why = off.why.clone();
         return Some(Arrival::CalledOff {
@@ -245,7 +270,7 @@ fn moved(now: Machine, from: Option<&NodeName>, to: &NodeName, switched: bool) -
         return None;
     }
     match now.on.clone() {
-        Some(on) if Some(&on) == from => switched.then(|| Arrival::CalledOff {
+        Some(on) if Some(&on) == from => seen.switched.then(|| Arrival::CalledOff {
             machine: now,
             doing: Doing::Move,
             why: format!("the move was undone: the machine is on {on} again"),
@@ -276,6 +301,8 @@ enum Next {
     About,
     /// The machine moved to this worker: put there at the switch of a move.
     Moved(String),
+    /// What was asked of the machine was called off.
+    CalledOff,
     Removed,
 }
 
@@ -363,6 +390,9 @@ impl Following {
                 Some(What::MachineMoved(moved)) if moved.machine == machine.as_str() => {
                     return Ok(Next::Moved(moved.to.clone()));
                 }
+                Some(What::MachineCalledOff(off)) if off.machine == machine.as_str() => {
+                    return Ok(Next::CalledOff);
+                }
                 Some(what) if about(what, machine) => return Ok(Next::About),
                 _ => {}
             }
@@ -421,7 +451,7 @@ impl Watch {
                     }
                 }
                 match events.next(&client).await {
-                    Ok(Next::About | Next::Moved(_)) => {}
+                    Ok(Next::About | Next::Moved(_) | Next::CalledOff) => {}
                     Ok(Next::Removed) => return,
                     Err(failed) => {
                         let _ = tell.send(Err(failed)).await;
