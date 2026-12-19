@@ -91,6 +91,7 @@ pub struct Vm {
     _buses: Arc<Buses>,
     _routes: Arc<Routes>,
     vm: Arc<VmFd>,
+    irqchip: arch::Irqchip,
     _assets: Option<memory::Shown>,
     host: arch::Host,
     shown: arch::Shown,
@@ -312,6 +313,7 @@ impl Maker {
             self.windows.clone(),
             self.guest.clone(),
             bar,
+            u32::try_from(slot)? << 3,
         )?;
         anyhow::ensure!(
             lock(&self.root).place(slot, Box::new(transport)),
@@ -669,9 +671,28 @@ struct Built {
     buses: Arc<Buses>,
     endings: UnboundedSender<Ending>,
     vcpus: Vec<kvm_ioctls::VcpuFd>,
+    irqchip: arch::Irqchip,
     room: Room,
     giver: Arc<memory::Giver>,
     steps: Steps,
+}
+
+/// Makes the machine's processors and readies its interrupt controller for
+/// them: last on x86-64, before any device on arm64, where KVM takes no irqfd
+/// until its GIC is set up (virt/kvm/eventfd.c, kvm_irqfd_assign).
+fn processors(
+    vm: &VmFd,
+    irqchip: &arch::Irqchip,
+    cpus: u8,
+) -> anyhow::Result<Vec<kvm_ioctls::VcpuFd>> {
+    let vcpus = (0..cpus)
+        .map(|id| {
+            vm.create_vcpu(u64::from(id))
+                .with_context(|| format!("cannot make processor {id}"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    arch::ready(vm, irqchip, &vcpus)?;
+    Ok(vcpus)
 }
 
 impl Built {
@@ -694,17 +715,27 @@ impl Built {
         let host = arch::Host::new(&kvm)?;
         let shown = arch::shown_here(&kvm, room.cpus)?;
         let vm = Arc::new(kvm.create_vm().context("cannot create a virtual machine")?);
-        arch::create(&vm)?;
+        let irqchip = arch::create(&vm, fittings.interrupt_controller, room.cpus)?;
+        let early = match arch::PROCESSORS_FIRST {
+            true => Some(processors(&vm, &irqchip, room.cpus)?),
+            false => None,
+        };
         let memory::Made {
             guest,
             growth,
             giver,
         } = memory::make(backing, size, room.memory)?;
         room.memory = growth.as_ref().map_or(0, |growth| growth.size);
+        arch::fits(
+            arch::address_bits(&kvm),
+            size,
+            room,
+            assets.as_ref().map_or(0, |mapping| mapping.bytes()),
+        )?;
         steps.mark("vm");
         memory::register(&vm, &guest)?;
         steps.mark("memory");
-        let routes = Arc::new(Routes::new(vm.clone())?);
+        let routes = Arc::new(Routes::new(vm.clone(), irqchip.messages())?);
         let assets = match assets {
             Some(mapping) => {
                 let at = arch::assets(size, room);
@@ -819,11 +850,10 @@ impl Built {
             )?;
         }
 
-        let hotplug = Arc::new(Hotplug::new(
-            root.clone(),
-            vm.clone(),
-            arch::EVENT_INTERRUPT,
-        ));
+        let hotplug = Arc::new(
+            Hotplug::new(root.clone(), vm.clone(), arch::EVENT_INTERRUPT)
+                .slots_on(arch::SLOTS_INTERRUPT, arch::TAKES_AWAY),
+        );
         let gate = Arc::new(Gate::new(Wanted::Pause, present.clone()));
         let presence = Arc::new(Presence::new(gate.clone(), hotplug.clone(), telling));
         let clock = Arc::new(Mutex::new(arch::Clock::default()));
@@ -837,6 +867,8 @@ impl Built {
             &root,
             clock.clone(),
             &endings,
+            &irqchip,
+            &vm,
         );
         arch::firmware_devices(&mut ports, &fittings.boot);
         mmio.insert(
@@ -849,18 +881,18 @@ impl Built {
             processors::SIZE,
             Arc::new(Mutex::new(processors::Registers(presence.clone()))),
         );
+        arch::watch(&presence, &guest, &vm);
         let buses = Arc::new(Buses {
             ports,
             memory: mmio,
+            psci: arch::Psci::new(&vm, room.cpus, presence.clone())?,
         });
 
         steps.mark("devices");
-        let vcpus = (0..room.cpus)
-            .map(|id| {
-                vm.create_vcpu(u64::from(id))
-                    .with_context(|| format!("cannot make processor {id}"))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let vcpus = match early {
+            Some(vcpus) => vcpus,
+            None => processors(&vm, &irqchip, room.cpus)?,
+        };
         steps.mark("processors");
         Ok(Self {
             shape,
@@ -889,6 +921,7 @@ impl Built {
             buses,
             endings,
             vcpus,
+            irqchip,
             room,
             giver,
             steps,
@@ -902,19 +935,22 @@ impl Built {
             .legacy
             .as_ref()
             .context("the state has no legacy devices")?;
+        let chips = state
+            .chips
+            .as_ref()
+            .context("the state has no interrupt controllers")?;
+        if arch::CHIPS_BEFORE_DEVICES {
+            arch::restore_chips(&self.vm, &self.irqchip, chips)?;
+        }
         {
             let mut root = lock(&self.root);
             root.restore_owing(&state.devices, &state.owed)?;
             root.set_address(legacy.pci_address);
         }
         lock(&self.clock).set_index(u8::try_from(legacy.clock_index)?);
-        arch::restore_chips(
-            &self.vm,
-            state
-                .chips
-                .as_ref()
-                .context("the state has no interrupt controllers")?,
-        )?;
+        if !arch::CHIPS_BEFORE_DEVICES {
+            arch::restore_chips(&self.vm, &self.irqchip, chips)?;
+        }
         let port = serial::Port::restore(
             legacy
                 .serial
@@ -985,6 +1021,7 @@ impl Built {
             buses,
             endings,
             vcpus,
+            irqchip,
             room,
             giver,
             mut steps,
@@ -1067,6 +1104,7 @@ impl Built {
             _buses: buses,
             _routes: routes,
             vm,
+            irqchip,
             _assets: assets,
             host,
             shown,
@@ -1158,6 +1196,7 @@ impl Vm {
                     built.room,
                     &built.fittings.boot,
                     built.machine.id.as_str(),
+                    &built.irqchip,
                 )?;
                 for (id, vcpu) in built.vcpus.iter().enumerate() {
                     arch::processor(&built.kvm, vcpu, u8::try_from(id)?, built.room.cpus, entry)?;
@@ -1302,11 +1341,26 @@ impl Vm {
         Ok(())
     }
 
+    /// Whether a device may be plugged into or taken from this machine while
+    /// it runs: always on x86-64; on arm64 only while its guest module says,
+    /// now, that it takes the slots' changes.
+    pub fn plugs(&self) -> bool {
+        arch::PLUGS || comeback::knows(&self.maker.guest, comeback::KNOWS_SLOTS).unwrap_or(false)
+    }
+
+    /// Has `late` told of each device the machine lets go of after its unplug
+    /// was answered Kept: that unplug is done then.
+    pub fn on_let_go_late(&self, late: hotplug::LetGoLate) {
+        self.hotplug.on_let_go_late(late);
+    }
+
     pub fn unplug(&self, kind: saved::Kind, name: &str) -> Result<Ejected, Unplugging> {
         let slot = lock(&self.maker.root)
             .slot_of(kind, name)
             .ok_or_else(|| Unplugging::Missing(name.to_owned()))?;
-        Ok(self.hotplug.eject(slot, EJECT_PATIENCE)?)
+        Ok(self
+            .hotplug
+            .eject(slot, hotplug::patience(EJECT_PATIENCE))?)
     }
 
     pub fn pause(&self) {
@@ -1402,7 +1456,7 @@ impl Vm {
         }
         steps.push((String::from("processors"), started.elapsed().as_micros()));
         let started = std::time::Instant::now();
-        let chips = arch::save_chips(&self.vm)?;
+        let chips = arch::save_chips(&self.vm, &self.irqchip)?;
         steps.push((String::from("chips"), started.elapsed().as_micros()));
         let state = saved::State {
             architecture: arch::ARCHITECTURE.into(),

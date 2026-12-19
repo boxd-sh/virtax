@@ -93,6 +93,7 @@ fn taking(from: &Path, saved: Option<proto::Saved>, seen: Option<proto::Seen>) -
             assets: Some(proto::Assets {
                 from: vec![from.display().to_string()],
             }),
+            interrupt_controller: crate::proto::saved::InterruptController::GicV3.into(),
         }),
     }
 }
@@ -662,20 +663,33 @@ async fn a_panic_while_a_machine_that_ended_itself_is_let_go_leaves_it_stopped_a
 
 #[test]
 fn a_host_that_shows_less_than_the_machine_was_shown_refuses_it_naming_what_it_lacks() {
-    let shown: crate::vm::arch::Shown = "leaf 0x7.0 Ecx 0x80, leaf 0x80000008.0 Ebx 0x100000"
-        .parse()
-        .expect("it reads");
-    let more = "leaf 0x7.0 Ecx 0xff, leaf 0x80000008.0 Ebx 0x300000"
-        .parse()
-        .expect("it reads");
+    let shown: crate::vm::arch::Shown = SHOWN.parse().expect("it reads");
+    let more = MORE.parse().expect("it reads");
     assert!(shows(&shown, &more).is_ok());
-    let less = "leaf 0x80000008.0 Ebx 0x100000".parse().expect("it reads");
-    let refused = shows(&shown, &less).expect_err("the host lacks bit 7 of leaf 7");
+    let less = LESS.parse().expect("it reads");
+    let refused = shows(&shown, &less).expect_err("the host lacks part of it");
     assert_eq!(refused.code(), tonic::Code::Unavailable);
     let detail: proto::CannotShow =
         virtax_program::failure_detail(&refused, "virtax.vmm.CannotShow").expect("it says what");
-    assert_eq!(detail.lacks, ["leaf 0x7.0 Ecx 0x80 (bit 7)"]);
+    assert_eq!(detail.lacks, [LACKS]);
 }
+
+#[cfg(target_arch = "x86_64")]
+const SHOWN: &str = "leaf 0x7.0 Ecx 0x80, leaf 0x80000008.0 Ebx 0x100000";
+#[cfg(target_arch = "x86_64")]
+const MORE: &str = "leaf 0x7.0 Ecx 0xff, leaf 0x80000008.0 Ebx 0x300000";
+#[cfg(target_arch = "x86_64")]
+const LESS: &str = "leaf 0x80000008.0 Ebx 0x100000";
+#[cfg(target_arch = "x86_64")]
+const LACKS: &str = "leaf 0x7.0 Ecx 0x80 (bit 7)";
+#[cfg(target_arch = "aarch64")]
+const SHOWN: &str = "MIDR_EL1 0x411fd401, ID_AA64ISAR0_EL1 0x20";
+#[cfg(target_arch = "aarch64")]
+const MORE: &str = "MIDR_EL1 0x411fd402, ID_AA64ISAR0_EL1 0x1120";
+#[cfg(target_arch = "aarch64")]
+const LESS: &str = "MIDR_EL1 0x411fd401, ID_AA64ISAR0_EL1 0x10";
+#[cfg(target_arch = "aarch64")]
+const LACKS: &str = "ID_AA64ISAR0_EL1 bits 4..7 0x2 (this host has 0x1)";
 
 /// A later build may write what a machine is shown in a form this one cannot
 /// read: it is not compared, and the restore decides.
@@ -684,4 +698,98 @@ fn what_a_machine_is_shown_that_cannot_be_read_is_not_compared() {
     for later in ["leaf seven", "leaf 0x7.0 Ecx 0x80 avx512f", "cpu model 85"] {
         assert!(shows_here(later).is_ok(), "{later}");
     }
+}
+
+/// On arm64 a device is not plugged into or taken from a machine while it
+/// runs: refused in the spec's words, with the machine's architecture.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn a_running_arm64_machine_takes_and_gives_up_no_device() {
+    let refused = plugs_while_running(false).expect_err("refused without the module's word");
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    assert_eq!(
+        refused.message(),
+        "a device is not plugged into or taken from an arm64 machine while it runs yet"
+    );
+    let detail: machine::NoPlugThere =
+        virtax_program::failure_detail(&refused, "virtax.machine.NoPlugThere")
+            .expect("it says the architecture");
+    assert_eq!(detail.architecture(), machine::Architecture::Arm64);
+}
+
+/// On x86-64 a running machine is told of each device: nothing is refused.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_running_x86_64_machine_takes_and_gives_up_devices() {
+    assert!(plugs_while_running(true).is_ok());
+}
+
+/// A device the machine did not let go of in time is refused in the spec's
+/// words, naming it.
+#[test]
+fn a_device_not_given_up_in_time_is_refused_naming_it() {
+    let refused = not_given_up("data");
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    assert_eq!(
+        refused.message(),
+        "the machine did not give the device up in time: it keeps it, and it may be asked again"
+    );
+    let detail: proto::NotGivenUp =
+        virtax_program::failure_detail(&refused, "virtax.vmm.NotGivenUp").expect("it names it");
+    assert_eq!(detail.name, "data");
+}
+
+/// A device its machine let go of late, after the vmm answered its unplug
+/// NotGivenUp: the vmm's record no longer has it, and the change is told on
+/// the vmm's stream. A run before the machine's own changes nothing.
+#[tokio::test]
+async fn a_device_its_machine_let_go_of_late_leaves_the_record_and_the_change_is_told() {
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let orders = orders_in(cache.path());
+    let mut take = taking(&two.first, None, None);
+    if let Some(machine) = take.machine.as_mut() {
+        machine.blocks.push(machine::Block {
+            name: "late".into(),
+            volume: "late".into(),
+        });
+    }
+    orders.take(Request::new(take)).await.expect("taken");
+    let blocks = |orders: &Orders| -> Vec<String> {
+        match &*lock(&orders.shared.holding) {
+            Holding::Busy(held) => held
+                .machine
+                .blocks
+                .iter()
+                .map(|block| block.name.as_str().to_owned())
+                .collect(),
+            Holding::Spare => Vec::new(),
+        }
+    };
+    assert_eq!(blocks(&orders), ["boot", "late"]);
+    let run = match &*lock(&orders.shared.holding) {
+        Holding::Busy(held) => held.run,
+        Holding::Spare => unreachable!(),
+    };
+    let mut changes = orders.shared.changes.subscribe();
+    changes.mark_unchanged();
+
+    orders
+        .shared
+        .let_go_late(run + 1, crate::proto::saved::Kind::Block, "late");
+    assert_eq!(
+        blocks(&orders),
+        ["boot", "late"],
+        "another run's late eject changes nothing"
+    );
+    assert!(!changes.has_changed().expect("the stream lives"));
+
+    orders
+        .shared
+        .let_go_late(run, crate::proto::saved::Kind::Block, "late");
+    assert_eq!(blocks(&orders), ["boot"], "the record no longer has it");
+    assert!(
+        changes.has_changed().expect("the stream lives"),
+        "the change is told"
+    );
 }

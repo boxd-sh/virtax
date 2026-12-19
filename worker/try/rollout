@@ -414,7 +414,13 @@ PYTHON
     # checkout whose build-host-dkms takes host.c from a module's build gets the tree module's.
     local package="" package_source="" package_version
     package_version=0.0.0+r${sha:0:12}
-    if grep -q 'usage: release/build-host-dkms <version> <out directory>' "$src/release/build-host-dkms" 2>/dev/null; then
+    local package_source_arm64=""
+    if grep -qF 'usage: release/build-host-dkms <version> <out directory> [<sources file>]' "$src/release/build-host-dkms" 2>/dev/null; then
+        # Each architecture's identity: x86-64's printed, as before; arm64's in the sources file.
+        package_source=$("$src/release/build-host-dkms" "$package_version" "$out.part" "$out.part.sources" | tail -n 1)
+        package_source_arm64=$(sed -n 's/^arm64 //p' "$out.part.sources")
+        rm -f "$out.part.sources"
+    elif grep -q 'usage: release/build-host-dkms <version> <out directory>' "$src/release/build-host-dkms" 2>/dev/null; then
         package_source=$("$src/release/build-host-dkms" "$package_version" "$out.part" | tail -n 1)
     elif [ -x "$src/release/build-host-dkms" ] && [ -f "$home/tree-module/host.c" ]; then
         package_source=$("$src/release/build-host-dkms" "$package_version" "$home/tree-module" "$out.part" | tail -n 1)
@@ -431,7 +437,10 @@ PYTHON
         # A pass is kept by the package's digest (release/package-digest: the source and what packages and builds it),
         # or, in a checkout from before that, by the source's alone.
         local passed kept_by
-        if [ -x "$src/release/package-digest" ]; then
+        if [ -x "$src/release/package-digest" ] && [ -n "${package_source_arm64:-}" ] &&
+            grep -q 'arm64 source sha256' "$src/release/package-digest"; then
+            kept_by="package=$("$src/release/package-digest" "$package_source" "$package_source_arm64")" || fail "release/package-digest did not give the package's digest (above)"
+        elif [ -x "$src/release/package-digest" ]; then
             kept_by="package=$("$src/release/package-digest" "$package_source")" || fail "release/package-digest did not give the package's digest (above)"
         else
             kept_by="source=$package_source"
@@ -463,7 +472,12 @@ PYTHON
     local version
     version=$(sed -n 's/^version=//p' "$src/guest/linux/build")
     "$src/guest/linux/build" "$guestlinux"
-    install -m 0644 "$guestlinux/bzImage" "$out.part/guest-bzImage"
+    # guest-bzImage is the slot of the guest's kernel, as the workers' units name it: a bzImage on x86_64, an Image on
+    # aarch64. firmware.fd, x86_64's, goes in every build, so that every list of a build's files holds; arm64 has no
+    # efi boot and reads none.
+    local image=bzImage
+    [ "$(uname -m)" != aarch64 ] || image=Image
+    install -m 0644 "$guestlinux/$image" "$out.part/guest-bzImage"
     local library
     library=$("$src/guest/init/try/assets" "$out.part/assets" "$guestlinux/linux-$version" | tail -n 1)
     mkdir -p "$home/cache"
@@ -488,12 +502,14 @@ PYTHON
     {
         echo "sha=$sha"
         echo "built=$(date -u +%FT%TZ)"
+        echo "arch=$(uname -m)"
         echo "at=$src"
         [ -z "$release" ] || echo "kernel=$release"
         [ ! -f "$out.part/virtax_host.ko" ] || echo "srcversion=$(modinfo -F srcversion "$out.part/virtax_host.ko")"
         [ -z "$tree_release" ] || echo "tree=$tree_release"
         [ -z "$package" ] || echo "package=$package"
         [ -z "$package_source" ] || echo "package_source=$package_source"
+        [ -z "$package_source_arm64" ] || echo "package_source_arm64=$package_source_arm64"
         echo "library=$library"
         echo "cluster=$cluster"
         [ -z "$rules" ] || echo "rules=$rules"
@@ -1531,7 +1547,7 @@ verify_worker() {
         ;;
     package)
         ! module_differs "$new" "$bin" && echo "ok: the host module loaded is built here from ${sha:0:12}'s package ($(module_loaded_from "$bin"))" ||
-            echo "DIFFERS: the host module loaded is not built from ${sha:0:12}'s package (source $(sed -n 's/^package_source=//p' "$new/manifest" | cut -c1-16)): $(module_loaded_from "$bin")"
+            echo "DIFFERS: the host module loaded is not built from ${sha:0:12}'s package (source $(package_source_here "$new" | cut -c1-16)): $(module_loaded_from "$bin")"
         ;;
     *) echo "DIFFERS: ${sha:0:12} has no module for kernel $(uname -r) and no package of the module's source: $(module_loaded_from "$bin")" ;;
     esac
@@ -1698,7 +1714,7 @@ on() {
     if [ -n "$dry_run" ]; then
         printf '  on %-9s %s\n' "$host:" "$call"
     else
-        ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named made_anew started_as keep_copied serving own_set unit_is unit_cleared unit_started config_checked program_checked worker_preflight marks_cleared speaker_wanted speaker_up speaker_down worker_down module_holds module_way module_differs module_loaded_from package_needs package_module_ready package_module_built worker_module_build worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight); $call"
+        ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named made_anew started_as keep_copied serving own_set unit_is unit_cleared unit_started config_checked built_for_here program_checked worker_preflight marks_cleared speaker_wanted speaker_up speaker_down worker_down module_holds module_way module_differs module_loaded_from package_needs package_module_ready package_module_built worker_module_build worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight); $call"
     fi
 }
 
@@ -1727,9 +1743,21 @@ config_checked() {
 # On ctl-0: the staged NAME (virtax-control, virtax-console or virtax-ingress)
 # reads the configuration the running one was started with (its --config, in
 # its directory), before anything is stopped.
+# On a host: refuses SHA's build there when it was built for another architecture than the host's, before anything
+# is changed; a build from before builds said theirs is taken as the station's, x86_64.
+built_for_here() {
+    local host=$1 sha=$2 built
+    built=$(sed -n 's/^arch=//p' "/var/tmp/virtax-$sha/manifest")
+    [ "${built:-x86_64}" = "$(uname -m)" ] || {
+        echo "REFUSED on $host: ${sha:0:12} is built for ${built:-x86_64}, and this host is $(uname -m): build it on a machine of the host's architecture; nothing is changed" >&2
+        return 1
+    }
+}
+
 program_checked() {
     local name=$1 sha=$2
     set -euo pipefail
+    built_for_here "$(hostname)" "$sha" || exit 1
     local pid cwd config="" previous="" argument
     pid=$(pids_named "$name" | tail -n 1)
     [ -n "$pid" ] || { echo "config check: $name does not run: nothing to check"; return 0; }
@@ -1772,6 +1800,14 @@ module_way() {
 # On a worker, read only: whether a roll with --module changes the module in BIN for SHA's (staged at NEW): for the
 # tree kernel, when the file differs; for the package, when the loaded module is not bin/'s file or that file does not
 # say the package's source (a module built ahead of time says none, and counts as another).
+# On a worker: the identity of the package's source for this host's architecture (package_source x86-64's,
+# package_source_arm64 arm64's), as the build's manifest says it.
+package_source_here() {
+    case "$(uname -m)" in
+    aarch64) sed -n 's/^package_source_arm64=//p' "$1/manifest" ;;
+    *) sed -n 's/^package_source=//p' "$1/manifest" ;;
+    esac
+}
 module_differs() {
     local new=$1 bin=$2 sys=${VIRTAX_MODULE_SYS:-/sys/module/virtax_host}
     grep -q '^virtax_host ' "${VIRTAX_PROC_MODULES:-/proc/modules}" || return 0
@@ -1779,7 +1815,7 @@ module_differs() {
     tree) ! cmp -s "$new/virtax_host.ko" "$bin/virtax_host.ko" ;;
     package)
         [ "$(cat "$sys/srcversion" 2>/dev/null)" != "$(modinfo -F srcversion "$bin/virtax_host.ko" 2>/dev/null)" ] ||
-            [ "$(modinfo -F virtax_source "$bin/virtax_host.ko" 2>/dev/null)" != "$(sed -n 's/^package_source=//p' "$new/manifest")" ]
+            [ "$(modinfo -F virtax_source "$bin/virtax_host.ko" 2>/dev/null)" != "$(package_source_here "$new")" ]
         ;;
     *) return 0 ;;
     esac
@@ -1864,7 +1900,7 @@ package_needs() {
 package_module_ready() {
     local new=$1 bin=$2 package source needs built running
     package=$(sed -n 's/^package=//p' "$new/manifest")
-    source=$(sed -n 's/^package_source=//p' "$new/manifest")
+    source=$(package_source_here "$new")
     running=$(uname -r)
     needs=$(package_needs) || return 1
     if [ -n "$needs" ]; then
@@ -1901,7 +1937,7 @@ package_module_ready() {
 package_module_built() {
     local new=$1 bin=$2
     [ -f "$bin/staged/virtax_host.ko" ] &&
-        [ "$(modinfo -F virtax_source "$bin/staged/virtax_host.ko" 2>/dev/null)" = "$(sed -n 's/^package_source=//p' "$new/manifest")" ] &&
+        [ "$(modinfo -F virtax_source "$bin/staged/virtax_host.ko" 2>/dev/null)" = "$(package_source_here "$new")" ] &&
         [ "$(modinfo -F vermagic "$bin/staged/virtax_host.ko" 2>/dev/null | cut -d' ' -f1)" = "$(uname -r)" ]
 }
 
@@ -1938,6 +1974,7 @@ worker_preflight() {
     set -euo pipefail
     local new=/var/tmp/virtax-$sha
     (cd "$new" && sha256sum --check --quiet SHA256SUMS) || { echo "$new does not verify" >&2; exit 1; }
+    built_for_here "$host" "$sha" || exit 1
     local argv file pools trial
     # A worker's units are transient: a restart of its host removes them, and worker_up starts them again with the
     # command lines worker_down kept. With no unit, its files cannot be found here: that is said, and the rest goes on.
@@ -2008,7 +2045,7 @@ worker_plan() {
     package)
         local needs
         printf '  %s: kernel %s is not the build'"'"'s tree kernel: the module comes from the package %s (source %s), built here by DKMS%s\n' "$host" "$(uname -r)" \
-            "$(sed -n 's/^package=//p' "$new/manifest")" "$(sed -n 's/^package_source=//p' "$new/manifest" | cut -c1-16)" \
+            "$(sed -n 's/^package=//p' "$new/manifest")" "$(package_source_here "$new" | cut -c1-16)" \
             "$(if ! module_differs "$new" "$bin"; then echo ' (the loaded module says that source: not touched)'; elif [ -n "$module" ]; then echo ''; else echo ' (NOT swapped: no --module)'; fi)"
         if [ -n "$module" ] && module_differs "$new" "$bin"; then
             if needs=$(package_needs 2>&1); then
@@ -3382,7 +3419,7 @@ roll() {
             ssh "$control_host" "sudo bash -s" <<<"$(declare -f pids_named); for name in virtax-control virtax-console virtax-ingress; do pid=\$(pids_named \$name | tail -n 1); printf '  ctl-0: %s %s -> %s, same command line, directory, user and environment\n' \$name \"\$(sha256sum /proc/\$pid/exe | cut -c1-12)\" \"\$(sha256sum /var/tmp/virtax-$sha/\$name | cut -c1-12)\"; done"
         fi
         printf '\n----- the host functions each call below runs, as root over ssh -----\n'
-        declare -f pids_named made_anew started_as keep_copied serving own_set unit_is unit_cleared unit_started config_checked program_checked worker_preflight marks_cleared worker_down module_holds module_way module_differs module_loaded_from package_needs package_module_ready package_module_built worker_module_build worker_swap worker_up worker_restore worker_now program_roll program_down program_up program_restore ingress_preflight
+        declare -f pids_named made_anew started_as keep_copied serving own_set unit_is unit_cleared unit_started config_checked built_for_here program_checked worker_preflight marks_cleared worker_down module_holds module_way module_differs module_loaded_from package_needs package_module_ready package_module_built worker_module_build worker_swap worker_up worker_restore worker_now program_roll program_down program_up program_restore ingress_preflight
         printf '\n----- and on ctl-0, as its user, each first-check step -----\n'
         declare -f fc_remote
         printf '\n----- the calls, in order -----\n'

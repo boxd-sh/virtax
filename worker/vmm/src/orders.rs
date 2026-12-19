@@ -70,7 +70,7 @@ pub struct Orders {
 fn answer(holding: &Holding) -> proto::HoldingAnswer {
     proto::HoldingAnswer {
         holding: Some(match holding {
-            Holding::Spare => proto::holding_answer::Holding::Spare(proto::Spare {}),
+            Holding::Spare => proto::holding_answer::Holding::Spare(spare()),
             Holding::Busy(held) => proto::holding_answer::Holding::Busy(Box::new(busy(held))),
         }),
     }
@@ -277,6 +277,36 @@ fn other_assets(taken: &SeenName, handed: Option<&SeenName>) -> Status {
         &proto::OtherAssets {
             taken: taken.to_string(),
             handed: handed.map(ToString::to_string),
+        },
+    )
+}
+
+/// Whether a device may be plugged into or taken from the machine that runs
+/// here: on arm64 only while its guest module says it takes the slots'
+/// changes (asked at each plug and unplug); refused before anything is
+/// touched otherwise.
+fn plugs_while_running(plugs: bool) -> Result<(), Status> {
+    if plugs {
+        return Ok(());
+    }
+    Err(failure(
+        Code::Unavailable,
+        "a device is not plugged into or taken from an arm64 machine while it runs yet",
+        "virtax.machine.NoPlugThere",
+        &virtax_machine::proto::NoPlugThere {
+            architecture: virtax_machine::proto::Architecture::Arm64.into(),
+        },
+    ))
+}
+
+/// The machine did not let the device `name` go in time: it keeps it.
+fn not_given_up(name: &str) -> Status {
+    failure(
+        Code::Unavailable,
+        "the machine did not give the device up in time: it keeps it, and it may be asked again",
+        "virtax.vmm.NotGivenUp",
+        &proto::NotGivenUp {
+            name: name.to_owned(),
         },
     )
 }
@@ -594,6 +624,21 @@ impl Orders {
 }
 
 impl Shared {
+    /// The machine of run `run` let go late of the device `name` whose unplug
+    /// was answered NotGivenUp: that unplug is done now, and the change told.
+    fn let_go_late(&self, run: u64, kind: crate::proto::saved::Kind, name: &str) {
+        let mut holding = lock(&self.holding);
+        let Holding::Busy(held) = &mut *holding else {
+            return;
+        };
+        if held.run != run {
+            return;
+        }
+        forget_device(held, kind, name);
+        tracing::info!(device = %name, "the machine let go late of a device: it no longer has it");
+        self.publish(&holding);
+    }
+
     fn publish(&self, holding: &Holding) {
         let current = answer(holding);
         self.changes.send_if_modified(|seen| {
@@ -745,6 +790,12 @@ impl Shared {
             cpus: reach.cpus,
             memory: virtax_machine::Bytes(reach.memory),
         };
+        let late = Arc::downgrade(self);
+        vm.on_let_go_late(Arc::new(move |kind, name| {
+            if let Some(shared) = late.upgrade() {
+                shared.let_go_late(run, kind, &name);
+            }
+        }));
         held.vm = Some(vm);
         held.run = run;
         held.boots += 1;
@@ -962,7 +1013,7 @@ impl vmm_server::Vmm for Orders {
                 }
                 tracing::info!(%tap, "a tap is held for the machine on its way");
             }
-            Ok(Response::new(proto::Spare {}))
+            Ok(Response::new(spare()))
         })
         .await
     }
@@ -1636,6 +1687,9 @@ impl vmm_server::Vmm for Orders {
                 (Phase::Stopped, _) => None,
                 (phase, _) => return Err(wrong_phase(phase)),
             };
+            if let Some(vm) = running {
+                plugs_while_running(vm.plugs())?;
+            }
             match plug {
                 proto::plug_request::Plug::Block(proto::PlugBlock { block, file }) => {
                     let block = block
@@ -1716,6 +1770,9 @@ impl vmm_server::Vmm for Orders {
                 (Phase::Stopped, _) => None,
                 (phase, _) => return Err(wrong_phase(phase)),
             };
+            if let Some(vm) = running {
+                plugs_while_running(vm.plugs())?;
+            }
             let (kind, name) = match &unplug {
                 proto::unplug_request::Unplug::Block(name) => {
                     if held.machine.boot.block.as_str() == name {
@@ -1753,6 +1810,7 @@ impl vmm_server::Vmm for Orders {
             };
             if let Some(vm) = running {
                 match vm.unplug(kind, name) {
+                    Ok(crate::vm::hotplug::Ejected::Kept) => return Err(not_given_up(name)),
                     Ok(ejected) => tracing::info!(device = %name, ?ejected, "unplugged"),
                     Err(crate::vm::Unplugging::Missing(_)) => {
                         tracing::warn!(device = %name, "the machine had no such device to unplug")
@@ -1764,26 +1822,31 @@ impl vmm_server::Vmm for Orders {
                     }
                 }
             }
-            match kind {
-                crate::proto::saved::Kind::Block => {
-                    held.machine
-                        .blocks
-                        .rest
-                        .retain(|block| block.name.as_str() != name);
-                    held.fittings
-                        .files
-                        .retain(|block, _| block.as_str() != name);
-                }
-                _ => {
-                    held.machine.nets.retain(|net| net.name.as_str() != name);
-                    held.fittings.taps.retain(|net, _| net.as_str() != name);
-                }
-            }
+            forget_device(held, kind, name);
             let reply = busy(held);
             shared.publish(&holding);
             Ok(Response::new(reply))
         })
         .await
+    }
+}
+
+/// The machine no longer has the block or net `name`.
+fn forget_device(held: &mut Held, kind: crate::proto::saved::Kind, name: &str) {
+    match kind {
+        crate::proto::saved::Kind::Block => {
+            held.machine
+                .blocks
+                .rest
+                .retain(|block| block.name.as_str() != name);
+            held.fittings
+                .files
+                .retain(|block, _| block.as_str() != name);
+        }
+        _ => {
+            held.machine.nets.retain(|net| net.name.as_str() != name);
+            held.fittings.taps.retain(|net, _| net.as_str() != name);
+        }
     }
 }
 
@@ -1822,3 +1885,14 @@ mod tests;
 
 #[cfg(test)]
 mod lost;
+
+/// A spare vmm, saying every interrupt controller its host's KVM gives a
+/// machine (none on x86-64).
+fn spare() -> proto::Spare {
+    proto::Spare {
+        interrupt_controllers: crate::vm::arch::controllers()
+            .into_iter()
+            .map(i32::from)
+            .collect(),
+    }
+}
