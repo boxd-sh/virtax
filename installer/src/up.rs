@@ -486,13 +486,21 @@ pub async fn run(
     preflight_refusal(
         pool_room_asked(&spec, async {
             let key = state.api_key.as_deref()?;
-            let session = tokio::time::timeout(
+            let session = match tokio::time::timeout(
                 LEADER_FOR_THE_CHECK,
                 ControlSession::connect_leader(&spec.control, key),
             )
             .await
-            .ok()?
-            .ok()?;
+            {
+                Ok(Ok(session)) => session,
+                Ok(Err(error)) => return Some(Err(error)),
+                Err(_) => {
+                    return Some(Err(anyhow::anyhow!(
+                        "no leader answered within {} s",
+                        LEADER_FOR_THE_CHECK.as_secs()
+                    )));
+                }
+            };
             let answer = session.pool().await;
             session.close().await;
             Some(answer)
@@ -1608,35 +1616,64 @@ pub(crate) fn not_yet_known(pool: &str) -> String {
     )
 }
 
-/// Each shared pool volume short of pieces for the workers the file has share it, judged from its size as the
-/// cluster sees it (control's Cluster/Pool, which `ask` gives: none where there is no running cluster to ask). A
-/// volume the cluster does not see yet, and every one where control cannot be asked, is said as not judged.
+/// What is said of a pool volume when control of a running cluster could not be asked.
+pub(crate) fn not_asked(pool: &str, error: &anyhow::Error) -> String {
+    format!(
+        "control could not be asked ({error:#}), so whether pool volume '{pool}' has a piece for each worker that shares it is not judged before this run"
+    )
+}
+
+/// What the run says of the shared pool volumes, and what it refuses of them, given what control said: none where
+/// the state holds no key (a first run, whose volumes no worker has opened yet), an error where control of a running
+/// cluster could not be asked (no leader in time, no connection, or Cluster/Pool failed).
+pub(crate) fn pool_room_judged(
+    spec: &ClusterSpec,
+    asked: Option<Result<virtax_control_api::cluster::PoolAnswer>>,
+) -> (Vec<String>, Vec<String>) {
+    let shared = shared_namespaces(spec);
+    if shared.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let (sizes, said): (BTreeMap<String, u64>, Vec<String>) = match asked {
+        Some(Ok(answer)) => {
+            let sizes: BTreeMap<String, u64> = answer
+                .volumes
+                .into_iter()
+                .map(|volume| (volume.volume, volume.size))
+                .collect();
+            let unseen = shared
+                .keys()
+                .filter(|pool| !sizes.contains_key(*pool))
+                .map(|pool| not_yet_known(pool))
+                .collect();
+            (sizes, unseen)
+        }
+        Some(Err(error)) => (
+            BTreeMap::new(),
+            shared.keys().map(|pool| not_asked(pool, &error)).collect(),
+        ),
+        None => (
+            BTreeMap::new(),
+            shared.keys().map(|pool| not_yet_known(pool)).collect(),
+        ),
+    };
+    let refused = pool_room(spec, &sizes);
+    (said, refused)
+}
+
+/// [`pool_room_judged`] of what `ask` gives, its lines said.
 pub(crate) async fn pool_room_asked(
     spec: &ClusterSpec,
     ask: impl std::future::Future<Output = Option<Result<virtax_control_api::cluster::PoolAnswer>>>,
 ) -> Vec<String> {
-    let shared = shared_namespaces(spec);
-    if shared.is_empty() {
+    if shared_namespaces(spec).is_empty() {
         return Vec::new();
     }
-    let sizes: BTreeMap<String, u64> = match ask.await {
-        Some(Ok(answer)) => answer
-            .volumes
-            .into_iter()
-            .map(|volume| (volume.volume, volume.size))
-            .collect(),
-        Some(Err(error)) => {
-            println!(
-                "virtax-install: the cluster's pool could not be asked ({error:#}), so its room is not judged"
-            );
-            BTreeMap::new()
-        }
-        None => BTreeMap::new(),
-    };
-    for pool in shared.keys().filter(|pool| !sizes.contains_key(*pool)) {
-        println!("virtax-install: {}", not_yet_known(pool));
+    let (said, refused) = pool_room_judged(spec, ask.await);
+    for line in said {
+        println!("virtax-install: {line}");
     }
-    pool_room(spec, &sizes)
+    refused
 }
 
 /// Each pool volume of known size, by name, that has fewer pieces than the workers of the file that share it: the

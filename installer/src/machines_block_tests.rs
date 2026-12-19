@@ -6,7 +6,7 @@ use std::net::Ipv4Addr;
 use crate::spec::{ClusterSpec, check_machines_block, named_nodes};
 use virtax_control_api::cluster::{PoolAnswer, PoolVolumeSeen};
 
-use crate::up::{not_yet_known, pool_room_asked};
+use crate::up::{not_yet_known, pool_room_asked, pool_room_judged};
 
 fn worker(name: &str, at: &str) -> String {
     format!(
@@ -195,4 +195,26 @@ fn the_api_s_address_and_an_ingress_node_s_public_address_are_checked_too() {
 #[test]
 fn the_piece_is_the_cluster_s_own() {
     assert_eq!(virtax_cluster::apply::POOL_PIECE, 64 << 30);
+}
+
+/// A running cluster whose control could not be asked (no leader in time, no connection, a failed Cluster/Pool) is
+/// told so, never that its size is known once a worker opens the volume; a first run, whose state holds no key, is
+/// told that.
+#[test]
+fn a_running_cluster_whose_control_could_not_be_asked_is_said_so() {
+    let spec = ClusterSpec::parse(&file("192.0.2.10", None)).expect("the file");
+    let (said, refused) = pool_room_judged(
+        &spec,
+        Some(Err(anyhow::anyhow!("no leader answered within 5 s"))),
+    );
+    assert!(refused.is_empty());
+    assert_eq!(
+        said,
+        [
+            "control could not be asked (no leader answered within 5 s), so whether pool volume 'pool' has a piece for each worker that shares it is not judged before this run"
+        ]
+    );
+    let (said, refused) = pool_room_judged(&spec, None);
+    assert!(refused.is_empty());
+    assert_eq!(said, [not_yet_known("pool")], "a first run");
 }
