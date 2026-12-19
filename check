@@ -44,7 +44,7 @@ fi
 # only their x86-64 tests use, which the denied warnings refuse there) are linted and tested for x86-64 alone; the
 # programs and libraries themselves are built and linted for arm64 all the same. A package leaves this list in the
 # change that makes its tests build on arm64.
-tests_not_on_arm64="virtax-vmm"
+tests_not_on_arm64=""
 excluded=""
 for package in $tests_not_on_arm64; do
     echo "NOT FOR ARM64 $package's tests" >>"${VIRTAX_CHECK_SKIPPED:-/dev/null}"
