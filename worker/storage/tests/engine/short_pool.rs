@@ -8,6 +8,14 @@ const DISK: u64 = 8 * MIB;
 fn short_place(segments: u64) -> Place {
     let place = Place::new(segments * SEGMENT, SEGMENT, 2 * MIB);
     place.record.state.lock().expect("record").kept = KEPT;
+    // With VIRTAX_TEST_FILE_MS, each command of the file pool takes that
+    // long, as a pool a write takes time to reach.
+    if let Some(ms) = std::env::var("VIRTAX_TEST_FILE_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        place.pool.set_delay(Duration::from_millis(ms));
+    }
     place
 }
 
@@ -93,7 +101,16 @@ fn within_a_minute<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Sen
 /// room that only what is written over can free). Room from outside lets
 /// them end.
 fn at_the_reserve(cleaned: bool, paced: bool) {
+    at_the_reserve_slowed(cleaned, paced, Duration::ZERO);
+}
+
+/// As [`at_the_reserve`], on a pool each command of which takes `slowed`:
+/// one a write takes time to reach, whose push lags the log.
+fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration) {
     let place = short_place(16);
+    if !slowed.is_zero() {
+        place.pool.set_delay(slowed);
+    }
     let volume = VolumeName::from("v");
     place
         .record
@@ -207,6 +224,15 @@ fn the_guest_and_the_cleaner_at_the_reserve_borrow_and_drain_paced() {
 #[test]
 fn the_guest_and_the_cleaner_at_the_reserve_borrow_and_drain_unpaced() {
     at_the_reserve(true, false);
+}
+
+/// The guest and the cleaner at the reserve of a pool a write takes 5 ms to
+/// reach: what the cleaner copies while the guest's write waits for room
+/// goes only into room the log holds, so the guest's write gets the room it
+/// waits for and the log does not grow on end.
+#[test]
+fn the_guest_and_the_cleaner_at_the_reserve_of_a_slow_pool_borrow_and_drain() {
+    at_the_reserve_slowed(true, false, Duration::from_millis(5));
 }
 
 /// Many live layers on one worker at the reserve, written on at once with

@@ -606,6 +606,15 @@ impl Layer {
         );
         if short {
             let (_, begun) = self.reach(&log, &writes);
+            // A guest's write waits for room: what the cleaner copies goes
+            // only into room the log already holds. A segment it began would
+            // take the room the guest's write waits for, and the segment it
+            // empties comes back only after a checkpoint, which its copy
+            // makes due again: a pool a write takes time to reach would
+            // clean and checkpoint on end while the guest waits.
+            if begun > 0 && self.wants_room() {
+                return Ok(0);
+            }
             self.cleaner_begun_while_short
                 .fetch_add(begun, std::sync::atomic::Ordering::AcqRel);
         }
@@ -2496,6 +2505,9 @@ fn clean(shared: &Arc<Shared>, layer: &Arc<Layer>, written: u64) -> bool {
         let ordinal = chosen.ordinal;
         let started = Instant::now();
         match clean_segment(shared, layer, ordinal, left) {
+            // Nothing moved: the room the log holds is spent while a guest's
+            // write waits for more (Layer::relocate_step).
+            Ok(0) => return cleaned,
             Ok(moved) => {
                 cleaned = true;
                 tracing::debug!(layer = %layer.name, ordinal, moved, took = ?started.elapsed(), "a segment of the log is cleaned");
