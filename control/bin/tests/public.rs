@@ -1,4 +1,5 @@
 mod common;
+mod worker_says;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -119,6 +120,9 @@ async fn machine(
         .expect("the machine is made");
     let nodes_at = tcp(running, SocketAddr::new(address.into(), ports::NODES)).await;
     let mut up = NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry());
+    up.usage(worker_says::first_report("worker-0"))
+        .await
+        .expect("the worker's first report is taken");
     ClusterClient::with_interceptor(api.clone(), proof.clone())
         .join(cluster::JoinRequest {
             node: Some(Learner {

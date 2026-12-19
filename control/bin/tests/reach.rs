@@ -1,4 +1,5 @@
 mod common;
+mod worker_says;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
@@ -271,6 +272,9 @@ async fn files_and_the_console_reach_a_machine_through_its_worker() {
             .unwrap();
         let nodes_at = tcp(&mut running, SocketAddr::new(control.into(), ports::NODES)).await;
         let mut up = NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry());
+        up.usage(worker_says::first_report("worker-0"))
+            .await
+            .expect("the worker's first report is taken");
         let mut report = async |what: reported::Reported| {
             up.propose(ProposeRequest {
                 from: "worker-0".to_owned(),
