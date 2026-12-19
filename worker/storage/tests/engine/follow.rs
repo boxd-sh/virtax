@@ -4040,3 +4040,30 @@ fn a_take_over_whose_frozen_layer_never_has_its_place_opens_it_warned_at_the_bou
         .give_up_volume(&VolumeName::from("v"))
         .expect("given up");
 }
+
+/// The same take-over on a pool so slow that one try takes longer than the
+/// whole bound: the try that began before the bound and ended after it is not
+/// the last, so it is tried once more, as the last, and taken over with the
+/// frozen layer warned rather than refused.
+#[test]
+fn a_take_over_whose_frozen_layer_lacks_a_place_opens_it_warned_when_one_try_outlasts_the_bound() {
+    let place = Place::small();
+    let (model, source, destination, released, _, _) = followed_with_a_frozen_layer_lacking(&place);
+    destination.asking_again_at_most(Duration::from_millis(20));
+    place.pool.set_delay(Duration::from_millis(100));
+    let taken = destination.take_over(&VolumeName::from("v"), &released.tail, false);
+    place.pool.set_delay(Duration::ZERO);
+    let taken = taken.expect("taken over on the last try, the frozen layer warned");
+    let mut read = vec![0; MIB as usize];
+    assert!(
+        taken.read(0, &mut read).is_err(),
+        "a read of what the segment with no place holds fails"
+    );
+    taken
+        .read(12 * MIB, &mut read)
+        .expect("a read of what other segments hold");
+    assert!(read[..] == model.bytes[(12 * MIB) as usize..(13 * MIB) as usize]);
+    source
+        .give_up_volume(&VolumeName::from("v"))
+        .expect("given up");
+}

@@ -634,7 +634,7 @@ impl Engine {
             // as it always did; a live one is refused.
             let last = started.elapsed() >= most;
             match open(last) {
-                Err(EngineError::Unplaced { layer, segments }) if started.elapsed() < most => {
+                Err(EngineError::Unplaced { layer, segments }) if !last => {
                     if lacked.is_none() {
                         tracing::warn!(%volume, %layer, ?segments, "a live layer's map reaches segments of its log that no place in the worker's answer holds: the volume is asked again");
                     }
@@ -1269,13 +1269,24 @@ impl Engine {
         if new.is_empty() {
             return Ok(());
         }
-        let found = self.shared.pools.find(&any, &new)?;
-        for (ordinal, place) in found.log {
-            if lacking.contains(&ordinal) {
-                layer.store.set_place(ordinal, place);
+        // As the layer's first open: a place sealed for it that holds
+        // another layer is passed over, and refused only while a segment its
+        // map reaches has no place.
+        let found = self.shared.pools.find_all(&any, &new)?;
+        for (ordinal, place) in &found.log {
+            if lacking.contains(ordinal) {
+                layer.store.set_place(*ordinal, place.clone());
             }
         }
-        if layer.reached_unplaced().is_empty() {
+        let still = layer.reached_unplaced();
+        if !found.overwritten.is_empty() {
+            if !still.is_empty() {
+                tracing::error!(layer = %layer.name, overwritten = ?found.overwritten, lacking = ?still, "a place sealed for the layer holds another layer, and the layer's map needs segments it does not find");
+                found.refuse_overwritten(&any)?;
+            }
+            tracing::error!(layer = %layer.name, overwritten = ?found.overwritten, "places sealed for the layer hold another layer; the layer's map reaches none of them, so they are passed over");
+        }
+        if still.is_empty() {
             tracing::info!(layer = %layer.name, segments = ?lacking, "a frozen layer open here learns the places of segments it lacked");
         }
         Ok(())

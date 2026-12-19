@@ -6636,6 +6636,108 @@ fn a_frozen_layer_whose_place_a_later_answer_names_opens_whole_and_reads_as_writ
     model.check(&disk);
 }
 
+/// The same frozen layer on a pool so slow that one try of the open takes
+/// longer than the whole bound: the try that began before the bound and ended
+/// after it is not the last, so the chain is tried once more, as the last,
+/// and opens with the layer warned rather than refused.
+#[test]
+fn a_frozen_layer_lacking_a_place_opens_warned_when_one_try_outlasts_the_bound() {
+    let place = Place::small();
+    let (model, lost, _) = frozen_then_left(&place);
+    record_at(&place, &lost, Use::Free);
+    place
+        .record
+        .put("v", 32 * MIB, &["v-0"], Some("v-2"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    other.asking_again_at_most(Duration::from_millis(20));
+    place.pool.set_delay(Duration::from_millis(100));
+    let opened = other.warm(&VolumeName::from("v"));
+    place.pool.set_delay(Duration::ZERO);
+    let disk = opened.expect("the frozen layer opens, warned, on the last try");
+    let mut read = vec![0; MIB as usize];
+    assert!(
+        disk.read(0, &mut read).is_err(),
+        "a read of what the segment with no place holds fails"
+    );
+    disk.read(8 * MIB, &mut read)
+        .expect("a read of what other segments hold");
+    assert!(read[..] == model.bytes[(8 * MIB) as usize..(9 * MIB) as usize]);
+}
+
+/// A frozen layer opened warned, then named by a second chain whose answer
+/// gives it back its place and also seals for it a place that holds another
+/// layer, which its map does not reach: the layer learns its place, passing
+/// the other over as its first open does, and both volumes read as written.
+#[test]
+fn a_frozen_layer_learns_its_place_past_a_place_sealed_for_it_that_holds_another_layer() {
+    let place = Place::small();
+    let (model, lost, usage) = frozen_then_left(&place);
+    let size = 32 * MIB;
+    place
+        .record
+        .put("w", size, &[], Some("w-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("w")).expect("warm");
+    disk.write(0, &pattern(99, MIB as usize)).expect("a write");
+    disk.flush().expect("a flush");
+    drop(disk);
+    engine
+        .freeze(&VolumeName::from("w"), LayerName::from("w-1"))
+        .expect("freeze");
+    settle(&engine);
+    engine.stop();
+    let (theirs, free) = {
+        let state = place.record.state.lock().expect("record");
+        let theirs = state
+            .segments
+            .iter()
+            .find(|segment| {
+                matches!(&segment.usage, Use::Sealed { layer } if *layer == AnyLayer::Disk(LayerName::from("w-0")))
+            })
+            .map(|segment| segment.at)
+            .expect("a sealed segment of w-0");
+        let free = state
+            .segments
+            .iter()
+            .rev()
+            .find(|segment| segment.usage == Use::Free && segment.on == lost.0)
+            .map(|segment| (segment.on.clone(), segment.at))
+            .expect("a free place");
+        (theirs, free)
+    };
+    record_at(&place, &lost, Use::Free);
+    place
+        .record
+        .put("v", size, &["v-0"], Some("v-2"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    other.asking_again_at_most(Duration::from_millis(500));
+    let first = other
+        .warm(&VolumeName::from("v"))
+        .expect("opened warned at the bound");
+    let mut header = vec![0; 4096];
+    place.pool.read(theirs, &mut header).expect("w-0's header");
+    place
+        .pool
+        .write(free.1, &header)
+        .expect("w-0's header at a free place");
+    record_at(
+        &place,
+        &free,
+        Use::Sealed {
+            layer: AnyLayer::Disk(LayerName::from("v-0")),
+        },
+    );
+    record_at(&place, &lost, usage);
+    place
+        .record
+        .put("x", size, &["v-0"], Some("x-1"), Some("worker-1"));
+    let second = other
+        .warm(&VolumeName::from("x"))
+        .expect("the second chain opens, the other layer's place passed over");
+    model.check(&second);
+    model.check(&first);
+}
+
 /// A frozen layer opened warned by one volume's chain, its place named only
 /// later: a second volume's chain that names the layer, opened once the
 /// place is named, learns it on the layer's one store, and both volumes read
