@@ -48,7 +48,7 @@
 #   PROOF_BUCKET_SIZE=1TiB              ... what of it the cluster hands out (1TiB unless given)
 #   PROOF_BUCKET_STANDARD="NAME ENDPOINT REGION"   bucket-bench: the second bucket (a general purpose one)
 #   PROOF_BENCH_PROGRAM=~/bin/bench     bucket-bench: the bench, copied to the host and run there for each bucket as
-#   PROOF_BENCH_ARGS="--nightly --endpoint {endpoint} --bucket {bucket} --prefix {prefix} --region {region}"
+#   PROOF_BENCH_ARGS="nightly --endpoint {endpoint} --bucket {bucket} --prefix {prefix} --region {region}"
 #                                       (each {word} replaced); it prints name=value lines; each is a figure
 #                                       express_NAME or standard_NAME. At most PROOF_BENCH_SECONDS (200) a bucket
 #   PROOF_INSTALL=~/bin/virtax-install  optional: this virtax-install, not the release's (a branch's, before a release)
@@ -1200,8 +1200,13 @@ stage_bucket_bench() {
         printf '%s\n' "$out" >"$run/bench-$kind.out"
         grep -qE '^[a-z0-9_]+=[0-9.]+$' <<<"$out" || { failed "the bench on the $kind bucket said no figure: $(tail -2 "$run/bench-$kind.err" | tr '\n' ' ')"; continue; }
         while read -r line; do
-            [[ "$line" =~ ^[a-z0-9_]+=[0-9.]+$ ]] && figure "${kind}_${line%%=*}" "${line#*=}"
+            if [[ "$line" =~ ^[a-z0-9_]+=[0-9.]+$ ]]; then
+                figure "${kind}_${line%%=*}" "${line#*=}"
+            elif [[ "$line" =~ ^(failed|skipped)_[a-z0-9_]+= ]]; then
+                say "bench: the $kind bucket's ${line}"
+            fi
         done <<<"$out"
+        grep -qx 'left=0' <<<"$out" || say "bench: the $kind bucket's prefix is not emptied: $(grep '^left=' <<<"$out")"
         ok "the bench on the $kind bucket: $(grep -cE '^[a-z0-9_]+=' <<<"$out") figures"
     done
 }

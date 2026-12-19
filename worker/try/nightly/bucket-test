@@ -3,7 +3,7 @@
 # the runner's file (--aws, aws.py's shape) read, and refused without an x86-64 host or either bucket; the proof on
 # the Express bucket judged, its machine's figures said as express_*; the bench's lines said as express_* and
 # standard_*, without judging; the short run on the general purpose bucket said as standard_*, or, refused by the
-# pool's probe, its words in the notes and the stage not failed for it; no bench given failing one check; a run that
+# pool's probe, its words in the notes and the stage not failed for it; no bench given or built failing one check; a run that
 # outlasts the budget stopped and the host taken down; --cleanup taking it down.
 #
 #   worker/try/nightly/bucket-test
@@ -52,7 +52,7 @@ PASS
 LINES
     ;;
 bucket-bench)
-    printf '09:00:03 FAILED: something the bench said\nfigure: express_put_mib_s 950\nfigure: express_get_first_byte_p50_ms 4\nfigure: standard_put_mib_s 400\nfigure: standard_get_first_byte_p50_ms 18\nPASS\n'
+    printf '09:00:03 FAILED: something the bench said\nfigure: express_put_mib_s 950\nfigure: express_get_first_byte_ms_p50 4\nfigure: standard_put_mib_s 400\nfigure: standard_get_first_byte_ms_p50 18\n09:00:03 bench: the standard bucket'"'"'s failed_wake=throttled\nPASS\n'
     ;;
 bucket-short)
     if [ -n "${REFUSED:-}" ]; then printf '09:00:04 refused: the store does not take a conditional write\nFAIL (1)\n'; exit 1; fi
@@ -70,7 +70,10 @@ check "the proof is on the Express bucket under the run's prefix" "grep -q '^PRO
 check "the short run is on the general purpose bucket under its own prefix" "grep -q '^PROOF_BUCKET=.virtax-nightly-test-bucket-std ' '$here/given-bucket-short.env' && grep -q '^PROOF_BUCKET_PREFIX=nightly-one-standard/$' '$here/given-bucket-short.env'"
 check "the bench is given both buckets and the program" "grep -q '^PROOF_BUCKET_STANDARD=.virtax-nightly-test-bucket-std ' '$here/given-bucket-bench.env' && grep -q '^PROOF_BENCH_PROGRAM=' '$here/given-bucket-bench.env'"
 check "the machine's figures in pairs" "[ \"\$(value one express_write_1gib_ms) \$(value one standard_write_1gib_ms) \$(value one express_wake_ms) \$(value one standard_wake_ms)\" = '2100 3900 120 140' ]"
-check "the bench's figures as it said them" "[ \"\$(value one express_put_mib_s) \$(value one standard_get_first_byte_p50_ms)\" = '950 18' ] && [ \"\$(jq -r '.figures.standard_get_first_byte_p50_ms.better' '$result')\" = lower ]"
+check "the bench's figures under vf-net's names" "[ \"\$(value one express_put_mib_s) \$(value one standard_get_first_byte_ms_p50)\" = '950 18' ]"
+check "a throughput is better higher, a latency lower" "[ \"\$(jq -r '.figures.express_put_mib_s.better + \" \" + .figures.standard_get_first_byte_ms_p50.better' '$result')\" = 'higher lower' ]"
+check "a phase the bench said failed is in the notes" "jq -e '.notes | test(\"failed_wake=throttled\")' '$result' >/dev/null"
+check "its default command is bucket-real nightly" "grep -q '^PROOF_BENCH_ARGS=.nightly --endpoint {endpoint} --bucket {bucket} --prefix {prefix} --region {region}.$' '$here/given-bucket-bench.env'"
 check "the proof's figures as before" "[ \"\$(value one up_seconds) \$(value one storage_kills_survived) \$(value one writes_synced)\" = '61 3 5120' ]"
 check "what the bench says is not judged" "! jq -e '.checks[] | select(.name == \"something the bench said\")' '$result' >/dev/null"
 check "the stage passes" "[ \"\$(jq -r .status '$result')\" = pass ]"
@@ -79,8 +82,9 @@ REFUSED=1 run "$here/aws.json" two 900
 check "a store refused by the pool's probe is said in the notes" "jq -e '.notes | test(\"refused by the pool.s probe: the store does not take a conditional write\")' '$here/two/result.json' >/dev/null"
 check "and does not fail the stage" "[ \"\$(jq -r .status '$here/two/result.json')\" = pass ] && [ \"\$(value two standard_cold_boot_ms)\" = none ]"
 
-HOSTS_PROOF=$here/stand-in "$stage" --out "$here/three" --budget 900 --run three --aws "$here/aws.json" >/dev/null 2>&1
-check "no bench given fails one check" "jq -e '.checks[] | select(.name == \"the stores are benched\" and (.ok | not))' '$here/three/result.json' >/dev/null"
+mkdir -p "$here/no-cargo" && printf '#!/bin/sh\nexit 101\n' >"$here/no-cargo/cargo" && chmod +x "$here/no-cargo/cargo"
+PATH=$here/no-cargo:$PATH HOSTS_PROOF=$here/stand-in "$stage" --out "$here/three" --budget 900 --run three --aws "$here/aws.json" >/dev/null 2>&1
+check "no bench given and none built fails one check" "jq -e '.checks[] | select(.name == \"the stores are benched\" and (.ok | not))' '$here/three/result.json' >/dev/null"
 
 run "$here/arm.json" four 900
 check "a host that is not x86-64 is refused" "jq -e '.checks[] | select(.name == \"the stage ran\" and (.ok | not) and (.detail | test(\"x86-64\")))' '$here/four/result.json' >/dev/null"

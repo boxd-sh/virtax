@@ -15,9 +15,11 @@ a prefix of the run's own; the runner empties both buckets when it destroys them
    and says each once synced, the writer going on after each, and every line it said synced in the log, in order,
    after the kills and again after a stop and a start. Then it takes the host down and looks at it again. Each of its
    "ok:" and "FAILED:" lines is a check.
-2. The stores alone: the bench (NIGHTLY_BUCKET_BENCH, a program for the host, run with NIGHTLY_BUCKET_BENCH_ARGS) on
-   the host against each bucket, at most 200 s a bucket; each name=value it prints is a figure express_NAME or
-   standard_NAME.
+2. The stores alone: the harness's bench, `bucket-real nightly` (NIGHTLY_BUCKET_BENCH names the program; left
+   out, this stage builds it: cargo build --release -p virtax-bucket-harness --bin bucket-real), run on the host
+   against each bucket, at most 200 s a bucket; each name=value it prints is a figure express_NAME or standard_NAME.
+   A phase it says failed or skipped (failed_PHASE=WHY, skipped_PHASE=1), and a prefix it did not empty, are said
+   in the notes.
 3. A machine on the general purpose bucket: a short single node whose pool is `bucket_standard`, saying only what
    a machine's start, stop and start, wake and 1 GiB cost there. A store the pool's probe refuses at the storage
    server's start is a result: its words are said in the notes, and its figures are not asked for.
@@ -33,6 +35,7 @@ the storage server's counters is there.
 """
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -54,9 +57,22 @@ PAIRED = {
     "read_1gib_ms": ("read_1gib_ms", "ms", "lower"),
 }
 NAMES = ("SINGLE",)
-BENCH_ARGS = "--nightly --endpoint {endpoint} --bucket {bucket} --prefix {prefix} --region {region}"
-# The bench's lines that are a time are lower-is-better; the rest (throughputs, requests) are said as they are.
-LOWER = ("_ms", "_s", "_latency")
+BENCH_ARGS = "nightly --endpoint {endpoint} --bucket {bucket} --prefix {prefix} --region {region}"
+# bucket-real nightly's figures (its own names), each with its unit and which way is better.
+BENCH = {
+    "piece_mib": ("MiB", "higher"),
+    "put_mib_s": ("MiB/s", "higher"), "get_mib_s": ("MiB/s", "higher"),
+    "put_piece_ms_p50": ("ms", "lower"), "put_piece_ms_p99": ("ms", "lower"),
+    "get_first_byte_ms_p50": ("ms", "lower"), "get_first_byte_ms_p99": ("ms", "lower"),
+    "get_piece_ms_p50": ("ms", "lower"), "get_piece_ms_p99": ("ms", "lower"),
+    "save_256mib_s": ("s", "lower"), "save_mib_s": ("MiB/s", "higher"), "save_requests": ("requests", "lower"),
+    "wake_saved_s": ("s", "lower"),
+    "wake_4gib_s": ("s", "lower"), "wake_mib_s": ("MiB/s", "higher"),
+    "wake_first_byte_ms_p50": ("ms", "lower"), "wake_first_byte_ms_p99": ("ms", "lower"),
+    "wake_requests": ("requests", "lower"),
+    "requests": ("requests", "lower"), "deleted": ("objects", "higher"), "left": ("objects", "lower"),
+    "seconds": ("s", "lower"),
+}
 
 
 def bucket_line(bucket):
@@ -77,13 +93,32 @@ def prepared(stage, which="express", name="proof.env"):
              "PROOF_BUCKET_PREFIX": f"nightly-{stage.run}-{which}/",
              "PROOF_BUCKET_STANDARD": bucket_line(standard),
              "PROOF_DIR": str(stage.out / "proof")}
-    bench = os.environ.get("NIGHTLY_BUCKET_BENCH")
-    if bench:
-        extra["PROOF_BENCH_PROGRAM"] = bench
-        extra["PROOF_BENCH_ARGS"] = os.environ.get("NIGHTLY_BUCKET_BENCH_ARGS", BENCH_ARGS)
+    extra["PROOF_BENCH_ARGS"] = os.environ.get("NIGHTLY_BUCKET_BENCH_ARGS", BENCH_ARGS)
     path = aws.proof_file(stage, file, {"SINGLE": host}, extra)
     path.rename(stage.out / name)
     return stage.out / name, file, host
+
+
+def bench_program(stage):
+    """bucket-real: NIGHTLY_BUCKET_BENCH, or built here from the checkout (the harness's binary); None when neither."""
+    given = os.environ.get("NIGHTLY_BUCKET_BENCH")
+    if given:
+        return given
+    checkout = Path(__file__).resolve().parents[3]
+    target = stage.out / "target"
+    stage.say("building bucket-real (cargo build --release -p virtax-bucket-harness --bin bucket-real)")
+    try:
+        done = subprocess.run(["cargo", "build", "--release", "-p", "virtax-bucket-harness", "--bin", "bucket-real"],
+                              cwd=checkout, env=dict(os.environ, CARGO_TARGET_DIR=str(target)), capture_output=True,
+                              text=True, timeout=max(60, min(stage.left() - 900, 900)))
+    except (OSError, subprocess.TimeoutExpired) as error:
+        stage.say(f"bucket-real did not build: {error}")
+        return None
+    program = target / "release" / "bucket-real"
+    if done.returncode != 0 or not program.exists():
+        stage.say(f"bucket-real did not build: {done.stderr[-500:]}")
+        return None
+    return str(program)
 
 
 def paired(stage, figures, store):
@@ -105,18 +140,22 @@ def body(stage):
     if verdict is None:
         return
 
-    if not os.environ.get("NIGHTLY_BUCKET_BENCH"):
-        stage.check("the stores are benched", False, "NIGHTLY_BUCKET_BENCH names no bench")
+    program = bench_program(stage)
+    if not program:
+        stage.check("the stores are benched", False, "no bucket-real: NIGHTLY_BUCKET_BENCH names none, and it did not build")
     else:
         bench, _, _ = prepared(stage, "express", "bench.env")
+        with open(bench, "a") as file:
+            file.write(f"PROOF_BENCH_PROGRAM={program}\n")
         figures, verdict, _ = aws.run(stage, ["bucket-bench", str(bench)], max(60, min(stage.left(), 600)), checks=False)
-        for name, value in sorted(figures.items()):
-            if name.startswith(("express_", "standard_")):
-                lower = name.endswith(LOWER)
-                stage.figure(name, aws.number(value), name.rsplit("_", 1)[-1] if lower else "", "lower" if lower else "higher")
         for store in ("express", "standard"):
+            for name, (unit, better) in BENCH.items():
+                stage.figure(f"{store}_{name}", aws.number(figures.get(f"{store}_{name}")), unit, better)
             if not any(name.startswith(f"{store}_") for name in figures):
                 stage.check(f"the {store} bucket is benched", False, "the bench said no figure for it")
+        for line in (stage.out / "log.txt").read_text().splitlines():
+            if "| " in line and " bench: " in line:
+                stage.notes.append(line.split(" bench: ", 1)[1] + ".")
         if verdict is None:
             aws.down(stage, bench, NAMES)
 
