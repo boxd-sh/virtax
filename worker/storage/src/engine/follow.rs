@@ -927,6 +927,7 @@ impl Engine {
                 quiet: false,
             };
             let layer = Layer::new(live.clone(), store, replay.map, log);
+            super::refuse_unplaced(live, &layer)?;
             layer.set_newest_checkpoint(&following.checkpoint, newest, replay.from);
             layer
         };

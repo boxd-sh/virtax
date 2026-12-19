@@ -6364,3 +6364,70 @@ fn a_checkpoint_slot_read_whole_twice_with_one_sequence_is_refused_naming_both()
     );
     engine.stop();
 }
+
+/// A live layer whose newest checkpoint's map reaches a segment of its log
+/// that no place the cluster names for it holds (a place given back from
+/// under it, as a take-over before #1731 could): its open refuses it, naming
+/// the segment, and does not wait for a guest's read to find it gone.
+#[test]
+fn a_live_layer_whose_map_reaches_a_segment_with_no_place_is_refused_at_its_open() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    let lost = {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&volume).expect("warm");
+        // Distinct MiBs, none written over: every segment stays reached.
+        for at in 0..12u64 {
+            model.write(&disk, at * MIB, &pattern(at + 1, MIB as usize));
+        }
+        disk.flush().expect("a flush");
+        settle(&engine);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while engine
+            .log_stats(&LayerName::from("v-0"))
+            .is_none_or(|stats| stats.checkpoint == 0)
+        {
+            assert!(Instant::now() < deadline, "a checkpoint is written");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let lost = engine
+            .log_places(&LayerName::from("v-0"))
+            .into_iter()
+            .find(|(ordinal, _, _)| *ordinal == 0)
+            .expect("segment 0 of the log has a place");
+        drop(disk);
+        engine.stop();
+        lost
+    };
+    // The local copy gone, and segment 0's place no longer the layer's.
+    std::fs::remove_dir_all(place.dir.path().join("worker-0").join("layers"))
+        .expect("the local copy removed");
+    {
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            if segment.on == lost.1 && segment.at == lost.2 {
+                segment.usage = Use::Free;
+            }
+        }
+    }
+    let engine = place.worker("worker-0");
+    match engine.warm(&volume) {
+        Err(EngineError::Corrupt(layer, why)) => {
+            assert_eq!(layer, AnyLayer::Disk(LayerName::from("v-0")));
+            assert!(why.contains("[0]"), "the segment is named: {why}");
+        }
+        Ok(disk) => {
+            let mut whole = vec![0; size as usize];
+            panic!(
+                "the layer was opened, and a read finds what is gone only then: {:?}",
+                disk.read(0, &mut whole)
+            );
+        }
+        Err(other) => panic!("refused, but not for what it lacks: {other}"),
+    }
+}

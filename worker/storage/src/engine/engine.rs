@@ -1538,6 +1538,7 @@ impl Engine {
         };
         let from = replayed.from;
         let layer = Layer::new(name.clone(), store, replayed.map, log);
+        refuse_unplaced(name, &layer)?;
         layer.set_map_places(found.map.clone());
         layer.set_checkpoints(&found.checkpoint, newest.as_ref(), from);
         Ok(layer)
@@ -1603,6 +1604,7 @@ impl Engine {
             quiet: false,
         };
         let layer = Layer::new(name.clone(), store, replayed.map, log);
+        refuse_unplaced(name, &layer)?;
         layer.set_map_places(found.map.clone());
         layer.set_checkpoints(&found.checkpoint, newest.as_ref(), from);
         Ok(layer)
@@ -2433,6 +2435,23 @@ pub struct Marks(Vec<(Arc<Layer>, u64)>);
 pub const STOP_WAITS_MOST: Duration = Duration::from_secs(10);
 
 const WRITING: &str = ".new";
+/// Refuses a layer, opened from the pool, whose map reaches segments of its
+/// log that no place the cluster names for it holds: said at its open,
+/// naming them, and not left for a guest's read to find gone.
+pub(super) fn refuse_unplaced(name: &LayerName, layer: &Layer) -> Result<(), EngineError> {
+    let lost = layer.reached_unplaced();
+    if lost.is_empty() {
+        return Ok(());
+    }
+    tracing::error!(layer = %name, segments = ?lost, "a layer's map reaches segments of its log that no place the cluster names for it holds: it is refused, not opened");
+    Err(EngineError::Corrupt(
+        AnyLayer::Disk(name.clone()),
+        format!(
+            "its map reaches segments {lost:?} of its log, which no place the cluster names for it holds"
+        ),
+    ))
+}
+
 /// Where a copy of a live layer that may not be read as the layer waits while
 /// the layer is read from the pool, until the layer is opened in its place.
 const HELD: &str = "%held";
