@@ -780,7 +780,9 @@ async fn preflight(
     }
     failed.extend(endpoints_by_host(&hosts, &endpoints));
     failed.extend(addresses_by_host(&hosts, &addresses(spec)));
-    failed.extend(listens_by_host(&hosts, &listens(spec)?));
+    let listening = listens(spec)?;
+    failed.extend(listens_by_host(&hosts, &listening));
+    failed.extend(reached_by_host(&hosts, &addresses(spec), &listening));
     if !strict.is_empty() {
         let known = known_of(base_url, &installed, &manifest.version).await;
         failed.extend(strict_refusals(
@@ -1449,6 +1451,53 @@ pub(crate) fn listens_by_host(
             };
             refusals.push(format!(
                 "{both}, and every node takes ports {} and {} there: give one of them an address of its own (`at`, or `listen`)",
+                virtax_cluster::ports::NODES,
+                virtax_cluster::ports::REPLICA,
+            ));
+        }
+    }
+    refusals
+}
+
+/// Two nodes on one host, as the hosts themselves tell it, that the file has the other nodes reach at one address (one
+/// `at`) while they listen at two, both named with the address: the others reach each node at the cluster's ports for
+/// the nodes and the replicas of the address it is at, so they would reach one of the two for both. Two that also
+/// listen at one address are [`listens_by_host`]'s to refuse, once; a single node is never refused.
+pub(crate) fn reached_by_host(
+    hosts: &BTreeMap<String, String>,
+    addresses: &[(String, String)],
+    listens: &[(String, IpAddr)],
+) -> Vec<String> {
+    let said: Vec<&str> = addresses
+        .iter()
+        .filter_map(|(name, _)| hosts.get(name).map(String::as_str))
+        .collect();
+    if said.len() == addresses.len() && crate::one_host::all_on_one(&said) {
+        return Vec::new();
+    }
+    let listen = |name: &str| {
+        listens
+            .iter()
+            .find(|(node, _)| node == name)
+            .map(|(_, at)| *at)
+    };
+    let mut refusals = Vec::new();
+    for (index, (name, at)) in addresses.iter().enumerate() {
+        for (other, other_at) in &addresses[index + 1..] {
+            let (Some(host), Some(other_host)) = (hosts.get(name), hosts.get(other)) else {
+                continue;
+            };
+            if host != other_host || !host.starts_with("machine ") || at != other_at {
+                continue;
+            }
+            let (Some(one), Some(two)) = (listen(name), listen(other)) else {
+                continue;
+            };
+            if one == two || one.is_unspecified() || two.is_unspecified() {
+                continue;
+            }
+            refusals.push(format!(
+                "{name} and {other} are both reached at {at}, and every node takes ports {} and {} there: give one of them an address of its own (`at`, or `listen`)",
                 virtax_cluster::ports::NODES,
                 virtax_cluster::ports::REPLICA,
             ));

@@ -15,7 +15,7 @@ use crate::state::ClusterState;
 use crate::stubs::executable;
 use crate::up::{
     ReleaseManifest, addresses, addresses_by_host, control_probe_script, host_check, listens,
-    listens_by_host, worker_probe_script,
+    listens_by_host, reached_by_host, worker_probe_script,
 };
 
 const VERSION: &str = "0.1.15";
@@ -124,6 +124,11 @@ fn two_arm64_hosts_with_control_beside_a_worker_and_no_ingress_node_are_two_host
         listens_by_host(&hosts, &listens(&spec).expect("listens")),
         Vec::<String>::new(),
         "the control node and the worker beside it each listen at an address of their own"
+    );
+    assert_eq!(
+        reached_by_host(&hosts, &addresses(&spec), &listens(&spec).expect("listens")),
+        Vec::<String>::new(),
+        "and each is reached at an address of its own"
     );
 
     let control = control_probe_script(VERSION, &rendered.controls[0]);
@@ -302,4 +307,57 @@ fn a_single_node_is_not_refused_for_its_one_address() {
         .map(|name| ((*name).to_owned(), at))
         .collect();
     assert!(listens_by_host(&hosts, &listens).is_empty());
+}
+
+/// The worker beside the control node listens at an address of its own but the file has the other nodes reach it at
+/// the control node's: they would reach one of the two for both, and it is refused, naming both; once only when the
+/// two also listen at one address.
+#[test]
+fn the_control_node_and_the_worker_beside_it_reached_at_one_address_are_refused_naming_both() {
+    let one_at = shape(1).replacen(
+        "name = \"worker-0\"\nssh = \"ubuntu@10.0.0.1\"\nat = \"10.0.0.1\"\n",
+        "name = \"worker-0\"\nssh = \"ubuntu@10.0.0.1\"\nat = \"10.0.0.1\"\nlisten = \"10.0.0.3\"\n",
+        1,
+    );
+    assert_ne!(one_at, shape(1), "worker-0 is given a listen of its own");
+    let spec = ClusterSpec::parse(&one_at).expect("the file is taken as a file");
+    let hosts = hosts_of(&["ctl-0", "worker-0", "worker-1"]);
+    let listening = listens(&spec).expect("listens");
+    assert_eq!(listens_by_host(&hosts, &listening), Vec::<String>::new());
+    assert_eq!(
+        reached_by_host(&hosts, &addresses(&spec), &listening),
+        [
+            "ctl-0 and worker-0 are both reached at 10.0.0.1, and every node takes ports 7401 and 7402 there: give one of them an address of its own (`at`, or `listen`)"
+        ]
+    );
+
+    let spec = ClusterSpec::parse(&shape(1)).expect("the file is taken as a file");
+    let listening = listens(&spec).expect("listens");
+    assert_eq!(listens_by_host(&hosts, &listening).len(), 1);
+    assert_eq!(
+        reached_by_host(&hosts, &addresses(&spec), &listening),
+        Vec::<String>::new(),
+        "one address for both is refused once, as listening at it"
+    );
+}
+
+/// A single node's three are reached at the host's one address in its file; the installer gives each an address of its
+/// own, so it is not refused.
+#[test]
+fn a_single_node_is_not_refused_for_its_one_address_to_be_reached_at() {
+    let host = |name: &str| (name.to_owned(), "machine 5555 boot-e".to_owned());
+    let hosts: BTreeMap<String, String> = [host("ctl-0"), host("worker-0"), host("ingress-0")]
+        .into_iter()
+        .collect();
+    let names = ["ctl-0", "worker-0", "ingress-0"];
+    let reached: Vec<(String, String)> = names
+        .iter()
+        .map(|name| ((*name).to_owned(), "192.0.2.10".to_owned()))
+        .collect();
+    let listening: Vec<(String, std::net::IpAddr)> = names
+        .iter()
+        .zip(["10.237.0.3", "10.237.0.1", "10.237.0.2"])
+        .map(|(name, at)| ((*name).to_owned(), at.parse().expect("an address")))
+        .collect();
+    assert!(reached_by_host(&hosts, &reached, &listening).is_empty());
 }
