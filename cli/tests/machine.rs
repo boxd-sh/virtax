@@ -1323,7 +1323,7 @@ async fn logs_and_a_tunnel_on_standard_streams() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn names_are_given_shown_and_taken_away() {
-    let api = serve(41).await;
+    let api = serve(66).await;
     let output = vx(
         api,
         &[
@@ -1412,7 +1412,7 @@ async fn names_are_given_shown_and_taken_away() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_shows_a_nets_names() {
-    let api = serve(42).await;
+    let api = serve(67).await;
     let output = vx(
         api,
         &[
