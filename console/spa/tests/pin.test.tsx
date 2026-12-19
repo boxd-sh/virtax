@@ -1,0 +1,167 @@
+import { afterEach, beforeAll, describe, expect, test } from "bun:test";
+import type { Api } from "../src/api/api";
+import type { Disk, Point } from "../src/api/types/model";
+import type { Action } from "../src/ui/action";
+
+type Kit = {
+  React: typeof import("react");
+  act: typeof import("react").act;
+  createRoot: typeof import("react-dom/client").createRoot;
+  DiskSheet: typeof import("../src/console/disks/sheet").DiskSheet;
+  PointSheet: typeof import("../src/console/points/sheet").PointSheet;
+  diskActions: typeof import("../src/console/disks/actions").diskActions;
+  pointActions: typeof import("../src/console/points/actions").pointActions;
+  pinnedOn: typeof import("../src/console/words").pinnedOn;
+  fakeApi: typeof import("../src/api/fake").fakeApi;
+  api: Api;
+};
+
+let kit: Kit;
+
+beforeAll(async () => {
+  const React = await import("react");
+  kit = {
+    React,
+    act: React.act,
+    createRoot: (await import("react-dom/client")).createRoot,
+    DiskSheet: (await import("../src/console/disks/sheet")).DiskSheet,
+    PointSheet: (await import("../src/console/points/sheet")).PointSheet,
+    diskActions: (await import("../src/console/disks/actions")).diskActions,
+    pointActions: (await import("../src/console/points/actions")).pointActions,
+    pinnedOn: (await import("../src/console/words")).pinnedOn,
+    fakeApi: (await import("../src/api/fake")).fakeApi,
+    api: (await import("../src/console/console")).api,
+  };
+});
+
+const kept: Partial<Record<keyof Api, unknown>> = {};
+
+function answering(area: keyof Api, calls: Record<string, (request: never) => Promise<unknown>>): void {
+  kept[area] ??= { ...(kit.api[area] as object) };
+  Object.assign(kit.api[area] as object, calls);
+}
+
+afterEach(() => {
+  for (const [area, calls] of Object.entries(kept)) Object.assign(kit.api[area as keyof Api] as object, calls);
+  document.body.innerHTML = "";
+});
+
+async function shown(element: import("react").ReactElement): Promise<{ done: () => Promise<void> }> {
+  const { act, createRoot } = kit;
+  const page = document.createElement("div");
+  document.body.appendChild(page);
+  const root = createRoot(page);
+  await act(async () => root.render(element));
+  await act(async () => new Promise((later) => setTimeout(later, 20)));
+  return { done: async () => act(async () => root.unmount()) };
+}
+
+function field(name: string): string | undefined {
+  const line = [...document.querySelectorAll("dt")].find((each) => each.textContent === name);
+  return line?.nextElementSibling?.textContent ?? undefined;
+}
+
+function action(actions: (Action | "line")[], label: string): Action | undefined {
+  return actions.find((each): each is Action => each !== "line" && each.label === label);
+}
+
+const GiB = 1024 ** 3;
+const disk: Disk = { id: "dsk_a", name: "base", size: 10 * GiB, ready: true, frozen: false, made: "2026-12-19T09:00:00Z" };
+const point: Point = { id: "pnt_a", name: "warm", of: "mch_a", shape: { cpus: 1, memory: GiB, kind: "oci", devices: [] }, disks: [], ready: true, made: "2026-12-19T09:00:00Z" };
+
+describe("the words for a pin", () => {
+  test("say no, every worker, or how many of how many and why one waits", () => {
+    expect(kit.pinnedOn(undefined)).toBe("No");
+    expect(kit.pinnedOn({ on: ["wrk-0", "wrk-1"], workers: 2 })).toBe("On every worker");
+    expect(kit.pinnedOn({ on: ["wrk-0"], workers: 3, waiting: "it is being fetched" })).toBe("On 1 of 3 workers: it is being fetched");
+    expect(kit.pinnedOn({ on: [], workers: 2 })).toBe("On 0 of 2 workers");
+  });
+});
+
+describe("a disk's pin", () => {
+  test("is offered as Pin to every worker, off while the disk is being made, and as Unpin once pinned", async () => {
+    const asked: string[] = [];
+    answering("disk", {
+      pin: async (request: never) => (asked.push(`pin ${(request as { disk: string }).disk}`), disk),
+      unpin: async (request: never) => (asked.push(`unpin ${(request as { disk: string }).disk}`), disk),
+    });
+    const pin = action(kit.diskActions(disk, () => {}), "Pin to every worker")!;
+    expect(pin.off).toBeUndefined();
+    expect(pin.done).toBe("Pinned base");
+    expect(action(kit.diskActions(disk, () => {}), "Unpin")).toBeUndefined();
+    await pin.does();
+    expect(action(kit.diskActions({ ...disk, ready: false }, () => {}), "Pin to every worker")!.off).toBe("The disk is still being made");
+    const unpin = action(kit.diskActions({ ...disk, pinned: { on: [], workers: 2 } }, () => {}), "Unpin")!;
+    expect(unpin.done).toBe("Unpinned base");
+    await unpin.does();
+    expect(asked).toEqual(["pin dsk_a", "unpin dsk_a"]);
+  });
+
+  test("the sheet shows Pinned", async () => {
+    answering("disk", { get: async () => ({ ...disk, pinned: { on: ["wrk-0"], workers: 2, waiting: "it is being fetched" } }) });
+    answering("machine", { list: async () => ({ machines: [] }) });
+    answering("point", { list: async () => ({ points: [] }) });
+    let sheet = await shown(kit.React.createElement(kit.DiskSheet, { id: "dsk_a" }));
+    expect(field("Pinned")).toBe("On 1 of 2 workers: it is being fetched");
+    await sheet.done();
+    answering("disk", { get: async () => disk });
+    sheet = await shown(kit.React.createElement(kit.DiskSheet, { id: "dsk_a" }));
+    expect(field("Pinned")).toBe("No");
+    await sheet.done();
+  });
+});
+
+describe("a point's pin", () => {
+  test("is offered as Pin to every worker, off for a point that failed or is still kept, and as Unpin once pinned", async () => {
+    const asked: string[] = [];
+    answering("point", {
+      pin: async (request: never) => (asked.push(`pin ${(request as { point: string }).point}`), point),
+      unpin: async (request: never) => (asked.push(`unpin ${(request as { point: string }).point}`), point),
+    });
+    const pin = action(kit.pointActions(point, () => {}), "Pin to every worker")!;
+    expect(pin.off).toBeUndefined();
+    expect(pin.done).toBe("Pinned warm");
+    await pin.does();
+    expect(action(kit.pointActions({ ...point, failed: "lost" }, () => {}), "Pin to every worker")!.off).toBe("The point can never be used");
+    expect(action(kit.pointActions({ ...point, ready: false }, () => {}), "Pin to every worker")!.off).toBe("The point is still being kept");
+    const unpin = action(kit.pointActions({ ...point, pinned: { on: ["wrk-0"], workers: 1 } }, () => {}), "Unpin")!;
+    expect(unpin.done).toBe("Unpinned warm");
+    await unpin.does();
+    expect(asked).toEqual(["pin pnt_a", "unpin pnt_a"]);
+  });
+
+  test("the sheet shows Pinned", async () => {
+    answering("machine", { list: async () => ({ machines: [] }), get: async () => ({ failure: "missing", reason: "no such machine", machine: "mch_a" }) });
+    answering("point", { get: async () => ({ ...point, pinned: { on: ["wrk-0", "wrk-1"], workers: 2 } }) });
+    const sheet = await shown(kit.React.createElement(kit.PointSheet, { id: "pnt_a" }));
+    expect(field("Pinned")).toBe("On every worker");
+    await sheet.done();
+  });
+});
+
+describe("the fake control plane", () => {
+  test("answers a pin at once, then has it on every worker of the architecture; unpin takes it off", async () => {
+    const fake = kit.fakeApi(() => "rows");
+    const made = (await fake.disk.create({ size: GiB })) as Disk;
+    expect(await fake.disk.pin({ disk: made.id })).toMatchObject({ failure: "conflict", disk: made.id });
+    await fake.disk.ready({ disk: made.id });
+    const pinned = (await fake.disk.pin({ disk: made.id })) as Disk;
+    const workers = pinned.pinned!.workers;
+    expect(workers).toBeGreaterThan(1);
+    expect(pinned.pinned).toEqual({ on: [], workers, waiting: "it is being fetched" });
+    for (let tries = 0; tries < 80 && ((await fake.disk.get({ disk: made.id })) as Disk).pinned?.on.length !== workers; tries++) await new Promise((later) => setTimeout(later, 100));
+    const whole = ((await fake.disk.get({ disk: made.id })) as Disk).pinned!;
+    expect(whole.on).toHaveLength(workers);
+    expect(whole.on).not.toContain("wrk-4");
+    expect(whole.waiting).toBeUndefined();
+    expect(((await fake.disk.unpin({ disk: made.id })) as Disk).pinned).toBeUndefined();
+  }, 30000);
+
+  test("refuses a pin whole where a worker's own disk lacks the room", async () => {
+    const fake = kit.fakeApi(() => "rows");
+    const big = (await fake.disk.create({ size: 1500 * GiB })) as Disk;
+    await fake.disk.ready({ disk: big.id });
+    expect(await fake.disk.pin({ disk: big.id })).toMatchObject({ failure: "exhausted", reason: "a worker's own disk has no room to keep all of it" });
+    expect(((await fake.disk.get({ disk: big.id })) as Disk).pinned).toBeUndefined();
+  }, 30000);
+});

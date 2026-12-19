@@ -266,7 +266,7 @@ describe("the fake control plane", () => {
     expect(await fake.machine.create({ from: { kind: "oci", disk: arm.id }, cpus: 1, memory: GiB, command: ["true"], on: "wrk-0" })).toMatchObject({ failure: "exhausted", lacks: [{ key: "architecture", has: "x86-64", needs: "arm64" }] });
     const made = (await fake.machine.create({ from: { kind: "oci", disk: arm.id }, cpus: 1, memory: GiB, command: ["true"] })) as Placed;
     expect(made.needs).toEqual({ architecture: "arm64", interruptController: "gic-v3" });
-    expect(made.on).toBe("wrk-3");
+    expect(made.on).toBe("wrk-4");
     const by = ((await fake.cluster.totals({})) as Totals).byArchitecture!;
     expect(by.map((one) => one.architecture)).toEqual(["x86-64", "arm64"]);
   }, 30000);
@@ -351,7 +351,7 @@ describe("an arm64 machine's interrupt controller", () => {
     expect(await fake.machine.create({ from: { kind: "oci", disk: arm.id, interruptController: "gic-v2" }, cpus: 2, memory: GiB, most: { cpus: 16, memory: GiB }, command: ["true"] })).toMatchObject({ failure: "invalid", cpus: 16 });
     const made = (await fake.machine.create({ from: { kind: "oci", disk: arm.id, interruptController: "gic-v2" }, cpus: 2, memory: GiB, command: ["true"] })) as Placed;
     expect(made.needs).toEqual({ architecture: "arm64", interruptController: "gic-v2" });
-    expect(made.on).toBe("wrk-3");
+    expect(made.on).toBe("wrk-4");
   }, 30000);
 });
 
