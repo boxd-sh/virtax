@@ -101,7 +101,9 @@ export KBUILD_BUILD_USER=virtax KBUILD_BUILD_HOST=virtax KBUILD_BUILD_VERSION=1
 KBUILD_BUILD_TIMESTAMP=$(date -u -d "@$(stat -c %Y Makefile)")
 export KBUILD_BUILD_TIMESTAMP
 # A command run in the builder's container, which sees the tree at the same
-# path, so that modules build against it here.
+# path, so that modules build against it here. The build's names and time go
+# in by value: a docker reached through sudo would not pass on this
+# environment, and the kernel's version string would name the container.
 tag=virtax-guest-linux-builder:$(sha256sum <"$builder" | cut -c1-16)
 if ! docker image inspect "$tag" >/dev/null 2>&1; then
     say "building $tag from guest/linux/builder/Dockerfile"
@@ -110,8 +112,8 @@ fi
 inside() {
     docker run --rm --user "$(id -u):$(id -g)" --network none \
         --volume "$work:$work" --volume "$fragment:$fragment:ro" --workdir "$source" \
-        --env HOME=/tmp --env KBUILD_BUILD_USER --env KBUILD_BUILD_HOST \
-        --env KBUILD_BUILD_VERSION --env KBUILD_BUILD_TIMESTAMP "$tag" "$@"
+        --env HOME=/tmp --env KBUILD_BUILD_USER="$KBUILD_BUILD_USER" --env KBUILD_BUILD_HOST="$KBUILD_BUILD_HOST" \
+        --env KBUILD_BUILD_VERSION="$KBUILD_BUILD_VERSION" --env KBUILD_BUILD_TIMESTAMP="$KBUILD_BUILD_TIMESTAMP" "$tag" "$@"
 }
 say "built by $(inside "$compiler" --version | head -n 1)"
 say "configuring"
