@@ -170,7 +170,7 @@ find . | cpio -o -H newc --quiet | gzip -1 >"$work/host.gz"
 
 say "the emulated host starts: a Cortex-A76 with EL2 and a GICv2, 4 processors, 4 GiB"
 started=$(date +%s)
-qemu-system-aarch64 -machine virt,virtualization=on,gic-version=2 -cpu cortex-a76 -smp 4 -m 4096 \
+qemu-system-aarch64 -machine virt,virtualization=on,gic-version=2 -cpu cortex-a76 -smp 4 -m 4096 -nic none \
     -nographic -no-reboot -kernel "$work/host-Image" -initrd "$work/host.gz" \
     -append "console=ttyAMA0 rdinit=/init quiet" 2>&1 | tee "$work/console.log"
 say "the emulated host ran $(($(date +%s) - started)) s"
