@@ -624,6 +624,21 @@ impl Orders {
 }
 
 impl Shared {
+    /// The machine of run `run` let go late of the device `name` whose unplug
+    /// was answered NotGivenUp: that unplug is done now, and the change told.
+    fn let_go_late(&self, run: u64, kind: crate::proto::saved::Kind, name: &str) {
+        let mut holding = lock(&self.holding);
+        let Holding::Busy(held) = &mut *holding else {
+            return;
+        };
+        if held.run != run {
+            return;
+        }
+        forget_device(held, kind, name);
+        tracing::info!(device = %name, "the machine let go late of a device: it no longer has it");
+        self.publish(&holding);
+    }
+
     fn publish(&self, holding: &Holding) {
         let current = answer(holding);
         self.changes.send_if_modified(|seen| {
@@ -775,6 +790,12 @@ impl Shared {
             cpus: reach.cpus,
             memory: virtax_machine::Bytes(reach.memory),
         };
+        let late = Arc::downgrade(self);
+        vm.on_let_go_late(Arc::new(move |kind, name| {
+            if let Some(shared) = late.upgrade() {
+                shared.let_go_late(run, kind, &name);
+            }
+        }));
         held.vm = Some(vm);
         held.run = run;
         held.boots += 1;
@@ -1801,26 +1822,31 @@ impl vmm_server::Vmm for Orders {
                     }
                 }
             }
-            match kind {
-                crate::proto::saved::Kind::Block => {
-                    held.machine
-                        .blocks
-                        .rest
-                        .retain(|block| block.name.as_str() != name);
-                    held.fittings
-                        .files
-                        .retain(|block, _| block.as_str() != name);
-                }
-                _ => {
-                    held.machine.nets.retain(|net| net.name.as_str() != name);
-                    held.fittings.taps.retain(|net, _| net.as_str() != name);
-                }
-            }
+            forget_device(held, kind, name);
             let reply = busy(held);
             shared.publish(&holding);
             Ok(Response::new(reply))
         })
         .await
+    }
+}
+
+/// The machine no longer has the block or net `name`.
+fn forget_device(held: &mut Held, kind: crate::proto::saved::Kind, name: &str) {
+    match kind {
+        crate::proto::saved::Kind::Block => {
+            held.machine
+                .blocks
+                .rest
+                .retain(|block| block.name.as_str() != name);
+            held.fittings
+                .files
+                .retain(|block, _| block.as_str() != name);
+        }
+        _ => {
+            held.machine.nets.retain(|net| net.name.as_str() != name);
+            held.fittings.taps.retain(|net, _| net.as_str() != name);
+        }
     }
 }
 

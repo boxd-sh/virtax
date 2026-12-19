@@ -308,3 +308,108 @@ async fn a_net_is_plugged_into_a_running_machine_carries_packets_and_is_taken_aw
         .await
         .expect("the machine ends");
 }
+
+/// A disk whose unplug is answered Kept (the machine's patience spent before
+/// its guest let go: here a patience of 1 µs, set for tests), then let go by
+/// the guest late: that late eject completes the unplug. The vmm is told the
+/// disk's kind and name, the guest no longer has it, and a second unplug finds
+/// no such device.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine with init and the guest module from its assets: needs KVM, VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT, VIRTAX_TRY_ASSETS and VIRTAX_TRY_LIBRARY"]
+async fn a_disk_let_go_late_after_its_unplug_was_kept_completes_that_unplug() {
+    LOGS.call_once(virtax_program::logs);
+    let directory = tempfile::tempdir().expect("a directory");
+    let disk = directory.path().join("boot.ext4");
+    std::fs::copy(wanted("VIRTAX_TRY_ROOT"), &disk).expect("the root is copied");
+    let late = directory.path().join("late.img");
+    std::fs::write(&late, vec![7u8; 1 << 20]).expect("the late disk is made");
+    let fittings = fittings(&disk);
+    let shown = fittings
+        .assets
+        .as_ref()
+        .expect("the machine is given assets")
+        .shown(&directory.path().join("assets-cache"))
+        .expect("the assets are shown");
+    let backing = Backing::File(Arc::new(memory::plain(GIB).expect("its memory")));
+    let vm = Arc::new(start(machine(), fittings, &shown, backing, None).await);
+    let channel = reached(&vm).await;
+    InitClient::new(channel.clone())
+        .begin(BeginRequest {
+            run: Some(Run {
+                command: vec!["/bin/sleep".into(), "3600".into()],
+                ..Run::default()
+            }),
+            machine: "virtax-inside-plugged-net".into(),
+            ..BeginRequest::default()
+        })
+        .await
+        .expect("the machine begins");
+    until_it_plugs(&vm, true, "booted").await;
+    let (telling, told) = std::sync::mpsc::channel();
+    vm.on_let_go_late(Arc::new(move |kind, name| {
+        let _ = telling.send((kind, name));
+    }));
+    let block = Block {
+        name: BlockName::from("late"),
+        volume: VolumeName::from("late"),
+    };
+    {
+        let (vm, late) = (vm.clone(), late.clone());
+        tokio::task::spawn_blocking(move || {
+            let storage = Storage::new(
+                Path::new("/nowhere/no-storage.sock"),
+                tokio::runtime::Handle::current(),
+            );
+            vm.plug_block(&block, Some(&late.into()), &storage)
+        })
+        .await
+        .expect("the plug ends")
+        .expect("the disk is plugged");
+    }
+    let present = || async {
+        run(&channel, &["sh", "-c", "for d in /sys/block/*; do cat $d/serial 2>/dev/null; echo; done | grep -c '^late$' || true"]).await
+    };
+    let asked = Instant::now();
+    while present().await != "1" {
+        assert!(
+            asked.elapsed() < PATIENCE,
+            "the machine never found the disk"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    virtax_vmm::vm::hotplug::testing::eject_patience(Some(Duration::from_micros(1)));
+    let ejected = {
+        let vm = vm.clone();
+        tokio::task::spawn_blocking(move || vm.unplug(Kind::Block, "late"))
+            .await
+            .expect("the unplug ends")
+            .expect("the unplug is answered")
+    };
+    virtax_vmm::vm::hotplug::testing::eject_patience(None);
+    println!("virtax-try: the unplug, its patience spent at once: {ejected:?}");
+    assert_eq!(ejected, virtax_vmm::vm::hotplug::Ejected::Kept);
+    let (kind, name) = told
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the late eject is told");
+    println!("virtax-try: let go late: {kind:?} {name}");
+    assert_eq!((kind, name.as_str()), (Kind::Block, "late"));
+    let asked = Instant::now();
+    while present().await != "0" {
+        assert!(asked.elapsed() < PATIENCE, "the machine kept the disk");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let again = {
+        let vm = vm.clone();
+        tokio::task::spawn_blocking(move || vm.unplug(Kind::Block, "late"))
+            .await
+            .expect("the unplug ends")
+    };
+    assert!(
+        matches!(again, Err(virtax_vmm::vm::Unplugging::Missing(_))),
+        "a second unplug finds no such device: {again:?}"
+    );
+    tokio::task::spawn_blocking(move || drop(vm))
+        .await
+        .expect("the machine ends");
+}

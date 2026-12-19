@@ -1339,11 +1339,19 @@ impl Vm {
         arch::PLUGS || comeback::knows(&self.maker.guest, comeback::KNOWS_SLOTS).unwrap_or(false)
     }
 
+    /// Has `late` told of each device the machine lets go of after its unplug
+    /// was answered Kept: that unplug is done then.
+    pub fn on_let_go_late(&self, late: hotplug::LetGoLate) {
+        self.hotplug.on_let_go_late(late);
+    }
+
     pub fn unplug(&self, kind: saved::Kind, name: &str) -> Result<Ejected, Unplugging> {
         let slot = lock(&self.maker.root)
             .slot_of(kind, name)
             .ok_or_else(|| Unplugging::Missing(name.to_owned()))?;
-        Ok(self.hotplug.eject(slot, EJECT_PATIENCE)?)
+        Ok(self
+            .hotplug
+            .eject(slot, hotplug::patience(EJECT_PATIENCE))?)
     }
 
     pub fn pause(&self) {
