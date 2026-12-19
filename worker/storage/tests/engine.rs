@@ -6430,3 +6430,37 @@ fn a_layer_given_up_after_the_mark_counts_as_settled() {
         started.elapsed()
     );
 }
+
+/// A layer of memory saved into segments just granted for it reads nothing
+/// of them from a bucket before writing, though none of its writes covers a
+/// piece whole (each starts past its segment's header): 18 objects asked for
+/// without it, here. The one read left is the index, written last into the
+/// first piece, which this worker put already and reads back to write into.
+#[test]
+fn a_save_into_segments_just_granted_reads_nothing_from_the_bucket() {
+    let place = Place::small();
+    let Some((TestBucket::Memory(objects), _)) = &place.bucket else {
+        return;
+    };
+    let size = 16 * MIB;
+    let memory = pattern(91, size as usize);
+    let source = Source {
+        pages: vec![Pages {
+            from: Bytes(0),
+            size: Bytes(size),
+        }],
+        memory,
+        fail_after: None,
+        reads: AtomicU64::new(0),
+    };
+    let engine = place.worker("worker-0");
+    let layer = MemoryLayerName::try_from("point-fresh").expect("a name");
+    let asked = objects.gets();
+    engine.save_memory(&layer, &source).expect("save");
+    assert!(
+        objects.gets() - asked <= 1,
+        "the save asked the bucket for {} objects",
+        objects.gets() - asked
+    );
+    assert!(place.record.whole(&AnyLayer::Memory(layer)));
+}
