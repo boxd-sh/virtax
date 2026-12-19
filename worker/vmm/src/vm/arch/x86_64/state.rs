@@ -56,6 +56,46 @@ impl Host {
     }
 }
 
+/// The MSRs this host's KVM takes: those a machine's state carries can be set
+/// back here only when each is among them.
+pub fn msrs_here() -> anyhow::Result<Vec<u32>> {
+    Ok(Kvm::new()?
+        .get_msr_index_list()
+        .context("cannot list the processor's MSRs")?
+        .as_slice()
+        .to_vec())
+}
+
+/// The MSRs a machine's state carries when it is saved on this host: those
+/// its KVM lists that a processor shown all this host has can be read. Read
+/// once, on a processor of a machine of its own; none when that fails, and
+/// then nothing is compared before a move.
+pub fn msrs_carried() -> Vec<u32> {
+    static CARRIED: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    CARRIED
+        .get_or_init(|| match read_carried() {
+            Ok(carried) => carried,
+            Err(error) => {
+                tracing::warn!("the MSRs a machine's state carries here are not known, and are not compared before a move: {error:#}");
+                Vec::new()
+            }
+        })
+        .clone()
+}
+
+fn read_carried() -> anyhow::Result<Vec<u32>> {
+    let kvm = Kvm::new()?;
+    let host = Host::new(&kvm)?;
+    let vm = kvm.create_vm()?;
+    vm.create_irq_chip()?;
+    let vcpu = vm.create_vcpu(0)?;
+    vcpu.set_cpuid2(&host.cpuid)?;
+    Ok(read_msrs(&vcpu, &host.msrs)?
+        .into_iter()
+        .map(|entry| entry.index)
+        .collect())
+}
+
 fn read_msrs(vcpu: &VcpuFd, indices: &[u32]) -> anyhow::Result<Vec<kvm_msr_entry>> {
     let mut read = Vec::with_capacity(indices.len());
     let mut rest = indices;
@@ -557,5 +597,15 @@ mod tests {
     fn a_saved_structure_of_the_wrong_size_is_refused() {
         let wrong = read::<kvm_clock_data>(&[0; 12], "clock").expect_err("12 bytes are no clock");
         assert!(wrong.to_string().contains("48"), "{wrong}");
+    }
+
+    #[test]
+    #[ignore = "reads this host's processor: needs KVM"]
+    fn every_msr_a_machine_carries_here_is_one_this_host_s_kvm_takes() {
+        let carried = msrs_carried();
+        let here = msrs_here().unwrap();
+        println!("{} MSRs carried of {} listed", carried.len(), here.len());
+        assert!(!carried.is_empty());
+        assert!(carried.iter().all(|msr| here.contains(msr)));
     }
 }

@@ -85,6 +85,10 @@ fn busy(held: &Held) -> proto::Busy {
     let built = shape.map(|(shape, shown)| {
         Box::new(proto::AsBuilt {
             assets: held.assets.as_ref().map(|shown| shown.name().to_string()),
+            msrs: match shown.is_empty() {
+                true => Vec::new(),
+                false => crate::vm::arch::msrs_carried(),
+            },
             shown,
             ..as_built(&shape)
         })
@@ -124,6 +128,7 @@ fn as_built(shape: &Shape) -> proto::AsBuilt {
             .collect(),
         assets: None,
         shown: String::new(),
+        msrs: Vec::new(),
     }
 }
 

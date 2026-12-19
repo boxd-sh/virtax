@@ -1367,7 +1367,7 @@ struct Back {
 }
 
 enum Job {
-    Ask(crate::peers::Asking),
+    Ask(Box<crate::peers::Asking>),
     Leave,
     /// The still copy of a machine that moved to `to`, which lost what was
     /// sent of it: sent again, whole.
@@ -3970,7 +3970,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 continue;
             }
             let job = match self.asks.get_mut(&id).and_then(VecDeque::pop_front) {
-                Some(asking) => Job::Ask(asking),
+                Some(asking) => Job::Ask(Box::new(asking)),
                 None if self.send_again.contains_key(&id) => {
                     let Some((to, why)) = self.send_again.remove(&id) else {
                         continue;

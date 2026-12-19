@@ -59,6 +59,22 @@ pub(super) fn here_for(machine: &str) -> Option<Shown> {
     Some(here.parse().expect("what a host shows reads"))
 }
 
+/// The MSRs worker-1's KVM takes, for a machine named so: all those the
+/// moving machine's state carries, or all but one. `None` for every other
+/// machine, whose MSRs worker-1 does not compare.
+pub(super) fn msrs_for(machine: &str) -> Option<Vec<u32>> {
+    if machine.contains("msrs-lacking") {
+        Some(vec![0x10, 0x174])
+    } else if machine.contains("msrs-all") {
+        Some(vec![0x10, 0x174, 0x1db, 0x1dc])
+    } else {
+        None
+    }
+}
+
+/// The MSRs the moving machine's state carries where it runs.
+const CARRIED: [u32; 3] = [0x10, 0x1db, 0x1dc];
+
 fn built(shown: &str) -> vmm::AsBuilt {
     vmm::AsBuilt {
         memory: 64 * MIB,
@@ -155,6 +171,72 @@ async fn a_worker_whose_processors_show_as_much_or_more_takes_the_machine() {
             "{name}: the machine moves, held still at the end"
         );
     }
+}
+
+/// A worker whose KVM does not take an MSR the machine's state carries
+/// refuses the machine at once, naming each it lacks: the move ends before the
+/// machine is held still, where its restore there would have failed after.
+#[tokio::test]
+async fn a_worker_whose_kvm_lacks_an_msr_the_machine_carries_refuses_it_before_it_is_held_still() {
+    let Handed {
+        expected,
+        stayed,
+        pauses,
+        state,
+        ..
+    } = hand_over_ending(
+        "msrs-lacking",
+        Some(vmm::AsBuilt {
+            msrs: CARRIED.to_vec(),
+            ..built("")
+        }),
+        "worker-0",
+    )
+    .await;
+    assert!(
+        expected.is_empty(),
+        "worker-1 keeps nothing for the machine: {expected:?}"
+    );
+    assert_eq!(pauses, 0, "the machine is never held still");
+    let [why] = stayed.as_slice() else {
+        panic!("the move ends once, and says why: {stayed:?}");
+    };
+    for named in [
+        "worker-1 can never run the machine",
+        "MSR",
+        "0x1db",
+        "0x1dc",
+    ] {
+        assert!(why.contains(named), "it names {named}: {why}");
+    }
+    assert!(
+        !why.contains("0x10,") && !why.ends_with("0x10"),
+        "what worker-1 takes is not named: {why}"
+    );
+    let machine = &state.machines[&MachineId::from("msrs-lacking")];
+    assert_eq!(machine.on, Some("worker-0".into()));
+}
+
+/// A worker whose KVM takes every MSR the machine's state carries takes it.
+#[tokio::test]
+async fn a_worker_whose_kvm_takes_every_msr_the_machine_carries_takes_it() {
+    let Handed { expected, .. } = hand_over_named(
+        "msrs-all",
+        Some(vmm::AsBuilt {
+            msrs: CARRIED.to_vec(),
+            ..built("")
+        }),
+    )
+    .await;
+    assert_eq!(expected.len(), 1, "worker-1 expects it: {expected:?}");
+}
+
+/// A vmm of a build before says nothing of the MSRs: nothing is compared, and
+/// the restore decides, as before.
+#[tokio::test]
+async fn a_machine_whose_vmm_does_not_say_its_msrs_moves_as_before() {
+    let Handed { expected, .. } = hand_over_named("msrs-lacking-unsaid", Some(built(""))).await;
+    assert_eq!(expected.len(), 1, "worker-1 expects it: {expected:?}");
 }
 
 /// A worker of a build before says nothing of what the machine is shown:

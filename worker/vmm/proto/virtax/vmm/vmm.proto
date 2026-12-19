@@ -87,6 +87,11 @@ message AsBuilt {
   // 0x80" joined by ", ". Empty from a vmm that does not say: then it is not
   // compared before the restore.
   string shown = 9;
+  // The MSRs the machine's state carries when it is saved where it runs: a
+  // worker whose KVM does not take each of them cannot restore it. Empty from
+  // a vmm that does not say, and on arm64: then they are not compared before
+  // the restore.
+  repeated uint32 msrs = 10;
 }
 
 message BlockQueues {
