@@ -381,7 +381,8 @@ pub async fn run(
             .unwrap_or("no package: this installer refuses its workers")
     );
 
-    let (changes_a_running_cluster, hosts, ours) = preflight(&spec, &manifest, &state).await?;
+    let (changes_a_running_cluster, hosts, ours) =
+        preflight(&spec, &manifest, &state, base_url).await?;
     if let Some(one) = crate::one_host::look(&spec, &hosts).await? {
         crate::one_host::place(&mut spec, one)?;
         spec.validate()?;
@@ -538,23 +539,64 @@ pub(crate) fn unknown_to(strict: &Strict, version: &str) -> String {
     )
 }
 
-/// The node's check that the release it runs, if it can tell, is `version`
-/// itself, while the cluster file sets a key a node of an older release
-/// refuses.
-pub(crate) fn strict_check(strict: &Strict, role: &str, version: &str) -> String {
-    let refusal = shell_quote(&format!(
-        "and {sets}, which a node of an older release refuses: it reads its configuration \
-         strictly and does not start with a key it does not know. Install release {version} on \
-         every node without {key} first, then set {key}",
-        sets = strict.sets,
-        key = strict.key,
-    ));
-    format!(
-        r#"installed=$(head -n 1 /var/lib/virtax/installed-server-version-{role} 2>/dev/null || true)
-case "$installed" in ''|none|{wanted}) ;; *) echo "this node runs release $installed, "{refusal} >&2; exit 1 ;; esac
-"#,
-        wanted = shell_quote(version),
-    )
+/// The manifests of the releases some node runs other than the one installed, as each was read: what each says it
+/// knows (`knows`), or why it could not be read.
+pub(crate) type Known = BTreeMap<String, std::result::Result<ReleaseManifest, String>>;
+
+/// A node the preflight looked at: its name, how it is reached, and the release its install recorded, if any.
+pub(crate) type Running = (String, String, Option<String>);
+
+/// The refusal of each node that runs a release other than `version` whose own manifest does not list a strict key
+/// the cluster file sets, in the words the preflight has always said it with. A release that lists every key it is
+/// set, a dated build newer than a key's first release among them, is not refused for being older; one whose manifest
+/// could not be read is refused as before.
+pub(crate) fn strict_refusals(
+    strict: &[Strict],
+    running: &[Running],
+    version: &str,
+    known: &Known,
+) -> Vec<String> {
+    let mut refusals = Vec::new();
+    for (name, target, release) in running {
+        let Some(release) = release.as_deref().filter(|release| *release != version) else {
+            continue;
+        };
+        for key in strict {
+            if matches!(known.get(release), Some(Ok(manifest)) if manifest.knows(key.knows)) {
+                continue;
+            }
+            refusals.push(format!(
+                "preflight failed on node '{name}' ({target}): this node runs release {release}, and {sets}, which a \
+                 node of an older release refuses: it reads its configuration strictly and does not start with a key \
+                 it does not know. Install release {version} on every node without {key} first, then set {key}",
+                sets = key.sets,
+                key = key.key,
+            ));
+        }
+    }
+    refusals
+}
+
+/// The manifests of the releases `running` names other than `version`, each read once from `base_url`, as the
+/// installed release's own is read; one that cannot be read is said so, and taken as knowing nothing.
+async fn known_of(base_url: &str, running: &[Running], version: &str) -> Known {
+    let mut known = Known::new();
+    for release in running
+        .iter()
+        .filter_map(|(_, _, release)| release.as_deref())
+    {
+        if release == version || known.contains_key(release) {
+            continue;
+        }
+        let manifest = fetch_manifest(base_url, release)
+            .await
+            .map_err(|error| format!("{error:#}"));
+        if let Err(why) = &manifest {
+            println!("virtax-install: what release {release} knows cannot be read: {why}");
+        }
+        known.insert(release.to_owned(), manifest);
+    }
+    known
 }
 
 /// Looks at every host before any is changed; whether a host already runs
@@ -564,6 +606,7 @@ async fn preflight(
     spec: &ClusterSpec,
     manifest: &ReleaseManifest,
     state: &ClusterState,
+    base_url: &str,
 ) -> Result<(bool, BTreeMap<String, String>, Vec<String>)> {
     println!("virtax-install: running preflight checks over SSH...");
     let mut checks = tokio::task::JoinSet::new();
@@ -575,12 +618,6 @@ async fn preflight(
             failed.push(unknown_to(key, &manifest.version));
         }
     }
-    let strict_checks = |role: &str| {
-        strict
-            .iter()
-            .map(|key| strict_check(key, role, &manifest.version))
-            .collect::<String>()
-    };
     let mut ask = |name: &str| {
         asked
             .remove(name)
@@ -590,9 +627,7 @@ async fn preflight(
     for node in &spec.control {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let check = strict_checks("control")
-            + &glibc_check(manifest.glibc.as_deref())
-            + &packages_check("control");
+        let check = glibc_check(manifest.glibc.as_deref()) + &packages_check("control");
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, None, &check).await?;
@@ -620,9 +655,7 @@ async fn preflight(
                 .with_context(|| format!("worker '{name}' put_away.file must be valid UTF-8"))?;
             check.push_str(&put_away_check(&name, file));
         }
-        let strict = strict_checks("worker")
-            + &glibc_check(manifest.glibc.as_deref())
-            + &packages_check("worker");
+        let strict = glibc_check(manifest.glibc.as_deref()) + &packages_check("worker");
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, Some(&check), &strict).await?;
@@ -634,9 +667,7 @@ async fn preflight(
     for node in &spec.ingress {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let check = strict_checks("ingress")
-            + &glibc_check(manifest.glibc.as_deref())
-            + &packages_check("ingress");
+        let check = glibc_check(manifest.glibc.as_deref()) + &packages_check("ingress");
         let asked = ask(&name)?;
         checks.spawn(async move {
             let host = preflight_host(&name, &target, None, &check).await?;
@@ -648,11 +679,32 @@ async fn preflight(
 
     let mut others = Vec::new();
     let mut running = Vec::new();
+    let mut installed = Vec::new();
+    let targets: BTreeMap<String, String> = spec
+        .control
+        .iter()
+        .map(|node| (node.name.clone(), node.ssh.clone()))
+        .chain(
+            spec.worker
+                .iter()
+                .map(|node| (node.name.clone(), node.ssh.clone())),
+        )
+        .chain(
+            spec.ingress
+                .iter()
+                .map(|node| (node.name.clone(), node.ssh.clone())),
+        )
+        .collect();
     let mut ours = Vec::new();
     let mut hosts = BTreeMap::new();
     while let Some(joined) = checks.join_next().await {
         match joined.context("preflight task panicked")? {
             Ok(((name, said, asked), host)) => {
+                installed.push((
+                    name.clone(),
+                    targets.get(&name).cloned().unwrap_or_default(),
+                    installed_release(&said),
+                ));
                 match judge(&said, &asked.salt, state, asked.authority) {
                     Identity::Other => others.push(name.clone()),
                     Identity::Same => {
@@ -668,6 +720,15 @@ async fn preflight(
     }
     failed.extend(endpoints_by_host(&hosts, &endpoints));
     failed.extend(addresses_by_host(&hosts, &addresses(spec)));
+    if !strict.is_empty() {
+        let known = known_of(base_url, &installed, &manifest.version).await;
+        failed.extend(strict_refusals(
+            &strict,
+            &installed,
+            &manifest.version,
+            &known,
+        ));
+    }
     preflight_refusal(failed)?;
     if !others.is_empty() {
         let leftovers = leftovers_of(spec, &others).await;
@@ -1428,7 +1489,7 @@ async fn preflight_host(
     name: &str,
     target: &str,
     worker_kernel: Option<&str>,
-    strict_checks: &str,
+    checks: &str,
 ) -> Result<String> {
     let mut script = String::from(
         r#"set -eu
@@ -1451,7 +1512,7 @@ arch=$(uname -m)
         script.push_str(WAY_BACK_CHECK);
         script.push_str(kernel_check);
     }
-    script.push_str(strict_checks);
+    script.push_str(checks);
     script.push_str(
         "echo \"host $(cat /etc/machine-id 2>/dev/null) $(cat /proc/sys/kernel/random/boot_id 2>/dev/null)\"\n",
     );
