@@ -341,6 +341,18 @@ fn held_places(agreed: &Agreed, pieces: &[Stretch]) -> Places {
     held
 }
 
+/// A layer the record pins, as this worker names it; none for one named
+/// without a name, which nothing can fetch.
+fn pinned_layer(key: virtax_cluster::state::places::LayerKey) -> Option<AnyLayer> {
+    use virtax_cluster::state::places::LayerKey;
+    match key {
+        LayerKey::Disk(name) => Some(AnyLayer::Disk(name.into())),
+        LayerKey::Memory(name) => Some(AnyLayer::Memory(name.into())),
+        LayerKey::State(point) => Some(AnyLayer::State(point.into())),
+        LayerKey::Unnamed => None,
+    }
+}
+
 /// What a worker tells the control nodes of itself: its usage, its size, how
 /// far its memory may be promised, and its build.
 fn usage_request(
@@ -1976,6 +1988,20 @@ impl Cluster for Real {
             return Err(format!("the cluster has no change for {change:?}"));
         };
         self.report_and_wait(self.said(reported)).await
+    }
+
+    fn pinned_here(&self) -> std::collections::BTreeSet<AnyLayer> {
+        let (_, agreed) = self.cluster.repository().agreed();
+        let Some(member) = agreed
+            .table::<virtax_cluster::state::Members>()
+            .get(&self.node.0)
+        else {
+            return std::collections::BTreeSet::new();
+        };
+        virtax_cluster::apply::pin::pinned_layers(&agreed, member)
+            .into_iter()
+            .filter_map(pinned_layer)
+            .collect()
     }
 
     fn held(&self) -> Option<String> {
@@ -5360,5 +5386,30 @@ mod room_said_tests {
             logged.contains("took_us=3000") && logged.contains("counted=true"),
             "{logged}"
         );
+    }
+}
+
+#[cfg(test)]
+mod pinned_tests {
+    use virtax_cluster::state::places::LayerKey;
+
+    use super::*;
+
+    #[test]
+    fn each_layer_the_record_pins_is_named_as_this_worker_names_it_and_one_without_a_name_is_none()
+    {
+        assert_eq!(
+            pinned_layer(LayerKey::Disk("image".into())),
+            Some(AnyLayer::Disk("image".into()))
+        );
+        assert_eq!(
+            pinned_layer(LayerKey::Memory("mch_a.1".into())),
+            Some(AnyLayer::Memory("mch_a.1".into()))
+        );
+        assert_eq!(
+            pinned_layer(LayerKey::State("p".into())),
+            Some(AnyLayer::State("p".into()))
+        );
+        assert_eq!(pinned_layer(LayerKey::Unnamed), None);
     }
 }
