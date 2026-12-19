@@ -155,6 +155,10 @@ pub struct Engine {
     /// The worker's room as last answered: free, kept, the band then, and
     /// when.
     last_room: Mutex<Option<(u64, u64, u64, Instant)>>,
+    /// What the last look at the worker's room gave a live layer that does
+    /// not write: whether the pool is short, and how many segments with no
+    /// place it may begin. None while the worker does not say its room.
+    last_look: Mutex<Option<(bool, u64)>>,
     /// The places granted to a held live layer that hold no header of it, by
     /// volume: given back once it is resumed, as the worker it came from may
     /// still write them until then.
@@ -244,6 +248,7 @@ impl Engine {
             doors: Mutex::new(HashMap::new()),
             pushing: Mutex::new(Vec::new()),
             last_room: Mutex::new(None),
+            last_look: Mutex::new(None),
             held_strays: Mutex::default(),
             forgetting: RwLock::new(()),
             forgot: std::sync::atomic::AtomicU64::new(0),
@@ -316,6 +321,9 @@ impl Engine {
             return;
         }
         let Some((free, kept)) = self.shared.cluster.room() else {
+            if let Ok(mut look) = self.last_look.lock() {
+                *look = None;
+            }
             for layer in &layers {
                 layer
                     .pool_short
@@ -377,6 +385,9 @@ impl Engine {
         // that a write after a quiet while does not wait for a look.
         let room = free.saturating_sub(kept + band);
         let idle_share = u64::from(room > writing + idle);
+        if let Ok(mut look) = self.last_look.lock() {
+            *look = Some((short, idle_share));
+        }
         // With any room above the band each writer may begin at least one:
         // what that takes past the room is at most a segment a writer, which
         // the band keeps for each. With none, the pool is short, and a
@@ -866,6 +877,38 @@ impl Engine {
         self.shared.may_drop();
     }
 
+    /// A live layer opened between two looks at the worker's room starts
+    /// from what the last look gave one that does not write, rather than
+    /// with no bound until the next look. Looks held for a test leave it as
+    /// one whose look is late.
+    fn seed_from_the_last_look(&self, layer: &Arc<Layer>) {
+        if layer.phase() != Phase::Live
+            || self
+                .shared
+                .looks_held
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let Some((short, share)) = self.last_look.lock().ok().and_then(|look| *look) else {
+            return;
+        };
+        layer
+            .may_begin
+            .store(share, std::sync::atomic::Ordering::Release);
+        layer
+            .pool_short
+            .store(short, std::sync::atomic::Ordering::Release);
+        if short {
+            layer
+                .short_spells
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        layer.trace(|| {
+            format!("opened between looks: the pool is short: {short}, may begin {share}")
+        });
+    }
+
     fn start_pushing(&self, layer: &Arc<Layer>) {
         layer.owe_what_it_would_give_back();
         let before = self
@@ -878,6 +921,7 @@ impl Engine {
             .filter(|held| held.phase() == Phase::Whole)
             .map(Arc::as_ptr)
             .collect();
+        self.seed_from_the_last_look(layer);
         if let Ok(mut pushing) = self.pushing.lock() {
             pushing.retain(|held| !whole.contains(&Arc::as_ptr(held)));
             pushing.push(Arc::clone(layer));
