@@ -3782,7 +3782,7 @@ fn one_segment_a_place(engine: &Engine, when: &str) {
 
 /// A pool that remembers the segments it was asked to read, in order.
 struct LastRead {
-    pool: Arc<FilePool>,
+    pool: Arc<dyn PoolIo>,
     segment: u64,
     read: Mutex<Vec<u64>>,
 }
@@ -3794,6 +3794,10 @@ impl LastRead {
 }
 
 impl PoolIo for LastRead {
+    fn held_by(&self, holds: virtax_storage::bucket::Holds) {
+        self.pool.held_by(holds);
+    }
+
     fn size(&self) -> u64 {
         self.pool.size()
     }
@@ -3831,6 +3835,30 @@ impl PoolIo for LastRead {
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
         self.pool.write_then(at, data, done);
     }
+
+    fn writes_in_flight(&self) -> u64 {
+        self.pool.writes_in_flight()
+    }
+
+    fn reads_given_back_empty(&self) -> bool {
+        self.pool.reads_given_back_empty()
+    }
+
+    fn fresh(&self, at: u64, len: u64) {
+        self.pool.fresh(at, len);
+    }
+
+    fn give_back(
+        &self,
+        at: u64,
+        len: u64,
+    ) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
+        self.pool.give_back(at, len)
+    }
+
+    fn forget(&self, at: u64, len: u64) {
+        self.pool.forget(at, len);
+    }
 }
 
 /// A segment the writer gives back after its follower's last look, the one
@@ -3852,7 +3880,7 @@ fn a_segment_given_back_after_the_followers_last_look_is_never_given_back_again_
     let source = place.worker("worker-0");
     let disk = source.warm(&volume).expect("warm");
     let read = Arc::new(LastRead {
-        pool: Arc::clone(&place.pool),
+        pool: place.base(),
         segment: place.segment,
         read: Mutex::new(Vec::new()),
     });
