@@ -5409,15 +5409,27 @@ fn what_becomes_droppable_is_let_go_of_without_waiting_out_the_back_off() {
     let watched = Watched::new(&engine, 0);
     let before = until_kept(&engine, Duration::from_secs(6), |kept| kept.turns >= 3);
     let backing_off = std::time::Instant::now();
-    scribble(&mut model, &disk, 71, 200);
+    // Whole-disk writes, few and large: the log fills whole segments soon,
+    // whatever else the host runs, so the push ends well inside the keeper's
+    // back-off. What is timed is from there: the push's end, when the copy
+    // becomes droppable, to its being let go.
+    for round in 0..2u64 {
+        model.write(&disk, 0, &pattern(71 + round, (8 * MIB) as usize));
+    }
     settle(&engine);
+    let droppable = std::time::Instant::now();
+    assert!(
+        backing_off.elapsed() < Duration::from_secs(3),
+        "the writes and their push took {:?} of a back-off of 4 s: too slow to tell",
+        backing_off.elapsed()
+    );
     until_kept(&engine, Duration::from_secs(10), |kept| {
         kept.freed > before.freed
     });
     assert!(
-        backing_off.elapsed() < Duration::from_secs(3),
-        "what was pushed was let go of {:?} into a back-off of 4 s",
-        backing_off.elapsed()
+        droppable.elapsed() < Duration::from_secs(1),
+        "what was pushed was let go of {:?} after its push, into a back-off of 4 s",
+        droppable.elapsed()
     );
     drop(watched);
     model.check(&disk);
