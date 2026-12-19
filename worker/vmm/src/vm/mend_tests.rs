@@ -142,14 +142,11 @@ struct Rig {
     changes: Changes,
 }
 
-#[cfg(target_arch = "x86_64")]
 fn rig() -> Rig {
-    let kvm = Kvm::new().expect("KVM");
-    let vm = kvm.create_vm().expect("a VM");
-    vm.create_irq_chip().expect("an interrupt chip");
+    let vm = crate::vm::arch::machine_for_tests();
     let maker = Maker {
         joins: Arc::default(),
-        routes: Arc::new(Routes::new(Arc::new(vm)).expect("routes")),
+        routes: Arc::new(Routes::new(Arc::new(vm), Default::default()).expect("routes")),
         windows: Arc::new(Windows(Vec::new())),
         guest: vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)])
             .expect("memory"),
@@ -219,7 +216,6 @@ fn broken(rig: &Rig) -> std::sync::mpsc::Receiver<()> {
 }
 
 #[test]
-#[cfg(target_arch = "x86_64")]
 #[ignore = "needs /dev/kvm"]
 fn a_running_device_whose_backend_is_away_past_its_patience_is_joined_again_off_the_lock() {
     let rig = rig();
@@ -260,7 +256,6 @@ fn a_running_device_whose_backend_is_away_past_its_patience_is_joined_again_off_
 
 /// The block is unplugged while its backend is away: the mend ends.
 #[test]
-#[cfg(target_arch = "x86_64")]
 #[ignore = "needs /dev/kvm"]
 fn the_mend_of_a_device_taken_out_of_the_machine_while_its_backend_is_away_ends() {
     let rig = rig();
@@ -277,7 +272,6 @@ fn the_mend_of_a_device_taken_out_of_the_machine_while_its_backend_is_away_ends(
 /// nothing joins the backend again, however long the hold, until the resume,
 /// which joins it.
 #[test]
-#[cfg(target_arch = "x86_64")]
 #[ignore = "needs /dev/kvm"]
 fn a_device_whose_link_breaks_while_its_machine_is_held_is_joined_only_at_its_resume() {
     let rig = rig();
@@ -327,7 +321,6 @@ fn held_while_a_join_hangs(rig: &Rig) -> (Duration, std::sync::mpsc::Receiver<()
 /// join opened, back once the machine is held, is let go and never started;
 /// the resume joins the device.
 #[test]
-#[cfg(target_arch = "x86_64")]
 #[ignore = "needs /dev/kvm"]
 fn a_hold_never_waits_on_a_join_in_flight_and_what_it_opens_late_is_let_go() {
     let rig = rig();
@@ -366,7 +359,6 @@ fn a_hold_never_waits_on_a_join_in_flight_and_what_it_opens_late_is_let_go() {
 /// lost and left it, so the join is kept and the device goes on, never left
 /// lost with no mend.
 #[test]
-#[cfg(target_arch = "x86_64")]
 #[ignore = "needs /dev/kvm"]
 fn a_join_out_across_a_hold_and_its_resume_joins_the_device() {
     let rig = rig();
@@ -400,7 +392,6 @@ fn a_join_out_across_a_hold_and_its_resume_joins_the_device() {
 /// before the mend marks the device lost: the mend finds the gate open again
 /// and joins the device itself.
 #[test]
-#[cfg(target_arch = "x86_64")]
 #[ignore = "needs /dev/kvm"]
 fn a_join_let_go_as_held_is_tried_again_when_the_resume_came_first() {
     let rig = rig();
@@ -430,7 +421,6 @@ fn a_join_let_go_as_held_is_tried_again_when_the_resume_came_first() {
 /// meanwhile still returns at once, since the start is not done under the
 /// gate.
 #[test]
-#[cfg(target_arch = "x86_64")]
 #[ignore = "needs /dev/kvm"]
 fn a_hold_never_waits_on_the_start_of_a_device_on_its_new_link() {
     let rig = rig();

@@ -145,6 +145,14 @@ fn install() {
 pub struct Buses {
     pub ports: Bus,
     pub memory: Bus,
+    pub psci: super::arch::Psci,
+}
+
+/// Interrupts processor thread `thread` out of KVM_RUN.
+pub fn kick_thread(thread: libc::pthread_t) {
+    // SAFETY: the caller names a processor's thread, which lives as long as
+    // the machine's processors; the signal's handler is installed.
+    unsafe { libc::pthread_kill(thread, kick_signal()) };
 }
 
 pub struct Processor {
@@ -173,6 +181,7 @@ impl Processors {
         endings: UnboundedSender<Ending>,
     ) -> std::io::Result<Self> {
         install();
+        buses.psci.seed(&vcpus);
         let vcpus: Vec<Vcpu> = vcpus
             .into_iter()
             .map(|vcpu| Arc::new(Mutex::new(vcpu)))
@@ -308,11 +317,18 @@ fn settle(vcpu: &mut VcpuFd) {
 
 fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSender<Ending>) {
     RUN.with(|run| run.set(lock(&cell).get_kvm_run()));
+    // SAFETY: pthread_self has no preconditions.
+    buses.psci.here(id, unsafe { libc::pthread_self() });
     let ending = loop {
         match gate.wanted_by(id) {
             Wanted::Run => {}
             Wanted::Pause => {
-                settle(&mut lock(&cell));
+                let mut vcpu = lock(&cell);
+                // A start the machine was answered SUCCESS for is applied
+                // before the pause, so that a state taken now has it.
+                buses.psci.before_run(id, &vcpu);
+                settle(&mut vcpu);
+                drop(vcpu);
                 match gate.park(id) {
                     Wanted::Stop => break None,
                     _ => continue,
@@ -321,6 +337,7 @@ fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSen
             Wanted::Stop => break None,
         }
         let mut vcpu = lock(&cell);
+        buses.psci.before_run(id, &vcpu);
         match vcpu.run() {
             Ok(VcpuExit::IoIn(port, data)) => buses.ports.read(u64::from(port), data),
             Ok(VcpuExit::IoOut(port, data)) => buses.ports.write(u64::from(port), data),
@@ -339,6 +356,10 @@ fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSen
                 )));
             }
             Ok(VcpuExit::InternalError) => break Some(Ending::Crash("KVM internal error".into())),
+            Ok(VcpuExit::Hypercall(call)) => {
+                let function = call.nr;
+                buses.psci.call(id, &vcpu, function, kick_thread);
+            }
             Ok(other) => tracing::debug!(exit = ?other, "unhandled exit"),
             Err(error) if matches!(error.errno(), libc::EINTR | libc::EAGAIN) => {
                 vcpu.set_kvm_immediate_exit(0);

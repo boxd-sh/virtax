@@ -932,6 +932,13 @@ struct Held {
     lost: Vec<String>,
     /// The devices the vmm says its machine left needing a reset.
     reset: Vec<String>,
+    /// The vmm refuses to plug or unplug while its machine runs, as an arm64
+    /// vmm does (NoPlugThere).
+    refuses_plugs: bool,
+    /// The vmm answers an unplug NotGivenUp and its machine lets the device
+    /// go late, as an arm64 machine whose guest is slow to let go: the device
+    /// is gone, and a later unplug of it finds no such device.
+    lets_go_late: bool,
     /// How the vmm says its machine is built, when it says.
     built: Option<vmm::AsBuilt>,
     /// How many times its machine's state was saved.
@@ -952,6 +959,8 @@ enum Did {
     },
     Plugged(String),
     Unplugged(String),
+    /// The machine let the device go late, its unplug answered NotGivenUp.
+    LetGoLate(String),
     Resized {
         cpus: u32,
         memory: u64,
@@ -959,6 +968,18 @@ enum Did {
 }
 
 type Begun = Arc<Mutex<Vec<init::BeginRequest>>>;
+
+/// What an arm64 vmm answers a plug or an unplug while its machine runs.
+fn no_plug_there() -> Status {
+    virtax_program::failure(
+        tonic::Code::Unavailable,
+        "a device is not plugged into or taken from an arm64 machine while it runs yet",
+        "virtax.machine.NoPlugThere",
+        &machine::NoPlugThere {
+            architecture: machine::Architecture::Arm64.into(),
+        },
+    )
+}
 
 #[derive(Clone, Default)]
 struct FakeVmm(
@@ -1200,7 +1221,7 @@ impl Vmm for FakeVmm {
             return Err(Status::unavailable("this vmm holds no taps"));
         }
         self.0.lock().unwrap().held_taps = taps;
-        Ok(Response::new(vmm::Spare {}))
+        Ok(Response::new(vmm::Spare::default()))
     }
 
     async fn holding(
@@ -1236,7 +1257,7 @@ impl Vmm for FakeVmm {
         }
         let holding = match self.busy() {
             Ok(busy) => vmm::holding_answer::Holding::Busy(Box::new(busy.into_inner())),
-            Err(_) => vmm::holding_answer::Holding::Spare(vmm::Spare {}),
+            Err(_) => vmm::holding_answer::Holding::Spare(vmm::Spare::default()),
         };
         Ok(Response::new(vmm::HoldingAnswer {
             holding: Some(holding),
@@ -1584,12 +1605,16 @@ impl Vmm for FakeVmm {
     ) -> Result<Response<vmm::Busy>, Status> {
         {
             let mut held = self.0.lock().unwrap();
+            let refuses = held.refuses_plugs;
             let (machine, phase) = held
                 .holding
                 .as_mut()
                 .ok_or_else(|| Status::failed_precondition("this vmm has no machine"))?;
             if *phase != i32::from(machine::Phase::Running) {
                 return Err(Status::failed_precondition("the machine does not run"));
+            }
+            if refuses {
+                return Err(no_plug_there());
             }
             let name = match request.into_inner().plug {
                 Some(vmm::plug_request::Plug::Block(vmm::PlugBlock {
@@ -1646,6 +1671,8 @@ impl Vmm for FakeVmm {
     ) -> Result<Response<vmm::Busy>, Status> {
         {
             let mut held = self.0.lock().unwrap();
+            let refuses = held.refuses_plugs;
+            let lets_go_late = held.lets_go_late;
             let (machine, phase) = held
                 .holding
                 .as_mut()
@@ -1653,7 +1680,39 @@ impl Vmm for FakeVmm {
             if *phase != i32::from(machine::Phase::Running) {
                 return Err(Status::failed_precondition("the machine does not run"));
             }
-            let name = match request.into_inner().unplug {
+            if refuses {
+                return Err(no_plug_there());
+            }
+            let asked = request.into_inner().unplug;
+            if lets_go_late {
+                let named = match &asked {
+                    Some(
+                        vmm::unplug_request::Unplug::Block(name)
+                        | vmm::unplug_request::Unplug::Net(name),
+                    ) => name.clone(),
+                    None => return Err(Status::invalid_argument("nothing to unplug")),
+                };
+                let had = machine.blocks.iter().any(|block| block.name == named)
+                    || machine.nets.iter().any(|net| net.name == named);
+                if !had {
+                    return Err(virtax_program::failure(
+                        tonic::Code::NotFound,
+                        "the machine has no block or net of this name",
+                        "virtax.machine.NoSuchDevice",
+                        &machine::NoSuchDevice { name: named },
+                    ));
+                }
+                machine.blocks.retain(|block| block.name != named);
+                machine.nets.retain(|net| net.name != named);
+                held.did.push(Did::LetGoLate(named.clone()));
+                return Err(virtax_program::failure(
+                    tonic::Code::Unavailable,
+                    "the machine did not give the device up in time: it keeps it, and it may be asked again",
+                    "virtax.vmm.NotGivenUp",
+                    &vmm::NotGivenUp { name: named },
+                ));
+            }
+            let name = match asked {
                 Some(vmm::unplug_request::Unplug::Block(name)) => {
                     machine.blocks.retain(|block| block.name != name);
                     name
@@ -2841,6 +2900,7 @@ async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_mac
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -3021,6 +3081,7 @@ async fn a_restarted_worker_finds_its_machines_and_spare_vmms_again() {
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -3318,6 +3379,7 @@ fn alpine() -> Image {
         image: "alpine".into(),
         size: 0,
         credentials: None,
+        architecture: None,
     }
 }
 
@@ -3608,6 +3670,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -3672,6 +3735,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
             state.machines.insert(
                 "n".into(),
                 Machine {
+                    interrupt_controller: crate::state::InterruptController::GicV3,
                     most: None,
                     shape: Shape {
                         nets: eth0("10.64.0.4"),
@@ -3832,6 +3896,7 @@ async fn an_oci_machine_is_running_only_once_its_init_has_answered_begin() {
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -3915,6 +3980,7 @@ fn a_warm_volume_no_machine_here_uses_is_idle() {
 fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
     let mut state = State::new(64 * MIB, Vec::new());
     let machine = |on: Option<&str>, wanted: Phase| Machine {
+        interrupt_controller: crate::state::InterruptController::GicV3,
         most: None,
         shape: Shape {
             cpus: 1,
@@ -4161,6 +4227,7 @@ async fn a_machine_moving_away_is_held_put_in_the_pool_handed_over_and_let_go_on
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -4317,6 +4384,7 @@ async fn an_oci_machine_is_shut_down_through_init_before_its_vmm_is_stopped() {
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -4473,6 +4541,7 @@ async fn an_efi_machine_stopped_gently_is_given_the_grace_to_power_itself_off() 
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -4623,6 +4692,7 @@ async fn a_machine_shutting_down_holds_up_no_other_machine() {
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -4710,6 +4780,7 @@ async fn a_machine_shutting_down_holds_up_no_other_machine() {
                 name: "root".into(),
                 volume: "n.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -4787,6 +4858,7 @@ async fn a_later_stop_without_a_grace_ends_a_machine_init_does_not_shut_down_at_
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -4933,6 +5005,7 @@ async fn a_later_stop_with_a_shorter_grace_shortens_the_wait_for_init() {
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -5281,6 +5354,7 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -5510,6 +5584,7 @@ async fn a_paused_machine_moves_and_is_let_go_once_it_is_paused_there() {
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -5675,6 +5750,7 @@ async fn a_machine_wanted_paused_is_started_paused_and_never_runs() {
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -5783,6 +5859,7 @@ async fn a_plain_start_opens_no_held_still_window_and_syncs_nothing_as_one_ends(
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -5915,6 +5992,7 @@ async fn a_machine_that_writes_much_is_moved_in_rounds_until_one_leaves_little()
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -6082,6 +6160,7 @@ async fn a_live_layer_the_state_froze_under_a_running_machine_is_frozen_and_made
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -6261,6 +6340,7 @@ impl Bench {
                     name: "root".into(),
                     volume: volume.as_str().into(),
                 }],
+                begin: None,
             },
         )
         .await;
@@ -7189,6 +7269,7 @@ fn a_move_carries_each_net_with_its_own_scope_and_never_guesses_one() {
         scope,
     };
     let machine = Machine {
+        interrupt_controller: crate::state::InterruptController::GicV3,
         most: None,
         shape: Shape {
             cpus: 1,

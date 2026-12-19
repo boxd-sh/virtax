@@ -1116,3 +1116,111 @@ fn a_write_carried_out_as_its_session_ends_writes_the_machines_bytes() {
         &copied[0][..8]
     );
 }
+
+/// A session of a volume that ends while one of its writes, copied, waits in
+/// the disk: the volume's next session starts its rings only once that write
+/// has reached the disk, so it can never land after the new session's.
+#[test]
+fn a_new_session_starts_only_once_the_writes_of_the_one_before_have_landed() {
+    let landing = Arc::new(super::Landing::default());
+    let block = Arc::new(Gated::default());
+    let first = ring_with(
+        block.clone(),
+        watcher(),
+        c"virtax-landing-first",
+        Arc::new(super::Mapped::of_volume(landing.clone())),
+    );
+    first.change(0, OUT, 8);
+    first.submit(1);
+    while block.started.load(Ordering::SeqCst) < 1 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let Ring {
+        frontend, serving, ..
+    } = first;
+    drop(frontend);
+    let (started, start) = channel();
+    let second = std::thread::spawn({
+        let block = block.clone();
+        move || {
+            let ring = ring_with(
+                block,
+                watcher(),
+                c"virtax-landing-second",
+                Arc::new(super::Mapped::of_volume(landing)),
+            );
+            // A message answered only once the server has handled every one
+            // before it, the ring's start among them.
+            ring.frontend.get_features().unwrap();
+            let _ = started.send(());
+            ring
+        }
+    });
+    assert!(
+        start.recv_timeout(Duration::from_millis(500)).is_err(),
+        "the new session's ring waits for the write of the one before"
+    );
+    block.open();
+    start
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the new session's ring starts once the write has landed");
+    serving.join().unwrap().unwrap();
+    let second = second.join().unwrap();
+    drop(second.frontend);
+    second.serving.join().unwrap().unwrap();
+}
+
+/// A new session of a volume waiting for a write of the one before that
+/// never reaches the disk ends when the session is ended: its serve returns,
+/// its rings never started, while the write is still held.
+#[test]
+fn a_session_waiting_for_the_writes_before_it_ends_when_it_is_ended() {
+    let landing = Arc::new(super::Landing::default());
+    let block = Arc::new(Gated::default());
+    let first = ring_with(
+        block.clone(),
+        watcher(),
+        c"virtax-landing-held",
+        Arc::new(super::Mapped::of_volume(landing.clone())),
+    );
+    first.change(0, OUT, 8);
+    first.submit(1);
+    while block.started.load(Ordering::SeqCst) < 1 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let Ring {
+        frontend, serving, ..
+    } = first;
+    drop(frontend);
+    let mapped = Arc::new(super::Mapped::of_volume(landing));
+    let (started, start) = channel();
+    let second = std::thread::spawn({
+        let (block, mapped) = (block.clone(), mapped.clone());
+        move || {
+            let ring = ring_with(block, watcher(), c"virtax-landing-ended", mapped);
+            let _ = ring.frontend.get_features();
+            let _ = started.send(());
+            ring
+        }
+    });
+    assert!(
+        start.recv_timeout(Duration::from_millis(300)).is_err(),
+        "it waits"
+    );
+    mapped.let_go();
+    start
+        .recv_timeout(Duration::from_secs(5))
+        .expect("its end ends the wait");
+    let second = second.join().unwrap();
+    assert_eq!(mapped.rings(), 0, "no ring of it started");
+    drop(second.frontend);
+    // Its serve returns, whatever it says of the session.
+    let _ = second.serving.join().unwrap();
+    assert_eq!(
+        block.started.load(Ordering::SeqCst),
+        1,
+        "the held write is still held"
+    );
+    block.open();
+    serving.join().unwrap().unwrap();
+}

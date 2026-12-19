@@ -10,7 +10,16 @@ host=${HOST:-ctl-0}
 registry=${REGISTRY:-10.20.63.10:5000}
 crane=${CRANE:-/var/tmp/virtax-registry/crane}
 tag=${TAG:-1}
-target=x86_64-unknown-linux-musl
+# The services run on the workers' hosts and in their machines: built for their architecture, ARCH (x86-64 or
+# arm64; x86-64 unless given).
+case "${ARCH:-x86-64}" in
+x86-64) target=x86_64-unknown-linux-musl ;;
+arm64) target=aarch64-unknown-linux-musl ;;
+*)
+    echo "push: ARCH is ${ARCH}; the architectures are x86-64 and arm64" >&2
+    exit 2
+    ;;
+esac
 
 cargo build --release -p virtax-services-try --target "$target"
 

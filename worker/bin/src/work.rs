@@ -18,8 +18,8 @@ use crate::maker::{ClusterHooks, Maker, Readability};
 use crate::memory::{Memory, Outcome, Received};
 use crate::names::*;
 use crate::state::{
-    Before, Boot, Change, Disk, Image, Kept, Machine, Phase, Point, Region, Saved, Source, State,
-    Step, Taken,
+    Before, Boot, Change, Disk, Image, InterruptController, Kept, Machine, Phase, Point, Region,
+    Saved, Source, State, Step, Taken,
 };
 use crate::vmm::{Orders, Processes};
 use crate::waiting;
@@ -5715,6 +5715,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     .collect(),
             }),
             fittings: Some(vmm::Fittings {
+                interrupt_controller: match wanted.interrupt_controller {
+                    InterruptController::GicV3 => {
+                        virtax_vmm::proto::saved::InterruptController::GicV3
+                    }
+                    InterruptController::GicV2 => {
+                        virtax_vmm::proto::saved::InterruptController::GicV2
+                    }
+                }
+                .into(),
                 boot: Some(fitted_boot(&wanted.boot)),
                 taps: wanted
                     .shape
@@ -7553,7 +7562,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             missing,
             Arc::clone(&running.given),
         );
-        let telling = crate::inside::tell(id.0.clone(), running.socket.clone(), told.clone());
+        let telling = crate::inside::tell(
+            id.0.clone(),
+            running.socket.clone(),
+            told.clone(),
+            running.begun.load(Ordering::Acquire),
+        );
         let (after, mut told_orders, machine) = (
             Arc::clone(&running.after),
             running.orders.clone(),
