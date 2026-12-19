@@ -656,9 +656,12 @@ impl Layer {
     /// Whether room is on its way to a guest's write that waits: the layer
     /// holds segments below what is pushed that its map no longer reaches,
     /// more than repay what it was lent, which a checkpoint and a give-back
-    /// free.
+    /// free; and only while the tail is wholly placed: that checkpoint is
+    /// written once the push reaches the log's end, which a tail with no
+    /// place keeps it from.
     fn room_on_its_way(&self, log: &Log) -> bool {
         self.unreached_below(log.pushed) > self.owed.load(std::sync::atomic::Ordering::Acquire)
+            && self.unplaced_in(log) == 0
     }
 
     /// The bytes the log takes for `writes`: theirs and their batches'.
@@ -1344,6 +1347,11 @@ impl Layer {
     /// hold no place in the pool yet.
     pub(super) fn unplaced_tail(&self) -> u64 {
         let log = self.log();
+        self.unplaced_in(&log)
+    }
+
+    /// As [`Layer::unplaced_tail`], of `log` as it is held.
+    fn unplaced_in(&self, log: &Log) -> u64 {
         // Nothing written past what is pushed: no tail, even in a segment
         // the log has not been given a place for yet.
         if log.phase != Phase::Live || log.released || log.dropped || log.pushed >= log.end {
@@ -1353,7 +1361,6 @@ impl Layer {
         let last = self
             .store
             .ordinal(log.end.saturating_sub(BLOCK_U64 + 1).max(log.pushed));
-        drop(log);
         (first..=last)
             .filter(|ordinal| self.store.place(*ordinal).is_none())
             .count() as u64

@@ -602,6 +602,91 @@ fn a_tail_longer_than_every_return_at_the_reserve_begins_nothing_and_nothing_spi
     );
 }
 
+/// A tail of segments with no place at a pool at its reserve, longer than
+/// the segment below what is pushed the layer's map no longer reaches (its
+/// return, owed nothing), and three segments read lightly below it
+/// (cleaning held until then): the return is not on its way, as the
+/// checkpoint that would give it back waits for the push to reach the log's
+/// end, which the tail keeps it from. The cleaner begins a segment that
+/// takes the light ones, which makes the tail's loan whole, and every write
+/// ends with no room from outside.
+#[test]
+fn a_return_held_behind_a_tail_with_no_place_is_not_room_on_its_way() {
+    let place = short_place(32);
+    let volume = VolumeName::from("v");
+    const SIZE: u64 = 64 * MIB;
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let held = Arc::new(WritesHeld::new(Arc::clone(&place.pool)));
+    held.let_go();
+    let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
+    let disk = source.warm(&volume).expect("warm");
+    source.hold_cleaning(true);
+    let mut model = Model::new(SIZE);
+    // A MiB a write, three to a segment: eight segments, written once.
+    let write = |model: &mut Model, at: u64, seed: u64| {
+        model.write(&disk, at * MIB, &pattern(seed, MIB as usize));
+        disk.flush().expect("a flush");
+    };
+    for at in 0..24u64 {
+        write(&mut model, at, at + 1);
+    }
+    settle(&source);
+    // While what the push writes is held: the first segment written over
+    // whole (a return), two of three of the next three (read lightly), and
+    // these nine writes the tail, three whole segments with no place.
+    held.hold();
+    for at in [0u64, 1, 2, 3, 4, 6, 7, 9, 10] {
+        write(&mut model, at, at + 100);
+    }
+    fill_to(&place, KEPT);
+    held.let_go();
+    let writing = {
+        let disk = Arc::clone(&disk);
+        thread::spawn(move || {
+            for at in 0..3u64 {
+                model.write(&disk, (40 + at) * MIB, &pattern(at + 200, MIB as usize));
+                disk.flush().expect("a flush");
+            }
+            model
+        })
+    };
+    let mut moving = Moving::new();
+    let lacking = loop {
+        let now = stats(&source, "v-0");
+        if now
+            .unlent
+            .is_some_and(|(needed, returns)| returns >= 1 && needed > returns)
+        {
+            break now;
+        }
+        assert!(
+            !writing.is_finished(),
+            "the tail comes to lack more than its return: {now:?}"
+        );
+        moving.goes_on("the tail coming to lack its loan", &now);
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(lacking.owed, 0, "nothing owed: {lacking:?}");
+    source.hold_cleaning(false);
+    let mut moving = Moving::new();
+    while !writing.is_finished() {
+        let now = stats(&source, "v-0");
+        assert!(now.end < 1 << 30, "the log does not grow on end: {now:?}");
+        moving.goes_on("the guest's writes with no room from outside", &now);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let model = writing.join().expect("the writes");
+    settle(&source);
+    model.check(&disk);
+    eprintln!(
+        "virtax-short-held-return: log end {}, lacked {:?}",
+        stats(&source, "v-0").end,
+        lacking.unlent
+    );
+}
+
 /// Many live layers on one worker at the reserve, written on at once with
 /// no room from outside: each pushes all it writes and gives back all it
 /// borrowed by itself; their writes go on, or wait until room comes.
