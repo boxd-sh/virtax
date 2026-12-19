@@ -1,0 +1,77 @@
+#!/bin/bash
+# Tests installer/try/hosts-proof on this computer, against no host: the scripts it sends a host (the take-down, the
+# pool, the looks) are valid shell; the looks run here (they only read) and two looks in a row are judged the same;
+# a refusal is told from an answer and from other words; the polls' count and longest gap; move-judge's counts and
+# held figures read from its lines. Needs a release's directory for the tool to start (its virtax-install and vx).
+#
+#   installer/try/hosts-proof-test RELEASE_DIRECTORY
+# run, judge and failures are the tool's own, read and set across the source below.
+# shellcheck disable=SC2154,SC2034,SC2317
+set -uo pipefail
+[ $# -eq 1 ] || { sed -n '2,/^set /p' "$0" | grep '^#' | sed 's/^# \{0,1\}//' >&2; exit 2; }
+here=$(mktemp -d)
+trap 'rm -rf "$here"' EXIT
+touch "$here/key" "$here/known"
+cat >"$here/proof.env" <<FILE
+PROOF_KEY=$here/key
+PROOF_KNOWN_HOSTS=$here/known
+PROOF_RELEASE=$1
+PROOF_DIR=$here/runs
+PROOF_HOST_SINGLE="198.51.100.10 192.0.2.10 eth0"
+PROOF_HOST_ARM_B="198.51.100.50 192.0.2.50 eth0"
+FILE
+bad=0
+check() { if eval "$2"; then echo "ok: $1"; else echo "FAILED: $1"; bad=$((bad + 1)); fi; }
+
+# shellcheck disable=SC1091 # the tool itself, as a library
+HOSTS_PROOF_LIBRARY=1 . "$(dirname "$0")/hosts-proof" single "$here/proof.env" >/dev/null
+
+down_script 0 192.0.2.41 eth0 >"$here/down.sh"
+check "the take-down is valid shell" "bash -n '$here/down.sh'"
+check "the take-down puts forwarding back when it was off" "grep -q 'forward_before=0' '$here/down.sh'"
+on_script() { cat >"$here/pool.sh"; }
+pool_up ARM_B /dev/nvme9n9 00000000-0000-4000-8000-000000000001
+check "the pool's setup is valid shell" "bash -n '$here/pool.sh'"
+check "the pool is served at the host's private address" "grep -q 'echo 192.0.2.50 > ' '$here/pool.sh'"
+check "the look is valid shell" "look_script | bash -n"
+if sudo -n true 2>/dev/null; then
+    on_script() { bash; }
+    look SINGLE before
+    look SINGLE after
+    check "a look says each of its 15 things" "[ \$(wc -l <'$run/looks/SINGLE.before') = 15 ]"
+    failures=0
+    judge_look SINGLE >/dev/null
+    check "two looks in a row are the same" "[ \$failures = 0 ]"
+    echo "units virtax-left.service" >>"$run/looks/SINGLE.after"
+    judge_look SINGLE >/dev/null
+    check "a unit left behind fails the after-look" "[ \$failures = 1 ]"
+else
+    echo "skipped: the looks need sudo -n here"
+fi
+failures=0
+refused "worker-a is arm64" sh -c 'echo "error: no worker has room"; echo "  why: worker-a is arm64 and the machine is x86-64"; exit 5' >/dev/null
+check "a refusal in the words asked passes" "[ \$failures = 0 ]"
+refused "worker-a is arm64" sh -c 'echo done' >/dev/null
+check "an answer where a refusal is asked fails" "[ \$failures = 1 ]"
+refused "worker-a is arm64" sh -c 'echo "error: no such machine"; exit 3' >/dev/null
+check "a refusal in other words fails" "[ \$failures = 2 ]"
+printf '1000 200\n1100 200\n1200 000\n2300 200\n2400 200\n' >"$here/poll"
+echo $$ >"$here/poll.pid"
+read -r -a p <<<"$(kill() { :; }; poll_end "$here/poll")"
+check "five polls, four answered, the longest gap 1200 ms" "[ '${p[*]}' = '5 4 1200' ]"
+cat >"$here/judge" <<'JUDGE'
+#!/bin/sh
+cat <<LOG
+judge-idle: 20 moves, moved 20
+judge-disk: 20 moves, moved 19, called-off 1
+judge-idle held_us: min 29000 median 33000 max 65000
+PASS
+LOG
+JUDGE
+chmod +x "$here/judge"
+judge=$here/judge failures=0
+judge_moves a b "idle disk" "" "" >/dev/null
+check "move-judge's PASS passes" "[ \$failures = 0 ]"
+check "its counts are figures" "grep -q 'judge_judge-disk 20_moves,_moved_19,_called-off_1' '$run/figures'"
+check "its held times are figures" "grep -q 'judge_judge-idle_held_us min_29000_median_33000_max_65000' '$run/figures'"
+if [ $bad -eq 0 ]; then echo PASS; else echo "FAIL ($bad)"; exit 1; fi
