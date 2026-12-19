@@ -76,3 +76,22 @@ test("a pin a worker has no room for is refused, naming the worker and what it l
     message: "a worker's own disk has no room to keep all of it",
   });
 });
+
+test("a pin to chosen workers says which, and a worker of another architecture is refused", async () => {
+  cluster = await control();
+  client = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
+  const disk = await client.disk.fromImage("docker.io/library/alpine:3", {}, { wait: true });
+  expect((await client.disk.pin(disk, { on: ["worker-2"] })).pinned).toEqual({ on: ["worker-2"], to: ["worker-2"], workers: 1 });
+  expect((await client.disk.pin(disk)).pinned).toEqual({ on: ["worker-1", "worker-2"], workers: 2 });
+  const arm = await client.disk.fromImage("docker.io/library/alpine:3", { architecture: "arm64" }, { wait: true });
+  const refused = await client.disk.pin(arm, { on: ["worker-1"] }).then(
+    () => undefined,
+    (error: unknown) => (error as VirtaxError).failure,
+  );
+  expect(refused).toEqual({ class: "conflict", code: "worker-other-architecture", worker: "worker-1", architecture: "x86-64", pinned: "arm64", message: "the worker is of another architecture than what is pinned" });
+  const missing = await client.disk.pin(disk, { on: ["worker-9"] }).then(
+    () => undefined,
+    (error: unknown) => (error as VirtaxError).failure,
+  );
+  expect(missing).toMatchObject({ class: "missing", code: "no-such-node", node: "worker-9" });
+});

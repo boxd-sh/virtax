@@ -1,4 +1,4 @@
-import type { Cancel, Bytes, Described, DiskId, Matching, Ref, SecretName } from "../common.js";
+import type { Cancel, Bytes, Described, DiskId, Matching, NodeName, Ref, SecretName } from "../common.js";
 import type { Disk, Disks } from "../disk.js";
 import type { Architecture, Waiting } from "../machine.js";
 import type { EfiImage, EfiResume, Images, OciImage, OciResume } from "../image.js";
@@ -170,8 +170,8 @@ export class Disks$ implements Disks {
   update = async (disk: Ref<Disk>, as: Described): Promise<Disk> =>
     diskOut(await this.wire.unary("Disk", "Update", { disk: inward("disk", ref(disk)), ...describing(as) }));
 
-  async pin(disk: Ref<Disk>): Promise<Disk> {
-    return diskOut(await this.wire.unary("Disk", "Pin", { disk: inward("disk", ref(disk)) }));
+  async pin(disk: Ref<Disk>, options: { on?: readonly NodeName[] } = {}): Promise<Disk> {
+    return diskOut(await this.wire.unary("Disk", "Pin", { disk: inward("disk", ref(disk)), on: [...(options.on ?? [])] }));
   }
 
   async unpin(disk: Ref<Disk>): Promise<Disk> {
