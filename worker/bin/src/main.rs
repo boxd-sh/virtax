@@ -17,6 +17,14 @@ mod metered;
 mod names;
 mod net;
 mod peers;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the worker orders pins once the record says what is pinned"
+    )
+)]
+mod pinned;
 mod progress;
 mod reach;
 mod real;
