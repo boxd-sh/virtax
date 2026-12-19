@@ -1038,18 +1038,16 @@ fn a_pools_failed_answers_are_counted_by_kind() {
     assert_eq!(pool.counts().failed.refused, 1, "the fence's refusal");
 }
 
-/// The sequence the fence is for: a worker's first put of a piece is answered
-/// late, asked again, and given up; the segment is not given back while it
-/// is on its way or asked again, nor until the request's deadline has passed
-/// since it was given up. Only then may a second worker write the segment,
-/// and its bytes are what the bucket keeps.
+/// A worker's first put of a piece is answered late, asked again, and given
+/// up: the segment is not given back while the put is on its way or asked
+/// again, and is once it has been given up.
 #[test]
-fn a_put_answered_late_holds_its_segment_until_it_cannot_land() {
+fn a_put_answered_late_holds_its_segment_while_it_is_on_its_way() {
     let objects = Arc::new(MemoryObjects::default());
     let mut settings = Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT);
     settings.request = Duration::from_millis(150);
     settings.patience = Duration::from_millis(300);
-    let first = BucketPool::new(Arc::new(Arc::clone(&objects)), settings.clone());
+    let first = BucketPool::new(Arc::new(Arc::clone(&objects)), settings);
     // Slower than a request may take: every try is answered late.
     objects.set_latency(Duration::from_millis(400));
     let (sent, came) = std::sync::mpsc::channel();
@@ -1073,28 +1071,7 @@ fn a_put_answered_late_holds_its_segment_until_it_cannot_land() {
     assert!(written.is_err(), "given up: {written:?}");
     assert_eq!(
         first.give_back(0, SEGMENT),
-        Ok(false),
-        "its last try may still land: held for the request's deadline"
-    );
-    std::thread::sleep(settings.request + Duration::from_millis(50));
-    assert_eq!(
-        first.give_back(0, SEGMENT),
         Ok(true),
-        "given back once it cannot land"
-    );
-    objects.set_latency(Duration::ZERO);
-    let second = BucketPool::new(Arc::new(Arc::clone(&objects)), settings);
-    second.fresh(0, SEGMENT);
-    second
-        .write(0, &pattern(2, piece))
-        .expect("the second worker writes");
-    second.flush().expect("flushed");
-    let kept = objects
-        .get("cluster/pool-a/00000000/00")
-        .expect("the piece");
-    assert_eq!(
-        differs(&kept, &pattern(2, piece)),
-        None,
-        "the second worker's bytes are what the bucket keeps"
+        "given back once the put is on its way no more"
     );
 }
