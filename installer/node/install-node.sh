@@ -778,15 +778,18 @@ install_server_bundle() {
     mkdir -p "$unpack"
     fetch_verified "virtax-server-linux-$arch.tar.gz" "$scratch/server.tar.gz"
     tar -xzf "$scratch/server.tar.gz" -C "$unpack"
-    # The worker's unit names the guest's kernel and firmware as x86_64 has them; on aarch64 the kernel is an Image,
-    # and a machine boots it with no firmware.
+    # aarch64's bundle carries the worker's unit of its own, which boots the guest's Image with no firmware. A bundle
+    # built before it carried x86_64's unit, which is made aarch64's here; any other is refused.
     if [ "$arch" = aarch64 ]; then
         local x86_guest="--kernel /usr/share/virtax/guest/bzImage --firmware /usr/share/virtax/guest/firmware.fd"
-        grep -qF -- "$x86_guest" "$unpack/systemd/virtax-worker.service" || {
-            echo "release $version's worker unit does not name the guest's kernel as this installer knows it, so it cannot be given aarch64's" >&2
+        local aarch64_guest="--kernel /usr/share/virtax/guest/Image "
+        if grep -qF -- "$x86_guest" "$unpack/systemd/virtax-worker.service"; then
+            sed -i "s#$x86_guest#--kernel /usr/share/virtax/guest/Image#" "$unpack/systemd/virtax-worker.service"
+        elif ! grep -qF -- "$aarch64_guest" "$unpack/systemd/virtax-worker.service" ||
+            grep -qF -- "--firmware" "$unpack/systemd/virtax-worker.service"; then
+            echo "release $version's worker unit names the guest's kernel neither as aarch64's bundle has it nor as x86_64's, so this installer cannot give it to an aarch64 worker" >&2
             exit 1
-        }
-        sed -i "s#$x86_guest#--kernel /usr/share/virtax/guest/Image#" "$unpack/systemd/virtax-worker.service"
+        fi
     fi
 
     local lines=$scratch/installed-server
@@ -1074,7 +1077,7 @@ module_buildable() {
             return 1
         fi
     fi
-    missing=""
+    local lacking=""
     # The module write-protects a mapping and records its dirty pages with the kernel's helpers for dirty shared
     # mappings, which a kernel has only when something it carries selects them (vmwgfx does): a distribution's generic
     # kernel has them, a cloud or minimal flavour may not.
@@ -1083,34 +1086,34 @@ module_buildable() {
         # host has changed. A Raspberry Pi 5 boots a kernel of 16 KiB pages under Raspberry Pi OS, whose kernels have
         # neither those pages by default nor the helpers below; Ubuntu's linux-raspi kernel has both.
         if [ "$(sed -n 's/^CONFIG_ARM64_4K_PAGES=//p' "$config")" != y ]; then
-            missing="$missing; a kernel of 4 KiB pages, which the module works in (this one's pages are larger, as Raspberry Pi OS's kernel for a Raspberry Pi 5 is: Ubuntu's linux-raspi kernel has pages of 4 KiB)"
+            lacking="$lacking; a kernel of 4 KiB pages, which the module works in (this one's pages are larger, as Raspberry Pi OS's kernel for a Raspberry Pi 5 is: Ubuntu's linux-raspi kernel has pages of 4 KiB)"
         fi
         if [ "$(sed -n 's/^CONFIG_MAPPING_DIRTY_HELPERS=//p' "$config")" != y ]; then
-            missing="$missing; a kernel built with CONFIG_MAPPING_DIRTY_HELPERS, which the module calls into (this one is built without, as Raspberry Pi OS's kernels are: on a Raspberry Pi, Ubuntu's linux-raspi kernel has it, and elsewhere the distribution's generic kernel)"
+            lacking="$lacking; a kernel built with CONFIG_MAPPING_DIRTY_HELPERS, which the module calls into (this one is built without, as Raspberry Pi OS's kernels are: on a Raspberry Pi, Ubuntu's linux-raspi kernel has it, and elsewhere the distribution's generic kernel)"
         fi
     elif [ "$(sed -n 's/^CONFIG_MAPPING_DIRTY_HELPERS=//p' "$config")" != y ]; then
-        missing="$missing; a kernel built with CONFIG_MAPPING_DIRTY_HELPERS, which the module calls into (this one is built without, as a cloud or minimal flavour may be, such as Debian's linux-image-cloud-amd64: the distribution's generic kernel has it)"
+        lacking="$lacking; a kernel built with CONFIG_MAPPING_DIRTY_HELPERS, which the module calls into (this one is built without, as a cloud or minimal flavour may be, such as Debian's linux-image-cloud-amd64: the distribution's generic kernel has it)"
     fi
     if [ ! -f "$headers" ] && ! apt_has "linux-headers-$running"; then
-        missing="$missing; the kernel's headers (linux-headers-$running, which apt does not have: the build needs the kernel's build directory at /lib/modules/$running/build, as the kernel's own build made it, with the compiler that built the kernel; a distribution whose archive keeps only its newest kernel's headers, as a rolling one does, wants the host started on that kernel first)"
+        lacking="$lacking; the kernel's headers (linux-headers-$running, which apt does not have: the build needs the kernel's build directory at /lib/modules/$running/build, as the kernel's own build made it, with the compiler that built the kernel; a distribution whose archive keeps only its newest kernel's headers, as a rolling one does, wants the host started on that kernel first)"
     fi
     if [ "$(sed -n 's/^CONFIG_CC_IS_CLANG=//p' "$config")" = y ]; then
         # A clang kernel's build needs lld and llvm's tools of the same version too, and the package has not been
         # tried with one.
-        missing="$missing; a kernel built by gcc (this one was built by clang, which the host module's package is not yet tried with)"
+        lacking="$lacking; a kernel built by gcc (this one was built by clang, which the host module's package is not yet tried with)"
     elif [ "$compiler_here" -eq 0 ] && ! apt_has "gcc-$major"; then
-        missing="$missing; gcc $major, which built the kernel (gcc-$major, which apt does not have)"
+        lacking="$lacking; gcc $major, which built the kernel (gcc-$major, which apt does not have)"
     fi
     # dkms 3.0.11 or later, installed or to be had from apt (the package asks apt for it).
     candidate=$(apt-cache policy dkms 2>/dev/null | sed -n 's/^ *Candidate: //p' | grep -v '(none)') || candidate=""
     if [ "$dkms_here" -eq 0 ] && ! { [ -n "$candidate" ] && dpkg --compare-versions "$candidate" ge 3.0.11; }; then
-        missing="$missing; dkms 3.0.11 or later (installed: ${installed:-none}; apt has: ${candidate:-none})"
+        lacking="$lacking; dkms 3.0.11 or later (installed: ${installed:-none}; apt has: ${candidate:-none})"
     fi
     # What the run installs from the distribution's archive: the headers and the kernel's compiler when they are not
     # here, and dkms with what it depends on. apt says where it would fetch them from, and each place is asked now,
     # through apt's own downloader (its proxy, credentials and methods), or the run would stop halfway, after the host
     # was changed. apt that cannot say is refused in its own words; apt that has all of it already fetches nothing.
-    if [ -z "$missing" ]; then
+    if [ -z "$lacking" ]; then
         fetched=""
         [ -f "$headers" ] || fetched="$fetched linux-headers-$running"
         [ -z "${major:-}" ] || command -v "gcc-$major" >/dev/null 2>&1 ||
@@ -1119,16 +1122,16 @@ module_buildable() {
         if [ -n "$fetched" ]; then
             # shellcheck disable=SC2086
             if ! uris=$(apt-get -qq --print-uris install $fetched 2>&1); then
-                missing="$missing; an apt that can say where it would get${fetched} (it says: $(printf '%s\n' "$uris" | grep -m 1 '^E:' | sed 's/^E: //'))"
+                lacking="$lacking; an apt that can say where it would get${fetched} (it says: $(printf '%s\n' "$uris" | grep -m 1 '^E:' | sed 's/^E: //'))"
             else
                 unanswered=$(archive_unanswered "$uris")
                 [ -z "$unanswered" ] ||
-                    missing="$missing; its distribution's archive, which does not answer apt (${unanswered}), from which it would get${fetched}"
+                    lacking="$lacking; its distribution's archive, which does not answer apt (${unanswered}), from which it would get${fetched}"
             fi
         fi
     fi
-    if [ -n "$missing" ]; then
-        echo "this host runs kernel $running, and the host module cannot be built for it here: it lacks ${missing#; }" >&2
+    if [ -n "$lacking" ]; then
+        echo "this host runs kernel $running, and the host module cannot be built for it here: it lacks ${lacking#; }" >&2
         return 1
     fi
     # shellcheck disable=SC2086

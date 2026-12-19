@@ -20,6 +20,9 @@ with open(manifest_path) as f:
     manifest = json.load(f)
 
 shared = ("commit", "cluster", "applies")
+# The newest C library a release's programs may need: what install-vx.sh promises vx's host, and what a host the
+# installer takes needs at the least (Ubuntu 22.04, Debian 12 and later).
+GLIBC_AT_MOST = (2, 34)
 said_alike = ("guest_library", "guest_source", "guest_files", "guest_change", "glibc")
 architectures = {}
 for path in paths:
@@ -36,6 +39,10 @@ for path in paths:
                      "every architecture is built from one commit")
     if not re.fullmatch(r"[0-9]+\.[0-9]+", part.get("glibc", "")):
         sys.exit(f"release/assemble: {name}'s glibc {part.get('glibc')!r} is not a version of the C library")
+    if tuple(int(n) for n in part["glibc"].split(".")) > GLIBC_AT_MOST:
+        sys.exit(f"release/assemble: {name}'s programs need glibc {part['glibc']}, newer than "
+                 f"{'.'.join(map(str, GLIBC_AT_MOST))}, which hosts of every release are promised: build them where "
+                 "the C library is no newer")
     if name == "x86-64":
         for key in said_alike:
             if part.get(key) != manifest.get(key):

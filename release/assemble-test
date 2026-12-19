@@ -67,6 +67,14 @@ refused "a part of another commit" "every architecture is built from one commit"
 part aarch64 arm64 c0ffee lib-arm
 refused "two parts of one architecture" "two parts are of x86-64" "$work/parts/x86_64.json" "$work/parts/x86_64.json"
 refused "a release without x86-64" "no part is of x86-64" "$work/parts/aarch64.json"
+python3 - "$work/parts/aarch64.json" <<'PYTHON'
+import json, sys
+part = json.load(open(sys.argv[1]))
+part.update(glibc="2.35")
+json.dump(part, open(sys.argv[1], "w"))
+PYTHON
+refused "a part whose programs need a newer C library" "arm64's programs need glibc 2.35, newer than 2.34" "$work/parts/x86_64.json" "$work/parts/aarch64.json"
+part aarch64 arm64 c0ffee lib-arm
 rm "$release/virtax-guest-aarch64.tar.gz"
 refused "a part naming a file the release lacks" "has no virtax-guest-aarch64.tar.gz" "$work/parts/x86_64.json" "$work/parts/aarch64.json"
 echo "release/assemble: ok"

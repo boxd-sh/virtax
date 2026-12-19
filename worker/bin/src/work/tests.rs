@@ -931,6 +931,9 @@ struct Held {
     lost: Vec<String>,
     /// The devices the vmm says its machine left needing a reset.
     reset: Vec<String>,
+    /// The vmm refuses to plug or unplug while its machine runs, as an arm64
+    /// vmm does (NoPlugThere).
+    refuses_plugs: bool,
     /// How the vmm says its machine is built, when it says.
     built: Option<vmm::AsBuilt>,
     /// How many times its machine's state was saved.
@@ -958,6 +961,18 @@ enum Did {
 }
 
 type Begun = Arc<Mutex<Vec<init::BeginRequest>>>;
+
+/// What an arm64 vmm answers a plug or an unplug while its machine runs.
+fn no_plug_there() -> Status {
+    virtax_program::failure(
+        tonic::Code::Unavailable,
+        "a device is not plugged into or taken from an arm64 machine while it runs yet",
+        "virtax.machine.NoPlugThere",
+        &machine::NoPlugThere {
+            architecture: machine::Architecture::Arm64.into(),
+        },
+    )
+}
 
 #[derive(Clone, Default)]
 struct FakeVmm(
@@ -1583,12 +1598,16 @@ impl Vmm for FakeVmm {
     ) -> Result<Response<vmm::Busy>, Status> {
         {
             let mut held = self.0.lock().unwrap();
+            let refuses = held.refuses_plugs;
             let (machine, phase) = held
                 .holding
                 .as_mut()
                 .ok_or_else(|| Status::failed_precondition("this vmm has no machine"))?;
             if *phase != i32::from(machine::Phase::Running) {
                 return Err(Status::failed_precondition("the machine does not run"));
+            }
+            if refuses {
+                return Err(no_plug_there());
             }
             let name = match request.into_inner().plug {
                 Some(vmm::plug_request::Plug::Block(vmm::PlugBlock {
@@ -1645,12 +1664,16 @@ impl Vmm for FakeVmm {
     ) -> Result<Response<vmm::Busy>, Status> {
         {
             let mut held = self.0.lock().unwrap();
+            let refuses = held.refuses_plugs;
             let (machine, phase) = held
                 .holding
                 .as_mut()
                 .ok_or_else(|| Status::failed_precondition("this vmm has no machine"))?;
             if *phase != i32::from(machine::Phase::Running) {
                 return Err(Status::failed_precondition("the machine does not run"));
+            }
+            if refuses {
+                return Err(no_plug_there());
             }
             let name = match request.into_inner().unplug {
                 Some(vmm::unplug_request::Unplug::Block(name)) => {

@@ -309,6 +309,17 @@ fn on_aarch64_the_worker_boots_the_guest_s_image_with_no_firmware() {
     let aarch64 = unit.replace(x86, "--kernel /usr/share/virtax/guest/Image");
     assert!(aarch64.contains("--kernel /usr/share/virtax/guest/Image "));
     assert!(!aarch64.contains("bzImage") && !aarch64.contains("--firmware"));
+    let build = include_str!("../../release/build");
+    assert!(
+        build.contains(&format!("x86_guest=\"{x86}\""))
+            && build.contains("sed -i \"s#$x86_guest#--kernel /usr/share/virtax/guest/Image#\" \"$worker_unit\""),
+        "release/build makes aarch64's bundle carry the same unit"
+    );
+    assert!(
+        script.contains("local aarch64_guest=\"--kernel /usr/share/virtax/guest/Image \"")
+            && aarch64.contains("--kernel /usr/share/virtax/guest/Image "),
+        "the installer takes the unit aarch64's bundle carries as it is"
+    );
     assert!(
         script.contains("if [ \"$arch\" = x86_64 ]; then\n        ensure_amd_avic\n        ensure_intel_apicv\n    fi"),
         "AVIC and APICv are set up on x86_64 alone"

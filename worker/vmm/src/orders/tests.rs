@@ -699,3 +699,27 @@ fn what_a_machine_is_shown_that_cannot_be_read_is_not_compared() {
         assert!(shows_here(later).is_ok(), "{later}");
     }
 }
+
+/// On arm64 a device is not plugged into or taken from a machine while it
+/// runs: refused in the spec's words, with the machine's architecture.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn a_running_arm64_machine_takes_and_gives_up_no_device() {
+    let refused = plugs_while_running().expect_err("refused on arm64");
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    assert_eq!(
+        refused.message(),
+        "a device is not plugged into or taken from an arm64 machine while it runs yet"
+    );
+    let detail: machine::NoPlugThere =
+        virtax_program::failure_detail(&refused, "virtax.machine.NoPlugThere")
+            .expect("it says the architecture");
+    assert_eq!(detail.architecture(), machine::Architecture::Arm64);
+}
+
+/// On x86-64 a running machine is told of each device: nothing is refused.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_running_x86_64_machine_takes_and_gives_up_devices() {
+    assert!(plugs_while_running().is_ok());
+}
