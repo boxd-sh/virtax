@@ -1,0 +1,25 @@
+#!/bin/busybox sh
+# The emulated host: its KVM gives a vGICv2. Our vmm's gic_v2 test boots a
+# machine with a gic-v2 there, from a vhost-user-blk disk served by
+# qemu-storage-daemon and with a net on a tap, then saves it, carries it on
+# and resizes its processors.
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+echo "bed: up $(cut -d' ' -f1 /proc/uptime) s"
+for module in vhost_iotlb vhost tap vhost_net; do insmod /ko/$module.ko; done
+ip=/usr/bin/ip
+"$ip" link set lo up
+"$ip" tuntap add dev virtax-tap0 mode tap multi_queue vnet_hdr
+"$ip" addr add 192.168.77.1/24 dev virtax-tap0
+"$ip" link set virtax-tap0 up
+start=$(cut -d' ' -f1 /proc/uptime)
+env TMPDIR=/tmp RUST_BACKTRACE=1 VIRTAX_LOG=${VIRTAX_LOG:-info} VIRTAX_TRY_KERNEL=/guest-Image VIRTAX_TRY_ROOT=/root.ext4 \
+    VIRTAX_TRY_TAP=virtax-tap0 VIRTAX_TRY_ADDRESS=192.168.77.2 \
+    /gic_v2 --ignored --nocapture --test-threads 1
+echo "bed: the test ended with $?"
+end=$(cut -d' ' -f1 /proc/uptime)
+echo "bed: the test ran from $start s to $end s of the emulated host's clock"
+poweroff -f

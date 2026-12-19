@@ -9,8 +9,12 @@
 #   bed inner DIR   QEMU under the emulated host's KVM, gic-version=2, an
 #                   inner machine with one virtio-blk-pci disk: its MSI-X
 #                   through QEMU's v2m frame, and how long its boot takes
+#   bed vmm DIR TEST IMAGE
+#                   our vmm under the emulated host's KVM: TEST is the
+#                   aarch64 build of worker/vmm/tests/gic_v2.rs, IMAGE the
+#                   guest kernel (guest/linux/build's arm64 Image)
 set -euo pipefail
-mode=${1:?irq or inner}
+mode=${1:?irq, inner or vmm}
 dir=${2:?the directory the bed is made in}
 here=$(cd "$(dirname "$0")" && pwd)
 ports=http://ports.ubuntu.com/ubuntu-ports
@@ -40,9 +44,9 @@ pack() {
 }
 
 host() {
-    local initramfs=$1 memory=$2 start
+    local initramfs=$1 memory=$2 cpu=${3:-cortex-a72} cpus=${4:-2} start
     start=$(date +%s.%N)
-    qemu-system-aarch64 -machine virt,virtualization=on,gic-version=2 -cpu cortex-a72 -smp 2 -m "$memory" \
+    qemu-system-aarch64 -machine virt,virtualization=on,gic-version=2 -cpu "$cpu" -smp "$cpus" -m "$memory" \
         -nographic -no-reboot -kernel "$dir/Image" -initrd "$initramfs" \
         -append "console=ttyAMA0 rdinit=/init quiet" 2>&1 | tee "$dir/console-$mode.log"
     echo "bed: the emulated host ran $(echo "$(date +%s.%N) - $start" | bc) s from QEMU's start to its end"
@@ -86,8 +90,55 @@ inner)
     pack "$dir/root-inner" "$dir/inner.gz"
     host "$dir/inner.gz" 3072
     ;;
+vmm)
+    test=$(realpath "${3:?the gic_v2 test, built for aarch64}")
+    image=$(realpath "${4:?the guest kernel Image}")
+    mkdir -p "$dir/idx"
+    for list in noble/main noble/universe noble-updates/main noble-updates/universe; do
+        index="$dir/idx/$(echo "$list" | tr / _).gz"
+        [ -f "$index" ] || curl -fsSL --retry 3 -o "$index" "$ports/dists/${list%/*}/${list#*/}/binary-arm64/Packages.gz"
+    done
+    for package in qemu-utils iproute2 libgcc-s1; do
+        python3 -I "$here/resolve.py" "$dir/idx" "$package" debconf dpkg perl-base ucf adduser init-system-helpers
+    done | sort -u >"$dir/vmm.list"
+    fetch 4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de alpine.tar.gz \
+        https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/aarch64/alpine-minirootfs-3.24.4-aarch64.tar.gz
+    # vhost_net and what it needs, which Ubuntu's kernel builds as modules
+    # (zstd-compressed, which busybox's insmod does not read).
+    modules=linux-modules-6.8.0-155-generic_6.8.0-155.155_arm64.deb
+    fetch 55ef059894d12e08c128676ec099011913e1dc15a68cf70e7a06bb0c242e51cd $modules \
+        "https://launchpad.net/ubuntu/+archive/primary/+files/$modules"
+    rm -rf m && mkdir m && dpkg-deb -x $modules m
+    rm -rf "$dir/root-vmm" "$dir/guest-root" && mkdir -p "$dir/root-vmm/usr/lib" "$dir/guest-root" "$dir/root-vmm/ko"
+    for module in drivers/vhost/vhost_iotlb drivers/vhost/vhost drivers/net/tap drivers/vhost/vhost_net; do
+        zstd -qdf m/lib/modules/*/kernel/$module.ko.zst -o "$dir/root-vmm/ko/$(basename $module).ko"
+    done
+    while read -r file sha256; do
+        fetch "$sha256" "$(basename "$file")" "$ports/$file"
+        dpkg-deb -x "$(basename "$file")" "$dir/root-vmm"
+    done <"$dir/vmm.list"
+    # The guest's root: alpine and the init of worker/vmm/try/guest, which
+    # says "virtax-guest: up" and gives a shell on the serial line.
+    tar -xzf alpine.tar.gz -C "$dir/guest-root"
+    install -m 755 "$here/init-guest" "$dir/guest-root/init"
+    cd "$dir/root-vmm"
+    for top in lib sbin bin; do
+        if [ -d $top ] && [ ! -L $top ]; then
+            mkdir -p usr/$top && cp -a $top/. usr/$top/ && rm -rf $top
+        fi
+    done
+    ln -sfn usr/lib lib
+    ln -sfn usr/sbin sbin
+    rm -rf usr/share/doc usr/share/man usr/share/locale
+    /usr/sbin/mkfs.ext4 -q -F -L virtax-root -d "$dir/guest-root" root.ext4 64M
+    cp "$image" guest-Image
+    cp "$test" gic_v2
+    install -m 755 "$here/init-host-vmm" init
+    pack "$dir/root-vmm" "$dir/vmm.gz"
+    host "$dir/vmm.gz" 4096 cortex-a76 4
+    ;;
 *)
-    echo "bed: irq or inner" >&2
+    echo "bed: irq, inner or vmm" >&2
     exit 2
     ;;
 esac

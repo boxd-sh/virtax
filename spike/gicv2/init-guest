@@ -1,0 +1,23 @@
+#!/bin/sh
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+hostname virtax-guest
+ip link set lo up
+if [ -n "${virtax_address:-}" ]; then
+    ip link set eth0 up
+    ip addr add "$virtax_address/24" dev eth0
+fi
+if [ -n "${virtax_gateway:-}" ]; then
+    ip route add default via "$virtax_gateway"
+fi
+if [ -n "${virtax_dns:-}" ]; then
+    for server in $(echo "$virtax_dns" | tr , ' '); do echo "nameserver $server"; done >/etc/resolv.conf
+fi
+if [ -x /usr/sbin/sshd ]; then
+    mkdir -p /dev/pts /run /var/empty
+    mount -t devpts devpts /dev/pts
+    setsid /usr/sbin/sshd -D -e &
+fi
+echo "virtax-guest: up with $(nproc) processors and $(awk '/MemTotal/ {print $2}' /proc/meminfo) kB"
+exec setsid sh -c 'exec sh -i </dev/ttyS0 >/dev/ttyS0 2>&1'
