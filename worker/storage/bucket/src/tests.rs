@@ -926,3 +926,85 @@ fn a_fresh_piece_let_go_before_its_write_is_held_empty_again() {
         "only what was written"
     );
 }
+
+/// A segment given back, its pieces not deleted yet, and granted to a layer
+/// again: the first write of its new life leaves nothing of its life before
+/// readable, as the old header beside the new one would read as two of the
+/// layer's same segment.
+#[test]
+fn a_segment_granted_again_before_its_delete_landed_reads_nothing_of_its_life_before() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    let before = pattern(3, 282_624);
+    pool.write(0, &before).unwrap();
+    pool.flush().unwrap();
+    assert!(pool.give_back(0, SEGMENT).unwrap());
+    assert_eq!(
+        objects
+            .get("cluster/pool-a/00000000/00")
+            .map(|piece| piece.len()),
+        Some(282_624),
+        "the life before is still in the bucket: no delete landed"
+    );
+    pool.fresh(0, SEGMENT);
+    let header = pattern(9, 4096);
+    pool.write(0, &header).unwrap();
+    pool.flush().unwrap();
+    let mut read = vec![1; 282_624];
+    self::pool(&objects).read(0, &mut read).unwrap();
+    assert_eq!(
+        differs(&read[..4096], &header),
+        None,
+        "the new life's header"
+    );
+    assert!(
+        read[4096..].iter().all(|byte| *byte == 0),
+        "nothing of the life before is read past it"
+    );
+}
+
+/// A worker that still holds a copy of a piece of a segment granted to it
+/// again lets the copy go: the new life is written from nothing.
+#[test]
+fn a_copy_held_of_a_segments_life_before_is_let_go_when_it_is_granted_again() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    pool.write(0, &pattern(3, 8192)).unwrap();
+    pool.flush().unwrap();
+    pool.fresh(0, SEGMENT);
+    pool.write(0, &pattern(9, 4096)).unwrap();
+    pool.flush().unwrap();
+    assert_eq!(
+        objects
+            .get("cluster/pool-a/00000000/00")
+            .map(|piece| piece.len()),
+        Some(4096),
+        "only the new life's bytes"
+    );
+}
+
+/// A worker granted a segment that lets its layer go before writing all of
+/// it, while another worker writes the rest, continues what that worker
+/// wrote when the layer comes back: what it let go of is not fresh any more.
+#[test]
+fn a_grant_let_go_of_is_continued_from_what_another_worker_wrote_when_it_comes_back() {
+    let objects = Arc::new(MemoryObjects::default());
+    let first = pool(&objects);
+    first.fresh(0, SEGMENT);
+    first.write(0, &pattern(1, 4096)).unwrap();
+    first.flush().unwrap();
+    first.forget(0, SEGMENT);
+    let other = pool(&objects);
+    let theirs = pattern(2, 8192);
+    other.write(4 * MIB, &theirs).unwrap();
+    other.flush().unwrap();
+    first.write(4 * MIB + 8192, &pattern(3, 4096)).unwrap();
+    first.flush().unwrap();
+    let piece = objects.get("cluster/pool-a/00000000/01").unwrap();
+    assert_eq!(
+        differs(&piece[..8192], &theirs),
+        None,
+        "the other worker's bytes stay"
+    );
+    assert_eq!(differs(&piece[8192..], &pattern(3, 4096)), None);
+}

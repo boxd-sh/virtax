@@ -59,9 +59,12 @@ pub trait PoolIo: Send + Sync {
     /// by another worker from now on. Nothing, for a pool that keeps nothing.
     fn forget(&self, _at: u64, _len: u64) {}
 
-    /// Takes `[at, at + len)`, a segment just granted to this worker, as
-    /// holding nothing anyone reads: a pool that would read a place before
-    /// it writes part of it (a bucket) need not. Nothing for the others.
+    /// Takes `[at, at + len)`, a segment just granted to this worker for a
+    /// layer of any kind, as holding nothing anyone reads: a pool that would
+    /// read a place before it writes part of it (a bucket) need not, and
+    /// lets go of what it still holds of the place's life before. Never for
+    /// a place this worker continues, taken over or opened again. Nothing for
+    /// the others.
     fn fresh(&self, _at: u64, _len: u64) {}
 
     /// Lets go of the segment `[at, at + len)`, given back to the cluster:

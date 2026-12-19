@@ -372,8 +372,9 @@ impl BucketPool {
     }
 
     /// Lets go of what it keeps of `[at, at + len)`: the copies of pieces
-    /// whose writing the bucket has (clean). A piece with writes the bucket
-    /// lacks is kept: let go of, they would be lost.
+    /// whose writing the bucket has (clean), and the fresh mark of pieces not
+    /// written yet, as another worker writes them from now on. A piece with
+    /// writes the bucket lacks is kept: let go of, they would be lost.
     pub fn forget(&self, at: u64, len: u64) {
         let piece = self.inner.settings.piece;
         let ids: Vec<u64> = (at / piece..(at + len).div_ceil(piece)).collect();
@@ -386,21 +387,33 @@ impl BucketPool {
             {
                 state.pieces.remove(id);
             }
+            state.fresh.remove(id);
         }
         state.kept.retain(|kept| !ids.contains(kept));
     }
 
     /// Takes `[at, at + len)`, a segment just granted to this worker, as
-    /// empty: what the bucket still holds of it is no one's, and is written
-    /// over, so its first writes read nothing of it first.
+    /// empty: what the bucket still holds of it, and any copy this worker
+    /// still holds of its life before, is no one's and is written over, so
+    /// its first writes read nothing of it first. A piece with writes the
+    /// bucket lacks is kept (none can be: a segment is given back only once
+    /// its writes have landed).
     pub fn fresh(&self, at: u64, len: u64) {
         let piece = self.inner.settings.piece;
+        let ids: Vec<u64> = (at / piece..(at + len).div_ceil(piece)).collect();
         let mut state = self.inner.lock();
-        for id in at / piece..(at + len).div_ceil(piece) {
-            if !state.pieces.contains_key(&id) {
-                state.fresh.insert(id);
+        for id in &ids {
+            let unsettled = state
+                .pieces
+                .get(id)
+                .is_some_and(|piece| piece.dirty || piece.putting || !piece.waiting.is_empty());
+            if unsettled {
+                continue;
             }
+            state.pieces.remove(id);
+            state.fresh.insert(*id);
         }
+        state.kept.retain(|kept| !ids.contains(kept));
     }
 
     pub fn write(&self, at: u64, data: &[u8]) -> Result<(), BucketError> {
