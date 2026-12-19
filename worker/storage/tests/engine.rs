@@ -6431,3 +6431,68 @@ fn a_live_layer_whose_map_reaches_a_segment_with_no_place_is_refused_at_its_open
         Err(other) => panic!("refused, but not for what it lacks: {other}"),
     }
 }
+
+/// A whole frozen layer whose map reaches a segment of its log that no place
+/// the cluster names for it holds, as a view behind may answer: its open
+/// warns and goes on, and a read of what that segment holds fails. It never
+/// answers zeros for it.
+#[test]
+fn a_frozen_layer_whose_map_reaches_a_segment_with_no_place_fails_a_read_of_it_and_never_answers_zeros()
+ {
+    let place = Place::small();
+    let size = 32 * MIB;
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    let lost = {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&volume).expect("warm");
+        // Distinct MiBs, none written over: every segment stays reached.
+        for at in 0..12u64 {
+            model.write(&disk, at * MIB, &pattern(at + 1, MIB as usize));
+        }
+        disk.flush().expect("a flush");
+        engine
+            .freeze(&volume, LayerName::from("v-1"))
+            .expect("freeze");
+        place
+            .record
+            .put("v", size, &["v-0"], Some("v-1"), Some("worker-0"));
+        settle(&engine);
+        assert!(place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))));
+        let lost = engine
+            .log_places(&LayerName::from("v-0"))
+            .into_iter()
+            .find(|(ordinal, _, _)| *ordinal == 0)
+            .expect("segment 0 of the log has a place");
+        drop(disk);
+        engine.drop_volume(&volume).expect("drop");
+        engine.stop();
+        lost
+    };
+    // Segment 0's place no longer the layer's, as a view behind may say.
+    {
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            if segment.on == lost.1 && segment.at == lost.2 {
+                segment.usage = Use::Free;
+            }
+        }
+    }
+    place
+        .record
+        .put("v", size, &["v-0"], Some("v-2"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other.warm(&volume).expect("the frozen layer opens, warned");
+    let mut read = vec![0; MIB as usize];
+    assert!(
+        disk.read(0, &mut read).is_err(),
+        "a read of what the segment with no place holds fails, and answers no zeros"
+    );
+    let mut further = vec![0; MIB as usize];
+    disk.read(8 * MIB, &mut further)
+        .expect("a read of what other segments hold");
+    assert!(further[..] == model.bytes[(8 * MIB) as usize..(9 * MIB) as usize]);
+}
