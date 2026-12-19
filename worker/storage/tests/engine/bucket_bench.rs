@@ -123,7 +123,8 @@ fn bucket_bench() {
     let after = client.traffic();
     writeln!(
         out,
-        "| a disk's push, 1 MiB writes in order | {} MiB | {:.2} s | {:.0} MiB/s | {:.0} | | | | | |",
+        "| a disk's push, 1 MiB writes in order ({:.0} MiB sent a GiB written) | {} MiB | {:.2} s | {:.0} MiB/s | {:.0} | | | | | |",
+        (after.sent - before.sent) as f64 / MIB as f64 / (disk_size as f64 / GIB as f64),
         disk_size / MIB,
         took.as_secs_f64(),
         (disk_size / MIB) as f64 / took.as_secs_f64(),
@@ -203,11 +204,15 @@ fn bucket_bench() {
     burst.stop();
 
     // A wake: a memory layer saved by one worker, brought whole by another.
-    let wakes: Vec<u64> = std::env::var("VIRTAX_BENCH_WAKES_MIB")
-        .ok()
-        .map_or(vec![512, 4096], |sizes| {
-            sizes.split(',').filter_map(|mib| mib.parse().ok()).collect()
-        });
+    let wakes: Vec<u64> =
+        std::env::var("VIRTAX_BENCH_WAKES_MIB")
+            .ok()
+            .map_or(vec![512, 4096], |sizes| {
+                sizes
+                    .split(',')
+                    .filter_map(|mib| mib.parse().ok())
+                    .collect()
+            });
     for (n, size) in wakes.into_iter().map(|mib| mib * MIB).enumerate() {
         let layer = MemoryLayerName::try_from(format!("wake-{n}").as_str()).expect("a name");
         let memory: Vec<u8> = (0..size).map(|at| (at % 251) as u8).collect();
