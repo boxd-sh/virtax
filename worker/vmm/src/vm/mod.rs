@@ -995,7 +995,7 @@ impl Built {
         let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
         steps.mark("started");
         if how == How::Carried {
-            arch::tell(&vm, &hotplug, &fittings.boot)
+            arch::tell(&vm, &hotplug, &fittings.boot, comeback::known(&guest)?)
                 .context("cannot tell the machine it was carried on")?;
         }
         if how != How::Booted {
