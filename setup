@@ -172,12 +172,19 @@ if [ "$(node --version 2>/dev/null || true)" != "v$node_version" ]; then
     as_root tar -xJf "$scratch/node.tar.xz" -C /usr/local/lib
     as_root ln -sfn "/usr/local/lib/$archive/bin/node" /usr/local/bin/node
 fi
-# npm and npx of the same archive, which release/published-files packs the TypeScript SDK with.
+# npm and npx of the same archive, which release/published-files packs the TypeScript SDK with, where the archive is
+# here (unpacked by this setup, now or before). A node of the same version from elsewhere (nvm's, a distribution's)
+# brings its own npm and npx, which are left as they are; one that brings none is refused.
+node_bin=/usr/local/lib/node-v$node_version-linux-$node_arch/bin
 for program in npm npx; do
-    if [ "$(readlink "/usr/local/bin/$program" 2>/dev/null)" != "/usr/local/lib/node-v$node_version-linux-$node_arch/bin/$program" ]; then
-        as_root ln -sfn "/usr/local/lib/node-v$node_version-linux-$node_arch/bin/$program" "/usr/local/bin/$program"
+    if [ -x "$node_bin/$program" ] && [ "$(readlink "/usr/local/bin/$program" 2>/dev/null)" != "$node_bin/$program" ]; then
+        as_root ln -sfn "$node_bin/$program" "/usr/local/bin/$program"
     fi
 done
+if ! npm --version >/dev/null 2>&1; then
+    echo "setup: node $(node --version 2>/dev/null) is here from elsewhere ($(command -v node)) and brings no npm that answers: install that node's npm, or remove it so that setup unpacks node v$node_version with its own" >&2
+    exit 1
+fi
 
 say "rustup and the Rust toolchains"
 export PATH="$HOME/.cargo/bin:$PATH"

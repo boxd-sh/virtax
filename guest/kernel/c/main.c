@@ -355,6 +355,8 @@ static void follow(struct work_struct *work)
 static void __iomem *slots;
 static atomic_t slots_up = ATOMIC_INIT(0);
 static atomic_t slots_down = ATOMIC_INIT(0);
+/* Bus 0 is to be scanned once whatever the slots say: set as the module loads. */
+static atomic_t slots_scan = ATOMIC_INIT(0);
 
 /*
  * Each slot to go has its device stopped and removed, if it has one, and is
@@ -362,14 +364,31 @@ static atomic_t slots_down = ATOMIC_INIT(0);
  * came. Those going first, so that a slot that went and came back between
  * two runs is found anew.
  */
+/*
+ * Bus 0 scanned again as the kernel scans it at boot: on a host whose
+ * configuration is kept (probe-only, as the vmm's is), each new device's
+ * BARs are claimed where the vmm set them before anything is assigned, so
+ * that only what nobody set is given an address; pci_rescan_bus would
+ * assign them all afresh.
+ */
+static void found(struct pci_bus *bus)
+{
+	pci_scan_child_bus(bus);
+	if (pci_has_flag(PCI_PROBE_ONLY) || pci_find_host_bridge(bus)->preserve_config)
+		pci_bus_claim_resources(bus);
+	pci_assign_unassigned_bus_resources(bus);
+	pci_bus_add_devices(bus);
+}
+
 static void plug(struct work_struct *work)
 {
 	u32 down = atomic_xchg(&slots_down, 0);
 	u32 up = atomic_xchg(&slots_up, 0);
+	bool scan = atomic_xchg(&slots_scan, 0);
 	u32 ejected = 0;
 	unsigned int slot;
 
-	if (!down && !up)
+	if (!down && !up && !scan)
 		return;
 	pci_lock_rescan_remove();
 	for (slot = 0; slot < VIRTAX_SLOTS; slot++) {
@@ -389,12 +408,15 @@ static void plug(struct work_struct *work)
 	}
 	if (ejected)
 		writel(ejected, slots + VIRTAX_SLOTS_EJECTED);
-	if (up) {
+	if (up || scan) {
 		struct pci_bus *bus = pci_find_bus(0, 0);
 
 		if (bus) {
-			pci_rescan_bus(bus);
-			pr_info("slots %#x came: bus 0 is scanned again\n", up);
+			found(bus);
+			if (up)
+				pr_info("slots %#x came: bus 0 is scanned again\n", up);
+			else
+				pr_info("bus 0 is scanned again as the module loads\n");
 		} else {
 			pr_warn("slots %#x came, and the machine has no PCI bus 0 to find them on\n", up);
 		}
@@ -489,8 +511,19 @@ static int virtax_guest_probe(struct platform_device *device)
 		goto unslot;
 	virtax_guest_know_resumes(page);
 	/* Said only once the slots are mapped and the notice taken. */
-	if (slots)
+	/*
+	 * Said, and then what the vmm may have told before the line was taken
+	 * (a device plugged while no module said it takes them, as when one is
+	 * unloaded and loaded again) is read once and bus 0 scanned once, so
+	 * that such a device is found now and not at the next notice.
+	 */
+	if (slots) {
 		virtax_guest_know_slots(page);
+		atomic_or(readl(slots + VIRTAX_SLOTS_UP), &slots_up);
+		atomic_or(readl(slots + VIRTAX_SLOTS_DOWN), &slots_down);
+		atomic_set(&slots_scan, 1);
+		schedule_work(&plugging);
+	}
 	pr_info("ready at sequence %llu%s\n", last_sequence,
 		slots ? ", taking slots' notices" : ", with no slots (devices are plugged only while the machine is stopped)");
 	mod_delayed_work(system_wq, &following, 0);
@@ -516,7 +549,12 @@ static void virtax_guest_remove(struct platform_device *device)
 	if (slots)
 		virtax_guest_forget_slots(page);
 	free_irq(platform_get_irq(device, 0), NULL);
-	cancel_work_sync(&plugging);
+	/*
+	 * Nothing new comes once the line is freed; what came already is done,
+	 * so that each device asked to go is let go and written back, and the
+	 * vmm never waits out its patience for it.
+	 */
+	flush_work(&plugging);
 	if (slots)
 		iounmap(slots);
 	slots = NULL;
