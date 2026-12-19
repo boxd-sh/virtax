@@ -360,12 +360,9 @@ impl Backend for Remembering {
     fn reset(&mut self) {}
 }
 
-#[cfg(target_arch = "x86_64")]
 fn remembering(memory: &GuestMemoryMmap, refusing: bool) -> (Transport, Starts) {
-    let kvm = kvm_ioctls::Kvm::new().expect("KVM");
-    let vm = kvm.create_vm().expect("a VM");
-    vm.create_irq_chip().expect("an interrupt chip");
-    let routes = Arc::new(Routes::new(Arc::new(vm)).expect("routes"));
+    let vm = crate::vm::arch::machine_for_tests();
+    let routes = Arc::new(Routes::new(Arc::new(vm), Default::default()).expect("routes"));
     let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
     let device = Transport::new(
         Label {
@@ -380,6 +377,7 @@ fn remembering(memory: &GuestMemoryMmap, refusing: bool) -> (Transport, Starts) 
         Arc::new(Windows(Vec::new())),
         memory.clone(),
         0xe000_0000,
+        0,
     )
     .expect("a transport");
     (device, starts)
@@ -389,7 +387,6 @@ fn remembering(memory: &GuestMemoryMmap, refusing: bool) -> (Transport, Starts) 
 /// took leaves no state, and the machine, resumed, goes on: the block from
 /// the last request it was answered, on a new session.
 #[test]
-#[cfg(target_arch = "x86_64")]
 #[ignore = "needs /dev/kvm"]
 fn a_save_refused_for_requests_in_flight_leaves_the_block_going_on_from_what_was_answered() {
     let memory = memory();
@@ -415,7 +412,6 @@ fn a_save_refused_for_requests_in_flight_leaves_the_block_going_on_from_what_was
 /// used index in the machine's memory, so each request the machine gave
 /// and was not answered is asked again, once, and none it was answered is.
 #[test]
-#[cfg(target_arch = "x86_64")]
 #[ignore = "needs /dev/kvm"]
 fn a_block_whose_link_broke_while_the_machine_wrote_asks_again_exactly_what_was_not_answered() {
     let memory = memory();
