@@ -255,7 +255,8 @@ impl Engine {
     /// free again: first the directories of layers nothing here uses, then
     /// the local copies of layers that are whole, then the pushed segments of
     /// live layers, each least recently read first. Nothing unpushed goes,
-    /// and nothing a read is in. Answers how much it freed.
+    /// nothing a read is in, and nothing of a pinned layer. Answers how much
+    /// it freed.
     pub fn make_room(&self, want: u64) -> u64 {
         let mut freed = 0;
         for (_, name, path) in self.closed_and_whole() {
@@ -269,6 +270,7 @@ impl Engine {
             freed += dropped;
         }
         let mut open = self.open_layers();
+        open.retain(|layer| !self.is_pinned(&layer.name));
         open.sort_by_key(|layer| (layer.phase() != Phase::Whole, layer.last_read()));
         for layer in &open {
             if freed >= want {

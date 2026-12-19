@@ -932,6 +932,36 @@ impl LayerStore {
         self.chunk
     }
 
+    /// The chunks of the segments the pool holds for this layer, below
+    /// `local_from`, that are not on this worker's disk.
+    pub(super) fn chunks_lacking(&self) -> Vec<u64> {
+        let bound = self
+            .local_from()
+            .div_ceil(self.chunk)
+            .min(self.pooled_chunks());
+        self.placed()
+            .into_iter()
+            .flat_map(|ordinal| self.chunks_of(ordinal))
+            .filter(|chunk| *chunk < bound && !self.has(*chunk))
+            .collect()
+    }
+
+    /// Fetches `chunks` from the pool at once, each kept here as a read's
+    /// is, and answers once every one of them has been kept or let go of.
+    pub(super) fn fetch_chunks(self: &Arc<Self>, chunks: &[u64]) -> Result<(), StoreError> {
+        for chunk in chunks {
+            self.fetching(*chunk, 0, self.chunk)?;
+        }
+        let mut fetching = self.fetching.lock().map_err(|_| StoreError::Stopped)?;
+        while chunks.iter().any(|chunk| fetching.contains_key(chunk)) {
+            fetching = self
+                .fetched
+                .wait(fetching)
+                .map_err(|_| StoreError::Stopped)?;
+        }
+        Ok(())
+    }
+
     pub fn ordinal(&self, address: u64) -> u32 {
         u32::try_from(address / self.segment).unwrap_or(u32::MAX)
     }

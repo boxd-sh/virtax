@@ -48,6 +48,8 @@ mod attach_again;
 mod carry;
 #[path = "server/known_store.rs"]
 mod known_store;
+#[path = "server/pin.rs"]
+mod pin;
 #[path = "server/stop_stall.rs"]
 mod stop_stall;
 
