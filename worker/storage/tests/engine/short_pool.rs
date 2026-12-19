@@ -316,7 +316,11 @@ fn the_guest_and_the_cleaner_at_the_reserve_of_a_slow_pool_end_with_no_room_from
 /// it reads 8 MiB at most, far within its room: nothing is lent
 /// and no checkpoint frees a segment. Its way out is the cleaner, which
 /// begins a segment to empty the one read least into: once cleaning goes
-/// on, every write ends.
+/// on, every write ends. The guest stops after its fourth round and the
+/// push settles before the pool is filled: filled while the push lags the
+/// log, as on a host whose timing differs, the layer holds fewer places
+/// than its data and a checkpoint need, and waiting for room from outside
+/// is then right, which is not this test's state.
 #[test]
 fn a_write_waiting_where_every_segment_is_partly_read_ends_at_the_reserve_of_a_slow_pool() {
     let place = short_place(16);
@@ -676,6 +680,18 @@ fn a_return_held_behind_a_tail_with_no_place_is_not_room_on_its_way() {
     for at in [0u64, 1, 2, 3, 4, 6, 7, 9, 10] {
         write(&mut model, at, at + 100);
     }
+    // The push holds the tail's first place before the pool is filled: a
+    // segment behind, the layer is one short of its room, which is the next
+    // test's state, not this one's.
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let now = stats(&source, "v-0");
+        if now.unplaced < 3 {
+            break;
+        }
+        moving.goes_on("the push placing the tail's first segment", &now);
+        thread::sleep(Duration::from_millis(2));
+    }
     fill_to(&place, KEPT);
     held.let_go();
     // The guest writes once the layer has seen the pool short, as a look
@@ -731,6 +747,142 @@ fn a_return_held_behind_a_tail_with_no_place_is_not_room_on_its_way() {
         "virtax-short-held-return: log end {}, lacked {:?}",
         stats(&source, "v-0").end,
         lacking.unlent
+    );
+}
+
+/// As above, with the push a segment behind when the pool reaches its
+/// reserve (its question for the tail's first place answered only then)
+/// and the guest's first two writes past the tail appended before the layer
+/// sees the pool short (the worker's room not looked at, no place refused it
+/// yet): they begin a segment of their own, and the third waits. A MiB a
+/// write fills three quarters of a segment, so what the layer holds then
+/// needs nine segments, copied or not, and it holds eight: the cleaner may
+/// copy into the room the waiting write needs, but nothing it copies makes
+/// a ninth. The write waits for room from outside and nothing spins: the
+/// log's end and what is pushed hold still, and the engine says the volume
+/// waits. One segment from outside lets every write end.
+#[test]
+fn a_layer_a_segment_short_of_its_room_when_its_push_lagged_waits_for_one_from_outside() {
+    let place = short_place(32);
+    let volume = VolumeName::from("v");
+    const SIZE: u64 = 64 * MIB;
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let held = Arc::new(WritesHeld::new(Arc::clone(&place.pool)));
+    held.let_go();
+    let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
+    let disk = source.warm(&volume).expect("warm");
+    source.hold_cleaning(true);
+    let mut model = Model::new(SIZE);
+    // A MiB a write, three to a segment: eight segments, written once.
+    let write = |model: &mut Model, at: u64, seed: u64| {
+        model.write(&disk, at * MIB, &pattern(seed, MIB as usize));
+        disk.flush().expect("a flush");
+    };
+    for at in 0..24u64 {
+        write(&mut model, at, at + 1);
+    }
+    settle(&source);
+    // While what the push writes is held and the layer looks at no room: a
+    // return, three segments read lightly, the tail of three segments, and
+    // two of the guest's writes past it, in a segment of their own.
+    held.hold();
+    source.hold_looks(true);
+    let asked = {
+        let mut state = place.record.state.lock().expect("record");
+        state.grants_held = true;
+        state.grants_asked
+    };
+    for at in [0u64, 1, 2, 3, 4, 6, 7, 9, 10] {
+        write(&mut model, at, at + 100);
+    }
+    let mut moving = Moving::traced(&source, "v-0");
+    while place.record.state.lock().expect("record").grants_asked == asked {
+        moving.goes_on(
+            "the push asking for the tail's first place",
+            &stats(&source, "v-0"),
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    fill_to(&place, KEPT);
+    for at in 0..2u64 {
+        write(&mut model, 40 + at, at + 200);
+    }
+    let begun = stats(&source, "v-0");
+    assert!(
+        !begun.short && !begun.pool_short && begun.guest_begun_while_short == 0,
+        "the guest's writes went in before the layer saw the pool short: {begun:?}"
+    );
+    place.record.state.lock().expect("record").grants_held = false;
+    held.let_go();
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let now = stats(&source, "v-0");
+        if now.short {
+            break;
+        }
+        moving.goes_on("the push finding the pool short", &now);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let writing = {
+        let disk = Arc::clone(&disk);
+        thread::spawn(move || {
+            model.write(&disk, 42 * MIB, &pattern(202, MIB as usize));
+            disk.flush().expect("a flush");
+            model
+        })
+    };
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let now = stats(&source, "v-0");
+        if now.room_wanted != 0 {
+            break;
+        }
+        assert!(!writing.is_finished(), "the third write waits: {now:?}");
+        moving.goes_on("the third write coming to wait", &now);
+        thread::sleep(Duration::from_millis(5));
+    }
+    source.hold_looks(false);
+    source.hold_cleaning(false);
+    // Waits until the layer holds still with the write waiting, said: as
+    // long as a loaded host takes, failing only on a layer that moves on end.
+    let mut moving = Moving::traced(&source, "v-0");
+    let mut still: Option<(virtax_storage::engine::LogStats, Instant)> = None;
+    let waits = loop {
+        let now = stats(&source, "v-0");
+        assert!(now.end < 1 << 30, "the log does not grow on end: {now:?}");
+        assert!(!writing.is_finished(), "the write waits for room: {now:?}");
+        let said = source.waiting_volumes(Duration::from_secs(1)) == vec![volume.clone()];
+        let same = still
+            .as_ref()
+            .is_some_and(|(was, _)| (was.end, was.pushed) == (now.end, now.pushed));
+        if !same {
+            still = Some((now.clone(), Instant::now()));
+        } else if said
+            && still
+                .as_ref()
+                .is_some_and(|(_, since)| since.elapsed() > Duration::from_secs(2))
+        {
+            break now;
+        }
+        moving.goes_on("the write coming to wait, said", &now);
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        waits.unlent.map(|(needed, returns)| needed > returns),
+        Some(true),
+        "its tail lacks more than it gives back: {waits:?}"
+    );
+    hand_back(&place, 1);
+    let model = within_a_minute("the guest's write once a segment came", move || {
+        writing.join().expect("the writes")
+    });
+    settle(&source);
+    model.check(&disk);
+    eprintln!(
+        "virtax-short-begun-before-short: {:?}",
+        stats(&source, "v-0")
     );
 }
 

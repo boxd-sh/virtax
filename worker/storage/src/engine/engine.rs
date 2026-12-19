@@ -1103,6 +1103,14 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    /// Holds, for a test, the looks at the worker's room that tell live
+    /// layers the pool is short; or lets them go on.
+    pub fn hold_looks(&self, held: bool) {
+        self.shared
+            .looks_held
+            .store(held, std::sync::atomic::Ordering::Release);
+    }
+
     pub fn hold_cleaning(&self, held: bool) {
         self.shared
             .cleaning_held
@@ -2520,7 +2528,13 @@ fn watch_room(engine: &std::sync::Weak<Engine>) {
         if running.shared.is_stopped() {
             return;
         }
-        running.look_at_room();
+        if !running
+            .shared
+            .looks_held
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            running.look_at_room();
+        }
         let shared = Arc::clone(&running.shared);
         drop(running);
         if shared.pause(ROOM_EVERY) {

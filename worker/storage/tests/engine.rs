@@ -28,6 +28,10 @@ struct State {
     /// live layer of a volume that exists is granted none while the free
     /// ones are at or under this, and may be lent as a worker lends.
     kept: usize,
+    /// Set by a test: a segment asked for is answered only once it is let
+    /// go, as a worker slow to answer would; and how many were asked.
+    grants_held: bool,
+    grants_asked: u64,
 }
 
 impl State {
@@ -92,6 +96,8 @@ impl Record {
                 volume_asks: 0,
                 agreed_at_freeze: std::collections::VecDeque::new(),
                 kept: 0,
+                grants_held: false,
+                grants_asked: 0,
             })),
         }
     }
@@ -234,6 +240,10 @@ impl Cluster for View {
     }
 
     fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
+        self.record.state.lock().expect("record").grants_asked += 1;
+        while self.record.state.lock().expect("record").grants_held {
+            thread::sleep(Duration::from_millis(2));
+        }
         let mut state = self.record.state.lock().expect("record");
         if state.writes_of_an_existing_disk(&layer) && state.free() <= state.kept {
             return Err(Asking::No(PoolFull));
