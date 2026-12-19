@@ -73,29 +73,37 @@ for (const broughtBack of [true, false]) {
   });
 }
 
-test("a waited move back on its source with no move, no arrival and no call-off is not taken for arrived, and ends in the call-off that follows", async () => {
+test("a waited move back on its source with nothing recorded reads again until the switch was seen, then ends as undone", async () => {
   let gets = 0;
+  let switchSent = false;
   server = await fake({
     "Machine.Move": () => placed({ moving: "worker-1" }),
-    "Machine.Get": () => {
-      gets += 1;
-      if (gets === 1) return placed({ moving: "worker-1" });
-      return gets === 2 ? placed() : placed({ called_off: { doing: "DOING_MOVE", why, at: { seconds: 1_798_761_600, nanos: 0 } } });
-    },
+    "Machine.Get": () => (++gets === 1 ? placed({ moving: "worker-1" }) : placed()),
     "Cluster.Events": async (call: { write(event: unknown): void }) => {
       while (gets === 0) await Bun.sleep(5);
       call.write({ at: 7, time: { seconds: 10, nanos: 0 }, changed: { of: "OF_MACHINE", id: "mch_m1", gone: false } });
       while (gets < 2) await Bun.sleep(5);
-      call.write({ at: 8, time: { seconds: 11, nanos: 0 }, changed: { of: "OF_MACHINE", id: "mch_m1", gone: false } });
+      await Bun.sleep(100);
+      switchSent = true;
+      call.write({ at: 8, time: { seconds: 11, nanos: 0 }, machine_moved: { machine: "mch_m1", from: "worker-0", to: "worker-1" } });
       await new Promise(() => {});
     },
   });
   client = await connect({ endpoint: "api.virtax.example" });
   const arrival = await client.machine.move("mch_m1", { to: "worker-1", wait: true });
-  expect(gets).toBeGreaterThanOrEqual(3);
+  expect(switchSent).toBe(true);
+  expect(gets).toBe(3);
   expect("calledOff" in arrival).toBe(true);
   if (!("calledOff" in arrival)) return;
-  expect(arrival.why).toBe(why);
+  expect(arrival.doing).toBe("move");
+  expect(arrival.why).toBe("the move was undone: the machine is on worker-0 again");
+});
+
+test("a waited move seen arriving, then back on its source with nothing recorded, ends as undone", async () => {
+  const { arrival } = await afterTheMove([placed({ on: "worker-1", arriving: { from: "worker-0" } }), placed()]);
+  expect("calledOff" in arrival).toBe(true);
+  if (!("calledOff" in arrival)) return;
+  expect(arrival.why).toBe("the move was undone: the machine is on worker-0 again");
 });
 
 test("a waited move taken on from where it went before a read saw it there has arrived", async () => {
@@ -155,4 +163,11 @@ test("a waited move still arriving with a call-off recorded reads again, and end
   if (!("calledOff" in arrival)) return;
   expect(arrival.why).toBe(why);
   expect(arrival.calledOff.on).toBe("worker-0");
+});
+
+test("a waited move found on a third worker with nothing under way ends as overtaken", async () => {
+  const { arrival } = await afterTheMove([placed({ on: "worker-2" })]);
+  expect("overtaken" in arrival).toBe(true);
+  if (!("overtaken" in arrival)) return;
+  expect(arrival.overtaken.on).toBe("worker-2");
 });
