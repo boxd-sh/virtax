@@ -938,6 +938,10 @@ struct Held {
     /// go late, as an arm64 machine whose guest is slow to let go: the device
     /// is gone, and a later unplug of it finds no such device.
     lets_go_late: bool,
+    /// The vmm answers an unplug NotGivenUp and keeps the device, as an arm64
+    /// machine whose guest does not let it go: counted.
+    keeps: bool,
+    kept: usize,
     /// How the vmm says its machine is built, when it says.
     built: Option<vmm::AsBuilt>,
     /// How many times its machine's state was saved.
@@ -1672,6 +1676,22 @@ impl Vmm for FakeVmm {
             let mut held = self.0.lock().unwrap();
             let refuses = held.refuses_plugs;
             let lets_go_late = held.lets_go_late;
+            if held.keeps {
+                held.kept += 1;
+                let named = match request.get_ref().unplug.as_ref() {
+                    Some(
+                        vmm::unplug_request::Unplug::Block(name)
+                        | vmm::unplug_request::Unplug::Net(name),
+                    ) => name.clone(),
+                    None => return Err(Status::invalid_argument("nothing to unplug")),
+                };
+                return Err(virtax_program::failure(
+                    tonic::Code::Unavailable,
+                    "the machine did not give the device up in time: it keeps it, and it may be asked again",
+                    "virtax.vmm.NotGivenUp",
+                    &vmm::NotGivenUp { name: named },
+                ));
+            }
             let (machine, phase) = held
                 .holding
                 .as_mut()

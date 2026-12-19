@@ -602,3 +602,102 @@ async fn a_disk_its_machine_lets_go_of_late_is_let_go_once_the_worker_sees_it_go
         "the disk is never unplugged twice"
     );
 }
+
+/// A disk taken away from a running machine whose vmm keeps answering the
+/// unplug NotGivenUp (its guest does not let the disk go): the worker asks
+/// again at each look, the machine says why in the vmm's own words, and the
+/// disk is not let go; once the vmm lets the device go, the disk goes.
+#[tokio::test]
+async fn a_disk_its_vmm_keeps_is_asked_for_again_and_never_let_go_meanwhile() {
+    let trial = running_named("m-kept", None).await;
+    let (local, here, processes) = (
+        trial.local.clone(),
+        trial.here.clone(),
+        trial.processes.clone(),
+    );
+    until_did(&processes, "m-kept", |did| {
+        did.contains(&began(&["eth0"], &[]))
+    })
+    .await;
+    change_named(&local, "m-kept", &|m| {
+        m.disks.push(Disk {
+            name: "data".into(),
+            volume: "m-kept.data".into(),
+        });
+        m.begin = Some(begin_mounting("m-kept", &["data"]));
+    });
+    let plugged = Did::Plugged("data".into());
+    let mounted = began(&["eth0"], &["data"]);
+    until_did(&processes, "m-kept", |did| after(did, &plugged, &mounted)).await;
+    let vmm_of = |processes: &FakeProcesses, act: &dyn Fn(&mut Held)| {
+        processes
+            .running
+            .lock()
+            .unwrap()
+            .values()
+            .for_each(|(_, vmm)| act(&mut vmm.0.lock().unwrap()));
+    };
+    vmm_of(&processes, &|held| held.keeps = true);
+    change_named(&local, "m-kept", &|m| {
+        m.disks.retain(|disk| disk.name != BlockName::from("data"));
+        m.begin = Some(begin_mounting("m-kept", &[]));
+    });
+    let id = MachineId::from("m-kept");
+    let kept = || {
+        processes
+            .running
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(_, vmm)| vmm.0.lock().unwrap().kept)
+            .max()
+            .unwrap_or(0)
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while kept() < 2 {
+            change_named(&local, "m-kept", &|_| {});
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the unplug is asked for again");
+    let said = crate::waiting::told(&id)
+        .into_iter()
+        .flatten()
+        .last()
+        .unwrap_or_default();
+    assert_eq!(
+        said,
+        "disk data cannot be taken away: the machine did not give the device up in time: it keeps it, and it may be asked again",
+        "said in the vmm's words"
+    );
+    assert!(
+        !here
+            .lock()
+            .unwrap()
+            .dropped
+            .contains(&"m-kept.data".to_owned()),
+        "the disk is not let go while its vmm keeps the device"
+    );
+    assert!(!did_of(&processes, "m-kept").contains(&Did::Unplugged("data".into())));
+
+    vmm_of(&processes, &|held| held.keeps = false);
+    change_named(&local, "m-kept", &|_| {});
+    until_did(&processes, "m-kept", |did| {
+        did.contains(&Did::Unplugged("data".into()))
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !here
+            .lock()
+            .unwrap()
+            .dropped
+            .contains(&"m-kept.data".to_owned())
+        {
+            change_named(&local, "m-kept", &|_| {});
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the disk goes once its vmm lets the device go");
+}

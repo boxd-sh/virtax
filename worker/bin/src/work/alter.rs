@@ -591,6 +591,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
                 return Ok(());
             }
+            // Kept by its machine, whose guest did not let it go in time: said
+            // in the vmm's words, and asked again at the next look; nothing of
+            // the device is let go meanwhile.
+            Err(status)
+                if virtax_program::failure_detail::<vmm::NotGivenUp>(
+                    &status,
+                    "virtax.vmm.NotGivenUp",
+                )
+                .is_some() =>
+            {
+                return Err(anyhow!("{}", status.message()));
+            }
             Err(status) => return Err(refused("unplug a device")(status)),
         };
         running.phase = phase(busy.phase)?;

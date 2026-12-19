@@ -1809,6 +1809,9 @@ impl vmm_server::Vmm for Orders {
                 }
             };
             if let Some(vm) = running {
+                // The unplug holds `holding` for its whole wait for the
+                // machine (up to the eject's patience, EJECT_PATIENCE): a
+                // pause, a save or any other order waits behind it so long.
                 match vm.unplug(kind, name) {
                     Ok(crate::vm::hotplug::Ejected::Kept) => return Err(not_given_up(name)),
                     Ok(ejected) => tracing::info!(device = %name, ?ejected, "unplugged"),
