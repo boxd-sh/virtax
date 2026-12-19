@@ -73,6 +73,11 @@ pub struct Found {
     /// Segments the cluster sealed for this layer that hold another layer:
     /// where, and which layer.
     pub overwritten: Vec<(PoolName, u64, String)>,
+    /// Every place whose header was read as the layer's, of any kind: what a
+    /// reader knows of the layer. One read as nothing (its header not
+    /// written yet) or as another layer's is not among them, and is read
+    /// again.
+    pub read: std::collections::BTreeSet<(PoolName, u64)>,
     /// Places the cluster has held by this worker for the layer that hold no
     /// header of it: a grant whose header was never written, which still
     /// carries a former owner's header or none. They are not the layer's.
@@ -342,6 +347,7 @@ impl Pools {
                 SegmentKind::State => &mut found.state,
                 SegmentKind::Checkpoint => &mut found.checkpoint,
             };
+            found.read.insert((place.name.clone(), place.at));
             if kind.insert(header.ordinal, place).is_some() {
                 return Err(EngineError::Corrupt(
                     layer.clone(),
