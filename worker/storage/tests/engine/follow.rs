@@ -3317,3 +3317,82 @@ fn a_place_granted_and_never_written_holds_no_take_over_on_a_pool_that_keeps_byt
         .unwrap_or_else(|error| panic!("a take over after {followed:?}: {error}"));
     model.check(&taken);
 }
+
+/// A volume moved away, written by the worker it went to, and moved back to
+/// the same worker, whose engine (and pool) went on meanwhile: that worker
+/// writes its tail again from what the pool holds now, not from a copy it
+/// kept, so it is not fenced and the disk holds the other worker's writes
+/// with its own.
+#[test]
+fn a_volume_moved_away_and_back_is_written_on_what_the_other_worker_wrote() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let first = place.worker("worker-0");
+    let mut model = Model::new(SIZE);
+    let disk = first.warm(&volume).expect("warm");
+    for at in 0..4u64 {
+        model.write(&disk, at * MIB, &pattern(at + 1, 64 << 10));
+        disk.flush().expect("a flush");
+    }
+    settle(&first);
+    drop(disk);
+    let second = place.worker("worker-1");
+    second
+        .follow(&volume, Some(pushed(&place, "v-0")))
+        .expect("a follow");
+    let away = first
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    second
+        .follow(&volume, Some(away.tail.end))
+        .expect("the release's follow");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    let there = second
+        .take_over(&volume, &away.tail, false)
+        .expect("a take over there");
+    first.give_up_volume(&volume).expect("given up");
+    for at in 4..8u64 {
+        model.write(&there, at * MIB, &pattern(at + 11, 64 << 10));
+        there.flush().expect("a flush there");
+    }
+    settle(&second);
+    drop(there);
+    first
+        .follow(&volume, Some(pushed(&place, "v-0")))
+        .expect("a follow back");
+    let back = second
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release back");
+    first
+        .follow(&volume, Some(back.tail.end))
+        .expect("the release's follow back");
+    switched(&place, "v-0", "worker-1", "worker-0");
+    let here = first
+        .take_over(&volume, &back.tail, false)
+        .expect("a take over back here");
+    second.give_up_volume(&volume).expect("given up there");
+    for at in 8..12u64 {
+        model.write(&here, at * MIB, &pattern(at + 21, 64 << 10));
+        here.flush().expect("a flush here, not fenced");
+    }
+    settle(&first);
+    model.check(&here);
+    let third = place.worker("worker-2");
+    first
+        .release(&volume, Duration::from_secs(30))
+        .map(|released| {
+            third
+                .follow(&volume, Some(released.tail.end))
+                .expect("a third follow");
+            switched(&place, "v-0", "worker-0", "worker-2");
+            model.check(
+                &third
+                    .take_over(&volume, &released.tail, false)
+                    .expect("a third take over"),
+            );
+        })
+        .expect("a third release");
+}

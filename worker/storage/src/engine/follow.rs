@@ -567,6 +567,12 @@ impl Engine {
             ))
         })?;
         tracing::info!(%volume, live = %live.name, end, seq, unpushed, ?newest, took = ?started.elapsed(), "a volume's live layer is let go for a switch, still live and all of it in the pool");
+        // Another worker writes it from here: what this worker keeps of its
+        // places is let go of, so that if the layer comes back it reads them
+        // as they are then.
+        for place in &held {
+            place.pool.forget(place.at, self.shared.segment);
+        }
         Ok(Released {
             volume: volume.clone(),
             tail: Tail {
