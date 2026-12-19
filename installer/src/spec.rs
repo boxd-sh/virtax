@@ -448,8 +448,37 @@ pub struct NvmeTargetSpec {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum StoragePoolSpec {
-    Namespace { nguid: String },
-    File { file: String, size: Size },
+    Namespace {
+        nguid: String,
+    },
+    File {
+        file: String,
+        size: Size,
+    },
+    /// A bucket of an S3-compatible object store, or the part of it under `prefix`; with its key where the hosts
+    /// have no credentials of their own from the store.
+    Bucket {
+        endpoint: String,
+        bucket: String,
+        prefix: String,
+        region: String,
+        size: Size,
+        key: Option<BucketKeySpec>,
+    },
+}
+
+/// A bucket's key, written into the storage configuration only, which is root's alone to read; never said.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BucketKeySpec {
+    pub id: String,
+    pub secret: String,
+}
+
+impl std::fmt::Debug for BucketKeySpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BucketKeySpec { .. }")
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -674,6 +703,54 @@ impl ClusterSpec {
                             );
                         }
                     }
+                    StoragePoolSpec::Bucket {
+                        endpoint,
+                        bucket,
+                        prefix,
+                        region,
+                        size,
+                        key,
+                    } => {
+                        if !endpoint.starts_with("https://") {
+                            bail!(
+                                "worker '{}' storage.pools.{pool_name}.endpoint must be an https:// URL (got {endpoint:?})",
+                                node.name
+                            );
+                        }
+                        check_non_empty(
+                            bucket,
+                            &format!("storage.pools.{pool_name}.bucket"),
+                            &node.name,
+                        )?;
+                        check_non_empty(
+                            prefix.trim_end_matches('/'),
+                            &format!("storage.pools.{pool_name}.prefix"),
+                            &node.name,
+                        )?;
+                        check_non_empty(
+                            region,
+                            &format!("storage.pools.{pool_name}.region"),
+                            &node.name,
+                        )?;
+                        if size.0 == 0 {
+                            bail!(
+                                "worker '{}' storage.pools.{pool_name}.size must be greater than zero",
+                                node.name
+                            );
+                        }
+                        if let Some(key) = key {
+                            check_non_empty(
+                                &key.id,
+                                &format!("storage.pools.{pool_name}.key.id"),
+                                &node.name,
+                            )?;
+                            check_non_empty(
+                                &key.secret,
+                                &format!("storage.pools.{pool_name}.key.secret"),
+                                &node.name,
+                            )?;
+                        }
+                    }
                 }
             }
 
@@ -690,6 +767,7 @@ impl ClusterSpec {
         }
 
         check_file_pools(&self.worker)?;
+        check_buckets(&self.worker)?;
         check_evpn(self)?;
 
         for (nguid, mut spans) in by_nguid {
@@ -853,6 +931,48 @@ fn check_control_count(count: usize) -> Result<()> {
 /// reaches, while the cluster hands any worker room in any pool volume by the
 /// volume's name and reads a machine's disk on whichever worker the machine
 /// runs on: a file pool is for a cluster of one worker.
+/// Two pool volumes of the file that name one bucket with the same prefix, or with one prefix under the other, both
+/// said: they would write over each other's objects. A pool is one volume by its name, so the same pool given to every
+/// worker is not two.
+fn check_buckets(workers: &[WorkerNode]) -> Result<()> {
+    let mut volumes: BTreeMap<&str, (&str, String)> = BTreeMap::new();
+    for node in workers {
+        for (name, pool) in &node.storage.pools {
+            if let StoragePoolSpec::Bucket { bucket, prefix, .. } = pool {
+                volumes
+                    .entry(name.as_str())
+                    .or_insert((bucket.as_str(), prefix.trim_end_matches('/').to_owned()));
+            }
+        }
+    }
+    let volumes: Vec<(&str, &str, String)> = volumes
+        .into_iter()
+        .map(|(name, (bucket, prefix))| (name, bucket, prefix))
+        .collect();
+    let mut clashes = Vec::new();
+    for (index, (name, bucket, prefix)) in volumes.iter().enumerate() {
+        for (other, other_bucket, other_prefix) in &volumes[index + 1..] {
+            let under = |a: &str, b: &str| a == b || a.starts_with(&format!("{b}/"));
+            if bucket == other_bucket
+                && (under(prefix, other_prefix) || under(other_prefix, prefix))
+            {
+                let how = if prefix == other_prefix {
+                    "the same prefix"
+                } else {
+                    "one prefix under the other"
+                };
+                clashes.push(format!(
+                    "pool volumes '{name}' (bucket {bucket}, prefix {prefix}) and '{other}' (bucket {other_bucket}, prefix {other_prefix}) name one bucket with {how}, so they would write over each other: give each a prefix of its own beside the other's"
+                ));
+            }
+        }
+    }
+    if clashes.is_empty() {
+        return Ok(());
+    }
+    bail!("{}", clashes.join("; "))
+}
+
 fn check_file_pools(workers: &[WorkerNode]) -> Result<()> {
     if workers.len() < 2 {
         return Ok(());

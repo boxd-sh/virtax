@@ -4,6 +4,8 @@ mod answers_tests;
 mod api_listen_tests;
 #[cfg(test)]
 mod apt_tests;
+#[cfg(test)]
+mod bucket_tests;
 mod cluster_part;
 #[cfg(test)]
 mod cluster_part_tests;
