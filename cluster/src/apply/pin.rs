@@ -1,0 +1,357 @@
+//! The pin, from the ninth rules: a disk or a point the cluster keeps whole
+//! on the own disk of every worker it is pinned to, which are those named
+//! or else every worker of its architecture.
+
+use std::collections::BTreeSet;
+
+use virtax_machine::proto::Architecture;
+
+use super::architecture::{has_of, of, point_needs_of};
+use super::{
+    Answer, Applied, Refusal, State, disk_at, malformed, member_name, model, point_of, proto,
+    worker_at,
+};
+use crate::state::places::LayerKey;
+use crate::state::{Disks, Members, Points, Pools, Taken, Volumes, is_worker};
+use proto::chain_layer::Is;
+use proto::stored_layer_name::Name;
+
+/// What a pin names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Thing<'a> {
+    Disk(&'a str),
+    Point(&'a str),
+}
+
+impl<'a> Thing<'a> {
+    fn of(pin: &'a proto::Pin) -> Option<Self> {
+        match pin.thing.as_ref()? {
+            proto::pin::Thing::Disk(disk) => Some(Self::Disk(disk)),
+            proto::pin::Thing::Point(point) => Some(Self::Point(point)),
+        }
+    }
+
+    fn not_ready(self) -> Refusal {
+        let what = match self {
+            Self::Disk(id) => model::not_ready::What::Disk(String::from(id)),
+            Self::Point(id) => model::not_ready::What::Point(String::from(id)),
+        };
+        model::NotReady { what: Some(what) }.into()
+    }
+}
+
+/// Which workers a pinned thing is kept on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keepers<'a> {
+    /// Every worker of its architecture, those that join later among them;
+    /// every worker of the cluster for a thing of no architecture.
+    All(Option<Architecture>),
+    /// The workers named.
+    Named(&'a [String]),
+}
+
+impl Keepers<'_> {
+    /// Whether the member `member` keeps what is pinned so.
+    pub fn take(self, member: &proto::Member) -> bool {
+        match self {
+            Self::All(None) => is_worker(member),
+            Self::All(Some(architecture)) => {
+                is_worker(member) && of(has_of(member).architecture) == architecture
+            }
+            Self::Named(names) => {
+                member_name(member).is_some_and(|name| names.iter().any(|named| named == name))
+            }
+        }
+    }
+}
+
+/// The pin of `thing` as the record holds it: none while it is not pinned.
+pub fn pin_of<'s>(state: &'s State, thing: Thing<'_>) -> Option<&'s model::Pinned> {
+    match thing {
+        Thing::Disk(id) => state
+            .table::<Disks>()
+            .get(&String::from(id))?
+            .pinned
+            .as_ref(),
+        Thing::Point(id) => state
+            .table::<Points>()
+            .get(&String::from(id))?
+            .pinned
+            .as_ref(),
+    }
+}
+
+/// The workers `thing` is kept on while it is pinned as `pinned` says.
+pub fn keepers<'p>(state: &State, thing: Thing<'_>, pinned: &'p model::Pinned) -> Keepers<'p> {
+    match pinned.to.is_empty() {
+        true => Keepers::All(architecture_of(state, thing)),
+        false => Keepers::Named(&pinned.to),
+    }
+}
+
+pub fn pin(state: &mut State, change: proto::Pin) -> Applied {
+    let Some(thing) = Thing::of(&change) else {
+        return Err(malformed("a pin names a disk or a point"));
+    };
+    let ready = match thing {
+        Thing::Disk(id) => disk_at(state, id)?.ready,
+        Thing::Point(id) => point_of(state, id)?.ready,
+    };
+    let mark = match change.pinned {
+        true => {
+            let mut to = change.to.clone();
+            to.sort_unstable();
+            to.dedup();
+            Some(model::Pinned {
+                to,
+                ..Default::default()
+            })
+        }
+        false => None,
+    };
+    let unchanged = pin_of(state, thing) == mark.as_ref();
+    if let Some(pinned) = mark.as_ref().filter(|_| !unchanged) {
+        if !ready {
+            return Err(thing.not_ready());
+        }
+        named_fit(state, thing, &pinned.to)?;
+        room_for(state, thing, keepers(state, thing, pinned))?;
+    }
+    if !unchanged {
+        set(state, thing, mark);
+    }
+    let answer = match thing {
+        Thing::Disk(id) => state
+            .table::<Disks>()
+            .get(&String::from(id))
+            .map(Answer::of),
+        Thing::Point(id) => state
+            .table::<Points>()
+            .get(&String::from(id))
+            .map(Answer::of),
+    };
+    answer.ok_or_else(|| malformed("the pinned thing is gone"))
+}
+
+fn set(state: &mut State, thing: Thing<'_>, mark: Option<model::Pinned>) {
+    match thing {
+        Thing::Disk(id) => {
+            state.update::<Disks, _>(&String::from(id), |disk| disk.pinned = mark);
+        }
+        Thing::Point(id) => {
+            state.update::<Points, _>(&String::from(id), |point| point.pinned = mark);
+        }
+    }
+}
+
+/// Refuses a pin to a named node that is not a worker of the thing's
+/// architecture: the first, in the order named.
+fn named_fit(state: &State, thing: Thing<'_>, named: &[String]) -> Result<(), Refusal> {
+    let architecture = architecture_of(state, thing);
+    for name in named {
+        let member = worker_at(state, name)?;
+        let has = of(has_of(member).architecture);
+        if let Some(pinned) = architecture.filter(|pinned| *pinned != has) {
+            return Err(model::WorkerOtherArchitecture {
+                worker: name.clone(),
+                architecture: has as i32,
+                pinned: pinned as i32,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// A worker has left the cluster: it drops out of every pin that names it.
+/// A pin whose every named worker has left keeps nothing anywhere, and is
+/// taken away.
+pub fn worker_left(state: &mut State, worker: &str) {
+    let named = |pinned: Option<&model::Pinned>| {
+        pinned.is_some_and(|pinned| pinned.to.iter().any(|name| name == worker))
+    };
+    let drop_out = |pinned: &mut Option<model::Pinned>| {
+        if let Some(kept) = pinned.as_mut() {
+            kept.to.retain(|name| name != worker);
+            if kept.to.is_empty() {
+                *pinned = None;
+            }
+        }
+    };
+    let disks: Vec<String> = state
+        .table::<Disks>()
+        .in_order()
+        .filter(|disk| named(disk.pinned.as_ref()))
+        .map(|disk| disk.id.clone())
+        .collect();
+    for id in disks {
+        state.update::<Disks, _>(&id, |disk| drop_out(&mut disk.pinned));
+    }
+    let points: Vec<String> = state
+        .table::<Points>()
+        .in_order()
+        .filter(|point| named(point.pinned.as_ref()))
+        .map(|point| point.id.clone())
+        .collect();
+    for id in points {
+        state.update::<Points, _>(&id, |point| drop_out(&mut point.pinned));
+    }
+}
+
+/// The architecture of the workers `thing` is kept on when it is pinned to
+/// all: a disk's own, and none for one that says none, which every worker
+/// keeps; a point's, what its machine needed.
+pub fn architecture_of(state: &State, thing: Thing<'_>) -> Option<Architecture> {
+    match thing {
+        Thing::Disk(id) => state
+            .table::<Disks>()
+            .get(&String::from(id))
+            .and_then(|disk| disk.architecture)
+            .map(of),
+        Thing::Point(id) => Some(
+            state
+                .table::<Points>()
+                .get(&String::from(id))
+                .map_or(Architecture::X8664, |point| {
+                    of(point_needs_of(point).architecture)
+                }),
+        ),
+    }
+}
+
+/// Every layer a worker keeps of `thing` while it is pinned: of a disk,
+/// every frozen layer of its chain, so of a disk that is not frozen only
+/// what no longer changes; of a point, the frozen layers of each of its
+/// disks, each layer of its memory, and its state.
+pub fn layers_of(state: &State, thing: Thing<'_>) -> BTreeSet<LayerKey> {
+    let mut layers = BTreeSet::new();
+    let of_disk = |layers: &mut BTreeSet<LayerKey>, disk: &str| {
+        if let Some(volume) = state.table::<Volumes>().get(&String::from(disk)) {
+            layers.extend(
+                volume
+                    .chain
+                    .iter()
+                    .filter(|layer| layer.is() == Is::Frozen)
+                    .map(|layer| LayerKey::Disk(layer.layer.clone())),
+            );
+        }
+    };
+    match thing {
+        Thing::Disk(id) => of_disk(&mut layers, id),
+        Thing::Point(id) => {
+            let key = String::from(id);
+            if let Some(point) = state.table::<Points>().get(&key) {
+                for disk in &point.disks {
+                    of_disk(&mut layers, &disk.disk);
+                }
+                layers.insert(LayerKey::State(key.clone()));
+            }
+            if let Some(taken) = state.table::<Taken>().get(&key) {
+                layers.extend(
+                    taken
+                        .taken
+                        .iter()
+                        .flat_map(|made| &made.memory)
+                        .flat_map(|region| &region.layers)
+                        .map(|layer| LayerKey::Memory(layer.clone())),
+                );
+            }
+        }
+    }
+    layers
+}
+
+/// Every pinned thing, with how it is pinned.
+fn pinned_things(state: &State) -> impl Iterator<Item = (Thing<'_>, &model::Pinned)> {
+    let disks = state
+        .table::<Disks>()
+        .in_order()
+        .filter_map(|disk| Some((Thing::Disk(&disk.id), disk.pinned.as_ref()?)));
+    let points = state
+        .table::<Points>()
+        .in_order()
+        .filter_map(|point| Some((Thing::Point(&point.id), point.pinned.as_ref()?)));
+    disks.chain(points)
+}
+
+/// Every layer the worker `member` keeps for what is pinned to it, each
+/// once however many pinned things read from it. A point's state is one of
+/// them, as [`LayerKey::State`].
+pub fn pinned_layers(state: &State, member: &proto::Member) -> BTreeSet<LayerKey> {
+    pinned_things(state)
+        .filter(|(thing, pinned)| keepers(state, *thing, pinned).take(member))
+        .flat_map(|(thing, _)| layers_of(state, thing))
+        .collect()
+}
+
+/// How much of the pool `layers` take: each place held or sealed for one of
+/// them, at `segment` bytes a place.
+pub fn size_of(state: &State, layers: &BTreeSet<LayerKey>, segment: u64) -> u64 {
+    let segments = state.segments();
+    layers
+        .iter()
+        .map(|layer| {
+            let places = u64::try_from(segments.on_key(layer).count()).unwrap_or(u64::MAX);
+            places.saturating_mul(segment)
+        })
+        .fold(0, u64::saturating_add)
+}
+
+/// The members `keepers` takes, in the order they joined.
+pub fn workers_keeping<'s>(
+    state: &'s State,
+    keepers: Keepers<'s>,
+) -> impl Iterator<Item = &'s proto::Member> + 's {
+    state
+        .table::<Members>()
+        .in_order()
+        .filter(move |member| keepers.take(member))
+}
+
+/// Refuses a pin of `thing` to `keepers` where one of them, whose own disk
+/// the state knows, has not the room for everything pinned to it with this:
+/// the first such worker, by the order they joined, and what it lacks.
+fn room_for(state: &State, thing: Thing<'_>, keepers: Keepers<'_>) -> Result<(), Refusal> {
+    let added = layers_of(state, thing);
+    for member in state
+        .table::<Members>()
+        .in_order()
+        .filter(|member| keepers.take(member))
+    {
+        let (Some(name), Some(disk)) = (member_name(member), member.disk) else {
+            continue;
+        };
+        let mut layers = pinned_layers(state, member);
+        layers.extend(added.iter().cloned());
+        let segment = state
+            .table::<Pools>()
+            .get(&String::from(name))
+            .map_or(0, |pool| pool.pool().segment);
+        let needs = size_of(state, &layers, segment);
+        if needs > disk {
+            return Err(model::NoRoomToPin {
+                worker: String::from(name),
+                lacks: needs - disk,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+impl LayerKey {
+    /// The layer's name as the pool knows it; none for a layer named
+    /// without a name.
+    pub fn name(&self) -> Option<proto::StoredLayerName> {
+        let name = match self {
+            Self::Unnamed => return None,
+            Self::Disk(layer) => Name::Disk(layer.clone()),
+            Self::Memory(layer) => Name::Memory(layer.clone()),
+            Self::State(point) => Name::State(point.clone()),
+        };
+        Some(proto::StoredLayerName { name: Some(name) })
+    }
+}
+
+#[cfg(test)]
+mod tests;

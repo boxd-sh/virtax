@@ -214,6 +214,7 @@ message Change {
     SetLicense set_license = 119;
     EndpointSaid endpoint_said = 120;
     HasSaid has_said = 121;
+    Pin pin = 122;
   }
 }
 
