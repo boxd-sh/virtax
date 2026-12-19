@@ -492,9 +492,10 @@ impl Serialize for Error {
                     out.field("lacks", lacks)?;
                 }
             }
-            Self::Unavailable(Unavailable::NoFirmwareThere { architecture }) => {
-                out.field("architecture", architecture)?
-            }
+            Self::Unavailable(
+                Unavailable::NoFirmwareThere { architecture }
+                | Unavailable::NoPlugThere { architecture },
+            ) => out.field("architecture", architecture)?,
             Self::Forbidden(Forbidden::ReservedInTheFabric { vni, targets }) => {
                 out.maybe("vni", vni.as_ref())?;
                 out.field("targets", targets)?
