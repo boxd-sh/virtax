@@ -810,8 +810,6 @@ cross_architecture() {
     xd=$(new_disk x86-boot x86-64)
     x1=$(new_machine "$xd" x1 --net "eth0=$net" --cpus 1 --most-cpus 4 --memory 1G --most-memory 4G) || { failed "no x86-64 machine"; return; }
     echo "$x1" >"$run/machine.x1"
-    a1=$(new_machine "$ad" a1 --on worker-arm-a --net "eth0=$net" --cpus 1 --memory 1G) || { failed "no arm64 machine"; return; }
-    a2=$(new_machine "$(new_disk arm2-boot arm64)" a2 --net "eth0=$net" --cpus 1 --memory 1G) || { failed "no second arm64 machine"; return; }
     [ "$(worker_of "$x1")" = worker-x86 ] && ok "placed by architecture: x1 on worker-x86" || failed "placement: x1 on $(worker_of "$x1")"
     prove_basics "$x1" x86-64
     refused "worker-arm-a is arm64 and the machine is x86-64" vxq machine create "$(new_disk x86-refused x86-64)" --name refused --on worker-arm-a --wait -- sleep 60

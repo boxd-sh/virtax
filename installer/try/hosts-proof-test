@@ -83,6 +83,7 @@ check "from_point hands back the machine's id alone" "[ '$id' = mch_from_point ]
 printf '4: tcx  prog 409  \n\tifindex enp1s0(2)  attach_type tcx_ingress  \n7: xdp  prog 12\n' >"$here/links"
 check "the take-down's tcx links are told by their ids alone" "[ \"\$(awk '/^[0-9]+: +tcx/ {sub(\":\", \"\", \$1); print \$1}' '$here/links')\" = 4 ]"
 check "and the take-down reads them so" "down_script 0 '' eth0 | grep -qF \"awk '/^[0-9]+: +tcx/\""
+check "the x86-64 parts make x1 alone, using mixed's own a1" "[ \$(declare -f cross_architecture | grep -c 'new_machine') = 1 ] && ! declare -f cross_architecture | grep -q 'a1=\\\$(new_machine'"
 failures=0
 refused "worker-a is arm64" sh -c 'echo "error: no worker has room"; echo "  why: worker-a is arm64 and the machine is x86-64"; exit 5' >/dev/null
 check "a refusal in the words asked passes" "[ \$failures = 0 ]"
