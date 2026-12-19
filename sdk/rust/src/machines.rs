@@ -443,7 +443,8 @@ impl MachineHandle {
     ///
     /// # Errors
     ///
-    /// [`Conflict::NameInUse`](crate::Conflict::NameInUse) when it has a device of that name already.
+    /// [`Conflict::NameInUse`](crate::Conflict::NameInUse) when it has a device of that name already, and
+    /// [`Unavailable::NoPlugThere`](crate::Unavailable::NoPlugThere) for an arm64 machine that is not stopped.
     pub async fn plug(&self, device: impl Into<Device>) -> Result<Machine, Error> {
         let request = api::PlugRequest {
             machine: self.id.clone().into(),
@@ -457,8 +458,9 @@ impl MachineHandle {
     ///
     /// # Errors
     ///
-    /// [`Missing::NoSuchDevice`](crate::Missing::NoSuchDevice) when it has none of that name, and
-    /// [`Conflict::BootBlockStays`](crate::Conflict::BootBlockStays) for its boot disk.
+    /// [`Missing::NoSuchDevice`](crate::Missing::NoSuchDevice) when it has none of that name,
+    /// [`Conflict::BootBlockStays`](crate::Conflict::BootBlockStays) for its boot disk, and
+    /// [`Unavailable::NoPlugThere`](crate::Unavailable::NoPlugThere) for an arm64 machine that is not stopped.
     pub async fn unplug(&self, name: &str) -> Result<Machine, Error> {
         let request = api::UnplugRequest {
             machine: self.id.clone().into(),
