@@ -793,3 +793,48 @@ async fn a_device_its_machine_let_go_of_late_leaves_the_record_and_the_change_is
         "the change is told"
     );
 }
+
+/// A Holding that does not ask for the MSRs, as every one but a move's,
+/// reads none: nothing of it is on a start's or a wake's path.
+#[tokio::test]
+async fn a_plain_holding_reads_no_msrs_and_a_move_s_reads_them() {
+    let never = || -> Vec<u32> { panic!("a plain Holding read the MSRs") };
+    assert!(msrs_asked(false, never).await.is_empty());
+    assert_eq!(
+        msrs_asked(true, || vec![0x10, 0x1db]).await,
+        vec![0x10, 0x1db]
+    );
+}
+
+/// The MSRs are said only with how a running machine is built: a plain
+/// Holding's answer has none, and a machine built without processors yet
+/// (one taken, not started) gains none.
+#[test]
+fn the_msrs_are_said_only_with_a_running_machine_s_build() {
+    let busy = |shown: &str| proto::HoldingAnswer {
+        holding: Some(proto::holding_answer::Holding::Busy(Box::new(
+            proto::Busy {
+                built: Some(Box::new(proto::AsBuilt {
+                    shown: shown.to_owned(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+        ))),
+    };
+    let msrs = |answered: &proto::HoldingAnswer| match &answered.holding {
+        Some(proto::holding_answer::Holding::Busy(busy)) => {
+            busy.built.as_ref().map(|built| built.msrs.clone())
+        }
+        _ => None,
+    };
+    let mut plain = busy("leaf 0x7.0 Ebx 0x1");
+    with_msrs(&mut plain, Vec::new());
+    assert_eq!(msrs(&plain), Some(Vec::new()));
+    let mut moving = busy("leaf 0x7.0 Ebx 0x1");
+    with_msrs(&mut moving, vec![0x1db]);
+    assert_eq!(msrs(&moving), Some(vec![0x1db]));
+    let mut taken = busy("");
+    with_msrs(&mut taken, vec![0x1db]);
+    assert_eq!(msrs(&taken), Some(Vec::new()));
+}
