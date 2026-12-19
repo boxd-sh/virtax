@@ -137,6 +137,8 @@ impl Pools {
     /// left as it is. Says what it did, and what a pool could not do.
     pub fn delete(&self, segments: &[(PoolName, u64)]) {
         let (mut deleted, mut kept) = (0usize, 0usize);
+        let mut undeleted: Vec<(PoolName, u64)> = Vec::new();
+        let mut first = None;
         for (name, at) in segments {
             let Some(pool) = self
                 .pools
@@ -149,9 +151,18 @@ impl Pools {
                 Ok(true) => deleted += 1,
                 Ok(false) => kept += 1,
                 Err(failure) => {
-                    tracing::warn!(pool = %name, at, %failure, "a segment given back is not deleted from its pool: it stays until written over");
+                    first.get_or_insert(failure);
+                    undeleted.push((name.clone(), *at));
                 }
             }
+        }
+        if let Some(failure) = first {
+            tracing::warn!(
+                segments = ?undeleted,
+                bytes = undeleted.len() as u64 * self.segment,
+                %failure,
+                "segments given back are not deleted from their pools, nor asked again: their bytes stay until written over"
+            );
         }
         tracing::info!(
             deleted,

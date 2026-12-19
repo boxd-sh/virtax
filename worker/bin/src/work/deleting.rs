@@ -6,8 +6,14 @@
 //! places its view gives the layer, and those this worker told it; deleted
 //! before it learns, a place it still reads would read as nothing. A segment
 //! held again before it is deleted is someone's again, and never deleted.
-//! What is waiting is lost when this program starts again: those segments
-//! stay in their pool, written over when used again.
+//!
+//! Where a given-back segment's bytes are let go of never, and stay in the
+//! bucket until the segment is written again (nothing lists the bucket to
+//! find them): what waits here is lost when this program starts again; a
+//! give-back the cluster has not agreed within [`AGREEING`] is no longer
+//! looked for, said at info with its segments and bytes; and a delete the
+//! store does not take within the volume's patience is said by the storage
+//! server and not asked again.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -39,6 +45,8 @@ pub(super) struct Deleting {
     waiting: Vec<Waiting>,
     /// When what waits was last looked at.
     looked: Option<Instant>,
+    /// Told given back and no longer looked for, never deleted: to be said.
+    let_go: Vec<(PoolVolumeName, u64)>,
 }
 
 /// How far a worker following a disk has learned: the round it was asked
@@ -141,7 +149,7 @@ impl Deleting {
                     round,
                 }),
                 (false, true) => self.told.push((on, at, since)),
-                (false, false) => {}
+                (false, false) => self.let_go.push((on, at)),
             }
         }
         let mut ready = Vec::new();
@@ -214,7 +222,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .into_iter()
             .partition(|waiting| deletes.contains(&waiting.on));
         deleting.waiting.extend(later);
+        let let_go = std::mem::take(&mut deleting.let_go);
         drop(deleting);
+        if !let_go.is_empty() {
+            tracing::info!(
+                segments = ?let_go,
+                bytes = let_go.len() as u64 * state.segment,
+                "segments given back whose give-back the cluster never agreed are not deleted: their bytes stay in the pool until written again"
+            );
+        }
         let ready: Vec<(PoolVolumeName, u64)> = ready
             .into_iter()
             .map(|waiting| (waiting.on, waiting.at))

@@ -162,6 +162,7 @@ fn a_give_back_never_agreed_is_no_longer_looked_for_after_a_while() {
     assert!(ready.is_empty());
     assert_eq!(record.look(&mut deleting, &[]), Vec::<u64>::new());
     assert!(deleting.idle());
+    assert_eq!(deleting.let_go, vec![(pool(), 64)], "said, once");
 }
 
 #[test]
