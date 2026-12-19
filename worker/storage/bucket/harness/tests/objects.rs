@@ -249,14 +249,16 @@ fn the_probe_finds_each_question_a_store_answers_wrongly() {
         probed(Some(Wrong::StaleReads)),
         Err(Refusal::ReadAfterOverwrite(_))
     ));
-    assert_eq!(
+    // A store that does not keep conditional writes is refused: the pool's
+    // fence is its conditional writes.
+    assert!(matches!(
         probed(Some(Wrong::IfAbsent)),
-        Ok(Probed { conditional: false })
-    );
-    assert_eq!(
+        Err(Refusal::NoConditions { .. })
+    ));
+    assert!(matches!(
         probed(Some(Wrong::IfMatch)),
-        Ok(Probed { conditional: false })
-    );
+        Err(Refusal::NoConditions { .. })
+    ));
 }
 
 #[test]
