@@ -189,8 +189,8 @@ export type Api = {
     get(request: { disk: DiskId }): Answer<Disk | NoSuchDisk>;
     list(request: { frozen?: boolean; unused?: boolean } & Matching): Answer<{ disks: Disk[] }>;
     update(request: { disk: DiskId } & Described): Answer<Disk | NoSuchDisk | NoLeader>;
-    pin(request: { disk: DiskId; on?: NodeName[] }): Answer<Disk | NoSuchDisk | NotReady | NoRoomToPin | NoSuchNode | NotWorker | WorkerOtherArchitecture | NoLeader>;
-    unpin(request: { disk: DiskId }): Answer<Disk | NoSuchDisk | NoLeader>;
+    pin(request: { disk: DiskId; on?: NodeName[] }): Answer<Disk | NoSuchDisk | NotReady | NoRoomToPin | NoSuchNode | NotWorker | WorkerOtherArchitecture | RulesNotAgreed | NoLeader>;
+    unpin(request: { disk: DiskId }): Answer<Disk | NoSuchDisk | RulesNotAgreed | NoLeader>;
     ready(request: { disk: DiskId }): Answer<Disk | NoSuchDisk>;
     remove(request: { disk: DiskId }): Answer<{ removed: DiskId } | NoSuchDisk | DiskInUse | DiskHeld | NoLeader>;
   };
@@ -250,8 +250,8 @@ export type Api = {
     get(request: { point: PointId }): Answer<Point | NoSuchPoint>;
     list(request: { of?: MachineId } & Matching): Answer<{ points: Point[] }>;
     update(request: { point: PointId } & Described): Answer<Point | NoSuchPoint | NoLeader>;
-    pin(request: { point: PointId; on?: NodeName[] }): Answer<Point | NoSuchPoint | NotReady | NoRoomToPin | NoSuchNode | NotWorker | WorkerOtherArchitecture | NoLeader>;
-    unpin(request: { point: PointId }): Answer<Point | NoSuchPoint | NoLeader>;
+    pin(request: { point: PointId; on?: NodeName[] }): Answer<Point | NoSuchPoint | NotReady | NoRoomToPin | NoSuchNode | NotWorker | WorkerOtherArchitecture | RulesNotAgreed | NoLeader>;
+    unpin(request: { point: PointId }): Answer<Point | NoSuchPoint | RulesNotAgreed | NoLeader>;
     ready(request: { point: PointId }): Answer<Point | NoSuchPoint>;
     remove(request: { point: PointId }): Answer<{ removed: PointId } | NoSuchPoint | NoLeader>;
   };
