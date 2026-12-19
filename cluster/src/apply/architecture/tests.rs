@@ -454,3 +454,6 @@ fn a_draining_worker_s_machine_that_no_other_worker_covers_stays_and_says_why() 
 
 #[path = "gic_tests.rs"]
 mod gic;
+
+#[path = "plug_tests.rs"]
+mod plug;
