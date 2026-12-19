@@ -94,13 +94,18 @@ mod tests {
         }
     }
 
-    /// On an arm64 host with KVM, which every host virtax runs on has, the
-    /// kernel is asked for real: a host with a GICv3 and its ITS, as the arm
+    /// On an arm64 host whose KVM this test can open, as every worker's host
+    /// can for the worker, the kernel is asked for real: a host with a GICv3 and its ITS, as the arm
     /// hosts virtax is tried on have, is not held.
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn an_arm64_host_with_a_gicv3_and_its_its_is_not_held() {
-        if !std::path::Path::new("/dev/kvm").exists() {
+        if let Err(error) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/kvm")
+        {
+            eprintln!("skipped: cannot open /dev/kvm: {error}");
             return;
         }
         assert_eq!(
