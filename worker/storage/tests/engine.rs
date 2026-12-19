@@ -568,7 +568,26 @@ impl Place {
     }
 
     fn worker(&self, node: &str) -> Arc<Engine> {
-        self.worker_on(node, self.base())
+        match &self.bucket {
+            Some((bucket @ TestBucket::Remote(_), settings))
+                if std::env::var_os("VIRTAX_TEST_RECORD").is_some() =>
+            {
+                self.worker_on(
+                    node,
+                    Arc::new(sent::PoolRecorded {
+                        inner: Arc::new(virtax_storage::bucket::BucketPool::new(
+                            Arc::new(sent::Recorded {
+                                inner: bucket.objects(),
+                                node: node.to_owned(),
+                            }),
+                            settings.clone(),
+                        )),
+                        node: node.to_owned(),
+                    }),
+                )
+            }
+            _ => self.worker_on(node, self.base()),
+        }
     }
 
     /// A pool volume of the place's pool for one worker, to give it as it is
@@ -4016,6 +4035,357 @@ fn a_live_layer_whose_local_copies_are_dropped_while_reads_go_on_reads_back_whol
     let engine = place.worker("worker-0");
     let disk = engine.warm(&volume).expect("warm after a restart");
     model.check(&disk);
+}
+
+/// With VIRTAX_TEST_RECORD set, through Remote: what each worker sent its
+/// store and how it was answered, what its pool was told of segments, and
+/// when each worker let a volume go; a failing test prints it beside what
+/// the store applied, in order.
+mod sent {
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Instant;
+    use virtax_storage::bucket::{
+        Condition, DeleteAnswer, ETag, Objects, ReadAnswer, Tried, WriteAnswer,
+    };
+
+    /// A worker letting a volume go: who, what, when.
+    pub type Move = (String, &'static str, Instant);
+    /// A pool told of a segment: who, what, where, how long, when.
+    pub type Told = (String, &'static str, u64, u64, Instant);
+
+    pub struct Sent {
+        pub node: String,
+        pub key: String,
+        pub what: String,
+        pub sent: Instant,
+        pub answered: Option<(Instant, String)>,
+    }
+
+    fn t0() -> Instant {
+        static T0: OnceLock<Instant> = OnceLock::new();
+        *T0.get_or_init(Instant::now)
+    }
+
+    pub fn ms(at: Instant) -> f64 {
+        at.saturating_duration_since(t0()).as_secs_f64() * 1000.0
+    }
+
+    pub fn log() -> &'static Mutex<Vec<Sent>> {
+        static LOG: OnceLock<Mutex<Vec<Sent>>> = OnceLock::new();
+        LOG.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    pub fn moves() -> &'static Mutex<Vec<Move>> {
+        static MOVES: OnceLock<Mutex<Vec<Move>>> = OnceLock::new();
+        MOVES.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    pub fn moved(node: &str, what: &'static str) {
+        let _ = t0();
+        moves()
+            .lock()
+            .expect("moves")
+            .push((node.to_owned(), what, Instant::now()));
+    }
+
+    pub struct Recorded {
+        pub inner: Arc<dyn Objects>,
+        pub node: String,
+    }
+
+    impl Recorded {
+        fn sent(&self, key: &str, what: String) -> usize {
+            let _ = t0();
+            let mut log = log().lock().expect("log");
+            log.push(Sent {
+                node: self.node.clone(),
+                key: key.to_owned(),
+                what,
+                sent: Instant::now(),
+                answered: None,
+            });
+            log.len() - 1
+        }
+
+        fn answered(at: usize, how: String) {
+            if let Some(sent) = log().lock().expect("log").get_mut(at) {
+                sent.answered = Some((Instant::now(), how));
+            }
+        }
+    }
+
+    /// A worker's pool, recorded where it is told a segment is new to it,
+    /// forgotten, given back or deleted.
+    pub struct PoolRecorded {
+        pub inner: Arc<dyn virtax_storage::engine::PoolIo>,
+        pub node: String,
+    }
+
+    pub fn told(node: &str, what: &'static str, at: u64, len: u64) {
+        let _ = t0();
+        pool_log()
+            .lock()
+            .expect("pool log")
+            .push((node.to_owned(), what, at, len, Instant::now()));
+    }
+
+    pub fn pool_log() -> &'static Mutex<Vec<Told>> {
+        static LOG: OnceLock<Mutex<Vec<Told>>> = OnceLock::new();
+        LOG.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    use virtax_storage::engine::{LetGo, PoolFailure, PoolIo, ReadDone, WriteDone};
+
+    impl PoolIo for PoolRecorded {
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+        fn refresh(&self) -> Result<u64, PoolFailure> {
+            self.inner.refresh()
+        }
+        fn block(&self) -> u32 {
+            self.inner.block()
+        }
+        fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+            self.inner.read(at, into)
+        }
+        fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+            self.inner.write(at, data)
+        }
+        fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+            self.inner.write_zeroes(at, len)
+        }
+        fn flush(&self) -> Result<(), PoolFailure> {
+            self.inner.flush()
+        }
+        fn writes_in_flight(&self) -> u64 {
+            self.inner.writes_in_flight()
+        }
+        fn reads_given_back_empty(&self) -> bool {
+            self.inner.reads_given_back_empty()
+        }
+        fn forget(&self, at: u64, len: u64) {
+            told(&self.node, "forget", at, len);
+            self.inner.forget(at, len)
+        }
+        fn fresh(&self, at: u64, len: u64) {
+            told(&self.node, "fresh", at, len);
+            self.inner.fresh(at, len)
+        }
+        fn give_back(&self, at: u64, len: u64) -> Result<LetGo, PoolFailure> {
+            told(&self.node, "give back", at, len);
+            self.inner.give_back(at, len)
+        }
+        fn deletes_given_back(&self) -> bool {
+            self.inner.deletes_given_back()
+        }
+        fn delete(&self, at: u64, len: u64) -> Result<bool, PoolFailure> {
+            told(&self.node, "delete", at, len);
+            self.inner.delete(at, len)
+        }
+        fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+            self.inner.read_then(at, len, done)
+        }
+        fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+            self.inner.write_then(at, data, done)
+        }
+        fn read_into_then(&self, at: u64, into: Vec<u8>, done: ReadDone) {
+            self.inner.read_into_then(at, into, done)
+        }
+        fn write_bytes_then(&self, at: u64, data: bytes::Bytes, done: WriteDone) {
+            self.inner.write_bytes_then(at, data, done)
+        }
+    }
+
+    fn tag(written: &Result<ETag, virtax_storage::bucket::Failure>) -> String {
+        match written {
+            Ok(tag) => format!("ok {}", tag.0),
+            Err(failure) => format!("err {failure}"),
+        }
+    }
+
+    impl Objects for Recorded {
+        fn read(
+            &self,
+            key: &str,
+            from: u64,
+            into: Vec<u8>,
+            by: std::time::Instant,
+            done: ReadAnswer,
+        ) {
+            self.inner.read(key, from, into, by, done);
+        }
+
+        fn write(
+            &self,
+            key: &str,
+            data: bytes::Bytes,
+            condition: Condition,
+            tried: Tried,
+            by: std::time::Instant,
+            done: WriteAnswer,
+        ) {
+            let at = self.sent(
+                key,
+                format!("put {condition:?} {tried:?} {} bytes", data.len()),
+            );
+            self.inner.write(
+                key,
+                data,
+                condition,
+                tried,
+                by,
+                Box::new(move |written| {
+                    Self::answered(at, tag(&written));
+                    done(written);
+                }),
+            );
+        }
+
+        fn delete(&self, key: &str, by: std::time::Instant, done: DeleteAnswer) {
+            let at = self.sent(key, String::from("delete"));
+            self.inner.delete(
+                key,
+                by,
+                Box::new(move |deleted| {
+                    Self::answered(at, format!("{deleted:?}"));
+                    done(deleted);
+                }),
+            );
+        }
+
+        fn appends(&self) -> bool {
+            self.inner.appends()
+        }
+
+        fn append(
+            &self,
+            key: &str,
+            offset: u64,
+            data: bytes::Bytes,
+            condition: Condition,
+            tried: Tried,
+            by: std::time::Instant,
+            done: WriteAnswer,
+        ) {
+            let at = self.sent(key, format!("append@{offset} {condition:?} {tried:?}"));
+            self.inner.append(
+                key,
+                offset,
+                data,
+                condition,
+                tried,
+                by,
+                Box::new(move |written| {
+                    Self::answered(at, tag(&written));
+                    done(written);
+                }),
+            );
+        }
+
+        fn head(
+            &self,
+            key: &str,
+            by: std::time::Instant,
+            done: Box<
+                dyn FnOnce(Result<Option<(u64, Option<ETag>)>, virtax_storage::bucket::Failure>)
+                    + Send,
+            >,
+        ) {
+            self.inner.head(key, by, done);
+        }
+    }
+}
+
+/// On a failure through Remote with VIRTAX_TEST_RECORD set: the moves, what
+/// the pools were told, every landing on a segment's first piece, and every
+/// landing after its sender first let the volume go (it may have taken it
+/// back since: read the moves).
+#[allow(dead_code)]
+fn proof_print(place: &Place) {
+    let Some((TestBucket::Remote(remote), _)) = &place.bucket else {
+        return;
+    };
+    let landings = remote.store.landings();
+    let log = sent::log().lock().expect("log");
+    let moves = sent::moves().lock().expect("moves");
+    for (node, what, at) in moves.iter() {
+        eprintln!("PROOF move {node} {what} at {:.1} ms", sent::ms(*at));
+    }
+    for (n, segment) in place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .segments
+        .iter()
+        .enumerate()
+        .take(8)
+    {
+        eprintln!("PROOF record segment {n}: {:?}", segment.usage);
+    }
+    let segment = place.segment;
+    for (node, what, at, len, when) in sent::pool_log().lock().expect("pool log").iter() {
+        eprintln!(
+            "PROOF pool {node} {what} segment {} (+{} bytes, len {len}) at {:.1} ms",
+            at / segment,
+            at % segment,
+            sent::ms(*when)
+        );
+    }
+    let let_go = |node: &str| {
+        moves
+            .iter()
+            .filter(|(by, ..)| by == node)
+            .map(|(_, _, at)| *at)
+            .min()
+    };
+    for landing in &landings {
+        // Its sender: the put answered with its tag, or else every one sent to
+        // that key before it landed and not answered before it.
+        let senders: Vec<&sent::Sent> = log
+            .iter()
+            .filter(|sent| sent.key == landing.key && sent.sent <= landing.at)
+            .filter(|sent| match (&sent.answered, landing.tag.is_empty()) {
+                (Some((_, how)), false) if how.starts_with("ok") => {
+                    how == &format!("ok \"{}\"", landing.tag) || how.ends_with(&landing.tag)
+                }
+                (Some((at, _)), _) => *at >= landing.at,
+                (None, _) => true,
+            })
+            .collect();
+        let first_piece = landing.key.ends_with("/00");
+        let late: Vec<&&sent::Sent> = senders
+            .iter()
+            .filter(|sent| let_go(&sent.node).is_some_and(|gone| landing.at > gone))
+            .collect();
+        if first_piece || !late.is_empty() {
+            eprintln!(
+                "PROOF landed {:.1} ms {} {} [{}] tag {}{}",
+                sent::ms(landing.at),
+                landing.what,
+                landing.key,
+                landing.condition,
+                landing.tag,
+                if late.is_empty() {
+                    ""
+                } else {
+                    "  <-- AFTER ITS SENDER LET GO"
+                }
+            );
+            for sent in &senders {
+                eprintln!(
+                    "PROOF    by {} sent {:.1} ms {} answered {:?}",
+                    sent.node,
+                    sent::ms(sent.sent),
+                    sent.what,
+                    sent.answered
+                        .as_ref()
+                        .map(|(at, how)| (format!("{:.1} ms", sent::ms(*at)), how.clone()))
+                );
+            }
+        }
+    }
 }
 
 #[path = "engine/stress.rs"]

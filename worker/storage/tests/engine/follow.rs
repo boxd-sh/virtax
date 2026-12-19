@@ -3379,6 +3379,7 @@ fn a_volume_moved_away_and_back_is_written_on_what_the_other_worker_wrote() {
     let away = first
         .release(&volume, Duration::from_secs(30))
         .expect("a release");
+    super::sent::moved("worker-0", "released");
     second
         .follow(&volume, Some(away.tail.end))
         .expect("the release's follow");
@@ -3387,6 +3388,7 @@ fn a_volume_moved_away_and_back_is_written_on_what_the_other_worker_wrote() {
         .take_over(&volume, &away.tail, false)
         .expect("a take over there");
     first.give_up_volume(&volume).expect("given up");
+    super::sent::moved("worker-0", "gave up");
     for at in 4..8u64 {
         model.write(&there, at * MIB, &pattern(at + 11, 64 << 10));
         there.flush().expect("a flush there");
@@ -3399,6 +3401,7 @@ fn a_volume_moved_away_and_back_is_written_on_what_the_other_worker_wrote() {
     let back = second
         .release(&volume, Duration::from_secs(30))
         .expect("a release back");
+    super::sent::moved("worker-1", "released");
     first
         .follow(&volume, Some(back.tail.end))
         .expect("the release's follow back");
@@ -3407,6 +3410,7 @@ fn a_volume_moved_away_and_back_is_written_on_what_the_other_worker_wrote() {
         .take_over(&volume, &back.tail, false)
         .expect("a take over back here");
     second.give_up_volume(&volume).expect("given up there");
+    super::sent::moved("worker-1", "gave up");
     for at in 8..12u64 {
         model.write(&here, at * MIB, &pattern(at + 21, 64 << 10));
         here.flush().expect("a flush here, not fenced");
@@ -3417,9 +3421,10 @@ fn a_volume_moved_away_and_back_is_written_on_what_the_other_worker_wrote() {
     first
         .release(&volume, Duration::from_secs(30))
         .map(|released| {
-            third
-                .follow(&volume, Some(released.tail.end))
-                .expect("a third follow");
+            if let Err(error) = third.follow(&volume, Some(released.tail.end)) {
+                super::proof_print(&place);
+                panic!("a third follow: {error:?}");
+            }
             switched(&place, "v-0", "worker-0", "worker-2");
             model.check(
                 &third
