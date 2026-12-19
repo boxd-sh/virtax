@@ -58,10 +58,10 @@ export interface Disks {
   list(options?: { frozen?: boolean; unused?: boolean } & Matching): Promise<Disk[]>;
   update: Update<Disk>;
 
-  /** Pins a disk: the cluster keeps all of it, every layer it reads from, on the own disk of every worker of its architecture, or of the workers given in `on`, so that a machine made from it starts without reading the pool, and placement puts such a machine on a worker that has it when it can. Of a disk that is not frozen, only what no longer changes is kept. Answers at once, with the disk as it is then (`pinned` says how far it has got); a disk pinned already is kept where this pin says from then on. Refused whole with `no-room-to-pin` when a worker's own disk has no room for all of it, with `not-ready` while the disk is being made, and with `no-such-node`, `not-a-worker` or `worker-other-architecture` for a worker given that is none of its architecture. */
+  /** Pins a disk: the cluster keeps all of it, every layer it reads from, on the own disk of every worker of its architecture, or of the workers given in `on`, so that a machine made from it starts without reading the pool, and placement puts such a machine on a worker that has it when it can. Of a disk that is not frozen, only what no longer changes is kept. Answers at once, with the disk as it is then (`pinned` says how far it has got); a disk pinned already is kept where this pin says from then on. Refused whole with `no-room-to-pin` when a worker's own disk has no room for all of it, with `not-ready` while the disk is being made, and with `no-such-node`, `not-a-worker` or `worker-other-architecture` for a worker given that is none of its architecture; and with `rules-not-agreed` while the cluster has not agreed to rules 9. */
   pin(disk: Ref<Disk>, options?: { on?: readonly NodeName[] }): Promise<Disk>;
 
-  /** Stops keeping a disk on every worker: each keeps what it has of it as any layer of the pool, while there is room. A disk that was not pinned stays as it is. */
+  /** Stops keeping a disk on every worker: each keeps what it has of it as any layer of the pool, while there is room. A disk that was not pinned stays as it is. Refused with `rules-not-agreed` while the cluster has not agreed to rules 9. */
   unpin(disk: Ref<Disk>): Promise<Disk>;
 
   remove(disk: Ref<Disk>): Promise<void>;

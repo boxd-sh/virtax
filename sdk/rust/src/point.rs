@@ -243,11 +243,12 @@ impl PointHandle {
     /// # Errors
     ///
     /// [`Missing::NoSuchPoint`](crate::Missing::NoSuchPoint) when there is none of this id,
-    /// [`Unready::Point`](crate::Unready::Point) while it is being kept,
+    /// [`Conflict::NotReady`](crate::Conflict::NotReady) while it is being kept,
     /// [`Missing::NoSuchNode`](crate::Missing::NoSuchNode), [`Invalid::NotWorker`](crate::Invalid::NotWorker) and
     /// [`Conflict::WorkerOtherArchitecture`](crate::Conflict::WorkerOtherArchitecture) for a worker named that is
-    /// none of its architecture, and [`Exhausted::NoRoomToPin`](crate::Exhausted::NoRoomToPin) when a worker's own
-    /// disk has no room for all of it: then nothing is pinned.
+    /// none of its architecture, [`Exhausted::NoRoomToPin`](crate::Exhausted::NoRoomToPin) when a worker's own
+    /// disk has no room for all of it: then nothing is pinned, and
+    /// [`Unavailable::RulesNotAgreed`](crate::Unavailable::RulesNotAgreed) while the cluster has not agreed to rules 9.
     pub fn pin(&self) -> PinPoint {
         PinPoint {
             client: self.client.clone(),
@@ -261,7 +262,8 @@ impl PointHandle {
     ///
     /// # Errors
     ///
-    /// [`Missing::NoSuchPoint`](crate::Missing::NoSuchPoint) when there is none of this id.
+    /// [`Missing::NoSuchPoint`](crate::Missing::NoSuchPoint) when there is none of this id, and
+    /// [`Unavailable::RulesNotAgreed`](crate::Unavailable::RulesNotAgreed) while the cluster has not agreed to rules 9.
     pub async fn unpin(&self) -> Result<Point, Error> {
         let request = api::UnpinRequest {
             point: self.id.clone().into(),
