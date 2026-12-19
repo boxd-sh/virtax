@@ -323,6 +323,7 @@ async fn files_and_the_console_reach_a_machine_through_its_worker() {
             .create(machine::CreateRequest {
                 start: Some(Start {
                     from: Some(start::From::Oci(Box::new(FromOci {
+                        interrupt_controller: None,
                         disk: made.id.clone(),
                         size: Some(Size {
                             cpus: 1,

@@ -101,7 +101,10 @@ fn the_totals_are_given_for_each_architecture_x86_64_first() {
                 },
                 Placed {
                     id: String::from("mch_arm"),
-                    needs: Some(Needs { architecture: arm }),
+                    needs: Some(Needs {
+                        architecture: arm,
+                        interrupt_controller: None,
+                    }),
                     ..Default::default()
                 },
             ],
@@ -117,7 +120,10 @@ fn the_totals_are_given_for_each_architecture_x86_64_first() {
                 30,
             ),
             Member {
-                has: Some(Has { architecture: arm }),
+                has: Some(Has {
+                    architecture: arm,
+                    interrupt_controllers: Vec::new(),
+                }),
                 ..member(
                     learner::Kind::Worker(virtax_cluster::proto::Worker {
                         name: String::from("w-arm"),

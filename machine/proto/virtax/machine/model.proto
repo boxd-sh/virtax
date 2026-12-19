@@ -381,6 +381,10 @@ message FromOci {
   string disk = 1;
   Size size = 2;
   Inside inside = 3;
+  // From rules 8, for an arm64 machine: its interrupt controller, said
+  // outright; when not said, gic-v3 where an arm64 worker of the cluster
+  // gives one, gic-v2 where none does.
+  optional InterruptController interrupt_controller = 4;
 }
 
 message FromEfi {
@@ -396,12 +400,21 @@ message FromEfi {
 // it, as every one made before rules 8, needs x86-64.
 message Needs {
   Architecture architecture = 1;
+  // For an arm64 machine with a gic-v2; absent for one with a gic-v3, as for
+  // every arm64 machine made before the key, and for an x86-64 machine,
+  // which needs none.
+  optional InterruptController interrupt_controller = 2;
 }
 
 // From rules 8: what a node's host has of what a machine can need, key by
 // key, in the shape of Needs.
 message Has {
   Architecture architecture = 1;
+  // For an arm64 worker that gives a GICv2: every interrupt controller its
+  // host's KVM gives a machine. Empty for one that gives a GICv3 alone, as
+  // for every arm64 worker of a build before the key, and for an x86-64
+  // worker.
+  repeated InterruptController interrupt_controllers = 2;
 }
 
 message FromPoint {
@@ -549,7 +562,25 @@ message NoRoom {
 message Lacking {
   oneof key {
     ArchitectureLacking architecture = 1;
+    InterruptControllerLacking interrupt_controller = 2;
   }
+}
+
+message InterruptControllerLacking {
+  repeated InterruptController has = 1;
+  InterruptController needs = 2;
+}
+
+// From rules 8: an arm64 machine with a gic-v2 asked for more than 8
+// processors, to start with or as the most it may be grown to.
+message GicV2Processors {
+  uint32 cpus = 1;
+}
+
+// From rules 8: an interrupt controller said for a machine that is not of
+// arm64.
+message NoInterruptControllerThere {
+  Architecture architecture = 1;
 }
 
 message ArchitectureLacking {

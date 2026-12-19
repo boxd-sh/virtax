@@ -1,7 +1,7 @@
 //! The eighth rules: what a node's host has, what a machine needs of a
 //! worker, and whether a worker covers a machine.
 
-use virtax_machine::proto::{Architecture, Has, Lacking, Needs, lacking};
+use virtax_machine::proto::{Architecture, Has, InterruptController, Lacking, Needs, lacking};
 
 use super::{Applied, Refusal, malformed, model, noted, proto};
 use crate::state::{ControlBuilds, State};
@@ -29,29 +29,150 @@ pub fn point_needs_of(point: &model::Point) -> Needs {
 fn said_none() -> Needs {
     Needs {
         architecture: not_said() as i32,
+        interrupt_controller: None,
     }
 }
 
 /// What `member` has: x86-64 for a node that has not said.
 pub fn has_of(member: &proto::Member) -> Has {
-    member.has.unwrap_or(Has {
+    member.has.clone().unwrap_or(Has {
         architecture: Architecture::X8664 as i32,
+        interrupt_controllers: Vec::new(),
+    })
+}
+
+/// The interrupt controllers `has` gives a machine: none on x86-64; on
+/// arm64 what it said, or a GICv3 alone when it said none, as a worker that
+/// gives a GICv3 alone and every worker of a build before the key do.
+pub fn gives(has: &Has) -> Vec<InterruptController> {
+    match of(has.architecture) {
+        Architecture::X8664 => Vec::new(),
+        Architecture::Arm64 if has.interrupt_controllers.is_empty() => {
+            vec![InterruptController::GicV3]
+        }
+        Architecture::Arm64 => has
+            .interrupt_controllers
+            .iter()
+            .map(|number| interrupt_controller_of(*number))
+            .collect(),
+    }
+}
+
+/// The interrupt controller `needs` needs: none for an x86-64 machine; for
+/// an arm64 one what it says, or a GICv3 when it says none.
+pub fn needed(needs: Needs) -> Option<InterruptController> {
+    match of(needs.architecture) {
+        Architecture::X8664 => None,
+        Architecture::Arm64 => Some(
+            needs
+                .interrupt_controller
+                .map_or(InterruptController::GicV3, interrupt_controller_of),
+        ),
+    }
+}
+
+/// The interrupt controller an i32 of the wire names; a GICv3 for a number
+/// no build knows.
+pub fn interrupt_controller_of(number: i32) -> InterruptController {
+    InterruptController::try_from(number).unwrap_or(InterruptController::GicV3)
+}
+
+/// An interrupt controller as the spec writes it.
+pub fn controller_word(controller: InterruptController) -> &'static str {
+    match controller {
+        InterruptController::GicV3 => "gic-v3",
+        InterruptController::GicV2 => "gic-v2",
+    }
+}
+
+/// The spec's `interruptControllerNotSaid`: a new arm64 machine whose
+/// caller says none has a GICv3 where any arm64 worker of the cluster gives
+/// one, whatever its membership, and a GICv2 where arm64 workers are members
+/// and none of them does.
+pub fn controller_not_said(state: &State) -> InterruptController {
+    let mut arm64 = state
+        .taken_order::<crate::state::Members>()
+        .filter(|member| crate::state::is_worker(member))
+        .map(has_of)
+        .filter(|has| of(has.architecture) == Architecture::Arm64)
+        .peekable();
+    if arm64.peek().is_none() {
+        return InterruptController::GicV3;
+    }
+    match arm64.any(|has| gives(&has).contains(&InterruptController::GicV3)) {
+        true => InterruptController::GicV3,
+        false => InterruptController::GicV2,
+    }
+}
+
+/// The most processors a machine with a GICv2 may have.
+pub const GIC_V2_MOST: u32 = 8;
+
+/// The needs of a new machine with its interrupt controller, judged as it
+/// is made: one said for a machine not of arm64 is refused; an arm64 one
+/// made from an image or a disk has what was said or else
+/// [`controller_not_said`]; one made from a point has the point's. A machine
+/// with a GICv2 of more than [`GIC_V2_MOST`] processors, to start with or as
+/// its most, is refused. A GICv3 is kept as nothing, as every arm64 machine
+/// had before the key.
+pub fn with_controller(
+    state: &State,
+    needs: Needs,
+    said: Option<i32>,
+    from_point: bool,
+    cpus: u32,
+    most: Option<u32>,
+) -> Result<Needs, Refusal> {
+    let architecture = of(needs.architecture);
+    if said.is_some() && architecture != Architecture::Arm64 {
+        return Err(model::NoInterruptControllerThere {
+            architecture: architecture as i32,
+        }
+        .into());
+    }
+    let controller = match (architecture, from_point) {
+        (Architecture::X8664, _) => return Ok(needs),
+        (Architecture::Arm64, true) => needed(needs).unwrap_or(InterruptController::GicV3),
+        (Architecture::Arm64, false) => {
+            said.map_or_else(|| controller_not_said(state), interrupt_controller_of)
+        }
+    };
+    if controller == InterruptController::GicV2 {
+        let asked = cpus.max(most.unwrap_or(0));
+        if asked > GIC_V2_MOST {
+            return Err(model::GicV2Processors { cpus: asked }.into());
+        }
+    }
+    Ok(Needs {
+        interrupt_controller: (controller == InterruptController::GicV2)
+            .then_some(controller as i32),
+        ..needs
     })
 }
 
 /// Every key of `needs` that `has` does not cover, in the order the keys
 /// are named: none when the worker covers the machine.
-pub fn covers(has: Has, needs: Needs) -> Vec<Lacking> {
-    let mut lacking = Vec::new();
+pub fn covers(has: &Has, needs: Needs) -> Vec<Lacking> {
     if has.architecture != needs.architecture {
-        lacking.push(Lacking {
+        return vec![Lacking {
             key: Some(lacking::Key::Architecture(model::ArchitectureLacking {
                 has: has.architecture,
                 needs: needs.architecture,
             })),
-        });
+        }];
     }
-    lacking
+    let given = gives(has);
+    match needed(needs) {
+        Some(controller) if !given.contains(&controller) => vec![Lacking {
+            key: Some(lacking::Key::InterruptController(
+                model::InterruptControllerLacking {
+                    has: given.iter().map(|given| *given as i32).collect(),
+                    needs: controller as i32,
+                },
+            )),
+        }],
+        _ => Vec::new(),
+    }
 }
 
 /// An architecture as the spec writes it.
@@ -106,6 +227,7 @@ pub fn machine_needs(
     }
     Ok(Needs {
         architecture: architecture as i32,
+        interrupt_controller: point.and_then(|needs| needs.interrupt_controller),
     })
 }
 
@@ -117,7 +239,7 @@ pub fn has_said(state: &mut State, said: proto::HasSaid) -> Applied {
         return Err(malformed("what the node's host has"));
     };
     if let Ok(member) = super::member_at(state, &said.node) {
-        if member.has != Some(has) {
+        if member.has.as_ref() != Some(&has) {
             super::in_place(state, &said.node, |member| member.has = Some(has));
         }
         return noted();
@@ -126,7 +248,7 @@ pub fn has_said(state: &mut State, said: proto::HasSaid) -> Applied {
     let Some(mut row) = known else {
         return Err(proto::NoSuchNode { node: said.node }.into());
     };
-    if row.has != Some(has) {
+    if row.has.as_ref() != Some(&has) {
         row.has = Some(has);
         let Ok(_) = state.put::<ControlBuilds>(row);
     }

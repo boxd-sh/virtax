@@ -221,7 +221,7 @@ fn a_tie_in_placement_goes_to_the_worker_that_joined_first_from_the_fifth_rules(
         ..Default::default()
     };
     let need = place::Need {
-        architecture: None,
+        needs: None,
         cpus: 1,
         memory: 1 << 30,
         reach: place::Reach::Anywhere,

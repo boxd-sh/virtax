@@ -1,29 +1,71 @@
-//! Whether this host can give an arm64 machine its interrupt controller: a
-//! GICv3 with its ITS, as the host's KVM offers them. Every arm64 machine has
-//! one, so a host without it runs no machine, and its worker says it is held
-//! up and takes none (onArm64 in the spec's vmm).
+//! Which interrupt controllers this host can give an arm64 machine, as the
+//! host's KVM offers them: a GICv3 with its ITS, a GICv2, or both. A host
+//! that gives neither runs no machine, and its worker says it is held up and
+//! takes none (InterruptController in the spec).
 
-/// What the worker says holds it up on a host whose KVM offers no GICv3 with
-/// an ITS.
-pub const NONE_HELD: &str = "this host has no GICv3 with an ITS, so it runs no machine";
+use virtax_machine::proto::InterruptController;
 
-/// What holds this worker up for its interrupt controller: on arm64, the
-/// words of [`NONE_HELD`] when the host's KVM cannot make a GICv3 and an ITS,
-/// or cannot be asked; none on x86-64, which needs neither.
-pub fn held() -> Option<String> {
-    (!offered()).then(|| String::from(NONE_HELD))
+/// What the worker says holds it up on a host whose KVM offers neither a
+/// GICv3 with an ITS nor a GICv2.
+pub const NONE_HELD: &str =
+    "this host has no GICv3 with an ITS and no GICv2, so it runs no machine";
+
+/// What this host gives a machine of its interrupt controllers, asked of its
+/// KVM once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Given {
+    /// Every interrupt controller the host gives: none on x86-64.
+    pub controllers: Vec<InterruptController>,
+    /// Whether the host is arm64, where a machine needs one.
+    pub arm64: bool,
+}
+
+impl Given {
+    /// What the host gives, asked of its KVM.
+    pub fn asked() -> Self {
+        Self {
+            controllers: offered(),
+            arm64: cfg!(target_arch = "aarch64"),
+        }
+    }
+
+    /// What holds this worker up for its interrupt controller: on arm64, the
+    /// words of [`NONE_HELD`] when the host gives neither; none on x86-64,
+    /// which needs neither.
+    pub fn held(&self) -> Option<String> {
+        (self.arm64 && self.controllers.is_empty()).then(|| String::from(NONE_HELD))
+    }
+
+    /// The list the worker says with what it has: empty when the host gives
+    /// a GICv3 alone, as every arm64 worker said before a GICv2 was known,
+    /// so that the GICv3 way says exactly what it said; every controller it
+    /// gives otherwise.
+    pub fn said(&self) -> Vec<i32> {
+        match self.controllers.as_slice() {
+            [InterruptController::GicV3] | [] => Vec::new(),
+            given => given.iter().map(|given| *given as i32).collect(),
+        }
+    }
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-fn offered() -> bool {
-    true
+fn offered() -> Vec<InterruptController> {
+    Vec::new()
 }
 
-/// Whether the host's KVM makes a GICv3 and its ITS: asked of a new VM by
-/// test, so that nothing is made and nothing is kept.
+/// What the host's KVM makes: a GICv3 and its ITS, a GICv2, asked of a new
+/// VM by test, so that nothing is made and nothing is kept. Nothing when KVM
+/// cannot be asked.
 #[cfg(target_arch = "aarch64")]
-fn offered() -> bool {
-    kvm::offers(&[kvm::VGIC_V3, kvm::VGIC_ITS]).unwrap_or(false)
+fn offered() -> Vec<InterruptController> {
+    let mut given = Vec::new();
+    if kvm::offers(&[kvm::VGIC_V3, kvm::VGIC_ITS]).unwrap_or(false) {
+        given.push(InterruptController::GicV3);
+    }
+    if kvm::offers(&[kvm::VGIC_V2]).unwrap_or(false) {
+        given.push(InterruptController::GicV2);
+    }
+    given
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -31,6 +73,7 @@ mod kvm {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     /// KVM's device types, as linux/kvm.h numbers them.
+    pub const VGIC_V2: u32 = 5;
     pub const VGIC_V3: u32 = 7;
     pub const VGIC_ITS: u32 = 8;
     const CREATE_DEVICE_TEST: u32 = 1;
@@ -87,19 +130,50 @@ mod kvm {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn an_x86_64_host_is_never_held_for_its_interrupt_controller() {
-        if cfg!(not(target_arch = "aarch64")) {
-            assert_eq!(super::held(), None);
+    use super::{Given, NONE_HELD};
+    use virtax_machine::proto::InterruptController::{GicV2, GicV3};
+
+    fn arm64(controllers: Vec<virtax_machine::proto::InterruptController>) -> Given {
+        Given {
+            controllers,
+            arm64: true,
         }
+    }
+
+    #[test]
+    fn an_x86_64_host_is_never_held_and_says_no_interrupt_controller() {
+        let given = Given {
+            controllers: Vec::new(),
+            arm64: false,
+        };
+        assert_eq!(given.held(), None);
+        assert!(given.said().is_empty());
+    }
+
+    #[test]
+    fn an_arm64_host_is_held_only_when_it_gives_neither() {
+        assert_eq!(arm64(Vec::new()).held().as_deref(), Some(NONE_HELD));
+        assert_eq!(arm64(vec![GicV3]).held(), None);
+        assert_eq!(arm64(vec![GicV2]).held(), None);
+        assert_eq!(arm64(vec![GicV3, GicV2]).held(), None);
+    }
+
+    #[test]
+    fn a_gicv3_alone_is_said_as_nothing_as_before_and_a_gicv2_is_said() {
+        assert!(arm64(vec![GicV3]).said().is_empty());
+        assert_eq!(arm64(vec![GicV2]).said(), vec![GicV2 as i32]);
+        assert_eq!(
+            arm64(vec![GicV3, GicV2]).said(),
+            vec![GicV3 as i32, GicV2 as i32]
+        );
     }
 
     /// On an arm64 host whose KVM this test can open, as every worker's host
     /// can for the worker, the kernel is asked for real: a host with a GICv3 and its ITS, as the arm
-    /// hosts virtax is tried on have, is not held.
+    /// hosts virtax is tried on have, gives one and is not held.
     #[cfg(target_arch = "aarch64")]
     #[test]
-    fn an_arm64_host_with_a_gicv3_and_its_its_is_not_held() {
+    fn an_arm64_host_with_a_gicv3_and_its_its_gives_it() {
         if let Err(error) = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -108,18 +182,16 @@ mod tests {
             eprintln!("skipped: cannot open /dev/kvm: {error}");
             return;
         }
-        assert_eq!(
-            super::kvm::offers(&[super::kvm::VGIC_V3, super::kvm::VGIC_ITS]).ok(),
-            Some(true)
-        );
-        assert_eq!(super::held(), None);
+        let given = Given::asked();
+        assert!(given.controllers.contains(&GicV3), "{given:?}");
+        assert_eq!(given.held(), None);
     }
 
     #[test]
     fn the_words_say_what_is_missing_and_what_follows() {
         assert_eq!(
-            super::NONE_HELD,
-            "this host has no GICv3 with an ITS, so it runs no machine"
+            NONE_HELD,
+            "this host has no GICv3 with an ITS and no GICv2, so it runs no machine"
         );
     }
 }

@@ -109,6 +109,7 @@ fn size(cpus: u32, memory: u64) -> Option<model::Size> {
 fn oci(size: Option<model::Size>, inside: Option<model::Inside>) -> Option<model::Start> {
     Some(model::Start {
         from: Some(model::start::From::Oci(Box::new(model::FromOci {
+            interrupt_controller: None,
             disk: s("dsk_x"),
             size,
             inside,
@@ -289,6 +290,7 @@ async fn machine_requests_name_what_they_leave_out() {
         "start.oci.disk",
         m.create(create(Some(model::Start {
             from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                interrupt_controller: None,
                 disk: s(""),
                 size: size(1, 1 << 30),
                 inside: None,

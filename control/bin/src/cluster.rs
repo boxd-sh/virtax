@@ -86,7 +86,7 @@ fn controls(api: &Api) -> Vec<Control> {
                     .map(|row| *row.applies()),
                 cpus: row.and_then(|row| row.cpus),
                 memory_total: row.and_then(|row| row.memory_total),
-                has: row.and_then(|row| row.has),
+                has: row.and_then(|row| row.has.clone()),
             }
         })
         .collect()
@@ -124,15 +124,32 @@ impl Api {
             }
         }
     }
-    /// The members, each with what holds it up as it last said.
+    /// The members, each with what holds it up as it last said, and an
+    /// arm64 worker with every interrupt controller it gives said, a GICv3
+    /// for one that says none.
     fn with_held(&self, members: Vec<Member>) -> Vec<Member> {
         members
             .into_iter()
             .map(|mut member| {
                 member.held = self.cluster.held_by(member_name(&member));
+                gives_said(&mut member);
                 member
             })
             .collect()
+    }
+}
+
+/// `member` with the interrupt controllers it gives said, when it is a
+/// worker of arm64: what the cluster keeps as none is a GICv3 alone.
+fn gives_said(member: &mut Member) {
+    if !virtax_cluster::state::is_worker(member) {
+        return;
+    }
+    if let Some(has) = member.has.as_mut() {
+        has.interrupt_controllers = virtax_cluster::apply::architecture::gives(has)
+            .into_iter()
+            .map(|given| given as i32)
+            .collect();
     }
 }
 
@@ -966,5 +983,7 @@ fn by_architecture(
         .collect()
 }
 
+#[cfg(test)]
+mod gives_tests;
 #[cfg(test)]
 mod totals_tests;

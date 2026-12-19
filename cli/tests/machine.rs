@@ -457,9 +457,10 @@ impl m::machine_server::Machine for Fake {
                     &ORDER,
                     format!("create efi architecture={:?}", efi.architecture),
                 );
-                machine.needs = efi
-                    .architecture
-                    .map(|architecture| model::Needs { architecture });
+                machine.needs = efi.architecture.map(|architecture| model::Needs {
+                    architecture,
+                    interrupt_controller: None,
+                });
             }
             _ => {}
         }

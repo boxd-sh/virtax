@@ -69,6 +69,7 @@ async fn main() {
         ["drive", at, x86, arm] => drive(at, x86, arm).await,
         ["join", at, name, address] => join(at, name, address).await,
         ["raised", at, machine, on] => raised(at, machine, on).await,
+        ["gic", at, v3, v2, both] => gic(at, v3, v2, both).await,
         ["stand-in", control, name, at, arch, to] => stand_in(control, name, at, arch, to).await,
         _ => Err(
             "mixed drive API WORKER_X86 WORKER_ARM | mixed stand-in CONTROL NAME AT ARCH TO".into(),
@@ -109,8 +110,18 @@ async fn join(at: &str, name: &str, address: &str) -> Result<(), Failed> {
 // The stand-in worker.
 
 async fn stand_in(control: &str, name: &str, at: &str, arch: &str, to: &str) -> Result<(), Failed> {
+    // GIC says which interrupt controllers an arm64 stand-in gives: v2 a
+    // GICv2 alone, both a GICv3 and a GICv2; a GICv3 alone, said as nothing,
+    // when not set.
+    let v3 = model::InterruptController::GicV3 as i32;
+    let v2 = model::InterruptController::GicV2 as i32;
     let has = model::Has {
         architecture: architecture(arch)? as i32,
+        interrupt_controllers: match std::env::var("GIC").as_deref() {
+            Ok("v2") => vec![v2],
+            Ok("both") => vec![v3, v2],
+            _ => Vec::new(),
+        },
     };
     let to: u32 = to.parse()?;
     let key: virtax_cluster::configuration::NodeKey =
@@ -143,7 +154,7 @@ async fn stand_in(control: &str, name: &str, at: &str, arch: &str, to: &str) -> 
             .usage(cluster::UsageRequest {
                 from: String::from(name),
                 usage: Some(cluster::Usage {
-                    has: Some(has),
+                    has: Some(has.clone()),
                     cpus: room.0,
                     memory_total: room.1,
                     memory_in_use: Some(1 << 30),
@@ -269,6 +280,7 @@ where
 fn oci(disk: &str) -> model::Start {
     model::Start {
         from: Some(model::start::From::Oci(Box::new(model::FromOci {
+            interrupt_controller: None,
             disk: String::from(disk),
             size: Some(model::Size {
                 cpus: 1,
@@ -350,6 +362,30 @@ impl Driving {
             .map(tonic::Response::into_inner)
     }
 
+    async fn with_controller(
+        &mut self,
+        disk: &str,
+        on: Option<&str>,
+        controller: Option<model::InterruptController>,
+        cpus: u32,
+    ) -> Result<cluster::Placed, Status> {
+        let mut start = oci(disk);
+        if let Some(model::start::From::Oci(oci)) = start.from.as_mut() {
+            oci.interrupt_controller = controller.map(|one| one as i32);
+            if let Some(size) = oci.size.as_mut() {
+                size.cpus = cpus;
+            }
+        }
+        self.machines
+            .create(machine::CreateRequest {
+                start: Some(start),
+                on: on.map(String::from),
+                ..Default::default()
+            })
+            .await
+            .map(tonic::Response::into_inner)
+    }
+
     async fn runs(&mut self, id: &str) -> Result<cluster::Placed, Failed> {
         let machines = &mut self.machines;
         until(&format!("machine {id} running"), || {
@@ -392,6 +428,137 @@ async fn drive(at: &str, x86: &str, arm: &str) -> Result<(), Failed> {
             return Err(format!("the proof needs rules 7 or 8, the cluster is at {other}").into());
         }
     }
+    println!("PASS");
+    Ok(())
+}
+
+/// The interrupt controller, with three arm64 workers: `v3` gives a GICv3
+/// alone, `v2` a GICv2 alone, `both` both. A machine whose caller says none
+/// has a GICv3 while a worker gives one; one said to have a GICv2 goes only
+/// where a GICv2 is given, moves between such workers and never to a GICv3
+/// alone; and one of more than 8 processors with a GICv2, or an interrupt
+/// controller said for an x86-64 machine, is refused.
+async fn gic(at: &str, v3: &str, v2: &str, both: &str) -> Result<(), Failed> {
+    use model::InterruptController::{GicV2, GicV3};
+    let api = channel(at, PORT)?;
+    let proof = proof()?;
+    let mut driving = Driving {
+        cluster: ClusterClient::with_interceptor(api.clone(), proof.clone()),
+        disks: DiskClient::with_interceptor(api.clone(), proof.clone()),
+        machines: MachineClient::with_interceptor(api, proof),
+    };
+    for (name, gives) in [
+        (v2, vec![GicV2 as i32]),
+        (both, vec![GicV3 as i32, GicV2 as i32]),
+    ] {
+        let cluster = &driving.cluster;
+        until(&format!("{name} to say it gives {gives:?}"), || {
+            let cluster = cluster.clone();
+            let gives = gives.clone();
+            async move {
+                let member = member(cluster, String::from(name)).await?;
+                (member.has?.interrupt_controllers == gives && member.held.is_none()).then_some(())
+            }
+        })
+        .await?;
+    }
+    ok(&format!("{v2} gives a gic-v2 alone and {both} gives both"));
+
+    let disk = driving.image_disk(Some(Architecture::Arm64)).await?;
+    let default = driving.running(&disk.id, None).await?;
+    let default = driving.runs(&default.id).await?;
+    let said = default.needs.and_then(|needs| needs.interrupt_controller);
+    if said != Some(GicV3 as i32) || default.on.as_deref() == Some(v2) {
+        return Err(format!("a machine said nothing of: {said:?} on {:?}", default.on).into());
+    }
+    ok(&format!(
+        "a machine whose caller says none has a gic-v3 and runs on {}",
+        default.on.as_deref().unwrap_or("?")
+    ));
+
+    let disk = driving.image_disk(Some(Architecture::Arm64)).await?;
+    let named = driving
+        .with_controller(&disk.id, Some(v3), Some(GicV2), 1)
+        .await
+        .err()
+        .ok_or("a machine with a gic-v2 was taken by a worker of a gic-v3 alone")?;
+    let why = no_room(&named)?.why.unwrap_or_default();
+    if why != format!("{v3} gives gic-v3 and the machine needs gic-v2") {
+        return Err(format!("named on {v3}: {why}").into());
+    }
+    ok(&format!("a gic-v2 machine named on {v3}: {why}"));
+
+    let big = driving
+        .with_controller(&disk.id, None, Some(GicV2), 9)
+        .await
+        .err()
+        .ok_or("a machine with a gic-v2 and 9 processors was made")?;
+    if detail::<model::GicV2Processors>(&big, "virtax.machine.GicV2Processors").map(|it| it.cpus)
+        != Some(9)
+    {
+        return Err(format!("9 processors with a gic-v2: {big:?}").into());
+    }
+    ok(&format!("9 processors with a gic-v2: {}", big.message()));
+
+    let x86_disk = driving.image_disk(None).await?;
+    let x86 = driving
+        .with_controller(&x86_disk.id, None, Some(GicV3), 1)
+        .await
+        .err()
+        .ok_or("an x86-64 machine was made with an interrupt controller")?;
+    if detail::<model::NoInterruptControllerThere>(
+        &x86,
+        "virtax.machine.NoInterruptControllerThere",
+    )
+    .is_none()
+    {
+        return Err(format!("an interrupt controller for x86-64: {x86:?}").into());
+    }
+    ok(&format!(
+        "an interrupt controller said for x86-64: {}",
+        x86.message()
+    ));
+
+    let placed = driving
+        .with_controller(&disk.id, Some(v2), Some(GicV2), 2)
+        .await?;
+    let runs = driving.runs(&placed.id).await?;
+    if runs.on.as_deref() != Some(v2) {
+        return Err(format!("the gic-v2 machine runs on {:?}", runs.on).into());
+    }
+    ok(&format!("machine {} with a gic-v2 runs on {v2}", runs.id));
+
+    let refused = driving
+        .machines
+        .r#move(machine::MoveRequest {
+            machine: runs.id.clone(),
+            to: Some(String::from(v3)),
+            held_still_at_most: None,
+        })
+        .await
+        .err()
+        .ok_or("a machine with a gic-v2 was moved to a worker of a gic-v3 alone")?;
+    let why = no_room(&refused)?.why.unwrap_or_default();
+    if why != format!("{v3} gives gic-v3 and the machine needs gic-v2") {
+        return Err(format!("a move to {v3}: {why}").into());
+    }
+    ok(&format!("a move from gic-v2 to a gic-v3 alone: {why}"));
+
+    let moving = driving
+        .machines
+        .r#move(machine::MoveRequest {
+            machine: runs.id.clone(),
+            to: Some(String::from(both)),
+            held_still_at_most: None,
+        })
+        .await?
+        .into_inner();
+    if moving.moving.as_deref() != Some(both) {
+        return Err(format!("the move to {both}: {:?}", moving.moving).into());
+    }
+    ok(&format!(
+        "a move between two workers that give a gic-v2: {v2} to {both}"
+    ));
     println!("PASS");
     Ok(())
 }

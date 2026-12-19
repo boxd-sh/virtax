@@ -6,9 +6,9 @@ pub struct Need {
     pub cpus: u32,
     pub memory: u64,
     pub reach: Reach,
-    /// From the eighth rules: the architecture the machine needs of its
-    /// worker. None below them, where no worker is told apart by it.
-    pub architecture: Option<i32>,
+    /// From the eighth rules: what the machine needs of its worker. None
+    /// below them, where no worker is told apart by it.
+    pub needs: Option<model::Needs>,
 }
 
 /// What a machine's nets need of the worker it goes on: nothing, or an
@@ -44,7 +44,7 @@ impl Need {
                     .iter()
                     .filter_map(|device| device.kind.as_ref()),
             ),
-            architecture: None,
+            needs: None,
         })
     }
 
@@ -52,8 +52,7 @@ impl Need {
     /// eighth rules what it needs of a worker.
     pub fn of_machine(state: &State, machine: &proto::Placed) -> Self {
         Self {
-            architecture: crate::rules::eighth(state)
-                .then(|| super::architecture::needs_of(machine).architecture),
+            needs: crate::rules::eighth(state).then(|| super::architecture::needs_of(machine)),
             ..Self::of(machine.shape.as_ref())
         }
     }
@@ -204,8 +203,8 @@ fn room(state: &State, member: &proto::Member, need: Need) -> Option<Room> {
     if need.reach == Reach::Fabric && !super::fabric::carries(state, member) {
         return None;
     }
-    if let Some(architecture) = need.architecture
-        && super::architecture::has_of(member).architecture != architecture
+    if let Some(needs) = need.needs
+        && !super::architecture::covers(&super::architecture::has_of(member), needs).is_empty()
     {
         return None;
     }
@@ -242,17 +241,19 @@ pub fn grows(state: &State, worker: &str, cpus: u32, more: u64) -> Result<(), Re
     }
 }
 
-/// Whether the architecture is what keeps a machine of `need` off: some
-/// worker of the cluster is of another architecture than the machine. In a
-/// cluster whose workers are all of the machine's, a refusal says what it
-/// said before the eighth rules.
-fn by_architecture(state: &State, need: Need) -> Option<i32> {
-    let architecture = need.architecture?;
+/// Whether what the machine needs is what keeps a machine of `need` off:
+/// some worker of the cluster does not cover it. In a cluster whose workers
+/// all cover the machine, a refusal says what it said before the eighth
+/// rules.
+fn by_architecture(state: &State, need: Need) -> Option<model::Needs> {
+    let needs = need.needs?;
     state
         .taken_order::<Members>()
         .filter(|member| crate::state::is_worker(member))
-        .any(|member| super::architecture::has_of(member).architecture != architecture)
-        .then_some(architecture)
+        .any(|member| {
+            !super::architecture::covers(&super::architecture::has_of(member), needs).is_empty()
+        })
+        .then_some(needs)
 }
 
 /// Why `member`, of the machine's architecture, cannot take a machine of
@@ -278,17 +279,31 @@ fn why_not(state: &State, member: &proto::Member, need: Need) -> &'static str {
     "full"
 }
 
-/// The answer when no worker of a machine's own architecture can take it,
-/// in a cluster with workers of another: the architecture, and why each of
-/// its workers cannot.
-fn no_worker_of(state: &State, architecture: i32, need: Need, not: Option<&str>) -> Refusal {
-    let word = super::architecture::word(super::architecture::of(architecture));
-    let ours: Vec<String> = state
+/// The answer when no worker that covers a machine can take it, in a
+/// cluster with workers that do not: the architecture, with the interrupt
+/// controller when some worker of the architecture does not give it, and
+/// why each worker that covers the machine cannot.
+fn no_worker_of(state: &State, needs: model::Needs, need: Need, not: Option<&str>) -> Refusal {
+    use super::architecture::{controller_word, covers, has_of, needed, word};
+    let architecture = needs.architecture;
+    let word = word(super::architecture::of(architecture));
+    let of_it: Vec<&proto::Member> = state
         .taken_order::<Members>()
         .filter(|member| {
-            crate::state::is_worker(member)
-                && super::architecture::has_of(member).architecture == architecture
+            crate::state::is_worker(member) && has_of(member).architecture == architecture
         })
+        .collect();
+    let with = needed(needs)
+        .filter(|_| {
+            of_it
+                .iter()
+                .any(|member| !covers(&has_of(member), needs).is_empty())
+        })
+        .map(controller_word);
+    let ours: Vec<String> = of_it
+        .iter()
+        .copied()
+        .filter(|member| covers(&has_of(member), needs).is_empty())
         .filter_map(|member| {
             let name = member_name(member)?;
             let why = match (not == Some(name), member.membership()) {
@@ -298,9 +313,16 @@ fn no_worker_of(state: &State, architecture: i32, need: Need, not: Option<&str>)
             Some(format!("{name} is {why}"))
         })
         .collect();
-    let why = match ours.is_empty() {
-        true => format!("no worker of {word} is a member"),
-        false => format!(
+    let why = match (ours.is_empty(), with) {
+        (true, Some(controller)) if !of_it.is_empty() => {
+            format!("no worker of {word} gives a {controller}")
+        }
+        (true, _) => format!("no worker of {word} is a member"),
+        (false, Some(controller)) => format!(
+            "no worker of {word} with a {controller} can take the machine: {}",
+            ours.join(", ")
+        ),
+        (false, None) => format!(
             "no worker of {word} can take the machine: {}",
             ours.join(", ")
         ),
@@ -328,8 +350,8 @@ pub fn pick(state: &State, need: Need, not: Option<&str>) -> Result<String, Refu
         .min_by(|(a, _, one), (b, _, other)| before(*one, *other).then(a.cmp(b)))
         .and_then(|(_, member, _)| member_name(member).map(String::from));
     picked.ok_or_else(|| {
-        if let Some(architecture) = by_architecture(state, need) {
-            return no_worker_of(state, architecture, need, not);
+        if let Some(needs) = by_architecture(state, need) {
+            return no_worker_of(state, needs, need, not);
         }
         let only_the_fabric = need.reach == Reach::Fabric
             && candidates
@@ -361,17 +383,30 @@ fn only_the_fabric(state: &State, worker: &str, need: Need) -> bool {
 
 pub fn check(state: &State, worker: &str, need: Need) -> Result<(), Refusal> {
     let member = worker_at(state, worker)?;
-    if let Some(architecture) = need.architecture {
+    if let Some(needs) = need.needs {
+        use super::architecture::{controller_word, gives, interrupt_controller_of, of, word};
         let has = super::architecture::has_of(member);
-        let lacks = super::architecture::covers(has, model::Needs { architecture });
-        if !lacks.is_empty() {
-            let word = |number: i32| super::architecture::word(super::architecture::of(number));
+        let lacks = super::architecture::covers(&has, needs);
+        let why = match lacks.first().and_then(|lacking| lacking.key.as_ref()) {
+            None => None,
+            Some(model::lacking::Key::Architecture(_)) => Some(format!(
+                "{worker} is {} and the machine is {}",
+                word(of(has.architecture)),
+                word(of(needs.architecture))
+            )),
+            Some(model::lacking::Key::InterruptController(lacking)) => Some(format!(
+                "{worker} gives {} and the machine needs {}",
+                gives(&has)
+                    .into_iter()
+                    .map(controller_word)
+                    .collect::<Vec<_>>()
+                    .join(" and "),
+                controller_word(interrupt_controller_of(lacking.needs))
+            )),
+        };
+        if let Some(why) = why {
             return Err(model::NoRoom {
-                why: Some(format!(
-                    "{worker} is {} and the machine is {}",
-                    word(has.architecture),
-                    word(architecture)
-                )),
+                why: Some(why),
                 lacks,
             }
             .into());

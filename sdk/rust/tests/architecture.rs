@@ -81,6 +81,7 @@ async fn what_a_machine_or_a_point_needs_is_x86_64_when_the_cluster_says_nothing
     let mut arm = placed("mch_arm", model::Phase::Running);
     arm.needs = Some(model::Needs {
         architecture: model::Architecture::Arm64 as i32,
+        interrupt_controller: None,
     });
     fake.state.put(arm);
     let old = client.machine("mch_old").get().await.unwrap();
@@ -99,6 +100,7 @@ async fn what_a_machine_or_a_point_needs_is_x86_64_when_the_cluster_says_nothing
                 of: "mch_arm".into(),
                 needs: needs.map(|architecture| model::Needs {
                     architecture: architecture as i32,
+                    interrupt_controller: None,
                 }),
                 ..Default::default()
             },
@@ -164,6 +166,7 @@ async fn a_node_says_its_architecture_and_the_totals_say_each_one() {
     let (fake, client) = Fake::start().await;
     let arm = model::Has {
         architecture: model::Architecture::Arm64 as i32,
+        interrupt_controllers: Vec::new(),
     };
     let worker = |name: &str, has: Option<model::Has>| cluster::Member {
         has,
@@ -181,7 +184,7 @@ async fn a_node_says_its_architecture_and_the_totals_say_each_one() {
             controls: vec![
                 cluster::Control {
                     name: "ctl-0".into(),
-                    has: Some(arm),
+                    has: Some(arm.clone()),
                     ..Default::default()
                 },
                 cluster::Control {
@@ -190,7 +193,7 @@ async fn a_node_says_its_architecture_and_the_totals_say_each_one() {
                 },
             ],
             members: vec![
-                worker("worker-1", Some(arm)),
+                worker("worker-1", Some(arm.clone())),
                 worker("worker-2", None),
                 cluster::Member {
                     has: Some(arm),
@@ -309,7 +312,10 @@ async fn an_architecture_is_written_in_json_by_the_spec_s_names() {
 #[tokio::test]
 async fn an_architecture_this_build_does_not_know_is_none_it_names() {
     let (fake, client) = Fake::start().await;
-    let newer = model::Has { architecture: 7 };
+    let newer = model::Has {
+        architecture: 7,
+        interrupt_controllers: Vec::new(),
+    };
     fake.answer(
         "Cluster.Nodes",
         &c::NodesAnswer {

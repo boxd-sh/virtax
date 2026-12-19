@@ -173,6 +173,7 @@ async fn a_moving_machine_its_host_and_its_network_are_the_same_json_as_the_apis
     placed.held_still_at_most = Some(50);
     placed.needs = Some(model::Needs {
         architecture: model::Architecture::X8664.into(),
+        interrupt_controller: None,
     });
     fake.state.put(placed.clone());
     let got = serde_json::to_value(client.machine("mch_1").get().await.unwrap()).unwrap();

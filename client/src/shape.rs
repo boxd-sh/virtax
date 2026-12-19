@@ -1174,6 +1174,7 @@ mod tests {
         cluster::Placed {
             needs: Some(machine::Needs {
                 architecture: machine::Architecture::X8664.into(),
+                interrupt_controller: None,
             }),
             arriving: None,
             id: "mac-1".into(),
@@ -2248,11 +2249,15 @@ mod tests {
         let said = cluster::Member {
             has: Some(machine::Has {
                 architecture: machine::Architecture::Arm64.into(),
+                interrupt_controllers: Vec::new(),
             }),
             ..member()
         };
         let shaped = answer(&said, "virtax.cluster.Member");
-        assert_eq!(shaped["has"], json!({ "architecture": "arm64" }));
+        assert_eq!(
+            shaped["has"],
+            json!({ "architecture": "arm64", "interruptControllers": [] })
+        );
         assert!(shaped.get("architecture").is_none());
         assert_eq!(
             wire::<cluster::Member>(&shaped, "virtax.cluster.Member"),
@@ -2271,6 +2276,7 @@ mod tests {
             }),
             has: Some(machine::Has {
                 architecture: machine::Architecture::Arm64.into(),
+                interrupt_controllers: Vec::new(),
             }),
             ..member()
         };
@@ -2287,6 +2293,7 @@ mod tests {
             at: "10.0.0.3".into(),
             has: Some(machine::Has {
                 architecture: machine::Architecture::X8664.into(),
+                interrupt_controllers: Vec::new(),
             }),
             ..Default::default()
         };
@@ -2367,6 +2374,7 @@ mod tests {
         let arm = cluster::Placed {
             needs: Some(machine::Needs {
                 architecture: machine::Architecture::Arm64.into(),
+                interrupt_controller: None,
             }),
             ..placed()
         };

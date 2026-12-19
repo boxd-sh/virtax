@@ -130,6 +130,7 @@ fn a_machine_of_the_disk(state: &mut State) -> Outcome {
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                    interrupt_controller: None,
                     disk: String::from("d1"),
                     size: Some(model::Size {
                         cpus: 1,

@@ -437,6 +437,13 @@ impl Service for Api {
         {
             return Err(self.rules_not_agreed(&state, virtax_cluster::rules::EIGHTH));
         }
+        if let Some(start::From::Oci(oci)) =
+            request.start.as_ref().and_then(|start| start.from.as_ref())
+            && oci.interrupt_controller.is_some()
+            && !virtax_cluster::rules::eighth(&state)
+        {
+            return Err(self.rules_not_agreed(&state, virtax_cluster::rules::EIGHTH));
+        }
         let devices = self.new_devices(&state, kinds)?;
         self.propose(Change::CreateMachine(CreateMachine {
             id: new_id(Kind::Machine)?,
