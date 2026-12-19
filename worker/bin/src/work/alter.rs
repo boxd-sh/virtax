@@ -206,8 +206,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         .with_context(|| format!("disk {} cannot be taken away", disk.name))?;
                 }
                 false if self.telling_for() > STILL_AFTER => in_use.push(disk.name.0.clone()),
+                // At debug: alter runs at every change of the state, and this
+                // holds until init lets go; past STILL_AFTER the machine says
+                // the disk is in use, once, as what it waits for.
                 false => {
-                    tracing::info!(%id, block = %disk.name, "the block leaves once init has let go of it");
+                    tracing::debug!(%id, block = %disk.name, "the block leaves once init has let go of it");
                 }
             }
         }
