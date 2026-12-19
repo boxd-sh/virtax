@@ -95,6 +95,9 @@ pub struct Last {
 pub enum NotRun {
     Refused(String),
     Lost(String),
+    /// This worker cannot run the machine at all: it could not open its disks
+    /// and has let go of everything it had of them.
+    Cannot(String),
 }
 
 /// What one call of a round's pages came to here.
@@ -231,6 +234,11 @@ fn cannot_run_here(machine: &str, why: String) -> Status {
             why,
         },
     )
+}
+
+#[cfg(test)]
+pub(crate) fn cannot_run_here_for_tests(machine: &str, why: String) -> Status {
+    cannot_run_here(machine, why)
 }
 
 fn no_such_assets(seen: &str) -> Status {
@@ -557,6 +565,7 @@ impl Workers for Peers {
             .map_err(|not| match not {
                 NotRun::Refused(why) => Status::failed_precondition(why),
                 NotRun::Lost(why) => Status::not_found(why),
+                NotRun::Cannot(why) => cannot_run_here(&machine, why),
             })?;
         Ok(Response::new(wire::RunAnswer {
             machine,

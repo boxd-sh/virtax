@@ -7,6 +7,7 @@ mod redirected;
 mod restarted;
 mod transport;
 mod unfrozen;
+mod unopened;
 mod unsaved;
 
 /// A worker a machine is moving to, with the machine expected and its regions
