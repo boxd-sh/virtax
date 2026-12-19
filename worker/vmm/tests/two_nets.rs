@@ -68,7 +68,7 @@ fn fittings(disk: &Path, taps: &[(&str, &str)]) -> Fittings {
         boot: fitting::Boot::Kernel {
             kernel: wanted("VIRTAX_TRY_KERNEL").into(),
             command_line: format!(
-                "console=ttyAMA0 panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root -- --library {}",
+                "console=ttyS0 panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root -- --library {}",
                 wanted("VIRTAX_TRY_LIBRARY")
             ),
             initramfs: None,
