@@ -1038,57 +1038,48 @@ fn a_pools_failed_answers_are_counted_by_kind() {
     assert_eq!(pool.counts().failed.refused, 1, "the fence's refusal");
 }
 
-/// The sequence the fence is for: a worker's first put of a piece is answered
-/// late, asked again, and given up; the segment is not given back while it
-/// is on its way or asked again, nor until the request's deadline has passed
-/// since it was given up. Only then may a second worker write the segment,
-/// and its bytes are what the bucket keeps.
+/// A put answered late whose try lands later still: its segment is not given
+/// back until that try has landed, though the put was taken on asking again
+/// and is on its way no more. Only then does a second worker write it, and
+/// the second worker's bytes are what the bucket keeps.
 #[test]
-fn a_put_answered_late_holds_its_segment_until_it_cannot_land() {
+fn a_put_whose_try_lands_late_holds_its_segment_until_it_has_landed() {
     let objects = Arc::new(MemoryObjects::default());
-    let mut settings = Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT);
-    settings.request = Duration::from_millis(150);
-    settings.patience = Duration::from_millis(300);
+    let settings = Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT);
     let first = BucketPool::new(Arc::new(Arc::clone(&objects)), settings.clone());
-    // Slower than a request may take: every try is answered late.
-    objects.set_latency(Duration::from_millis(400));
-    let (sent, came) = std::sync::mpsc::channel();
     let piece = usize::try_from(PIECE).expect("fits");
-    first.write_then(
-        0,
-        &pattern(1, piece),
-        Box::new(move |written| {
-            let _ = sent.send(written);
-        }),
+    // The first try is answered late and lands 2 s later; the pool asks
+    // again after a second, and that one is taken at once.
+    objects.land_late(1, Duration::from_secs(2));
+    let started = Instant::now();
+    first
+        .write(0, &pattern(1, piece))
+        .expect("taken on asking again");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
     );
-    std::thread::sleep(Duration::from_millis(250));
     assert_eq!(
         first.give_back(0, SEGMENT),
         Ok(false),
-        "a put on its way, or asked again, holds the segment"
+        "its first try may still land: the segment is held"
     );
-    let written = came
-        .recv_timeout(Duration::from_secs(10))
-        .expect("answered");
-    assert!(written.is_err(), "given up: {written:?}");
-    assert_eq!(
-        first.give_back(0, SEGMENT),
-        Ok(false),
-        "its last try may still land: held for the request's deadline"
+    std::thread::sleep(
+        Duration::from_secs(2).saturating_sub(started.elapsed()) + Duration::from_millis(100),
     );
-    std::thread::sleep(settings.request + Duration::from_millis(50));
     assert_eq!(
         first.give_back(0, SEGMENT),
         Ok(true),
-        "given back once it cannot land"
+        "given back once it has landed"
     );
-    objects.set_latency(Duration::ZERO);
     let second = BucketPool::new(Arc::new(Arc::clone(&objects)), settings);
     second.fresh(0, SEGMENT);
     second
         .write(0, &pattern(2, piece))
         .expect("the second worker writes");
     second.flush().expect("flushed");
+    std::thread::sleep(Duration::from_millis(300));
     let kept = objects
         .get("cluster/pool-a/00000000/00")
         .expect("the piece");
@@ -1097,4 +1088,35 @@ fn a_put_answered_late_holds_its_segment_until_it_cannot_land() {
         None,
         "the second worker's bytes are what the bucket keeps"
     );
+}
+
+/// A delete of a segment given back is answered late and lands later still,
+/// after the delete asked again was taken: the write that waits for the
+/// segment goes on only once the late delete has landed, and is not undone.
+#[test]
+fn a_delete_that_lands_late_does_not_undo_the_writing_after_it() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = self::pool(&objects);
+    let piece = usize::try_from(PIECE).expect("fits");
+    objects.put(
+        "cluster/pool-a/00000001/00",
+        bytes::Bytes::from(pattern(9, piece)),
+    );
+    assert_eq!(pool.give_back(SEGMENT, SEGMENT), Ok(true));
+    objects.land_late(1, Duration::from_millis(1500));
+    let deleting = {
+        let pool = pool.clone();
+        std::thread::spawn(move || pool.delete(SEGMENT, SEGMENT))
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    // Written into while its delete is on its way: taken as empty, put once
+    // the delete is done.
+    pool.write(SEGMENT, &pattern(3, piece))
+        .expect("written after the delete");
+    assert_eq!(deleting.join().expect("deleted"), Ok(true));
+    std::thread::sleep(Duration::from_millis(1700));
+    let kept = objects
+        .get("cluster/pool-a/00000001/00")
+        .expect("the writing after the delete stands");
+    assert_eq!(differs(&kept, &pattern(3, piece)), None);
 }

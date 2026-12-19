@@ -94,6 +94,14 @@ pub trait Objects: Send + Sync + 'static {
     /// Deletes `key`, by `by`; an absent key counts as deleted.
     fn delete(&self, key: &str, by: Instant, done: DeleteAnswer);
 
+    /// Until when a write or a delete of `key` already asked of the store,
+    /// whose answer was cut, may still land; none when nothing asked of it
+    /// can land any more. A place is handed on only after.
+    fn settled_by(&self, key: &str) -> Option<Instant> {
+        let _ = key;
+        None
+    }
+
     /// Whether the store appends to an object (S3 Express One Zone's write
     /// offset): where it does, a tail grown is written by its new bytes alone.
     fn appends(&self) -> bool {

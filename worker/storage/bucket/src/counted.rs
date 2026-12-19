@@ -125,6 +125,10 @@ impl Objects for Counted {
         self.objects.appends()
     }
 
+    fn settled_by(&self, key: &str) -> Option<Instant> {
+        self.objects.settled_by(key)
+    }
+
     fn append(
         &self,
         key: &str,

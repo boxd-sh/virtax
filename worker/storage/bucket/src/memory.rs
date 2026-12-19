@@ -18,8 +18,8 @@ type HeldAnswer = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
 pub struct MemoryObjects {
-    kept: Mutex<HashMap<String, (bytes::Bytes, ETag)>>,
-    writings: AtomicU64,
+    kept: Arc<Mutex<HashMap<String, (bytes::Bytes, ETag)>>>,
+    writings: Arc<AtomicU64>,
     /// How long each request takes to be answered, in nanoseconds.
     latency: AtomicU64,
     /// Whether it keeps If-None-Match and If-Match.
@@ -39,6 +39,50 @@ pub struct MemoryObjects {
     /// How many writes to come it takes and then answers `Late`, as a store
     /// whose answer is cut after it took the write.
     taken_late: AtomicU64,
+    /// How many writes or deletes to come are answered `Late` and land only
+    /// `landing_after` later: a request the store had not applied yet when
+    /// its answer was cut.
+    landing_late: AtomicU64,
+    landing_after: AtomicU64,
+    /// When each key's request still on its way lands.
+    landing: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+/// A write as the store applies it, when it does: on its condition then.
+#[allow(clippy::too_many_arguments)]
+fn applied(
+    kept: &Mutex<HashMap<String, (bytes::Bytes, ETag)>>,
+    writings: &AtomicU64,
+    ignores_conditions: bool,
+    refuses_if_match: bool,
+    key: &str,
+    data: bytes::Bytes,
+    condition: &Condition,
+    tried: Tried,
+) -> Option<ETag> {
+    let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+    let held = kept.get(key).map(|(_, etag)| etag.clone());
+    let allowed = !(refuses_if_match && matches!(condition, Condition::IfMatch(_)))
+        && (ignores_conditions
+            || match (condition, &held) {
+                (Condition::Always, _) => true,
+                (Condition::IfAbsent, held) => held.is_none(),
+                (Condition::IfMatch(wanted), Some(held)) => wanted == held,
+                (Condition::IfMatch(_), None) => false,
+            });
+    match allowed {
+        true => {
+            let etag = ETag(format!("\"{}\"", writings.fetch_add(1, Ordering::Relaxed)));
+            kept.insert(key.to_owned(), (data, etag.clone()));
+            Some(etag)
+        }
+        // Asked again, a writing already there of exactly these bytes is
+        // this one's earlier try, taken.
+        false => match (tried, kept.get(key)) {
+            (Tried::Again, Some((there, etag))) if *there == data => Some(etag.clone()),
+            _ => None,
+        },
+    }
 }
 
 impl MemoryObjects {
@@ -73,6 +117,31 @@ impl MemoryObjects {
     }
 
     /// Sets how long each request from now on takes to be answered.
+    /// The next `count` writes or deletes are answered `Late` and land
+    /// `after` later, on their condition then.
+    pub fn land_late(&self, count: u64, after: Duration) {
+        self.landing_after.store(
+            u64::try_from(after.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.landing_late.store(count, Ordering::Relaxed);
+    }
+
+    /// Whether this request is one answered late to land later, and when.
+    fn lands_later(&self, key: &str) -> Option<Instant> {
+        self.landing_late
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(1)
+            })
+            .ok()?;
+        let at = Instant::now() + Duration::from_nanos(self.landing_after.load(Ordering::Relaxed));
+        self.landing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.to_owned(), at);
+        Some(at)
+    }
+
     pub fn set_latency(&self, latency: Duration) {
         let nanos = u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX);
         self.latency.store(nanos, Ordering::Relaxed);
@@ -230,34 +299,31 @@ impl Objects for MemoryObjects {
         if self.broken.load(Ordering::Relaxed) {
             return done(Err(Failure::Gone(String::from("broken on purpose"))));
         }
-        let written = {
-            let mut kept = self.lock();
-            let held = kept.get(key).map(|(_, etag)| etag.clone());
-            let allowed = !(self.refuses_if_match && matches!(condition, Condition::IfMatch(_)))
-                && (self.ignores_conditions
-                    || match (&condition, &held) {
-                        (Condition::Always, _) => true,
-                        (Condition::IfAbsent, held) => held.is_none(),
-                        (Condition::IfMatch(wanted), Some(held)) => wanted == held,
-                        (Condition::IfMatch(_), None) => false,
-                    });
-            match allowed {
-                true => {
-                    let etag = ETag(format!(
-                        "\"{}\"",
-                        self.writings.fetch_add(1, Ordering::Relaxed)
-                    ));
-                    kept.insert(key.to_owned(), (data, etag.clone()));
-                    Some(etag)
-                }
-                // Asked again, a writing already there of exactly these bytes
-                // is this one's earlier try, taken.
-                false => match (tried, kept.get(key)) {
-                    (Tried::Again, Some((there, etag))) if *there == data => Some(etag.clone()),
-                    _ => None,
-                },
-            }
-        };
+        if let Some(at) = self.lands_later(key) {
+            let (kept, writings, key) = (
+                Arc::clone(&self.kept),
+                Arc::clone(&self.writings),
+                key.to_owned(),
+            );
+            let (ignores, refuses) = (self.ignores_conditions, self.refuses_if_match);
+            std::thread::spawn(move || {
+                std::thread::sleep(at.saturating_duration_since(Instant::now()));
+                let _ = applied(
+                    &kept, &writings, ignores, refuses, &key, data, &condition, tried,
+                );
+            });
+            return done(Err(Failure::Late));
+        }
+        let written = applied(
+            &self.kept,
+            &self.writings,
+            self.ignores_conditions,
+            self.refuses_if_match,
+            key,
+            data,
+            &condition,
+            tried,
+        );
         let late = written.is_some() && self.answered_late();
         self.later(by, move |in_time| {
             done(match (written, in_time && !late) {
@@ -270,6 +336,15 @@ impl Objects for MemoryObjects {
 
     fn appends(&self) -> bool {
         self.appending
+    }
+
+    fn settled_by(&self, key: &str) -> Option<Instant> {
+        self.landing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .copied()
+            .filter(|at| *at > Instant::now())
     }
 
     fn append(
@@ -359,6 +434,16 @@ impl Objects for MemoryObjects {
         if self.broken.load(Ordering::Relaxed) {
             return done(Err(Failure::Gone(String::from("broken on purpose"))));
         }
+        if let Some(at) = self.lands_later(key) {
+            let (kept, key) = (Arc::clone(&self.kept), key.to_owned());
+            std::thread::spawn(move || {
+                std::thread::sleep(at.saturating_duration_since(Instant::now()));
+                kept.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&key);
+            });
+            return done(Err(Failure::Late));
+        }
         self.lock().remove(key);
         self.later(by, move |in_time| {
             done(match in_time {
@@ -390,6 +475,10 @@ impl Objects for Arc<MemoryObjects> {
 
     fn appends(&self) -> bool {
         (**self).appends()
+    }
+
+    fn settled_by(&self, key: &str) -> Option<Instant> {
+        (**self).settled_by(key)
     }
 
     fn append(

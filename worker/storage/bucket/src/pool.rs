@@ -88,10 +88,6 @@ struct Piece {
     /// Written since its last put began.
     dirty: bool,
     putting: bool,
-    /// When a put of it failed for good after a try the store may have
-    /// taken: that try may still land, so the segment is not given back
-    /// until the request's deadline has passed since.
-    abandoned: Option<Instant>,
     /// The piece's bytes handed to its put as they were, with no copy, while
     /// `data` is empty: a full piece put whole.
     sent: Option<bytes::Bytes>,
@@ -300,16 +296,13 @@ impl BucketPool {
         let mut unanswered: Vec<Answered> = Vec::new();
         {
             let mut state = self.inner.lock();
-            // A put of it still on its way, or asked again, could land after
-            // another worker writes there: not yet; it is given back once the
-            // put is in. So is one given up whose last try the store may have
-            // taken, until the request's deadline has passed since: a write
-            // never outlives its segment's grant.
-            let settled = self.inner.settings.request;
+            // Nothing asked of the store before a segment changes hands may
+            // take effect after: a put of it still on its way or asked again,
+            // or a try of one the store may still apply (its answer was cut),
+            // holds it: not yet, given back once nothing can land.
             if ids.iter().any(|id| {
-                state.pieces.get(id).is_some_and(|piece| {
-                    piece.putting || piece.abandoned.is_some_and(|when| when.elapsed() < settled)
-                })
+                state.pieces.get(id).is_some_and(|piece| piece.putting)
+                    || self.inner.lands_later(*id)
             }) {
                 return Ok(false);
             }
@@ -358,6 +351,9 @@ impl BucketPool {
             state.deleting.extend(ids.iter().copied());
         }
         let failed = Inner::delete_pieces(&self.inner, &ids);
+        // A delete cut and asked again may land after its last answer: the
+        // writes waiting for the segment go on only once none can.
+        self.inner.settled(&ids);
         let puts: Vec<Put> = {
             let mut state = self.inner.lock();
             for id in &ids {
@@ -793,7 +789,6 @@ impl Inner {
         // on that writing, and goes on from its end where the store appends.
         let put_len = if etag.is_some() { len } else { 0 };
         self.lock().pieces.entry(id).or_insert(Piece {
-            abandoned: None,
             data,
             len,
             etag,
@@ -942,9 +937,6 @@ impl Inner {
                 )
             }
             Err(failure) => {
-                if put.maybe_taken || matches!(failure, Failure::Late | Failure::Gone(_)) {
-                    piece.abandoned = Some(Instant::now());
-                }
                 piece.dirty = true;
                 piece.whole_next = true;
                 (
@@ -1090,6 +1082,26 @@ impl Inner {
 impl Inner {
     /// Deletes pieces `ids`, all at once, each asked again within the
     /// volume's patience: answers those the bucket did not delete, and why.
+    /// Whether a write or a delete of piece `id` asked of the store may still
+    /// land.
+    fn lands_later(&self, id: u64) -> bool {
+        self.objects
+            .settled_by(&self.key(id))
+            .is_some_and(|at| at > Instant::now())
+    }
+
+    /// Waits until nothing asked of the store of the pieces `ids` can land.
+    fn settled(&self, ids: &[u64]) {
+        while let Some(at) = ids
+            .iter()
+            .filter_map(|id| self.objects.settled_by(&self.key(*id)))
+            .max()
+            .filter(|at| *at > Instant::now())
+        {
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+        }
+    }
+
     fn delete_pieces(inner: &Arc<Self>, ids: &[u64]) -> Vec<(u64, Failure)> {
         let (sent, came) = mpsc::channel();
         let first = Instant::now();

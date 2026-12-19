@@ -435,3 +435,38 @@ async fn a_conditional_write_retried_after_a_reset_is_unsure() {
         "{again:?}"
     );
 }
+
+#[tokio::test]
+async fn a_write_cut_by_its_deadline_is_said_to_land_until_later() {
+    let rig = rig(
+        Faults {
+            first_byte: Latency::Fixed(Duration::from_millis(400)),
+            ..Faults::default()
+        },
+        FetchSettings::default(),
+    )
+    .await;
+    let a = key("p/a");
+    assert_eq!(rig.fetcher.settled_by(&a), None, "nothing asked yet");
+    let cut = rig
+        .fetcher
+        .store(
+            &a,
+            pattern(4096),
+            &Condition::Always,
+            virtax_bucket::Tried::First,
+            Instant::now() + Duration::from_millis(100),
+        )
+        .await;
+    assert!(matches!(cut, Err(Failed::Deadline { .. })), "{cut:?}");
+    let until = rig.fetcher.settled_by(&a).expect("it may still land");
+    assert!(
+        until > std::time::Instant::now() + Duration::from_secs(20),
+        "for the store's own time to apply it: {until:?}"
+    );
+    assert_eq!(
+        rig.fetcher.settled_by(&key("p/b")),
+        None,
+        "another key is settled"
+    );
+}

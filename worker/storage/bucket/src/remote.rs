@@ -185,6 +185,11 @@ impl Objects for Remote {
         self.appends
     }
 
+    fn settled_by(&self, key: &str) -> Option<Instant> {
+        let key = key_of(key).ok()?;
+        self.fetcher.settled_by(&key)
+    }
+
     fn append(
         &self,
         key: &str,
