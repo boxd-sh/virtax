@@ -5,7 +5,8 @@ mod server;
 mod session;
 pub mod sftp;
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,10 +39,36 @@ struct Answered {
     host_key: String,
 }
 
+/// Two gateways the state puts on one address and port: one listener can
+/// answer only one, so the first in the state is served and the other is not.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Shared {
+    at: SocketAddr,
+    served: GatewayId,
+    unserved: GatewayId,
+}
+
+struct Here {
+    answered: HashMap<SocketAddr, Answered>,
+    shared: Vec<Shared>,
+}
+
 pub async fn serve(own: NodeName, mut learned: Learned, backend: Backend, stop: CancellationToken) {
     let mut serving: HashMap<SocketAddr, (Answered, CancellationToken)> = HashMap::new();
+    let mut told = HashSet::new();
     loop {
-        let wanted = answered_here(&learned.borrow_and_update(), &own);
+        let Here {
+            answered: wanted,
+            shared,
+        } = answered_here(&learned.borrow_and_update(), &own);
+        for Shared {
+            at,
+            served,
+            unserved,
+        } in newly_shared(&mut told, shared)
+        {
+            tracing::warn!(%at, %served, %unserved, "two gateways are on one address and port; only the first is served");
+        }
         serving.retain(|at, (answered, listening)| {
             let keep = wanted.get(at) == Some(answered);
             if !keep {
@@ -72,20 +99,43 @@ pub async fn serve(own: NodeName, mut learned: Learned, backend: Backend, stop: 
     }
 }
 
-fn answered_here(view: &View, own: &NodeName) -> HashMap<SocketAddr, Answered> {
+fn answered_here(view: &View, own: &NodeName) -> Here {
     let held: Vec<IpAddr> = view.held_by(own).map(|(address, _)| address).collect();
-    view.gateways
+    let mut answered = HashMap::new();
+    let mut shared = Vec::new();
+    for gateway in view
+        .gateways
         .iter()
         .filter(|gateway| held.contains(&gateway.address))
-        .map(|gateway| {
-            (
-                SocketAddr::new(gateway.address, gateway.port),
-                Answered {
+    {
+        let at = SocketAddr::new(gateway.address, gateway.port);
+        match answered.entry(at) {
+            Entry::Occupied(first) => {
+                let first: &Answered = first.get();
+                shared.push(Shared {
+                    at,
+                    served: first.gateway.clone(),
+                    unserved: gateway.id.clone(),
+                });
+            }
+            Entry::Vacant(free) => {
+                free.insert(Answered {
                     gateway: gateway.id.clone(),
                     host_key: gateway.host_key.clone(),
-                },
-            )
-        })
+                });
+            }
+        }
+    }
+    Here { answered, shared }
+}
+
+/// The pairs in `shared` not told of yet. A pair that is gone is forgotten,
+/// so it is told of again if it comes back.
+fn newly_shared(told: &mut HashSet<Shared>, shared: Vec<Shared>) -> Vec<Shared> {
+    told.retain(|pair| shared.contains(pair));
+    shared
+        .into_iter()
+        .filter(|pair| told.insert(pair.clone()))
         .collect()
 }
 
@@ -160,5 +210,74 @@ async fn listen(
             server::Connection::new(answered.gateway.clone(), learned.clone(), backend.clone()),
             stop.clone(),
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VIEW: &str = r#"
+        [[ranges]]
+        name = "gateways"
+        use = "hosts"
+        blocks = ["198.51.100.0/30"]
+        held = [{ address = "198.51.100.1", by = "ingress-0" }]
+
+        [[gateways]]
+        id = "a"
+        address = "198.51.100.1"
+        port = 2222
+        host-key = "a's key"
+
+        [[gateways]]
+        id = "b"
+        address = "198.51.100.1"
+        port = 2222
+        host-key = "b's key"
+
+        [[gateways]]
+        id = "c"
+        address = "198.51.100.1"
+        port = 2223
+        host-key = "c's key"
+    "#;
+
+    fn here() -> Here {
+        let view: View = toml::from_str(VIEW).unwrap();
+        let own: NodeName = toml::Value::String("ingress-0".to_owned())
+            .try_into()
+            .unwrap();
+        answered_here(&view, &own)
+    }
+
+    fn at(port: u16) -> SocketAddr {
+        SocketAddr::new("198.51.100.1".parse().unwrap(), port)
+    }
+
+    #[test]
+    fn the_first_of_two_gateways_on_one_port_is_served_and_the_pair_named() {
+        let here = here();
+        assert_eq!(here.answered.len(), 2);
+        assert_eq!(here.answered[&at(2222)].gateway, GatewayId::from("a"));
+        assert_eq!(here.answered[&at(2223)].gateway, GatewayId::from("c"));
+        assert_eq!(
+            here.shared,
+            vec![Shared {
+                at: at(2222),
+                served: GatewayId::from("a"),
+                unserved: GatewayId::from("b"),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_shared_port_is_told_once_while_it_lasts_and_again_if_it_comes_back() {
+        let mut told = HashSet::new();
+        let shared = here().shared;
+        assert_eq!(newly_shared(&mut told, shared.clone()), shared);
+        assert_eq!(newly_shared(&mut told, shared.clone()), vec![]);
+        assert_eq!(newly_shared(&mut told, vec![]), vec![]);
+        assert_eq!(newly_shared(&mut told, shared.clone()), shared);
     }
 }
