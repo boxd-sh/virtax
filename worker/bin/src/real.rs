@@ -3082,6 +3082,13 @@ fn taken_point(
     })
 }
 
+fn architecture_of(making: &cluster::Making) -> Option<state::Architecture> {
+    match making.architecture() {
+        virtax_machine::proto::Architecture::X8664 => None,
+        virtax_machine::proto::Architecture::Arm64 => Some(state::Architecture::Arm64),
+    }
+}
+
 /// The disks being made, as the cluster's makings and `state`'s volumes and
 /// layers say, for no worker yet.
 fn makings_of(
@@ -3122,7 +3129,7 @@ fn makings_of(
                         .credentials
                         .as_ref()
                         .and_then(|credentials| credentials_of(credentials, secrets)),
-                    architecture: None,
+                    architecture: architecture_of(making),
                 },
             )),
             cluster::making::From::Url(url) => made_of(Source::Url { url: url.clone() }),
@@ -4618,6 +4625,55 @@ mod tests {
         );
         assert_eq!(step("dsk_waiting"), Step::Wait);
         assert_eq!(state.images, [LayerName::from("image-a3ed-1")].into());
+    }
+
+    #[test]
+    fn a_disk_asked_for_arm64_is_resolved_and_made_for_arm64() {
+        let arm64 = cluster::Making {
+            architecture: Some(virtax_machine::proto::Architecture::Arm64 as i32),
+            ..from_image("dsk_arm", DIGEST)
+        };
+        let agreed = agreed_of(
+            with_rows(
+                cluster::State {
+                    ..Default::default()
+                },
+                vec![image_layer("image-a3ed-1", "dsk_arm")],
+                vec![
+                    cluster::Making {
+                        architecture: Some(virtax_machine::proto::Architecture::Arm64 as i32),
+                        ..from_image("dsk_new", "")
+                    },
+                    arm64,
+                ],
+                Vec::new(),
+            ),
+            vec![
+                only_live("dsk_new"),
+                image_volume("dsk_arm", "image-a3ed-1"),
+            ],
+            Vec::new(),
+        );
+
+        let state = from_cluster(&agreed, &fitted());
+
+        let image = state::Image {
+            architecture: Some(state::Architecture::Arm64),
+            ..alpine()
+        };
+        let step = |disk: &str| state.making[&VolumeName::from(disk)].step.clone();
+        assert_eq!(step("dsk_new"), Step::Resolve(image.clone()));
+        assert_eq!(
+            step("dsk_arm"),
+            Step::Make {
+                source: Source::Image {
+                    image,
+                    digest: DIGEST.into(),
+                },
+                layer: "image-a3ed-1".into(),
+                before: state::Before::Nothing,
+            }
+        );
     }
 
     #[test]
