@@ -271,8 +271,13 @@ fn disks_of(state: &virtax_cluster::state::State, machine: &str) -> Vec<String> 
 }
 
 /// A move as the cluster decides it: whether the machine is there is
-/// applying the move's to say, not this node's copy of the state.
+/// applying the move's to say, not this node's copy of the state. A machine
+/// this node's copy has arriving is refused before anything is proposed, as
+/// one on its way: below the ninth rules applying a move does not refuse it.
 pub(crate) async fn moved(agrees: &impl Agrees, request: MoveRequest) -> Result<Placed, Status> {
+    if let Some(refusal) = arriving(&agrees.state(), &request.machine) {
+        return Err(refusal);
+    }
     let held_still_at_most = held_still(request.held_still_at_most)?;
     agrees
         .propose(Change::MoveMachine(MoveMachine {
@@ -282,6 +287,23 @@ pub(crate) async fn moved(agrees: &impl Agrees, request: MoveRequest) -> Result<
             draining: String::new(),
         }))
         .await
+}
+
+/// The refusal of a move of `machine` while it arrives on the worker it
+/// last moved to, in the words applying a move refuses it with from the
+/// ninth rules; none for a machine that does not arrive, or is not known.
+fn arriving(state: &virtax_cluster::state::State, machine: &str) -> Option<Status> {
+    let placed = state
+        .table::<virtax_cluster::state::Machines>()
+        .get(&String::from(machine))
+        .filter(|placed| placed.arriving.is_some())?;
+    Some(crate::failure::of_refusal(
+        virtax_machine::proto::WrongPhase {
+            phase: placed.phase,
+            toward: Some(placed.wanted),
+        }
+        .into(),
+    ))
 }
 
 /// The names of a machine's blocks, in the order of its devices.
@@ -827,6 +849,8 @@ pub(crate) fn judged(heard: crate::reach::Heard, silent: bool) -> Back {
     }
 }
 
+#[cfg(test)]
+mod arriving_tests;
 #[cfg(test)]
 mod back_tests;
 #[cfg(test)]
