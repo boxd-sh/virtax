@@ -342,6 +342,7 @@ async fn the_worker_makes_a_disk_from_its_image_at_the_size_the_cluster_holds_fo
             image: "alpine".into(),
             size: 5 << 30,
             credentials: None,
+            architecture: None,
         })
     );
     stop.cancel();

@@ -224,6 +224,10 @@ enum Want {
         image: String,
         #[arg(long)]
         size_mib: u64,
+        /// The architecture whose variant of the image the disk holds:
+        /// x86-64 unless said.
+        #[arg(long, value_parser = architecture)]
+        architecture: Option<crate::state::Architecture>,
     },
     MakeUrl {
         volume: VolumeName,
@@ -292,6 +296,14 @@ enum Until {
     Made { volume: VolumeName },
 }
 
+fn architecture(text: &str) -> Result<crate::state::Architecture, String> {
+    match text {
+        "x86-64" => Ok(crate::state::Architecture::X86_64),
+        "arm64" => Ok(crate::state::Architecture::Arm64),
+        other => Err(format!("{other} is no architecture: x86-64 or arm64")),
+    }
+}
+
 fn disk(text: &str) -> Result<Disk, String> {
     let (name, volume) = text
         .split_once('=')
@@ -352,12 +364,14 @@ impl From<Want> for Request {
                 volume,
                 image,
                 size_mib,
+                architecture,
             } => Request::Make {
                 volume,
                 wanted: Wanted::Image(Image {
                     image,
                     size: size_mib * MIB,
                     credentials: None,
+                    architecture,
                 }),
             },
             Want::MakeUrl { volume, url } => Request::Make {
@@ -843,8 +857,11 @@ async fn run_loaded(
     match flags.record.clone() {
         Some(record) => {
             let nodes = virtax_cluster::Cluster::new(node, common)?;
+            // A record made anew places layers on the stretches given, as a
+            // worker of the cluster does; one there already keeps its own.
+            let stretches = flags.stretch.clone();
             let local = Arc::new(Local::open(name, record, || {
-                State::new(virtax_storage::engine::SEGMENT, Vec::new())
+                State::new(virtax_storage::engine::SEGMENT, stretches)
             })?);
             let control = control::serve(local.clone(), flags.control.clone(), stop.clone());
             let serving = serve(local, None, &nodes, &own, flags, vmm_telemetry, stop);

@@ -222,10 +222,11 @@ fn credentials(image: &Image) -> Option<virtax_images::Credentials> {
 
 impl Maker for Images {
     fn resolve(&self, image: &Image) -> anyhow::Result<ImageDigest> {
-        let digest = virtax_images::resolve(
+        let digest = virtax_images::resolve_for(
             &virtax_images::ImageName::new(image.image.as_str()),
             credentials(image).as_ref(),
             &virtax_images::Reach::Public((self.reach)()),
+            image.architecture(),
         )?;
         Ok(ImageDigest::from(digest.as_str()))
     }
@@ -243,10 +244,9 @@ impl Maker for Images {
                 digest: virtax_images::ImageDigest::new(digest.0.as_str()),
                 credentials: credentials(image),
                 size: image.size,
-                // The architecture the disk is asked for; until it comes with
-                // the making (Making.architecture), absent, which is x86-64:
-                // any worker makes the disk of any machine.
-                architecture: virtax_images::Architecture::X86_64,
+                // The architecture the disk is asked for, x86-64 when none is
+                // said: any worker makes the disk of any machine.
+                architecture: image.architecture(),
             },
             Source::Url { url } => virtax_images::Source::Url { url: url.clone() },
         };
