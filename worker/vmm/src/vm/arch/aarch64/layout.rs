@@ -18,9 +18,17 @@ pub const V2M_FIRST_SPI: u32 = 64;
 /// machine has no message interrupts at all (V2M_MAX_SPI and
 /// is_msi_spi_valid, drivers/irqchip/irq-gic-v2m.c).
 pub const V2M_MAX_SPI: u32 = 1019;
-/// How many SPIs the frame gives: 64 to 1018, so that base + count is
-/// V2M_MAX_SPI.
-pub const V2M_SPIS: u32 = V2M_MAX_SPI - V2M_FIRST_SPI;
+/// Every interrupt a GICv2 is made with, SGIs and PPIs included: the most
+/// KVM takes. arm-vgic.rst says NR_IRQS may be 64 to 1024 in steps of 32,
+/// but KVM refuses one past VGIC_MAX_RESERVED 1023 (vgic-kvm-device.c,
+/// KVM_DEV_ARM_VGIC_GRP_NR_IRQS; include/kvm/arm_vgic.h), so 992: SPIs to
+/// 991.
+pub const GIC_V2_INTERRUPTS: u32 = 992;
+/// How many SPIs the frame gives: 64 to 991, every SPI the GIC has above
+/// the machine's own lines, which keeps base + count within V2M_MAX_SPI.
+pub const V2M_SPIS: u32 = GIC_V2_INTERRUPTS - V2M_FIRST_SPI;
+const _: () = assert!(V2M_SPIS > 0 && V2M_FIRST_SPI + V2M_SPIS <= V2M_MAX_SPI);
+const _: () = assert!(GIC_V2_INTERRUPTS <= 1023 && GIC_V2_INTERRUPTS.is_multiple_of(32));
 
 /// Whether the frame gives SPI `spi`.
 pub const fn v2m_gives(spi: u32) -> bool {
@@ -130,19 +138,11 @@ mod tests {
 
     #[test]
     fn the_v2m_frame_gives_every_spi_above_the_machine_s_own_lines() {
-        assert_eq!(V2M_SPIS, 955);
+        assert_eq!(V2M_SPIS, 928);
         assert!(!v2m_gives(63));
         assert!(v2m_gives(64));
-        assert!(v2m_gives(1018));
-        assert!(!v2m_gives(1019));
-    }
-
-    /// Linux's is_msi_spi_valid: a count of none, or a base + count past
-    /// V2M_MAX_SPI, and the frame is never registered.
-    #[test]
-    fn linux_s_v2m_driver_takes_the_frame() {
-        const { assert!(V2M_SPIS > 0) };
-        const { assert!(V2M_FIRST_SPI + V2M_SPIS <= 1019) };
+        assert!(v2m_gives(991));
+        assert!(!v2m_gives(992));
     }
 
     #[test]

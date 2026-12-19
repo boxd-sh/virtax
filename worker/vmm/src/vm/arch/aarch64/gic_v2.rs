@@ -17,10 +17,8 @@ use super::{layout, v2m};
 
 /// A GICv2 has at most this many processors.
 pub const MOST_PROCESSORS: u8 = 8;
-/// Every interrupt the GIC has: SGIs, PPIs and SPIs to 1023, so that the
-/// frame's SPIs are all there (arm-vgic.rst, KVM_DEV_ARM_VGIC_GRP_NR_IRQS:
-/// 64 to 1024, in steps of 32).
-pub const INTERRUPTS: u32 = 1024;
+/// Every interrupt the GIC has (layout::GIC_V2_INTERRUPTS).
+pub const INTERRUPTS: u32 = layout::GIC_V2_INTERRUPTS;
 
 pub struct V2 {
     pub(super) gic: DeviceFd,
@@ -42,14 +40,17 @@ pub fn create(vm: &VmFd, cpus: u8) -> anyhow::Result<V2> {
     let gic = vm
         .create_device(&mut device)
         .context("this host's KVM cannot make a GICv2")?;
-    at(&gic, KVM_VGIC_V2_ADDR_TYPE_DIST, &layout::GIC_DISTRIBUTOR)?;
-    at(&gic, KVM_VGIC_V2_ADDR_TYPE_CPU, &layout::GIC_V2_CPU)?;
+    at(&gic, KVM_VGIC_V2_ADDR_TYPE_DIST, &layout::GIC_DISTRIBUTOR)
+        .context("cannot place the GICv2's distributor")?;
+    at(&gic, KVM_VGIC_V2_ADDR_TYPE_CPU, &layout::GIC_V2_CPU)
+        .context("cannot place the GICv2's CPU interface")?;
     set(
         &gic,
         KVM_DEV_ARM_VGIC_GRP_NR_IRQS,
         0,
         std::ptr::from_ref(&INTERRUPTS) as u64,
-    )?;
+    )
+    .with_context(|| format!("cannot give the GICv2 {INTERRUPTS} interrupts"))?;
     Ok(V2 {
         gic,
         cpus: std::sync::OnceLock::new(),
@@ -307,7 +308,12 @@ pub(super) mod saved {
                 !places.contains(&distributor(1, GROUP + 4)),
                 "an SPI's word is not banked"
             );
-            assert!(places.contains(&distributor(0, PRIORITY + 4 * 255)));
+            let last = u64::from(INTERRUPTS) - 4;
+            assert!(places.contains(&distributor(0, PRIORITY + last)));
+            assert!(
+                !places.contains(&distributor(0, PRIORITY + last + 4)),
+                "no word past the GIC's last interrupt"
+            );
         }
     }
 }
@@ -328,7 +334,7 @@ mod tests {
             "below the frame"
         );
         assert!(
-            route(70, DOORBELL as u32, 0, 1019).is_none(),
+            route(70, DOORBELL as u32, 0, 992).is_none(),
             "past the frame"
         );
         assert!(
