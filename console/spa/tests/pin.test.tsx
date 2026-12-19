@@ -75,6 +75,7 @@ describe("the words for a pin", () => {
     expect(kit.pinnedOn({ on: ["wrk-0", "wrk-1"], workers: 2 })).toBe("On every worker");
     expect(kit.pinnedOn({ on: ["wrk-0"], workers: 3, waiting: "it is being fetched" })).toBe("On 1 of 3 workers: it is being fetched");
     expect(kit.pinnedOn({ on: [], workers: 2 })).toBe("On 0 of 2 workers");
+    expect(kit.pinnedOn({ on: [], workers: 0 })).toBe("No worker of its architecture yet");
   });
 });
 
@@ -140,7 +141,7 @@ describe("a point's pin", () => {
 });
 
 describe("the fake control plane", () => {
-  test("answers a pin at once, then has it on every worker of the architecture; unpin takes it off", async () => {
+  test("answers a pin at once, then has a disk that says no architecture on every worker; unpin takes it off", async () => {
     const fake = kit.fakeApi(() => "rows");
     const made = (await fake.disk.create({ size: GiB })) as Disk;
     expect(await fake.disk.pin({ disk: made.id })).toMatchObject({ failure: "conflict", disk: made.id });
@@ -152,9 +153,18 @@ describe("the fake control plane", () => {
     for (let tries = 0; tries < 80 && ((await fake.disk.get({ disk: made.id })) as Disk).pinned?.on.length !== workers; tries++) await new Promise((later) => setTimeout(later, 100));
     const whole = ((await fake.disk.get({ disk: made.id })) as Disk).pinned!;
     expect(whole.on).toHaveLength(workers);
-    expect(whole.on).not.toContain("wrk-4");
+    expect(whole.on).toContain("wrk-4");
     expect(whole.waiting).toBeUndefined();
     expect(((await fake.disk.unpin({ disk: made.id })) as Disk).pinned).toBeUndefined();
+  }, 30000);
+
+  test("keeps a disk of an architecture on its workers alone", async () => {
+    const fake = kit.fakeApi(() => "rows");
+    const arm = (await fake.disk.fromImage({ image: "docker.io/library/nginx:1.27", architecture: "arm64" })) as Disk;
+    await fake.disk.ready({ disk: arm.id });
+    expect(((await fake.disk.pin({ disk: arm.id })) as Disk).pinned).toEqual({ on: [], workers: 1, waiting: "it is being fetched" });
+    for (let tries = 0; tries < 40 && ((await fake.disk.get({ disk: arm.id })) as Disk).pinned?.on.length !== 1; tries++) await new Promise((later) => setTimeout(later, 100));
+    expect(((await fake.disk.get({ disk: arm.id })) as Disk).pinned).toEqual({ on: ["wrk-4"], workers: 1 });
   }, 30000);
 
   test("refuses a pin whole where a worker's own disk lacks the room", async () => {

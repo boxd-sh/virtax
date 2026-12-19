@@ -5,8 +5,9 @@ import { later, type World } from "./state";
 
 type Worker = Extract<Member, { kind: "worker" }>;
 
-function workersOf(world: World, architecture: Architecture): Worker[] {
-  return world.members.filter((member): member is Worker => member.kind === "worker" && (member.has?.architecture ?? "x86-64") === architecture);
+/** The workers of its architecture; every worker of the cluster for a disk that says none. */
+function workersOf(world: World, architecture: Architecture | undefined): Worker[] {
+  return world.members.filter((member): member is Worker => member.kind === "worker" && (architecture === undefined || (member.has?.architecture ?? "x86-64") === architecture));
 }
 
 /** The room a worker's own disk has for what is pinned: its disk less what it holds, as far as it said. */
@@ -15,7 +16,7 @@ function room(worker: Worker): Bytes | undefined {
 }
 
 /** A pin as it is answered at once: on no worker yet, or refused whole where a worker lacks the room. */
-export function pinning(world: World, architecture: Architecture, size: Bytes): Pinned | NoRoomToPin {
+export function pinning(world: World, architecture: Architecture | undefined, size: Bytes): Pinned | NoRoomToPin {
   const workers = workersOf(world, architecture);
   for (const worker of workers) {
     const has = room(worker);
@@ -25,7 +26,7 @@ export function pinning(world: World, architecture: Architecture, size: Bytes): 
 }
 
 /** Each worker of its architecture fetches it by itself, one after another, while it stays pinned. */
-export function spread(world: World, architecture: Architecture, pinnedOf: () => Pinned | undefined, told: () => void): void {
+export function spread(world: World, architecture: Architecture | undefined, pinnedOf: () => Pinned | undefined, told: () => void): void {
   const names: NodeName[] = workersOf(world, architecture).map((worker) => worker.name);
   names.forEach((name, at) =>
     later(800 + at * 900, 1500 + at * 900, () => {
