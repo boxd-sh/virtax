@@ -39,6 +39,9 @@ pub struct MemoryObjects {
     /// How many writes to come it takes and then answers `Late`, as a store
     /// whose answer is cut after it took the write.
     taken_late: AtomicU64,
+    /// Writings that land on their key right after its next HEAD is
+    /// answered, as another writer's might between a HEAD and a GET.
+    after_head: Mutex<Vec<(String, bytes::Bytes)>>,
 }
 
 impl MemoryObjects {
@@ -86,6 +89,15 @@ impl MemoryObjects {
     /// How many bytes of objects it has given.
     pub fn read_bytes(&self) -> u64 {
         self.read_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Writes `data` as the object `key` right after the next HEAD of it,
+    /// as another writer would between that HEAD and the GET after.
+    pub fn write_after_next_head(&self, key: &str, data: bytes::Bytes) {
+        self.after_head
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((key.to_owned(), data));
     }
 
     /// Keeps `data` as the object `key`, as another writer would.
@@ -193,6 +205,27 @@ impl MemoryObjects {
 }
 
 impl Objects for MemoryObjects {
+    fn read_if(
+        &self,
+        key: &str,
+        from: u64,
+        into: Vec<u8>,
+        tag: ETag,
+        by: Instant,
+        done: ReadAnswer,
+    ) {
+        let other = self.lock().get(key).is_some_and(|(_, there)| *there != tag);
+        match other {
+            true => self.later(by, move |in_time| {
+                done(Err(match in_time {
+                    true => Failure::Refused,
+                    false => Failure::Late,
+                }));
+            }),
+            false => self.read(key, from, into, by, done),
+        }
+    }
+
     fn read(&self, key: &str, from: u64, mut into: Vec<u8>, by: Instant, done: ReadAnswer) {
         self.gets.fetch_add(1, Ordering::Relaxed);
         if self.broken.load(Ordering::Relaxed) {
@@ -347,6 +380,19 @@ impl Objects for MemoryObjects {
             .lock()
             .get(key)
             .map(|(there, etag)| (there.len() as u64, Some(etag.clone())));
+        let landing = {
+            let mut after = self
+                .after_head
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            after
+                .iter()
+                .position(|(at, _)| at == key)
+                .map(|index| after.remove(index))
+        };
+        if let Some((key, data)) = landing {
+            self.put(&key, data);
+        }
         self.later(by, move |in_time| {
             done(match in_time {
                 true => Ok(found),
@@ -374,6 +420,18 @@ impl Objects for MemoryObjects {
 impl Objects for Arc<MemoryObjects> {
     fn read(&self, key: &str, from: u64, into: Vec<u8>, by: Instant, done: ReadAnswer) {
         (**self).read(key, from, into, by, done);
+    }
+
+    fn read_if(
+        &self,
+        key: &str,
+        from: u64,
+        into: Vec<u8>,
+        tag: ETag,
+        by: Instant,
+        done: ReadAnswer,
+    ) {
+        (**self).read_if(key, from, into, tag, by, done);
     }
 
     fn write(

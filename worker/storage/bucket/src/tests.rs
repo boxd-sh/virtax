@@ -1075,3 +1075,28 @@ fn a_put_answered_late_holds_its_segment_while_it_is_on_its_way() {
         "given back once the put is on its way no more"
     );
 }
+
+/// A piece is written again between the HEAD that gives its tag and the GET
+/// of its bytes, as a fill reads it: the GET is on the tag, so the store
+/// refuses it, and the piece is read again, tag and bytes of one writing.
+/// The put on that tag is taken, and nothing is fenced.
+#[test]
+fn a_piece_written_again_between_its_head_and_its_get_is_read_again() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    let piece = usize::try_from(MIB * 4).expect("fits");
+    let key = "cluster/pool-a/00000000/00";
+    objects.put(key, bytes::Bytes::from(pattern(1, piece)));
+    objects.write_after_next_head(key, bytes::Bytes::from(pattern(2, piece)));
+    let small = pattern(3, 4096);
+    pool.write(8192, &small).expect("written");
+    pool.flush().expect("flushed, not fenced");
+    let mut wanted = pattern(2, piece);
+    wanted[8192..8192 + small.len()].copy_from_slice(&small);
+    let kept = objects.get(key).expect("the piece");
+    assert_eq!(
+        differs(&kept, &wanted),
+        None,
+        "the write lands on the writing that was there when it was read"
+    );
+}

@@ -152,6 +152,35 @@ impl Objects for Remote {
         });
     }
 
+    fn read_if(
+        &self,
+        key: &str,
+        from: u64,
+        mut into: Vec<u8>,
+        tag: ETag,
+        by: Instant,
+        done: ReadAnswer,
+    ) {
+        let (fetcher, key) = (self.fetcher.clone(), key_of(key));
+        self.handle.spawn(async move {
+            let read = match key {
+                Err(failure) => Err(failure),
+                Ok(key) => {
+                    let by = tokio::time::Instant::from_std(by);
+                    match fetcher
+                        .fetch_whole_if(&key, from, &mut into, Some(&tag), by)
+                        .await
+                    {
+                        Ok(count) => Ok(Read::Bytes(count)),
+                        Err(Failed::Refused(Error::NotFound)) => Ok(Read::Absent),
+                        Err(failed) => Err(failed.into()),
+                    }
+                }
+            };
+            done(read.map(|read| (into, read)));
+        });
+    }
+
     fn write(
         &self,
         key: &str,

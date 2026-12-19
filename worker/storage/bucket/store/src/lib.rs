@@ -424,6 +424,11 @@ impl S3 for Store {
             let kept = objects
                 .get_mut(&input.key)
                 .ok_or_else(|| s3_error!(NoSuchKey))?;
+            if let Some(wanted) = &input.if_match
+                && !matches(wanted, &kept.tag)
+            {
+                return Err(s3_error!(PreconditionFailed, "the tag does not match"));
+            }
             let mut read = kept.clone();
             if let Some(stale) = kept.stale.take() {
                 read.data = stale;

@@ -86,6 +86,29 @@ impl Objects for Counted {
         );
     }
 
+    fn read_if(
+        &self,
+        key: &str,
+        from: u64,
+        into: Vec<u8>,
+        tag: ETag,
+        by: Instant,
+        done: ReadAnswer,
+    ) {
+        let failed = Arc::clone(&self.failed);
+        self.objects.read_if(
+            key,
+            from,
+            into,
+            tag,
+            by,
+            Box::new(move |read: Result<(Vec<u8>, Read), Failure>| {
+                failed.count(&read);
+                done(read);
+            }),
+        );
+    }
+
     fn write(
         &self,
         key: &str,
