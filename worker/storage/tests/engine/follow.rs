@@ -3889,3 +3889,154 @@ fn a_take_over_whose_segment_never_has_a_place_is_refused_at_the_bound_and_can_b
         .give_up_volume(&VolumeName::from("v"))
         .expect("given up");
 }
+
+/// v-0 written on worker-0 in distinct MiBs and frozen whole into v-1, which
+/// is written a little too; segment 0 of v-0 then has no place in the record
+/// (a view behind) when worker-1 follows, so the follow opens v-0 warned; the
+/// volume is let go of for a switch to worker-1. The model, the source, the
+/// follower, the tail, and segment 0's place with what the record had there.
+#[allow(clippy::type_complexity)]
+fn followed_with_a_frozen_layer_lacking(
+    place: &Place,
+) -> (
+    Model,
+    Arc<Engine>,
+    Arc<Engine>,
+    virtax_storage::engine::Released,
+    (PoolName, u64),
+    Use,
+) {
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    for at in 0..12u64 {
+        model.write(&disk, at * MIB, &pattern(at + 1, MIB as usize));
+    }
+    disk.flush().expect("a flush");
+    source
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("freeze");
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    settle(&source);
+    assert!(place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))));
+    let (_, on, at) = source
+        .log_places(&LayerName::from("v-0"))
+        .into_iter()
+        .find(|(ordinal, _, _)| *ordinal == 0)
+        .expect("segment 0 of v-0 has a place");
+    for at in 12..14u64 {
+        model.write(&disk, at * MIB, &pattern(at + 1, MIB as usize));
+    }
+    disk.flush().expect("a flush");
+    settle(&source);
+    let lost = (on, at);
+    let usage = place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .segments
+        .iter()
+        .find(|segment| segment.on == lost.0 && segment.at == lost.1)
+        .map(|segment| segment.usage.clone())
+        .expect("the place in the record");
+    record_at(place, &lost, Use::Free);
+    let destination = place.worker("worker-1");
+    destination
+        .follow(&volume, Some(pushed(place, "v-1")))
+        .expect("a follow, its frozen layer opened warned");
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(place, "v-1", "worker-0", "worker-1");
+    (model, source, destination, released, lost, usage)
+}
+
+/// A take-over whose follower opened its frozen layer while a place of it
+/// was missing from the worker's answers (a view behind): tried again, the
+/// frozen layer learns the place once a later answer names it, and the
+/// volume taken over reads as written.
+#[test]
+fn a_take_over_whose_frozen_layer_lacks_a_place_learns_it_from_a_later_answer() {
+    let place = Place::small();
+    let (model, source, destination, released, lost, usage) =
+        followed_with_a_frozen_layer_lacking(&place);
+    let asked = place.record.state.lock().expect("record").volume_asks;
+    let giving = {
+        let state = Arc::clone(&place.record.state);
+        let lost = lost.clone();
+        thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while state.lock().expect("record").volume_asks == asked {
+                assert!(Instant::now() < deadline, "the volume is asked");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let mut state = state.lock().expect("record");
+            for segment in &mut state.segments {
+                if segment.on == lost.0 && segment.at == lost.1 {
+                    segment.usage = usage.clone();
+                }
+            }
+        })
+    };
+    let taken = destination
+        .take_over(&VolumeName::from("v"), &released.tail, false)
+        .expect("taken over once the place is named");
+    giving.join().expect("the place given in a later answer");
+    assert!(
+        place.record.state.lock().expect("record").volume_asks > asked + 1,
+        "asked again"
+    );
+    model.check(&taken);
+    source
+        .give_up_volume(&VolumeName::from("v"))
+        .expect("given up");
+}
+
+/// The same take-over when the place is never named: taken over at the
+/// bound, the live layer whole and the frozen layer warned; a read of what
+/// the segment with no place holds fails at once, and the rest reads as
+/// written.
+#[test]
+fn a_take_over_whose_frozen_layer_never_has_its_place_opens_it_warned_at_the_bound() {
+    let place = Place::small();
+    let (model, source, destination, released, _, _) = followed_with_a_frozen_layer_lacking(&place);
+    destination.asking_again_at_most(Duration::from_secs(1));
+    let asked = place.record.state.lock().expect("record").volume_asks;
+    let taken = destination
+        .take_over(&VolumeName::from("v"), &released.tail, false)
+        .expect("taken over at the bound, the frozen layer warned");
+    assert!(
+        place.record.state.lock().expect("record").volume_asks > asked + 1,
+        "asked again before it opens warned"
+    );
+    let mut read = vec![0; MIB as usize];
+    let reading = Instant::now();
+    assert!(
+        taken.read(0, &mut read).is_err(),
+        "a read of what the segment with no place holds fails, and answers no zeros"
+    );
+    assert!(
+        reading.elapsed() < Duration::from_secs(1),
+        "and at once: {:?}",
+        reading.elapsed()
+    );
+    for at in [8u64, 12, 13] {
+        taken
+            .read(at * MIB, &mut read)
+            .expect("a read of what other segments hold");
+        assert!(
+            read[..] == model.bytes[(at * MIB) as usize..((at + 1) * MIB) as usize],
+            "{at} MiB reads as written"
+        );
+    }
+    source
+        .give_up_volume(&VolumeName::from("v"))
+        .expect("given up");
+}
