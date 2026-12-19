@@ -774,6 +774,10 @@ fn applied(state: &mut State, change: Change) -> Applied {
             true => pin::pin(state, pin),
             false => Err(unknown_below_ninth()),
         },
+        Change::PinnedSaid(said) => match crate::rules::ninth(state) {
+            true => pin::pinned_said(state, said),
+            false => Err(unknown_below_ninth()),
+        },
         Change::Capacity(change) => place::capacity(state, change),
         Change::CreateCredential(change) => registries::create(state, change),
         Change::UpdateCredential(change) => registries::change(state, change),

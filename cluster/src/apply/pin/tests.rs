@@ -3,6 +3,7 @@
 use super::*;
 use crate::apply::{Outcome, apply_to};
 use crate::proto::change::Change;
+use crate::state::PinsHeld;
 use crate::state::maps::Pool;
 use prost::Message;
 use virtax_machine::proto::Has;
@@ -459,4 +460,198 @@ fn a_point_keeps_its_disks_frozen_layers_its_memory_and_its_state() {
     );
     let answered: model::Point = done(&pin_point(&mut state, "p1", true));
     assert!(answered.pinned.is_some());
+}
+
+fn said(state: &mut State, node: &str, whole: &[&str], lacking: &[(&str, u64)]) -> Outcome {
+    apply_to(
+        state,
+        change(Change::PinnedSaid(proto::PinnedSaid {
+            node: String::from(node),
+            whole: whole.iter().map(|name| layer(name)).collect(),
+            lacking: lacking
+                .iter()
+                .map(|(name, lacks)| proto::PinLacking {
+                    layer: Some(layer(name)),
+                    lacks: Some(*lacks),
+                })
+                .collect(),
+        })),
+    )
+}
+
+#[test]
+fn what_a_worker_says_it_has_of_its_pins_is_recorded_from_the_ninth_rules() {
+    let mut state = at(9);
+    worker(&mut state, "w1", Architecture::X8664, Some(10 * SEGMENT));
+    done::<proto::Noted>(&said(&mut state, "w1", &["d1-base"], &[]));
+    assert_eq!(
+        state
+            .table::<PinsHeld>()
+            .get(&String::from("w1"))
+            .map(|held| held.whole.len()),
+        Some(1)
+    );
+    done::<proto::Noted>(&said(&mut state, "w1", &[], &[]));
+    assert!(state.table::<PinsHeld>().get(&String::from("w1")).is_none());
+    assert_eq!(
+        refused(&said(&mut state, "nobody", &["d1-base"], &[])).detail_type,
+        "virtax.cluster.NoSuchNode"
+    );
+    let mut below = at(8);
+    worker(&mut below, "w1", Architecture::X8664, Some(10 * SEGMENT));
+    assert_eq!(
+        refused(&said(&mut below, "w1", &["d1-base"], &[])),
+        super::super::malformed("the change is empty")
+    );
+}
+
+#[test]
+fn a_pin_is_answered_with_the_workers_that_have_all_of_it_and_why_one_has_not() {
+    let mut state = at(9);
+    for name in ["w1", "w2"] {
+        worker(&mut state, name, Architecture::X8664, Some(10 * SEGMENT));
+    }
+    disk(&mut state, "d1");
+    assert_eq!(answered(&state, Thing::Disk("d1")), None, "not pinned");
+    done::<model::Disk>(&pin_disk(&mut state, "d1", true));
+    let pinned = |state: &State| answered(state, Thing::Disk("d1")).expect("pinned");
+    assert_eq!(
+        pinned(&state),
+        model::Pinned {
+            on: Vec::new(),
+            workers: 2,
+            waiting: Some(String::from("2 workers are fetching it, w1 among them")),
+            to: Vec::new(),
+        }
+    );
+    done::<proto::Noted>(&said(&mut state, "w1", &["d1-base"], &[]));
+    done::<proto::Noted>(&said(&mut state, "w2", &[], &[("d1-base", 3 << 29)]));
+    assert_eq!(
+        pinned(&state),
+        model::Pinned {
+            on: vec![String::from("w1")],
+            workers: 2,
+            waiting: Some(String::from(
+                "w2's own disk has no room for all of it: 1.5 GiB short"
+            )),
+            to: Vec::new(),
+        }
+    );
+    done::<proto::Noted>(&said(&mut state, "w2", &["d1-base"], &[]));
+    assert_eq!(
+        pinned(&state),
+        model::Pinned {
+            on: vec![String::from("w1"), String::from("w2")],
+            workers: 2,
+            waiting: None,
+            to: Vec::new(),
+        }
+    );
+    done::<model::Disk>(&pin_disk_to(&mut state, "d1", &["w2"]));
+    assert_eq!(
+        pinned(&state),
+        model::Pinned {
+            on: vec![String::from("w2")],
+            workers: 1,
+            waiting: None,
+            to: vec![String::from("w2")],
+        }
+    );
+}
+
+#[test]
+fn what_a_worker_that_leaves_had_of_its_pins_goes_with_it() {
+    let mut state = at(9);
+    worker(&mut state, "w1", Architecture::X8664, Some(10 * SEGMENT));
+    done::<proto::Noted>(&said(&mut state, "w1", &["d1-base"], &[]));
+    for change in [
+        Change::Drain(proto::DrainNode {
+            node: String::from("w1"),
+        }),
+        Change::Leave(proto::LeaveNode {
+            node: String::from("w1"),
+        }),
+    ] {
+        let _ = apply_to(&mut state, self::change(change));
+    }
+    assert!(state.table::<PinsHeld>().get(&String::from("w1")).is_none());
+}
+
+/// What each worker lacks, and the one line the pin is answered with.
+type Case<'a> = (&'a [(&'a str, Lacking)], Option<&'a str>);
+
+#[test]
+fn waiting_is_one_line_the_worst_reason_its_first_worker_and_how_many_share_it() {
+    let gib = 1 << 30;
+    let cases: [Case<'_>; 7] = [
+        (&[], None),
+        (&[("w1", Lacking::Fetching)], Some("w1 is fetching it")),
+        (
+            &[("w1", Lacking::Fetching), ("w2", Lacking::Fetching)],
+            Some("2 workers are fetching it, w1 among them"),
+        ),
+        (
+            &[("w1", Lacking::Fetching), ("w2", Lacking::RoomUnsaid)],
+            Some("w2 has not said its room"),
+        ),
+        (
+            &[("w1", Lacking::RoomUnsaid), ("w3", Lacking::RoomUnsaid)],
+            Some("2 workers have not said their room, w1 among them"),
+        ),
+        (
+            &[
+                ("w1", Lacking::RoomUnsaid),
+                ("w2", Lacking::Short(3 * gib / 2)),
+            ],
+            Some("w2's own disk has no room for all of it: 1.5 GiB short"),
+        ),
+        (
+            &[
+                ("w1", Lacking::Short(gib)),
+                ("w2", Lacking::Short(5 << 20)),
+                ("w3", Lacking::Fetching),
+            ],
+            Some("2 workers' own disks have no room for all of it, w1's by 1.0 GiB"),
+        ),
+    ];
+    for (lacking, said) in cases {
+        let words = waiting(lacking);
+        assert_eq!(words.as_deref(), said, "{lacking:?}");
+        assert!(words.is_none_or(|words| words.len() < 100), "{lacking:?}");
+    }
+}
+
+#[test]
+fn a_worker_that_has_not_said_its_room_is_said_to_have_not() {
+    let mut state = at(9);
+    worker(&mut state, "w1", Architecture::X8664, None);
+    disk(&mut state, "d1");
+    done::<model::Disk>(&pin_disk(&mut state, "d1", true));
+    assert_eq!(
+        answered(&state, Thing::Disk("d1")).and_then(|pinned| pinned.waiting),
+        Some(String::from("w1 has not said its room"))
+    );
+}
+
+#[test]
+fn what_is_pinned_to_a_worker_is_what_names_it_and_what_is_pinned_to_all_of_its_kind() {
+    let mut state = at(9);
+    worker(&mut state, "w-x86", Architecture::X8664, Some(10 * SEGMENT));
+    worker(&mut state, "w-arm", Architecture::Arm64, Some(10 * SEGMENT));
+    for id in ["d-any", "d-x86", "d-named"] {
+        disk(&mut state, id);
+    }
+    of_architecture(&mut state, "d-x86", Architecture::X8664);
+    done::<model::Disk>(&pin_disk(&mut state, "d-any", true));
+    done::<model::Disk>(&pin_disk(&mut state, "d-x86", true));
+    done::<model::Disk>(&pin_disk_to(&mut state, "d-named", &["w-arm"]));
+    let disks = |names: &[&str]| -> Vec<PinnedTo> {
+        names
+            .iter()
+            .map(|name| PinnedTo::Disk(String::from(*name)))
+            .collect()
+    };
+    assert_eq!(pinned_to(&state, "w-x86"), disks(&["d-any", "d-x86"]));
+    assert_eq!(pinned_to(&state, "w-arm"), disks(&["d-any", "d-named"]));
+    assert!(pinned_to(&state, "nobody").is_empty());
 }

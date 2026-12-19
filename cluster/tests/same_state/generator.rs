@@ -3046,6 +3046,10 @@ fn seeded_beside(state: &mut proto::State) -> Beside {
 )]
 pub const NOT_MADE: &[(&str, &str)] = &[
     (
+        "PinnedSaid",
+        "of the ninth rules, and the fixtures are logs at rules 5: below them it is refused as an empty change, as by every build before; apply's pin tests apply it at 9",
+    ),
+    (
         "Pin",
         "of the ninth rules, and the fixtures are logs at rules 5: below them it is refused as an empty change, as by every build before; apply's pin tests apply it at 9",
     ),
