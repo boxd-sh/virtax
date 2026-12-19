@@ -351,10 +351,10 @@ fn room_for(state: &State, thing: Thing<'_>, keepers: Keepers<'_>) -> Result<(),
         };
         let mut layers = pinned_layers(state, member);
         layers.extend(added.iter().cloned());
-        let segment = state
-            .table::<Pools>()
-            .get(&String::from(name))
-            .map_or(0, |pool| pool.pool().segment);
+        let segment = match state.table::<Pools>().get(&String::from(name)) {
+            Some(pool) => super::segment_of(state, pool.pool()),
+            None => super::segment_of(state, &proto::WorkerPool::default()),
+        };
         let needs = size_of(state, &layers, segment);
         if needs > disk {
             return Err(model::NoRoomToPin {
