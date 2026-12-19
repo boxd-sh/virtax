@@ -1024,6 +1024,31 @@ impl d::disk_server::Disk for Fake {
             removed: request.into_inner().disk,
         }))
     }
+
+    async fn pin(&self, request: Request<d::PinRequest>) -> Result<Response<model::Disk>, Status> {
+        self.state.asked("Disk.Pin", request.get_ref())?;
+        Ok(Response::new(model::Disk {
+            pinned: Some(pinned()),
+            ..disk(&request.into_inner().disk)
+        }))
+    }
+
+    async fn unpin(
+        &self,
+        request: Request<d::UnpinRequest>,
+    ) -> Result<Response<model::Disk>, Status> {
+        self.state.asked("Disk.Unpin", request.get_ref())?;
+        Ok(Response::new(disk(&request.into_inner().disk)))
+    }
+}
+
+/// What a pin answers: on one worker of two, the other still fetching.
+fn pinned() -> model::Pinned {
+    model::Pinned {
+        on: vec!["worker-1".to_owned()],
+        workers: 2,
+        waiting: Some("worker-2 is fetching it".to_owned()),
+    }
 }
 
 fn network(id: &str) -> model::Network {
@@ -1190,6 +1215,22 @@ impl p::point_server::Point for Fake {
         Ok(Response::new(p::RemoveAnswer {
             removed: request.into_inner().point,
         }))
+    }
+
+    async fn pin(&self, request: Request<p::PinRequest>) -> Result<Response<model::Point>, Status> {
+        self.state.asked("Point.Pin", request.get_ref())?;
+        Ok(Response::new(model::Point {
+            pinned: Some(pinned()),
+            ..point(&request.into_inner().point)
+        }))
+    }
+
+    async fn unpin(
+        &self,
+        request: Request<p::UnpinRequest>,
+    ) -> Result<Response<model::Point>, Status> {
+        self.state.asked("Point.Unpin", request.get_ref())?;
+        Ok(Response::new(point(&request.into_inner().point)))
     }
 }
 

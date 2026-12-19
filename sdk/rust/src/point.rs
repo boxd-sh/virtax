@@ -66,6 +66,9 @@ pub struct Point {
     pub doubtful: Option<String>,
     /// What its machine needed of a worker, and what a machine made from it needs.
     pub needs: crate::Needs,
+    /// There when the point is pinned: how far the cluster has got with keeping it on every worker of its
+    /// architecture.
+    pub pinned: Option<crate::Pinned>,
 }
 
 impl Point {
@@ -105,6 +108,7 @@ impl Point {
             state,
             doubtful,
             needs: crate::Needs::from_wire(point.needs),
+            pinned: crate::Pinned::from_wire(point.pinned),
         })
     }
 }
@@ -228,6 +232,38 @@ impl PointHandle {
             id: self.id.clone(),
             described: Describing::default(),
         }
+    }
+
+    /// Pins the point: the cluster keeps all of it, its memory, its state and each of its disks, on the own disk of
+    /// every worker of its architecture, so that a machine made from it wakes without reading the pool. Answered at
+    /// once, with the point as it is then; a point pinned already stays so.
+    ///
+    /// # Errors
+    ///
+    /// [`Missing::NoSuchPoint`](crate::Missing::NoSuchPoint) when there is none of this id,
+    /// [`Unready::Point`](crate::Unready::Point) while it is being kept, and
+    /// [`Exhausted::NoRoomToPin`](crate::Exhausted::NoRoomToPin) when a worker's own disk has no room for all of
+    /// it: then nothing is pinned.
+    pub async fn pin(&self) -> Result<Point, Error> {
+        let request = api::PinRequest {
+            point: self.id.clone().into(),
+        };
+        let point = self.client.services.point.clone().pin(request).await?;
+        Point::from_wire(point.into_inner())
+    }
+
+    /// Stops keeping the point on every worker: each keeps what it has of it as any layer of the pool, while there is
+    /// room. A point that was not pinned stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// [`Missing::NoSuchPoint`](crate::Missing::NoSuchPoint) when there is none of this id.
+    pub async fn unpin(&self) -> Result<Point, Error> {
+        let request = api::UnpinRequest {
+            point: self.id.clone().into(),
+        };
+        let point = self.client.services.point.clone().unpin(request).await?;
+        Point::from_wire(point.into_inner())
     }
 
     /// Removes the point, and its frozen disks with it. What machines and disks made from it share with it stays.

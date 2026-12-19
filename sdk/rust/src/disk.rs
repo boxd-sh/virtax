@@ -10,7 +10,7 @@ use virtax_machine::proto as model;
 
 use crate::Error;
 use crate::client::Client;
-use crate::ids::{CredentialId, DiskId};
+use crate::ids::{CredentialId, DiskId, NodeName};
 use crate::machine::SecretRef;
 use crate::units::Bytes;
 use crate::wire::{self, Describing, Matching, describing, matching, sends};
@@ -52,6 +52,30 @@ pub struct ImageSays {
     pub stop_signal: Option<String>,
 }
 
+/// How far the cluster has got with keeping a pinned disk or point on every worker that could run a machine made from
+/// it. Pinning is worked towards, never waited for: each worker fetches what it lacks by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Pinned {
+    /// The workers that have all of it on their own disks now.
+    pub on: Vec<NodeName>,
+    /// How many workers of its architecture the cluster has: it is on every one when `on` names that many.
+    pub workers: u32,
+    /// Why a worker has not all of it yet, in words, when that is known: it is being fetched, or that worker's own
+    /// disk has no room for it.
+    pub waiting: Option<String>,
+}
+
+impl Pinned {
+    pub(crate) fn from_wire(pinned: Option<model::Pinned>) -> Option<Self> {
+        pinned.map(|pinned| Self {
+            on: pinned.on.into_iter().map(NodeName::from).collect(),
+            workers: pinned.workers,
+            waiting: pinned.waiting.and_then(wire::some),
+        })
+    }
+}
+
 /// A disk, as the cluster has it.
 ///
 /// A machine's flush of it is answered as soon as the storage server on its worker has the write, in memory, and the
@@ -88,6 +112,9 @@ pub struct Disk {
     /// none for a disk made empty or from an address, which says nothing of what it holds, and for one the cluster made
     /// before it knew architectures.
     pub architecture: Option<crate::Architecture>,
+    /// There when the disk is pinned: how far the cluster has got with keeping it on every worker of its
+    /// architecture.
+    pub pinned: Option<Pinned>,
 }
 
 impl Disk {
@@ -123,6 +150,7 @@ impl Disk {
                 }),
             doubtful: disk.doubtful.and_then(wire::some),
             architecture,
+            pinned: Pinned::from_wire(disk.pinned),
         }
     }
 }
@@ -288,6 +316,39 @@ impl DiskHandle {
             id: self.id.clone(),
             described: Describing::default(),
         }
+    }
+
+    /// Pins the disk: the cluster keeps all of it, every layer it reads from, on the own disk of every worker of its
+    /// architecture, so that a machine made from it starts without reading the pool. Of a disk that is not frozen,
+    /// only what no longer changes is kept. Answered at once, with the disk as it is then; a disk pinned already
+    /// stays so.
+    ///
+    /// # Errors
+    ///
+    /// [`Missing::NoSuchDisk`](crate::Missing::NoSuchDisk) when there is none of this id,
+    /// [`Unready::Disk`](crate::Unready::Disk) while it is being made, and
+    /// [`Exhausted::NoRoomToPin`](crate::Exhausted::NoRoomToPin) when a worker's own disk has no room for all of
+    /// it: then nothing is pinned.
+    pub async fn pin(&self) -> Result<Disk, Error> {
+        let request = api::PinRequest {
+            disk: self.id.clone().into(),
+        };
+        let disk = self.client.services.disk.clone().pin(request).await?;
+        Ok(Disk::from_wire(disk.into_inner()))
+    }
+
+    /// Stops keeping the disk on every worker: each keeps what it has of it as any layer of the pool, while there is
+    /// room. A disk that was not pinned stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// [`Missing::NoSuchDisk`](crate::Missing::NoSuchDisk) when there is none of this id.
+    pub async fn unpin(&self) -> Result<Disk, Error> {
+        let request = api::UnpinRequest {
+            disk: self.id.clone().into(),
+        };
+        let disk = self.client.services.disk.clone().unpin(request).await?;
+        Ok(Disk::from_wire(disk.into_inner()))
     }
 
     /// Removes a disk no machine has as a block; what it shares with other disks stays for them.

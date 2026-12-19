@@ -1463,6 +1463,13 @@ pub enum Exhausted {
         /// and something else keeps it out.
         lacks: Vec<Lacking>,
     },
+    /// A worker's own disk has no room to keep all of a disk or a point that was to be pinned: nothing is pinned.
+    NoRoomToPin {
+        /// The worker.
+        worker: crate::NodeName,
+        /// How much more room it would need.
+        lacks: crate::Bytes,
+    },
     /// No address of the machines' block is free.
     NoAddressFree {
         /// The block that is full: the network's range, or the range every net's address is picked from when the network has none.
@@ -1495,6 +1502,7 @@ impl Exhausted {
     pub fn reason(&self) -> &str {
         match self {
             Self::NoRoom { .. } => "no worker has room for the machine",
+            Self::NoRoomToPin { .. } => "a worker's own disk has no room to keep all of it",
             Self::NoAddressFree { .. } => "no address of the machines' block is free",
             Self::PoolFull { .. } => "the pool has no room left to hand out",
             Self::NoFreePort { .. } => "no port is free",
@@ -1515,6 +1523,9 @@ impl fmt::Display for Exhausted {
                         .as_ref(),
                 )
             }
+            Self::NoRoomToPin { worker, lacks } => Said::new(self.reason())
+                .field("worker", worker)
+                .field("lacks", lacks),
             Self::NoAddressFree { block } => Said::new(self.reason()).field("block", block),
             Self::PoolFull => Said::new(self.reason()),
             Self::NoFreePort { address } => {
@@ -2230,6 +2241,13 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
             Error::Exhausted(Exhausted::NoRoom {
                 why: it.why,
                 lacks: it.lacks.into_iter().filter_map(lacking_of).collect(),
+            })
+        }
+        "virtax.machine.NoRoomToPin" => {
+            let it: model::NoRoomToPin = decoded(bytes)?;
+            Error::Exhausted(Exhausted::NoRoomToPin {
+                worker: it.worker.into(),
+                lacks: crate::Bytes::new(it.lacks),
             })
         }
         "virtax.cluster.NoAddressFree" => {

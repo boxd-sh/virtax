@@ -47,7 +47,7 @@ pub use cluster::{
 };
 pub use disk::{
     CopyDisk, CreateDisk, Disk, DiskHandle, DiskState, Disks, FromImage, FromUrl, ImageSays,
-    ListDisks, Password, ReadyDisk, UpdateDisk,
+    ListDisks, Password, Pinned, ReadyDisk, UpdateDisk,
 };
 pub use error::{
     AskedPort, Class, Conflict, Error, Exhausted, Forbidden, Given, Invalid, Limited, Missing,

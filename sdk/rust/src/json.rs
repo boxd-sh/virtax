@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 
 use crate::certificates::{Certificate, CertificateSource, Issuer, IssuerFound, IssuerList};
-use crate::disk::{Disk, DiskState, ImageSays};
+use crate::disk::{Disk, DiskState, ImageSays, Pinned};
 use crate::error::{
     AskedPort, Conflict, Error, Exhausted, Forbidden, Given, Invalid, Missing, Unavailable, Unready,
 };
@@ -375,6 +375,17 @@ impl Serialize for Disk {
             DiskState::Making { waiting: None } | DiskState::Ready => {}
         }
         out.maybe("doubtful", self.doubtful.as_ref())?;
+        out.maybe("pinned", self.pinned.as_ref())?;
+        out.end()
+    }
+}
+
+impl Serialize for Pinned {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("on", &self.on)?;
+        out.field("workers", &self.workers)?;
+        out.maybe("waiting", self.waiting.as_ref())?;
         out.end()
     }
 }
@@ -468,6 +479,7 @@ impl Serialize for Point {
         }
         out.maybe("doubtful", self.doubtful.as_ref())?;
         out.field("needs", &self.needs)?;
+        out.maybe("pinned", self.pinned.as_ref())?;
         out.end()
     }
 }
@@ -483,6 +495,10 @@ impl Serialize for Error {
         out.field("reason", &self.reason())?;
         match self {
             Self::Exhausted(Exhausted::NoAddressFree { block }) => out.field("block", block)?,
+            Self::Exhausted(Exhausted::NoRoomToPin { worker, lacks }) => {
+                out.field("worker", worker)?;
+                out.field("lacks", lacks)?;
+            }
             Self::Invalid(failure) => invalid(failure, &mut out)?,
             Self::Missing(failure) => missing(failure, &mut out)?,
             Self::Conflict(failure) => conflict(failure, &mut out)?,
