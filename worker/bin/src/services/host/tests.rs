@@ -81,6 +81,7 @@ impl Trial {
     fn hosts_as(&self, users: Arc<dyn Users>) -> Arc<Hosts> {
         let secrets = Arc::clone(&self.secrets);
         Arc::new(Hosts {
+            node: "worker-7".to_owned(),
             root: self.place.path().join("host"),
             pids: self.place.path().join("pids"),
             fetch: Arc::new(self.fake.clone()),
@@ -175,6 +176,7 @@ async fn a_host_service_starts_with_its_arguments_then_the_workers_and_its_varia
             "--listen=127.0.0.1".to_owned(),
             format!("--config={}", directory.join("config.json").display()),
             format!("--worker={}", directory.join("worker.sock").display()),
+            "--node=worker-7".to_owned(),
         ]
     );
     let env = &trial.started("env")[0];

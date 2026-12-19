@@ -1006,6 +1006,7 @@ async fn serve<C: cluster::Cluster>(
         });
     }
     let hosts = Arc::new(services::host::Hosts {
+        node: own.name.to_string(),
         root: own.keep.join(HOST_SERVICES),
         pids: own.keep.join(HOST_SERVICE_PIDS),
         fetch: Arc::new(services::Registry),

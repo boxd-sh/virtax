@@ -106,6 +106,8 @@ pub type SecretOf = Arc<dyn Fn(&str, &str) -> Option<Vec<u8>> + Send + Sync>;
 
 /// Keeps every host service of the configuration running on this worker.
 pub struct Hosts {
+    /// This worker's name, which each host service is told (`--node=`).
+    pub node: String,
     pub root: PathBuf,
     pub pids: PathBuf,
     pub fetch: Arc<dyn Fetch>,
@@ -388,7 +390,7 @@ impl Hosts {
         };
         let argv = if kept.as_deref() == Some(image.as_str()) {
             let says: Says = serde_json::from_slice(&fs::read(&said)?)?;
-            command_line(service, &says, place)
+            command_line(service, &says, place, &self.node)
         } else {
             Vec::new()
         };
@@ -593,7 +595,7 @@ impl Hosts {
         }
         let started_with = Started {
             image,
-            argv: command_line(service, &says, &place),
+            argv: command_line(service, &says, &place, &self.node),
             config: hex(&Sha256::digest(&text)),
             variables: kept,
         };
@@ -789,13 +791,15 @@ fn config_text(service: &HostService) -> String {
         .map_or_else(|| "null".to_owned(), ToString::to_string)
 }
 
-/// The whole command line of `service`: its own, then the worker's.
-fn command_line(service: &HostService, says: &Says, place: &Place) -> Vec<String> {
+/// The whole command line of `service`: its own, then the worker's, the
+/// worker's own name last.
+fn command_line(service: &HostService, says: &Says, place: &Place, node: &str) -> Vec<String> {
     let mut line = argv(service, says);
     line.extend([
         format!("--listen={}", service.at),
         format!("--config={}", place.directory.join(CONFIG).display()),
         format!("--worker={}", place.directory.join(WORKER_SOCKET).display()),
+        format!("--node={node}"),
     ]);
     line
 }
