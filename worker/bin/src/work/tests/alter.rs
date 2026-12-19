@@ -515,3 +515,90 @@ async fn a_disk_an_arm64_vmm_will_not_plug_while_its_machine_runs_holds_the_mach
         "the disk is not plugged"
     );
 }
+
+/// A disk taken away from a running machine that lets it go late (an arm64
+/// machine whose guest is slow): its vmm answers the unplug NotGivenUp and the
+/// machine lets the disk go after. The worker's next look finds it gone and
+/// lets the disk go as for any unplug: no unplug of it is ever done twice, a
+/// later ask finding no such device is no failure, and nothing holds the
+/// machine back once it is gone.
+#[tokio::test]
+async fn a_disk_its_machine_lets_go_of_late_is_let_go_once_the_worker_sees_it_gone() {
+    let trial = running_named("m-late", None).await;
+    let (local, here, processes) = (
+        trial.local.clone(),
+        trial.here.clone(),
+        trial.processes.clone(),
+    );
+    until_did(&processes, "m-late", |did| {
+        did.contains(&began(&["eth0"], &[]))
+    })
+    .await;
+    change_named(&local, "m-late", &|m| {
+        m.disks.push(Disk {
+            name: "data".into(),
+            volume: "m-late.data".into(),
+        });
+        m.begin = Some(begin_mounting("m-late", &["data"]));
+    });
+    let plugged = Did::Plugged("data".into());
+    let mounted = began(&["eth0"], &["data"]);
+    until_did(&processes, "m-late", |did| after(did, &plugged, &mounted)).await;
+
+    processes
+        .running
+        .lock()
+        .unwrap()
+        .values()
+        .for_each(|(_, vmm)| vmm.0.lock().unwrap().lets_go_late = true);
+    change_named(&local, "m-late", &|m| {
+        m.disks.retain(|disk| disk.name != BlockName::from("data"));
+        m.begin = Some(begin_mounting("m-late", &[]));
+    });
+    until_did(&processes, "m-late", |did| {
+        did.contains(&Did::LetGoLate("data".into()))
+    })
+    .await;
+    change_named(&local, "m-late", &|_| {});
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !here
+            .lock()
+            .unwrap()
+            .dropped
+            .contains(&"m-late.data".to_owned())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the disk the machine let go of late is let go");
+    let id = MachineId::from("m-late");
+    // What the machine was told, in order: the vmm's NotGivenUp while it kept
+    // the disk, and then nothing holding it back.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let told = crate::waiting::told(&id);
+            let said = told.iter().rposition(|said| {
+                said.as_deref().is_some_and(|said| {
+                    said.contains("the machine did not give the device up in time")
+                })
+            });
+            if said.is_some_and(|at| at < told.len() - 1) && told.last() == Some(&None) {
+                return;
+            }
+            change_named(&local, "m-late", &|_| {});
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the machine is still held back: {:?}",
+            crate::waiting::told(&id)
+        )
+    });
+    assert!(
+        !did_of(&processes, "m-late").contains(&Did::Unplugged("data".into())),
+        "the disk is never unplugged twice"
+    );
+}

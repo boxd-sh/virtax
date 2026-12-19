@@ -738,3 +738,58 @@ fn a_device_not_given_up_in_time_is_refused_naming_it() {
         virtax_program::failure_detail(&refused, "virtax.vmm.NotGivenUp").expect("it names it");
     assert_eq!(detail.name, "data");
 }
+
+/// A device its machine let go of late, after the vmm answered its unplug
+/// NotGivenUp: the vmm's record no longer has it, and the change is told on
+/// the vmm's stream. A run before the machine's own changes nothing.
+#[tokio::test]
+async fn a_device_its_machine_let_go_of_late_leaves_the_record_and_the_change_is_told() {
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let orders = orders_in(cache.path());
+    let mut take = taking(&two.first, None, None);
+    if let Some(machine) = take.machine.as_mut() {
+        machine.blocks.push(machine::Block {
+            name: "late".into(),
+            volume: "late".into(),
+        });
+    }
+    orders.take(Request::new(take)).await.expect("taken");
+    let blocks = |orders: &Orders| -> Vec<String> {
+        match &*lock(&orders.shared.holding) {
+            Holding::Busy(held) => held
+                .machine
+                .blocks
+                .iter()
+                .map(|block| block.name.as_str().to_owned())
+                .collect(),
+            Holding::Spare => Vec::new(),
+        }
+    };
+    assert_eq!(blocks(&orders), ["boot", "late"]);
+    let run = match &*lock(&orders.shared.holding) {
+        Holding::Busy(held) => held.run,
+        Holding::Spare => unreachable!(),
+    };
+    let mut changes = orders.shared.changes.subscribe();
+    changes.mark_unchanged();
+
+    orders
+        .shared
+        .let_go_late(run + 1, crate::proto::saved::Kind::Block, "late");
+    assert_eq!(
+        blocks(&orders),
+        ["boot", "late"],
+        "another run's late eject changes nothing"
+    );
+    assert!(!changes.has_changed().expect("the stream lives"));
+
+    orders
+        .shared
+        .let_go_late(run, crate::proto::saved::Kind::Block, "late");
+    assert_eq!(blocks(&orders), ["boot"], "the record no longer has it");
+    assert!(
+        changes.has_changed().expect("the stream lives"),
+        "the change is told"
+    );
+}

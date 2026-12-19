@@ -934,6 +934,10 @@ struct Held {
     /// The vmm refuses to plug or unplug while its machine runs, as an arm64
     /// vmm does (NoPlugThere).
     refuses_plugs: bool,
+    /// The vmm answers an unplug NotGivenUp and its machine lets the device
+    /// go late, as an arm64 machine whose guest is slow to let go: the device
+    /// is gone, and a later unplug of it finds no such device.
+    lets_go_late: bool,
     /// How the vmm says its machine is built, when it says.
     built: Option<vmm::AsBuilt>,
     /// How many times its machine's state was saved.
@@ -954,6 +958,8 @@ enum Did {
     },
     Plugged(String),
     Unplugged(String),
+    /// The machine let the device go late, its unplug answered NotGivenUp.
+    LetGoLate(String),
     Resized {
         cpus: u32,
         memory: u64,
@@ -1665,6 +1671,7 @@ impl Vmm for FakeVmm {
         {
             let mut held = self.0.lock().unwrap();
             let refuses = held.refuses_plugs;
+            let lets_go_late = held.lets_go_late;
             let (machine, phase) = held
                 .holding
                 .as_mut()
@@ -1675,7 +1682,36 @@ impl Vmm for FakeVmm {
             if refuses {
                 return Err(no_plug_there());
             }
-            let name = match request.into_inner().unplug {
+            let asked = request.into_inner().unplug;
+            if lets_go_late {
+                let named = match &asked {
+                    Some(
+                        vmm::unplug_request::Unplug::Block(name)
+                        | vmm::unplug_request::Unplug::Net(name),
+                    ) => name.clone(),
+                    None => return Err(Status::invalid_argument("nothing to unplug")),
+                };
+                let had = machine.blocks.iter().any(|block| block.name == named)
+                    || machine.nets.iter().any(|net| net.name == named);
+                if !had {
+                    return Err(virtax_program::failure(
+                        tonic::Code::NotFound,
+                        "the machine has no block or net of this name",
+                        "virtax.machine.NoSuchDevice",
+                        &machine::NoSuchDevice { name: named },
+                    ));
+                }
+                machine.blocks.retain(|block| block.name != named);
+                machine.nets.retain(|net| net.name != named);
+                held.did.push(Did::LetGoLate(named.clone()));
+                return Err(virtax_program::failure(
+                    tonic::Code::Unavailable,
+                    "the machine did not give the device up in time: it keeps it, and it may be asked again",
+                    "virtax.vmm.NotGivenUp",
+                    &vmm::NotGivenUp { name: named },
+                ));
+            }
+            let name = match asked {
                 Some(vmm::unplug_request::Unplug::Block(name)) => {
                     machine.blocks.retain(|block| block.name != name);
                     name

@@ -573,12 +573,26 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .running
             .as_mut()
             .ok_or_else(|| anyhow!("{id} has no vmm here"))?;
-        let busy = running
-            .orders
-            .unplug(request)
-            .await
-            .map_err(refused("unplug a device"))?
-            .into_inner();
+        let busy = match running.orders.unplug(request).await {
+            Ok(busy) => busy.into_inner(),
+            // Gone already: the machine let it go late, after an unplug its
+            // vmm answered NotGivenUp. The unplug is done.
+            Err(status)
+                if virtax_program::failure_detail::<machine::NoSuchDevice>(
+                    &status,
+                    "virtax.machine.NoSuchDevice",
+                )
+                .is_some() =>
+            {
+                tracing::info!(%id, "the machine no longer has the device: its unplug is done");
+                match device {
+                    Device::Block(disk) => running.has.blocks.retain(|held| held.name != disk.name),
+                    Device::Net(net) => running.has.nets.retain(|held| held.name != net.name),
+                }
+                return Ok(());
+            }
+            Err(status) => return Err(refused("unplug a device")(status)),
+        };
         running.phase = phase(busy.phase)?;
         running.has = busy.holding.as_ref().map(Has::from).unwrap_or_default();
         Ok(())

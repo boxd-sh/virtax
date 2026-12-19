@@ -26,6 +26,9 @@ struct Pending {
     down: u32,
     events: u32,
     ejected: u32,
+    /// Slots whose unplug was answered Kept: a late eject of one completes
+    /// that unplug.
+    kept: u32,
 }
 
 pub struct Hotplug {
@@ -40,7 +43,13 @@ pub struct Hotplug {
     /// Whether a device the machine does not give up in time is taken away
     /// all the same (x86-64), or kept and the unplug refused (arm64).
     takes_away: bool,
+    /// Told of a device the machine let go of late, after its unplug was
+    /// answered Kept: its kind and name.
+    late: std::sync::OnceLock<LetGoLate>,
 }
+
+/// What is told of a device the machine let go of late.
+pub type LetGoLate = Arc<dyn Fn(crate::proto::saved::Kind, String) + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ejected {
@@ -60,7 +69,14 @@ impl Hotplug {
             line,
             slots_line: line,
             takes_away: true,
+            late: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Has `late` told of each device the machine lets go of after its unplug
+    /// was answered Kept.
+    pub fn on_let_go_late(&self, late: LetGoLate) {
+        let _ = self.late.set(late);
     }
 
     /// Tells a change of the slots on `line`, and takes a device the machine
@@ -94,7 +110,11 @@ impl Hotplug {
     }
 
     pub fn eject(&self, slot: usize, patience: Duration) -> std::io::Result<Ejected> {
-        lock(&self.pending).down |= bit(slot);
+        {
+            let mut pending = lock(&self.pending);
+            pending.down |= bit(slot);
+            pending.kept &= !bit(slot);
+        }
         self.raise(Event::Slots)?;
         let deadline = Instant::now() + patience;
         let mut pending = lock(&self.pending);
@@ -104,6 +124,7 @@ impl Hotplug {
                 pending.down &= !bit(slot);
                 drop(pending);
                 if !self.takes_away {
+                    lock(&self.pending).kept |= bit(slot);
                     return Ok(Ejected::Kept);
                 }
                 lock(&self.root).take_away(slot);
@@ -125,16 +146,76 @@ impl Hotplug {
 
     fn ejected(&self, slots: u32) {
         let removed: Vec<usize> = (0..32).filter(|slot| slots & bit(*slot) != 0).collect();
+        let kept = {
+            let mut pending = lock(&self.pending);
+            let kept = pending.kept & slots;
+            pending.kept &= !slots;
+            kept
+        };
+        let mut late = Vec::new();
         {
             let mut root = lock(&self.root);
             for slot in &removed {
-                if root.ejected(*slot).is_some() {
+                if let Some(function) = root.ejected(*slot) {
                     tracing::info!(slot, "the machine ejected a device");
+                    if kept & bit(*slot) != 0 {
+                        let label = function.label();
+                        late.push((label.kind, label.name.clone()));
+                    }
                 }
             }
         }
         lock(&self.pending).ejected |= slots;
         self.ejecting.notify_all();
+        if late.is_empty() {
+            return;
+        }
+        if let Some(told) = self.late.get().cloned() {
+            // Off the processor's thread, which wrote EJECTED: what is told
+            // may wait on the vmm's orders.
+            std::thread::spawn(move || {
+                for (kind, name) in late {
+                    tracing::info!(device = %name, "the machine let go late of a device it was asked for: its unplug is done");
+                    told(kind, name);
+                }
+            });
+        }
+    }
+}
+
+/// How long an unplug waits for the machine to let the device go: `usual`,
+/// unless a test of the vmm's own said otherwise.
+pub fn patience(usual: Duration) -> Duration {
+    #[cfg(feature = "testing")]
+    if let Some(patience) = testing::patience() {
+        return patience;
+    }
+    usual
+}
+
+/// For the vmm's own tests: how long an unplug waits for the machine.
+#[cfg(feature = "testing")]
+pub mod testing {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static PATIENCE_US: AtomicU64 = AtomicU64::new(0);
+
+    /// An unplug waits `patience` from now on (none: the usual wait).
+    pub fn eject_patience(patience: Option<Duration>) {
+        let us = patience.map_or(0, |patience| {
+            u64::try_from(patience.as_micros())
+                .unwrap_or(u64::MAX)
+                .max(1)
+        });
+        PATIENCE_US.store(us, Ordering::SeqCst);
+    }
+
+    pub(super) fn patience() -> Option<Duration> {
+        match PATIENCE_US.load(Ordering::SeqCst) {
+            0 => None,
+            us => Some(Duration::from_micros(us)),
+        }
     }
 }
 
@@ -145,6 +226,9 @@ impl Device for Registers {
         let value = match offset {
             UP => self.0.take(|pending| &mut pending.up),
             DOWN => self.0.take(|pending| &mut pending.down),
+            // A read of EVENTS clears every event's bit, Power and Processors
+            // too: on arm64 the guest module alone reads it, and nothing
+            // else waits on those bits there.
             EVENTS => self.0.take(|pending| &mut pending.events),
             _ => 0,
         };
