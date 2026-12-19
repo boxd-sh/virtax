@@ -1866,38 +1866,85 @@ fn idle_layers_neither_make_the_pool_short_nor_take_its_room() {
     model.check(&disk);
 }
 
-/// A quiet layer at the reserve: segment 0 dead, but pinned by the one
-/// checkpoint written (its other slot has no place); segment 1 with 2 MiB
-/// read from it; a tail of one segment with no place; and no write waiting.
-/// Its one return is kept for the checkpoint's place, so the tail is lent
-/// nothing. Copied into the tail, segment 1 begins nothing and is a second
-/// return: the tail is lent its place, the push passes the log's end, the
-/// checkpoint's place is lent and the checkpoint written, and both are given
-/// back. The layer does so by itself, with no write of the guest's waiting
-/// and no room from outside: everything it wrote reaches the pool.
-#[test]
-fn a_quiet_layer_whose_tail_is_lent_nothing_makes_its_own_room_and_pushes_all() {
+/// A pool that counts the reads asked of it.
+struct ReadsCounted {
+    pool: Arc<FilePool>,
+    reads: AtomicU64,
+}
+
+impl PoolIo for ReadsCounted {
+    fn size(&self) -> u64 {
+        self.pool.size()
+    }
+
+    fn refresh(&self) -> Result<u64, PoolFailure> {
+        self.pool.refresh()
+    }
+
+    fn block(&self) -> u32 {
+        self.pool.block()
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.pool.read(at, into)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        self.pool.write(at, data)
+    }
+
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        self.pool.write_zeroes(at, len)
+    }
+
+    fn flush(&self) -> Result<(), PoolFailure> {
+        self.pool.flush()
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.pool.read_then(at, len, done);
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        self.pool.write_then(at, data, done);
+    }
+}
+
+/// A quiet layer at the reserve, its cleaning held: segment 0 dead, but
+/// pinned by the one checkpoint written (its other slot has no place);
+/// segment 1 with 2 MiB read from it when `light`, else all 3; a tail of
+/// one segment with no place, lent nothing; and no write waiting. The look
+/// is held from the start, so the layer learns the pool is short only from
+/// the place refused to the tail, and the pool is left three places above
+/// its reserve: segments 0 and 1, and the first checkpoint's slot.
+struct Quiet {
+    place: Place,
+    source: Arc<Engine>,
+    disk: Arc<Disk>,
+    model: Model,
+    pool: Arc<ReadsCounted>,
+    _watch: Watch,
+}
+
+fn quiet_layer(what: &str, light: bool) -> Quiet {
     let place = short_place(16);
     let volume = VolumeName::from("v");
     const SIZE: u64 = 8 * MIB;
     place
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
-    let source = place.worker("worker-0");
+    let pool = Arc::new(ReadsCounted {
+        pool: Arc::clone(&place.pool),
+        reads: AtomicU64::new(0),
+    });
+    let source = place.worker_on("worker-0", Arc::clone(&pool) as Arc<dyn PoolIo>);
     let disk = source.warm(&volume).expect("warm");
-    let _watch = watch(
-        "a quiet layer whose tail is lent nothing",
-        WATCHED,
-        &place,
-        &[(&source, "v-0")],
-    );
+    let watch = watch(what, WATCHED, &place, &[(&source, "v-0")]);
     let mut model = Model::new(SIZE);
     source.hold_cleaning(true);
-    // The look held from the start: the layer learns the pool is short only
-    // from a place refused it, and that is the tail's.
     source.hold_looks(true);
-    // Room above the reserve for three places: segments 0 and 1, and the
-    // first checkpoint's slot. The other slot is never granted its place.
     fill_to(&place, KEPT + 3);
     // A MiB a write, three to a segment: segments 0 and 1, and a checkpoint
     // whose map reaches segment 0.
@@ -1918,19 +1965,65 @@ fn a_quiet_layer_whose_tail_is_lent_nothing_makes_its_own_room_and_pushes_all() 
         moving.goes_on("a checkpoint that reaches segment 0", &now);
         thread::sleep(Duration::from_millis(5));
     }
-    // With the cluster's answers held: a MiB that begins the tail, then zeros
-    // over segment 0's data and a MiB of segment 1's, which take no room in
-    // the log.
+    // With the cluster's answers held: a MiB that begins the tail, then
+    // zeros over segment 0's data, and over a MiB of segment 1's when
+    // `light`, which take no room in the log.
     place.record.state.lock().expect("record").grants_held = true;
     model =
         mib_writes_within_a_minute("the tail's first MiB", &source, &disk, model, vec![(6, 60)]);
-    model.zero(&disk, 0, 4 * MIB);
+    let zeroed = match light {
+        true => 4 * MIB,
+        false => 3 * MIB,
+    };
+    model.zero(&disk, 0, zeroed);
     disk.flush().expect("a flush");
     assert_eq!(free(&place), KEPT, "the pool is at its reserve");
     place.record.state.lock().expect("record").grants_held = false;
     source.hold_looks(false);
+    // The state, before cleaning goes on: the tail's one segment lent
+    // nothing, its one return kept for the checkpoint's place.
+    let mut moving = Moving::traced(&source, "v-0");
+    let now = loop {
+        let now = stats(&source, "v-0");
+        if now.unlent.is_some() {
+            break now;
+        }
+        moving.goes_on("the tail's place refused, and nothing lent", &now);
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(now.unlent, Some((1, 0)), "lent nothing: {now:?}");
+    assert_eq!(now.unreached, 1, "segment 0 is the one return: {now:?}");
+    assert_eq!(
+        now.unplaced, 1,
+        "a tail of one segment with no place: {now:?}"
+    );
+    assert_eq!(now.room_wanted, 0, "no write waits: {now:?}");
+    Quiet {
+        place,
+        source,
+        disk,
+        model,
+        pool,
+        _watch: watch,
+    }
+}
+
+/// The quiet layer with segment 1 light: copied into the tail, segment 1
+/// begins nothing and is a second return; the tail is lent its place, the
+/// push passes the log's end, the checkpoint's place is lent and the
+/// checkpoint written, and both are given back. The layer does so by
+/// itself, with no write of the guest's waiting and no room from outside:
+/// everything it wrote reaches the pool.
+#[test]
+fn a_quiet_layer_whose_tail_is_lent_nothing_makes_its_own_room_and_pushes_all() {
+    let Quiet {
+        place,
+        source,
+        disk,
+        model,
+        ..
+    } = quiet_layer("a quiet layer that makes its own room", true);
     source.hold_cleaning(false);
-    // Quiet from here: no write of the guest's waits.
     let quiet = {
         let mut moving = Moving::traced(&source, "v-0");
         loop {
@@ -1949,4 +2042,83 @@ fn a_quiet_layer_whose_tail_is_lent_nothing_makes_its_own_room_and_pushes_all() 
     assert!(free(&place) >= KEPT, "the reserve is whole again: {now:?}");
     model.check(&disk);
     eprintln!("virtax-quiet-layer: {quiet:?}");
+}
+
+/// The quiet layer with segment 1 whole: copied into the tail it would fill
+/// it and begin another, which would not repay the loan, so it cannot make
+/// its own room. What fits the tail is copied, the copy that would begin a
+/// segment is refused, and then nothing spins: for seconds the log's end
+/// holds and nothing is read from the pool. A segment from outside lets it
+/// push all it wrote.
+#[test]
+fn a_quiet_layer_that_cannot_make_its_own_room_holds_still_and_reads_nothing() {
+    let Quiet {
+        place,
+        source,
+        disk,
+        model,
+        pool,
+        ..
+    } = quiet_layer("a quiet layer that cannot make its own room", false);
+    source.hold_cleaning(false);
+    // What fits the tail's room is copied; then the end holds.
+    let mut moving = Moving::traced(&source, "v-0");
+    let mut still: Option<(u64, Instant)> = None;
+    loop {
+        let now = stats(&source, "v-0");
+        assert!(now.pushed < now.end, "it cannot push all: {now:?}");
+        match still {
+            Some((end, since)) if end == now.end => {
+                if since.elapsed() > Duration::from_secs(1) {
+                    break;
+                }
+            }
+            _ => still = Some((now.end, Instant::now())),
+        }
+        moving.goes_on("the quiet layer coming to hold still", &now);
+        thread::sleep(Duration::from_millis(20));
+    }
+    // A pass of cleaning that would only be refused again reads nothing and
+    // tries no copy: the layer's decisions about room say each copy tried.
+    let copies = || {
+        source
+            .traced(&LayerName::from("v-0"))
+            .iter()
+            .filter(|line| line.contains(" copy "))
+            .count()
+    };
+    let (end, reads, tried) = (
+        stats(&source, "v-0").end,
+        pool.reads.load(Ordering::SeqCst),
+        copies(),
+    );
+    thread::sleep(Duration::from_secs(3));
+    let now = stats(&source, "v-0");
+    assert!(
+        copies() <= tried,
+        "no copy is tried again while it waits: {now:?}\n{}",
+        source.traced(&LayerName::from("v-0")).join("\n")
+    );
+    assert_eq!(now.end, end, "the log's end holds: {now:?}");
+    assert_eq!(
+        pool.reads.load(Ordering::SeqCst),
+        reads,
+        "nothing is read from the pool while it waits: {now:?}"
+    );
+    assert!(
+        now.unlent.is_some_and(|(needed, returns)| needed > returns),
+        "{now:?}"
+    );
+    // The segment the tail lacks, from outside.
+    hand_back(&place, 1);
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let now = stats(&source, "v-0");
+        if now.pushed == now.end {
+            break;
+        }
+        moving.goes_on("the layer pushing all once a segment came", &now);
+        thread::sleep(Duration::from_millis(20));
+    }
+    model.check(&disk);
 }
