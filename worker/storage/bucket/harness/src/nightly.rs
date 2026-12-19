@@ -80,6 +80,7 @@ pub fn run(config: Config, prefix: &str) -> Vec<(String, String)> {
             return said.0;
         }
     };
+    let service = config.service;
     let client = match runtime.block_on(Client::connect(config)) {
         Ok(client) => client,
         Err(error) => {
@@ -88,7 +89,7 @@ pub fn run(config: Config, prefix: &str) -> Vec<(String, String)> {
         }
     };
     said.say("piece_mib", PIECE / MIB);
-    let fetcher = Fetcher::new(client.clone(), FetchSettings::default());
+    let fetcher = Fetcher::new(client.clone(), FetchSettings::for_service(service));
     let phases: [Phase<'_>; 4] = [
         ("throughput", &|said| {
             runtime.block_on(throughput(&fetcher, &prefix, said))

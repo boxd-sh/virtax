@@ -241,6 +241,9 @@ fn fixed(in_flight: usize, hedge: Hedge) -> FetchSettings {
         part: NonZeroU64::new(PIECE).unwrap_or(NonZeroU64::MIN),
         in_flight: InFlight::Fixed(NonZeroUsize::new(in_flight).unwrap_or(NonZeroUsize::MIN)),
         hedge,
+        // The store itself, as many in flight as asked: the knee is what this
+        // measures, not the bound set from it.
+        bytes_in_flight: u64::MAX,
         ..FetchSettings::default()
     }
 }
