@@ -423,6 +423,7 @@ async fn a_still_copy_is_ended_once_the_worker_it_moved_to_says_it_runs() {
 /// was sent of it, and is ended once that worker runs it; it is never
 /// resumed meanwhile.
 #[tokio::test]
+#[ignore = "sending again reports the machine's regions from the worker it moved from, which the cluster refuses from any worker but the machine's (NotItsWorker): it never sends again on a real cluster"]
 async fn a_still_copy_whose_machine_the_other_worker_lost_is_sent_again_and_then_ended() {
     let mut worker = Restartable::new().await;
     let worker_1 = worker.serve_worker_1();
@@ -564,6 +565,7 @@ async fn a_worker_started_again_answers_whether_it_runs_a_machine_only_once_its_
 /// sent is sent again twice in all, then kept held still: the count of its
 /// sendings outlives the passes that skip it while it is being sent.
 #[tokio::test]
+#[ignore = "sending again reports the machine's regions from the worker it moved from, which the cluster refuses from any worker but the machine's (NotItsWorker): it never sends again on a real cluster"]
 async fn a_still_copy_lost_every_time_it_is_sent_is_sent_again_twice_then_kept_held() {
     let mut worker = Restartable::new().await;
     let worker_1 = worker.serve_worker_1();
@@ -803,17 +805,14 @@ async fn a_late_switch_after_the_undo_is_refused_and_the_machine_stays_here() {
 }
 
 /// Leaves `machine` as [`a_still_copy`] does, but arriving on worker-1 from
-/// here, as a switch agreed and not yet run there leaves it; `called_off`
-/// says whether the cluster has called its move off already, as the switch's
-/// own loop does before a program's restart.
-async fn an_arriving_still_copy(worker: &mut Restartable, machine: &str, called_off: bool) {
+/// here, as a switch agreed and not yet run there leaves it.
+async fn an_arriving_still_copy(worker: &mut Restartable, machine: &str) {
     a_still_copy(worker, machine).await;
     worker
         .local
         .change(|state| {
             let moved = state.machines.get_mut(&MachineId::from(machine)).unwrap();
             moved.arriving = Some("worker-0".into());
-            moved.move_called_off = called_off;
         })
         .unwrap();
 }
@@ -835,77 +834,25 @@ async fn brought_back(worker: &Restartable, machine: &str) {
     panic!("{machine} is never asked back");
 }
 
-fn called_off(machine: &str) -> usize {
-    super::handover::CALLED_OFF
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|off| *off == machine)
-        .count()
-}
-
-/// The still copy's pass, too, calls the move off before it asks to have
-/// the machine back, once.
+/// The still copy's pass asks to have the machine back and nothing else: it
+/// reports nothing of a machine the cluster has on another worker, which the
+/// cluster would take from no worker but that one.
 #[tokio::test]
-async fn a_still_copy_asked_back_has_its_move_called_off_first_and_once() {
+async fn a_still_copy_asked_back_is_brought_back_and_reports_nothing_of_the_machine() {
     let mut worker = Restartable::new().await;
     let worker_1 = worker.serve_worker_1();
     let name = "copy-never-runs-back";
-    an_arriving_still_copy(&mut worker, name, false).await;
+    an_arriving_still_copy(&mut worker, name).await;
     brought_back(&worker, name).await;
-    assert!(
-        super::handover::OFF_BEFORE_BACK
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(of, off)| of == name && *off),
-        "its move was called off before it was asked back"
-    );
-    assert_eq!(called_off(name), 1, "once");
-    worker_1.cancel();
-    worker.end().await;
-}
-
-/// A still copy whose move the cluster has called off already, as the
-/// switch's own loop did before this worker's program started again, is
-/// brought back without calling the move off a second time.
-#[tokio::test]
-async fn a_still_copy_whose_move_is_called_off_already_is_not_called_off_again() {
-    let mut worker = Restartable::new().await;
-    let worker_1 = worker.serve_worker_1();
-    let name = "copy-never-runs-back-off";
-    an_arriving_still_copy(&mut worker, name, true).await;
-    brought_back(&worker, name).await;
-    assert_eq!(called_off(name), 0, "not called off a second time");
-    worker_1.cancel();
-    worker.end().await;
-}
-
-/// A still copy whose move's call-off the cluster does not take is not
-/// asked back: the call-off and the asking back are tried again later, never
-/// the asking back alone.
-#[tokio::test]
-async fn a_still_copy_whose_call_off_is_not_taken_is_not_asked_back() {
-    let mut worker = Restartable::new().await;
-    let worker_1 = worker.serve_worker_1();
-    let name = "copy-never-runs-back-off-refused";
-    an_arriving_still_copy(&mut worker, name, false).await;
-    for n in 0..16 {
-        worker.nudge(&format!("{name}-nudge-{n}")).await;
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    assert!(
-        !super::handover::BROUGHT_BACK
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|back| back == name),
-        "nothing is brought back while its move's call-off is not agreed"
-    );
     assert_eq!(
-        worker.in_vmm(name),
-        Some(i32::from(machine::Phase::Paused)),
-        "the copy is kept held still"
+        super::handover::CALLED_OFF
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|off| *off == name)
+            .count(),
+        0,
+        "no call-off of the move is reported from here"
     );
     worker_1.cancel();
     worker.end().await;

@@ -451,7 +451,6 @@ async fn a_layer_a_coming_machine_needs_is_not_forgotten_while_its_regions_are_m
                     gently: None,
                     held_still_at_most: None,
                     arriving: None,
-                    move_called_off: false,
                 },
             );
         })
