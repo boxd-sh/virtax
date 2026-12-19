@@ -6182,3 +6182,185 @@ fn a_layer_given_up_after_the_mark_counts_as_settled() {
         started.elapsed()
     );
 }
+
+/// Writes `disk` until its live layer `v-0` has written `count` checkpoints
+/// more.
+fn written_through_checkpoints(
+    engine: &Engine,
+    model: &mut Model,
+    disk: &Disk,
+    count: usize,
+    seed: u64,
+) {
+    let mut seen = BTreeSet::from([stats(engine, "v-0").checkpoint]);
+    for round in 0..60u64 {
+        scribble(model, disk, seed + round, 150);
+        overwrite(model, disk, 4, MIB);
+        disk.flush().expect("a flush");
+        settle(engine);
+        seen.insert(stats(engine, "v-0").checkpoint);
+        if seen.len() > count {
+            return;
+        }
+    }
+    panic!("{count} checkpoints written");
+}
+
+/// Every place told given back for layer v-0 since the `since`th telling.
+fn given_back_since(place: &Place, since: usize) -> Vec<(PoolName, u64)> {
+    place
+        .record
+        .told()
+        .into_iter()
+        .skip(since)
+        .filter_map(|told| match told {
+            Told::GivenBack { layer, segments }
+                if layer == AnyLayer::Disk(LayerName::from("v-0")) =>
+            {
+                Some(segments)
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// A live layer a released build left with two places for its checkpoint
+/// slot's first segment, the newer checkpoint in the second: a follower
+/// refuses it, naming both, and gives nothing back; its writer, opening it,
+/// takes the place whose checkpoint reads whole with the higher sequence,
+/// reads the disk as written byte for byte, and gives the other back once
+/// it is open; another worker then opens it from the pool, one place a
+/// segment.
+#[test]
+fn a_checkpoint_slot_with_two_places_is_settled_by_its_writer_from_the_newer() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    open_on(&place, "worker-0");
+    let mut model = Model::new(8 * MIB);
+    let (had, second) = {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&volume).expect("warm");
+        written_through_checkpoints(&engine, &mut model, &disk, 2, 10);
+        let places = engine
+            .checkpoint_slot_twice(&volume, virtax_storage::engine::Twice::Newer)
+            .expect("a second place");
+        written_through_checkpoints(&engine, &mut model, &disk, 1, 40);
+        settle(&engine);
+        engine.stop();
+        places
+    };
+    let told = place.record.told().len();
+    let follower = place.worker("worker-1");
+    let refused = follower
+        .follow(&volume, None)
+        .expect_err("a follower refuses a slot of two places");
+    assert!(
+        refused
+            .to_string()
+            .contains("two segments are its Checkpoint segment"),
+        "{refused}"
+    );
+    assert_eq!(
+        given_back_since(&place, told),
+        Vec::new(),
+        "a follower gives nothing back"
+    );
+    follower.stop();
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("its writer opens it");
+    model.check(&disk);
+    let given = given_back_since(&place, told);
+    assert!(
+        given.contains(&had),
+        "the older checkpoint's place is given back: {given:?}"
+    );
+    assert!(
+        !given.contains(&second),
+        "the newer checkpoint's place is kept: {given:?}"
+    );
+    settle(&engine);
+    engine.stop();
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-2"));
+    let third = place.worker("worker-2");
+    model.check(
+        &third
+            .warm(&volume)
+            .expect("opened elsewhere, one place a segment"),
+    );
+    third.stop();
+}
+
+/// The second place holds only its header, no checkpoint (a take-over that
+/// stopped before it wrote there): a header alone is no checkpoint, so the
+/// writer takes the place that reads whole, reads the disk as written, and
+/// gives the header-only place back.
+#[test]
+fn a_checkpoint_slot_whose_second_place_holds_only_a_header_keeps_the_one_that_reads_whole() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    open_on(&place, "worker-0");
+    let mut model = Model::new(8 * MIB);
+    let (had, second) = {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&volume).expect("warm");
+        written_through_checkpoints(&engine, &mut model, &disk, 2, 10);
+        let places = engine
+            .checkpoint_slot_twice(&volume, virtax_storage::engine::Twice::HeaderOnly)
+            .expect("a second place");
+        settle(&engine);
+        engine.stop();
+        places
+    };
+    let told = place.record.told().len();
+    let engine = place.worker("worker-0");
+    model.check(&engine.warm(&volume).expect("its writer opens it"));
+    let given = given_back_since(&place, told);
+    assert!(
+        given.contains(&second),
+        "the place with a header alone is given back: {given:?}"
+    );
+    assert!(
+        !given.contains(&had),
+        "the one that reads whole is kept: {given:?}"
+    );
+    engine.stop();
+}
+
+/// The same checkpoint whole in both places: nothing shows which the layer
+/// wrote last, so even its writer refuses the layer, naming both places,
+/// and gives nothing back.
+#[test]
+fn a_checkpoint_slot_read_whole_twice_with_one_sequence_is_refused_naming_both() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    open_on(&place, "worker-0");
+    let mut model = Model::new(8 * MIB);
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&volume).expect("warm");
+        written_through_checkpoints(&engine, &mut model, &disk, 2, 10);
+        engine
+            .checkpoint_slot_twice(&volume, virtax_storage::engine::Twice::SameStream)
+            .expect("a second place");
+        settle(&engine);
+        engine.stop();
+    }
+    let told = place.record.told().len();
+    let engine = place.worker("worker-0");
+    let Err(refused) = engine.warm(&volume) else {
+        panic!("a slot read whole twice with one sequence is refused");
+    };
+    assert!(
+        refused.to_string().contains("the same sequence"),
+        "{refused}"
+    );
+    assert_eq!(
+        given_back_since(&place, told),
+        Vec::new(),
+        "nothing given back"
+    );
+    engine.stop();
+}

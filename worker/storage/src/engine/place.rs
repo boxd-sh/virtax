@@ -30,6 +30,28 @@ pub struct Pools {
 }
 
 impl Found {
+    /// Refuses a layer with two places for one of its checkpoint segments,
+    /// naming both: a reader that is not the layer's writer never settles
+    /// it, nor gives a place back (its writer may be writing there).
+    pub fn refuse_checkpoint_twice(&self, layer: &AnyLayer) -> Result<(), EngineError> {
+        let Some((ordinal, twice)) = self.checkpoint_twice.first() else {
+            return Ok(());
+        };
+        let first = self.checkpoint.get(ordinal);
+        Err(EngineError::Corrupt(
+            layer.clone(),
+            format!(
+                "two segments are its Checkpoint segment {ordinal}: {} and {} at {}",
+                first.map_or_else(String::new, |place| format!(
+                    "{} at {}",
+                    place.name, place.at
+                )),
+                twice.name,
+                twice.at
+            ),
+        ))
+    }
+
     /// The places sealed for the layer that hold another layer: said once,
     /// and known from then on as they are, not read at every follow.
     pub fn overwritten_places(&self) -> impl Iterator<Item = (PoolName, u64)> + '_ {
@@ -86,6 +108,11 @@ pub struct Found {
     /// written yet) or as another layer's is not among them, and is read
     /// again.
     pub read: std::collections::BTreeSet<(PoolName, u64)>,
+    /// A second place (or more) whose header says it is a checkpoint segment
+    /// of the layer already found in `checkpoint`, by its ordinal: what a
+    /// released build's take-over could leave. Only the layer's writer
+    /// settles it ([`Pools::find_writing`]); every other reader refuses it.
+    pub checkpoint_twice: Vec<(u32, PoolPlace)>,
     /// Places the cluster has held by this worker for the layer that hold no
     /// header of it: a grant whose header was never written, which still
     /// carries a former owner's header or none. They are not the layer's.
@@ -244,7 +271,25 @@ impl Pools {
     pub fn find(&self, layer: &AnyLayer, segments: &[Segment]) -> Result<Found, EngineError> {
         let found = self.find_all(layer, segments)?;
         found.refuse_overwritten(layer)?;
+        found.refuse_checkpoint_twice(layer)?;
         Ok(found)
+    }
+
+    /// As [`Pools::find`], for the layer's writer as it opens the layer or
+    /// takes it over: a checkpoint slot a released build left with two
+    /// places for one of its segments is settled
+    /// ([`super::layer::settle_checkpoint_slots`]): the places that lose are
+    /// strays, given back once the layer is opened from the winner. Answers
+    /// what it settled, to be said.
+    pub fn find_writing(
+        &self,
+        layer: &AnyLayer,
+        segments: &[Segment],
+    ) -> Result<(Found, Vec<super::layer::Settled>), EngineError> {
+        let mut found = self.find_all(layer, segments)?;
+        found.refuse_overwritten(layer)?;
+        let settled = super::layer::settle_checkpoint_slots(&mut found, self.segment, layer)?;
+        Ok((found, settled))
     }
 
     /// What the pool holds of `layer`, with any sealed place that holds
@@ -356,6 +401,10 @@ impl Pools {
                 SegmentKind::Checkpoint => &mut found.checkpoint,
             };
             found.read.insert((place.name.clone(), place.at));
+            if header.kind == SegmentKind::Checkpoint && kind.contains_key(&header.ordinal) {
+                found.checkpoint_twice.push((header.ordinal, place));
+                continue;
+            }
             if kind.insert(header.ordinal, place).is_some() {
                 return Err(EngineError::Corrupt(
                     layer.clone(),

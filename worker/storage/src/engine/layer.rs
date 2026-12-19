@@ -1890,6 +1890,161 @@ fn decoded(
     })
 }
 
+/// A checkpoint slot of a layer that held two places or more for one of its
+/// segments, settled by its writer: the places, and the one taken for each
+/// segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settled {
+    pub slot: u8,
+    pub places: Vec<(PoolName, u64)>,
+    pub took: Vec<(PoolName, u64)>,
+    /// The sequence of the checkpoint read whole from what was taken; none
+    /// when no choice read whole, and the other slot's checkpoint is the
+    /// newest.
+    pub seq: Option<u64>,
+}
+
+/// The most ways a slot with two places for its segments is read: a slot of
+/// that many choices is refused, not guessed at.
+const SETTLE_MOST: usize = 16;
+
+/// Settles each checkpoint slot of `found` that holds two places or more for
+/// one of its segments (`Found::checkpoint_twice`), as only the layer's
+/// writer does, at its open or take-over: the slot is read with each choice
+/// of places, and the choice whose stream reads back whole (every place of
+/// it, its checksum good) with the higher sequence is the slot's. Two that
+/// read whole with the same sequence are refused, naming the places: nothing
+/// shows which the layer wrote last. When no choice reads whole, the slot
+/// keeps for each segment its place lowest in the pool, to be written over
+/// by its next checkpoint, and the other slot's checkpoint is the newest. The
+/// places not taken join `found.strays`, given back once the layer is
+/// opened from what was taken. A layer with one place a segment is left as
+/// it is, and read as before. A follower refuses such a slot at every follow
+/// until the writer's next open or take-over, and a running writer reads its
+/// slots only at open: a move of its volume fails until its worker's storage
+/// server is started again, and a rolling restart onto this build settles
+/// them all.
+pub fn settle_checkpoint_slots(
+    found: &mut super::place::Found,
+    segment: u64,
+    layer: &AnyLayer,
+) -> Result<Vec<Settled>, EngineError> {
+    if found.checkpoint_twice.is_empty() {
+        return Ok(Vec::new());
+    }
+    let layer_tag = tag(layer.as_str());
+    let layout = Stream { segment };
+    let twice = std::mem::take(&mut found.checkpoint_twice);
+    let mut settled = Vec::new();
+    for slot in 0..2u8 {
+        // Each segment of the slot, by its index, with every place it has.
+        let mut choices: BTreeMap<u32, Vec<PoolPlace>> = BTreeMap::new();
+        for (ordinal, place) in &found.checkpoint {
+            if ordinal % 2 == u32::from(slot) {
+                choices.entry(ordinal / 2).or_default().push(place.clone());
+            }
+        }
+        let mut doubled = false;
+        for (ordinal, place) in &twice {
+            if ordinal % 2 == u32::from(slot) {
+                choices.entry(ordinal / 2).or_default().push(place.clone());
+                doubled = true;
+            }
+        }
+        if !doubled {
+            continue;
+        }
+        for places in choices.values_mut() {
+            places.sort_by_key(|place| (place.name.clone(), place.at));
+        }
+        let ways: usize = choices.values().map(Vec::len).product();
+        let named = || {
+            choices
+                .values()
+                .flatten()
+                .map(|place| format!("{} at {}", place.name, place.at))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if ways > SETTLE_MOST {
+            return Err(EngineError::Corrupt(
+                layer.clone(),
+                format!(
+                    "its checkpoint slot {slot} has {ways} ways to be read: {}",
+                    named()
+                ),
+            ));
+        }
+        let mut best: Option<(u64, BTreeMap<u32, PoolPlace>)> = None;
+        let mut tied = false;
+        for way in 0..ways {
+            let mut rest = way;
+            let chosen: BTreeMap<u32, PoolPlace> = choices
+                .iter()
+                .map(|(index, places)| {
+                    let place = places[rest % places.len()].clone();
+                    rest /= places.len();
+                    (*index, place)
+                })
+                .collect();
+            let Some(read) = decoded(layer_tag, slot, |from, into| {
+                layout.read(&chosen, from, into).ok()
+            }) else {
+                continue;
+            };
+            match &best {
+                Some((seq, _)) if read.seq < *seq => {}
+                Some((seq, _)) if read.seq == *seq => tied = true,
+                _ => {
+                    tied = false;
+                    best = Some((read.seq, chosen));
+                }
+            }
+        }
+        if tied {
+            return Err(EngineError::Corrupt(
+                layer.clone(),
+                format!(
+                    "its checkpoint slot {slot} reads whole two ways with the same sequence: {}",
+                    named()
+                ),
+            ));
+        }
+        let (seq, taken) = match best {
+            Some((seq, taken)) => (Some(seq), taken),
+            None => (
+                None,
+                choices
+                    .iter()
+                    .map(|(index, places)| (*index, places[0].clone()))
+                    .collect(),
+            ),
+        };
+        let places: Vec<(PoolName, u64)> = choices
+            .values()
+            .flatten()
+            .map(|place| (place.name.clone(), place.at))
+            .collect();
+        let took: Vec<(PoolName, u64)> = taken
+            .values()
+            .map(|place| (place.name.clone(), place.at))
+            .collect();
+        for (index, place) in taken {
+            found.checkpoint.insert(index * 2 + u32::from(slot), place);
+        }
+        found
+            .strays
+            .extend(places.iter().filter(|place| !took.contains(place)).cloned());
+        settled.push(Settled {
+            slot,
+            places,
+            took,
+            seq,
+        });
+    }
+    Ok(settled)
+}
+
 /// The newest of the layer's checkpoints that reads back whole, on this
 /// worker's disk (`dir`) or in the pool; none for a log written before
 /// checkpoints were, which is read back from its start.
@@ -2810,6 +2965,77 @@ pub(super) fn give_back_next_checkpoint_slot(shared: &Shared, layer: &Layer) -> 
         });
     }
     places.len()
+}
+
+/// A place of the pool, by its pool volume and where in it.
+#[cfg(feature = "testing")]
+pub type PlaceAt = (PoolName, u64);
+
+/// How a test leaves a checkpoint slot with a second place for its first
+/// segment.
+#[cfg(feature = "testing")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Twice {
+    /// The slot written next has a new place taken as its own, the one it
+    /// had kept held: its next checkpoint goes to the new place, and the
+    /// old keeps the older one, as a take-over that missed it left it.
+    Newer,
+    /// The newest written slot has a second place with its header and no
+    /// checkpoint in it: as a take-over stopped before it wrote there.
+    HeaderOnly,
+    /// The newest written slot's checkpoint copied whole to a second place:
+    /// the same sequence twice.
+    SameStream,
+}
+
+/// Leaves a checkpoint slot of `layer` with a second place for its first
+/// segment, as `twice` says: the place it had, and the second.
+#[cfg(feature = "testing")]
+pub(super) fn checkpoint_slot_twice(
+    shared: &Shared,
+    layer: &Layer,
+    twice: Twice,
+) -> Result<(PlaceAt, PlaceAt), EngineError> {
+    let slot = {
+        let held = layer.checkpoints();
+        match twice {
+            Twice::Newer => held.next_slot,
+            Twice::HeaderOnly | Twice::SameStream => 1 - held.next_slot,
+        }
+    };
+    let had = layer.checkpoints().places[usize::from(slot)]
+        .get(&0)
+        .map(|place| (place.name.clone(), place.at))
+        .ok_or_else(|| EngineError::Invalid(String::from("the slot has no place")))?;
+    let segment = shared
+        .cluster
+        .segment(AnyLayer::Disk(layer.name.clone()))
+        .map_err(|_| EngineError::Invalid(String::from("no segment for a second place")))?;
+    let place = taken(
+        shared,
+        &layer.name,
+        segment,
+        SegmentKind::Checkpoint,
+        u32::from(slot),
+    )?;
+    let second = (place.name.clone(), place.at);
+    match twice {
+        Twice::Newer => {
+            layer.checkpoints().places[usize::from(slot)].insert(0, place);
+        }
+        Twice::HeaderOnly => {}
+        Twice::SameStream => {
+            let first = layer.checkpoints().places[usize::from(slot)]
+                .get(&0)
+                .cloned()
+                .ok_or_else(|| EngineError::Invalid(String::from("the slot has no place")))?;
+            let mut body = vec![0; usize::try_from(shared.segment - BLOCK_U64).unwrap_or(0)];
+            first.pool.read(first.at + BLOCK_U64, &mut body)?;
+            place.pool.write(place.at + BLOCK_U64, &body)?;
+            place.pool.flush()?;
+        }
+    }
+    Ok((had, second))
 }
 
 /// A place for a checkpoint: a grant without waiting. At a short pool a

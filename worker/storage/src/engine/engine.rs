@@ -1054,6 +1054,22 @@ impl Engine {
         names
     }
 
+    /// Leaves a checkpoint slot of `volume`'s live layer with a second place
+    /// for its first segment, as a released build's take-over could, the
+    /// way `twice` says.
+    #[cfg(feature = "testing")]
+    pub fn checkpoint_slot_twice(
+        &self,
+        volume: &VolumeName,
+        twice: super::layer::Twice,
+    ) -> Result<(super::layer::PlaceAt, super::layer::PlaceAt), EngineError> {
+        let live = self
+            .disk(volume)
+            .and_then(|disk| disk.chain().live.clone())
+            .ok_or_else(|| EngineError::NoLiveLayer(volume.clone()))?;
+        super::layer::checkpoint_slot_twice(&self.shared, &live, twice)
+    }
+
     /// Gives back the places of the checkpoint slot `volume`'s live layer
     /// writes next, as a layer of the build before had none there until it
     /// first wrote that slot: how many.
@@ -1622,7 +1638,8 @@ impl Engine {
             });
         }
         let any = AnyLayer::Disk(name.clone());
-        let found = self.shared.pools.find(&any, segments)?;
+        let (found, settled) = self.shared.pools.find_writing(&any, segments)?;
+        say_settled(name, &settled);
         if let Some(by) = found.map_writers.values().next() {
             tracing::error!(layer = %name, by, "a layer the volume's record has live is whole in the pool; it is not opened");
             return Err(EngineError::FrozenInPool {
@@ -1730,10 +1747,11 @@ impl Engine {
     /// the pool from a map this worker wrote: this worker froze it, and the
     /// cluster did not hear so.
     fn froze_here(&self, name: &LayerName, segments: &[Segment]) -> Result<bool, EngineError> {
-        let found = self
-            .shared
-            .pools
-            .find(&AnyLayer::Disk(name.clone()), segments)?;
+        // Only who wrote its map is read: a checkpoint slot with two places
+        // is its writer's to settle as it opens the layer, not refused here.
+        let any = AnyLayer::Disk(name.clone());
+        let found = self.shared.pools.find_all(&any, segments)?;
+        found.refuse_overwritten(&any)?;
         let here = self.shared.pools.node.as_str();
         Ok(!found.map_writers.is_empty()
             && found.map_writers.values().all(|by| by.as_str() == here))
@@ -2520,3 +2538,19 @@ fn watch_room(engine: &std::sync::Weak<Engine>) {
 
 /// How often the worker's room for live layers is looked at.
 const ROOM_EVERY: Duration = Duration::from_millis(50);
+
+/// Says, once, each checkpoint slot of live layer `name` its writer settled
+/// as it opened or took it over: the places the slot held for one of its
+/// segments, and the one it took.
+pub(super) fn say_settled(name: &LayerName, settled: &[super::layer::Settled]) {
+    for slot in settled {
+        tracing::warn!(
+            layer = %name,
+            slot = slot.slot,
+            places = ?slot.places,
+            took = ?slot.took,
+            seq = ?slot.seq,
+            "a checkpoint slot of the layer held two places for one of its segments, as a released build could leave it: the layer is opened from the one that reads whole with the higher sequence, and the others are given back once it is"
+        );
+    }
+}
