@@ -1,0 +1,16 @@
+#!/bin/busybox sh
+# The emulated host: its KVM gives the inner machine a vGICv2; QEMU there
+# emulates the v2m frame and routes the disk's MSI-X by irqfd to its SPIs.
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+echo "bed: up $(cut -d' ' -f1 /proc/uptime) s"
+start=$(cut -d' ' -f1 /proc/uptime)
+/usr/bin/qemu-system-aarch64 -L /usr/share/qemu -machine virt,gic-version=2 -accel kvm -cpu host -smp 2 -m 512 \
+    -nographic -no-reboot -nic none -kernel /Image -initrd /inner-initramfs.gz \
+    -append "console=ttyAMA0 rdinit=/init quiet" \
+    -drive file=/disk.img,if=none,id=d,format=raw -device virtio-blk-pci,drive=d,romfile=
+end=$(cut -d' ' -f1 /proc/uptime)
+echo "bed: the inner machine ran from $start s to $end s of the emulated host's clock"
+poweroff -f

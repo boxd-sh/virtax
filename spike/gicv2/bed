@@ -1,0 +1,93 @@
+#!/bin/bash
+# A bed for an arm64 host whose interrupt controller is a GICv2: QEMU (TCG)
+# emulates an arm64 host with EL2 and a GICv2, on any machine; its kernel,
+# busybox and QEMU for arm64 come from Ubuntu's archive, each checked by
+# its sha256. Nothing is installed on the machine the bed runs on.
+#
+#   bed irq DIR     the probe (which vGICs the host's KVM offers) and the irq
+#                   program (an irqfd routed to an SPI, and a v2m frame)
+#   bed inner DIR   QEMU under the emulated host's KVM, gic-version=2, an
+#                   inner machine with one virtio-blk-pci disk: its MSI-X
+#                   through QEMU's v2m frame, and how long its boot takes
+set -euo pipefail
+mode=${1:?irq or inner}
+dir=${2:?the directory the bed is made in}
+here=$(cd "$(dirname "$0")" && pwd)
+ports=http://ports.ubuntu.com/ubuntu-ports
+mkdir -p "$dir/dl"
+cd "$dir/dl"
+
+fetch() {
+    [ -f "$2" ] && echo "$1  $2" | sha256sum --check --status && return
+    curl -fsSL --retry 3 -o "$2" "$3"
+    echo "$1  $2" | sha256sum --check --quiet
+}
+
+kernel=linux-image-unsigned-6.8.0-155-generic_6.8.0-155.155_arm64.deb
+fetch 5092ad581ef65ae9cfe5603f7f95f7005dbbc8795bb6125a6454579ba9fe425e $kernel \
+    "https://launchpad.net/ubuntu/+archive/primary/+files/$kernel"
+fetch 1a8c03948f99dfbb90efd93d9214418b416ac0737ed4c90938ebbcd645f10682 busybox-static_arm64.deb \
+    "$ports/pool/main/b/busybox/busybox-static_1.36.1-6ubuntu3_arm64.deb"
+rm -rf k bb && dpkg-deb -x $kernel k && dpkg-deb -x busybox-static_arm64.deb bb
+zcat k/boot/vmlinuz-6.8.0-155-generic >"$dir/Image"
+
+# A root of busybox and FILES, packed as an initramfs at OUT.
+pack() {
+    local root=$1 out=$2
+    mkdir -p "$root/bin" "$root/proc" "$root/sys" "$root/dev" "$root/tmp"
+    cp "$dir/dl/bb/usr/bin/busybox" "$root/bin/busybox"
+    (cd "$root" && find . | cpio -o -H newc --quiet | gzip -1) >"$out"
+}
+
+host() {
+    local initramfs=$1 memory=$2 start
+    start=$(date +%s.%N)
+    qemu-system-aarch64 -machine virt,virtualization=on,gic-version=2 -cpu cortex-a72 -smp 2 -m "$memory" \
+        -nographic -no-reboot -kernel "$dir/Image" -initrd "$initramfs" \
+        -append "console=ttyAMA0 rdinit=/init quiet" 2>&1 | tee "$dir/console-$mode.log"
+    echo "bed: the emulated host ran $(echo "$(date +%s.%N) - $start" | bc) s from QEMU's start to its end"
+}
+
+case "$mode" in
+irq)
+    rm -rf "$dir/root-irq" && mkdir -p "$dir/root-irq"
+    zig cc -target aarch64-linux-musl -static -O2 -o "$dir/root-irq/probe" "$here/probe.c"
+    zig cc -target aarch64-linux-musl -static -O2 -Wno-gnu-variable-sized-type-not-at-end \
+        -o "$dir/root-irq/irq" "$here/irq.c"
+    install -m 755 "$here/init" "$dir/root-irq/init"
+    pack "$dir/root-irq" "$dir/irq.gz"
+    host "$dir/irq.gz" 2048
+    ;;
+inner)
+    mkdir -p "$dir/idx"
+    for list in noble/main noble/universe noble-updates/main noble-updates/universe; do
+        index="$dir/idx/$(echo "$list" | tr / _).gz"
+        [ -f "$index" ] || curl -fsSL --retry 3 -o "$index" "$ports/dists/${list%/*}/${list#*/}/binary-arm64/Packages.gz"
+    done
+    python3 -I "$here/resolve.py" "$dir/idx" qemu-system-arm debconf dpkg perl-base ucf adduser \
+        init-system-helpers >"$dir/qemu.list"
+    rm -rf "$dir/root-inner" && mkdir -p "$dir/root-inner/usr/lib"
+    while read -r file sha256; do
+        fetch "$sha256" "$(basename "$file")" "$ports/$file"
+        dpkg-deb -x "$(basename "$file")" "$dir/root-inner"
+    done <"$dir/qemu.list"
+    cd "$dir/root-inner"
+    if [ -d lib ] && [ ! -L lib ]; then
+        cp -a lib/. usr/lib/ && rm -rf lib
+    fi
+    ln -sfn usr/lib lib
+    rm -rf usr/share/doc usr/share/man usr/share/locale
+    cp "$dir/Image" Image
+    dd if=/dev/urandom of=disk.img bs=1M count=8 status=none
+    install -m 755 "$here/init-host-inner" init
+    rm -rf "$dir/root-l2" && mkdir -p "$dir/root-l2"
+    install -m 755 "$here/init-inner" "$dir/root-l2/init"
+    pack "$dir/root-l2" "$dir/root-inner/inner-initramfs.gz"
+    pack "$dir/root-inner" "$dir/inner.gz"
+    host "$dir/inner.gz" 3072
+    ;;
+*)
+    echo "bed: irq or inner" >&2
+    exit 2
+    ;;
+esac

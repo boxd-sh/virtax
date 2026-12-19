@@ -1,0 +1,15 @@
+#!/bin/busybox sh
+# The inner machine: QEMU's virt with a GICv2 and its v2m frame, under the
+# emulated host's KVM, with one virtio-blk-pci disk.
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+echo "inner: up $(cut -d' ' -f1 /proc/uptime) s; $(uname -r)"
+dmesg | grep -iE "GICv2m|virtio_blk|vda|msi" | head -8
+grep -iE "v2m|virtio|GICv2" /proc/interrupts
+dd if=/dev/vda of=/dev/null bs=64k 2>&1 | tail -1
+echo "inner: the disk's interrupts after a read:"
+grep -iE "virtio" /proc/interrupts
+echo "inner: done at $(cut -d' ' -f1 /proc/uptime) s"
+poweroff -f

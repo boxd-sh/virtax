@@ -1,0 +1,15 @@
+#!/bin/busybox sh
+# The bed's first program: the probe, the irq program, then off.
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+echo "bed: up $(cut -d' ' -f1 /proc/uptime) s; $(uname -r); $(grep -c ^processor /proc/cpuinfo) processors"
+dmesg | grep -iE "kvm|vgic|gic" | head -20
+ls -la /dev/kvm
+/probe
+/irq
+echo "bed: irq exit $?"
+grep -iE "v2m|gic" /proc/interrupts | head -8
+echo "bed: done at $(cut -d' ' -f1 /proc/uptime) s"
+poweroff -f
