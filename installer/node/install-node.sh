@@ -1078,7 +1078,17 @@ module_buildable() {
     # The module write-protects a mapping and records its dirty pages with the kernel's helpers for dirty shared
     # mappings, which a kernel has only when something it carries selects them (vmwgfx does): a distribution's generic
     # kernel has them, a cloud or minimal flavour may not.
-    if [ "$(sed -n 's/^CONFIG_MAPPING_DIRTY_HELPERS=//p' "$config")" != y ]; then
+    if [ "$(sed -n 's/^CONFIG_ARM64=//p' "$config")" = y ]; then
+        # An arm64 kernel: the module works in pages of 4 KiB alone, and its own build refuses any other only once the
+        # host has changed. A Raspberry Pi 5 boots a kernel of 16 KiB pages under Raspberry Pi OS, whose kernels have
+        # neither those pages by default nor the helpers below; Ubuntu's linux-raspi kernel has both.
+        if [ "$(sed -n 's/^CONFIG_ARM64_4K_PAGES=//p' "$config")" != y ]; then
+            missing="$missing; a kernel of 4 KiB pages, which the module works in (this one's pages are larger, as Raspberry Pi OS's kernel for a Raspberry Pi 5 is: Ubuntu's linux-raspi kernel has pages of 4 KiB)"
+        fi
+        if [ "$(sed -n 's/^CONFIG_MAPPING_DIRTY_HELPERS=//p' "$config")" != y ]; then
+            missing="$missing; a kernel built with CONFIG_MAPPING_DIRTY_HELPERS, which the module calls into (this one is built without, as Raspberry Pi OS's kernels are: on a Raspberry Pi, Ubuntu's linux-raspi kernel has it, and elsewhere the distribution's generic kernel)"
+        fi
+    elif [ "$(sed -n 's/^CONFIG_MAPPING_DIRTY_HELPERS=//p' "$config")" != y ]; then
         missing="$missing; a kernel built with CONFIG_MAPPING_DIRTY_HELPERS, which the module calls into (this one is built without, as a cloud or minimal flavour may be, such as Debian's linux-image-cloud-amd64: the distribution's generic kernel has it)"
     fi
     if [ ! -f "$headers" ] && ! apt_has "linux-headers-$running"; then
