@@ -556,6 +556,16 @@ stage() {
 
 # The processes named NAME on this host, read from /proc/*/comm (never ps or
 # pgrep -f, which hang on a process stuck in the kernel).
+# What the tool sends a host to run its own functions there: a guard first, then the functions NAME... A host script
+# runs only what it is sent, so a function it calls that the list leaves out is "command not found" there; the guard
+# says so on the script's own stderr (kept as fd 9, whatever the call redirected) and stops the whole script at once (bash runs the handler in a child, where exit alone would not
+# stop it; $$ is still the script's own shell), so ssh returns non-zero and a caller never compares what a script cut
+# short printed. worker/try/rollout-shipped-test checks every list against what its functions call.
+shipped() {
+    printf '%s\n' 'exec 9>&2' 'command_not_found_handle() { printf "rollout: %s is not a command on %s, nor a function this host script was sent: the script stops here\n" "$1" "$(hostname)" >&9; kill -TERM $$; exit 127; }'
+    declare -f "$@"
+}
+
 pids_named() {
     local p
     for p in /proc/[0-9]*; do
@@ -581,7 +591,7 @@ vx_on_control() {
 find_control_vx() {
     local sha=$1 found
     # A dry run looks too (it only reads), so that it judges the running build's rules as the roll will.
-    found=$(ssh "$control_host" "sudo bash -s" <<<"$(declare -f pids_named)"'
+    found=$(ssh "$control_host" "sudo bash -s" <<<"$(shipped pids_named)"'
 pid=$(pids_named virtax-control | tail -n 1)
 [ -n "$pid" ] || exit 0
 runs=$(sha256sum "/proc/$pid/exe" | cut -d" " -f1)
@@ -732,7 +742,7 @@ put_away_check() {
     abi=$(manifest_value "$sha" abi)
     srcversion=$(manifest_value "$sha" srcversion)
     for host in "$@"; do
-        said=$(ssh "$host" "sudo bash -s" <<<"$(declare -f put_away_of); put_away_of $host $node_dir$(own_args)") || fail "$host could not be read for its put_away"
+        said=$(ssh "$host" "sudo bash -s" <<<"$(shipped put_away_of); put_away_of $host $node_dir$(own_args)") || fail "$host could not be read for its put_away"
         local loaded swapped speaks
         read -r loaded swapped < <(ssh "$host" "printf '%s %s\n' \"\$(cat /sys/module/virtax_host/parameters/abi 2>/dev/null || echo 1)\" \"\$(cat /sys/module/virtax_host/srcversion 2>/dev/null)\"")
         if [ -n "$module" ] && [ "$swapped" != "$srcversion" ]; then speaks=${abi:-1}; else speaks=$loaded; fi
@@ -1094,7 +1104,7 @@ status() {
     local shown digests=()
     for host in "${workers[@]}"; do
         say "$host (staged: $(ssh "$host" 'ls -d /var/tmp/virtax-*/SHA256SUMS 2>/dev/null' | sed 's|/var/tmp/virtax-||; s|/SHA256SUMS||' | cut -c1-12 | tr '\n' ' '))"
-        shown=$(ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named on_worker_host module_loaded_from module_way module_differs); on_worker_host $host $node_dir '$sha'")
+        shown=$(ssh "$host" "sudo bash -s" <<<"$(shipped pids_named on_worker_host module_loaded_from module_way module_differs package_source_here); on_worker_host $host $node_dir '$sha'") || fail "$host could not be read for its status: its host script stopped (see above)"
         printf '%s\n' "$shown"
         digests+=("$(grep -o 'assets [0-9a-f]*' <<<"$shown")")
     done
@@ -1102,7 +1112,7 @@ status() {
         say "THE WORKERS' GUEST ASSETS DIFFER (${digests[*]}): every move between them takes the point path"
     fi
     say "$control_host"
-    ssh "$control_host" "sudo bash -s" <<<"$(declare -f pids_named on_control_host); on_control_host '$sha'"
+    ssh "$control_host" "sudo bash -s" <<<"$(shipped pids_named on_control_host); on_control_host '$sha'"
     if [ -n "$vx_sha" ]; then
         say "the cluster (vx of ${vx_sha:0:12}):"
         vx_on_control "$vx_sha" node list | sed 's/^/  /'
@@ -1435,7 +1445,7 @@ drained() {
     local worker=$1 record holds failing=0
     case "$worker" in worker-0 | worker-1) ;; *) fail "no worker $worker (worker-0, worker-1)" ;; esac
     record=$(control_record "$worker") || fail "control could not be asked of $worker (vx on $control_host, and the control node running there)"
-    holds=$(ssh "$worker" "sudo bash -s" <<<"$(declare -f pids_named node_holds); node_holds $worker") || fail "$worker could not be read"
+    holds=$(ssh "$worker" "sudo bash -s" <<<"$(shipped pids_named node_holds); node_holds $worker") || fail "$worker could not be read"
     say "is $worker drained? (read only: asked of the running cluster, vx and $(python3 -c 'import json,sys; print(json.load(sys.stdin)["asked"])' <<<"$record") on $control_host, and $worker itself)"
     proof() {
         local holds_it=$1 what=$2
@@ -1644,11 +1654,11 @@ verify() {
     for host in "${workers[@]}"; do
         named "$host" || continue
         say "$host against ${sha:0:12}"
-        shown=$(ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named speaker_wanted verify_worker node_holds module_way module_differs module_loaded_from); verify_worker $host $node_dir $sha") || shown="DIFFERS: $host could not be read"
+        shown=$(ssh "$host" "sudo bash -s" <<<"$(shipped pids_named speaker_wanted verify_worker node_holds module_way module_differs package_source_here module_loaded_from); verify_worker $host $node_dir $sha") || shown="DIFFERS: $host could not be read"
         # What control places here now, through its API (its kept state lags
         # what it has agreed by up to a keep).
         listed=$(machines "$sha" 2>/dev/null) || listed="?"
-        holds=$(ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named node_holds); node_holds $host" 2>/dev/null) || holds=""
+        holds=$(ssh "$host" "sudo bash -s" <<<"$(shipped pids_named node_holds); node_holds $host" 2>/dev/null) || holds=""
         shown+=$'\n'$(printf '%s\0%s' "$listed" "$holds" | python3 -c '
 import sys
 (listed, holds), host = sys.stdin.read().split("\0"), sys.argv[1]
@@ -1670,7 +1680,7 @@ print("left: control places %s machines here (vx machine list); the node has %s 
     named ingress && programs+=(virtax-ingress)
     if [ ${#programs[@]} -gt 0 ]; then
         say "$control_host against ${sha:0:12} (${programs[*]})"
-        shown=$(ssh "$control_host" "sudo bash -s" <<<"$(declare -f pids_named verify_control); verify_control $sha ${programs[*]}") || shown="DIFFERS: $control_host could not be read"
+        shown=$(ssh "$control_host" "sudo bash -s" <<<"$(shipped pids_named verify_control); verify_control $sha ${programs[*]}") || shown="DIFFERS: $control_host could not be read"
         printf '%s\n' "$shown" | sed 's/^/  /'
         grep -q '^DIFFERS' <<<"$shown" && differs=1
     fi
@@ -1714,7 +1724,7 @@ on() {
     if [ -n "$dry_run" ]; then
         printf '  on %-9s %s\n' "$host:" "$call"
     else
-        ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named made_anew started_as keep_copied serving own_set unit_is unit_cleared unit_started config_checked built_for_here program_checked worker_preflight marks_cleared speaker_wanted speaker_up speaker_down worker_down module_holds module_way module_differs module_loaded_from package_needs package_module_ready package_module_built worker_module_build worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight); $call"
+        ssh "$host" "sudo bash -s" <<<"$(shipped pids_named made_anew started_as keep_copied serving own_set unit_is unit_cleared unit_started config_checked built_for_here program_checked worker_preflight marks_cleared speaker_wanted speaker_up speaker_down worker_down module_holds module_way module_differs package_source_here module_loaded_from package_needs package_module_ready package_module_built worker_module_build worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight); $call"
     fi
 }
 
@@ -2104,7 +2114,7 @@ read_libraries() {
     library=$(manifest_value "$sha" library)
     [ -n "$library" ] || fail "${sha:0:12}'s manifest names no init library"
     for host in "${workers[@]}"; do
-        held_libraries[$host]=$(ssh "$host" "$(declare -f worker_libraries); worker_libraries $node_dir" | sort -u | tr '\n' ' ')
+        held_libraries[$host]=$(ssh "$host" "$(shipped worker_libraries); worker_libraries $node_dir" | sort -u | tr '\n' ' ')
     done
     for host in "$@"; do
         held_libraries[$host]=$(printf '%s\n' ${held_libraries[$host]} "$library" | sort -u | tr '\n' ' ')
@@ -2666,7 +2676,7 @@ worker_now() {
 after_failure() {
     local sha=$1 worker=$2 what=$3 stays=${4:-}
     local now
-    now=$(ssh "$worker" "sudo bash -s" <<<"$(declare -f worker_now module_loaded_from); worker_now $worker $node_dir $sha" 2>&1) || now="now: unknown (the host could not be read: ${now:0:200})"
+    now=$(ssh "$worker" "sudo bash -s" <<<"$(shipped worker_now module_loaded_from); worker_now $worker $node_dir $sha" 2>&1) || now="now: unknown (the host could not be read: ${now:0:200})"
     printf '%s\n' "$now" | sed 's/^/  /' >&2
     case "$(tail -n 1 <<<"$now")" in
     "now: before") fail "$worker: $what; it runs the programs it had before again (read from the host, above)${stays:+; $stays}" ;;
@@ -3170,7 +3180,7 @@ first_check() {
     # STEP [FROM TO]: away moves the machine to TO, back to FROM; both are
     # this check's worker and the other unless given.
     remote() {
-        ssh "$control_host" "bash -s" <<<"$(declare -f fc_remote); fc_remote $1 $name $sha ${2:-$worker} ${3:-$other}"
+        ssh "$control_host" "bash -s" <<<"$(shipped fc_remote); fc_remote $1 $name $sha ${2:-$worker} ${3:-$other}"
         local answered=$?
         if [ "$answered" -eq 2 ]; then
             echo "first-check $name: STOPPED with the machine kept as it is; nothing more runs and nothing is removed"
@@ -3353,7 +3363,7 @@ end_check() {
         printf '  end-check %s on %s: alpine:3.20 disk, a scratch network, 5 machines with --command false and one with sh -c "sleep 5", each stopped within 60 s and removed; label virtax.test=first-check\n' "$tag" "$worker"
         return 0
     fi
-    ssh "$control_host" "bash -s" <<<"$(declare -f ends_remote); ends_remote $sha $worker $tag 5"
+    ssh "$control_host" "bash -s" <<<"$(shipped ends_remote); ends_remote $sha $worker $tag 5"
 }
 
 # Refuses while machines this tool did not make run on staging (unless
@@ -3413,13 +3423,13 @@ roll() {
     if [ -n "$dry_run" ]; then
         printf '\n----- what changes -----\n'
         for node in "${rolling[@]}"; do
-            ssh "$node" "sudo bash -s" <<<"$(declare -f worker_plan speaker_wanted module_way module_differs module_loaded_from package_needs package_module_ready); worker_plan $node $node_dir $sha '$module'$(own_args)"
+            ssh "$node" "sudo bash -s" <<<"$(shipped worker_plan speaker_wanted module_way module_differs package_source_here module_loaded_from package_needs package_module_ready); worker_plan $node $node_dir $sha '$module'$(own_args)" || fail "$node could not be read for its plan: its host script stopped (see above)"
         done
         if [ -n "$cluster_order" ]; then
-            ssh "$control_host" "sudo bash -s" <<<"$(declare -f pids_named); for name in virtax-control virtax-console virtax-ingress; do pid=\$(pids_named \$name | tail -n 1); printf '  ctl-0: %s %s -> %s, same command line, directory, user and environment\n' \$name \"\$(sha256sum /proc/\$pid/exe | cut -c1-12)\" \"\$(sha256sum /var/tmp/virtax-$sha/\$name | cut -c1-12)\"; done"
+            ssh "$control_host" "sudo bash -s" <<<"$(shipped pids_named); for name in virtax-control virtax-console virtax-ingress; do pid=\$(pids_named \$name | tail -n 1); printf '  ctl-0: %s %s -> %s, same command line, directory, user and environment\n' \$name \"\$(sha256sum /proc/\$pid/exe | cut -c1-12)\" \"\$(sha256sum /var/tmp/virtax-$sha/\$name | cut -c1-12)\"; done"
         fi
         printf '\n----- the host functions each call below runs, as root over ssh -----\n'
-        declare -f pids_named made_anew started_as keep_copied serving own_set unit_is unit_cleared unit_started config_checked built_for_here program_checked worker_preflight marks_cleared worker_down module_holds module_way module_differs module_loaded_from package_needs package_module_ready package_module_built worker_module_build worker_swap worker_up worker_restore worker_now program_roll program_down program_up program_restore ingress_preflight
+        declare -f pids_named made_anew started_as keep_copied serving own_set unit_is unit_cleared unit_started config_checked built_for_here program_checked worker_preflight marks_cleared speaker_wanted speaker_up speaker_down worker_down module_holds module_way module_differs package_source_here module_loaded_from package_needs package_module_ready package_module_built worker_module_build worker_swap worker_up worker_restore worker_now program_roll program_down program_up program_restore ingress_preflight
         printf '\n----- and on ctl-0, as its user, each first-check step -----\n'
         declare -f fc_remote
         printf '\n----- the calls, in order -----\n'
@@ -3470,7 +3480,7 @@ roll() {
             if [ -n "$dry_run" ]; then
                 printf '  on ctl-0 as its user: state_lists %s %s/before   (vx --json <kind> list, 15 kinds)\n' "$sha" "$lists"
             else
-                ssh "$control_host" "bash -s" <<<"$(declare -f state_lists); state_lists $sha $lists/before" ||
+                ssh "$control_host" "bash -s" <<<"$(shipped state_lists); state_lists $sha $lists/before" ||
                     fail "the cluster's state could not be listed before control's roll; nothing of control is rolled yet"
             fi
             on "$control_host" "program_roll virtax-control $sha; program_roll virtax-console $sha"
@@ -3485,7 +3495,7 @@ roll() {
                 done
                 [ -n "$answered" ] || fail "control does not answer after its roll; $(held_down "$with_ingress" "${rolling[@]}")"
                 vx_on_control "$sha" node list | sed 's/^/  /'
-                ssh "$control_host" "bash -s" <<<"$(declare -f state_lists); state_lists $sha $lists/after $lists/before" ||
+                ssh "$control_host" "bash -s" <<<"$(shipped state_lists); state_lists $sha $lists/after $lists/before" ||
                     fail "the cluster's state is not what it was before control's roll (files named above); $(held_down "$with_ingress" "${rolling[@]}")"
             fi
             [ -z "$dry_run" ] || printf '  on ctl-0 as its user: state_lists %s %s/after %s/before   (each kind thing by thing: anything gone or changed fails the roll; anything new made after the lists before is said)\n' "$sha" "$lists" "$lists"
@@ -3850,7 +3860,7 @@ roll_one_by_one() {
     if [ -n "$dry_run" ]; then
         printf '\n----- what changes -----\n'
         for node in "${rolling[@]}"; do
-            ssh "$node" "sudo bash -s" <<<"$(declare -f worker_plan speaker_wanted module_way module_differs module_loaded_from package_needs package_module_ready); worker_plan $node $node_dir $sha module$(own_args)"
+            ssh "$node" "sudo bash -s" <<<"$(shipped worker_plan speaker_wanted module_way module_differs package_source_here module_loaded_from package_needs package_module_ready); worker_plan $node $node_dir $sha module$(own_args)" || fail "$node could not be read for its plan: its host script stopped (see above)"
         done
         [ -z "${rules_rise:-}" ] || printf '%s\n' "$rules_rise"
         printf '\n----- the calls, in order -----\n'
@@ -3950,7 +3960,7 @@ roll_one_by_one() {
         else
             cluster_quiet "$sha" || fail "control is not rolled: the cluster did not settle"
             for host in "${workers[@]}"; do before_control+=("$(figures "$sha" "$host")"); done
-            ssh "$control_host" "bash -s" <<<"$(declare -f state_lists); state_lists $sha $lists/before" ||
+            ssh "$control_host" "bash -s" <<<"$(shipped state_lists); state_lists $sha $lists/before" ||
                 fail "the cluster's state could not be listed before control's roll; control is not rolled"
         fi
         began=$(date +%s)
@@ -3967,7 +3977,7 @@ roll_one_by_one() {
             fi
             say "control answers on ${sha:0:12} $(($(date +%s) - began)) s after its roll began"
             find_control_vx "$sha"
-            ssh "$control_host" "bash -s" <<<"$(declare -f state_lists); state_lists $sha $lists/after $lists/before" ||
+            ssh "$control_host" "bash -s" <<<"$(shipped state_lists); state_lists $sha $lists/after $lists/before" ||
                 fail "the cluster's state is not what it was before control's roll (files named above)"
             local at=0 build
             for host in "${workers[@]}"; do
@@ -4308,7 +4318,7 @@ return_worker() {
     ssh "$worker" "cd /var/tmp/virtax-$sha 2>/dev/null && sha256sum --check --quiet SHA256SUMS" || fail "$sha is not staged on $worker: rollout stage $sha"
     # Nothing is changed before both are known: the worker is down since this tool took it down drained for SHA, and
     # control records it drained. The undrain at the end rests on these two alone.
-    ssh "$worker" "sudo bash -s" <<<"$(declare -f worker_returnable); worker_returnable $worker $sha $node_dir" | sed 's/^/  /' ||
+    ssh "$worker" "sudo bash -s" <<<"$(shipped worker_returnable); worker_returnable $worker $sha $node_dir" | sed 's/^/  /' ||
         fail "$worker is not returned (above): nothing of it is changed"
     find_control_vx "$sha"
     local membership
