@@ -177,6 +177,18 @@ done
 # the Go helper of worker/images, linted, and every test built; some run under qemu-user (below). Root, KVM, a kernel
 # of its own and the rest only a native run on arm64 tries: on an arm64 machine the steps above are that native run.
 if [ "$native" = x86-64 ]; then
+    # The room the block needs on the build tree's file system: an aarch64 build of the workspace (19 GB measured),
+    # its tests and its lints, with a margin. Where less is free, x86-64's tree goes first: every step of x86-64's has
+    # run, nothing after this reads it, and the block rebuilds the little it takes of it (build scripts and
+    # proc-macros). With room, nothing is dropped, and a check run again does not build x86-64 anew.
+    arm64_block_needs_gb=45
+    build_tree=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+    mkdir -p "$build_tree"
+    free_gb=$(df --output=avail -BG "$build_tree" | tail -n 1 | tr -dc 0-9)
+    if [ "$free_gb" -lt "$arm64_block_needs_gb" ]; then
+        echo "check: $free_gb GB free: x86-64's build tree is dropped before the arm64 block, which needs $arm64_block_needs_gb"
+        rm -rf "$build_tree/debug" "$build_tree/release"
+    fi
     (
         export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
         export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
