@@ -16,6 +16,7 @@ fn chunk(attempt: &str, round: u32, page: u64, byte: u8) -> crate::proto::PageCh
 fn expect(attempt: &str) -> crate::proto::ExpectRequest {
     crate::proto::ExpectRequest {
         position: 0,
+        regions: Vec::new(),
         assets: false,
         attempt: attempt.into(),
         machine: "m".into(),
@@ -329,6 +330,7 @@ async fn one_machines_receive_waiting_holds_up_no_other_machines_pages() {
         .client
         .expect(crate::proto::ExpectRequest {
             position: 0,
+            regions: Vec::new(),
             assets: false,
             attempt: "o1".into(),
             machine: "o".into(),
