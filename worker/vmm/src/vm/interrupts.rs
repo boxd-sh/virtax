@@ -25,14 +25,18 @@ struct Msi {
 
 pub struct Routes {
     vm: Arc<VmFd>,
+    messages: arch::Messages,
     next: AtomicU32,
     msi: Mutex<BTreeMap<u32, Msi>>,
 }
 
 impl Routes {
-    pub fn new(vm: Arc<VmFd>) -> io::Result<Self> {
+    /// The routes of a machine whose interrupt controller routes its message
+    /// interrupts as `messages` says.
+    pub fn new(vm: Arc<VmFd>, messages: arch::Messages) -> io::Result<Self> {
         let routes = Self {
             vm,
+            messages,
             next: AtomicU32::new(PINS),
             msi: Mutex::new(BTreeMap::new()),
         };
@@ -44,14 +48,24 @@ impl Routes {
         &self.vm
     }
 
-    fn allocate(&self) -> u32 {
-        self.next.fetch_add(1, Ordering::Relaxed)
+    /// A line for one more message interrupt: refused in words past the
+    /// most the machine's interrupt controller gives its devices.
+    fn allocate(&self) -> io::Result<u32> {
+        let gsi = self.next.fetch_add(1, Ordering::Relaxed);
+        if let Some(most) = self.messages.most()
+            && gsi - PINS >= most
+        {
+            return Err(io::Error::other(format!(
+                "the machine's devices ask for more than the {most} message interrupts its interrupt controller gives them"
+            )));
+        }
+        Ok(gsi)
     }
 
     fn commit(&self, msi: &BTreeMap<u32, Msi>) -> io::Result<()> {
         let pins = (0..PINS).map(arch::pin_route);
-        let messages = msi.iter().map(|(gsi, route)| {
-            arch::message_route(
+        let messages = msi.iter().filter_map(|(gsi, route)| {
+            self.messages.route(
                 *gsi,
                 route.address_lo,
                 route.address_hi,
@@ -125,7 +139,7 @@ impl Msix {
         let vectors = (0..count)
             .map(|_| {
                 let vector = Vector {
-                    gsi: routes.allocate(),
+                    gsi: routes.allocate()?,
                     event: EventFd::new(EFD_NONBLOCK)?,
                 };
                 routes

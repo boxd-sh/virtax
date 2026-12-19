@@ -70,7 +70,7 @@ pub struct Orders {
 fn answer(holding: &Holding) -> proto::HoldingAnswer {
     proto::HoldingAnswer {
         holding: Some(match holding {
-            Holding::Spare => proto::holding_answer::Holding::Spare(proto::Spare {}),
+            Holding::Spare => proto::holding_answer::Holding::Spare(spare()),
             Holding::Busy(held) => proto::holding_answer::Holding::Busy(Box::new(busy(held))),
         }),
     }
@@ -962,7 +962,7 @@ impl vmm_server::Vmm for Orders {
                 }
                 tracing::info!(%tap, "a tap is held for the machine on its way");
             }
-            Ok(Response::new(proto::Spare {}))
+            Ok(Response::new(spare()))
         })
         .await
     }
@@ -1822,3 +1822,14 @@ mod tests;
 
 #[cfg(test)]
 mod lost;
+
+/// A spare vmm, saying every interrupt controller its host's KVM gives a
+/// machine (none on x86-64).
+fn spare() -> proto::Spare {
+    proto::Spare {
+        interrupt_controllers: crate::vm::arch::controllers()
+            .into_iter()
+            .map(i32::from)
+            .collect(),
+    }
+}

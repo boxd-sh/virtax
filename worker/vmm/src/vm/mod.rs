@@ -707,7 +707,7 @@ impl Built {
         let host = arch::Host::new(&kvm)?;
         let shown = arch::shown_here(&kvm, room.cpus)?;
         let vm = Arc::new(kvm.create_vm().context("cannot create a virtual machine")?);
-        let irqchip = arch::create(&vm)?;
+        let irqchip = arch::create(&vm, fittings.interrupt_controller, room.cpus)?;
         let early = match arch::PROCESSORS_FIRST {
             true => Some(processors(&vm, &irqchip, room.cpus)?),
             false => None,
@@ -721,7 +721,7 @@ impl Built {
         steps.mark("vm");
         memory::register(&vm, &guest)?;
         steps.mark("memory");
-        let routes = Arc::new(Routes::new(vm.clone())?);
+        let routes = Arc::new(Routes::new(vm.clone(), irqchip.messages())?);
         let assets = match assets {
             Some(mapping) => {
                 let at = arch::assets(size, room);
@@ -854,6 +854,8 @@ impl Built {
             &root,
             clock.clone(),
             &endings,
+            &irqchip,
+            &vm,
         );
         arch::firmware_devices(&mut ports, &fittings.boot);
         mmio.insert(
@@ -1181,6 +1183,7 @@ impl Vm {
                     built.room,
                     &built.fittings.boot,
                     built.machine.id.as_str(),
+                    &built.irqchip,
                 )?;
                 for (id, vcpu) in built.vcpus.iter().enumerate() {
                     arch::processor(&built.kvm, vcpu, u8::try_from(id)?, built.room.cpus, entry)?;

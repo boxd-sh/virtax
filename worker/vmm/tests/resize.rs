@@ -197,6 +197,7 @@ async fn a_running_machine_grows_and_shrinks_and_carries_on_at_its_size() {
         nets: Vec::new(),
     };
     let fittings = Fittings {
+        interrupt_controller: fitting::InterruptController::GicV3,
         seen: None,
         boot: fitting::Boot::Kernel {
             kernel: wanted("VIRTAX_TRY_KERNEL").into(),

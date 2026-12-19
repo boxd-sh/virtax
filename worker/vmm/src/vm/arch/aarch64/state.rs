@@ -12,8 +12,9 @@ use kvm_bindings::{
 use kvm_ioctls::{Kvm, VcpuFd, VmFd};
 
 use super::cpu;
-use super::gic::{self, Irqchip};
+use super::machine::Irqchip;
 use super::shown::{REGISTERS, Register, Shown};
+use super::{gic, gic_v2};
 use crate::proto::saved;
 
 const MOST_REGISTERS: usize = 500;
@@ -152,19 +153,55 @@ pub fn processor_as(
 }
 
 pub fn save_chips(_vm: &VmFd, irqchip: &Irqchip) -> anyhow::Result<saved::Chips> {
-    let cpus = *irqchip.cpus.get().context("the GIC was never set up")?;
+    let gic = match irqchip {
+        Irqchip::V3(chip) => {
+            let cpus = *chip.cpus.get().context("the GIC was never set up")?;
+            gic::saved::save(chip, cpus)?
+        }
+        Irqchip::V2(chip) => {
+            let cpus = *chip.cpus.get().context("the GIC was never set up")?;
+            gic_v2::saved::save(chip, cpus)
+        }
+    };
     Ok(saved::Chips {
-        gic: gic::saved::save(irqchip, cpus)?,
+        gic,
+        interrupt_controller: irqchip.controller().into(),
         ..Default::default()
     })
 }
 
+/// The words a machine's interrupt controller is said in.
+fn named(controller: saved::InterruptController) -> &'static str {
+    match controller {
+        saved::InterruptController::GicV3 => "gic-v3",
+        saved::InterruptController::GicV2 => "gic-v2",
+    }
+}
+
 pub fn restore_chips(_vm: &VmFd, irqchip: &Irqchip, saved: &saved::Chips) -> anyhow::Result<()> {
+    let was = saved.interrupt_controller();
     anyhow::ensure!(
-        !saved.gic.is_empty(),
-        "the state holds no GICv3 of an arm64 machine"
+        was == irqchip.controller(),
+        "the state is of a machine with a {}, and this one is built with a {}: a machine keeps its interrupt controller for life",
+        named(was),
+        named(irqchip.controller())
     );
-    gic::saved::restore(irqchip, &saved.gic)
+    match irqchip {
+        Irqchip::V3(chip) => {
+            anyhow::ensure!(
+                !saved.gic.is_empty(),
+                "the state holds no GICv3 of an arm64 machine"
+            );
+            gic::saved::restore(chip, &saved.gic)
+        }
+        Irqchip::V2(chip) => {
+            anyhow::ensure!(
+                !saved.gic.is_empty(),
+                "the state holds no GICv2 of an arm64 machine"
+            );
+            gic_v2::saved::restore(chip, &saved.gic)
+        }
+    }
 }
 
 pub fn shown_here(kvm: &Kvm, _count: u8) -> anyhow::Result<Shown> {

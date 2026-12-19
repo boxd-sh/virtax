@@ -424,6 +424,7 @@ impl Try {
             nets: Vec::new(),
         };
         let fittings = Fittings {
+            interrupt_controller: fitting::InterruptController::GicV3,
             seen: None,
             boot: fitting::Boot::Kernel {
                 kernel: wanted("VIRTAX_TRY_KERNEL").into(),

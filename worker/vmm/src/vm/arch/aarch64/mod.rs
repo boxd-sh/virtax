@@ -14,9 +14,13 @@ mod cpu;
 #[cfg(target_arch = "aarch64")]
 mod gic;
 #[cfg(target_arch = "aarch64")]
+mod gic_v2;
+#[cfg(target_arch = "aarch64")]
 mod psci;
 #[cfg(target_arch = "aarch64")]
 mod state;
+#[cfg(target_arch = "aarch64")]
+mod v2m;
 
 #[cfg(target_arch = "aarch64")]
 pub use machine::*;
@@ -33,7 +37,6 @@ mod machine {
     use tokio::sync::mpsc::UnboundedSender;
     use vm_memory::GuestMemoryMmap;
 
-    pub use super::gic::Irqchip;
     pub use super::layout::{COMEBACK, GENERATION, Stretch, ram};
     pub use super::psci::Psci;
     pub use super::shown::{NotShown, Shown};
@@ -41,8 +44,8 @@ mod machine {
         Host, processor_as, restore_chips, restore_processor, save_chips, save_processor,
         shown_here, shown_saved,
     };
-    use super::{boot as loading, cpu, gic, layout, psci};
-    use crate::fitting::Boot;
+    use super::{boot as loading, cpu, gic, gic_v2, layout, psci, v2m};
+    use crate::fitting::{Boot, InterruptController};
     use crate::vm::bus::{Bus, Shared};
     use crate::vm::hotplug::{Event, Hotplug};
     use crate::vm::pci::{self, Root, Window};
@@ -59,7 +62,7 @@ mod machine {
     #[cfg(test)]
     pub fn machine_for_tests() -> VmFd {
         let vm = Kvm::new().expect("KVM").create_vm().expect("a VM");
-        let irqchip = create(&vm).expect("a GICv3");
+        let irqchip = create(&vm, InterruptController::GicV3, 1).expect("a GICv3");
         let vcpu = vm.create_vcpu(0).expect("a processor");
         ready(&vm, &irqchip, &[vcpu]).expect("the GICv3 set up");
         vm
@@ -95,7 +98,7 @@ mod machine {
 
     /// The route of a message interrupt, which the ITS translates by the
     /// device that sends it.
-    pub fn message_route(
+    fn message_route(
         gsi: u32,
         low: u32,
         high: u32,
@@ -115,8 +118,108 @@ mod machine {
         entry
     }
 
-    pub fn create(vm: &VmFd) -> anyhow::Result<Irqchip> {
-        let irqchip = gic::create(vm)?;
+    /// A machine's interrupt controller, chosen once when it is built: the
+    /// one place the gic-v3 and the gic-v2 paths meet. The gic-v3 arm is
+    /// the GICv3 and its ITS as every arm64 machine had before.
+    pub enum Irqchip {
+        V3(gic::V3),
+        V2(gic_v2::V2),
+    }
+
+    /// How a machine's message interrupts are routed, by its controller.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub enum Messages {
+        #[default]
+        V3,
+        V2,
+    }
+
+    impl Messages {
+        /// The route of a vector the machine set to this message, or none
+        /// while the message raises nothing.
+        pub fn route(
+            self,
+            gsi: u32,
+            low: u32,
+            high: u32,
+            data: u32,
+            device: u32,
+        ) -> Option<kvm_irq_routing_entry> {
+            match self {
+                Self::V3 => Some(message_route(gsi, low, high, data, device)),
+                Self::V2 => gic_v2::route(gsi, low, high, data),
+            }
+        }
+
+        /// How many message interrupts the machine's devices may have, when
+        /// bounded: on a gic-v2 one SPI of the frame each.
+        pub fn most(self) -> Option<u32> {
+            match self {
+                Self::V3 => None,
+                Self::V2 => Some(v2m::COUNT),
+            }
+        }
+    }
+
+    impl Irqchip {
+        pub fn messages(&self) -> Messages {
+            match self {
+                Self::V3(_) => Messages::V3,
+                Self::V2(_) => Messages::V2,
+            }
+        }
+
+        pub fn controller(&self) -> InterruptController {
+            match self {
+                Self::V3(_) => InterruptController::GicV3,
+                Self::V2(_) => InterruptController::GicV2,
+            }
+        }
+    }
+
+    /// Every interrupt controller this host's KVM gives a machine, asked by
+    /// KVM_CREATE_DEVICE in test of a new VM (virt/kvm/kvm_main.c: the test
+    /// looks the device type up and makes nothing): gic-v3 when it makes a
+    /// GICv3 and its ITS, gic-v2 when it makes a GICv2.
+    pub fn controllers() -> Vec<InterruptController> {
+        static FOUND: std::sync::OnceLock<Vec<InterruptController>> = std::sync::OnceLock::new();
+        FOUND
+            .get_or_init(|| {
+                let made = |kinds: &[u32]| -> bool {
+                    let Ok(vm) = Kvm::new().and_then(|kvm| kvm.create_vm()) else {
+                        return false;
+                    };
+                    kinds.iter().all(|kind| {
+                        let mut device = kvm_bindings::kvm_create_device {
+                            type_: *kind,
+                            fd: 0,
+                            flags: kvm_bindings::KVM_CREATE_DEVICE_TEST,
+                        };
+                        vm.create_device(&mut device).is_ok()
+                    })
+                };
+                let mut found = Vec::new();
+                if made(&[
+                    kvm_bindings::kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V3,
+                    kvm_bindings::kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_ITS,
+                ]) {
+                    found.push(InterruptController::GicV3);
+                }
+                if made(&[kvm_bindings::kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V2]) {
+                    found.push(InterruptController::GicV2);
+                }
+                found
+            })
+            .clone()
+    }
+
+    /// The machine's interrupt controller, for a machine built for `cpus`
+    /// processors, its room included.
+    pub fn create(vm: &VmFd, controller: InterruptController, cpus: u8) -> anyhow::Result<Irqchip> {
+        let irqchip = match controller {
+            InterruptController::GicV3 => Irqchip::V3(gic::create(vm)?),
+            InterruptController::GicV2 => Irqchip::V2(gic_v2::create(vm, cpus)?),
+        };
         psci::forward(vm)?;
         Ok(irqchip)
     }
@@ -140,7 +243,11 @@ mod machine {
         for (id, vcpu) in vcpus.iter().enumerate() {
             cpu::init(vm, vcpu, id == 0)?;
         }
-        gic::ready(irqchip, u8::try_from(vcpus.len())?)
+        let cpus = u8::try_from(vcpus.len())?;
+        match irqchip {
+            Irqchip::V3(gic) => gic::ready(gic, cpus),
+            Irqchip::V2(gic) => gic_v2::ready(gic, cpus),
+        }
     }
 
     pub use super::clock::Clock;
@@ -187,6 +294,10 @@ mod machine {
         layout::MMIO32
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each architecture's devices from one call"
+    )]
     pub fn devices(
         _ports: &mut Bus,
         memory: &mut Bus,
@@ -195,7 +306,16 @@ mod machine {
         root: &Arc<Mutex<Root>>,
         clock: Arc<Mutex<Clock>>,
         _endings: &UnboundedSender<Ending>,
+        irqchip: &Irqchip,
+        vm: &Arc<VmFd>,
     ) {
+        if let Irqchip::V2(_) = irqchip {
+            memory.insert(
+                layout::GIC_V2M,
+                layout::GIC_V2M_SIZE,
+                Arc::new(Mutex::new(v2m::Frame::new(vm.clone()))),
+            );
+        }
         memory.insert(layout::SERIAL, 8, serial);
         memory.insert(layout::CLOCK, layout::CLOCK_SIZE, clock);
         let (ecam, _) = pci::devices(root);
@@ -227,6 +347,7 @@ mod machine {
         room: Room,
         how: &Boot,
         _machine: &str,
+        irqchip: &Irqchip,
     ) -> anyhow::Result<Entry> {
         match how {
             Boot::Kernel {
@@ -246,6 +367,7 @@ mod machine {
                         command_line,
                         initramfs: initramfs.as_ref(),
                     },
+                    irqchip.controller(),
                 )?;
                 Ok(Entry::Kernel {
                     entry: loaded.entry,

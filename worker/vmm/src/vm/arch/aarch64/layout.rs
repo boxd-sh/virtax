@@ -2,6 +2,26 @@ pub const GIC_DISTRIBUTOR: u64 = 0x0800_0000;
 pub const GIC_DISTRIBUTOR_SIZE: u64 = 0x1_0000;
 pub const GIC_ITS: u64 = 0x0802_0000;
 pub const GIC_ITS_SIZE: u64 = 0x2_0000;
+/// A GICv2's distributor, at the GICv3's, and its CPU interface after it
+/// (KVM_VGIC_V2_DIST_SIZE and KVM_VGIC_V2_CPU_SIZE, uapi asm/kvm.h).
+pub const GIC_V2_DISTRIBUTOR_SIZE: u64 = 0x1000;
+pub const GIC_V2_CPU: u64 = 0x0801_0000;
+pub const GIC_V2_CPU_SIZE: u64 = 0x2000;
+/// A GICv2's message frame (GICv2m), where the GICv3's ITS is.
+pub const GIC_V2M: u64 = GIC_ITS;
+pub const GIC_V2M_SIZE: u64 = 0x1000;
+/// The first SPI the GICv2m frame gives, by its interrupt id: those below
+/// are the machine's own lines (gic::LINES from FIRST_SPI).
+pub const V2M_FIRST_SPI: u32 = 64;
+/// How many SPIs the frame gives: to 1019, the last SPI KVM routes to an
+/// irqchip pin (KVM_IRQCHIP_NUM_PINS, include/kvm/arm_vgic.h).
+pub const V2M_SPIS: u32 = 1020 - V2M_FIRST_SPI;
+
+/// Whether the frame gives SPI `spi`.
+pub const fn v2m_gives(spi: u32) -> bool {
+    spi >= V2M_FIRST_SPI && spi < V2M_FIRST_SPI + V2M_SPIS
+}
+
 pub const SERIAL: u64 = 0x0900_0000;
 pub const SERIAL_SIZE: u64 = 0x1000;
 pub const CLOCK: u64 = 0x0901_0000;
@@ -94,10 +114,22 @@ mod tests {
         const { assert!(GIC_REDISTRIBUTORS + redistributors(u8::MAX) <= GIC_REDISTRIBUTORS_END) };
         const { assert!(GIC_DISTRIBUTOR + GIC_DISTRIBUTOR_SIZE <= GIC_ITS) };
         const { assert!(GIC_ITS + GIC_ITS_SIZE <= SERIAL) };
+        const { assert!(GIC_DISTRIBUTOR + GIC_V2_DISTRIBUTOR_SIZE <= GIC_V2_CPU) };
+        const { assert!(GIC_V2_CPU + GIC_V2_CPU_SIZE <= GIC_V2M) };
+        const { assert!(GIC_V2M + GIC_V2M_SIZE <= SERIAL) };
         const { assert!(GIC_ITS.is_multiple_of(0x1_0000)) };
         const { assert!(GIC_REDISTRIBUTORS_END <= ECAM) };
         const { assert!(PROCESSORS + 0x1000 <= MMIO32) };
         const { assert!(MMIO32 + MMIO32_SIZE <= RAM) };
+    }
+
+    #[test]
+    fn the_v2m_frame_gives_every_spi_above_the_machine_s_own_lines() {
+        assert_eq!(V2M_SPIS, 956);
+        assert!(!v2m_gives(63));
+        assert!(v2m_gives(64));
+        assert!(v2m_gives(1019));
+        assert!(!v2m_gives(1020));
     }
 
     #[test]

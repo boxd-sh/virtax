@@ -281,6 +281,7 @@ pub fn save_chips(vm: &VmFd, _irqchip: &super::Irqchip) -> anyhow::Result<saved:
         clock: bytes(&clock),
         irqchips,
         gic: Vec::new(),
+        interrupt_controller: saved::InterruptController::GicV3.into(),
     })
 }
 
@@ -412,7 +413,8 @@ mod tests {
         let kvm = Kvm::new().expect("KVM");
         let made = || {
             let vm = kvm.create_vm().expect("a VM");
-            super::super::create(&vm).expect("its interrupt controllers");
+            super::super::create(&vm, crate::fitting::InterruptController::GicV3, 1)
+                .expect("its interrupt controllers");
             vm
         };
         let leaf = |cpuid: &CpuId, function: u32| {

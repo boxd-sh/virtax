@@ -84,7 +84,48 @@ pub const CHIPS_BEFORE_DEVICES: bool = false;
 
 pub struct Irqchip;
 
-pub fn create(vm: &VmFd) -> anyhow::Result<Irqchip> {
+/// How a machine's message interrupts are routed: by the IOAPIC's MSI, as
+/// ever on x86-64, which has no interrupt controller to choose.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Messages;
+
+impl Messages {
+    pub fn route(
+        self,
+        gsi: u32,
+        low: u32,
+        high: u32,
+        data: u32,
+        device: u32,
+    ) -> Option<kvm_irq_routing_entry> {
+        Some(message_route(gsi, low, high, data, device))
+    }
+
+    pub fn most(self) -> Option<u32> {
+        None
+    }
+}
+
+impl Irqchip {
+    pub fn messages(&self) -> Messages {
+        Messages
+    }
+}
+
+/// An x86-64 host gives no interrupt controller to choose.
+pub fn controllers() -> Vec<crate::fitting::InterruptController> {
+    Vec::new()
+}
+
+pub fn create(
+    vm: &VmFd,
+    controller: crate::fitting::InterruptController,
+    _cpus: u8,
+) -> anyhow::Result<Irqchip> {
+    anyhow::ensure!(
+        controller == crate::fitting::InterruptController::GicV3,
+        "only an arm64 machine has an interrupt controller to choose"
+    );
     vm.set_tss_address(0xfffb_d000)?;
     vm.create_irq_chip()?;
     Ok(Irqchip)
@@ -105,13 +146,7 @@ pub fn pin_route(pin: u32) -> kvm_irq_routing_entry {
     entry
 }
 
-pub fn message_route(
-    gsi: u32,
-    low: u32,
-    high: u32,
-    data: u32,
-    _device: u32,
-) -> kvm_irq_routing_entry {
+fn message_route(gsi: u32, low: u32, high: u32, data: u32, _device: u32) -> kvm_irq_routing_entry {
     let mut entry = kvm_irq_routing_entry {
         gsi,
         type_: KVM_IRQ_ROUTING_MSI,
@@ -185,6 +220,10 @@ pub fn bars() -> u64 {
     layout::MMIO32
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each architecture's devices from one call"
+)]
 pub fn devices(
     ports: &mut Bus,
     memory: &mut Bus,
@@ -193,6 +232,8 @@ pub fn devices(
     root: &Arc<Mutex<Root>>,
     clock: Arc<Mutex<Clock>>,
     endings: &UnboundedSender<Ending>,
+    _irqchip: &Irqchip,
+    _vm: &Arc<VmFd>,
 ) {
     ports.insert(u64::from(layout::SERIAL), 8, serial);
     ports.insert(
@@ -245,6 +286,7 @@ pub fn boot(
     room: Room,
     how: &Boot,
     machine: &str,
+    _irqchip: &Irqchip,
 ) -> anyhow::Result<Entry> {
     let timer = match how {
         Boot::Kernel { .. } => None,

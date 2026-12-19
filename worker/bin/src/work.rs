@@ -5710,6 +5710,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     .collect(),
             }),
             fittings: Some(vmm::Fittings {
+                interrupt_controller: virtax_vmm::proto::saved::InterruptController::GicV3.into(),
                 boot: Some(fitted_boot(&wanted.boot)),
                 taps: wanted
                     .shape

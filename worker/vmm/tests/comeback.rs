@@ -173,6 +173,7 @@ impl Try {
             nets: Vec::new(),
         };
         let fittings = Fittings {
+            interrupt_controller: fitting::InterruptController::GicV3,
             boot: fitting::Boot::Kernel {
                 kernel: wanted("VIRTAX_TRY_KERNEL").into(),
                 command_line: "console=ttyS0 root=/dev/vda rw init=/init panic=-1".into(),

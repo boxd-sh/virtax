@@ -93,6 +93,7 @@ fn taking(from: &Path, saved: Option<proto::Saved>, seen: Option<proto::Seen>) -
             assets: Some(proto::Assets {
                 from: vec![from.display().to_string()],
             }),
+            interrupt_controller: crate::proto::saved::InterruptController::GicV3.into(),
         }),
     }
 }
