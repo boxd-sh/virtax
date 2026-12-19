@@ -791,6 +791,10 @@ impl PoolIo for Gated {
     ) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
         self.pool.give_back(at, len)
     }
+
+    fn forget(&self, at: u64, len: u64) {
+        self.pool.forget(at, len);
+    }
 }
 
 /// A write the pool holds: where, what, and whom to answer.
@@ -915,6 +919,10 @@ impl PoolIo for WritesHeld {
         len: u64,
     ) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
         self.pool.give_back(at, len)
+    }
+
+    fn forget(&self, at: u64, len: u64) {
+        self.pool.forget(at, len);
     }
 }
 
@@ -3683,6 +3691,10 @@ impl PoolIo for Counted {
     ) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
         self.pool.give_back(at, len)
     }
+
+    fn forget(&self, at: u64, len: u64) {
+        self.pool.forget(at, len);
+    }
 }
 
 #[test]
@@ -4445,6 +4457,10 @@ impl PoolIo for HeaderCrash {
         len: u64,
     ) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
         self.pool.give_back(at, len)
+    }
+
+    fn forget(&self, at: u64, len: u64) {
+        self.pool.forget(at, len);
     }
 }
 

@@ -293,6 +293,25 @@ impl BucketPool {
         Ok(true)
     }
 
+    /// Lets go of what it keeps of `[at, at + len)`: the copies of pieces
+    /// whose writing the bucket has (clean). A piece with writes the bucket
+    /// lacks is kept: let go of, they would be lost.
+    pub fn forget(&self, at: u64, len: u64) {
+        let piece = self.inner.settings.piece;
+        let ids: Vec<u64> = (at / piece..(at + len).div_ceil(piece)).collect();
+        let mut state = self.inner.lock();
+        for id in &ids {
+            if state
+                .pieces
+                .get(id)
+                .is_some_and(|piece| !piece.dirty && !piece.putting && piece.waiting.is_empty())
+            {
+                state.pieces.remove(id);
+            }
+        }
+        state.kept.retain(|kept| !ids.contains(kept));
+    }
+
     /// Takes `[at, at + len)`, a segment just granted to this worker, as
     /// empty: what the bucket still holds of it is no one's, and is written
     /// over, so its first writes read nothing of it first.
@@ -447,20 +466,22 @@ impl BucketPool {
     /// Reads `into.len()` bytes at `at` into `into`. A read within one piece
     /// goes into `into` itself; one across pieces reads each and joins them.
     pub fn read_into_then(&self, at: u64, mut into: Vec<u8>, done: ReadDone) {
-        // What this worker is writing is read from what it holds, as the
-        // bucket has it or will; only the rest is asked of the bucket.
+        // What this worker has written and the bucket does not have yet is
+        // read from what it holds. A piece the bucket has its writing of is
+        // read from the bucket, even one this worker keeps: another worker
+        // may have written it since (the layer moved away and back).
         let asked: Vec<(u64, usize, usize, usize)> = {
             let state = self.inner.lock();
             self.inner
                 .spans(at, into.len())
                 .into_iter()
                 .filter(|(id, within, from, len)| match state.pieces.get(id) {
-                    Some(piece) => {
+                    Some(piece) if piece.dirty || piece.putting => {
                         into[*from..*from + *len]
                             .copy_from_slice(&piece.bytes()[*within..*within + *len]);
                         false
                     }
-                    None => true,
+                    _ => true,
                 })
                 .collect()
         };

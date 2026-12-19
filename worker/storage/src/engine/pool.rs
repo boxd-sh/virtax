@@ -54,6 +54,11 @@ pub trait PoolIo: Send + Sync {
         false
     }
 
+    /// Lets go of what the pool keeps of `[at, at + len)` apart from its
+    /// bytes in place (a copy of a tail), as the layer it holds is written
+    /// by another worker from now on. Nothing, for a pool that keeps nothing.
+    fn forget(&self, _at: u64, _len: u64) {}
+
     /// Takes `[at, at + len)`, a segment just granted to this worker, as
     /// holding nothing anyone reads: a pool that would read a place before
     /// it writes part of it (a bucket) need not. Nothing for the others.
@@ -451,6 +456,10 @@ impl PoolIo for virtax_bucket::BucketPool {
             true => Ok(LetGo::Done),
             false => Ok(LetGo::NotYet),
         }
+    }
+
+    fn forget(&self, at: u64, len: u64) {
+        virtax_bucket::BucketPool::forget(self, at, len);
     }
 
     fn reads_given_back_empty(&self) -> bool {

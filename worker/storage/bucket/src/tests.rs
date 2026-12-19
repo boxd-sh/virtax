@@ -709,3 +709,53 @@ fn a_give_back_with_a_put_still_on_its_way_is_not_yet_and_is_once_it_lands() {
         "now it can be let go of"
     );
 }
+/// A worker that wrote a tail and keeps it, as it does to write it again
+/// without reading it back, while another worker writes that tail (the
+/// layer moved away): reading it, the first worker gets what the bucket
+/// holds now, the other worker's writing, never its own old copy.
+#[test]
+fn a_tail_kept_after_its_put_is_read_from_the_bucket_once_another_worker_writes_it() {
+    let objects = Arc::new(MemoryObjects::default());
+    let first = pool(&objects);
+    first.write(0, &pattern(1, 4096)).unwrap();
+    first.flush().unwrap();
+    let other = pool(&objects);
+    other.write(4096, &pattern(2, 4096)).unwrap();
+    other.flush().unwrap();
+    let mut read = vec![0; 8192];
+    first.read(0, &mut read).unwrap();
+    assert_eq!(differs(&read[..4096], &pattern(1, 4096)), None);
+    assert_eq!(
+        differs(&read[4096..], &pattern(2, 4096)),
+        None,
+        "the other worker's writing, not this worker's old copy"
+    );
+}
+
+/// A worker that let go of a layer (a switch) forgets its copy of the tail;
+/// another worker writes that tail; the layer comes back: the first worker
+/// writes it again on what the bucket holds now, not fenced, and the tail
+/// holds the other worker's bytes with its own.
+#[test]
+fn a_worker_that_let_go_writes_a_tail_again_on_what_another_worker_wrote() {
+    let objects = Arc::new(MemoryObjects::default());
+    let first = pool(&objects);
+    first.write(0, &pattern(1, 4096)).unwrap();
+    first.flush().unwrap();
+    first.forget(0, SEGMENT);
+    let other = pool(&objects);
+    other.write(4096, &pattern(2, 4096)).unwrap();
+    other.flush().unwrap();
+    first.write(8192, &pattern(3, 4096)).unwrap();
+    first
+        .flush()
+        .expect("not fenced: it let go, and wrote on what is there");
+    let tail = objects.get("cluster/pool-a/00000000/00").unwrap();
+    assert_eq!(differs(&tail[..4096], &pattern(1, 4096)), None);
+    assert_eq!(
+        differs(&tail[4096..8192], &pattern(2, 4096)),
+        None,
+        "the other worker's"
+    );
+    assert_eq!(differs(&tail[8192..], &pattern(3, 4096)), None);
+}
