@@ -37,6 +37,25 @@ SSH = [
     "-o", "ControlPath=/tmp/nightly-ssh-%C",
     "-o", "ControlPersist=120",
 ]
+# The architecture of the workers the night's machines run on, in the spec's words: staging's x86-64 unless given. A
+# machine runs on a worker of its own architecture, so what it is given to run, and what it can do, follow it.
+ARCHITECTURE = os.environ.get("NIGHTLY_ARCH", "x86-64")
+if ARCHITECTURE not in ("x86-64", "arm64"):
+    sys.exit(f"nightly: NIGHTLY_ARCH is {ARCHITECTURE!r}; the architectures are x86-64 and arm64")
+GOARCH = {"x86-64": "amd64", "arm64": "arm64"}[ARCHITECTURE]
+# What a first version on arm64 leaves out (virtax-workspace notes/arm64.md): no efi machines, no resize or device
+# plug on a running machine, no moves between hosts. A part that needs one is said and not run there.
+ARM64_LEAVES_OUT = {"efi": "an efi machine", "resize": "a resize of a running machine",
+                    "plug": "a device plugged into a running machine", "move": "a move between hosts"}
+
+
+def left_out(need):
+    """Why this night does not run a part that needs `need` (a key of ARM64_LEAVES_OUT), or None when it runs it."""
+    if ARCHITECTURE == "arm64" and need in ARM64_LEAVES_OUT:
+        return f"arm64 has no {ARM64_LEAVES_OUT[need]} yet"
+    return None
+
+
 KINDS = ("machine", "point", "disk", "network", "port", "host", "gateway", "certificate")
 LISTED = {"machine": "machines", "point": "points", "disk": "disks", "network": "networks", "port": "ports",
           "host": "hosts", "gateway": "gateways", "certificate": "certificates"}
