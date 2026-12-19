@@ -6,7 +6,7 @@ use bytes::Bytes;
 use tokio::runtime::{Handle, Runtime};
 
 use crate::objects::{
-    Condition, DeleteAnswer, ETag, Failure, Objects, Read, ReadAnswer, WriteAnswer,
+    Condition, DeleteAnswer, ETag, Failure, Objects, Read, ReadAnswer, Tried, WriteAnswer,
 };
 use crate::{Client, Config, Error, Failed, FetchSettings, Fetcher, Key};
 
@@ -148,14 +148,25 @@ impl Objects for Remote {
         });
     }
 
-    fn write(&self, key: &str, data: Bytes, condition: Condition, by: Instant, done: WriteAnswer) {
+    fn write(
+        &self,
+        key: &str,
+        data: Bytes,
+        condition: Condition,
+        tried: Tried,
+        by: Instant,
+        done: WriteAnswer,
+    ) {
         let (fetcher, key) = (self.fetcher.clone(), key_of(key));
         self.handle.spawn(async move {
             let written = match key {
                 Err(failure) => Err(failure),
                 Ok(key) => {
                     let by = tokio::time::Instant::from_std(by);
-                    match fetcher.store(&key, data.clone(), &condition, by).await {
+                    match fetcher
+                        .store(&key, data.clone(), &condition, tried, by)
+                        .await
+                    {
                         Ok(tag) => Ok(tag),
                         Err(Failed::Unsure) => settle(&fetcher, &key, &data, by).await,
                         Err(failed) => Err(failed.into()),
@@ -176,6 +187,7 @@ impl Objects for Remote {
         offset: u64,
         data: Bytes,
         condition: Condition,
+        tried: Tried,
         by: Instant,
         done: WriteAnswer,
     ) {
@@ -189,7 +201,14 @@ impl Objects for Remote {
                         Condition::Always | Condition::IfAbsent => None,
                     };
                     fetcher
-                        .append(&key, offset, data, tag, tokio::time::Instant::from_std(by))
+                        .append(
+                            &key,
+                            offset,
+                            data,
+                            tag,
+                            tried,
+                            tokio::time::Instant::from_std(by),
+                        )
                         .await
                         .map_err(|failed| match failed {
                             Failed::Refused(
