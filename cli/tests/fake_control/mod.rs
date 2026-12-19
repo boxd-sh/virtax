@@ -100,6 +100,9 @@ fn has(architecture: virtax_machine::proto::Architecture) -> virtax_machine::pro
     }
 }
 
+/// The address of a fake whose cluster has workers of x86-64 alone.
+pub const X86_ONLY: &str = "127.42.0.50";
+
 /// An arm64 host that gives these interrupt controllers.
 fn gives(controllers: &[virtax_machine::proto::InterruptController]) -> virtax_machine::proto::Has {
     virtax_machine::proto::Has {
@@ -196,6 +199,23 @@ impl Cluster for Answers {
     }
 
     async fn nodes(&self, _: Request<NodesRequest>) -> Result<Response<NodesAnswer>, Status> {
+        if self.at == X86_ONLY {
+            return Ok(Response::new(NodesAnswer {
+                controls: vec![Control {
+                    has: Some(has(virtax_machine::proto::Architecture::X8664)),
+                    ..control("c-1", &self.at)
+                }],
+                members: vec![Member {
+                    has: Some(has(virtax_machine::proto::Architecture::X8664)),
+                    ..member(
+                        worker("w-1"),
+                        Membership::Serving,
+                        Some(Placement::Included),
+                    )
+                }],
+                leader: Some("c-1".to_owned()),
+            }));
+        }
         Ok(Response::new(NodesAnswer {
             controls: vec![
                 control("c-2", "10.0.0.2"),
@@ -265,6 +285,9 @@ impl Cluster for Answers {
         }
         if name == "w-5" {
             found.has = Some(gives(&[virtax_machine::proto::InterruptController::GicV2]));
+        }
+        if name == "w-6" {
+            found.has = Some(has(virtax_machine::proto::Architecture::X8664));
         }
         if name == "w-4" {
             found.endpoint = Some(virtax_cluster_proto::EndpointSeen {
