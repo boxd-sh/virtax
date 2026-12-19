@@ -1,4 +1,5 @@
 import type { Described, Matching } from "../common.js";
+import type { Pinned } from "../disk.js";
 import type { Architecture, InterruptController, Needs } from "../machine.js";
 
 type Wire = Record<string, any>;
@@ -69,6 +70,14 @@ export function interruptControllerOut(value: unknown): InterruptController | un
 export function needsOut(wire: Wire | null | undefined): Needs {
   const controller = wire && present(wire, "interrupt_controller") ? interruptControllerOut(wire["interrupt_controller"]) : undefined;
   return { architecture: (wire ? architectureOut(wire["architecture"]) : undefined) ?? "x86-64", ...(controller ? { interruptController: controller } : {}) };
+}
+
+/** A disk's or a point's `pinned`, when it is there, as the field to spread into it. */
+export function pinnedOut(wire: Wire): { pinned?: Pinned } {
+  if (!present(wire, "pinned")) return {};
+  const pinned: Wire = wire["pinned"];
+  const waiting = present(pinned, "waiting") && pinned["waiting"] !== "" ? { waiting: String(pinned["waiting"]) } : {};
+  return { pinned: { on: [...(pinned["on"] ?? [])], workers: Number(pinned["workers"] ?? 0), ...waiting } };
 }
 
 export function enumValue(value: string, prefix: string): string {
