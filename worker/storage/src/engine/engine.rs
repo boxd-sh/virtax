@@ -1101,12 +1101,24 @@ impl Engine {
     }
 
     /// Holds, for a test, the looks at the worker's room that tell live
-    /// layers the pool is short; or lets them go on.
+    /// layers the pool is short; or lets them go on. Held, every live layer
+    /// may begin what it begins, as one whose look is late: the share a look
+    /// gave before would else run out, and a write wait for a look that does
+    /// not come.
     #[cfg(feature = "testing")]
     pub fn hold_looks(&self, held: bool) {
         self.shared
             .looks_held
             .store(held, std::sync::atomic::Ordering::Release);
+        if held {
+            // A look already under way ends within this.
+            std::thread::sleep(ROOM_EVERY * 2);
+            for layer in self.open_layers() {
+                layer
+                    .may_begin
+                    .store(u64::MAX, std::sync::atomic::Ordering::Release);
+            }
+        }
     }
 
     /// Holds every live layer's cleaning, or lets it go on, for a test that

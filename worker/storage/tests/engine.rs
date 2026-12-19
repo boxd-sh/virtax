@@ -613,11 +613,13 @@ fn watch(what: &str, limit: Duration, place: &Place, layers: &[(&Arc<Engine>, &s
             "WATCH {what}: not ended within {limit:?}; the pool: {free} free, {kept} kept"
         );
         for (engine, layer) in &watched {
+            let name = LayerName::from(layer.as_str());
             let _ = writeln!(
                 err,
-                "WATCH {what}: {layer}: room seen {:?}; {:?}",
+                "WATCH {what}: {layer}: room seen {:?}; {:?}\nWATCH {what}: {layer}: its last decisions about room:\n{}",
                 engine.last_room(),
-                engine.log_stats(&LayerName::from(layer.as_str()))
+                engine.log_stats(&name),
+                engine.traced(&name).join("\n")
             );
         }
         std::process::exit(101);

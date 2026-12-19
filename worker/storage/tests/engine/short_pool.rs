@@ -3,6 +3,10 @@ use super::*;
 const SEGMENT: u64 = 4 * MIB;
 const KEPT: usize = 8;
 const DISK: u64 = 8 * MIB;
+/// How long a test here may take before its watch says the layer's state
+/// and last decisions about room, and the test binary exits: no wait of a
+/// test that stops can hang the suite.
+const WATCHED: Duration = Duration::from_secs(300);
 
 /// A pool of `segments` whose worker keeps KEPT for what is new.
 fn short_place(segments: u64) -> Place {
@@ -145,6 +149,38 @@ fn within_a_minute<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Sen
     receiver
         .recv_timeout(Duration::from_secs(60))
         .unwrap_or_else(|_| panic!("{what} did not end within a minute"))
+}
+
+/// Writes a MiB at each `(at, seed)` of `writes`, each flushed, on a thread
+/// of its own: the model, or a failure naming `what`, with the layer's state
+/// and last decisions about room, when they do not end within a minute. A
+/// test writes so while it holds the push or the look: a write that waits on
+/// what it holds fails, and never hangs the test.
+fn mib_writes_within_a_minute(
+    what: &str,
+    engine: &Arc<Engine>,
+    disk: &Arc<Disk>,
+    mut model: Model,
+    writes: Vec<(u64, u64)>,
+) -> Model {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let disk = Arc::clone(disk);
+    thread::spawn(move || {
+        for (at, seed) in writes {
+            model.write(&disk, at * MIB, &pattern(seed, MIB as usize));
+            disk.flush().expect("a flush");
+        }
+        let _ = sender.send(model);
+    });
+    receiver
+        .recv_timeout(Duration::from_secs(60))
+        .unwrap_or_else(|_| {
+            panic!(
+                "{what} did not end within a minute: {:?}\nits last decisions about room:\n{}",
+                stats(engine, "v-0"),
+                engine.traced(&LayerName::from("v-0")).join("\n")
+            )
+        })
 }
 
 /// The guest's overwrites of a live layer at the reserve, with no room from
@@ -332,28 +368,29 @@ fn a_write_waiting_where_every_segment_is_partly_read_ends_at_the_reserve_of_a_s
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
     let source = place.worker("worker-0");
     let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "a write waiting where every segment is partly read ends at the reserve of a slow pool",
+        WATCHED,
+        &place,
+        &[(&source, "v-0")],
+    );
     let mut model = Model::new(SIZE);
     source.hold_cleaning(true);
     let rounds = Arc::new(AtomicU64::new(0));
     // The guest stops after its fourth round until the pool is filled: the
     // push has reached the log's end by then, so the layer holds a place for
     // all it wrote, whatever the host's timing.
-    let (arrived, filled) = (
-        Arc::new(std::sync::Barrier::new(2)),
-        Arc::new(std::sync::Barrier::new(2)),
-    );
+    let (arrived, arriving) = std::sync::mpsc::channel::<()>();
+    let (filled, filling) = std::sync::mpsc::channel::<()>();
     let writing = {
-        let (disk, rounds, arrived, filled) = (
-            Arc::clone(&disk),
-            Arc::clone(&rounds),
-            Arc::clone(&arrived),
-            Arc::clone(&filled),
-        );
+        let (disk, rounds) = (Arc::clone(&disk), Arc::clone(&rounds));
         thread::spawn(move || {
             for round in 0..40u64 {
                 if round == 4 {
-                    arrived.wait();
-                    filled.wait();
+                    let _ = arrived.send(());
+                    filling
+                        .recv_timeout(Duration::from_secs(60))
+                        .expect("the pool is filled within a minute");
                 }
                 rounds.store(round, Ordering::SeqCst);
                 model.write(&disk, 0, &pattern(round + 2, (2 * MIB) as usize));
@@ -367,10 +404,18 @@ fn a_write_waiting_where_every_segment_is_partly_read_ends_at_the_reserve_of_a_s
             model
         })
     };
-    arrived.wait();
+    if arriving.recv_timeout(Duration::from_secs(60)).is_err() {
+        panic!(
+            "the guest did not write its first four rounds within a minute: {:?}\nits last decisions about room:\n{}",
+            stats(&source, "v-0"),
+            source.traced(&LayerName::from("v-0")).join("\n")
+        );
+    }
     settle(&source);
     fill_to(&place, KEPT);
-    filled.wait();
+    filled
+        .send(())
+        .expect("the guest waits for the pool to be filled");
     let mut moving = Moving::traced(&source, "v-0");
     let waiting = loop {
         let now = stats(&source, "v-0");
@@ -433,6 +478,12 @@ fn a_write_waiting_where_the_layer_holds_more_than_its_room_waits_and_nothing_sp
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
     let source = place.worker("worker-0");
     let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "a write waiting where the layer holds more than its room waits and nothing spins",
+        WATCHED,
+        &place,
+        &[(&source, "v-0")],
+    );
     let mut model = Model::new(SIZE);
     let rounds = Arc::new(AtomicU64::new(0));
     let writing = {
@@ -543,6 +594,12 @@ fn a_tail_longer_than_every_return_at_the_reserve_begins_nothing_and_nothing_spi
     held.let_go();
     let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
     let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "a tail longer than every return at the reserve begins nothing and nothing spins",
+        WATCHED,
+        &place,
+        &[(&source, "v-0")],
+    );
     source.hold_cleaning(true);
     let mut model = Model::new(SIZE);
     // 16 MiB read, and a MiB of each 4 written over: no segment below what
@@ -662,6 +719,12 @@ fn a_return_held_behind_a_tail_with_no_place_is_not_room_on_its_way() {
     held.let_go();
     let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
     let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "a return held behind a tail with no place is not room on its way",
+        WATCHED,
+        &place,
+        &[(&source, "v-0")],
+    );
     source.hold_cleaning(true);
     let mut model = Model::new(SIZE);
     // A MiB a write, three to a segment: eight segments, written once.
@@ -677,9 +740,16 @@ fn a_return_held_behind_a_tail_with_no_place_is_not_room_on_its_way() {
     // whole (a return), two of three of the next three (read lightly), and
     // these nine writes the tail, three whole segments with no place.
     held.hold();
-    for at in [0u64, 1, 2, 3, 4, 6, 7, 9, 10] {
-        write(&mut model, at, at + 100);
-    }
+    model = mib_writes_within_a_minute(
+        "the tail's writes while the push is held",
+        &source,
+        &disk,
+        model,
+        [0u64, 1, 2, 3, 4, 6, 7, 9, 10]
+            .iter()
+            .map(|at| (*at, at + 100))
+            .collect(),
+    );
     // The push holds the tail's first place before the pool is filled: a
     // segment behind, the layer is one short of its room, which is the next
     // test's state, not this one's.
@@ -776,6 +846,12 @@ fn a_layer_a_segment_short_of_its_room_when_its_push_lagged_waits_for_one_from_o
     held.let_go();
     let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
     let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "a layer a segment short of its room when its push lagged waits for one from outside",
+        WATCHED,
+        &place,
+        &[(&source, "v-0")],
+    );
     source.hold_cleaning(true);
     let mut model = Model::new(SIZE);
     // A MiB a write, three to a segment: eight segments, written once.
@@ -797,9 +873,16 @@ fn a_layer_a_segment_short_of_its_room_when_its_push_lagged_waits_for_one_from_o
         state.grants_held = true;
         state.grants_asked
     };
-    for at in [0u64, 1, 2, 3, 4, 6, 7, 9, 10] {
-        write(&mut model, at, at + 100);
-    }
+    model = mib_writes_within_a_minute(
+        "the tail's writes while the push is held",
+        &source,
+        &disk,
+        model,
+        [0u64, 1, 2, 3, 4, 6, 7, 9, 10]
+            .iter()
+            .map(|at| (*at, at + 100))
+            .collect(),
+    );
     let mut moving = Moving::traced(&source, "v-0");
     while place.record.state.lock().expect("record").grants_asked == asked {
         moving.goes_on(
@@ -809,9 +892,13 @@ fn a_layer_a_segment_short_of_its_room_when_its_push_lagged_waits_for_one_from_o
         thread::sleep(Duration::from_millis(2));
     }
     fill_to(&place, KEPT);
-    for at in 0..2u64 {
-        write(&mut model, 40 + at, at + 200);
-    }
+    model = mib_writes_within_a_minute(
+        "the guest's writes past the tail before the layer sees the pool short",
+        &source,
+        &disk,
+        model,
+        vec![(40, 200), (41, 201)],
+    );
     let begun = stats(&source, "v-0");
     assert!(
         !begun.short && !begun.pool_short && begun.guest_begun_while_short == 0,
