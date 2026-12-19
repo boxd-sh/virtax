@@ -34,11 +34,17 @@ pub enum InFlight {
 pub enum Hedge {
     Off,
     /// A second request for a read of at most `most_size` bytes once the first
-    /// has taken longer than `quantile` of the last ones like it.
+    /// has taken `times` the `quantile` of the last ones like it, and never
+    /// before `least`: on a store whose own tail is short, as S3 Express One
+    /// Zone's, a hedge is for a stall, not for the tail. The request that
+    /// loses is read to its end, its connection kept, when the read is at most
+    /// `drain_up_to` bytes: cheaper than a new connection's handshake.
     After {
         quantile: f64,
+        times: f64,
         least: Duration,
         most_size: u64,
+        drain_up_to: u64,
     },
 }
 
@@ -63,9 +69,11 @@ impl Default for FetchSettings {
                 most: NonZeroUsize::new(256).unwrap_or(NonZeroUsize::MIN),
             },
             hedge: Hedge::After {
-                quantile: 0.95,
-                least: Duration::from_millis(2),
+                quantile: 0.99,
+                times: 2.0,
+                least: Duration::from_millis(25),
                 most_size: 1 << 20,
+                drain_up_to: 256 << 10,
             },
             join_gap: 64 << 10,
             first_back_off: Duration::from_millis(20),
@@ -517,17 +525,26 @@ impl Inner {
         ((z ^ (z >> 31)) >> 11) as f64 / (1_u64 << 53) as f64
     }
 
-    fn hedge_after(&self, span: u64) -> Option<Duration> {
+    /// How long the first request is waited for before a second, and whether
+    /// the loser of the two is read to its end.
+    fn hedge_after(&self, span: u64) -> Option<(Duration, bool)> {
         match self.settings.hedge {
             Hedge::Off => None,
             Hedge::After {
                 quantile,
+                times,
                 least,
                 most_size,
+                drain_up_to,
             } => (span <= most_size)
                 .then(|| locked(&self.learned).quantile(span, quantile))
                 .flatten()
-                .map(|after| after.max(least)),
+                .map(|learned| {
+                    (
+                        learned.mul_f64(times.max(1.0)).max(least),
+                        span <= drain_up_to,
+                    )
+                }),
         }
     }
 
@@ -535,13 +552,16 @@ impl Inner {
         let span = read.span();
         let started = Instant::now();
         bump(&self.counts.requests);
-        let Some(after) = self.hedge_after(span) else {
+        let Some((after, drain)) = self.hedge_after(span) else {
             let done = self.client.get_pieces(read.key, &mut read.pieces).await;
             if done.is_ok() {
                 locked(&self.learned).add(span, started.elapsed());
             }
             return done;
         };
+        if drain {
+            return self.attempt_drained(read, span, after, started).await;
+        }
         let range = Range::new(
             read.pieces.first().map_or(0, |first| first.at),
             NonZeroU64::new(span).unwrap_or(NonZeroU64::MIN),
@@ -605,6 +625,89 @@ impl Inner {
                 Ok(reached)
             }
         }
+    }
+}
+
+impl Inner {
+    /// A small read raced as two requests that own their buffers: the one
+    /// that loses goes on to its end on its own, and its connection is given
+    /// back to be used again, where dropping it would cost a new connection.
+    async fn attempt_drained(
+        &self,
+        read: &mut Read<'_, '_>,
+        span: u64,
+        after: Duration,
+        started: Instant,
+    ) -> Result<u64, Error> {
+        let base = read.pieces.first().map_or(0, |first| first.at);
+        let size = usize::try_from(span).unwrap_or(0);
+        let racer = |client: Client, key: Key| {
+            tokio::spawn(async move {
+                let mut into = vec![0; size];
+                let reached = client
+                    .get_pieces(
+                        &key,
+                        &mut [Piece {
+                            at: base,
+                            into: &mut into,
+                        }],
+                    )
+                    .await;
+                (reached, into)
+            })
+        };
+        let joined = |handle: Result<(Result<u64, Error>, Vec<u8>), tokio::task::JoinError>| {
+            handle.unwrap_or_else(|_| {
+                (
+                    Err(Error::Connect(std::io::Error::other(
+                        "the read's task ended",
+                    ))),
+                    Vec::new(),
+                )
+            })
+        };
+        let mut first = racer(self.client.clone(), read.key.clone());
+        let won = tokio::select! {
+            done = &mut first => Some(joined(done)),
+            () = sleep(after) => None,
+        };
+        let (reached, into, second_won) = match won {
+            Some((Ok(reached), into)) => (Ok(reached), into, false),
+            Some((Err(error), _)) => return Err(error),
+            None => {
+                bump(&self.counts.hedges);
+                bump(&self.counts.requests);
+                let mut second = racer(self.client.clone(), read.key.clone());
+                // Neither is aborted: the one that loses finishes on its own.
+                let (done, other, second_first) = tokio::select! {
+                    done = &mut first => (joined(done), second, false),
+                    done = &mut second => (joined(done), first, true),
+                };
+                match done {
+                    (Ok(reached), into) => (Ok(reached), into, second_first),
+                    (Err(_), _) => {
+                        let (reached, into) = joined(other.await);
+                        (reached, into, !second_first)
+                    }
+                }
+            }
+        };
+        let reached = reached?;
+        locked(&self.learned).add(span, started.elapsed());
+        if second_won {
+            bump(&self.counts.hedges_won);
+        }
+        let held = usize::try_from(reached.saturating_sub(base))
+            .unwrap_or(usize::MAX)
+            .min(into.len());
+        for piece in &mut read.pieces {
+            let from = usize::try_from(piece.at - base).unwrap_or(usize::MAX);
+            let to = (from + piece.into.len()).min(held);
+            if from < to {
+                piece.into[..to - from].copy_from_slice(&into[from..to]);
+            }
+        }
+        Ok(reached)
     }
 }
 
