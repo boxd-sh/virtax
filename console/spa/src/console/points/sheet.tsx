@@ -19,6 +19,7 @@ import { Describe } from "../describe";
 import { PointMark } from "../marks";
 import { close, go } from "../places";
 import { called, pinnedOn, shortened } from "../words";
+import { PinToWorkers } from "../pin";
 import { pointActions, startsMachines } from "./actions";
 
 type Frozen = { name: BlockName; disk: DiskId; mountAt?: string };
@@ -188,6 +189,7 @@ export function PointSheet({ id }: { id: PointId }) {
               again={point.again}
             />
           </Section>
+          {shown && <PinToWorkers name={called(shown, id)} pinned={shown.pinned} architecture={needed(shown)} pin={(on) => api.point.pin({ point: id, on })} />}
         </div>
       </div>
       {shown && describing && (

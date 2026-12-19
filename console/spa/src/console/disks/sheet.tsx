@@ -21,6 +21,7 @@ import { close, go } from "../places";
 import { called, pinnedOn } from "../words";
 import { diskActions, type DiskForm } from "./actions";
 import { Grow } from "./grow";
+import { PinToWorkers } from "../pin";
 
 let asked: { id: DiskId; form: DiskForm } | undefined;
 
@@ -113,6 +114,7 @@ export function DiskSheet({ id }: { id: DiskId }) {
               }}
             />
           </Section>
+          {shown && <PinToWorkers name={called(shown, id)} pinned={shown.pinned} architecture={shown.architecture} pin={(on) => api.disk.pin({ disk: id, on })} />}
           {shown?.says && (
             <Section title="What its image says to run" says="A machine that boots from this disk runs this, unless it is told to run something else.">
               <Details<ImageSays>

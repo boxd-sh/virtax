@@ -88,7 +88,8 @@ export type Disk = {
   pinned?: Pinned;
 } & Described & Made;
 
-export type Pinned = { on: NodeName[]; workers: number; waiting?: string };
+export type Pinned = { on: NodeName[]; to?: NodeName[]; workers: number; waiting?: string };
+export type WorkerOtherArchitecture = Conflict<"the worker is of another architecture than what is pinned", { worker: NodeName; architecture: Architecture; pinned: Architecture }>;
 export type NoRoomToPin = Exhausted<"a worker's own disk has no room to keep all of it", { worker: NodeName; lacks: Bytes }>;
 
 export type Kind = "oci" | "efi";

@@ -12,6 +12,7 @@ type Kit = {
   diskActions: typeof import("../src/console/disks/actions").diskActions;
   pointActions: typeof import("../src/console/points/actions").pointActions;
   pinnedOn: typeof import("../src/console/words").pinnedOn;
+  PinToWorkers: typeof import("../src/console/pin").PinToWorkers;
   fakeApi: typeof import("../src/api/fake").fakeApi;
   api: Api;
 };
@@ -29,6 +30,7 @@ beforeAll(async () => {
     diskActions: (await import("../src/console/disks/actions")).diskActions,
     pointActions: (await import("../src/console/points/actions")).pointActions,
     pinnedOn: (await import("../src/console/words")).pinnedOn,
+    PinToWorkers: (await import("../src/console/pin")).PinToWorkers,
     fakeApi: (await import("../src/api/fake")).fakeApi,
     api: (await import("../src/console/console")).api,
   };
@@ -76,6 +78,7 @@ describe("the words for a pin", () => {
     expect(kit.pinnedOn({ on: ["wrk-0"], workers: 3, waiting: "it is being fetched" })).toBe("On 1 of 3 workers: it is being fetched");
     expect(kit.pinnedOn({ on: [], workers: 2 })).toBe("On 0 of 2 workers");
     expect(kit.pinnedOn({ on: [], workers: 0 })).toBe("No worker of its architecture yet");
+    expect(kit.pinnedOn({ on: ["wrk-0", "wrk-1"], to: ["wrk-0", "wrk-1"], workers: 2 })).toBe("On 2 of 2 workers");
   });
 });
 
@@ -173,5 +176,76 @@ describe("the fake control plane", () => {
     await fake.disk.ready({ disk: big.id });
     expect(await fake.disk.pin({ disk: big.id })).toMatchObject({ failure: "exhausted", reason: "a worker's own disk has no room to keep all of it" });
     expect(((await fake.disk.get({ disk: big.id })) as Disk).pinned).toBeUndefined();
+  }, 30000);
+});
+
+describe("pinning to chosen workers", () => {
+  const members = [
+    { kind: "worker", name: "wrk-b", at: "10.0.1.11", membership: "serving", placement: "included", health: "alive", has: { architecture: "x86-64" } },
+    { kind: "worker", name: "wrk-a", at: "10.0.1.10", membership: "serving", placement: "included", health: "alive", has: { architecture: "x86-64" } },
+    { kind: "worker", name: "wrk-arm", at: "10.0.1.12", membership: "serving", placement: "included", health: "alive", has: { architecture: "arm64" } },
+    { kind: "ingress", name: "ing-0", at: "10.0.2.10", membership: "serving", health: "alive", architecture: "x86-64" },
+  ];
+
+  function switches(): HTMLElement[] {
+    return [...document.querySelectorAll("[role=switch]")] as HTMLElement[];
+  }
+
+  function labels(): string[] {
+    return switches().map((each) => document.querySelector(`label[for="${each.id}"]`)?.textContent ?? "");
+  }
+
+  function pinButton(): HTMLButtonElement {
+    return [...document.querySelectorAll("button")].find((each) => each.textContent?.trim() === "Pin to these workers") as HTMLButtonElement;
+  }
+
+  test("lists the workers of its architecture by name, those it is pinned to switched on, and pins to those switched on", async () => {
+    answering("cluster", { nodes: async () => ({ controls: [], members, leader: "ctl-0" }) });
+    const asked: string[][] = [];
+    const { done } = await shown(
+      kit.React.createElement(kit.PinToWorkers, { name: "base", pinned: { on: [], to: ["wrk-b"], workers: 1 }, architecture: "x86-64", pin: async (on: string[]) => (asked.push(on), disk) }),
+    );
+    expect(document.body.textContent).toContain("Pin to chosen workers");
+    expect(document.body.textContent).toContain("A machine made from it goes on a worker that has it, when one can take the machine.");
+    expect(labels()).toEqual(["wrk-a", "wrk-b"]);
+    expect(switches().map((each) => each.getAttribute("aria-checked"))).toEqual(["false", "true"]);
+    await kit.act(async () => switches()[0].click());
+    await kit.act(async () => pinButton().click());
+    expect(asked).toEqual([["wrk-b", "wrk-a"]]);
+    const { told } = await import("../src/ui/notice");
+    expect(told.map((one) => one.says)).toContain("Pinned base to 2 workers");
+    await done();
+  });
+
+  test("lists every worker for what says no architecture, is off with none switched on, and shows a refusal", async () => {
+    answering("cluster", { nodes: async () => ({ controls: [], members, leader: "ctl-0" }) });
+    const { done } = await shown(
+      kit.React.createElement(kit.PinToWorkers, {
+        name: "base",
+        pin: async () => ({ failure: "conflict", reason: "the worker is of another architecture than what is pinned", worker: "wrk-arm", architecture: "arm64", pinned: "x86-64" }),
+      }),
+    );
+    expect(labels()).toEqual(["wrk-a", "wrk-arm", "wrk-b"]);
+    expect(pinButton().disabled).toBe(true);
+    await kit.act(async () => switches()[1].click());
+    expect(pinButton().disabled).toBe(false);
+    await kit.act(async () => pinButton().click());
+    expect(document.body.textContent).toContain("the worker is of another architecture than what is pinned");
+    expect(field("worker")).toBe("wrk-arm");
+    await done();
+  });
+
+  test("the fake pins to the workers named, refuses one that cannot have it, and a second pin changes where it is kept", async () => {
+    const fake = kit.fakeApi(() => "rows");
+    const made = (await fake.disk.fromImage({ image: "docker.io/library/nginx:1.27" })) as Disk;
+    await fake.disk.ready({ disk: made.id });
+    expect(await fake.disk.pin({ disk: made.id, on: ["wrk-9"] })).toMatchObject({ failure: "missing", node: "wrk-9" });
+    expect(await fake.disk.pin({ disk: made.id, on: ["ing-0"] })).toMatchObject({ failure: "invalid", node: "ing-0" });
+    expect(await fake.disk.pin({ disk: made.id, on: ["wrk-4"] })).toEqual({ failure: "conflict", reason: "the worker is of another architecture than what is pinned", worker: "wrk-4", architecture: "arm64", pinned: "x86-64" });
+    expect(((await fake.disk.get({ disk: made.id })) as Disk).pinned).toBeUndefined();
+    expect(((await fake.disk.pin({ disk: made.id, on: ["wrk-0", "wrk-1"] })) as Disk).pinned).toEqual({ on: [], to: ["wrk-0", "wrk-1"], workers: 2, waiting: "it is being fetched" });
+    for (let tries = 0; tries < 40 && ((await fake.disk.get({ disk: made.id })) as Disk).pinned?.on.length !== 2; tries++) await new Promise((later) => setTimeout(later, 100));
+    expect(((await fake.disk.get({ disk: made.id })) as Disk).pinned).toEqual({ on: ["wrk-0", "wrk-1"], to: ["wrk-0", "wrk-1"], workers: 2 });
+    expect(((await fake.disk.pin({ disk: made.id, on: ["wrk-1"] })) as Disk).pinned).toEqual({ on: ["wrk-1"], to: ["wrk-1"], workers: 1 });
   }, 30000);
 });
