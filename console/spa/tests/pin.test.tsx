@@ -249,3 +249,34 @@ describe("pinning to chosen workers", () => {
     expect(((await fake.disk.pin({ disk: made.id, on: ["wrk-1"] })) as Disk).pinned).toEqual({ on: ["wrk-1"], to: ["wrk-1"], workers: 1 });
   }, 30000);
 });
+
+describe("what the read of the branch found", () => {
+  const members = [
+    { kind: "worker", name: "wrk-old", at: "10.0.1.20", membership: "serving", placement: "included", health: "alive" },
+    { kind: "worker", name: "wrk-x", at: "10.0.1.21", membership: "serving", placement: "included", health: "alive", has: { architecture: "x86-64" } },
+    { kind: "worker", name: "wrk-arm", at: "10.0.1.22", membership: "serving", placement: "included", health: "alive", has: { architecture: "arm64" } },
+  ];
+
+  function labels(): string[] {
+    return [...document.querySelectorAll("[role=switch]")].map((each) => document.querySelector(`label[for="${each.id}"]`)?.textContent ?? "");
+  }
+
+  test("a worker that has said no has is an x86-64 worker to the picker", async () => {
+    answering("cluster", { nodes: async () => ({ controls: [], members, leader: "ctl-0" }) });
+    let picker = await shown(kit.React.createElement(kit.PinToWorkers, { name: "base", architecture: "x86-64", pin: async () => disk }));
+    expect(labels()).toEqual(["wrk-old", "wrk-x"]);
+    await picker.done();
+    picker = await shown(kit.React.createElement(kit.PinToWorkers, { name: "base", architecture: "arm64", pin: async () => disk }));
+    expect(labels()).toEqual(["wrk-arm"]);
+    await picker.done();
+  });
+
+  test("a pin the cluster's rules do not take yet is told as other refusals are", async () => {
+    const refused = { failure: "unavailable", reason: "the cluster's nodes do not all run a build that can do this yet", needs: 9, agreed: 8, waitsFor: ["wrk-old"] };
+    answering("disk", { pin: async () => refused });
+    const { act } = await import("../src/ui/action");
+    const { told } = await import("../src/ui/notice");
+    await act(action(kit.diskActions(disk, () => {}), "Pin to every worker")!);
+    expect(told.at(-1)).toMatchObject({ tone: "failed", says: "Pin to every worker did not work", failures: [refused] });
+  });
+});

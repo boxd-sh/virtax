@@ -17,7 +17,7 @@ export function PinToWorkers({ name, pinned, architecture, pin }: { name: string
   const workers: NodeName[] =
     nodes.state === "ready"
       ? nodes.value.members
-          .filter((member) => member.kind === "worker" && (architecture === undefined || member.has?.architecture === architecture))
+          .filter((member) => member.kind === "worker" && (architecture === undefined || (member.has?.architecture ?? "x86-64") === architecture))
           .map((member) => member.name)
           .sort()
       : [];
