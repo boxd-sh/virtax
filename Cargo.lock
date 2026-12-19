@@ -6164,6 +6164,7 @@ dependencies = [
  "virtax-machine",
  "virtax-program",
  "virtax-storage",
+ "virtax-vmm",
  "virtio-bindings",
  "virtio-queue",
  "vm-memory",

@@ -13,6 +13,14 @@ const PATIENCE: Duration = Duration::from_secs(60);
 const UP: &str = "virtax-guest: up";
 const TOLD: &str = "virtax-init: told";
 
+#[cfg(not(target_arch = "aarch64"))]
+const GENERATION: &str = "od -An -tx1 -j $((0xd1000)) -N16 /dev/mem | tr -d ' \\n'";
+/// On arm64 the generation id's page is kept out of the kernel's memory,
+/// which /dev/mem does not read: each new id the guest takes is counted by
+/// the line its kernel writes for it.
+#[cfg(target_arch = "aarch64")]
+const GENERATION: &str = "dmesg | grep -c 'reseeded due to virtual machine fork'";
+
 fn wanted(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
 }
@@ -165,6 +173,7 @@ impl Try {
             nets: Vec::new(),
         };
         let fittings = Fittings {
+            interrupt_controller: fitting::InterruptController::GicV3,
             boot: fitting::Boot::Kernel {
                 kernel: wanted("VIRTAX_TRY_KERNEL").into(),
                 command_line: "console=ttyS0 root=/dev/vda rw init=/init panic=-1".into(),
@@ -278,7 +287,7 @@ async fn a_machine_carried_on_is_told_and_puts_its_clock_and_randomness_right() 
     let machine = Try::new();
     let (vm, mut console) = machine.start(None, false).await;
     loaded(&vm, &mut console).await;
-    let generation = "od -An -tx1 -j $((0xd1000)) -N16 /dev/mem | tr -d ' \\n'";
+    let generation = GENERATION;
     let first = console.run(&vm, generation, "generation").await;
     let before = seconds(&console.run(&vm, "date +%s", "before").await);
 
@@ -356,7 +365,7 @@ async fn a_machine_resumed_after_a_pause_has_the_host_s_clock_and_nothing_more()
     let machine = Try::new();
     let (vm, mut console) = machine.start(None, false).await;
     loaded(&vm, &mut console).await;
-    let generation = "od -An -tx1 -j $((0xd1000)) -N16 /dev/mem | tr -d ' \\n'";
+    let generation = GENERATION;
     let first = console.run(&vm, generation, "generation").await;
     let before = seconds(&console.run(&vm, "date +%s", "before").await);
 

@@ -328,10 +328,13 @@ fn write<B: Block>(
     }
     let at = place(disk, sector, len)?;
     let mut buffer = vec![0u8; usize::try_from(len).map_err(|_| Status::Failed)?];
-    mapped
-        .while_mapped(|| data.gather(memory, &mut buffer))
-        .unwrap_or(Err(Status::Failed))?;
-    disk.write(at, &buffer).map_err(|error| failed(&error))
+    let (copied, landed) = mapped
+        .copy_for_disk(|| data.gather(memory, &mut buffer))
+        .ok_or(Status::Failed)?;
+    copied?;
+    let written = disk.write(at, &buffer).map_err(|error| failed(&error));
+    drop(landed);
+    written
 }
 
 fn ranges<B: Block>(
@@ -346,9 +349,10 @@ fn ranges<B: Block>(
         return Err(Status::Failed);
     }
     let mut bytes = vec![0u8; usize::try_from(len).map_err(|_| Status::Failed)?];
-    mapped
-        .while_mapped(|| data.gather(memory, &mut bytes))
-        .unwrap_or(Err(Status::Failed))?;
+    let (copied, _landed) = mapped
+        .copy_for_disk(|| data.gather(memory, &mut bytes))
+        .ok_or(Status::Failed)?;
+    copied?;
     for range in bytes.as_chunks::<{ RANGE as usize }>().0 {
         let sector = u64::from_le_bytes(range[0..8].try_into().map_err(|_| Status::Failed)?);
         let sectors = u32::from_le_bytes(range[8..12].try_into().map_err(|_| Status::Failed)?);
