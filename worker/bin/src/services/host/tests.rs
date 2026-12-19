@@ -176,11 +176,14 @@ async fn a_host_service_starts_with_its_arguments_then_the_workers_and_its_varia
             "--listen=127.0.0.1".to_owned(),
             format!("--config={}", directory.join("config.json").display()),
             format!("--worker={}", directory.join("worker.sock").display()),
-            "--node=worker-7".to_owned(),
         ]
     );
     let env = &trial.started("env")[0];
     assert!(env.lines().any(|line| line == "TOKEN=s3cret"), "{env}");
+    assert!(
+        env.lines().any(|line| line == "VIRTAX_NODE=worker-7"),
+        "the worker's name, beside the configuration's variables: {env}"
+    );
     assert!(env.lines().any(|line| line.starts_with("PATH=")), "{env}");
     assert_eq!(
         trial.started("pwd")[0].trim(),

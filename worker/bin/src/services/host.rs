@@ -106,7 +106,10 @@ pub type SecretOf = Arc<dyn Fn(&str, &str) -> Option<Vec<u8>> + Send + Sync>;
 
 /// Keeps every host service of the configuration running on this worker.
 pub struct Hosts {
-    /// This worker's name, which each host service is told (`--node=`).
+    /// This worker's name, which each host service is told in its environment
+    /// (`VIRTAX_NODE`). It is no part of what a copy was started with: a
+    /// worker's name never changes, and a copy started by a build before it
+    /// is kept, without it, until it is started again.
     pub node: String,
     pub root: PathBuf,
     pub pids: PathBuf,
@@ -390,7 +393,7 @@ impl Hosts {
         };
         let argv = if kept.as_deref() == Some(image.as_str()) {
             let says: Says = serde_json::from_slice(&fs::read(&said)?)?;
-            command_line(service, &says, place, &self.node)
+            command_line(service, &says, place)
         } else {
             Vec::new()
         };
@@ -595,7 +598,7 @@ impl Hosts {
         }
         let started_with = Started {
             image,
-            argv: command_line(service, &says, &place, &self.node),
+            argv: command_line(service, &says, &place),
             config: hex(&Sha256::digest(&text)),
             variables: kept,
         };
@@ -615,6 +618,7 @@ impl Hosts {
             .env_clear()
             .env("PATH", PATH)
             .envs(variables)
+            .env(virtax_cluster::configuration::NODE_VARIABLE, &self.node)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -791,15 +795,13 @@ fn config_text(service: &HostService) -> String {
         .map_or_else(|| "null".to_owned(), ToString::to_string)
 }
 
-/// The whole command line of `service`: its own, then the worker's, the
-/// worker's own name last.
-fn command_line(service: &HostService, says: &Says, place: &Place, node: &str) -> Vec<String> {
+/// The whole command line of `service`: its own, then the worker's.
+fn command_line(service: &HostService, says: &Says, place: &Place) -> Vec<String> {
     let mut line = argv(service, says);
     line.extend([
         format!("--listen={}", service.at),
         format!("--config={}", place.directory.join(CONFIG).display()),
         format!("--worker={}", place.directory.join(WORKER_SOCKET).display()),
-        format!("--node={node}"),
     ]);
     line
 }
