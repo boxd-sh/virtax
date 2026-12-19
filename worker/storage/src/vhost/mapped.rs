@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion, MemoryRegionAddress};
 
@@ -16,6 +16,10 @@ struct Held {
 #[derive(Default)]
 pub struct Mapped {
     held: Mutex<Held>,
+    /// Held for reading while a request reads the machine's memory for what
+    /// it writes to the disk, and for writing while the memory is let go: no
+    /// request reads it as it is replaced, nor after.
+    reading: RwLock<()>,
     rings: std::sync::atomic::AtomicUsize,
 }
 
@@ -50,10 +54,25 @@ impl Mapped {
         true
     }
 
+    /// Runs `read`, which reads the machine's memory for what a request writes
+    /// to the disk, while the memory is still mapped: none once it is let go,
+    /// so that nothing read from memory of the storage server's own reaches
+    /// the disk.
+    pub(super) fn while_mapped<T>(&self, read: impl FnOnce() -> T) -> Option<T> {
+        let _reading = self.reading.read().unwrap_or_else(PoisonError::into_inner);
+        if locked(&self.held).gone {
+            return None;
+        }
+        Some(read())
+    }
+
     /// Lets go of the machine's memory: what the storage server mapped of it
     /// becomes memory of its own, and the file it was mapped from is closed.
-    /// A request still in flight reads and writes that memory of its own.
+    /// It waits for a request that reads the memory for the disk to be done
+    /// with it; any other request still in flight reads and writes that
+    /// memory of its own, and none writes it to the disk.
     pub fn let_go(&self) {
+        let _letting_go = self.reading.write().unwrap_or_else(PoisonError::into_inner);
         let memory = {
             let mut held = locked(&self.held);
             held.gone = true;
