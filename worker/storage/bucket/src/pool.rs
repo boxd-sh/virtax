@@ -184,6 +184,12 @@ struct State {
     /// whatever the bucket may still hold of them, so a first write into one
     /// reads nothing from the bucket.
     fresh: std::collections::HashSet<u64>,
+    /// The segments written to since this worker last gave them back, or
+    /// since it began: one of them is never deleted.
+    written: std::collections::HashSet<u64>,
+    /// Pieces being deleted: none of them is put until the delete is done,
+    /// and a write into one takes it as empty.
+    deleting: std::collections::HashSet<u64>,
 }
 
 struct Inner {
@@ -260,7 +266,8 @@ impl BucketPool {
     /// still on its way, which could land after another worker writes there. The pieces stay in
     /// the bucket, as a pool volume's bytes stay until written over: a
     /// follower that has not learned of the give-back still reads them as
-    /// they were. They are deleted only once no one can read them (to come).
+    /// they were. They are deleted only once no one can read them, as
+    /// ordered ([`BucketPool::delete`]).
     pub fn give_back(&self, at: u64, len: u64) -> Result<bool, BucketError> {
         let piece = self.inner.settings.piece;
         let ids: Vec<u64> = (at / piece..(at + len).div_ceil(piece)).collect();
@@ -284,6 +291,10 @@ impl BucketPool {
             for id in &ids {
                 state.fresh.remove(id);
             }
+            let segment = self.inner.settings.segment;
+            for index in at / segment..(at + len).div_ceil(segment) {
+                state.written.remove(&index);
+            }
         }
         for answered in unanswered {
             answered(Err(BucketError(String::from(
@@ -291,6 +302,67 @@ impl BucketPool {
             ))));
         }
         Ok(true)
+    }
+
+    /// Deletes the pieces of `[at, at + len)`, a segment this worker gave
+    /// back and no worker reads any more, asking again within the volume's
+    /// patience: not at all (false) when it has been written to here since
+    /// it was given back, as it is someone's again. A write into it while the
+    /// delete is on its way takes it as empty, and its puts wait for the
+    /// delete to be done. Says the pieces the bucket did not delete.
+    pub fn delete(&self, at: u64, len: u64) -> Result<bool, BucketError> {
+        let (piece, segment) = (self.inner.settings.piece, self.inner.settings.segment);
+        let ids: Vec<u64> = (at / piece..(at + len).div_ceil(piece)).collect();
+        {
+            let mut state = self.inner.lock();
+            let written = (at / segment..(at + len).div_ceil(segment))
+                .any(|index| state.written.contains(&index));
+            if written
+                || ids
+                    .iter()
+                    .any(|id| state.pieces.contains_key(id) || state.deleting.contains(id))
+            {
+                return Ok(false);
+            }
+            state.deleting.extend(ids.iter().copied());
+        }
+        let failed = Inner::delete_pieces(&self.inner, &ids);
+        let puts: Vec<Put> = {
+            let mut state = self.inner.lock();
+            for id in &ids {
+                state.deleting.remove(id);
+            }
+            // Writes that filled a piece while it was being deleted wait for
+            // its put, which nothing else begins before a flush.
+            let waiting: Vec<u64> = ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    state
+                        .pieces
+                        .get(id)
+                        .is_some_and(|piece| !piece.waiting.is_empty() && !piece.putting)
+                })
+                .collect();
+            let puts = waiting
+                .into_iter()
+                .filter_map(|id| self.inner.begin(&mut state, id))
+                .collect();
+            self.inner.changed.notify_all();
+            puts
+        };
+        for put in puts {
+            Inner::issue(&self.inner, put, Instant::now());
+        }
+        match failed.as_slice() {
+            [] => Ok(true),
+            [(id, failure), ..] => Err(BucketError(format!(
+                "the bucket did not delete {} of {} pieces of a segment given back, {} first: {failure}",
+                failed.len(),
+                ids.len(),
+                self.inner.key(*id)
+            ))),
+        }
     }
 
     /// Lets go of what it keeps of `[at, at + len)`: the copies of pieces
@@ -355,8 +427,21 @@ impl BucketPool {
     }
 
     fn write_joined(&self, at: u64, data: &[u8], joined: &Arc<Joined>) -> Result<(), BucketError> {
+        let spans = self.inner.spans(at, data.len());
+        {
+            // Written to: never deleted from here on. A piece being deleted
+            // holds no one's bytes, so its first write reads nothing of it.
+            let pieces = self.inner.settings.segment / self.inner.settings.piece;
+            let mut state = self.inner.lock();
+            for (id, ..) in &spans {
+                state.written.insert(id / pieces);
+                if state.deleting.contains(id) && !state.pieces.contains_key(id) {
+                    state.fresh.insert(*id);
+                }
+            }
+        }
         let mut puts = Vec::new();
-        for (id, within, from, len) in self.inner.spans(at, data.len()) {
+        for (id, within, from, len) in spans {
             self.inner
                 .ensure(id, within == 0 && len == self.inner.piece())?;
             let mut state = self.inner.lock();
@@ -653,6 +738,10 @@ impl Inner {
 
     /// Begins the put of piece `id`, unless one is under way.
     fn begin(&self, state: &mut State, id: u64) -> Option<Put> {
+        // Put once its delete is done, which begins it then.
+        if state.deleting.contains(&id) {
+            return None;
+        }
         let piece = state.pieces.get_mut(&id)?;
         if piece.putting {
             return None;
@@ -917,6 +1006,52 @@ impl Inner {
                 Err(failure) => done(Err(BucketError(format!(
                     "the bucket did not give {key}: {failure}"
                 )))),
+            }),
+        );
+    }
+}
+
+impl Inner {
+    /// Deletes pieces `ids`, all at once, each asked again within the
+    /// volume's patience: answers those the bucket did not delete, and why.
+    fn delete_pieces(inner: &Arc<Self>, ids: &[u64]) -> Vec<(u64, Failure)> {
+        let (sent, came) = mpsc::channel();
+        let first = Instant::now();
+        for id in ids {
+            Inner::delete_piece(inner, *id, first, sent.clone());
+        }
+        drop(sent);
+        came.iter()
+            .filter_map(|(id, deleted): (u64, Result<(), Failure>)| {
+                deleted.err().map(|why| (id, why))
+            })
+            .collect()
+    }
+
+    fn delete_piece(
+        inner: &Arc<Self>,
+        id: u64,
+        first: Instant,
+        sent: mpsc::Sender<(u64, Result<(), Failure>)>,
+    ) {
+        let key = inner.key(id);
+        let by = Instant::now() + inner.settings.request;
+        let again = Arc::clone(inner);
+        inner.objects.delete(
+            &key,
+            by,
+            Box::new(move |deleted| match deleted {
+                Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+                    if first.elapsed() < again.settings.patience =>
+                {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(AGAIN_AFTER);
+                        Inner::delete_piece(&again, id, first, sent);
+                    });
+                }
+                deleted => {
+                    let _ = sent.send((id, deleted));
+                }
             }),
         );
     }

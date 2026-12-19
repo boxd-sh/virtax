@@ -1065,6 +1065,13 @@ impl Engine {
         super::layer::give_back_next_checkpoint_slot(&self.shared, &live)
     }
 
+    /// Lets go of the bytes of `segments`, given back by this worker and read
+    /// by no worker any more, in the pools that do; see [`Pools::delete`].
+    /// Waits on the pools: never on the engine's thread.
+    pub fn delete_given_back(&self, segments: &[(PoolName, u64)]) {
+        self.shared.pools.delete(segments);
+    }
+
     /// The worker's room as last answered: free, kept, the band then, and
     /// how long ago.
     pub fn last_room(&self) -> Option<(u64, u64, u64, Duration)> {

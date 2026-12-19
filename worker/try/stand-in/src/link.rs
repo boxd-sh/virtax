@@ -170,7 +170,8 @@ impl TryFrom<wire::Ordered> for Order {
             | O::TakeOver(_)
             | O::Unfollow(_)
             | O::KeepLog(_)
-            | O::KnownStore(_) => return Err(()),
+            | O::KnownStore(_)
+            | O::Delete(_) => return Err(()),
         })
     }
 }

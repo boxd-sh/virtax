@@ -233,6 +233,10 @@ message TellFailed {
 message PoolSize {
   string pool = 1;
   uint64 size = 2;
+  // The pool volume lets go of a given-back segment's bytes when ordered
+  // (OrderDelete): a bucket deletes its pieces. A server of a build before,
+  // and every other pool volume, leaves it unset, and a worker orders none.
+  bool deletes_given_back = 3;
 }
 
 message TellSizes {
@@ -473,6 +477,7 @@ message Ordered {
     OrderGrow grow = 10;
     OrderRelease release = 12;
     OrderKnownStore known_store = 20;
+    OrderDelete delete = 21;
   }
   optional TraceContext trace = 11;
 }
@@ -601,4 +606,11 @@ message OrderKeepLog {
   string volume = 1;
   string live = 2;
   uint64 from = 3;
+}
+
+// Lets go of the bytes of segments this worker gave back, which no worker
+// reads any more, in the pool volumes that say they do (PoolSize): only
+// while nothing here has written to a segment since it was given back.
+message OrderDelete {
+  repeated Segment segments = 1;
 }

@@ -71,6 +71,22 @@ pub trait PoolIo: Send + Sync {
     fn give_back(&self, _at: u64, _len: u64) -> Result<LetGo, PoolFailure> {
         Ok(LetGo::Done)
     }
+
+    /// Whether the pool lets go of a given-back segment's bytes when told
+    /// ([`PoolIo::delete`]): a bucket, whose objects are paid for until
+    /// deleted. The others keep their bytes in place, and are never told.
+    fn deletes_given_back(&self) -> bool {
+        false
+    }
+
+    /// Lets go of the bytes of `[at, at + len)`, a segment this worker gave
+    /// back that no worker reads any more: not at all (false) when it has
+    /// been written to here since. Nothing, for a pool that keeps its bytes
+    /// in place. It may wait on the pool for long: never on the engine's
+    /// thread.
+    fn delete(&self, _at: u64, _len: u64) -> Result<bool, PoolFailure> {
+        Ok(false)
+    }
     fn read_then(&self, at: u64, len: usize, done: ReadDone);
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone);
 
@@ -460,6 +476,14 @@ impl PoolIo for virtax_bucket::BucketPool {
 
     fn forget(&self, at: u64, len: u64) {
         virtax_bucket::BucketPool::forget(self, at, len);
+    }
+
+    fn deletes_given_back(&self) -> bool {
+        true
+    }
+
+    fn delete(&self, at: u64, len: u64) -> Result<bool, PoolFailure> {
+        virtax_bucket::BucketPool::delete(self, at, len).map_err(bucket_failure)
     }
 
     fn reads_given_back_empty(&self) -> bool {

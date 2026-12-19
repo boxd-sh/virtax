@@ -99,9 +99,14 @@ async fn sizes(
 ) {
     let mut told = None;
     loop {
-        let now: std::collections::BTreeMap<String, u64> = pools
+        let now: std::collections::BTreeMap<String, (u64, bool)> = pools
             .iter()
-            .map(|(name, pool)| (name.as_str().to_owned(), pool.size()))
+            .map(|(name, pool)| {
+                (
+                    name.as_str().to_owned(),
+                    (pool.size(), pool.deletes_given_back()),
+                )
+            })
             .collect();
         if told.as_ref() != Some(&now) {
             link.sizes(now.clone());

@@ -434,6 +434,8 @@ pub enum Order {
         live: LayerName,
         from: u64,
     },
+    /// Lets go of the bytes of segments given back that no worker reads.
+    Delete(Vec<(PoolName, u64)>),
 }
 
 pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
@@ -534,6 +536,13 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
             live: LayerName::from(keep.live.as_str()),
             from: keep.from,
         }),
+        Some(crate::ordered::Order::Delete(delete)) => Ok(Order::Delete(
+            delete
+                .segments
+                .into_iter()
+                .map(|segment| (PoolName::from(segment.on), segment.at))
+                .collect(),
+        )),
         None => Err(Unreadable("an order of no kind")),
     }
 }

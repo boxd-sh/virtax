@@ -542,11 +542,17 @@ impl Link {
         }
     }
 
-    pub fn sizes(&self, sizes: impl IntoIterator<Item = (String, u64)>) {
+    /// Tells each pool volume's size, and whether it lets go of a given-back
+    /// segment's bytes when ordered.
+    pub fn sizes(&self, sizes: impl IntoIterator<Item = (String, (u64, bool))>) {
         let told = crate::TellSizes {
             pools: sizes
                 .into_iter()
-                .map(|(pool, size)| crate::PoolSize { pool, size })
+                .map(|(pool, (size, deletes_given_back))| crate::PoolSize {
+                    pool,
+                    size,
+                    deletes_given_back,
+                })
                 .collect(),
             keeps_logs: true,
             store: self
