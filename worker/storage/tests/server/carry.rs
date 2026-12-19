@@ -585,8 +585,6 @@ async fn killed_once(kill: Option<(&'static str, u32)>) -> usize {
         let vmm = Vmm::connect(&socket, &mut machine, used);
         vmm.kick.write(1).expect("kicked");
         let waited = std::time::Instant::now();
-        // Each answer the second server gives: when, after the kick, and for
-        // which head and write.
         let mut answers: Vec<(Duration, u16, Option<u64>)> = Vec::new();
         while !machine.in_flight.is_empty() {
             if waited.elapsed() >= PATIENCE {
