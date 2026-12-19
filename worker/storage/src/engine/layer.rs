@@ -1919,7 +1919,11 @@ const SETTLE_MOST: usize = 16;
 /// by its next checkpoint, and the other slot's checkpoint is the newest. The
 /// places not taken join `found.strays`, given back once the layer is
 /// opened from what was taken. A layer with one place a segment is left as
-/// it is, and read as before.
+/// it is, and read as before. A follower refuses such a slot at every follow
+/// until the writer's next open or take-over, and a running writer reads its
+/// slots only at open: a move of its volume fails until its worker's storage
+/// server is started again, and a rolling restart onto this build settles
+/// them all.
 pub fn settle_checkpoint_slots(
     found: &mut super::place::Found,
     segment: u64,
@@ -2943,6 +2947,26 @@ fn log_place(
 /// Gives back the places of the checkpoint slot `layer` writes next, for a
 /// test of a layer of the build before: how many.
 #[cfg(feature = "testing")]
+pub(super) fn give_back_next_checkpoint_slot(shared: &Shared, layer: &Layer) -> usize {
+    let places: Vec<PoolPlace> = {
+        let mut held = layer.checkpoints();
+        let slot = usize::from(held.next_slot);
+        std::mem::take(&mut held.places[slot])
+            .into_values()
+            .collect()
+    };
+    if !places.is_empty() {
+        shared.tell(Told::GivenBack {
+            layer: AnyLayer::Disk(layer.name.clone()),
+            segments: places
+                .iter()
+                .map(|place| (place.name.clone(), place.at))
+                .collect(),
+        });
+    }
+    places.len()
+}
+
 /// A place of the pool, by its pool volume and where in it.
 #[cfg(feature = "testing")]
 pub type PlaceAt = (PoolName, u64);
@@ -3012,26 +3036,6 @@ pub(super) fn checkpoint_slot_twice(
         }
     }
     Ok((had, second))
-}
-
-pub(super) fn give_back_next_checkpoint_slot(shared: &Shared, layer: &Layer) -> usize {
-    let places: Vec<PoolPlace> = {
-        let mut held = layer.checkpoints();
-        let slot = usize::from(held.next_slot);
-        std::mem::take(&mut held.places[slot])
-            .into_values()
-            .collect()
-    };
-    if !places.is_empty() {
-        shared.tell(Told::GivenBack {
-            layer: AnyLayer::Disk(layer.name.clone()),
-            segments: places
-                .iter()
-                .map(|place| (place.name.clone(), place.at))
-                .collect(),
-        });
-    }
-    places.len()
 }
 
 /// A place for a checkpoint: a grant without waiting. At a short pool a
