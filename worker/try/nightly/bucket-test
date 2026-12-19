@@ -1,0 +1,71 @@
+#!/bin/bash
+# Tests worker/try/nightly/bucket on this computer, against no host, with a stand-in for hosts-proof (HOSTS_PROOF):
+# the runner's file (--aws, aws.py's shape) read, and refused without an x86-64 host or a bucket; the host and the
+# bucket, under a prefix of the run's own, in hosts-proof's file; its lines made checks and its figures kept; a run
+# that outlasts the budget stopped and the host taken down; --cleanup taking it down.
+#
+#   worker/try/nightly/bucket-test
+set -uo pipefail
+stage=$(cd "$(dirname "$0")" && pwd)/bucket
+here=$(mktemp -d)
+trap 'rm -rf "$here"' EXIT
+bad=0
+check() { if eval "$2"; then echo "ok: $1"; else echo "FAILED: $1"; bad=$((bad + 1)); fi; }
+
+touch "$here/key"
+file() {
+    cat <<FILE
+{"stage": "bucket", "run": "test", "region": "eu-central-1", "zone_id": "euc1-az1",
+ "hosts": [{"role": "host", "public": "198.51.100.30", "private": "192.0.2.30", "arch": "${1:-amd64}", "type": "t"}],
+ "ssh": {"user": "ubuntu", "key": "$here/key"},
+ "bucket": ${2:-{\"name\": \"pool--euc1-az1--x-s3\", \"endpoint\": \"https://s3express-euc1-az1.eu-central-1.amazonaws.com\", \"region\": \"eu-central-1\", \"zone_id\": \"euc1-az1\"\}},
+ "release": {"version": "0.0.0-test", "url": ""}}
+FILE
+}
+file >"$here/aws.json"
+file arm64 >"$here/arm.json"
+file amd64 null >"$here/nobucket.json"
+cat >"$here/stand-in" <<'TOOL'
+#!/bin/sh
+if [ "$1" = down ]; then echo "$*" >>"$(dirname "$0")/downs"; exit 0; fi
+cp "$2" "$(dirname "$0")/given.env"
+if [ -n "${HANG:-}" ]; then echo "09:00:00 ok: the release is served"; exec sleep 600; fi
+cat <<LINES
+09:00:01 ok: the pool is the bucket (volume data)
+figure: up_seconds 61
+figure: cold_boot_ms 380
+figure: stop_start_ms 2400
+figure: wake_ms_a_running_machine 900
+figure: storage_kills_survived 3
+figure: writes_synced 5120
+09:00:02 ok: no write lost across the kills: all 5120 lines said synced are in the log, in order
+PASS
+LINES
+TOOL
+chmod +x "$here/stand-in"
+run() { HOSTS_PROOF=$here/stand-in "$stage" --out "$here/$2" --budget "$3" --run "$2" --aws "$1" >"$here/$2.log" 2>&1; }
+
+run "$here/aws.json" one 600
+result=$here/one/result.json
+check "the host is hosts-proof's SINGLE" "grep -q '^PROOF_HOST_SINGLE=.198.51.100.30 192.0.2.30 -.$' '$here/given.env'"
+check "the bucket and the run's prefix" "grep -q '^PROOF_BUCKET=.pool--euc1-az1--x-s3 https://s3express-euc1-az1.eu-central-1.amazonaws.com eu-central-1.$' '$here/given.env' && grep -q '^PROOF_BUCKET_PREFIX=nightly-one/$' '$here/given.env'"
+check "a version alone is the release" "grep -q '^PROOF_RELEASE=0.0.0-test$' '$here/given.env'"
+check "the figures are kept under the stage's names" "[ \"\$(jq -c '.figures | map_values(.value)' '$result')\" = '{\"up_seconds\":61,\"cold_boot_ms\":380,\"stop_start_ms\":2400,\"wake_ms\":900,\"storage_kills_survived\":3,\"writes_synced\":5120}' ]"
+check "PASS from hosts-proof passes the stage" "[ \"\$(jq -r .status '$result')\" = pass ]"
+check "a check's numbers are taken out of its name" "jq -e '.checks[] | select(.name == \"no write lost across the kills: all # lines said synced are in the log, in order\" and .ok)' '$result' >/dev/null"
+
+run "$here/arm.json" two 600
+check "a host that is not x86-64 is refused" "jq -e '.checks[] | select(.name == \"the stage ran\" and (.ok | not) and (.detail | test(\"x86-64\")))' '$here/two/result.json' >/dev/null"
+run "$here/nobucket.json" three 600
+check "no bucket is refused" "jq -e '.checks[] | select(.name == \"the stage ran\" and (.ok | not) and (.detail | test(\"bucket\")))' '$here/three/result.json' >/dev/null"
+
+rm -f "$here/downs"
+HANG=1 run "$here/aws.json" four 70
+check "a run past the budget is stopped" "jq -e '.checks[] | select(.name == \"hosts-proof ended within the stage'\"'\"'s budget\" and (.ok | not))' '$here/four/result.json' >/dev/null"
+check "then the host is taken down" "grep -q 'down .*four/proof.env SINGLE' '$here/downs'"
+
+rm -f "$here/downs"
+HOSTS_PROOF=$here/stand-in TMPDIR=$here "$stage" --cleanup --run five --aws "$here/aws.json" >/dev/null 2>&1
+check "--cleanup takes the host down" "grep -q 'down .*nightly-bucket-five/proof.env SINGLE' '$here/downs'"
+
+if [ $bad -eq 0 ]; then echo PASS; else echo "FAIL ($bad)"; exit 1; fi

@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""The nightly's proof of a pool that is a bucket: installer/try/hosts-proof's bucket stage on a host made for it.
+
+The runner's file (aws.py, --aws FILE) gives one x86-64 bare-metal `host` and the run's `bucket` (an S3 Express
+directory bucket: its name, endpoint and region). The host's role reaches the bucket: the cluster file names no key.
+The pool is the part of the bucket under a prefix of the run's own; the runner empties the bucket when it destroys it.
+
+hosts-proof brings a single node up from the release, its pool the bucket, and proves it: the pool is the bucket;
+a machine from an image with a disk on the bucket (exec, DNS, a public port); 16 MiB written and synced, read back
+after a stop and a start; hibernate and wake under a counter; a point and a machine from it reading the same file;
+the storage server killed three times under a writer that appends numbered lines and says each once synced, the
+writer going on after each, and every line it said synced in the log, in order, after the kills and again after a
+stop and a start. Then it takes the host down and looks at it again. Each of its "ok:" and "FAILED:" lines is a check.
+
+Figures (judged night to night): up_seconds, cold_boot_ms, stop_start_ms, wake_ms, storage_kills_survived (of 3),
+writes_synced (the writer's lines across the kills). The pool's requests and bytes follow once the storage
+server's counters are named.
+
+    bucket --out DIR --budget SECONDS --run RUN --aws FILE
+    bucket --cleanup --run RUN --aws FILE     takes the host down when a run stopped before hosts-proof did
+"""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import aws  # noqa: E402
+import nightly  # noqa: E402
+
+FIGURES = {
+    "up_seconds": ("up_seconds", "s", "lower"),
+    "cold_boot_ms": ("cold_boot_ms", "ms", "lower"),
+    "stop_start_ms": ("stop_start_ms", "ms", "lower"),
+    "wake_ms_a_running_machine": ("wake_ms", "ms", "lower"),
+    "storage_kills_survived": ("storage_kills_survived", "kills", "higher"),
+    "writes_synced": ("writes_synced", "lines", "higher"),
+}
+NAMES = ("SINGLE",)
+
+
+def prepared(stage):
+    """hosts-proof's FILE for the runner's host and bucket, checked for what this stage needs."""
+    file = aws.given(stage)
+    host = aws.role(file, "host")
+    if not host or host["arch"] != "amd64":
+        raise nightly.Failed("the runner's file wants one x86-64 host, role host")
+    bucket = file.get("bucket") or {}
+    if not all(bucket.get(key) for key in ("name", "endpoint", "region")):
+        raise nightly.Failed("the runner's file says no bucket with a name, an endpoint and a region")
+    path = aws.proof_file(stage, file, {"SINGLE": host},
+                          {"PROOF_BUCKET": f"{bucket['name']} {bucket['endpoint']} {bucket['region']}",
+                           "PROOF_BUCKET_PREFIX": f"nightly-{stage.run}/"})
+    stage.notes.append(f"release {aws.release(file)}; a single node on {host.get('type')}, its pool the bucket "
+                       f"{bucket['name']} under nightly-{stage.run}/.")
+    return path
+
+
+def body(stage):
+    path = prepared(stage)
+    figures, verdict = aws.run(stage, ["bucket", str(path)], max(60, stage.left()))
+    aws.keep(stage, figures, FIGURES)
+    aws.finish(stage, path, NAMES, verdict)
+
+
+def cleanup(stage):
+    aws.cleanup_out(stage)
+    try:
+        path = prepared(stage)
+    except nightly.Failed as error:
+        print(f"nothing to take down: {error}")
+        return []
+    return aws.down(stage, path, NAMES)
+
+
+nightly.main("bucket", 600, body, cleanup, staging=False)
