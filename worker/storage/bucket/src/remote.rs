@@ -130,6 +130,10 @@ fn key_of(key: &str) -> Result<Key, Failure> {
 }
 
 impl Objects for Remote {
+    fn traffic(&self) -> Option<crate::client::Traffic> {
+        Some(self.fetcher.client().traffic())
+    }
+
     fn read(&self, key: &str, from: u64, mut into: Vec<u8>, by: Instant, done: ReadAnswer) {
         let (fetcher, key) = (self.fetcher.clone(), key_of(key));
         self.handle.spawn(async move {

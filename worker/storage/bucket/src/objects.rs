@@ -130,4 +130,10 @@ pub trait Objects: Send + Sync + 'static {
         let _ = (key, by);
         done(Ok(None));
     }
+
+    /// What the store's client has sent and received so far, where it has a
+    /// client of its own.
+    fn traffic(&self) -> Option<crate::client::Traffic> {
+        None
+    }
 }

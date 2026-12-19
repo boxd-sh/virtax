@@ -54,6 +54,12 @@ pub trait PoolIo: Send + Sync {
         false
     }
 
+    /// What a bucket pool volume asked of its store, for the storage
+    /// server's metrics; none for any other pool.
+    fn bucket_counts(&self) -> Option<virtax_bucket::BucketCounts> {
+        None
+    }
+
     /// Lets go of what the pool keeps of `[at, at + len)` apart from its
     /// bytes in place (a copy of a tail), as the layer it holds is written
     /// by another worker from now on. Nothing, for a pool that keeps nothing.
@@ -483,6 +489,10 @@ impl PoolIo for virtax_bucket::BucketPool {
 
     fn deletes_given_back(&self) -> bool {
         true
+    }
+
+    fn bucket_counts(&self) -> Option<virtax_bucket::BucketCounts> {
+        Some(virtax_bucket::BucketPool::counts(self))
     }
 
     fn delete(&self, at: u64, len: u64) -> Result<bool, PoolFailure> {
