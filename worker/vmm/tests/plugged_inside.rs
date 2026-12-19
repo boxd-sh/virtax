@@ -2,8 +2,8 @@
 //! virtax's own init and the guest module from its assets, which takes the
 //! slots' notices: the vmm lets a device be plugged only while the module says
 //! it takes them, the guest finds a coming disk and lets a going one go, a
-//! machine carried on keeps its plugged disk, and once the module is gone the
-//! vmm refuses again.
+//! machine carried on keeps its plugged disk, once the module is gone the vmm
+//! refuses again, and a module loaded again finds a disk plugged meanwhile.
 #![cfg(target_arch = "aarch64")]
 
 use std::path::Path;
@@ -362,6 +362,29 @@ async fn a_disk_is_plugged_into_a_running_machine_and_taken_away() {
 
     run(&channel, &["rmmod", "virtax_guest"]).await;
     until_it_plugs(&vm, false, "its module unloaded").await;
+
+    // Plugged while no module takes the slots (between the vmm's look and
+    // a module loaded again): the module scans bus 0 as it loads, so the
+    // guest finds the disk with no notice of it.
+    plug(&vm, &late).await;
+    run(&channel, &["insmod", "/virtax/kernel/virtax_guest.ko"]).await;
+    until_it_plugs(&vm, true, "its module loaded again").await;
+    let name = seen(
+        &channel,
+        "late",
+        true,
+        "plugged while no module took the slots",
+    )
+    .await;
+    bar_kept(&channel, &name).await;
+    assert_eq!(unplug(&vm).await, "ByTheMachine");
+    seen(
+        &channel,
+        "late",
+        false,
+        "taken away after the module came back",
+    )
+    .await;
     tokio::task::spawn_blocking(move || drop(vm))
         .await
         .expect("the machine ends");
