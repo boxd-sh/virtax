@@ -45,7 +45,12 @@ linux-loader.workspace = true
 protox.workspace = true
 tonic-prost-build.workspace = true
 
+[features]
+# Hooks only the vmm's own tests turn on: never in a build that runs machines.
+testing = []
+
 [dev-dependencies]
+virtax-vmm = { path = ".", features = ["testing"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "test-util"] }
 virtax-init-proto.workspace = true

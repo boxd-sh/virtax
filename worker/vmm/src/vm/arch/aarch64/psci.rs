@@ -150,8 +150,17 @@ impl Psci {
                 .map_or(0, |_| u64::from_le_bytes(value))
         };
         let answer = match u32::try_from(function) {
-            Ok(CPU_ON | CPU_ON_32) => {
-                let (mpidr, entry, context) = (argument(1), argument(2), argument(3));
+            Ok(called @ (CPU_ON | CPU_ON_32)) => {
+                // The 32-bit call's arguments are the registers' low halves.
+                let width = |value: u64| {
+                    if called == CPU_ON_32 {
+                        value & 0xffff_ffff
+                    } else {
+                        value
+                    }
+                };
+                let (mpidr, entry, context) =
+                    (width(argument(1)), width(argument(2)), width(argument(3)));
                 self.start(mpidr, entry, context, &kick)
             }
             Ok(CPU_OFF) => {
@@ -182,6 +191,10 @@ impl Psci {
             return ALREADY_ON;
         }
         *crate::vm::bus::lock(&self.starts[target]) = Some(Start { entry, context });
+        #[cfg(feature = "testing")]
+        if testing::holding() {
+            return SUCCESS;
+        }
         let thread = self.threads[target].load(Ordering::SeqCst);
         if thread != 0 {
             kick(thread);
@@ -232,5 +245,34 @@ mod tests {
         assert_eq!(of_affinity(0x100), Some(16));
         assert_eq!(of_affinity(0x10), None);
         assert_eq!(of_affinity(0x1_0000), None);
+    }
+}
+
+/// For the vmm's own tests: a start the machine is answered SUCCESS for is
+/// queued and its processor not woken, so that it is taken up only by what
+/// wakes the processor next (a pause).
+#[cfg(feature = "testing")]
+pub mod testing {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static HOLDING: AtomicBool = AtomicBool::new(false);
+    static HELD: AtomicUsize = AtomicUsize::new(0);
+
+    /// Holds every start from now on, or lets them be woken again.
+    pub fn hold_starts(hold: bool) {
+        HOLDING.store(hold, Ordering::SeqCst);
+    }
+
+    /// How many starts were held.
+    pub fn held_starts() -> usize {
+        HELD.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn holding() -> bool {
+        let holding = HOLDING.load(Ordering::SeqCst);
+        if holding {
+            HELD.fetch_add(1, Ordering::SeqCst);
+        }
+        holding
     }
 }
