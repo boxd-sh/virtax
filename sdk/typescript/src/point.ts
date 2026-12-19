@@ -1,4 +1,4 @@
-import type { Described, DiskId, MachineId, Matching, PointId, Ref, Update } from "./common.js";
+import type { Described, DiskId, MachineId, Matching, NodeName, PointId, Ref, Update } from "./common.js";
 import type { Pinned } from "./disk.js";
 import type { Machine, Needs, Shape } from "./machine.js";
 
@@ -31,8 +31,8 @@ export interface Points {
   list(options?: { of?: Ref<Machine> } & Matching): Promise<Point[]>;
   update: Update<Point>;
 
-  /** Pins a point: the cluster keeps all of it, its memory, its state and each of its disks, on the own disk of every worker of its architecture, so that a machine made from it wakes without reading the pool. Answers at once, with the point as it is then; a point pinned already stays so. Refused whole with `no-room-to-pin` when a worker's own disk has no room for all of it, and with `not-ready` while the point is being kept. */
-  pin(point: Ref<Point>): Promise<Point>;
+  /** Pins a point: the cluster keeps all of it, its memory, its state and each of its disks, on the own disk of every worker of its architecture, or of the workers given in `on`, so that a machine made from it wakes without reading the pool, and placement puts such a machine on a worker that has it when it can. Answers at once, with the point as it is then; a point pinned already is kept where this pin says from then on. Refused whole with `no-room-to-pin` when a worker's own disk has no room for all of it, with `not-ready` while the point is being kept, and with `no-such-node`, `not-a-worker` or `worker-other-architecture` for a worker given that is none of its architecture. */
+  pin(point: Ref<Point>, options?: { on?: readonly NodeName[] }): Promise<Point>;
 
   /** Stops keeping a point on every worker: each keeps what it has of it as any layer of the pool, while there is room. A point that was not pinned stays as it is. */
   unpin(point: Ref<Point>): Promise<Point>;
