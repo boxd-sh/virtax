@@ -421,6 +421,7 @@ async fn a_machine_carried_on_with_a_plugged_disk_still_grows() {
         files: [(boot, disk.display().to_string().into())].into(),
         state: None,
         assets: None,
+        interrupt_controller: fitting::InterruptController::GicV3,
     };
     let storage = Storage::new(
         &directory.path().join("no-storage.sock"),
