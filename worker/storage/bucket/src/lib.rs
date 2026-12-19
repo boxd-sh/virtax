@@ -26,7 +26,9 @@ pub use credentials::{BucketKey, provider};
 pub use fetch::{Counts, Failed, FetchSettings, Fetcher, Hedge, InFlight, Want};
 pub use host::{HostCredentials, METADATA, NoHostKey};
 pub use memory::MemoryObjects;
-pub use objects::{Condition, DeleteAnswer, ETag, Failure, Objects, Read, ReadAnswer, WriteAnswer};
+pub use objects::{
+    Condition, DeleteAnswer, ETag, Failure, Objects, Read, ReadAnswer, Tried, WriteAnswer,
+};
 pub use open::{Source, open, service};
 pub use pool::{BucketError, BucketPool, PIECE, ReadDone, Settings};
 pub use probe::{Probed, Refusal, probe};

@@ -174,6 +174,7 @@ async fn an_append_cut_after_the_store_took_it_is_ours() {
             &key("tail"),
             Bytes::from_static(b"abc"),
             &Condition::Always,
+            virtax_bucket::Tried::First,
             by,
         )
         .await
@@ -186,7 +187,14 @@ async fn an_append_cut_after_the_store_took_it_is_ours() {
         let fetcher = fetcher.clone();
         tokio::spawn(async move {
             fetcher
-                .append(&key("tail"), 3, Bytes::from_static(b"def"), None, by)
+                .append(
+                    &key("tail"),
+                    3,
+                    Bytes::from_static(b"def"),
+                    None,
+                    virtax_bucket::Tried::First,
+                    by,
+                )
                 .await
         })
     };
@@ -196,7 +204,14 @@ async fn an_append_cut_after_the_store_took_it_is_ours() {
     assert!(appended.is_ok(), "{appended:?}");
     assert_eq!(store.object("tail").as_deref(), Some(&b"abcdef"[..]));
     let again = fetcher
-        .append(&key("tail"), 3, Bytes::from_static(b"zzz"), None, by)
+        .append(
+            &key("tail"),
+            3,
+            Bytes::from_static(b"zzz"),
+            None,
+            virtax_bucket::Tried::First,
+            by,
+        )
         .await;
     assert!(
         matches!(

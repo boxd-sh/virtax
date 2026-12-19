@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use crate::memory::MemoryObjects;
-use crate::objects::{Condition, ETag, Failure, Objects, Read};
+use crate::objects::{Condition, ETag, Failure, Objects, Read, Tried};
 #[cfg(test)]
 use crate::probe::{Probed, probe};
 
@@ -668,10 +668,18 @@ impl Inner {
         let done: crate::objects::WriteAnswer =
             Box::new(move |written| again.put(answered, first, written));
         match put.append {
-            Some(offset) => inner
+            Some(offset) => inner.objects.append(
+                &key,
+                offset,
+                put.data,
+                put.condition,
+                Tried::First,
+                by,
+                done,
+            ),
+            None => inner
                 .objects
-                .append(&key, offset, put.data, put.condition, by, done),
-            None => inner.objects.write(&key, put.data, put.condition, by, done),
+                .write(&key, put.data, put.condition, Tried::First, by, done),
         }
     }
 

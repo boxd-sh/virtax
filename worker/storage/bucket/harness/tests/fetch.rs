@@ -402,7 +402,13 @@ async fn a_conditional_write_retried_after_a_reset_is_unsure() {
         let fetcher = rig.fetcher.clone();
         tokio::spawn(async move {
             fetcher
-                .store(&key("p/a"), pattern(4096), &Condition::IfAbsent, soon(10))
+                .store(
+                    &key("p/a"),
+                    pattern(4096),
+                    &Condition::IfAbsent,
+                    virtax_bucket::Tried::First,
+                    soon(10),
+                )
                 .await
         })
     };
@@ -413,7 +419,13 @@ async fn a_conditional_write_retried_after_a_reset_is_unsure() {
     assert_eq!(rig.store.object("p/a"), Some(pattern(4096)));
     let again = rig
         .fetcher
-        .store(&key("p/a"), pattern(4096), &Condition::IfAbsent, soon(5))
+        .store(
+            &key("p/a"),
+            pattern(4096),
+            &Condition::IfAbsent,
+            virtax_bucket::Tried::First,
+            soon(5),
+        )
         .await;
     assert!(
         matches!(

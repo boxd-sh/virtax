@@ -6,7 +6,7 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::objects::{Condition, ETag, Failure, Objects, Read};
+use crate::objects::{Condition, ETag, Failure, Objects, Read, Tried};
 
 /// What the probe found of a bucket it does not refuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +41,7 @@ fn write(
         key,
         bytes::Bytes::copy_from_slice(data),
         condition,
+        Tried::First,
         Instant::now() + PROBE,
         Box::new(move |written| {
             let _ = sent.send(written);

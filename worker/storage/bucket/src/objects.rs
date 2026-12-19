@@ -62,6 +62,17 @@ pub type ReadAnswer = Box<dyn FnOnce(Result<(Vec<u8>, Read), Failure>) + Send>;
 pub type WriteAnswer = Box<dyn FnOnce(Result<ETag, Failure>) + Send>;
 pub type DeleteAnswer = Box<dyn FnOnce(Result<(), Failure>) + Send>;
 
+/// Whether a write is asked for the first time, or again after an earlier
+/// try of the same bytes was answered `Late` or `Gone` and may have been
+/// taken. Asked again, a refused condition (another writing there, or an
+/// append's wrong offset) is settled by reading back: taken if the object
+/// holds exactly these bytes, answered with its tag; refused otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tried {
+    First,
+    Again,
+}
+
 pub trait Objects: Send + Sync + 'static {
     /// Reads bytes `[from, from + into.len())` of `key` into `into`, by `by`.
     fn read(&self, key: &str, from: u64, into: Vec<u8>, by: Instant, done: ReadAnswer);
@@ -72,6 +83,7 @@ pub trait Objects: Send + Sync + 'static {
         key: &str,
         data: bytes::Bytes,
         condition: Condition,
+        tried: Tried,
         by: Instant,
         done: WriteAnswer,
     );
@@ -90,16 +102,21 @@ pub trait Objects: Send + Sync + 'static {
     /// not the writing the condition names; `Denied` where the store does not
     /// append or the object has as many parts as it may, and the whole object
     /// is to be written instead.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "an append is its key, offset, bytes, condition and try, with its deadline and answer"
+    )]
     fn append(
         &self,
         key: &str,
         offset: u64,
         data: bytes::Bytes,
         condition: Condition,
+        tried: Tried,
         by: Instant,
         done: WriteAnswer,
     ) {
-        let _ = (key, offset, data, condition, by);
+        let _ = (key, offset, data, condition, tried, by);
         done(Err(Failure::Denied(String::from(
             "the store does not append",
         ))));

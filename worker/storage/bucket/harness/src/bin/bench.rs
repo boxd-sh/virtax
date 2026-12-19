@@ -486,6 +486,7 @@ async fn puts(out: &mut String) -> Result<(), Failure> {
                                     &key,
                                     body.clone(),
                                     &Condition::Always,
+                                    virtax_bucket::Tried::First,
                                     Instant::now() + Duration::from_secs(60),
                                 )
                                 .await?;
