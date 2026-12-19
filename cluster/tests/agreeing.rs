@@ -589,6 +589,10 @@ fn joined(name: &str) -> Change {
             at: String::from("10.0.0.9"),
             kind: kind as i32,
             applies: Some(virtax_cluster::APPLIES),
+            has: Some(model::Has {
+                architecture: model::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         })),
     }
 }

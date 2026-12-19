@@ -65,19 +65,49 @@ fn what_a_node_has_is_told_from_the_eighth_rules_and_only_when_it_differs() {
 #[test]
 fn an_arm64_worker_says_it_is_held_up_until_the_cluster_applies_the_eighth_rules() {
     assert_eq!(
-        crate::held_for_architecture(&state(7), ARM).as_deref(),
+        crate::held_for_architecture(&state(7), "w-1", ARM).as_deref(),
         Some("this worker is arm64, and takes machines once the cluster applies rules 8")
     );
-    assert_eq!(crate::held_for_architecture(&state(8), ARM), None);
     assert_eq!(
         crate::held_for_architecture(
             &state(7),
+            "w-1",
             Has {
                 architecture: Architecture::X8664 as i32,
                 interrupt_controllers: Vec::new(),
             }
         ),
         None
+    );
+}
+
+/// The window after the raise: the arm64 worker's first report there must
+/// not clear its hold before its has is agreed, or a machine of x86-64 is
+/// placed on it as on a worker of x86-64, which the state takes it for.
+#[test]
+fn at_the_eighth_rules_an_arm64_worker_is_held_until_the_state_records_what_its_host_has() {
+    let mut agreed = state(8);
+    assert_eq!(
+        crate::held_for_architecture(&agreed, "w-1", ARM).as_deref(),
+        Some(
+            "this worker is arm64, and takes machines once the cluster has recorded what its host has"
+        )
+    );
+    let _ = agreed.update::<Members, ()>(&String::from("w-1"), |member| {
+        member.has = Some(ARM);
+    });
+    assert_eq!(crate::held_for_architecture(&agreed, "w-1", ARM), None);
+    assert_eq!(
+        crate::held_for_architecture(
+            &state(8),
+            "w-1",
+            Has {
+                architecture: Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }
+        ),
+        None,
+        "an x86-64 worker is what the state takes it for already"
     );
 }
 

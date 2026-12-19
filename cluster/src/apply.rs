@@ -1213,6 +1213,9 @@ fn join(state: &mut State, change: proto::JoinNode) -> Applied {
         }
         .into());
     }
+    if crate::rules::eighth(state) && state.table::<ControlBuilds>().get(&change.name).is_some() {
+        return Err(proto::NodeNameTaken { node: change.name }.into());
+    }
     let (kind, placement) = match change.kind() {
         proto::NodeKind::Ingress => (
             proto::learner::Kind::Ingress(proto::Ingress {
@@ -1229,11 +1232,17 @@ fn join(state: &mut State, change: proto::JoinNode) -> Applied {
             Some(proto::Placement::Included as i32),
         ),
     };
+    let eighth = crate::rules::eighth(state);
+    let worker = placement.is_some();
+    let has = change.has.filter(|_| eighth);
+    let held = (eighth && worker && has.is_none()).then(|| String::from(crate::HAS_UNSAID));
     let member = proto::Member {
         node: Some(proto::Learner { kind: Some(kind) }),
         membership: proto::Membership::Serving as i32,
         placement,
         health: proto::Health::Alive as i32,
+        has,
+        held,
         ..Default::default()
     };
     let Ok(_) = state.put::<Members>(member.clone());
@@ -5411,6 +5420,7 @@ mod tests {
                 at: String::from("10.0.0.1"),
                 kind: proto::NodeKind::Worker as i32,
                 applies: None,
+                has: None,
             })),
         ));
         done::<model::Network>(apply_to(
@@ -6119,6 +6129,7 @@ mod tests {
                 at: String::from("10.0.0.2"),
                 kind: proto::NodeKind::Ingress as i32,
                 applies: None,
+                has: None,
             })),
         ));
         done::<proto::Left>(apply_to(
@@ -6459,6 +6470,7 @@ mod tests {
                 at: String::from("10.0.0.2"),
                 kind: proto::NodeKind::Worker as i32,
                 applies: None,
+                has: None,
             })),
         ));
         for worker in ["w1", "w2"] {

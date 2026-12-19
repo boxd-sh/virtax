@@ -300,6 +300,10 @@ impl Bench {
                     at: worker_at(first).to_string(),
                     kind: cluster::NodeKind::Worker as i32,
                     applies: Some(virtax_cluster::APPLIES),
+                    has: Some(virtax_machine::proto::Has {
+                        architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                        interrupt_controllers: Vec::new(),
+                    }),
                 }))
                 .await;
         }
@@ -781,6 +785,7 @@ async fn a_public_port_of_the_state_held_gives_the_worker_its_reply_route() {
             at: "10.9.0.9".to_owned(),
             kind: cluster::NodeKind::Ingress as i32,
             applies: Some(virtax_cluster::APPLIES),
+            has: None,
         }),
         Change::CreateNetwork(cluster::CreateNetwork {
             extern_: None,

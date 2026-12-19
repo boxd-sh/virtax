@@ -312,7 +312,9 @@ fn on_aarch64_the_worker_boots_the_guest_s_image_with_no_firmware() {
     let build = include_str!("../../release/build");
     assert!(
         build.contains(&format!("x86_guest=\"{x86}\""))
-            && build.contains("sed -i \"s#$x86_guest#--kernel /usr/share/virtax/guest/Image#\" \"$worker_unit\""),
+            && build.contains(
+                "sed -i \"s#$x86_guest#--kernel /usr/share/virtax/guest/Image#\" \"$worker_unit\""
+            ),
         "release/build makes aarch64's bundle carry the same unit"
     );
     assert!(

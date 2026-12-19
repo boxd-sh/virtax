@@ -825,6 +825,7 @@ impl Log {
                 from: 1,
                 to: self.newest(),
             }),
+            has: x86_64_has(self.rules),
         }));
         self.push(C::Health(proto::FoundHealth {
             node: String::from(name),
@@ -2177,6 +2178,7 @@ impl Log {
                 from: 1,
                 to: self.newest(),
             }),
+            has: x86_64_has(self.rules),
         }));
         self.push(C::Health(proto::FoundHealth {
             node: String::from(node),
@@ -2345,6 +2347,7 @@ impl Log {
                         from: 1,
                         to: self.newest(),
                     }),
+                    has: x86_64_has(self.rules),
                 }));
                 self.push(C::Health(proto::FoundHealth {
                     node,
@@ -3547,12 +3550,14 @@ impl Log {
             at: String::from("10.0.9.1"),
             kind: proto::NodeKind::Worker as i32,
             applies: None,
+            has: x86_64_has(self.rules),
         }));
         self.push(C::Join(proto::JoinNode {
             name: node("w9"),
             at: String::from("10.0.9.9"),
             kind: proto::NodeKind::Worker as i32,
             applies: Some(proto::Applies { from: 9, to: 9 }),
+            has: x86_64_has(self.rules),
         }));
         self.push(C::Join(proto::JoinNode {
             name: node("i9"),
@@ -3562,6 +3567,7 @@ impl Log {
                 from: 1,
                 to: self.newest(),
             }),
+            has: x86_64_has(self.rules),
         }));
         if virtax_cluster::rules::fifth_number(self.rules) {
             self.push(C::Join(proto::JoinNode {
@@ -3569,6 +3575,7 @@ impl Log {
                 at: String::from("10.0.9.7"),
                 kind: proto::NodeKind::Worker as i32,
                 applies: Some(proto::Applies { from: 1, to: 4 }),
+                has: x86_64_has(self.rules),
             }));
         }
         if virtax_cluster::rules::sixth_number(self.rules) {
@@ -3633,6 +3640,7 @@ impl Log {
                 from: 1,
                 to: self.newest(),
             }),
+            has: x86_64_has(self.rules),
         }));
         self.push(C::Capacity(proto::Capacity {
             node: node("w8"),
@@ -5020,4 +5028,14 @@ impl Log {
             reports: vec![proto::Reported::default()],
         }));
     }
+}
+
+/// What a worker of x86-64 says its host has as it joins at `rules`: from
+/// the eighth rules, which keep it; nothing below them, so that their logs
+/// are the very bytes they were.
+fn x86_64_has(rules: u32) -> Option<model::Has> {
+    (rules >= 8).then(|| model::Has {
+        architecture: model::Architecture::X8664 as i32,
+        interrupt_controllers: Vec::new(),
+    })
 }

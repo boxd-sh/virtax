@@ -2591,6 +2591,7 @@ impl Cluster for Real {
             .or_else(|| {
                 virtax_cluster::held_for_architecture(
                     &self.cluster.repository().agreed().1,
+                    &self.node.0,
                     virtax_cluster::host_has(),
                 )
             });

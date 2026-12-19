@@ -49,6 +49,10 @@ fn cluster() -> State {
             at: String::from("10.0.0.1"),
             kind: proto::NodeKind::Worker as i32,
             applies: None,
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         })),
     ));
     done::<model::Network>(apply(
@@ -264,6 +268,10 @@ fn a_point_whose_machine_is_being_moved_does_not_fail_at_the_handover() {
             at: String::from("10.0.0.2"),
             kind: proto::NodeKind::Worker as i32,
             applies: None,
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         })),
     ));
     capture(&mut state, "m1", "p1");

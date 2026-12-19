@@ -48,6 +48,10 @@ fn cluster() -> State {
             at: String::from("10.0.0.1"),
             kind: proto::NodeKind::Worker as i32,
             applies: None,
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         })),
     ));
     done::<model::Network>(apply(
@@ -143,6 +147,10 @@ fn worker(state: &mut State, name: &str, cpus: u32, memory_total: u64) {
             at: String::from("10.0.0.9"),
             kind: proto::NodeKind::Worker as i32,
             applies: Some(crate::proto::Applies { from: 1, to: 5 }),
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         })),
     ));
     done::<proto::Member>(apply(
@@ -336,6 +344,10 @@ fn a_worker_that_has_not_said_its_size_is_picked_only_when_no_other_has_room() {
             at: String::from("10.0.0.8"),
             kind: proto::NodeKind::Worker as i32,
             applies: None,
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
         })),
     ));
     worker(&mut state, "said", 4, 1 << 30);

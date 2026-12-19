@@ -168,9 +168,14 @@ pub fn with_controller(
 }
 
 /// Every key of `needs` that `has` does not cover, in the order the keys
-/// are named: none when the worker covers the machine.
+/// are named: none when the worker covers the machine. An architecture this
+/// build does not know, on either side, is covered by nothing.
 pub fn covers(has: &Has, needs: Needs) -> Vec<Lacking> {
-    if has.architecture != needs.architecture {
+    let known = |number: i32| Architecture::try_from(number).is_ok();
+    if has.architecture != needs.architecture
+        || !known(has.architecture)
+        || !known(needs.architecture)
+    {
         return vec![Lacking {
             key: Some(lacking::Key::Architecture(model::ArchitectureLacking {
                 has: has.architecture,
@@ -256,8 +261,14 @@ pub fn has_said(state: &mut State, said: proto::HasSaid) -> Applied {
         return Err(malformed("what the node's host has"));
     };
     if let Ok(member) = super::member_at(state, &said.node) {
-        if member.has.as_ref() != Some(&has) {
-            super::in_place(state, &said.node, |member| member.has = Some(has));
+        let unsaid = member.held.as_deref() == Some(crate::HAS_UNSAID);
+        if member.has.as_ref() != Some(&has) || unsaid {
+            super::in_place(state, &said.node, |member| {
+                member.has = Some(has);
+                if unsaid {
+                    member.held = None;
+                }
+            });
         }
         return noted();
     }

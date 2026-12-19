@@ -47,6 +47,10 @@ fn made(shape: Shape) -> State {
                     at: format!("10.0.{}.{}", at / 200, at % 200 + 2),
                     kind: proto::NodeKind::Worker as i32,
                     applies: Some(crate::APPLIES),
+                    has: Some(virtax_machine::proto::Has {
+                        architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                        interrupt_controllers: Vec::new(),
+                    }),
                 })),
             ),
             "join",

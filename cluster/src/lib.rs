@@ -113,6 +113,7 @@ pub struct Cluster {
     seen: Seen,
     helds: Helds,
     said: Said,
+    has_heard: proposer::HasHeard,
     fabric: Arc<fabric::Fabric>,
     heard: Arc<heard::Heard>,
     /// Where a state sent to this node row by row is written; none on a node
@@ -200,6 +201,7 @@ impl Cluster {
             seen: Seen::default(),
             helds: Helds::default(),
             said: Said::default(),
+            has_heard: proposer::HasHeard::default(),
             fabric: Arc::default(),
             heard,
             receiving: None,
@@ -254,6 +256,7 @@ impl Cluster {
             seen: Seen::default(),
             helds: Helds::default(),
             said: Said::default(),
+            has_heard: proposer::HasHeard::default(),
             fabric: Arc::default(),
             heard,
             receiving: Some(raft::receiving_place(keep)),
@@ -419,6 +422,11 @@ impl Cluster {
         self.said.lock().ok()?.get(node).copied()
     }
 
+    /// What `node`, member or not yet, last said its host has.
+    pub fn has_said(&self, node: &str) -> Option<virtax_machine::proto::Has> {
+        self.has_heard.lock().ok()?.get(node).cloned()
+    }
+
     /// What holds `node` up, as it last said; none while nothing does.
     pub fn held_by(&self, node: &str) -> Option<String> {
         self.helds.lock().ok()?.get(node).cloned()
@@ -540,17 +548,40 @@ pub fn host_has() -> virtax_machine::proto::Has {
     }
 }
 
-/// What a worker of `has` says holds it up while the cluster applies rules
-/// before the eighth: a worker of another architecture than x86-64 takes no
-/// machine until the cluster can tell it apart. None for an x86-64 worker,
-/// and from the eighth rules on.
+/// What holds up a worker that joined at the eighth rules without saying
+/// what its host has, until it says it: the cluster cannot tell what
+/// machines it may take.
+pub const HAS_UNSAID: &str =
+    "this worker has not said what its host has, and takes machines once the cluster knows it";
+
+/// What the worker `node` of `has` says holds it up for its architecture: a
+/// worker of another architecture than x86-64 takes no machine until the
+/// cluster can tell it apart, which is while the cluster applies rules
+/// before the eighth and, from them on, until the agreed state records
+/// what its host has. None for an x86-64 worker, which every worker the
+/// state knows nothing of is taken for.
 pub fn held_for_architecture(
     state: &state::State,
+    node: &str,
     has: virtax_machine::proto::Has,
 ) -> Option<String> {
     let arm = has.architecture == virtax_machine::proto::Architecture::Arm64 as i32;
-    (arm && !rules::eighth(state)).then(|| {
-        String::from("this worker is arm64, and takes machines once the cluster applies rules 8")
+    if !arm {
+        return None;
+    }
+    if !rules::eighth(state) {
+        return Some(String::from(
+            "this worker is arm64, and takes machines once the cluster applies rules 8",
+        ));
+    }
+    let recorded = state
+        .table::<state::Members>()
+        .get(&String::from(node))
+        .is_some_and(|member| member.has.is_some());
+    (!recorded).then(|| {
+        String::from(
+            "this worker is arm64, and takes machines once the cluster has recorded what its host has",
+        )
     })
 }
 

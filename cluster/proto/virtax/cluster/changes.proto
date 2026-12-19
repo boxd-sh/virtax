@@ -21,6 +21,11 @@ message JoinNode {
   // The rules the node's build can apply, under the second rules: a node
   // whose build cannot apply the agreed ones is not let in.
   Applies applies = 4;
+  // What the node's host has, as it said it to the control nodes before it
+  // asked, from the eighth rules: a member takes machines as what it has
+  // from the moment it joins, and a worker that has said nothing is held up
+  // until it has.
+  optional virtax.machine.Has has = 5;
 }
 
 // The refusal of a node whose build cannot apply the rules the cluster has
