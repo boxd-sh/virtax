@@ -940,7 +940,7 @@ pub fn pinned_told(
                     key,
                     crate::proto::PinLacking {
                         layer: Some(layer.clone()),
-                        lacks: here.lacks,
+                        lacks: here.lacks.map(lacks_told),
                     },
                 );
             }
@@ -964,6 +964,16 @@ pub fn pinned_told(
 
 #[cfg(test)]
 mod pinned_told_tests;
+
+/// The step a worker's room short of a pinned layer is recorded in.
+const LACKS_STEP: u64 = 256 << 20;
+
+/// `lacks` as the record keeps it: rounded up to [`LACKS_STEP`], so that a
+/// worker's room moving a little with its disk's use between two reports
+/// proposes nothing, and what a person is told moves only by a step.
+fn lacks_told(lacks: u64) -> u64 {
+    lacks.div_ceil(LACKS_STEP).saturating_mul(LACKS_STEP)
+}
 
 /// The record of the build a member `from` says it runs, with the rules it
 /// applies and its size, when that differs from what `agreed` holds of it:
