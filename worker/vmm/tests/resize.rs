@@ -112,12 +112,25 @@ const GIB: u64 = 1 << 30;
 const SIZE: &str =
     "echo $(nproc) $(free -m | awk '/Mem:/ {print $2}') $(cat /sys/devices/system/cpu/online)";
 
+/// Whether this test changes processors too. On arm64 a machine gives a
+/// processor up only through the guest module, which knows the processors it
+/// is given (no ACPI eject there): processors are resized_inside's, run with
+/// virtax's init and the module; here the machine keeps the 1 it starts with.
+const PROCESSORS: bool = cfg!(target_arch = "x86_64");
+
+/// The processors the machine has after a resize to `cpus`.
+fn processors(cpus: u8) -> u8 {
+    if PROCESSORS { cpus } else { 1 }
+}
+
 async fn resize(vm: &Arc<Vm>, cpus: u8, size: u64) -> Duration {
     let asked = Instant::now();
     let vm = vm.clone();
     tokio::task::spawn_blocking(move || {
         vm.resize_memory(size).expect("the memory changes");
-        vm.resize_processors(cpus).expect("the processors change");
+        if PROCESSORS {
+            vm.resize_processors(cpus).expect("the processors change");
+        }
     })
     .await
     .expect("the resize ends");
@@ -172,6 +185,7 @@ async fn show(
     cpus: u8,
     memory: u64,
 ) {
+    let cpus = processors(cpus);
     let size = vm.size();
     assert_eq!(
         (size.cpus, size.memory),
@@ -224,6 +238,11 @@ async fn show(
 #[ignore = "boots a machine: needs KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT"]
 async fn a_running_machine_grows_and_shrinks_and_carries_on_at_its_size() {
     virtax_program::logs();
+    if !PROCESSORS {
+        println!(
+            "virtax-try: memory alone is resized here: an arm64 machine's processors are resized_inside's (init and the guest module)"
+        );
+    }
     let directory = tempfile::tempdir().unwrap();
     let disk = directory.path().join("boot.ext4");
     std::fs::copy(wanted("VIRTAX_TRY_ROOT"), &disk).unwrap();
