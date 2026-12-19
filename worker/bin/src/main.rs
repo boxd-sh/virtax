@@ -17,13 +17,6 @@ mod metered;
 mod names;
 mod net;
 mod peers;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the worker orders pins once the record says what is pinned"
-    )
-)]
 mod pinned;
 mod progress;
 mod reach;
@@ -1136,6 +1129,7 @@ async fn serve<C: cluster::Cluster>(
     };
     let link = link::Link::open(flags.link, cluster.clone());
     let heard = link.heard.clone();
+    let pinning = link.clone();
     let paths = config::Paths {
         vmm: vmm_program(flags.vmm)?,
         vmms: flags.vmms,
@@ -1245,6 +1239,10 @@ async fn serve<C: cluster::Cluster>(
         async { workers.await?.map_err(anyhow::Error::from) },
         worker.work(stop.clone()),
         async { measure::on_own_thread(cluster.clone(), stop.clone(), putting_away, heard).await },
+        async {
+            pinned::keep(&*cluster, &pinning, stop.clone()).await;
+            anyhow::Ok(())
+        },
         async {
             if let Some(names) = names {
                 names.await;

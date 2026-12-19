@@ -73,6 +73,50 @@ impl StorageLink for KeepsPins {
     }
 }
 
+/// The cluster as this worker sees it, whose record pins `wanted` to it.
+struct Pinning {
+    local: Arc<Local>,
+    wanted: Arc<Mutex<BTreeSet<AnyLayer>>>,
+}
+
+impl Cluster for Pinning {
+    fn node(&self) -> &NodeName {
+        self.local.node()
+    }
+
+    fn state(&self) -> Arc<State> {
+        self.local.state()
+    }
+
+    fn changes(&self) -> watch::Receiver<u64> {
+        self.local.changes()
+    }
+
+    fn position(&self) -> u64 {
+        self.local.position()
+    }
+
+    fn register(&self, change: Change) {
+        self.local.register(change);
+    }
+
+    async fn decide(&self, change: Change) -> Result<(), String> {
+        self.local.decide(change).await
+    }
+
+    async fn grant(&self, layer: &AnyLayer) -> Result<crate::state::Placed, crate::state::Refused> {
+        self.local.grant(layer).await
+    }
+
+    async fn usage(&self, usage: virtax_cluster::Usage) {
+        self.local.usage(usage).await;
+    }
+
+    fn pinned_here(&self) -> BTreeSet<AnyLayer> {
+        self.wanted.lock().unwrap().clone()
+    }
+}
+
 fn disk(name: &str) -> wire::AnyLayer {
     LocalLayer::Disk(name.into()).into()
 }
@@ -135,16 +179,13 @@ async fn the_storage_server_pins_what_is_wanted_here_and_unpins_what_is_not() {
         AnyLayer::State("p".into()),
     ])));
     let keeping = {
-        let (local, link, wanted, stop) =
-            (local.clone(), link.clone(), wanted.clone(), stop.clone());
+        let pinning = Pinning {
+            local: local.clone(),
+            wanted: wanted.clone(),
+        };
+        let (link, stop) = (link.clone(), stop.clone());
         tokio::spawn(async move {
-            crate::pinned::keep(
-                &*local,
-                &link,
-                move |_| wanted.lock().unwrap().clone(),
-                stop,
-            )
-            .await;
+            crate::pinned::keep(&pinning, &link, stop).await;
         })
     };
     let first = ordered(&orders, 2).await;
