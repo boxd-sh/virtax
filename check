@@ -26,12 +26,49 @@ if [ -z "${VIRTAX_CHECK_STEPS:-}" ]; then
     kinds=$(sed -n 's/.*makes no link of the kinds \([^;]*\);.*/\1/p' "$VIRTAX_CHECK_SKIPPED" | tr ',' '\n' | tr -d ' ' | sort -u | paste -sd, -)
     unbuilt=$(sed -n 's/^NOT FOR ARM64 //p' "$VIRTAX_CHECK_SKIPPED" | sort -u | paste -sd' ' -)
     emulated=$(grep -c '^UNDER EMULATION ' "$VIRTAX_CHECK_SKIPPED" || true)
-    native_only=$(sed -n 's/^NATIVE ARM64 ONLY //p' "$VIRTAX_CHECK_SKIPPED" | sort -u | paste -sd' ' -)
-    echo "check: PASSED: the whole ./check ran to its end on $(uname -m): every step, $suites Rust test suites ($tests tests) among them$([ "$skipped" = 0 ] || echo "; $skipped installer root tests SKIPPED for want of a link kind ($kinds): worker/kernel/try/in-stock-vm runs them")$([ -z "$unbuilt" ] || echo "; NOT linted or tested for arm64: $unbuilt")$([ "$emulated" = 0 ] || echo "; under emulation only some of arm64's tests ran, every one built: the rest is a native arm64 run's")$([ -z "$native_only" ] || echo ", $native_only's among them (its tests run Go, which qemu-user does not carry)")"
+    native_only=$(sed -n 's/^NATIVE ARM64 ONLY //p' "$VIRTAX_CHECK_SKIPPED" | sort -u | paste -sd';' - | sed 's/;/; /g')
+    echo "check: PASSED: the whole ./check ran to its end on $(uname -m): every step, $suites Rust test suites ($tests tests) among them$([ "$skipped" = 0 ] || echo "; $skipped installer root tests SKIPPED for want of a link kind ($kinds): worker/kernel/try/in-stock-vm runs them")$([ -z "$unbuilt" ] || echo "; NOT linted or tested for arm64: $unbuilt")$([ "$emulated" = 0 ] || echo "; under emulation only some of arm64's tests ran, every one built: the rest is a native arm64 run's")$([ -z "$native_only" ] || echo ", among them $native_only")"
     exit 0
 fi
 
 export CARGO_BUILD_WARNINGS=deny
+
+# Runs COMMAND in a process group of its own, its output shown and kept in LOG, for at most SECONDS: past them the
+# whole group is ended (a test process the emulator left hung among it), the tests libtest said had run for over a
+# minute without a result are named, and it fails (124). The group is signalled by kill(1) through env: the shell's own
+# kill does not take a process group.
+bounded() {
+    bounded_limit=$1 bounded_log=$2
+    shift 2
+    rm -f "$bounded_log.over" "$bounded_log.status" "$bounded_log.done"
+    BOUNDED_LOG=$bounded_log setsid sh -c '{ "$@" 2>&1; echo $? >"$BOUNDED_LOG.status"; } | tee "$BOUNDED_LOG"' sh "$@" &
+    bounded_pid=$!
+    (
+        sleep "$bounded_limit"
+        [ ! -e "$bounded_log.done" ] || exit 0
+        : >"$bounded_log.over"
+        env kill -s TERM -- "-$bounded_pid"
+        sleep 30
+        env kill -s KILL -- "-$bounded_pid"
+    ) 2>/dev/null &
+    bounded_watch=$!
+    wait "$bounded_pid" || true
+    : >"$bounded_log.done"
+    pkill -P "$bounded_watch" 2>/dev/null || true
+    wait "$bounded_watch" 2>/dev/null || true
+    rm -f "$bounded_log.done"
+    if [ -e "$bounded_log.over" ]; then
+        rm -f "$bounded_log.over" "$bounded_log.status"
+        bounded_still=$(awk '/^test .* has been running for over 60 seconds$/ { name = $0; sub(/^test /, "", name); sub(/ has been running for over 60 seconds$/, "", name); long[name] = 1 }
+            /^test .* \.\.\. (ok|FAILED|ignored)/ { done[$2] = 1 }
+            END { for (name in long) if (!(name in done)) print name }' "$bounded_log" | sort | paste -sd' ' -)
+        echo "check: FAILED: $* did not end within $((bounded_limit / 60)) minutes; the tests still running: ${bounded_still:-none said so (each runs under a minute before libtest names it)}" >&2
+        return 124
+    fi
+    bounded_status=$(cat "$bounded_log.status" 2>/dev/null || echo 1)
+    rm -f "$bounded_log.status"
+    return "$bounded_status"
+}
 
 # The ingress's DNS test listens on port 53 as an ordinary user, which a host allows only when its unprivileged ports
 # begin at 53 or below: said here, before anything is built, and not ten seconds into the test.
@@ -210,10 +247,19 @@ if [ "$native" = x86-64 ]; then
             virtax-program"
         # A package whose tests run Go (worker/images's helper, through cgo) is a native run's: qemu-user falls over
         # under Go's runtime (QEMU internal SIGSEGV), so its tests are built here and run on arm64 itself.
-        native_only="virtax-images"
-        for package in $native_only; do
-            echo "NATIVE ARM64 ONLY $package" >>"${VIRTAX_CHECK_SKIPPED:-/dev/null}"
+        echo "NATIVE ARM64 ONLY virtax-images's tests (they run Go, which qemu-user does not carry)" \
+            >>"${VIRTAX_CHECK_SKIPPED:-/dev/null}"
+        # A test that starts a child forks a process with many threads, and qemu-user's fork there can leave the child
+        # asleep on a futex before its exec, for ever: virtax-install's modules that start one (a shell, a stand-in
+        # program) hung so, at random, and pass on x86-64 and natively on arm64. They are a native run's.
+        children="apt_tests endpoint_host_tests forward_tests kernels_tests module_load_tests module_source_tests
+            pi_shape_tests reconcile_tests refusals_tests single_node_tests units_tests whole_tests"
+        skips=""
+        for module in $children; do
+            skips="$skips --skip ${module}::"
         done
+        echo "NATIVE ARM64 ONLY virtax-install's tests that start a child ($(echo $children | tr ' ' ',')): qemu-user's fork in a threaded test can hang" \
+            >>"${VIRTAX_CHECK_SKIPPED:-/dev/null}"
         echo "UNDER EMULATION only some packages' tests run on arm64; the rest is a native arm64 run's" \
             >>"${VIRTAX_CHECK_SKIPPED:-/dev/null}"
         # shellcheck disable=SC2086
@@ -222,11 +268,18 @@ if [ "$native" = x86-64 ]; then
         for package in $emulated; do
             packages="$packages --package $package"
         done
+        # The emulated tests are bounded, so that a hang ends as a failure naming the tests still running, never as a
+        # check that does not end: healthy, they take about 30 minutes on 8 processors.
+        emulated_bound=$((90 * 60))
+        emulated_log=$(mktemp)
         # shellcheck disable=SC2086
-        cargo test $packages --target aarch64-unknown-linux-gnu -- \
+        bounded "$emulated_bound" "$emulated_log" cargo test $packages --target aarch64-unknown-linux-gnu -- \
             --skip a_drain_waited_on_ends_when_the_worker_is_drained \
             --skip a_join_refused_for_ever_fails_in_the_same_words_and_says_what_to_do \
-            --skip a_join_refused_until_the_worker_says_its_rules_is_let_in
+            --skip a_join_refused_until_the_worker_says_its_rules_is_let_in \
+            $skips || emulated_status=$?
+        rm -f "$emulated_log"
+        [ "${emulated_status:-0}" = 0 ] || exit "$emulated_status"
         # The cluster's log raised to the eighth rules must leave the chain the x86-64 run leaves, byte for byte: its
         # one test of the cluster runs here too, small enough for emulation.
         cargo test --package virtax-cluster --test two_architectures --target aarch64-unknown-linux-gnu
