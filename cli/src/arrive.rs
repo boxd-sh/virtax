@@ -228,8 +228,11 @@ impl Following {
                 machine.on = Some(to.clone());
                 return Ok(Arrived(machine));
             }
+            let arriving_there =
+                matches!(&until, Until::Moved(Some(to)) if machine.on.as_ref() == Some(to));
             if let Some(off) = &machine.called_off
                 && until.called_off_by() == Some(off.doing)
+                && !arriving_there
             {
                 return Err(called_off_as(&self.machine, off.doing, off.why.clone()));
             }

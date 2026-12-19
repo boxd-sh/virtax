@@ -209,3 +209,137 @@ async fn a_move_back_on_its_source_without_a_call_off_is_not_taken_for_arrived()
         "{arrival:?}"
     );
 }
+
+/// A machine taken on from the worker it was moving to before a read saw it there, by a drain or a second move, has
+/// got there: it is arriving elsewhere from that worker, which it can only be once it had landed there.
+#[tokio::test]
+async fn a_move_taken_on_from_where_it_went_before_it_was_read_there_has_arrived() {
+    let (fake, client) = Fake::start().await;
+    let mut placed = fake::placed("mch_1", model::Phase::Running);
+    placed.on = Some("worker-0".into());
+    fake.state.put(placed);
+    fake.behave(Behaviour {
+        quiet: true,
+        ..Behaviour::default()
+    });
+    let waiting = tokio::spawn({
+        let client = client.clone();
+        async move { client.machine("mch_1").move_().to("worker-1").wait().await }
+    });
+    while !fake.methods().iter().any(|method| method == "Machine.Move") {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut on = fake.state.machine("mch_1").unwrap();
+    on.on = Some("worker-2".into());
+    on.moving = None;
+    on.arriving = Some(cluster::Arriving {
+        from: "worker-1".into(),
+    });
+    fake.state.put(on);
+    fake.state.emit(c::event::What::Changed(c::Changed {
+        of: c::changed::Of::Machine.into(),
+        id: "mch_1".into(),
+        gone: false,
+    }));
+    let arrival = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the wait ends")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(arrival, Arrival::Arrived(_)), "{arrival:?}");
+}
+
+/// What a read shows after the move was asked: the wait's answer for each record of the machine on the worker it went
+/// to, which ends one move's wait whatever is asked of the machine afterwards.
+async fn after_the_move(records: Vec<cluster::Placed>) -> Arrival {
+    let (fake, client) = Fake::start().await;
+    let mut placed = fake::placed("mch_1", model::Phase::Running);
+    placed.on = Some("worker-0".into());
+    fake.state.put(placed);
+    fake.behave(Behaviour {
+        quiet: true,
+        ..Behaviour::default()
+    });
+    let waiting = tokio::spawn({
+        let client = client.clone();
+        async move { client.machine("mch_1").move_().to("worker-1").wait().await }
+    });
+    while !fake.methods().iter().any(|method| method == "Machine.Move") {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let last = records.len() - 1;
+    for (at, record) in records.into_iter().enumerate() {
+        fake.state.put(record);
+        fake.state.emit(c::event::What::Changed(c::Changed {
+            of: c::changed::Of::Machine.into(),
+            id: "mch_1".into(),
+            gone: false,
+        }));
+        if at < last {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !waiting.is_finished(),
+                "record {at} is not where the wait ends"
+            );
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the wait ends")
+        .unwrap()
+        .unwrap()
+}
+
+fn on(worker: &str, change: impl FnOnce(&mut cluster::Placed)) -> cluster::Placed {
+    let mut placed = fake::placed("mch_1", model::Phase::Running);
+    placed.on = Some(worker.into());
+    change(&mut placed);
+    placed
+}
+
+fn move_called_off() -> Option<cluster::LastCalledOff> {
+    Some(cluster::LastCalledOff {
+        doing: cluster::Doing::Move.into(),
+        why: WHY.into(),
+        at: None,
+    })
+}
+
+#[tokio::test]
+async fn a_move_on_the_worker_it_went_to_has_landed_though_a_second_move_is_under_way() {
+    let arrival = after_the_move(vec![on("worker-1", |placed| {
+        placed.moving = Some("worker-2".into());
+    })])
+    .await;
+    assert!(matches!(arrival, Arrival::Arrived(_)), "{arrival:?}");
+}
+
+#[tokio::test]
+async fn a_move_on_the_worker_it_went_to_has_landed_though_a_call_off_is_recorded() {
+    let arrival = after_the_move(vec![on("worker-1", |placed| {
+        placed.called_off = move_called_off();
+    })])
+    .await;
+    assert!(matches!(arrival, Arrival::Arrived(_)), "{arrival:?}");
+}
+
+#[tokio::test]
+async fn a_move_still_arriving_with_a_call_off_recorded_reads_again_and_ends_in_it_once_brought_back()
+ {
+    let arrival = after_the_move(vec![
+        on("worker-1", |placed| {
+            placed.arriving = Some(cluster::Arriving {
+                from: "worker-0".into(),
+            });
+            placed.called_off = move_called_off();
+        }),
+        on("worker-0", |placed| placed.called_off = move_called_off()),
+    ])
+    .await;
+    assert!(
+        matches!(&arrival, Arrival::CalledOff { doing: Doing::Move, why, .. } if why == WHY),
+        "{arrival:?}"
+    );
+}

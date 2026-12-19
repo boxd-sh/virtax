@@ -308,14 +308,18 @@ type Until = { phase: Phase } | { moved: NodeName | undefined };
 type Doing = "move" | "hibernation" | "start";
 
 function judged(now: Machine, until: Until, asked: Doing | undefined): Arrival | undefined {
-  if (asked !== undefined && now.calledOff?.doing === asked) return { calledOff: now, doing: now.calledOff.doing, why: now.calledOff.why };
+  // A move's landing is judged before any call-off, whatever is asked of the machine afterwards: on the worker it went to and no longer arriving
+  // there, or arriving elsewhere from there, which it can only be once it had landed there. A call-off that stands with the machine landed is a later
+  // operation's, or this move's own before the worker it went to said it runs the machine there.
+  // While it is still arriving there nothing is decided: a call-off ends the wait only once it is brought back.
+  if ("moved" in until && until.moved !== undefined && ((now.on === until.moved && now.arriving === undefined) || now.arriving?.from === until.moved)) return { arrived: now };
+  const arrivingThere = "moved" in until && until.moved !== undefined && now.on === until.moved;
+  if (asked !== undefined && now.calledOff?.doing === asked && !arrivingThere) return { calledOff: now, doing: now.calledOff.doing, why: now.calledOff.why };
   if ("moved" in until) {
     if (now.wanted !== "running" && now.wanted !== "paused") return { overtaken: now };
-    // Put on the worker it went to at the switch, it has not got there while that worker holds it as arriving: the worker it came from can still
-    // bring it back, and a move brought back ends in its call-off. Back on the worker it left with no call-off said, as an older worker it left
-    // or a `back` leaves it, it has not got there either, and is read again.
-    const there = until.moved === undefined || now.on === until.moved;
-    return there && now.moving === undefined && now.arriving === undefined && (now.phase === "running" || now.phase === "paused") ? { arrived: now } : undefined;
+    // Not landed: still arriving where it went, which the worker it came from can still undo, or back where it came from, which ends in the
+    // call-off that follows. Only a move whose answer did not say where it was going has got there once no move is under way and none arrives.
+    return until.moved === undefined && now.moving === undefined && now.arriving === undefined && (now.phase === "running" || now.phase === "paused") ? { arrived: now } : undefined;
   }
   if (now.wanted !== until.phase) return { overtaken: now };
   return now.phase === until.phase ? { arrived: now } : undefined;
