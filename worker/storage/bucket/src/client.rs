@@ -23,6 +23,8 @@ pub struct Traffic {
     pub requests: u64,
     pub sent: u64,
     pub received: u64,
+    /// Connections opened, warmed ones too.
+    pub opened: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -620,6 +622,7 @@ impl Client {
             requests: load(&counted.requests),
             sent: load(&counted.sent),
             received: load(&counted.received),
+            opened: load(&counted.opened),
         }
     }
 

@@ -82,6 +82,12 @@ impl Remote {
         self.fetcher.client().clone()
     }
 
+    /// The fetcher's counts: requests, retries, hedges and the hedges won.
+    #[must_use]
+    pub fn counts(&self) -> crate::fetch::Counts {
+        self.fetcher.counts()
+    }
+
     /// On a runtime the caller has, as the tests do.
     #[must_use]
     pub const fn on(fetcher: Fetcher, handle: Handle, appends: bool) -> Self {

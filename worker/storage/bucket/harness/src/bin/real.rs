@@ -97,6 +97,7 @@ impl Store {
             requests: own.requests + beside.requests,
             sent: own.sent + beside.sent,
             received: own.received + beside.received,
+            opened: own.opened + beside.opened,
         }
     }
 

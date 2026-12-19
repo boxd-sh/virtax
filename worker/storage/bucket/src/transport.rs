@@ -71,6 +71,8 @@ pub(crate) struct Counted {
     pub(crate) requests: std::sync::atomic::AtomicU64,
     pub(crate) sent: std::sync::atomic::AtomicU64,
     pub(crate) received: std::sync::atomic::AtomicU64,
+    /// Connections opened: a new one for each that was not given back.
+    pub(crate) opened: std::sync::atomic::AtomicU64,
 }
 
 impl Counted {
@@ -192,6 +194,7 @@ impl Pool {
     }
 
     async fn open(&self, tls_name: &str) -> Result<Connection, Error> {
+        Counted::add(&self.traffic.opened, 1);
         let at = self.address().await?;
         let stream = timeout(self.deadlines.connect, TcpStream::connect(at))
             .await
