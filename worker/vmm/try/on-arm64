@@ -5,7 +5,8 @@
 #   worker/vmm/try/on-arm64 IMAGE [KERNEL-TREE]
 # IMAGE is an arm64 kernel Image with virtio, pmem, DAX and EROFS built in (guest/linux/build's); KERNEL-TREE is
 # the tree it was built in, to build the guest module against. With VIRTAX_TRY_INIT_ASSETS naming an arm64 build of
-# init's assets (guest/init/try/assets's), inside runs too: a machine started by virtax's init, reached over vsock. Needs sudo, /dev/kvm, mkfs.ext4 and
+# init's assets (guest/init/try/assets's), inside runs too: a machine started by virtax's init, reached over vsock; and,
+# when those assets carry the guest module, resized_inside: that machine resized and carried on. Needs sudo, /dev/kvm, mkfs.ext4 and
 # qemu-storage-daemon (qemu-utils).
 set -euo pipefail
 export PATH="$PATH:/usr/sbin:/sbin"
@@ -99,12 +100,26 @@ if [ -n "${VIRTAX_TRY_INIT_ASSETS:-}" ]; then
         VIRTAX_TRY_ASSETS="$inside/assets" VIRTAX_TRY_ASSETS_CACHE="$inside/assets-cache" \
         VIRTAX_TRY_LIBRARY="$library" VIRTAX_TRY_NEXT_LIBRARY="$next" VIRTAX_TRY_GAINED="$inside/gained.so" \
         VIRTAX_TRY_GAINED_LIBRARY="$gained" VIRTAX_TRY_WORK="$inside"
+    # Resized through init, when init's assets carry the guest module (guest/init/try/assets given the tree).
+    if [ -f "$inside/assets/kernel/virtax_guest.ko" ]; then
+        run resized_inside VIRTAX_TRY_ASSETS="$inside/assets" VIRTAX_TRY_LIBRARY="$library"
+    else
+        say "resized_inside: not run, $VIRTAX_TRY_INIT_ASSETS has no guest module (kernel/virtax_guest.ko)"
+    fi
 fi
 
 if [ -n "$tree" ]; then
     VIRTAX_KERNEL_HEADERS=$tree cargo build --package virtax-guest-module
-    module=$(find "$target/debug/build" -path '*virtax-guest-module*' -name virtax_guest.ko -newer "$tree/include/config/kernel.release" | head -1)
-    test -n "$module" || { say "no guest module was built for $tree" >&2; exit 1; }
+    # The newest module built for this very kernel (its vermagic), never one of another tree's.
+    release=$(cat "$tree/include/config/kernel.release")
+    module=""
+    for built in $(find "$target/debug/build" -path '*virtax-guest-module*' -name virtax_guest.ko -printf '%T@ %p\n' | sort -rn | cut -d' ' -f2); do
+        if [ "$(modinfo -F vermagic "$built" | cut -d' ' -f1)" = "$release" ]; then
+            module=$built
+            break
+        fi
+    done
+    test -n "$module" || { say "no guest module was built for $tree ($release)" >&2; exit 1; }
     awk '/^cat >"\$root\/init" <</{f=1;next} /^INIT$/{f=0} f' "$here/comeback-on-worker" >"$made/comeback-init"
     rm -rf "$made/root" && mkdir "$made/root" && tar -xzf "$work/alpine.tar.gz" -C "$made/root"
     cp "$module" "$made/root/virtax_guest.ko" && install -m 755 "$made/comeback-init" "$made/root/init"
