@@ -339,8 +339,7 @@ export interface Machines {
    * Gives the machine one more block or net, under the name it has: one call. A device without a name gets the next
    * free name of its kind, `block0` or `net0` and so on: reads the machine, then adds the device. Two unnamed devices
    * added at once can pick the same name, and the second is refused with `name-in-use`; where that matters, give each
-   * a name of your own. An arm64 machine takes a device only while it is stopped and nothing is asked of it
-   * (`no-plug-there`).
+   * a name of your own.
    */
   addDevice(machine: Ref<Machine>, device: Device): Promise<Machine>;
   /**
@@ -355,7 +354,6 @@ export interface Machines {
    * `name-in-use`; where that matters, use `addDevice` with a name of your own.
    */
   addNet(machine: Ref<Machine>, options: { network: Ref<Network>; ip?: string; egress?: Egress; names?: readonly string[] }): Promise<Machine>;
-  /** Takes the block or the net of this name away; the disk stays. An arm64 machine gives up a device only while it is stopped and nothing is asked of it (`no-plug-there`). */
   removeDevice(machine: Ref<Machine>, name: string): Promise<Machine>;
   /** Gives a running machine this many processors, this much memory or both, with the one call `resize`: memory changes in steps of 128 MiB from what it started with, and never past what the machine may be grown to (`over-most`). */
   resize(machine: Ref<Machine>, size: { cpus?: number; memory?: Bytes }): Promise<Machine>;

@@ -279,21 +279,6 @@ mod tests {
     }
 
     #[test]
-    fn a_plug_into_a_running_arm64_machine_is_refused_with_its_architecture() {
-        let failure = Failure::from(virtax::Error::Unavailable(
-            virtax::Unavailable::NoPlugThere {
-                architecture: virtax::Architecture::Arm64,
-            },
-        ));
-        assert_eq!(failure.class, Class::Unavailable);
-        assert_eq!(
-            crate::out::problem(&failure, crate::out::Stream::plain()),
-            "error: a device is not plugged into or taken from an arm64 machine while it runs yet\n  architecture: arm64\n"
-        );
-        assert_eq!(failure.json()["architecture"], "arm64");
-    }
-
-    #[test]
     fn no_room_of_a_worker_named_outright_says_what_it_lacks() {
         let failure = Failure::from(virtax::Error::Exhausted(virtax::Exhausted::NoRoom {
             why: Some("worker-4 is of x86-64, and the machine needs arm64".to_owned()),
