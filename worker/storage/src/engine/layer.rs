@@ -99,6 +99,9 @@ pub struct Layer {
     /// Segments with no place the cleaner began while the layer saw the
     /// pool short, moving what it empties.
     cleaner_begun_while_short: std::sync::atomic::AtomicU64,
+    /// The layer's last decisions about room, for a test that stops to say.
+    #[cfg(feature = "testing")]
+    traced: Mutex<std::collections::VecDeque<String>>,
     /// How many segments with no place yet the guest's writes may begin
     /// before the worker's room is looked at again (Engine::look_at_room):
     /// the band holds between looks, whatever the load. u64::MAX while the
@@ -458,6 +461,8 @@ impl Layer {
             short_spells: std::sync::atomic::AtomicU64::new(0),
             guest_begun_while_short: std::sync::atomic::AtomicU64::new(0),
             cleaner_begun_while_short: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "testing")]
+            traced: Mutex::default(),
             may_begin: std::sync::atomic::AtomicU64::new(u64::MAX),
             begun_since_look: std::sync::atomic::AtomicU64::new(0),
             unlent: Mutex::new(None),
@@ -633,6 +638,20 @@ impl Layer {
             // borrow for; unless the segment begun would take enough segments,
             // read least first, to make the loan whole with it. A segment it
             // begins leaves room for the write (see `victim`).
+            self.trace(|| {
+                format!(
+                    "copy {moved} begins {begun} at end {} pushed {}: wants {} room_for_write {} on_its_way {} loan_short {} repays {} unlent {:?} needed {}",
+                    log.end,
+                    log.pushed,
+                    self.wants_room(),
+                    self.room_for_the_write(&log),
+                    self.room_on_its_way(&log),
+                    self.loan_short(),
+                    self.a_begun_segment_repays(&log),
+                    self.unlent_now(),
+                    self.room_needed.load(std::sync::atomic::Ordering::Acquire),
+                )
+            });
             if begun > 0
                 && self.wants_room()
                 && (self.room_for_the_write(&log)
@@ -651,6 +670,42 @@ impl Layer {
         drop(log);
         self.changed.notify_all();
         appended.map(|()| Some(moved))
+    }
+
+    /// Keeps what `what` says among the layer's last decisions about room,
+    /// for a test: nothing is kept, nor said, in a build for machines.
+    #[cfg(feature = "testing")]
+    pub(super) fn trace(&self, what: impl FnOnce() -> String) {
+        let line = format!("{:?} {}", std::time::SystemTime::now(), what());
+        let mut traced = self
+            .traced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if traced.len() >= 300 {
+            traced.pop_front();
+        }
+        traced.push_back(line);
+    }
+
+    #[cfg(not(feature = "testing"))]
+    pub(super) fn trace(&self, _what: impl FnOnce() -> String) {}
+
+    /// The layer's last decisions about room, oldest first.
+    #[cfg(feature = "testing")]
+    pub(super) fn traced(&self) -> Vec<String> {
+        self.traced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn unlent_now(&self) -> Option<(u32, u32)> {
+        *self
+            .unlent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether room is on its way to a guest's write that waits: the layer
@@ -1478,6 +1533,15 @@ impl Layer {
                 break;
             };
             let (began, said) = since.get_or_insert_with(|| {
+                self.trace(|| {
+                    format!(
+                        "guest waits through {through} needing {} at end {} pushed {} short {short} unlent {:?}",
+                        self.needs(writes),
+                        log.end,
+                        log.pushed,
+                        self.unlent_now()
+                    )
+                });
                 self.room_needed
                     .store(self.needs(writes), std::sync::atomic::Ordering::Release);
                 self.waiting_since
@@ -1496,6 +1560,16 @@ impl Layer {
                 Ok((log, _)) => log,
                 Err(poisoned) => poisoned.into_inner().0,
             };
+        }
+        if let Some((began, _)) = since {
+            self.trace(|| {
+                format!(
+                    "guest goes on after {:?} at end {} pushed {} short {saw_short}",
+                    began.elapsed(),
+                    log.end,
+                    log.pushed
+                )
+            });
         }
         if let Some((began, _)) = since
             && began.elapsed() >= ROOM_SAID_EVERY
@@ -2675,6 +2749,12 @@ fn clean(shared: &Arc<Shared>, layer: &Arc<Layer>, written: u64) -> bool {
         let Some(chosen) = victim(shared, layer) else {
             return cleaned;
         };
+        layer.trace(|| {
+            format!(
+                "victim {} live {} for_room {} over {}",
+                chosen.ordinal, chosen.live, chosen.for_room, chosen.over
+            )
+        });
         let left = budget.get_or_insert_with(|| allowance(written, shared.segment, &chosen));
         if *left == 0 {
             return cleaned;
@@ -3122,6 +3202,9 @@ fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPla
         .saturating_sub(owed)
         .saturating_sub(layer.checkpoint_room_lacking());
     if count == 0 || count > returns {
+        if layer.unlent_now() != Some((count, returns)) {
+            layer.trace(|| format!("unlent: wanted {wanted:?}, returns {returns}, owed {owed}, checkpoint lacking {}", layer.checkpoint_room_lacking()));
+        }
         // A tail longer than what the layer gives back is a layer that
         // grows: lent nothing, it waits for room, and says by how much.
         *layer
@@ -3132,6 +3215,7 @@ fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPla
     }
     let any = AnyLayer::Disk(layer.name.clone());
     let lent = shared.cluster.lend(any.clone(), count, returns);
+    layer.trace(|| format!("lend {wanted:?} on {returns} returns: lent {}", lent.len()));
     if lent.len() != wanted.len() {
         if !lent.is_empty() {
             tracing::info!(layer = %layer.name, asked = count, lent = lent.len(), "a loan lent in part is given back");
@@ -3210,6 +3294,7 @@ fn room_for_waiting(shared: &Shared, layer: &Layer) {
         };
         layer.store.set_place(ordinal, place);
     }
+    layer.trace(|| format!("room for the waiting write granted, {first}..={last}"));
     layer
         .short
         .store(false, std::sync::atomic::Ordering::Release);

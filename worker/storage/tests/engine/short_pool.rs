@@ -86,6 +86,8 @@ fn repaid(engine: &Engine, layer: &str) -> virtax_storage::engine::LogStats {
 struct Moving {
     seen: Option<(u64, u64, usize, u64, u64)>,
     since: Instant,
+    /// The layer's last decisions about room, said when it stops.
+    traced: Option<Box<dyn Fn() -> Vec<String>>>,
 }
 
 impl Moving {
@@ -93,6 +95,17 @@ impl Moving {
         Self {
             seen: None,
             since: Instant::now(),
+            traced: None,
+        }
+    }
+
+    /// As [`Moving::new`], saying `layer`'s last decisions about room when
+    /// it stops.
+    fn traced(engine: &Arc<Engine>, layer: &str) -> Self {
+        let (engine, layer) = (Arc::clone(engine), LayerName::from(layer));
+        Self {
+            traced: Some(Box::new(move || engine.traced(&layer))),
+            ..Self::new()
         }
     }
 
@@ -108,10 +121,17 @@ impl Moving {
             self.seen = Some(seen);
             self.since = Instant::now();
         }
-        assert!(
-            self.since.elapsed() < Duration::from_secs(60),
-            "{what}: the layer has not moved for a minute: {now:?}"
-        );
+        if self.since.elapsed() >= Duration::from_secs(60) {
+            let traced = self
+                .traced
+                .as_ref()
+                .map(|traced| traced())
+                .unwrap_or_default();
+            panic!(
+                "{what}: the layer has not moved for a minute: {now:?}\nits last decisions about room:\n{}",
+                traced.join("\n")
+            );
+        }
     }
 }
 
@@ -311,10 +331,26 @@ fn a_write_waiting_where_every_segment_is_partly_read_ends_at_the_reserve_of_a_s
     let mut model = Model::new(SIZE);
     source.hold_cleaning(true);
     let rounds = Arc::new(AtomicU64::new(0));
+    // The guest stops after its fourth round until the pool is filled: the
+    // push has reached the log's end by then, so the layer holds a place for
+    // all it wrote, whatever the host's timing.
+    let (arrived, filled) = (
+        Arc::new(std::sync::Barrier::new(2)),
+        Arc::new(std::sync::Barrier::new(2)),
+    );
     let writing = {
-        let (disk, rounds) = (Arc::clone(&disk), Arc::clone(&rounds));
+        let (disk, rounds, arrived, filled) = (
+            Arc::clone(&disk),
+            Arc::clone(&rounds),
+            Arc::clone(&arrived),
+            Arc::clone(&filled),
+        );
         thread::spawn(move || {
             for round in 0..40u64 {
+                if round == 4 {
+                    arrived.wait();
+                    filled.wait();
+                }
                 rounds.store(round, Ordering::SeqCst);
                 model.write(&disk, 0, &pattern(round + 2, (2 * MIB) as usize));
                 model.write(
@@ -327,11 +363,11 @@ fn a_write_waiting_where_every_segment_is_partly_read_ends_at_the_reserve_of_a_s
             model
         })
     };
-    while rounds.load(Ordering::SeqCst) < 4 && !writing.is_finished() {
-        thread::sleep(Duration::from_millis(5));
-    }
+    arrived.wait();
+    settle(&source);
     fill_to(&place, KEPT);
-    let mut moving = Moving::new();
+    filled.wait();
+    let mut moving = Moving::traced(&source, "v-0");
     let waiting = loop {
         let now = stats(&source, "v-0");
         // The guest's write waits for room, and the push has nothing more
@@ -351,7 +387,7 @@ fn a_write_waiting_where_every_segment_is_partly_read_ends_at_the_reserve_of_a_s
         "every segment is partly read, and nothing is lent: {waiting:?}"
     );
     source.hold_cleaning(false);
-    let mut moving = Moving::new();
+    let mut moving = Moving::traced(&source, "v-0");
     while !writing.is_finished() {
         let now = stats(&source, "v-0");
         assert!(
@@ -642,6 +678,17 @@ fn a_return_held_behind_a_tail_with_no_place_is_not_room_on_its_way() {
     }
     fill_to(&place, KEPT);
     held.let_go();
+    // The guest writes once the layer has seen the pool short, as a look
+    // late on a loaded host would else let its writes begin segments first.
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let now = stats(&source, "v-0");
+        if now.pool_short || now.short {
+            break;
+        }
+        moving.goes_on("the layer coming to see the pool short", &now);
+        thread::sleep(Duration::from_millis(5));
+    }
     let writing = {
         let disk = Arc::clone(&disk);
         thread::spawn(move || {
@@ -652,7 +699,7 @@ fn a_return_held_behind_a_tail_with_no_place_is_not_room_on_its_way() {
             model
         })
     };
-    let mut moving = Moving::new();
+    let mut moving = Moving::traced(&source, "v-0");
     let lacking = loop {
         let now = stats(&source, "v-0");
         if now
@@ -670,7 +717,7 @@ fn a_return_held_behind_a_tail_with_no_place_is_not_room_on_its_way() {
     };
     assert_eq!(lacking.owed, 0, "nothing owed: {lacking:?}");
     source.hold_cleaning(false);
-    let mut moving = Moving::new();
+    let mut moving = Moving::traced(&source, "v-0");
     while !writing.is_finished() {
         let now = stats(&source, "v-0");
         assert!(now.end < 1 << 30, "the log does not grow on end: {now:?}");
