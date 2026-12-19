@@ -3232,14 +3232,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 && copy.back_next.is_none_or(|next| Instant::now() >= next)
             {
                 tracing::warn!(%id, %on, "{on} does not run the machine: its still copy here is asked back");
-                let (cluster, machine, to, said) = (
+                let (cluster, machine, to, said, first) = (
                     Arc::clone(&self.shared.parts.cluster),
                     id.clone(),
                     on.clone(),
                     Arc::clone(&copy.back_said),
+                    !copy.asked_back,
                 );
                 copy.back = Some(tokio::spawn(async move {
-                    let back = switch::ask_back(cluster.as_ref(), &machine, &to).await;
+                    let back = switch::ask_back(cluster.as_ref(), &machine, &to, first).await;
                     *lock(&said) = Some(back);
                 }));
             }

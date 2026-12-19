@@ -2,7 +2,7 @@
 //! the worker it moved from, in the order the spec gives against sending it
 //! again.
 
-use super::handover::{BROUGHT_BACK, RUNS_ASKED, hand_over_ending};
+use super::handover::{BROUGHT_BACK, OFF_BEFORE_BACK, RUNS_ASKED, hand_over_ending};
 use super::*;
 
 fn built() -> vmm::AsBuilt {
@@ -205,6 +205,34 @@ async fn a_machine_whose_sending_again_fails_each_time_is_brought_back_and_runs_
     let name = "prepared-never-runs-forgot-always-back";
     let handed = hand_over_ending(name, Some(built()), "worker-0").await;
     assert_eq!(asked_back(name), 1, "asked back once");
+    assert_eq!(
+        handed.phases,
+        vec![i32::from(machine::Phase::Running)],
+        "it runs on here"
+    );
+}
+
+/// A switch undone ends its move as called off, never as arrived: the worker
+/// the machine moved from calls the move off in the cluster before it asks to
+/// have the machine back, so that a caller waiting for the move reads the
+/// call-off and its reason, never the machine back where it was with no
+/// reason, nor the switch before it as an arrival.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_undone_is_called_off_before_the_machine_is_brought_back() {
+    let name = "prepared-never-runs-back-called-off";
+    let handed = hand_over_ending(name, Some(built()), "worker-0").await;
+    assert_eq!(asked_back(name), 1);
+    assert_eq!(
+        OFF_BEFORE_BACK
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(of, _)| of == name)
+            .map(|(_, off)| *off)
+            .collect::<Vec<_>>(),
+        vec![true],
+        "its move was called off before it was asked back"
+    );
     assert_eq!(
         handed.phases,
         vec![i32::from(machine::Phase::Running)],
