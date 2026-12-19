@@ -16,6 +16,10 @@ const Page = extern struct {
 };
 
 const knows_resumes: u32 = 1;
+// The module takes slots' notices and lets their devices go (arm64's
+// "virtax,slots"): the vmm plugs into or unplugs from a running machine only
+// while this is set (its comeback.rs, KNOWS_SLOTS).
+const knows_slots: u32 = 2;
 
 const Taken = extern struct {
     sequence: u64,
@@ -107,6 +111,15 @@ fn virtax_guest_affinity(cpu: u32) callconv(.c) u64 {
     return (@as(u64, cpu >> 4) << 8) | (cpu & 0x0f);
 }
 
+// Said on arm64 alone, where slots' notices come to the module.
+fn virtax_guest_know_slots(page: *volatile Page) callconv(.c) void {
+    page.knows |= knows_slots;
+}
+
+fn virtax_guest_forget_slots(page: *volatile Page) callconv(.c) void {
+    page.knows &= ~knows_slots;
+}
+
 comptime {
     if (@sizeOf(Page) != 120) @compileError("the page is 120 bytes, and the vmm keeps the processors right after it");
     if (@import("builtin").cpu.arch == .aarch64) {
@@ -114,7 +127,20 @@ comptime {
         @export(&virtax_guest_none_given, .{ .name = "virtax_guest_none_given" });
         @export(&virtax_guest_given, .{ .name = "virtax_guest_given" });
         @export(&virtax_guest_affinity, .{ .name = "virtax_guest_affinity" });
+        @export(&virtax_guest_know_slots, .{ .name = "virtax_guest_know_slots" });
+        @export(&virtax_guest_forget_slots, .{ .name = "virtax_guest_forget_slots" });
     }
+}
+
+test "slots are known and forgotten beside resumes, which stay known" {
+    const std = @import("std");
+    var page = std.mem.zeroes(Page);
+    page.knows = knows_resumes;
+    virtax_guest_know_slots(&page);
+    try std.testing.expectEqual(knows_resumes | knows_slots, page.knows);
+    try std.testing.expectEqual(@as(u32, 2), knows_slots);
+    virtax_guest_forget_slots(&page);
+    try std.testing.expectEqual(knows_resumes, page.knows);
 }
 
 test "processor 0 runs whatever the set says" {

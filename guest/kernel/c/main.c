@@ -23,6 +23,8 @@
 #include <linux/interrupt.h>
 #include <linux/mod_devicetable.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/pci.h>
 #include <linux/platform_device.h>
 #include <linux/string.h>
 #endif
@@ -44,6 +46,8 @@ int virtax_guest_ready(const struct virtax_page *page);
 u64 virtax_guest_sequence(const struct virtax_page *page);
 u64 virtax_guest_resumes(const struct virtax_page *page);
 void virtax_guest_know_resumes(struct virtax_page *page);
+void virtax_guest_know_slots(struct virtax_page *page);
+void virtax_guest_forget_slots(struct virtax_page *page);
 void virtax_guest_take(struct virtax_page *page, struct virtax_taken *taken);
 const char *virtax_guest_why(u32 why);
 void virtax_guest_forget(struct virtax_taken *taken);
@@ -333,6 +337,73 @@ static void follow(struct work_struct *work)
 	mod_delayed_work(system_wq, &following, wait);
 }
 
+/*
+ * The slots of bus 0 of the machine's PCI host (slot n is device n, function
+ * 0), as the vmm tells their changes at "virtax,slots": four little-endian
+ * words, the slots that came, those to go and why the line rose (each read
+ * and cleared), and the slots the guest let go (written). The vmm sets a
+ * coming device's BARs before it says so, as the host is probe-only, and
+ * takes a going device away only once the guest has written its slot back.
+ */
+#define VIRTAX_SLOTS_UP 0x0
+#define VIRTAX_SLOTS_DOWN 0x4
+#define VIRTAX_SLOTS_EJECTED 0x8
+#define VIRTAX_SLOTS_EVENTS 0xc
+#define VIRTAX_EVENT_SLOTS 2
+#define VIRTAX_SLOTS 32
+
+static void __iomem *slots;
+static atomic_t slots_up = ATOMIC_INIT(0);
+static atomic_t slots_down = ATOMIC_INIT(0);
+
+/*
+ * Each slot to go has its device stopped and removed, if it has one, and is
+ * written back as let go; then bus 0 is scanned again for the slots that
+ * came. Those going first, so that a slot that went and came back between
+ * two runs is found anew.
+ */
+static void plug(struct work_struct *work)
+{
+	u32 down = atomic_xchg(&slots_down, 0);
+	u32 up = atomic_xchg(&slots_up, 0);
+	u32 ejected = 0;
+	unsigned int slot;
+
+	if (!down && !up)
+		return;
+	pci_lock_rescan_remove();
+	for (slot = 0; slot < VIRTAX_SLOTS; slot++) {
+		struct pci_dev *device;
+
+		if (!(down & BIT(slot)))
+			continue;
+		device = pci_get_domain_bus_and_slot(0, 0, PCI_DEVFN(slot, 0));
+		if (device) {
+			pci_stop_and_remove_bus_device(device);
+			pci_dev_put(device);
+			pr_info("slot %u: its device is let go, as asked\n", slot);
+		} else {
+			pr_info("slot %u: asked to let go of a device it does not have\n", slot);
+		}
+		ejected |= BIT(slot);
+	}
+	if (ejected)
+		writel(ejected, slots + VIRTAX_SLOTS_EJECTED);
+	if (up) {
+		struct pci_bus *bus = pci_find_bus(0, 0);
+
+		if (bus) {
+			pci_rescan_bus(bus);
+			pr_info("slots %#x came: bus 0 is scanned again\n", up);
+		} else {
+			pr_warn("slots %#x came, and the machine has no PCI bus 0 to find them on\n", up);
+		}
+	}
+	pci_unlock_rescan_remove();
+}
+
+static DECLARE_WORK(plugging, plug);
+
 static irqreturn_t notice(int irq, void *unused)
 {
 	bool carried = changed(&seen, virtax_guest_sequence(page));
@@ -340,6 +411,11 @@ static irqreturn_t notice(int irq, void *unused)
 	u64 now[VIRTAX_PROCESSORS / 64];
 	bool regiven;
 
+	if (slots && (readl(slots + VIRTAX_SLOTS_EVENTS) & VIRTAX_EVENT_SLOTS)) {
+		atomic_or(readl(slots + VIRTAX_SLOTS_UP), &slots_up);
+		atomic_or(readl(slots + VIRTAX_SLOTS_DOWN), &slots_down);
+		schedule_work(&plugging);
+	}
 	virtax_guest_processors(page, now);
 	regiven = memcmp(now, given, sizeof(now)) != 0;
 	if (regiven) {
@@ -355,6 +431,21 @@ static irqreturn_t notice(int irq, void *unused)
 	 * that the kernel never disables the line and leaves carries unheard.
 	 */
 	return IRQ_HANDLED;
+}
+
+/* The slots' words, when the vmm gives them ("virtax,slots"), mapped. */
+static void __iomem *of_slots(void)
+{
+	struct device_node *node = of_find_compatible_node(NULL, NULL, "virtax,slots");
+	void __iomem *mapped;
+
+	if (!node)
+		return NULL;
+	mapped = of_iomap(node, 0);
+	of_node_put(node);
+	if (!mapped)
+		pr_warn("the machine's slots cannot be mapped: devices are plugged only while it is stopped\n");
+	return mapped;
 }
 
 static int virtax_guest_probe(struct platform_device *device)
@@ -392,13 +483,22 @@ static int virtax_guest_probe(struct platform_device *device)
 	error = sysfs_create_file(directory, &processors.attr);
 	if (error)
 		goto remove;
+	slots = of_slots();
 	error = request_irq(irq, notice, 0, "virtax", NULL);
 	if (error)
-		goto remove;
+		goto unslot;
 	virtax_guest_know_resumes(page);
-	pr_info("ready at sequence %llu\n", last_sequence);
+	/* Said only once the slots are mapped and the notice taken. */
+	if (slots)
+		virtax_guest_know_slots(page);
+	pr_info("ready at sequence %llu%s\n", last_sequence,
+		slots ? ", taking slots' notices" : ", with no slots (devices are plugged only while the machine is stopped)");
 	mod_delayed_work(system_wq, &following, 0);
 	return 0;
+unslot:
+	if (slots)
+		iounmap(slots);
+	slots = NULL;
 remove:
 	kobject_put(directory);
 unmap:
@@ -408,7 +508,18 @@ unmap:
 
 static void virtax_guest_remove(struct platform_device *device)
 {
+	/*
+	 * The vmm is told first that the slots are no longer followed, so that
+	 * it refuses a plug in words rather than wait for a guest that will
+	 * never let a device go.
+	 */
+	if (slots)
+		virtax_guest_forget_slots(page);
 	free_irq(platform_get_irq(device, 0), NULL);
+	cancel_work_sync(&plugging);
+	if (slots)
+		iounmap(slots);
+	slots = NULL;
 	cancel_delayed_work_sync(&following);
 	cancel_work_sync(&restoring);
 	kobject_put(directory);
