@@ -423,6 +423,7 @@ pub async fn run(
 
     if dry_run {
         preflight_refusal(ingress_beside_worker(&spec, &hosts_by_target(&spec)))?;
+        one_target_address(&spec)?;
         print_dry_run(&spec, &state, &rendered);
         println!(
             "virtax-install: a dry run reaches no host: the hosts were not looked at, nor whether each service runs its file's program, and the cluster's rules were not asked, so whether the release can follow them is not known"
@@ -1505,6 +1506,25 @@ pub(crate) fn ingress_beside_worker(
         }
     }
     refusals
+}
+
+/// What a dry run can tell of a file whose nodes are all reached at one target, and so all on one host, as the run
+/// finds them: they are a single node, which says the host's own address once; the run's refusal of any other, in its
+/// words ([`crate::one_host::host_address`]). Nodes reached at several targets may still be on one host, which only
+/// the run can tell.
+pub(crate) fn one_target_address(spec: &ClusterSpec) -> Result<()> {
+    let targets: BTreeSet<&str> = spec
+        .control
+        .iter()
+        .map(|node| node.ssh.as_str())
+        .chain(spec.worker.iter().map(|node| node.ssh.as_str()))
+        .chain(spec.ingress.iter().map(|node| node.ssh.as_str()))
+        .collect();
+    let nodes = spec.control.len() + spec.worker.len() + spec.ingress.len();
+    if nodes > 1 && targets.len() == 1 {
+        crate::one_host::host_address(spec)?;
+    }
+    Ok(())
 }
 
 /// Each node's host as a dry run knows it, by the target it is reached at: nodes reached at one target are on one
