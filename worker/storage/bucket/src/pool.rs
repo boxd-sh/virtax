@@ -752,6 +752,13 @@ impl Inner {
             (None, false) => Some(Ok(())),
         };
         let answers = match answer {
+            // Fenced: the writes waiting for the piece's next put get the
+            // same answer, as no put of it comes.
+            Some(Err(why)) if matches!(refusal, Some((true, _))) => {
+                let mut answers = answers;
+                answers.append(&mut piece.waiting);
+                Some((answers, Err(why)))
+            }
             Some(answer) => Some((answers, answer)),
             None => {
                 piece.waiting.extend(answers);
@@ -785,12 +792,27 @@ impl Inner {
                 }
             }
         }
+        // Writes that filled the piece again while this put was on its way
+        // wait for the next: it begins now, as nothing else would begin it
+        // before a flush, which may itself wait for them.
+        let next = match state.fenced.is_none()
+            && state
+                .pieces
+                .get(&put.id)
+                .is_some_and(|piece| !piece.waiting.is_empty() && !piece.putting)
+        {
+            true => self.begin(&mut state, put.id),
+            false => None,
+        };
         self.changed.notify_all();
         drop(state);
         if let Some((answers, answer)) = answers {
             for answered in answers {
                 answered(answer.clone());
             }
+        }
+        if let Some(next) = next {
+            Inner::issue(&self, next, Instant::now());
         }
     }
 

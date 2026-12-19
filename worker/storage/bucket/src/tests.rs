@@ -581,3 +581,43 @@ fn an_append_asked_again_after_an_answer_lost_is_taken_if_it_is_there() {
         "other bytes there"
     );
 }
+
+#[test]
+fn a_piece_filled_again_while_its_put_is_on_its_way_is_put_again_without_a_flush() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    let (sent, came) = std::sync::mpsc::channel();
+    let answer = |seed: u8| {
+        let sent = sent.clone();
+        Box::new(move |written: Result<(), BucketError>| {
+            let _ = sent.send((seed, written));
+        }) as crate::pool::WriteThen
+    };
+    // The piece's first put is on its way, its answer held, when the piece
+    // is written again whole.
+    objects.hold_answers();
+    pool.write_then(0, &pattern(1, (4 * MIB) as usize), answer(1));
+    pool.write_then(0, &pattern(2, (4 * MIB) as usize), answer(2));
+    assert!(
+        came.recv_timeout(Duration::from_millis(100)).is_err(),
+        "both wait"
+    );
+    objects.release_answers();
+    let mut answered = Vec::new();
+    for _ in 0..2 {
+        let (seed, written) = came
+            .recv_timeout(Duration::from_secs(5))
+            .expect("each write is answered, no flush asked");
+        written.unwrap();
+        answered.push(seed);
+    }
+    assert_eq!(answered, [1, 2]);
+    assert_eq!(
+        differs(
+            &objects.get("cluster/pool-a/00000000/00").unwrap(),
+            &pattern(2, (4 * MIB) as usize)
+        ),
+        None,
+        "the piece holds the second writing"
+    );
+}
