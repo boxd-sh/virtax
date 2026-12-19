@@ -1979,6 +1979,41 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
                 }
             }
         }
+        Some(wire::asked::Ask::Layer(wire::AskLayer { any: Some(any), .. })) => {
+            match layer(Some(any)) {
+                Some(asked) => {
+                    let named = match &asked {
+                        AnyLayer::Disk(name) => name.0.clone(),
+                        AnyLayer::Memory(name) => name.0.clone(),
+                        AnyLayer::State(point) => point.0.clone(),
+                    };
+                    let found = cluster.state().places(&asked).or_else(|refused| {
+                        match cluster.granted_to(&asked).is_empty() {
+                            true => Err(refused),
+                            false => Ok(Vec::new()),
+                        }
+                    });
+                    match found {
+                        Ok(mut segments) => {
+                            with_own_grants(cluster, &mut segments, &asked);
+                            tracing::info!(question, layer = %asked, segments = segments.len(), "answered a layer's places");
+                            To::Layer(wire::LayerAnswer {
+                                layer: named,
+                                segments,
+                            })
+                        }
+                        Err(refused) => {
+                            tracing::info!(question, %refused, "asked for the places of a layer this worker's view has not");
+                            To::MissingLayer(wire::NoSuchLayer { layer: named })
+                        }
+                    }
+                }
+                None => {
+                    tracing::warn!(question, "asked for the places of a layer of no kind");
+                    To::MissingLayer(wire::NoSuchLayer::default())
+                }
+            }
+        }
         Some(wire::asked::Ask::Layer(ask)) => {
             let name = MemoryLayerName::from(ask.layer);
             let own = AnyLayer::Memory(name.clone());
