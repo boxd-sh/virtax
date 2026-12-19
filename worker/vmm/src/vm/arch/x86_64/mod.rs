@@ -80,6 +80,8 @@ pub fn watch(
 ) {
 }
 pub const PROCESSORS_FIRST: bool = false;
+/// A running machine is told of a device plugged in or taken away (ACPI).
+pub const PLUGS: bool = true;
 pub const CHIPS_BEFORE_DEVICES: bool = false;
 
 pub struct Irqchip;

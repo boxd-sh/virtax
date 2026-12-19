@@ -583,6 +583,12 @@ message NoInterruptControllerThere {
   Architecture architecture = 1;
 }
 
+// A device plugged into or taken from an arm64 machine while it runs: its
+// guest would not learn of it, so nothing is changed (onArm64).
+message NoPlugThere {
+  Architecture architecture = 1;
+}
+
 message ArchitectureLacking {
   Architecture has = 1;
   Architecture needs = 2;
