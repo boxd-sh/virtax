@@ -47,7 +47,8 @@
 # its moves or more were called off),
 # JUDGE_WAIT (300 s a move may take), JUDGE_SETTLE (5 s after a move before the machine is read; 20 for heavy),
 # JUDGE_READ_BACK_SETTLE (10 s after judge-bigdisk's disk is read back before its next move),
-# JUDGE_IMAGE (docker.io/library/python:3.12-alpine), JUDGE_KEEP=1, JUDGE_CALLED_OFF=fail,
+# JUDGE_IMAGE (docker.io/library/python:3.12-alpine), JUDGE_ARCHITECTURE (x86-64 or arm64: the variant of the image
+# its disk is made of, which the machines then run on; x86-64 unless given), JUDGE_KEEP=1, JUDGE_CALLED_OFF=fail,
 # JUDGE_HISTORY (~/.cache/virtax/move-judge-held.tsv): each run's held median per machine, with the nodes' build,
 # and its still median (the machine's real stillness, still_us, on a build that says it; - else);
 # the run's last lines set each machine's median against the run before it,
@@ -81,6 +82,8 @@ settle=${JUDGE_SETTLE:-5}
 # figures measure the move under its writer's load alone.
 read_back_settle=${JUDGE_READ_BACK_SETTLE:-10}
 image=${JUDGE_IMAGE:-docker.io/library/python:3.12-alpine}
+architecture=()
+[ -z "${JUDGE_ARCHITECTURE:-}" ] || architecture=(--architecture "$JUDGE_ARCHITECTURE")
 called_off_is=${JUDGE_CALLED_OFF:-shown}
 inside=$(cat "$here/move-judge-inside.py")
 state=$(mktemp -d /tmp/judge.XXXXXX)
@@ -516,7 +519,7 @@ if [ -z "$network" ]; then
     echo "network $network" >>"$state/made"
 fi
 say "the machines go on network $network, between $a and $b"
-base=$(json disk from-image "$image" --name judge-image | jq -r '.id // empty')
+base=$(json disk from-image "$image" "${architecture[@]}" --name judge-image | jq -r '.id // empty')
 [ -n "$base" ] || { say "the image disk is not made"; exit 2; }
 "$vx" disk wait "$base" >/dev/null || { say "the image disk is not ready"; exit 2; }
 
