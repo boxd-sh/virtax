@@ -59,7 +59,9 @@ pub struct ImageSays {
 pub struct Pinned {
     /// The workers that have all of it on their own disks now.
     pub on: Vec<NodeName>,
-    /// How many workers of its architecture the cluster has: it is on every one when `on` names that many.
+    /// How many workers of its architecture the cluster has: it is on every one when `on` names that many, and on none
+    /// yet while the cluster has no such worker. A disk that says no architecture, one made empty or from a URL, is
+    /// kept on every worker of the cluster, and this counts them all.
     pub workers: u32,
     /// Why a worker has not all of it yet, in words, when that is known: it is being fetched, or that worker's own
     /// disk has no room for it.
