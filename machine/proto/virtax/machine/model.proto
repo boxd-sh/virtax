@@ -235,6 +235,21 @@ message Disk {
   // empty or from a URL, and for one made from an image before rules 8,
   // which is x86-64.
   optional Architecture architecture = 13;
+  // There when the disk is pinned: how far the cluster has got with keeping
+  // it on every worker of its architecture.
+  Pinned pinned = 14;
+}
+
+// How far the cluster has got with keeping a pinned disk or point on every
+// worker that could run a machine made from it.
+message Pinned {
+  // The workers that have all of it on their own disks now.
+  repeated string on = 1;
+  // How many workers of its architecture the cluster has: it is on every one
+  // when on names that many.
+  uint32 workers = 2;
+  // Why a worker has not all of it yet, in words, when that is known.
+  optional string waiting = 3;
 }
 
 enum Kind {
@@ -453,6 +468,9 @@ message Point {
   // From rules 8: what its machine needed of a worker, and a machine made
   // from it needs; x86-64 when absent.
   optional Needs needs = 13;
+  // There when the point is pinned: how far the cluster has got with keeping
+  // it on every worker of its architecture.
+  Pinned pinned = 14;
 }
 
 message PointFailed {
@@ -548,6 +566,13 @@ message AddressTaken {
 
 message NoInit {
   string machine = 1;
+}
+
+// A worker's own disk has no room to keep all of a disk or a point that is
+// to be pinned.
+message NoRoomToPin {
+  string worker = 1;
+  uint64 lacks = 2;
 }
 
 message NoRoom {

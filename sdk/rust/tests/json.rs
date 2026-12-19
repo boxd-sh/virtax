@@ -218,6 +218,7 @@ async fn a_disk_a_network_and_a_point_are_the_same_json_as_the_apis() {
     let (fake, client) = Fake::start().await;
     let disks = [
         model::Disk {
+            pinned: None,
             architecture: Some(model::Architecture::Arm64.into()),
             id: "dsk_1".into(),
             size: 20 << 30,
@@ -282,6 +283,7 @@ async fn a_disk_a_network_and_a_point_are_the_same_json_as_the_apis() {
 
     let points = [
         model::Point {
+            pinned: None,
             needs: Some(model::Needs {
                 architecture: model::Architecture::Arm64.into(),
                 interrupt_controller: None,
