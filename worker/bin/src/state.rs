@@ -241,6 +241,19 @@ pub struct Machine {
     /// workers: moved here, not yet run or paused on the worker it is on.
     #[serde(default)]
     pub arriving: Option<NodeName>,
+    /// An arm64 machine's interrupt controller, from what it needs of a
+    /// worker (the cluster's Needs): gic-v3 unless it needs a gic-v2, and
+    /// gic-v3 for an x86-64 machine, whose vmm takes no other.
+    #[serde(default)]
+    pub interrupt_controller: InterruptController,
+}
+
+/// An arm64 machine's interrupt controller, fixed for its life.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InterruptController {
+    #[default]
+    GicV3,
+    GicV2,
 }
 
 impl Machine {
@@ -2099,6 +2112,7 @@ mod tests {
 
     fn machine(disks: Vec<Disk>) -> Machine {
         Machine {
+            interrupt_controller: crate::state::InterruptController::GicV3,
             most: None,
             shape: Shape {
                 cpus: 1,

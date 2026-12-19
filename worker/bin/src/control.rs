@@ -163,6 +163,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                 state.machines.insert(
                     machine.clone(),
                     Machine {
+                        interrupt_controller: crate::state::InterruptController::GicV3,
                         most: None,
                         shape,
                         boot,
@@ -289,6 +290,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                 state.machines.insert(
                     machine.clone(),
                     Machine {
+                        interrupt_controller: crate::state::InterruptController::GicV3,
                         most: None,
                         shape: found.shape,
                         boot: found.boot,
