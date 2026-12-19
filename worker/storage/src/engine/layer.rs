@@ -1356,6 +1356,25 @@ impl Layer {
             || self.pool_short.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// The segments of the log the map reaches, below where the local copy
+    /// begins, that no place in the pool holds: a log that has lost them.
+    pub(super) fn reached_unplaced(&self) -> Vec<u32> {
+        let (segment, local_from) = (self.store.segment_size(), self.store.local_from());
+        let reached: Vec<u32> = self
+            .map
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .live()
+            .keys()
+            .copied()
+            .collect();
+        reached
+            .into_iter()
+            .filter(|ordinal| u64::from(*ordinal) * segment < local_from)
+            .filter(|ordinal| self.store.place(*ordinal).is_none())
+            .collect()
+    }
+
     /// How many segments of the log below what is pushed the layer holds
     /// that its map no longer reaches: what a checkpoint gives back.
     pub(super) fn unreached_below_pushed(&self) -> u64 {

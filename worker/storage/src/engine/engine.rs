@@ -173,6 +173,8 @@ pub struct Engine {
     /// The leave to read frozen layers ahead of opening them, shared by every
     /// warm of this engine.
     reading_ahead: Arc<ReadingAhead>,
+    /// [`ASKED_AGAIN_MOST`], but for a test.
+    asked_again_most: Mutex<Duration>,
 }
 
 impl From<StoreError> for EngineError {
@@ -250,6 +252,7 @@ impl Engine {
             wanted: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
             kept_room: Arc::default(),
             reading_ahead: ReadingAhead::new(READ_AHEAD),
+            asked_again_most: Mutex::new(ASKED_AGAIN_MOST),
         });
         let shared = Arc::clone(&engine.shared);
         engine
@@ -602,6 +605,71 @@ impl Engine {
     }
 
     fn warm_as(&self, volume: &VolumeName, until_resumed: bool) -> Result<Arc<Disk>, EngineError> {
+        self.asking_again(volume, ASKED_AGAIN_MOST, || {
+            self.warm_as_once(volume, until_resumed)
+        })
+    }
+
+    /// Opens with `open`, tried again, the volume asked again each time, while
+    /// it is refused for segments with no place (a view behind names them
+    /// once it catches up), for at most `most` (shortened for a test): said
+    /// at info when it opens after a wait, and refused for good after it,
+    /// naming them.
+    pub(super) fn asking_again<T>(
+        &self,
+        volume: &VolumeName,
+        most: Duration,
+        mut open: impl FnMut() -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        let most = most.min(
+            *self
+                .asked_again_most
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let started = Instant::now();
+        let mut lacked: Option<Vec<u32>> = None;
+        loop {
+            match open() {
+                Err(EngineError::Unplaced { layer, segments }) if started.elapsed() < most => {
+                    if lacked.is_none() {
+                        tracing::warn!(%volume, %layer, ?segments, "a live layer's map reaches segments of its log that no place in the worker's answer holds: the volume is asked again");
+                    }
+                    lacked = Some(segments);
+                    if self.shared.pause(ASKED_AGAIN_EVERY) {
+                        return Err(EngineError::Stopped);
+                    }
+                }
+                Err(EngineError::Unplaced { layer, segments }) => {
+                    tracing::error!(%volume, %layer, ?segments, waited = ?started.elapsed(), "a live layer's map reaches segments of its log that no place the cluster names for it holds, asked again: it is refused, not opened");
+                    return Err(EngineError::Unplaced { layer, segments });
+                }
+                Ok(opened) => {
+                    if let Some(segments) = lacked {
+                        tracing::info!(%volume, ?segments, waited = ?started.elapsed(), "a live layer's segments the worker's answer had no place for are named in a later one: it is opened");
+                    }
+                    return Ok(opened);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// How long an open refused for segments with no place is tried again,
+    /// for a test.
+    #[cfg(feature = "testing")]
+    pub fn asking_again_at_most(&self, most: Duration) {
+        *self
+            .asked_again_most
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = most;
+    }
+
+    fn warm_as_once(
+        &self,
+        volume: &VolumeName,
+        until_resumed: bool,
+    ) -> Result<Arc<Disk>, EngineError> {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
         }
@@ -1570,6 +1638,7 @@ impl Engine {
         };
         let from = replayed.from;
         let layer = Layer::new(name.clone(), store, replayed.map, log);
+        refuse_unplaced(name, &layer)?;
         layer.set_map_places(found.map.clone());
         layer.set_checkpoints(&found.checkpoint, newest.as_ref(), from);
         Ok(layer)
@@ -1635,6 +1704,7 @@ impl Engine {
             quiet: false,
         };
         let layer = Layer::new(name.clone(), store, replayed.map, log);
+        refuse_unplaced(name, &layer)?;
         layer.set_map_places(found.map.clone());
         layer.set_checkpoints(&found.checkpoint, newest.as_ref(), from);
         Ok(layer)
@@ -2465,6 +2535,32 @@ pub struct Marks(Vec<(Arc<Layer>, u64)>);
 pub const STOP_WAITS_MOST: Duration = Duration::from_secs(10);
 
 const WRITING: &str = ".new";
+/// Refuses a layer, opened from the pool, whose map reaches segments of its
+/// log that no place the cluster names for it holds, naming them: its open
+/// is tried again for a while ([`Engine::asking_again`]), and not left for a
+/// guest's read to find them gone.
+pub(super) fn refuse_unplaced(name: &LayerName, layer: &Layer) -> Result<(), EngineError> {
+    let lost = layer.reached_unplaced();
+    if lost.is_empty() {
+        return Ok(());
+    }
+    Err(EngineError::Unplaced {
+        layer: name.clone(),
+        segments: lost,
+    })
+}
+
+/// How long an open refused for segments with no place is tried again, the
+/// volume asked again each time: a view behind names them once it catches
+/// up; a layer that lost them is refused after it.
+const ASKED_AGAIN_MOST: Duration = Duration::from_secs(30);
+/// As [`ASKED_AGAIN_MOST`], for a take-over: well under what the worker
+/// waits for a moved machine's disks (10 s), so that a take-over never opens
+/// after the worker stopped waiting for it.
+pub(super) const TAKEN_OVER_ASKED_AGAIN_MOST: Duration = Duration::from_secs(5);
+/// How long between two tries of such an open.
+const ASKED_AGAIN_EVERY: Duration = Duration::from_secs(1);
+
 /// Where a copy of a live layer that may not be read as the layer waits while
 /// the layer is read from the pool, until the layer is opened in its place.
 const HELD: &str = "%held";
