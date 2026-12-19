@@ -234,9 +234,28 @@ impl Client {
     /// When the pieces are empty, out of order or overlap, when the object is
     /// not there, or not all of the range came.
     pub async fn get_pieces(&self, key: &Key, pieces: &mut [Piece<'_>]) -> Result<u64, Error> {
+        self.get_pieces_if(key, pieces, None).await
+    }
+
+    /// As [`Client::get_pieces`], only of the writing `tag` names where one
+    /// is given (`If-Match`): the bytes are all of that writing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::get_pieces`]; [`Error::PreconditionFailed`] when the
+    /// object is another writing.
+    pub async fn get_pieces_if(
+        &self,
+        key: &Key,
+        pieces: &mut [Piece<'_>],
+        tag: Option<&ETag>,
+    ) -> Result<u64, Error> {
         let range = span(pieces)?;
         let mut headers = HeaderMap::new();
         headers.insert(RANGE, header(&range.header())?);
+        if let Some(tag) = tag {
+            headers.insert(http::header::IF_MATCH, header(tag.as_str())?);
+        }
         let asked = std::time::Instant::now();
         let (status, answer, mut body) = self
             .inner

@@ -356,3 +356,30 @@ fn a_write_asked_again_is_settled_by_reading_back() {
         "another writer's bytes: refused"
     );
 }
+
+#[test]
+fn a_read_on_a_tag_gives_that_writing_or_is_refused() {
+    let rig = rig(Faults::default());
+    let first = rig
+        .write("p/r", b"first", Condition::Always)
+        .expect("written");
+    let second = rig
+        .write("p/r", b"second", Condition::Always)
+        .expect("written again");
+    let stale = wait(|done| {
+        rig.objects
+            .read_if("p/r", 0, vec![0; 16], first, soon(), done)
+    });
+    assert_eq!(stale, Err(Failure::Refused));
+    let (bytes, read) = wait(|done| {
+        rig.objects
+            .read_if("p/r", 0, vec![0; 16], second.clone(), soon(), done)
+    })
+    .expect("read on its own tag");
+    assert_eq!((&bytes[..6], read), (&b"second"[..], Read::Bytes(6)));
+    let gone = wait(|done| {
+        rig.objects
+            .read_if("p/gone", 0, vec![0; 16], second, soon(), done)
+    });
+    assert!(matches!(gone, Ok((_, Read::Absent))), "{gone:?}");
+}

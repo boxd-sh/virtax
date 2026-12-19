@@ -183,6 +183,8 @@ fn bump(counter: &AtomicU64) {
 struct Read<'a, 'b> {
     key: &'a Key,
     pieces: Vec<Piece<'b>>,
+    /// Only of this writing, where one is given.
+    tag: Option<&'a ETag>,
 }
 
 impl Read<'_, '_> {
@@ -261,12 +263,31 @@ impl Fetcher {
         into: &mut [u8],
         by: Instant,
     ) -> Result<usize, Failed> {
+        self.fetch_whole_if(key, from, into, None, by).await
+    }
+
+    /// As [`Fetcher::fetch_whole`], only of the writing `tag` names where one
+    /// is given.
+    ///
+    /// # Errors
+    ///
+    /// As [`Fetcher::fetch_whole`]; `Refused(Error::PreconditionFailed)` when
+    /// the object is another writing.
+    pub async fn fetch_whole_if(
+        &self,
+        key: &Key,
+        from: u64,
+        into: &mut [u8],
+        tag: Option<&ETag>,
+        by: Instant,
+    ) -> Result<usize, Failed> {
         if into.is_empty() {
             return Ok(0);
         }
         let mut read = Read {
             key,
             pieces: vec![Piece { at: from, into }],
+            tag,
         };
         let reached = self.inner.read(&mut read, by).await?;
         Ok(usize::try_from(reached.saturating_sub(from))
@@ -531,6 +552,7 @@ fn plan<'a, 'b>(wants: &'b mut [Want<'a>], settings: &FetchSettings) -> Vec<Read
             _ => reads.push(Read {
                 key,
                 pieces: vec![piece],
+                tag: None,
             }),
         }
     }
@@ -687,7 +709,10 @@ impl Inner {
         let started = Instant::now();
         bump(&self.counts.requests);
         let Some((after, drain)) = self.hedge_after(span) else {
-            let done = self.client.get_pieces(read.key, &mut read.pieces).await;
+            let done = self
+                .client
+                .get_pieces_if(read.key, &mut read.pieces, read.tag)
+                .await;
             if done.is_ok() {
                 locked(&self.learned).add(span, started.elapsed());
             }
@@ -703,7 +728,9 @@ impl Inner {
         );
         let mut scratch = vec![0; usize::try_from(span).unwrap_or(0)];
         let won = {
-            let first = self.client.get_pieces(read.key, &mut read.pieces);
+            let first = self
+                .client
+                .get_pieces_if(read.key, &mut read.pieces, read.tag);
             tokio::pin!(first);
             tokio::select! {
                 done = &mut first => {
@@ -720,7 +747,7 @@ impl Inner {
                 at: range.start(),
                 into: &mut scratch,
             }];
-            let second = self.client.get_pieces(read.key, &mut hedge);
+            let second = self.client.get_pieces_if(read.key, &mut hedge, read.tag);
             tokio::pin!(second);
             let mut first_failed = None;
             let mut second_failed = None;
@@ -783,19 +810,22 @@ impl Inner {
         // Each racer holds its in-flight permit until it ends, so a loser left
         // to finish still counts against the limit; the first learns its own
         // time, whether it wins or not.
+        let tag = read.tag.cloned();
         let racer =
             |client: Client, key: Key, permit: Permit, learn: Option<Arc<Mutex<Learned>>>| {
+                let tag = tag.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let started = Instant::now();
                     let mut into = vec![0; size];
                     let reached = client
-                        .get_pieces(
+                        .get_pieces_if(
                             &key,
                             &mut [Piece {
                                 at: base,
                                 into: &mut into,
                             }],
+                            tag.as_ref(),
                         )
                         .await;
                     if let (Ok(_), Some(learned)) = (&reached, learn) {

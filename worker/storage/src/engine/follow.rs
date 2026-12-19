@@ -785,6 +785,9 @@ impl Engine {
                 by: by.clone(),
             });
         }
+        // Pools::find and find_writing refuse a sealed place that holds
+        // another layer first: none reaches `unwritten` below.
+        debug_assert!(found.overwritten.is_empty());
         let given_up: Vec<(PoolName, u64)> = settled
             .iter()
             .flat_map(|slot| {
