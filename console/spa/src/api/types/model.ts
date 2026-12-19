@@ -85,7 +85,11 @@ export type Disk = {
   failed?: string;
   doubtful?: string;
   architecture?: Architecture;
+  pinned?: Pinned;
 } & Described & Made;
+
+export type Pinned = { on: NodeName[]; workers: number; waiting?: string };
+export type NoRoomToPin = Exhausted<"a worker's own disk has no room to keep all of it", { worker: NodeName; lacks: Bytes }>;
 
 export type Kind = "oci" | "efi";
 
@@ -178,6 +182,7 @@ export type Point = {
   failed?: string;
   doubtful?: string;
   needs?: Needs;
+  pinned?: Pinned;
 } & Described & Made;
 
 export type NoSuchNetwork = Missing<"no such network", { network: NetworkId }>;

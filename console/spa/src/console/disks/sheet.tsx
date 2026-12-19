@@ -18,7 +18,7 @@ import { about } from "../about";
 import { Describe } from "../describe";
 import { DiskMark, PhaseMark, PointMark } from "../marks";
 import { close, go } from "../places";
-import { called } from "../words";
+import { called, pinnedOn } from "../words";
 import { diskActions, type DiskForm } from "./actions";
 import { Grow } from "./grow";
 
@@ -109,6 +109,7 @@ export function DiskSheet({ id }: { id: DiskId }) {
                 Frozen: (one) => (one.frozen ? "Yes: it never changes. It can be copied, but no machine can use it" : "No"),
                 "Made from image": (one) => one.says && <CopyText value={one.says.image} />,
                 Architecture: (one) => one.architecture ?? "Not said: nothing tells what it holds",
+                Pinned: (one) => pinnedOn(one.pinned),
               }}
             />
           </Section>

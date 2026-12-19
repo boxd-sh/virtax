@@ -18,7 +18,7 @@ import { about } from "../about";
 import { Describe } from "../describe";
 import { PointMark } from "../marks";
 import { close, go } from "../places";
-import { called, shortened } from "../words";
+import { called, pinnedOn, shortened } from "../words";
 import { pointActions, startsMachines } from "./actions";
 
 type Frozen = { name: BlockName; disk: DiskId; mountAt?: string };
@@ -136,6 +136,7 @@ export function PointSheet({ id }: { id: PointId }) {
                 "Interrupt controller": (one) => one.needs?.interruptController,
                 Processors: (one) => one.shape.cpus,
                 Memory: (one) => <ByteCount of={one.shape.memory} />,
+                Pinned: (one) => pinnedOn(one.pinned),
                 "Can grow to": (one) =>
                   one.shape.most && (
                     <>

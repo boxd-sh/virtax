@@ -1,5 +1,6 @@
 import type { Api } from "../api";
-import type { NoSuchPoint, PointId } from "../types/model";
+import { needed, type NoSuchPoint, type PointId } from "../types/model";
+import { pinning, spread } from "./pin";
 import { read, until, write, type Ctx } from "./answer";
 import { changed, describe, emit, matches } from "./state";
 
@@ -25,6 +26,31 @@ export function pointArea(ctx: Ctx): Api["point"] {
           if (!point) return noSuchPoint(request.point);
           return point.ready || point.failed !== undefined ? point : undefined;
         });
+      }),
+    pin: (request) =>
+      write(ctx, (world) => {
+        const point = world.points.find((each) => each.id === request.point);
+        if (!point) return noSuchPoint(request.point);
+        if (!point.ready) return { failure: "conflict" as const, reason: "it is still being made" as const, point: point.id };
+        if (point.pinned) return point;
+        const architecture = needed(point);
+        const disks = point.disks.reduce((sum, held) => sum + (world.disks.find((disk) => disk.id === held.disk)?.size ?? 0), 0);
+        const pinned = pinning(world, architecture, point.shape.memory + disks);
+        if ("failure" in pinned) return pinned;
+        point.pinned = pinned;
+        changed(world, "point", point.id);
+        spread(world, architecture, () => world.points.find((each) => each.id === point.id)?.pinned, () => changed(world, "point", point.id));
+        return point;
+      }),
+    unpin: (request) =>
+      write(ctx, (world) => {
+        const point = world.points.find((each) => each.id === request.point);
+        if (!point) return noSuchPoint(request.point);
+        if (point.pinned) {
+          delete point.pinned;
+          changed(world, "point", point.id);
+        }
+        return point;
       }),
     remove: (request) =>
       write(ctx, (world) => {
