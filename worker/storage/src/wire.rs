@@ -344,6 +344,16 @@ pub fn told(told: &Told) -> crate::Told {
                 saved: *saved,
                 of: *of,
             }),
+            Told::Deleted(segments) => crate::told::Told::Deleted(crate::TellDeleted {
+                segments: segments
+                    .iter()
+                    .map(|(on, at)| crate::Segment {
+                        on: on.as_str().to_owned(),
+                        at: *at,
+                        r#use: None,
+                    })
+                    .collect(),
+            }),
             Told::Disk(usage) => crate::told::Told::Disk(crate::TellDisk {
                 size: usage.size,
                 used: usage.used,

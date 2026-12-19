@@ -216,6 +216,11 @@ pub enum Told {
         segments: Vec<(PoolName, u64)>,
     },
     Disk(DiskUsage),
+    /// The segments of an order to delete whose deletes have ended: every
+    /// request answered or given up, and what may still land refused by its
+    /// condition, the tag each piece had when the order began (the store's
+    /// conditional delete, which the probe at start demands).
+    Deleted(Vec<(PoolName, u64)>),
     /// The volumes a machine's write has waited more than a second on, for
     /// their logs to come within their bound in the pool; all of them, each
     /// time the set changes.

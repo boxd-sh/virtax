@@ -1106,6 +1106,9 @@ struct Shared<C, P> {
     /// The segments given back waiting to be deleted from their pools, and
     /// how far each worker following a disk from here has learned.
     deleting: Arc<Mutex<deleting::Deleting>>,
+    /// What `deleting` holds as in use, for the room keeper, which gives
+    /// back no piece of the pool any of it lies in.
+    held_by_deletes: Arc<Mutex<crate::state::Places>>,
     /// What each worker said, expecting a machine, it takes of a move.
     takes: Mutex<BTreeMap<NodeName, straight::Takes>>,
     /// The client each machine's rounds reach the worker it moves to with,
@@ -2567,6 +2570,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 cannot_release: AtomicBool::new(false),
                 coming_disks: Mutex::new(BTreeMap::new()),
                 deleting: Arc::default(),
+                held_by_deletes: Arc::default(),
                 takes: Mutex::new(BTreeMap::new()),
                 move_peers: Mutex::new(BTreeMap::new()),
                 last_parts: Mutex::new(BTreeMap::new()),
@@ -2667,6 +2671,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     #[cfg(test)]
     pub fn announcing_at_most(mut self, at_most: Duration) -> Self {
         self.shared_mut().announcing_at_most = at_most;
+        self
+    }
+
+    /// Shares with the room keeper the segments this worker holds as in use
+    /// while their deletes may still land.
+    pub fn with_held_by_deletes(mut self, held: Arc<Mutex<crate::state::Places>>) -> Self {
+        self.shared_mut().held_by_deletes = held;
         self
     }
 

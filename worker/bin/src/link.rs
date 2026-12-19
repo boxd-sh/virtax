@@ -505,6 +505,9 @@ pub struct Hearing {
     /// let go of their bytes, for this worker to delete once no worker reads
     /// them.
     given_back: Mutex<Vec<(PoolVolumeName, u64)>>,
+    /// The segments of orders to delete whose deletes the storage server
+    /// told ended: none of their requests can land after it.
+    deleted: Mutex<Vec<(PoolVolumeName, u64)>>,
 }
 
 /// The worker's own disk for local data, as the storage server last told it.
@@ -530,6 +533,7 @@ impl Default for Hearing {
             cannot_forget_said: std::sync::atomic::AtomicBool::new(false),
             conversations: std::sync::atomic::AtomicU64::new(0),
             given_back: Mutex::default(),
+            deleted: Mutex::default(),
         }
     }
 }
@@ -641,6 +645,16 @@ impl Hearing {
         std::mem::take(
             &mut *self
                 .given_back
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// The segments told deleted since this was last asked.
+    pub fn take_deleted(&self) -> Vec<(PoolVolumeName, u64)> {
+        std::mem::take(
+            &mut *self
+                .deleted
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
@@ -1465,6 +1479,18 @@ async fn hear<C: Cluster>(
                         },
                     );
                 }),
+                T::Deleted(deleted) => {
+                    let segments: Vec<(PoolVolumeName, u64)> = deleted
+                        .segments
+                        .into_iter()
+                        .map(|segment| (PoolVolumeName::from(segment.on), segment.at))
+                        .collect();
+                    heard
+                        .deleted
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend(segments);
+                }
                 T::Disk(disk) => heard.told_disk(Disk {
                     size: disk.size,
                     used: disk.used,
@@ -1775,6 +1801,7 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Local(_)
         | T::Sizes(_)
         | T::Disk(_)
+        | T::Deleted(_)
         | T::Waiting(_)
         | T::Saving(_)
         | T::Released(_)

@@ -298,7 +298,11 @@ impl Pool {
         }))
         .await;
         let tending = self.stop.child_token();
-        tokio::spawn(crate::room::tend(Arc::clone(&real), tending.clone()));
+        tokio::spawn(crate::room::tend(
+            Arc::clone(&real),
+            Arc::default(),
+            tending.clone(),
+        ));
         self.tending.push(tending);
         tokio::spawn({
             let stop = self.stop.clone();

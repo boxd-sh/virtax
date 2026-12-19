@@ -7,6 +7,18 @@
 //! before it learns, a place it still reads would read as nothing. A segment
 //! held again before it is deleted is someone's again, and never deleted.
 //!
+//! Every segment told given back, waiting, or ordered deleted and not yet
+//! told deleted by the storage server, is held as in use: the room keeper
+//! gives back no piece of the pool it lies in (`room::tend`), so no other
+//! worker is handed it, and writes it, while a delete of it may still land.
+//! An order never told ended is let go of after [`ORDERED_MOST`], said.
+//! What this cannot see (a request cut by its deadline that lands later, a
+//! worker that leaves) is made harmless by the store: each piece is deleted
+//! only on the tag it had when the delete was ordered, so a delete that lands
+//! after another worker wrote there is refused. A worker being drained
+//! orders no delete and lets what waits go (its bytes stay, said once), so
+//! every delete alive when it leaves took its tags before the drain began.
+//!
 //! Where a given-back segment's bytes are let go of never, and stay in the
 //! bucket until the segment is written again (nothing lists the bucket to
 //! find them): what waits here is lost when this program starts again; a
@@ -21,6 +33,7 @@ use std::time::{Duration, Instant};
 use super::{Cluster, Processes, Shared, lock};
 use crate::link::Order;
 use crate::names::*;
+use crate::state::Places;
 
 /// How long a segment told given back waits for the cluster to agree the
 /// give-back before it is no longer looked for: kept as it is.
@@ -28,6 +41,11 @@ const AGREEING: Duration = Duration::from_secs(600);
 
 /// How often, at most, what waits is looked at against the cluster's state.
 const LOOKING_EVERY: Duration = Duration::from_secs(1);
+
+/// How long segments ordered deleted are held, at most, when the storage
+/// server never tells their deletes ended (it stopped before it could): far
+/// past the patience it gives a delete, and its requests' deadline.
+pub(super) const ORDERED_MOST: Duration = Duration::from_secs(600);
 
 /// The segments given back waiting to be deleted, and how far each worker
 /// following a disk from here has learned.
@@ -47,6 +65,9 @@ pub(super) struct Deleting {
     looked: Option<Instant>,
     /// Told given back and no longer looked for, never deleted: to be said.
     let_go: Vec<(PoolVolumeName, u64)>,
+    /// Ordered deleted, and since when: held until the storage server tells
+    /// their deletes ended.
+    ordered: Vec<(PoolVolumeName, u64, Instant)>,
 }
 
 /// How far a worker following a disk has learned: the round it was asked
@@ -166,7 +187,80 @@ impl Deleting {
     }
 
     fn idle(&self) -> bool {
-        self.told.is_empty() && self.waiting.is_empty()
+        self.told.is_empty() && self.waiting.is_empty() && self.ordered.is_empty()
+    }
+
+    /// The worker is draining: what was `told` given back, and everything
+    /// told or waiting, is let go of, never deleted, and answered once each;
+    /// only what was ordered already stays held until told deleted. So every
+    /// delete alive when the worker leaves took its pieces' tags before the
+    /// drain began.
+    fn drained(&mut self, told: Vec<(PoolVolumeName, u64)>) -> Vec<(PoolVolumeName, u64)> {
+        let mut let_go: Vec<(PoolVolumeName, u64)> = std::mem::take(&mut self.told)
+            .into_iter()
+            .map(|(on, at, _)| (on, at))
+            .chain(
+                std::mem::take(&mut self.waiting)
+                    .into_iter()
+                    .map(|waiting| (waiting.on, waiting.at)),
+            )
+            .collect();
+        for (on, at) in told {
+            if !let_go.iter().any(|(was, place)| *was == on && *place == at) {
+                let_go.push((on, at));
+            }
+        }
+        let_go
+    }
+
+    /// `segments` are ordered deleted at `now`: held until told deleted.
+    fn ordered_at(&mut self, segments: &[(PoolVolumeName, u64)], now: Instant) {
+        self.ordered
+            .extend(segments.iter().map(|(on, at)| (on.clone(), *at, now)));
+    }
+
+    /// The storage server told the deletes of `segments` ended; and what was
+    /// ordered longer than [`ORDERED_MOST`] ago is let go of all the same:
+    /// answered, which is said.
+    fn deleted(
+        &mut self,
+        segments: &[(PoolVolumeName, u64)],
+        now: Instant,
+    ) -> Vec<(PoolVolumeName, u64)> {
+        self.ordered.retain(|(on, at, _)| {
+            !segments
+                .iter()
+                .any(|(told, place)| told == on && place == at)
+        });
+        let mut untold = Vec::new();
+        self.ordered.retain(|(on, at, since)| {
+            let keep = now.duration_since(*since) < ORDERED_MOST;
+            if !keep {
+                untold.push((on.clone(), *at));
+            }
+            keep
+        });
+        untold
+    }
+
+    /// Every segment held as in use: told given back, waiting for the
+    /// workers following, or ordered deleted and not told deleted.
+    pub(super) fn held(&self) -> Places {
+        let mut held = Places::default();
+        let all = self
+            .told
+            .iter()
+            .map(|(on, at, _)| (on, at))
+            .chain(
+                self.waiting
+                    .iter()
+                    .map(|waiting| (&waiting.on, &waiting.at)),
+            )
+            .chain(self.ordered.iter().map(|(on, at, _)| (on, at)));
+        for (on, at) in all {
+            held.insert(on.clone(), *at);
+        }
+        held
     }
 
     /// Whether what waits is to be looked at now.
@@ -183,11 +277,36 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// in the pool volumes that let go of their bytes; see [`Deleting`].
     pub(super) fn delete_given_back(&self) {
         let told = self.parts.link.heard.take_given_back();
+        let ended = self.parts.link.heard.take_deleted();
         let now = Instant::now();
-        if told.is_empty() && !lock(&self.deleting).due(now) {
+        let untold = lock(&self.deleting).deleted(&ended, now);
+        if !untold.is_empty() {
+            tracing::warn!(segments = ?untold, "segments ordered deleted that the storage server never told deleted are no longer held as in use");
+        }
+        if told.is_empty()
+            && ended.is_empty()
+            && untold.is_empty()
+            && !lock(&self.deleting).due(now)
+        {
             return;
         }
         let cluster = &self.parts.cluster;
+        if cluster.draining() {
+            let let_go = {
+                let mut deleting = lock(&self.deleting);
+                let let_go = deleting.drained(told);
+                *lock(&self.held_by_deletes) = deleting.held();
+                let_go
+            };
+            if !let_go.is_empty() {
+                tracing::info!(
+                    segments = ?let_go,
+                    bytes = let_go.len() as u64 * cluster.state().segment,
+                    "this worker is draining: segments it gave back are not deleted, and their bytes stay in the pool until written again"
+                );
+            }
+            return;
+        }
         // The agreed state first, then its position: each give-back it
         // shows was agreed at or before that position.
         let agreed = cluster.agreed();
@@ -235,6 +354,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .into_iter()
             .map(|waiting| (waiting.on, waiting.at))
             .collect();
+        {
+            let mut deleting = lock(&self.deleting);
+            deleting.ordered_at(&ready, now);
+            *lock(&self.held_by_deletes) = deleting.held();
+        }
         if !ready.is_empty() {
             tracing::info!(
                 segments = ready.len(),

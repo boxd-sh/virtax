@@ -278,7 +278,19 @@ message Told {
     TellSaving saving = 15;
     TellReleased released = 16;
     TellBehind behind = 19;
+    TellDeleted deleted = 21;
   }
+}
+
+// The segments of an OrderDelete whose deletes have ended: every request of
+// them has been answered or given up, and what may still land is refused by
+// its condition (each piece is deleted only on the tag it had when the order
+// began, so the store refuses it once another worker wrote there; the probe
+// at start demands that the store keeps that condition). Told once each
+// order's thread is done, whatever it deleted; a worker holds the segments as
+// in use until it hears this.
+message TellDeleted {
+  repeated Segment segments = 1;
 }
 
 // A volume this storage server does not serve: the record has its live
