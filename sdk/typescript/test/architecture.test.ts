@@ -47,9 +47,9 @@ test("a machine needs its boot disk's architecture, an efi machine the one said,
   const c = await serve();
   const arm = await c.image.oci("docker.io/library/nginx:1.29", { architecture: "arm64" });
   const machine = await c.machine.create({ from: arm, cpus: 1, memory: GiB(1) });
-  expect(machine.needs).toEqual({ architecture: "arm64" });
+  expect(machine.needs).toEqual({ architecture: "arm64", interruptController: "gic-v3" });
   const point = await c.machine.capture(machine);
-  expect(point.needs).toEqual({ architecture: "arm64" });
+  expect(point.needs).toEqual({ architecture: "arm64", interruptController: "gic-v3" });
 
   const raw = () => c.image.efi({ url: "https://images.example/win.raw" });
   const efi = await c.machine.create({ from: await raw(), cpus: 1, memory: GiB(1), architecture: "x86-64" });
@@ -113,4 +113,52 @@ test("a control of a build before architectures is read without a fault: what it
   const machine = await c.machine.create({ from: image, cpus: 1, memory: GiB(1) });
   delete (cluster!.state.machines.get(machine.id) as Record<string, unknown>)["needs"];
   expect((await c.machine.get(machine)).needs).toEqual({ architecture: "x86-64" });
+});
+
+test("an arm64 oci machine has the interrupt controller said, a gic-v2 at most 8 processors, and an x86-64 one none", async () => {
+  const c = await serve();
+  const arm = () => c.image.oci("docker.io/library/nginx:1.29", { architecture: "arm64" });
+  const v2 = await c.machine.create({ from: await arm(), cpus: 4, memory: GiB(1), interruptController: "gic-v2" });
+  expect(v2.needs).toEqual({ architecture: "arm64", interruptController: "gic-v2" });
+  expect(asked("Machine.Create").at(-1)!["start"]["oci"]["interrupt_controller"]).toBe("INTERRUPT_CONTROLLER_GIC_V2");
+  expect((await c.machine.capture(v2)).needs.interruptController).toBe("gic-v2");
+  expect(await refusal(c.machine.create({ from: await arm(), cpus: 4, most: { cpus: 16, memory: GiB(2) }, memory: GiB(1), interruptController: "gic-v2" }))).toEqual({
+    class: "invalid",
+    code: "gic-v2-processors",
+    cpus: 16,
+    message: "a machine with a gic-v2 has at most 8 processors",
+  });
+  const x86 = await c.image.oci("docker.io/library/nginx:1.29");
+  expect(await refusal(c.machine.create({ from: x86, cpus: 1, memory: GiB(1), interruptController: "gic-v3" }))).toEqual({
+    class: "invalid",
+    code: "no-interrupt-controller-there",
+    architecture: "x86-64",
+    message: "only an arm64 machine has an interrupt controller to choose",
+  });
+  const plain = await c.machine.create({ from: await c.image.oci("docker.io/library/nginx:1.29"), cpus: 1, memory: GiB(1) });
+  expect(plain.needs).toEqual({ architecture: "x86-64" });
+});
+
+test("an efi machine and one from a point take no interrupt controller, by their types", () => {
+  // @ts-expect-error an efi machine has no interrupt controller to choose
+  const efi: CreateEfi = { from: { kind: "efi", disk: "dsk_b" }, interruptController: "gic-v2" };
+  expect(efi).toBeDefined();
+});
+
+test("a worker says the interrupt controllers it gives", async () => {
+  const c = await serve({
+    handlers: {
+      "Cluster.Nodes": () => ({
+        controls: [],
+        members: [
+          { node: { worker: { name: "pi-one", at: "10.0.0.11" } }, has: { architecture: "ARCHITECTURE_ARM64", interrupt_controllers: ["INTERRUPT_CONTROLLER_GIC_V2"] }, membership: "MEMBERSHIP_SERVING", health: "HEALTH_ALIVE" },
+          { node: { worker: { name: "x86", at: "10.0.0.12" } }, has: { architecture: "ARCHITECTURE_X86_64" }, membership: "MEMBERSHIP_SERVING", health: "HEALTH_ALIVE" },
+        ],
+        leader: "control-1",
+      }),
+    },
+  });
+  const [pi, x86] = await c.node.list();
+  expect(pi!.has).toEqual({ architecture: "arm64", interruptControllers: ["gic-v2"] });
+  expect(x86!.has).toEqual({ architecture: "x86-64" });
 });

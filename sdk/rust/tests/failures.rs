@@ -722,6 +722,57 @@ fn table() -> Vec<Sent> {
             },
         },
         Sent {
+            code: Code::InvalidArgument,
+            sentence: "a machine with a gic-v2 has at most 8 processors",
+            name: "virtax.machine.GicV2Processors",
+            detail: model::GicV2Processors { cpus: 16 }.encode_to_vec(),
+            shown: &["cpus 16"],
+            class: Class::Invalid,
+            is: |e| matches!(e, Error::Invalid(Invalid::GicV2Processors { cpus: 16 })),
+        },
+        Sent {
+            code: Code::InvalidArgument,
+            sentence: "only an arm64 machine has an interrupt controller to choose",
+            name: "virtax.machine.NoInterruptControllerThere",
+            detail: model::NoInterruptControllerThere {
+                architecture: model::Architecture::X8664 as i32,
+            }
+            .encode_to_vec(),
+            shown: &["architecture x86-64"],
+            class: Class::Invalid,
+            is: |e| {
+                matches!(
+                    e,
+                    Error::Invalid(Invalid::NoInterruptControllerThere {
+                        architecture: virtax::Architecture::X86_64
+                    })
+                )
+            },
+        },
+        Sent {
+            code: Code::ResourceExhausted,
+            sentence: "no worker has room for the machine",
+            name: "virtax.machine.NoRoom",
+            detail: model::NoRoom {
+                why: Some("pi-one gives gic-v3 and the machine has gic-v2".into()),
+                lacks: vec![model::Lacking {
+                    key: Some(model::lacking::Key::InterruptController(
+                        model::InterruptControllerLacking {
+                            has: vec![model::InterruptController::GicV3 as i32],
+                            needs: model::InterruptController::GicV2 as i32,
+                        },
+                    )),
+                }],
+            }
+            .encode_to_vec(),
+            shown: &["lacks interrupt controller gic-v3, needs gic-v2"],
+            class: Class::Exhausted,
+            is: |e| {
+                matches!(e, Error::Exhausted(Exhausted::NoRoom { lacks, .. })
+                    if lacks == &[virtax::Lacking::InterruptController { has: vec![virtax::InterruptController::GicV3], needs: virtax::InterruptController::GicV2 }])
+            },
+        },
+        Sent {
             code: Code::FailedPrecondition,
             sentence: "the boot disk is of another architecture than the machine",
             name: "virtax.machine.OtherArchitecture",

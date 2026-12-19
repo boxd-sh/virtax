@@ -65,6 +65,7 @@ struct Row {
     name: String,
     kind: Kind,
     architecture: Option<&'static str>,
+    interrupt_controllers: Option<String>,
     at: String,
     membership: Option<&'static str>,
     placement: Option<&'static str>,
@@ -96,6 +97,18 @@ fn architecture(has: Option<&virtax_machine::proto::Has>) -> Option<&'static str
     words::architecture(has?.architecture)
 }
 
+/// For a worker that says them, the interrupt controllers its host gives, joined
+/// with a comma and a space, such as gic-v3, gic-v2; nothing for any other
+/// node, and for a worker of x86-64, which says none.
+fn interrupt_controllers(has: Option<&virtax_machine::proto::Has>) -> Option<String> {
+    let said: Vec<&str> = has?
+        .interrupt_controllers
+        .iter()
+        .filter_map(|value| words::interrupt_controller(*value))
+        .collect();
+    (!said.is_empty()).then(|| said.join(", "))
+}
+
 fn membership(member: &model::Member) -> Option<&'static str> {
     match Membership::try_from(member.membership).ok()? {
         Membership::Serving => Some("serving"),
@@ -123,6 +136,7 @@ fn control_row(control: &model::Control) -> Row {
         name: control.name.clone(),
         kind: Kind::Control,
         architecture: architecture(control.has.as_ref()),
+        interrupt_controllers: None,
         at: control.at.clone(),
         membership: None,
         placement: None,
@@ -162,6 +176,8 @@ fn member_row(member: &model::Member) -> Row {
         name,
         kind,
         architecture: architecture(member.has.as_ref()),
+        interrupt_controllers: interrupt_controllers(member.has.as_ref())
+            .filter(|_| kind == Kind::Worker),
         at,
         membership: membership(member),
         placement: placement(member),
@@ -240,6 +256,7 @@ fn node_table(nodes: &[Row]) -> View {
             "NAME",
             "KIND",
             "ARCHITECTURE",
+            "INTERRUPT CONTROLLERS",
             "ADDRESS",
             "MEMBERSHIP",
             "PLACEMENT",
@@ -254,6 +271,7 @@ fn node_table(nodes: &[Row]) -> View {
                     node.name.as_str().into(),
                     node.kind.word().into(),
                     shown(node.architecture),
+                    node.interrupt_controllers.clone().into(),
                     node.at.as_str().into(),
                     shown(node.membership),
                     shown(node.placement),
@@ -273,6 +291,10 @@ fn node_item(node: &Row) -> View {
             ("Name", node.name.as_str().into()),
             ("Kind", node.kind.word().into()),
             ("Architecture", shown(node.architecture)),
+            (
+                "Interrupt controllers",
+                node.interrupt_controllers.clone().into(),
+            ),
             ("Address", node.at.as_str().into()),
             ("Membership", shown(node.membership)),
             ("Placement", shown(node.placement)),

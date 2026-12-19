@@ -97,6 +97,8 @@ pub struct Needs {
     /// The architecture of what the machine is made from: an oci machine's is its boot disk's, an efi machine's is the
     /// one said when it was made, and a machine made from a point needs what the point's machine needed.
     pub architecture: Architecture,
+    /// For an arm64 machine, the interrupt controller it has for life; none for an x86-64 machine, which needs none.
+    pub interrupt_controller: Option<InterruptController>,
 }
 
 impl Needs {
@@ -107,13 +109,44 @@ impl Needs {
             architecture: needs.map_or(Architecture::X86_64, |needs| {
                 Architecture::from_wire(needs.architecture())
             }),
+            interrupt_controller: needs
+                .and_then(|needs| needs.interrupt_controller)
+                .and_then(InterruptController::of_wire),
+        }
+    }
+}
+
+words! {
+    /// An arm64 machine's interrupt controller: a machine runs only on a worker that gives it.
+    InterruptController, "interrupt controller" {
+        /// A GICv3 with its ITS, through which the machine's devices raise message interrupts.
+        GicV3 => "gic-v3",
+        /// A GICv2 with no ITS, whose devices' interrupts are the controller's own lines, for a machine of at most
+        /// 8 processors.
+        GicV2 => "gic-v2",
+    }
+}
+
+impl InterruptController {
+    /// An interrupt controller as the wire carries it; none for one this build does not know.
+    pub(crate) fn of_wire(value: i32) -> Option<Self> {
+        Some(match model::InterruptController::try_from(value).ok()? {
+            model::InterruptController::GicV3 => Self::GicV3,
+            model::InterruptController::GicV2 => Self::GicV2,
+        })
+    }
+
+    pub(crate) fn wire(self) -> model::InterruptController {
+        match self {
+            Self::GicV3 => model::InterruptController::GicV3,
+            Self::GicV2 => model::InterruptController::GicV2,
         }
     }
 }
 
 /// One key of what a machine needs that a worker does not cover, with what the worker has and what the machine needs
 /// of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Lacking {
     /// The worker is of another architecture than the machine.
@@ -123,14 +156,23 @@ pub enum Lacking {
         /// The machine's.
         needs: Architecture,
     },
+    /// The worker gives no interrupt controller the machine has.
+    InterruptController {
+        /// Every interrupt controller the worker gives.
+        has: Vec<InterruptController>,
+        /// The machine's.
+        needs: InterruptController,
+    },
 }
 
 /// What a worker has of what a machine can need, key by key, in the shape of [`Needs`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Has {
     /// The architecture of the worker's host.
     pub architecture: Architecture,
+    /// For an arm64 worker, every interrupt controller its host's KVM gives a machine; empty for an x86-64 worker.
+    pub interrupt_controllers: Vec<InterruptController>,
 }
 
 impl Has {
@@ -138,6 +180,11 @@ impl Has {
     pub(crate) fn from_wire(has: &model::Has) -> Option<Self> {
         Some(Self {
             architecture: Architecture::of_wire(has.architecture)?,
+            interrupt_controllers: has
+                .interrupt_controllers
+                .iter()
+                .filter_map(|value| InterruptController::of_wire(*value))
+                .collect(),
         })
     }
 }

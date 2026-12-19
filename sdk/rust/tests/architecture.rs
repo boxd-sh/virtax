@@ -216,7 +216,7 @@ async fn a_node_says_its_architecture_and_the_totals_say_each_one() {
         "a node that has not said says none"
     );
     let has = |member: &Member| match member {
-        Member::Worker(worker) => worker.has.map(|has| has.architecture),
+        Member::Worker(worker) => worker.has.as_ref().map(|has| has.architecture),
         Member::Ingress(ingress) => ingress.architecture,
         _ => unreachable!(),
     };
@@ -340,4 +340,97 @@ async fn an_architecture_this_build_does_not_know_is_none_it_names() {
         },
     );
     assert!(client.totals().await.unwrap().by_architecture.is_empty());
+}
+
+#[tokio::test]
+async fn an_arm64_machine_says_its_interrupt_controller_and_a_worker_what_it_gives() {
+    let (fake, client) = Fake::start().await;
+    client
+        .machines()
+        .create_oci("dsk_arm", Size::new(2, Bytes::gib(1)))
+        .interrupt_controller(virtax::InterruptController::GicV2)
+        .await
+        .unwrap();
+    client
+        .machines()
+        .create_oci("dsk_arm", Size::new(2, Bytes::gib(1)))
+        .await
+        .unwrap();
+    let oci = |asked: &m::CreateRequest| match asked
+        .start
+        .as_ref()
+        .and_then(|start| start.from.clone())
+    {
+        Some(model::start::From::Oci(oci)) => oci,
+        other => panic!("not an oci machine: {other:?}"),
+    };
+    let asked = fake.asked::<m::CreateRequest>("Machine.Create");
+    assert_eq!(
+        oci(&asked[0]).interrupt_controller,
+        Some(model::InterruptController::GicV2 as i32)
+    );
+    assert_eq!(
+        oci(&asked[1]).interrupt_controller,
+        None,
+        "what the cluster chooses, unless given"
+    );
+
+    let mut arm = placed("mch_arm", model::Phase::Running);
+    arm.needs = Some(model::Needs {
+        architecture: model::Architecture::Arm64 as i32,
+        interrupt_controller: Some(model::InterruptController::GicV2 as i32),
+    });
+    fake.state.put(arm);
+    let needs = client.machine("mch_arm").get().await.unwrap().needs;
+    assert_eq!(
+        needs.interrupt_controller,
+        Some(virtax::InterruptController::GicV2)
+    );
+    assert_eq!(virtax::InterruptController::GicV2.to_string(), "gic-v2");
+    fake.state.put(placed("mch_x86", model::Phase::Running));
+    assert_eq!(
+        client
+            .machine("mch_x86")
+            .get()
+            .await
+            .unwrap()
+            .needs
+            .interrupt_controller,
+        None,
+        "an x86-64 machine needs none"
+    );
+
+    fake.answer(
+        "Cluster.Nodes",
+        &c::NodesAnswer {
+            members: vec![cluster::Member {
+                has: Some(model::Has {
+                    architecture: model::Architecture::Arm64 as i32,
+                    interrupt_controllers: vec![
+                        model::InterruptController::GicV3 as i32,
+                        model::InterruptController::GicV2 as i32,
+                    ],
+                }),
+                node: Some(cluster::Learner {
+                    kind: Some(cluster::learner::Kind::Worker(cluster::Worker {
+                        name: "worker-1".into(),
+                        at: "10.0.0.11".into(),
+                    })),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    let nodes = client.nodes().await.unwrap();
+    let Member::Worker(worker) = &nodes.members[0] else {
+        panic!("a worker")
+    };
+    assert_eq!(
+        worker.has.as_ref().unwrap().interrupt_controllers,
+        [
+            virtax::InterruptController::GicV3,
+            virtax::InterruptController::GicV2
+        ]
+    );
 }

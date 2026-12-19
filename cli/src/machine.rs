@@ -316,6 +316,14 @@ pub fn machine_item(machine: &Placed) -> View {
                 "Architecture",
                 machine.needs.architecture.to_string().into(),
             ),
+            (
+                "Interrupt controller",
+                machine
+                    .needs
+                    .interrupt_controller
+                    .map(|controller| controller.to_string())
+                    .into(),
+            ),
             ("Phase", phase(machine).into()),
             ("Waiting for", machine.waiting.clone().into()),
             (
@@ -401,6 +409,14 @@ pub fn point_item(point: &virtax::Point) -> View {
             ),
             ("Kind", point.shape.kind.as_str().into()),
             ("Architecture", point.needs.architecture.to_string().into()),
+            (
+                "Interrupt controller",
+                point
+                    .needs
+                    .interrupt_controller
+                    .map(|controller| controller.to_string())
+                    .into(),
+            ),
             ("Processors", point.shape.cpus.to_string().into()),
             ("Memory", shown::bytes(point.shape.memory.get()).into()),
             (
@@ -482,11 +498,19 @@ impl Create {
         let on = self.making.on.clone();
         let machines = client.machines();
         let made = match start {
-            Start::Oci { disk, size, inside } => {
+            Start::Oci {
+                disk,
+                size,
+                inside,
+                interrupt_controller,
+            } => {
                 let mut builder = machines
                     .create_oci(disk, size)
                     .command(inside.run.command)
                     .args(inside.run.args);
+                if let Some(controller) = interrupt_controller {
+                    builder = builder.interrupt_controller(controller);
+                }
                 if let Some(workdir) = inside.run.workdir {
                     builder = builder.workdir(workdir);
                 }
