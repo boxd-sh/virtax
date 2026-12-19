@@ -4,12 +4,15 @@
 # ends with PASS or with what failed:
 #
 #   single   one host is the whole cluster (a single node)
+#   bucket   a single node whose pool is a bucket of an S3-compatible store (its host's own credentials, no key)
+#   bucket-short   the same on PROOF_BUCKET, short: what a machine's start, stop, wake and 1 GiB cost there alone
+#   bucket-bench   PROOF_BENCH_PROGRAM run on SINGLE against PROOF_BUCKET (express) and PROOF_BUCKET_STANDARD
 #   mixed    a control and ingress host, a worker of x86-64 and two of arm64, the pool served by nvmet from one host
 #   beside   a control node beside a worker on one host, a second worker on another, the pool, no ingress node and no
 #            ranges (the shape of two small boards)
 #
 # usage:
-#   installer/try/hosts-proof single|mixed|beside FILE [--keep] [--dry-run]
+#   installer/try/hosts-proof single|mixed|beside|bucket|bucket-short|bucket-bench FILE [--keep] [--dry-run]
 #   installer/try/hosts-proof down FILE HOST...        takes down what a stage left on HOST (after a failure or --keep);
 #                                                      it turns forwarding off, as a host that did not forward before
 #
@@ -40,6 +43,15 @@
 #   PROOF_ADDRESSES=10.128.0.0/10       optional: the block the cluster gives machines; unless given, the installer's
 #                                       10.64.0.0/10, or, where a host's own address is in it (a cloud's subnet),
 #                                       10.128.0.0/10, or else 172.16.0.0/12
+#   PROOF_BUCKET="NAME ENDPOINT REGION" bucket: the bucket, its store's https address and the region it signs for;
+#   PROOF_BUCKET_PREFIX=run-1/          ... where in it this run's pool is (one of its own unless given), and
+#   PROOF_BUCKET_SIZE=1TiB              ... what of it the cluster hands out (1TiB unless given)
+#   PROOF_BUCKET_STANDARD="NAME ENDPOINT REGION"   bucket-bench: the second bucket (a general purpose one)
+#   PROOF_BENCH_PROGRAM=~/bin/bench     bucket-bench: the bench, copied to the host and run there for each bucket as
+#   PROOF_BENCH_ARGS="nightly --endpoint {endpoint} --bucket {bucket} --prefix {prefix} --region {region}"
+#                                       (each {word} replaced); it prints name=value lines; each is a figure
+#                                       express_NAME or standard_NAME. At most PROOF_BENCH_SECONDS (200) a bucket
+#   PROOF_INSTALL=~/bin/virtax-install  optional: this virtax-install, not the release's (a branch's, before a release)
 #   PROOF_JUDGE_ONLY="idle disk net"    mixed: move-judge's machines (all five unless given), and
 #   PROOF_JUDGE_MOVES=20                ... the moves of idle, disk and net (move-judge's 20 unless given)
 #   PROOF_BLINK_OCI=~/blink-oci         optional: an OCI layout holding the blink host service's index (arm64 and
@@ -62,7 +74,7 @@ usage() {
 }
 
 stage=${1:-}
-case "$stage" in single | mixed | beside | down) ;; *) usage ;; esac
+case "$stage" in single | mixed | beside | bucket | bucket-short | bucket-bench | down) ;; *) usage ;; esac
 [ $# -ge 2 ] || usage
 file=$2
 shift 2
@@ -173,6 +185,10 @@ else
     curl -fsSL -o "$install" "$release_url/releases/$version/virtax-install-linux-$this_arch" && chmod +x "$install" &&
         curl -fsSL "$release_url/releases/$version/vx-linux-$this_arch.tar.gz" | tar -xz -C "$run/bin" vx ||
         { echo "hosts-proof: $release_url/releases/$version has no virtax-install or vx for linux-$this_arch" >&2; exit 2; }
+fi
+
+if [ -n "${PROOF_INSTALL:-}" ]; then
+    cp "$PROOF_INSTALL" "$install" && chmod +x "$install" || { echo "hosts-proof: cannot use $PROOF_INSTALL" >&2; exit 2; }
 fi
 
 # The release, served at 127.0.0.1:PORT here (where virtax-install reads its manifest) and on each host (where
@@ -1032,6 +1048,179 @@ stage_beside() {
     judge_moves one two "idle disk net" "blinker other" "one=$user@$apub two=$user@$(public ARM_B)"
 }
 
+# A writer in machine M appends numbered lines to /data/log, and says each number in /data/acked once sync returned:
+# every number it said must be in the log, in order, whatever happened between.
+start_writer() {
+    in_m "$1" 'nohup sh -c "i=0; while true; do i=\$((i+1)); echo \$i >> /data/log && sync && echo \$i > /data/acked; done" >/dev/null 2>&1 &'
+}
+acked_of() { in_m "$1" 'cat /data/acked 2>/dev/null || echo 0'; }
+# Every number the writer said, 1 to the last, in the log, in order: "acked lines" or what is wrong.
+writes_kept() {
+    in_m "$1" 'a=$(cat /data/acked); awk -v a="$a" '"'"'NR <= a && $1 != NR { print "line " NR " says " $1; bad = 1; exit } END { if (!bad && NR < a) print "only " NR " lines of " a; else if (!bad) print "kept " a " " NR }'"'"' /data/log'
+}
+
+# A single node on SINGLE whose pool is PROOF_BUCKET's bucket under the run's prefix, brought up; sets pub and arch.
+bucket_up() {
+    local priv name endpoint region prefix
+    pub=$(public SINGLE) priv=$(private SINGLE)
+    read -r name endpoint region <<<"${PROOF_BUCKET:?FILE says no PROOF_BUCKET}"
+    [ -n "$region" ] || { echo "hosts-proof: PROOF_BUCKET is \"NAME ENDPOINT REGION\"" >&2; exit 2; }
+    prefix=${PROOF_BUCKET_PREFIX:-hosts-proof-$(date -u +%Y%m%dT%H%M%S)/}
+    echo "$pub" >"$run/address"
+    hosts=(SINGLE)
+    choose_addresses
+    look SINGLE before
+    serve_here
+    serve_on SINGLE || return 1
+    arch=$($dry && echo x86-64 || architecture_of SINGLE)
+    {
+        release_table
+        printf '\n[cluster]\nssh = "%s@%s"\nat = "%s"\nname_servers = ["1.1.1.1", "8.8.8.8"]\n' "$user" "$pub" "$priv"
+        addresses_line
+        printf '\n[[cluster.ranges]]\nname = "ports"\nuse = "ports"\nblocks = ["%s/32"]\nonly = [{ from = 30000, to = 32767 }]\n' "$priv"
+        printf '\n[cluster.worker]\noutside = "%s"\n' "$(card SINGLE)"
+        printf '\n[[control]]\nname = "ctl-0"\n\n[[worker]]\nname = "worker-0"\n'
+        printf '[worker.storage.pools.data]\nendpoint = "%s"\nbucket = "%s"\nprefix = "%s"\nregion = "%s"\nsize = "%s"\n' \
+            "$endpoint" "$name" "$prefix" "$region" "${PROOF_BUCKET_SIZE:-1TiB}"
+        printf '\n[[ingress]]\nname = "ingress-0"\naddresses = ["%s"]\n' "$priv"
+    } >"$run/cluster.toml"
+    say "the pool: bucket $name, prefix $prefix, at $endpoint ($region)"
+    up SINGLE
+}
+
+# 1 GiB written to /data in machine M with fsync, then read back with the guest's caches dropped: both timed.
+measure_gib() {
+    local m=$1 began
+    began=$(date +%s%3N)
+    in_m "$m" 'dd if=/dev/urandom of=/data/gib.bin bs=1M count=1024 conv=fsync 2>/dev/null' || { failed "1 GiB not written"; return; }
+    figure write_1gib_ms $(($(date +%s%3N) - began))
+    in_m "$m" 'sync; echo 3 > /proc/sys/vm/drop_caches'
+    began=$(date +%s%3N)
+    in_m "$m" 'dd if=/data/gib.bin of=/dev/null bs=1M 2>/dev/null' || { failed "1 GiB not read back"; return; }
+    figure read_1gib_ms $(($(date +%s%3N) - began))
+    in_m "$m" 'rm -f /data/gib.bin; sync'
+}
+
+stage_bucket() {
+    local pub arch m1 d s b took kill_ok=0 n before after kept
+    bucket_up || return
+    $dry && return
+    export VIRTAX_API=$pub
+    vxq node list
+    vxq cluster pool | sed 's/^/  /'
+    vxq cluster pool | grep -q '^data ' && ok "the pool is the bucket (volume data)" || failed "the pool shows no volume data: $(vxq cluster pool | tr '\n' ' ')"
+    net=$(vxq --json network create --name web | jq -r .id) && echo "network $net" >>"$run/made"
+    d=$(empty_disk 4G data) || { failed "no disk on the bucket"; return; }
+    m1=$(new_machine "$(new_disk m1 "$arch")" m1 --net "eth0=$net" --block "data=$d:/data" --cpus 2 --memory 2G) || { failed "no machine on the bucket"; return; }
+    prove_basics "$m1" "$arch"
+    prove_port "$m1" "$pub" m1
+    until_in "$m1" 30 "mount | grep -q ' /data '" >/dev/null || failed "the bucket's disk is not mounted"
+    measure_gib "$m1"
+    in_m "$m1" 'head -c 16777216 /dev/urandom > /data/f.bin; sync'
+    s=$(sum_of "$m1" /data/f.bin)
+    began=$(date +%s%3N)
+    vxq machine stop "$m1" --wait >/dev/null && vxq machine start "$m1" --wait >/dev/null || failed "stop or start refused"
+    figure stop_start_ms $(($(date +%s%3N) - began))
+    until_in "$m1" 30 "mount | grep -q ' /data '" >/dev/null
+    [ "$(sum_of "$m1" /data/f.bin)" = "$s" ] && ok "16 MiB written and synced is read back after a stop and a start (${s:0:12})" ||
+        failed "16 MiB read back after a stop and a start: ${s:0:12} written, $(sum_of "$m1" /data/f.bin | cut -c1-12) read"
+    start_counter "$m1"
+    prove_hibernate "$m1" "a running machine"
+    [ "$(sum_of "$m1" /data/f.bin)" = "$s" ] && ok "the disk's file is the same after the wake" || failed "the disk's file differs after the wake"
+    b=$(from_point "$m1" m2 "data:/data" "eth0=$net") && [ "$(sum_of "$b" /data/f.bin)" = "$s" ] &&
+        ok "the machine from the point reads the same file" || failed "the machine from the point does not read the file"
+    start_writer "$m1"
+    sleep 5
+    for n in 1 2 3; do
+        before=$(acked_of "$m1")
+        on SINGLE 'sudo systemctl kill -s KILL virtax-storage.service'
+        began=$SECONDS
+        until on SINGLE 'systemctl is-active --quiet virtax-storage.service' && [ $((SECONDS - began)) -ge 2 ]; do
+            [ $((SECONDS - began)) -lt 60 ] || break
+            sleep 1
+        done
+        took=$((SECONDS - began))
+        sleep 10
+        after=$(acked_of "$m1")
+        if on SINGLE 'systemctl is-active --quiet virtax-storage.service' && [ "$after" -gt "$before" ]; then
+            ok "storage server killed under the writer ($n of 3): back in ${took} s, the writer went on ($before -> $after)"
+            kill_ok=$((kill_ok + 1))
+        else
+            failed "storage server killed ($n of 3): $(on SINGLE 'systemctl is-active virtax-storage.service'), the writer $before -> $after"
+        fi
+    done
+    figure storage_kills_survived "$kill_ok"
+    in_m "$m1" 'for p in $(pgrep -f "while true; do i="); do kill $p; done' 2>/dev/null
+    sleep 1
+    kept=$(writes_kept "$m1")
+    [[ "$kept" == kept* ]] && ok "no write lost across the kills: all $(awk '{print $2}' <<<"$kept") lines said synced are in the log, in order" ||
+        failed "writes lost across the kills: $kept"
+    figure writes_synced "$(awk '{print $2}' <<<"$kept")"
+    vxq machine stop "$m1" --wait >/dev/null && vxq machine start "$m1" --wait >/dev/null
+    until_in "$m1" 30 "mount | grep -q ' /data '" >/dev/null
+    kept=$(writes_kept "$m1")
+    [[ "$kept" == kept* ]] && ok "and after a stop and a start, still all of them" || failed "after a stop and a start: $kept"
+}
+
+# What a machine's start, stop, wake and 1 GiB cost on PROOF_BUCKET alone. A store the pool's probe refuses at the
+# storage server's start is said in the probe's words ("refused: ..."), and nothing more is tried.
+stage_bucket_short() {
+    local pub arch m1 d began words
+    if ! bucket_up; then
+        words=$(on SINGLE "sudo journalctl -u virtax-storage --no-pager -o cat | grep -iE 'refus|probe|bucket' | tail -3" | tr '\n' ' ')
+        [ -n "$words" ] || words=$(grep -iE 'refus|probe|bucket|storage' "$run/up.log" | tail -3 | tr '\n' ' ')
+        say "refused: ${words:-the cluster did not come up}"
+        return
+    fi
+    $dry && return
+    export VIRTAX_API=$pub
+    net=$(vxq --json network create --name web | jq -r .id) && echo "network $net" >>"$run/made"
+    d=$(empty_disk 4G data) || { failed "no disk on the bucket"; return; }
+    m1=$(new_machine "$(new_disk m1 "$arch")" m1 --net "eth0=$net" --block "data=$d:/data" --cpus 2 --memory 2G) || { failed "no machine on the bucket"; return; }
+    until_in "$m1" 30 "mount | grep -q ' /data '" >/dev/null || { failed "the bucket's disk is not mounted"; return; }
+    measure_gib "$m1"
+    began=$(date +%s%3N)
+    vxq machine stop "$m1" --wait >/dev/null && vxq machine start "$m1" --wait >/dev/null || failed "stop or start refused"
+    figure stop_start_ms $(($(date +%s%3N) - began))
+    start_counter "$m1"
+    prove_hibernate "$m1" "a running machine"
+}
+
+# The bench on SINGLE against each bucket, at most PROOF_BENCH_SECONDS a bucket; its name=value lines are figures.
+stage_bucket_bench() {
+    local kind given name endpoint region args out line
+    : "${PROOF_BENCH_PROGRAM:?FILE says no PROOF_BENCH_PROGRAM}" "${PROOF_BENCH_ARGS:?FILE says no PROOF_BENCH_ARGS}"
+    hosts=(SINGLE)
+    look SINGLE before
+    if ! $dry; then
+        on SINGLE 'mkdir -p ~/virtax-proof'
+        rsync -a -e ssh "$PROOF_BENCH_PROGRAM" "$user@$(public SINGLE):virtax-proof/bench" || { failed "the bench is not copied to the host"; return; }
+    fi
+    for kind in express standard; do
+        given=$([ $kind = express ] && echo "${PROOF_BUCKET:-}" || echo "${PROOF_BUCKET_STANDARD:-}")
+        [ -n "$given" ] || { failed "no $kind bucket to bench"; continue; }
+        read -r name endpoint region <<<"$given"
+        args=${PROOF_BENCH_ARGS//\{endpoint\}/$endpoint}
+        args=${args//\{bucket\}/$name}
+        args=${args//\{prefix\}/hosts-proof-bench-$(date -u +%Y%m%dT%H%M%S)/}
+        args=${args//\{region\}/$region}
+        say "the bench on the $kind bucket $name"
+        $dry && { printf '  [SINGLE] ~/virtax-proof/bench %s\n' "$args"; continue; }
+        out=$(on SINGLE "timeout ${PROOF_BENCH_SECONDS:-200} ~/virtax-proof/bench $args" 2>"$run/bench-$kind.err")
+        printf '%s\n' "$out" >"$run/bench-$kind.out"
+        grep -qE '^[a-z0-9_]+=[0-9.]+$' <<<"$out" || { failed "the bench on the $kind bucket said no figure: $(tail -2 "$run/bench-$kind.err" | tr '\n' ' ')"; continue; }
+        while read -r line; do
+            if [[ "$line" =~ ^[a-z0-9_]+=[0-9.]+$ ]]; then
+                figure "${kind}_${line%%=*}" "${line#*=}"
+            elif [[ "$line" =~ ^(failed|skipped)_[a-z0-9_]+= ]]; then
+                say "bench: the $kind bucket's ${line}"
+            fi
+        done <<<"$out"
+        grep -qx 'left=0' <<<"$out" || say "bench: the $kind bucket's prefix is not emptied: $(grep '^left=' <<<"$out")"
+        ok "the bench on the $kind bucket: $(grep -cE '^[a-z0-9_]+=' <<<"$out") figures"
+    done
+}
+
 # ---- the run ----
 finish() {
     local h
@@ -1060,6 +1249,9 @@ down)
     exit 0
     ;;
 single) stage_single ;;
+bucket) stage_bucket ;;
+bucket-short) stage_bucket_short ;;
+bucket-bench) stage_bucket_bench ;;
 mixed) stage_mixed ;;
 beside) stage_beside ;;
 esac
