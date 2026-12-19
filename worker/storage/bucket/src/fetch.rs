@@ -333,7 +333,7 @@ impl Fetcher {
         }
     }
 
-    async fn appended(
+    pub(crate) async fn appended(
         &self,
         key: &Key,
         offset: u64,

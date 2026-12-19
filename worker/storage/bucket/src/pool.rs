@@ -201,6 +201,10 @@ struct Put {
     data: bytes::Bytes,
     condition: Condition,
     append: Option<u64>,
+    /// An answer to it was lost (late, or the store out of reach): the
+    /// store may have taken it, so a refusal of it asked again is settled
+    /// before it fences the pool.
+    maybe_taken: bool,
 }
 
 #[derive(Clone)]
@@ -566,6 +570,36 @@ impl Inner {
 
     /// Has piece `id` held here, read from the bucket first unless it is
     /// to be written whole.
+    /// Piece `id`'s length and tag in the bucket, asked again within the
+    /// volume's patience: none when there is no such object.
+    fn head(&self, id: u64) -> Result<Option<(u64, Option<ETag>)>, BucketError> {
+        let key = self.key(id);
+        let first = Instant::now();
+        loop {
+            let (sent, came) = mpsc::channel();
+            self.objects.head(
+                &key,
+                Instant::now() + self.settings.request,
+                Box::new(move |head| {
+                    let _ = sent.send(head);
+                }),
+            );
+            match came.recv().unwrap_or(Err(Failure::Late)) {
+                Ok(head) => return Ok(head),
+                Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+                    if first.elapsed() < self.settings.patience =>
+                {
+                    std::thread::sleep(AGAIN_AFTER);
+                }
+                Err(failure) => {
+                    return Err(BucketError(format!(
+                        "the bucket did not say what {key} is: {failure}"
+                    )));
+                }
+            }
+        }
+    }
+
     fn ensure(self: &Arc<Self>, id: u64, whole: bool) -> Result<(), BucketError> {
         let fresh = {
             let mut state = self.lock();
@@ -574,9 +608,13 @@ impl Inner {
             }
             state.fresh.remove(&id)
         };
-        let (data, len) = match whole || fresh {
-            true => (vec![0; self.piece()], 0),
+        let (data, len, etag) = match whole || fresh {
+            true => (vec![0; self.piece()], 0, None),
             false => {
+                // The tag first, then the bytes: if the object changes between
+                // the two, the tag is the older one, and the first put on it
+                // is refused rather than written over the newer writing.
+                let etag = self.head(id)?.and_then(|(_, etag)| etag);
                 let (sent, came) = mpsc::channel();
                 Inner::fetch_counted(
                     self,
@@ -588,15 +626,20 @@ impl Inner {
                         let _ = sent.send(read);
                     }),
                 );
-                came.recv()
-                    .map_err(|_| BucketError(String::from("the read was never answered")))??
+                let (data, len) = came
+                    .recv()
+                    .map_err(|_| BucketError(String::from("the read was never answered")))??;
+                (data, len, etag)
             }
         };
+        // What the bucket has of it, and as which writing: its first put is
+        // on that writing, and goes on from its end where the store appends.
+        let put_len = if etag.is_some() { len } else { 0 };
         self.lock().pieces.entry(id).or_insert(Piece {
             data,
             len,
-            etag: None,
-            put_len: 0,
+            etag,
+            put_len,
             changed_from: usize::MAX,
             whole_next: false,
             dirty: false,
@@ -657,6 +700,7 @@ impl Inner {
             data,
             condition,
             append,
+            maybe_taken: false,
         })
     }
 
@@ -675,18 +719,37 @@ impl Inner {
         }
     }
 
-    fn put(self: Arc<Self>, put: Put, first: Instant, written: Result<ETag, Failure>) {
+    fn put(self: Arc<Self>, mut put: Put, first: Instant, written: Result<ETag, Failure>) {
         let retry = matches!(
             written,
             Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
                 if first.elapsed() < self.settings.patience
         );
         if retry {
+            put.maybe_taken |= matches!(written, Err(Failure::Late | Failure::Gone(_)));
             let inner = Arc::clone(&self);
             std::thread::spawn(move || {
                 std::thread::sleep(AGAIN_AFTER);
                 Inner::issue(&inner, put, first);
             });
+            return;
+        }
+        // Refused, after an earlier try of it may have been taken: its own
+        // writing may be what the condition no longer matches. Ours, if the
+        // object holds now what it wrote.
+        if matches!(written, Err(Failure::Refused)) && put.maybe_taken {
+            put.maybe_taken = false;
+            let key = self.key(put.id);
+            let by = Instant::now() + self.settings.request;
+            let again = Arc::clone(&self);
+            let settled = put.clone();
+            self.objects.settle(
+                &key,
+                put.append,
+                put.data.clone(),
+                by,
+                Box::new(move |written| again.put(settled, first, written)),
+            );
             return;
         }
         let mut state = self.lock();

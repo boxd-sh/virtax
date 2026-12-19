@@ -61,6 +61,9 @@ pub enum Failure {
 pub type ReadAnswer = Box<dyn FnOnce(Result<(Vec<u8>, Read), Failure>) + Send>;
 pub type WriteAnswer = Box<dyn FnOnce(Result<ETag, Failure>) + Send>;
 pub type DeleteAnswer = Box<dyn FnOnce(Result<(), Failure>) + Send>;
+/// An object's length and the tag of its writing, if the store gives one;
+/// none when there is no such object.
+pub type HeadAnswer = Box<dyn FnOnce(Result<Option<(u64, Option<ETag>)>, Failure>) + Send>;
 
 pub trait Objects: Send + Sync + 'static {
     /// Reads bytes `[from, from + into.len())` of `key` into `into`, by `by`.
@@ -103,5 +106,27 @@ pub trait Objects: Send + Sync + 'static {
         done(Err(Failure::Denied(String::from(
             "the store does not append",
         ))));
+    }
+
+    /// Whether `key` holds now what a write of `data` left, at `offset` when
+    /// it was an append: the tag of that writing if so, `Refused` if not. For
+    /// a conditional write refused after an answer of it was lost: it may be
+    /// its own earlier try the condition no longer matches.
+    fn settle(
+        &self,
+        key: &str,
+        offset: Option<u64>,
+        data: bytes::Bytes,
+        by: Instant,
+        done: WriteAnswer,
+    ) {
+        let _ = (key, offset, data, by);
+        done(Err(Failure::Refused));
+    }
+
+    /// `key`'s length and the tag of its writing, by `by`.
+    fn head(&self, key: &str, by: Instant, done: HeadAnswer) {
+        let _ = (key, by);
+        done(Ok(None));
     }
 }
