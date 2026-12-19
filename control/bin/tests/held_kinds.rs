@@ -43,6 +43,7 @@ fn configure(directory: &Path, address: Ipv4Addr) -> PathBuf {
             node_key = "node-key"
             default_issuer = "own"
             raise_after = 0
+            ranges = [{{ name = "web", use = "hosts", blocks = ["203.0.113.16"] }}]
 
             [[common.issuers]]
             kind = "ca"

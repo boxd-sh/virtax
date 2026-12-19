@@ -219,6 +219,7 @@ failures! {
     proto::NotWaiting => "virtax.cluster.NotWaiting", Missing, "nothing of that is waiting; it may have taken too long";
     proto::NoAddressFree => "virtax.cluster.NoAddressFree", Exhausted, "no address of the machines' block is free";
     proto::NoSuchRange => "virtax.cluster.NoSuchRange", Missing, "no such range";
+    proto::NoIngressNode => "virtax.cluster.NoIngressNode", Missing, "the cluster has no ingress node: no outside address carries a public port, a gateway or a host";
     proto::NoSuchPort => "virtax.cluster.NoSuchPort", Missing, "no such public port";
     proto::NotInRange => "virtax.cluster.NotInRange", Invalid, "the address is not one of the range's";
     proto::NotForPorts => "virtax.cluster.NotForPorts", Invalid, "the range's addresses are for hosts, and none of their ports is given out";

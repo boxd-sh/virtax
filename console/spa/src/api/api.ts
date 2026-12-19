@@ -25,6 +25,7 @@ import type {
   NotABlock,
   NoFreePort,
   NoSuchPort,
+  NoIngressNode,
   NoSuchRange,
   NotAPort,
   NotForPorts,
@@ -247,14 +248,14 @@ export type Api = {
   };
 
   range: {
-    get(request: { range: RangeName }): Answer<Range | NoSuchRange>;
+    get(request: { range: RangeName }): Answer<Range | NoIngressNode | NoSuchRange>;
     list(request: {}): Answer<{ ranges: Range[] }>;
   };
 
   port: {
     allocate(
       request: { range: RangeName; protocol: Protocol; address?: OutsideAddress; port?: PortNumber | Ports; to?: Target; from?: AddressBlock[] } & Described,
-    ): Answer<PublicPort | NotGiven | NotAPort | NotABlock | NoSuchRange | NotInRange | NotForPorts | PortNotGiven | PortTaken | NoFreePort | NoSuchMachine | NoSuchDevice | OverLimit | NetConnected | NoLeader>;
+    ): Answer<PublicPort | NotGiven | NotAPort | NotABlock | NoIngressNode | NoSuchRange | NotInRange | NotForPorts | PortNotGiven | PortTaken | NoFreePort | NoSuchMachine | NoSuchDevice | OverLimit | NetConnected | NoLeader>;
     get(request: { port: PortId }): Answer<PublicPort | NoSuchPort>;
     list(request: { range?: RangeName; machine?: MachineId } & Matching): Answer<{ ports: PublicPort[] }>;
     update(request: { port: PortId } & Described): Answer<PublicPort | NoSuchPort | NoLeader>;
@@ -273,7 +274,7 @@ export type Api = {
         from?: AddressBlock[];
         keys?: { key: PublicKey; users?: string[]; name?: string }[];
       } & Described,
-    ): Answer<Gateway | NotGiven | NotAPort | NotABlock | NoSuchRange | NotInRange | NotForPorts | PortNotGiven | PortTaken | NoFreePort | NoSuchMachine | NoInit | NetConnected | NotAKey | OverLimit | NoLeader>;
+    ): Answer<Gateway | NotGiven | NotAPort | NotABlock | NoIngressNode | NoSuchRange | NotInRange | NotForPorts | PortNotGiven | PortTaken | NoFreePort | NoSuchMachine | NoInit | NetConnected | NotAKey | OverLimit | NoLeader>;
     get(request: { gateway: GatewayId }): Answer<Gateway | NoSuchGateway>;
     list(request: { range?: RangeName; machine?: MachineId } & Matching): Answer<{ gateways: Gateway[] }>;
     update(request: { gateway: GatewayId } & Described): Answer<Gateway | NoSuchGateway | NoLeader>;
@@ -294,7 +295,7 @@ export type Api = {
         from?: AddressBlock[];
         proxyProtocol?: boolean;
       } & Described,
-    ): Answer<Host | NotGiven | NotAPort | NotABlock | HostNameTaken | NoSuchMachine | NoSuchCertificate | NoSuchIssuer | NotCovered | CannotProveWildcard | OutsideZones | NoIssuer | Unneeded | RulesNotAgreed | OverLimit | NetConnected | NoLeader>;
+    ): Answer<Host | NotGiven | NotAPort | NotABlock | NoIngressNode | HostNameTaken | NoSuchMachine | NoSuchCertificate | NoSuchIssuer | NotCovered | CannotProveWildcard | OutsideZones | NoIssuer | Unneeded | RulesNotAgreed | OverLimit | NetConnected | NoLeader>;
     get(request: { host: HostId }): Answer<Host | NoSuchHost>;
     list(request: { machine?: MachineId; certificate?: CertificateId } & Matching): Answer<{ hosts: Host[] }>;
     update(request: { host: HostId } & Described): Answer<Host | NoSuchHost | NoLeader>;

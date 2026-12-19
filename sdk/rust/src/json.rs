@@ -663,6 +663,7 @@ fn missing<M: SerializeMap>(failure: &Missing, out: &mut Object<M>) -> Result<()
         Missing::NotFound { path } => out.field("path", &Base64(path)),
         Missing::NoSuchAttempt => Ok(()),
         Missing::NoSuchPairing => Ok(()),
+        Missing::NoIngressNode => Ok(()),
         Missing::NoSuchKey { key } => out.field("key", key),
         Missing::Other { .. } => Ok(()),
     }

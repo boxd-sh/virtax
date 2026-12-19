@@ -69,6 +69,10 @@ message NoSuchRange {
   string range = 1;
 }
 
+// The cluster has no ingress node: its configuration gives out no outside
+// address, so nothing would carry a public port, a gateway or a host.
+message NoIngressNode {}
+
 message NoSuchPort {
   string port = 1;
 }

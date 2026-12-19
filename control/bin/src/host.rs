@@ -60,6 +60,7 @@ impl Service for Api {
         crate::limits::pointed(request.to.as_ref().map(|to| to.port))?;
         crate::limits::from(request.from.as_ref())?;
         crate::limits::blocks(request.from.as_ref())?;
+        self.carried()?;
         let mode = request.mode.map_or(Mode::Http, |mode| {
             Mode::try_from(mode).unwrap_or(Mode::Http)
         });

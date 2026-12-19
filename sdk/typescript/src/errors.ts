@@ -13,6 +13,7 @@ export type Failure = { readonly message: string } & (
   | { class: "missing"; code: "no-such-point"; point: PointId }
   | { class: "missing"; code: "no-such-node"; node: NodeName }
   | { class: "missing"; code: "no-such-range"; range: string }
+  | { class: "missing"; code: "no-ingress-node" }
   | { class: "missing"; code: "no-such-port"; port: PortId }
   | { class: "missing"; code: "no-such-device"; name: string }
   | { class: "missing"; code: "no-such-host"; host: HostId }

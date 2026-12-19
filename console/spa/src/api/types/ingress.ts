@@ -39,6 +39,7 @@ export type PublicPort = {
 } & Described & Made;
 
 export type NoSuchRange = Missing<"no such range", { range: RangeName }>;
+export type NoIngressNode = Missing<"the cluster has no ingress node: no outside address carries a public port, a gateway or a host", {}>;
 export type NoSuchPort = Missing<"no such public port", { port: PortId }>;
 export type NotInRange = Invalid<"the address is not one of the range's", { address: OutsideAddress }>;
 export type NotForPorts = Invalid<"the range's addresses are for hosts, and none of their ports is given out", { range: RangeName }>;

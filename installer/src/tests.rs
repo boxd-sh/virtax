@@ -898,6 +898,12 @@ issuer = "nonexistent"
 name = "ctl-0"
 ssh = "ubuntu@10.0.0.1"
 at = "10.0.0.1"
+
+[[ingress]]
+name = "ingress-0"
+ssh = "ubuntu@10.0.0.3"
+at = "10.0.0.3"
+addresses = ["203.0.113.10"]
 "#;
     let spec = ClusterSpec::parse(missing_api_issuer).expect("parses spec");
     let state = ClusterState::load_or_init(temp.path(), true).expect("init state");
@@ -1252,4 +1258,41 @@ fn the_cluster_file_turns_usage_reports_off_in_every_node_as_given() {
             toml::from_str(&rendered.controls[0].control_toml).expect("valid control.toml");
         assert_eq!(cfg.common.usage_reports, said, "{cluster}");
     }
+}
+
+/// A cluster may have no ingress node: then it says no range and publishes neither the API nor the console, which only
+/// an ingress node carries, and a file that says any of them without one is refused, naming each.
+#[test]
+fn a_cluster_with_no_ingress_node_is_taken_without_ranges_and_refused_with_them() {
+    let ingress = EXAMPLE
+        .find("\n[[ingress]]\n")
+        .expect("the starter has an ingress node");
+    let without_ingress = &EXAMPLE[..=ingress];
+    let error = ClusterSpec::parse(without_ingress).expect_err("ranges without an ingress node");
+    assert_eq!(
+        error.to_string(),
+        "the file says [[cluster.ranges]] and has no [[ingress]] node: only an ingress node carries outside addresses and the hostnames on them; add an ingress node, or leave it out for a cluster with no public port, gateway or host"
+    );
+    let mut bare: toml::Table = toml::from_str(without_ingress).expect("toml");
+    bare["cluster"]
+        .as_table_mut()
+        .expect("cluster part")
+        .remove("ranges");
+    let bare = toml::to_string(&bare).expect("toml");
+    let spec = ClusterSpec::parse(&bare).expect("a cluster with no ingress node and no range");
+    assert!(spec.ingress.is_empty() && spec.cluster.ranges.is_empty());
+    let temp = TempDir::new().expect("temp dir");
+    let state = crate::state::ClusterState::load_or_init(temp.path(), true).expect("state");
+    let rendered = crate::render::render_all(&spec, &state).expect("renders with no ingress node");
+    assert!(rendered.ingress.is_empty());
+
+    let published = bare.replacen("[cluster]", "[cluster]\napi = { hostname = \"api.example.com\" }\nconsole = { hostname = \"console.example.com\" }", 1);
+    let error =
+        ClusterSpec::parse(&published).expect_err("the API published without an ingress node");
+    assert!(
+        error.to_string().starts_with(
+            "the file says [cluster.api], [cluster.console] and has no [[ingress]] node"
+        ),
+        "{error}"
+    );
 }

@@ -3,7 +3,7 @@ use std::time::SystemTime;
 
 use tonic::{Request, Response, Status};
 use virtax_cluster::configuration::{RangeConfig, RangeUse};
-use virtax_cluster::proto::{self, NoSuchRange};
+use virtax_cluster::proto::{self, NoIngressNode, NoSuchRange};
 use virtax_cluster::state::State;
 use virtax_control_api::range::range_server::Range as Service;
 use virtax_control_api::range::{GetRequest, ListAnswer, ListRequest};
@@ -51,7 +51,17 @@ pub fn seed() -> u64 {
 }
 
 impl Api {
+    /// Refuses what only an ingress node carries when the cluster has none: an ingress node's addresses are
+    /// always in a range, so a configuration with no range is a cluster with no ingress node.
+    pub fn carried(&self) -> Result<(), Status> {
+        if self.cluster.common().ranges.is_empty() {
+            return Err(refused(&NoIngressNode {}));
+        }
+        Ok(())
+    }
+
     pub fn range(&self, name: &str) -> Result<&RangeConfig, Status> {
+        self.carried()?;
         self.cluster
             .common()
             .ranges

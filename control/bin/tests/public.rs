@@ -2833,3 +2833,95 @@ async fn a_network_is_connected_to_a_fabric_through_the_api_and_judged_where_the
     .await
     .expect("within two minutes");
 }
+
+/// A cluster with no ingress node has no range in its configuration: a public port, a gateway, a host and a range
+/// are each refused as needing an ingress node.
+#[tokio::test]
+async fn a_cluster_with_no_range_refuses_what_only_an_ingress_node_carries() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let directory = tempfile::tempdir().unwrap();
+        let address = loopback();
+        let config = configure(directory.path(), address);
+        let written = std::fs::read_to_string(&config).unwrap();
+        let start = written.find("ranges = [").unwrap();
+        let end = start + written[start..].find("]\n").unwrap() + 2;
+        std::fs::write(&config, format!("{}{}", &written[..start], &written[end..])).unwrap();
+        assert!(!std::fs::read_to_string(&config).unwrap().contains("ranges"));
+        let mut running = Running::start(
+            env!("CARGO_BIN_EXE_virtax-control"),
+            &["--config", config.to_str().unwrap()],
+        );
+        let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+        let proof = common::operator(&config).await;
+        led(&api, &proof).await;
+
+        let no_ingress = |status: tonic::Status| {
+            assert_eq!(status.code(), Code::NotFound, "{status:?}");
+            let _: virtax_cluster::proto::NoIngressNode =
+                virtax_program::failure_detail(&status, "virtax.cluster.NoIngressNode")
+                    .expect("refused as needing an ingress node");
+        };
+        let mut ranges = RangeClient::with_interceptor(api.clone(), proof.clone());
+        no_ingress(
+            ranges
+                .get(range::GetRequest {
+                    range: "edge".to_owned(),
+                })
+                .await
+                .unwrap_err(),
+        );
+        let listed = ranges
+            .list(range::ListRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(listed.ranges.is_empty());
+        let mut ports = PortClient::with_interceptor(api.clone(), proof.clone());
+        no_ingress(
+            ports
+                .allocate(port::AllocateRequest {
+                    range: "edge".to_owned(),
+                    protocol: Protocol::Tcp as i32,
+                    port: one(443),
+                    to: Some(Target {
+                        machine: "mch_1".to_owned(),
+                        net: "eth0".to_owned(),
+                        port: 8443,
+                    }),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err(),
+        );
+        let mut gateways = GatewayClient::with_interceptor(api.clone(), proof.clone());
+        no_ingress(
+            gateways
+                .create(gateway::CreateRequest {
+                    range: "edge".to_owned(),
+                    port: one(2222),
+                    to: Some("mch_1".to_owned()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err(),
+        );
+        let mut hosts = HostClient::with_interceptor(api.clone(), proof.clone());
+        no_ingress(
+            hosts
+                .create(host::CreateRequest {
+                    hostname: "app.example.com".to_owned(),
+                    to: Some(HostTarget {
+                        machine: "mch_1".to_owned(),
+                        port: 8080,
+                    }),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err(),
+        );
+        drop((ranges, ports, gateways, hosts));
+        assert!(running.stop().await.success());
+    })
+    .await
+    .expect("in time");
+}

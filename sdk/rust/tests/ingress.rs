@@ -585,6 +585,15 @@ fn table() -> Vec<Sent> {
         },
         Sent {
             code: Code::NotFound,
+            sentence: "the cluster has no ingress node: no outside address carries a public port, a gateway or a host",
+            name: "virtax.cluster.NoIngressNode",
+            detail: c::NoIngressNode {}.encode_to_vec(),
+            shown: &[],
+            class: Class::Missing,
+            is: |e| matches!(e, Error::Missing(Missing::NoIngressNode)),
+        },
+        Sent {
+            code: Code::NotFound,
             sentence: "no such public port",
             name: "virtax.cluster.NoSuchPort",
             detail: c::NoSuchPort {

@@ -550,6 +550,24 @@ impl ClusterSpec {
             }
         }
 
+        if self.ingress.is_empty() {
+            let carried: Vec<&str> = [
+                (!self.cluster.ranges.is_empty(), "[[cluster.ranges]]"),
+                (self.cluster.api.is_some(), "[cluster.api]"),
+                (self.cluster.console.is_some(), "[cluster.console]"),
+            ]
+            .into_iter()
+            .filter_map(|(said, what)| said.then_some(what))
+            .collect();
+            if !carried.is_empty() {
+                bail!(
+                    "the file says {} and has no [[ingress]] node: only an ingress node carries outside addresses and the hostnames on them; add an ingress node, or leave {} out for a cluster with no public port, gateway or host",
+                    carried.join(", "),
+                    if carried.len() == 1 { "it" } else { "them" }
+                );
+            }
+        }
+
         // Track (from, to, worker_name, pool_name) per normalized NVMe namespace NGUID so no two
         // workers accidentally allocate from overlapping ranges of the same shared namespace.
         let mut by_nguid: BTreeMap<String, Vec<(u64, u64, String, String)>> = BTreeMap::new();

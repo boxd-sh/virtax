@@ -759,6 +759,8 @@ pub enum Missing {
         /// The name given.
         range: RangeName,
     },
+    /// The cluster has no ingress node: no outside address carries a public port, a gateway or a host.
+    NoIngressNode,
     /// No such public port.
     NoSuchPort {
         /// The id given.
@@ -862,6 +864,9 @@ impl Missing {
             Self::NoLicense => "the cluster has no license",
             Self::NoSuchNode { .. } => "no such node",
             Self::NoSuchRange { .. } => "no such range",
+            Self::NoIngressNode => {
+                "the cluster has no ingress node: no outside address carries a public port, a gateway or a host"
+            }
             Self::NoSuchPort { .. } => "no such public port",
             Self::NoSuchGateway { .. } => "no such gateway",
             Self::NoSuchSshKey { .. } => "the gateway has no such key",
@@ -904,6 +909,7 @@ impl fmt::Display for Missing {
             Self::NoLicense => Said::new(self.reason()),
             Self::NoSuchNode { node } => Said::new(self.reason()).field("node", node),
             Self::NoSuchRange { range } => Said::new(self.reason()).field("range", range),
+            Self::NoIngressNode => Said::new(self.reason()),
             Self::NoSuchPort { port } => Said::new(self.reason()).field("port", port),
             Self::NoSuchGateway { gateway } => Said::new(self.reason()).field("gateway", gateway),
             Self::NoSuchSshKey { key } => Said::new(self.reason()).field("key", key),
@@ -2341,6 +2347,10 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
             Error::Missing(Missing::NoSuchRange {
                 range: it.range.into(),
             })
+        }
+        "virtax.cluster.NoIngressNode" => {
+            let _: cluster::NoIngressNode = decoded(bytes)?;
+            Error::Missing(Missing::NoIngressNode)
         }
         "virtax.cluster.NoSuchPort" => {
             let it: cluster::NoSuchPort = decoded(bytes)?;

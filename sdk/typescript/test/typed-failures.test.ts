@@ -44,6 +44,7 @@ const rows: Row[] = [
   ["no-such-node", "virtax.control.cluster.NoSuchNode", "missing", "no such node", {"node": "worker-1"}, {"class": "missing", "code": "no-such-node", "node": "worker-1", "message": "no such node"}],
   ["no-such-node", "virtax.cluster.NoSuchNode", "missing", "no such node", {"node": "worker-1"}, {"class": "missing", "code": "no-such-node", "node": "worker-1", "message": "no such node"}],
   ["no-such-range", "virtax.cluster.NoSuchRange", "missing", "no such range", {"range": "public"}, {"class": "missing", "code": "no-such-range", "range": "public", "message": "no such range"}],
+  ["no-ingress-node", "virtax.cluster.NoIngressNode", "missing", "the cluster has no ingress node: no outside address carries a public port, a gateway or a host", {}, {"class": "missing", "code": "no-ingress-node", "message": "the cluster has no ingress node: no outside address carries a public port, a gateway or a host"}],
   ["no-such-port", "virtax.cluster.NoSuchPort", "missing", "no such public port", {"port": "prt_1"}, {"class": "missing", "code": "no-such-port", "port": "prt_1", "message": "no such public port"}],
   ["no-such-device", "virtax.machine.NoSuchDevice", "missing", "the machine has no block or net of this name", {"name": "web"}, {"class": "missing", "code": "no-such-device", "name": "web", "message": "the machine has no block or net of this name"}],
   ["no-such-host", "virtax.cluster.NoSuchHost", "missing", "no such host", {"host": "hst_1"}, {"class": "missing", "code": "no-such-host", "host": "hst_1", "message": "no such host"}],
