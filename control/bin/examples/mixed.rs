@@ -529,7 +529,7 @@ async fn gic(at: &str, v3: &str, v2: &str, both: &str) -> Result<(), Failed> {
     ok(&format!("machine {} with a gic-v2 runs on {v2}", runs.id));
 
     let data = driving.image_disk(Some(Architecture::Arm64)).await?;
-    let plug = driving
+    let plugged = driving
         .machines
         .plug(machine::PlugRequest {
             machine: runs.id.clone(),
@@ -541,27 +541,32 @@ async fn gic(at: &str, v3: &str, v2: &str, both: &str) -> Result<(), Failed> {
                 })),
             }),
         })
-        .await
-        .err()
-        .ok_or("a device was plugged into a running arm64 machine")?;
-    let unplug = driving
+        .await?
+        .into_inner();
+    let unplugged = driving
         .machines
         .unplug(machine::UnplugRequest {
             machine: runs.id.clone(),
-            name: String::from("boot"),
+            name: String::from("data"),
         })
-        .await
-        .err()
-        .ok_or("a device was taken from a running arm64 machine")?;
-    for (what, refused) in [("plug", &plug), ("unplug", &unplug)] {
-        if detail::<model::NoPlugThere>(refused, "virtax.machine.NoPlugThere").is_none() {
-            return Err(format!("a {what} into a running arm64 machine: {refused:?}").into());
-        }
+        .await?
+        .into_inner();
+    let has = |placed: &cluster::Placed| {
+        placed
+            .shape
+            .iter()
+            .flat_map(|shape| &shape.devices)
+            .any(|device| {
+                matches!(&device.kind, Some(model::device::Kind::Block(block)) if block.name == "data")
+            })
+    };
+    if !has(&plugged) || has(&unplugged) {
+        return Err(format!(
+            "a plug and an unplug for the running arm64 machine: {plugged:?} {unplugged:?}"
+        )
+        .into());
     }
-    ok(&format!(
-        "a plug and an unplug for the running arm64 machine: {}",
-        plug.message()
-    ));
+    ok("a plug and an unplug for the running arm64 machine are taken");
 
     let refused = driving
         .machines

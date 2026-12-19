@@ -171,7 +171,6 @@ failures! {
     model::PointFailed => "virtax.machine.PointFailed", Conflict, "the point could not be kept, and never becomes ready";
     model::NoRoom => "virtax.machine.NoRoom", Exhausted, "no worker has room for the machine";
     model::NoFirmwareThere => "virtax.machine.NoFirmwareThere", Unavailable, "efi machines of arm64 are not there yet: the firmware for them is not part of virtax";
-    model::NoPlugThere => "virtax.machine.NoPlugThere", Unavailable, "a device is not plugged into or taken from an arm64 machine while it runs yet";
     model::OtherArchitecture => "virtax.machine.OtherArchitecture", Conflict, "the boot disk is of another architecture than the machine";
     model::GicV2Processors => "virtax.machine.GicV2Processors", Invalid, "a machine with a gic-v2 has at most 8 processors";
     model::NoInterruptControllerThere => "virtax.machine.NoInterruptControllerThere", Invalid, "only an arm64 machine has an interrupt controller to choose";
@@ -3765,7 +3764,6 @@ fn pluggable(machine: &proto::Placed) -> Result<(), Refusal> {
 
 fn plug(state: &mut State, change: proto::PlugDevice) -> Applied {
     let machine = machine_at(state, &change.machine)?;
-    architecture::plug_there(state, machine)?;
     pluggable(machine)?;
     let device = change.device.unwrap_or_default();
     let name = match &device.kind {
@@ -3894,7 +3892,6 @@ fn open_on(machine: &proto::Placed) -> Option<String> {
 
 fn unplug(state: &mut State, change: proto::UnplugDevice) -> Applied {
     if let Ok(machine) = machine_at(state, &change.machine) {
-        architecture::plug_there(state, machine)?;
         let after = nets(machine.shape.as_ref()).find(|net| net.name != change.name);
         let first = nets(machine.shape.as_ref()).next();
         if let Some(after) = after

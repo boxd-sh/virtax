@@ -33,23 +33,6 @@ fn said_none() -> Needs {
     }
 }
 
-/// Whether a device may come to or leave `placed` now, at the eighth rules:
-/// an arm64 machine takes and gives one up only while it is stopped and
-/// nothing has been asked of it, since its guest would not learn that the
-/// device came or went (NoPlugThere). Every machine below them is x86-64.
-pub fn plug_there(state: &State, placed: &proto::Placed) -> Result<(), Refusal> {
-    use virtax_machine::proto::Phase;
-    if !crate::rules::eighth(state) {
-        return Ok(());
-    }
-    let architecture = needs_of(placed).architecture;
-    let stopped = placed.phase() == Phase::Stopped && placed.wanted() == Phase::Stopped;
-    if architecture != Architecture::Arm64 as i32 || stopped {
-        return Ok(());
-    }
-    Err(model::NoPlugThere { architecture }.into())
-}
-
 /// What `member` has: x86-64 for a node that has not said.
 pub fn has_of(member: &proto::Member) -> Has {
     member.has.clone().unwrap_or(Has {

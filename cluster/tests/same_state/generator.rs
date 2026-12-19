@@ -2539,8 +2539,8 @@ impl Log {
 
     /// The interrupt controller at the eighth rules: an arm64 worker that
     /// gives both, a machine said to have a GICv2, one of too many
-    /// processors for it, the resize past 8, a device plugged into and one
-    /// taken from the running arm64 machine (refused), the worker then giving
+    /// processors for it, the resize past 8, a device plugged into the running
+    /// arm64 machine and its boot block asked away (BootBlockStays), the worker then giving
     /// a GICv2 alone, and a machine whose caller says none, which gets a GICv2.
     fn interrupt_controllers(&mut self) {
         let arm = model::Architecture::Arm64 as i32;
