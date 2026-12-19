@@ -9,7 +9,7 @@ use virtax_machine::proto as model;
 use crate::Error;
 use crate::client::Client;
 use crate::disk::Disk;
-use crate::ids::{DiskId, MachineId, PointId};
+use crate::ids::{DiskId, MachineId, NodeName, PointId};
 use crate::machine::{Inside, Shape};
 use crate::wire::{self, Describing, Matching, describing, matching, sends};
 
@@ -235,22 +235,25 @@ impl PointHandle {
     }
 
     /// Pins the point: the cluster keeps all of it, its memory, its state and each of its disks, on the own disk of
-    /// every worker of its architecture, so that a machine made from it wakes without reading the pool. Answered at
-    /// once, with the point as it is then; a point pinned already stays so.
+    /// every worker of its architecture, or of the workers named with [`PinPoint::on`], so that a machine made from
+    /// it wakes without reading the pool, and placement puts such a machine on a worker that has it when it can.
+    /// Answered at once, with the point as it is then; a point pinned already is kept where this pin says from then
+    /// on.
     ///
     /// # Errors
     ///
     /// [`Missing::NoSuchPoint`](crate::Missing::NoSuchPoint) when there is none of this id,
-    /// [`Unready::Point`](crate::Unready::Point) while it is being kept, and
-    /// [`Exhausted::NoRoomToPin`](crate::Exhausted::NoRoomToPin) when a worker's own disk has no room for all of
-    /// it: then nothing is pinned.
-    pub async fn pin(&self) -> Result<Point, Error> {
-        let request = api::PinRequest {
-            point: self.id.clone().into(),
+    /// [`Unready::Point`](crate::Unready::Point) while it is being kept,
+    /// [`Missing::NoSuchNode`](crate::Missing::NoSuchNode), [`Invalid::NotWorker`](crate::Invalid::NotWorker) and
+    /// [`Conflict::WorkerOtherArchitecture`](crate::Conflict::WorkerOtherArchitecture) for a worker named that is
+    /// none of its architecture, and [`Exhausted::NoRoomToPin`](crate::Exhausted::NoRoomToPin) when a worker's own
+    /// disk has no room for all of it: then nothing is pinned.
+    pub fn pin(&self) -> PinPoint {
+        PinPoint {
+            client: self.client.clone(),
+            id: self.id.clone(),
             on: Vec::new(),
-        };
-        let point = self.client.services.point.clone().pin(request).await?;
-        Point::from_wire(point.into_inner())
+        }
     }
 
     /// Stops keeping the point on every worker: each keeps what it has of it as any layer of the pool, while there is
@@ -280,6 +283,32 @@ impl PointHandle {
         Ok(removed.into_inner().removed.into())
     }
 }
+
+/// Pins a point: [`PointHandle::pin`].
+#[derive(Clone, Debug)]
+#[must_use = "a point is pinned only when this is awaited"]
+pub struct PinPoint {
+    client: Client,
+    id: PointId,
+    on: Vec<NodeName>,
+}
+
+impl PinPoint {
+    /// A worker to keep it on; call once for each. Every worker of its architecture when none is named.
+    pub fn on(mut self, worker: impl Into<NodeName>) -> Self {
+        self.on.push(worker.into());
+        self
+    }
+}
+
+sends!(PinPoint => Point, |this| {
+    let request = api::PinRequest {
+        point: this.id.into(),
+        on: this.on.into_iter().map(String::from).collect(),
+    };
+    let point = this.client.services.point.clone().pin(request).await?;
+    Point::from_wire(point.into_inner())
+});
 
 /// Changes a point's name, labels or tags: [`PointHandle::update`]. What is given replaces what it had, whole.
 #[derive(Clone, Debug)]

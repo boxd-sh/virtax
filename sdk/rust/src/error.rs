@@ -1071,6 +1071,15 @@ pub enum Conflict {
         /// The machine's.
         machine: Architecture,
     },
+    /// A worker named in a pin is of another architecture than what is pinned: nothing is pinned.
+    WorkerOtherArchitecture {
+        /// The worker.
+        worker: NodeName,
+        /// The worker's architecture.
+        architecture: Architecture,
+        /// The architecture of what was to be pinned.
+        pinned: Architecture,
+    },
     /// The worker the machine is on has no endpoint in the fabric with a session up.
     NoEndpointThere {
         /// The worker.
@@ -1279,6 +1288,9 @@ impl Conflict {
             Self::OtherArchitecture { .. } => {
                 "the boot disk is of another architecture than the machine"
             }
+            Self::WorkerOtherArchitecture { .. } => {
+                "the worker is of another architecture than what is pinned"
+            }
             Self::NetConnected { .. } => {
                 "the net is on a connected network, which the outside reaches through the fabric it is connected to"
             }
@@ -1376,6 +1388,14 @@ impl fmt::Display for Conflict {
             Self::NetConnected { machine, net } => Said::new(self.reason())
                 .field("machine", machine)
                 .field("net", net),
+            Self::WorkerOtherArchitecture {
+                worker,
+                architecture,
+                pinned,
+            } => Said::new(self.reason())
+                .field("worker", worker)
+                .field("architecture", architecture)
+                .field("pinned", pinned),
             Self::NoEndpointThere { node } => Said::new(self.reason()).field("node", node),
             Self::NoInit { machine } => Said::new(self.reason()).field("machine", machine),
             Self::BootBlockStays { block } => Said::new(self.reason()).field("block", block),
@@ -2598,6 +2618,14 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
                 disk: DiskId::from(it.disk.clone()),
                 disk_architecture: Architecture::of_wire(it.disk_architecture)?,
                 machine: Architecture::of_wire(it.machine)?,
+            })
+        }
+        "virtax.machine.WorkerOtherArchitecture" => {
+            let it: model::WorkerOtherArchitecture = decoded(bytes)?;
+            Error::Conflict(Conflict::WorkerOtherArchitecture {
+                worker: it.worker.into(),
+                architecture: Architecture::of_wire(it.architecture)?,
+                pinned: Architecture::of_wire(it.pinned)?,
             })
         }
         "virtax.machine.NoFirmwareThere" => {

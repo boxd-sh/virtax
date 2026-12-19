@@ -59,9 +59,11 @@ pub struct ImageSays {
 pub struct Pinned {
     /// The workers that have all of it on their own disks now.
     pub on: Vec<NodeName>,
-    /// How many workers of its architecture the cluster has: it is on every one when `on` names that many, and on none
-    /// yet while the cluster has no such worker. A disk that says no architecture, one made empty or from a URL, is
-    /// kept on every worker of the cluster, and this counts them all.
+    /// The workers it is pinned to, when it was pinned to some and not to all.
+    pub to: Option<Vec<NodeName>>,
+    /// How many workers it is to be on: those it was pinned to, or else every worker of its architecture the cluster
+    /// has. It is on all of them when `on` names that many, and on none yet while there is no such worker. A disk
+    /// that says no architecture, one made empty or from a URL, is kept on every worker of the cluster.
     pub workers: u32,
     /// Why a worker has not all of it yet, in words, when that is known: it is being fetched, or that worker's own
     /// disk has no room for it.
@@ -72,6 +74,8 @@ impl Pinned {
     pub(crate) fn from_wire(pinned: Option<model::Pinned>) -> Option<Self> {
         pinned.map(|pinned| Self {
             on: pinned.on.into_iter().map(NodeName::from).collect(),
+            to: (!pinned.to.is_empty())
+                .then(|| pinned.to.into_iter().map(NodeName::from).collect()),
             workers: pinned.workers,
             waiting: pinned.waiting.and_then(wire::some),
         })
@@ -321,23 +325,25 @@ impl DiskHandle {
     }
 
     /// Pins the disk: the cluster keeps all of it, every layer it reads from, on the own disk of every worker of its
-    /// architecture, so that a machine made from it starts without reading the pool. Of a disk that is not frozen,
-    /// only what no longer changes is kept. Answered at once, with the disk as it is then; a disk pinned already
-    /// stays so.
+    /// architecture, or of the workers named with [`PinDisk::on`], so that a machine made from it starts without
+    /// reading the pool, and placement puts such a machine on a worker that has it when it can. Of a disk that is
+    /// not frozen, only what no longer changes is kept. Answered at once, with the disk as it is then; a disk pinned
+    /// already is kept where this pin says from then on.
     ///
     /// # Errors
     ///
     /// [`Missing::NoSuchDisk`](crate::Missing::NoSuchDisk) when there is none of this id,
-    /// [`Unready::Disk`](crate::Unready::Disk) while it is being made, and
-    /// [`Exhausted::NoRoomToPin`](crate::Exhausted::NoRoomToPin) when a worker's own disk has no room for all of
-    /// it: then nothing is pinned.
-    pub async fn pin(&self) -> Result<Disk, Error> {
-        let request = api::PinRequest {
-            disk: self.id.clone().into(),
+    /// [`Unready::Disk`](crate::Unready::Disk) while it is being made,
+    /// [`Missing::NoSuchNode`](crate::Missing::NoSuchNode), [`Invalid::NotWorker`](crate::Invalid::NotWorker) and
+    /// [`Conflict::WorkerOtherArchitecture`](crate::Conflict::WorkerOtherArchitecture) for a worker named that is
+    /// none of its architecture, and [`Exhausted::NoRoomToPin`](crate::Exhausted::NoRoomToPin) when a worker's own
+    /// disk has no room for all of it: then nothing is pinned.
+    pub fn pin(&self) -> PinDisk {
+        PinDisk {
+            client: self.client.clone(),
+            id: self.id.clone(),
             on: Vec::new(),
-        };
-        let disk = self.client.services.disk.clone().pin(request).await?;
-        Ok(Disk::from_wire(disk.into_inner()))
+        }
     }
 
     /// Stops keeping the disk on every worker: each keeps what it has of it as any layer of the pool, while there is
@@ -368,6 +374,32 @@ impl DiskHandle {
         Ok(removed.into_inner().removed.into())
     }
 }
+
+/// Pins a disk: [`DiskHandle::pin`].
+#[derive(Clone, Debug)]
+#[must_use = "a disk is pinned only when this is awaited"]
+pub struct PinDisk {
+    client: Client,
+    id: DiskId,
+    on: Vec<NodeName>,
+}
+
+impl PinDisk {
+    /// A worker to keep it on; call once for each. Every worker of its architecture when none is named.
+    pub fn on(mut self, worker: impl Into<NodeName>) -> Self {
+        self.on.push(worker.into());
+        self
+    }
+}
+
+sends!(PinDisk => Disk, |this| {
+    let request = api::PinRequest {
+        disk: this.id.into(),
+        on: this.on.into_iter().map(String::from).collect(),
+    };
+    let disk = this.client.services.disk.clone().pin(request).await?;
+    Ok(Disk::from_wire(disk.into_inner()))
+});
 
 /// Makes an empty disk: [`Disks::create`].
 #[derive(Clone, Debug)]
