@@ -2152,6 +2152,25 @@ if [ "$role" = "worker" ]; then
     fi
 fi
 
+# Where the host's forwarding is read and kept: the host's own root unless a test gives another.
+forward_root=${VIRTAX_FORWARD_ROOT:-}
+
+# A worker's host and an ingress node's host forward packets between their cards: no machine reaches the outside
+# through them, and nothing from the outside reaches a machine, while it is off. A host that forwards already is left
+# as it is; one that does not is made to now and, by a file of virtax's own in /etc/sysctl.d, after every restart, in
+# a cluster of several hosts as on a single node.
+ensure_forwarding() {
+    local proc="$forward_root/proc/sys/net/ipv4/ip_forward"
+    local file="$forward_root/etc/sysctl.d/60-virtax-forward.conf"
+    if [ "$(cat "$proc" 2>/dev/null)" = 1 ]; then
+        say "this host forwards packets already: left as it is"
+        return 0
+    fi
+    put_text "$file" 0644 $'net.ipv4.ip_forward = 1\n'
+    printf '1\n' >"$proc"
+    say "this host did not forward packets: forwarding turned on (net.ipv4.ip_forward = 1), and kept across a restart by ${file#"$forward_root"}"
+}
+
 mkdir -p /etc/virtax /var/lib/virtax /usr/share/virtax
 chmod 0700 /etc/virtax
 
@@ -2170,6 +2189,7 @@ if [ "$role" = "worker" ]; then
     ensure_amd_avic
     ensure_intel_apicv
     ensure_bpffs
+    ensure_forwarding
     install_guest_bundle
     if [ -s /etc/virtax/endpoint.env ]; then
         ensure_endpoint
@@ -2180,6 +2200,7 @@ fi
 
 if [ "$role" = "ingress" ]; then
     ensure_bpffs
+    ensure_forwarding
 fi
 
 if [ -s /etc/virtax/single-node.env ]; then

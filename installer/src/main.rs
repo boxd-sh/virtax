@@ -18,6 +18,8 @@ mod failure;
 #[cfg(test)]
 mod follows_tests;
 #[cfg(test)]
+mod forward_tests;
+#[cfg(test)]
 mod join_tests;
 #[cfg(test)]
 mod kernels_tests;
