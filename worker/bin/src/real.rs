@@ -2978,6 +2978,10 @@ fn machine_of(
             .arriving
             .as_ref()
             .map(|arriving| NodeName::from(arriving.from.as_str())),
+        move_called_off: placed
+            .called_off
+            .as_ref()
+            .is_some_and(|off| off.doing() == cluster::Doing::Move),
         begin: begin(placed, secrets),
         regions: agreed
             .table::<virtax_cluster::state::Regions>()
