@@ -5,8 +5,9 @@
 # vmm's v2m frame; saves it, carries it on in a second vmm, and resizes its processors. About a minute a run.
 #   worker/vmm/try/gic-v2-emulated [IMAGE]
 # IMAGE is the arm64 guest kernel (guest/linux/build's Image); without it the script builds it. VIRTAX_TRY_MOST sets
-# the machine's most processors, 4 unless it says another, to 8. Needs qemu-system-aarch64, the aarch64 cross gcc
-# (gcc-aarch64-linux-gnu) on an x86-64 machine, mkfs.ext4, cpio, zstd, dpkg-deb, python3 and curl; installs nothing.
+# the machine's most processors, 4 unless it says another, to 8; VIRTAX_LOG the vmm's log, info unless it says
+# another. Needs qemu-system-aarch64, the aarch64 cross gcc (gcc-aarch64-linux-gnu) on an x86-64 machine, mkfs.ext4,
+# cpio, zstd, dpkg-deb, python3 and curl; installs nothing.
 # The emulated host's kernel, busybox and modules, and every package it runs, come from Ubuntu's archive, each
 # checked by its sha256: the kernel's three by the sums below, the packages by those of the archive's index.
 set -euo pipefail
@@ -158,7 +159,7 @@ for module in vhost_iotlb vhost tap vhost_net; do insmod /ko/\$module.ko; done
 /usr/bin/ip tuntap add dev virtax-tap0 mode tap multi_queue vnet_hdr
 /usr/bin/ip addr add 192.168.77.1/24 dev virtax-tap0
 /usr/bin/ip link set virtax-tap0 up
-env TMPDIR=/tmp VIRTAX_LOG=\${VIRTAX_LOG:-info} VIRTAX_TRY_KERNEL=/guest-Image VIRTAX_TRY_ROOT=/root.ext4 \\
+env TMPDIR=/tmp VIRTAX_LOG=${VIRTAX_LOG:-info} VIRTAX_TRY_KERNEL=/guest-Image VIRTAX_TRY_ROOT=/root.ext4 \\
     VIRTAX_TRY_TAP=virtax-tap0 VIRTAX_TRY_ADDRESS=192.168.77.2 VIRTAX_TRY_MOST=$most \\
     /gic_v2 --ignored --nocapture --test-threads 1
 echo "gic-v2-emulated: the test ended with \$?"

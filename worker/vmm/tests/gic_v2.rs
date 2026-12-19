@@ -548,6 +548,7 @@ async fn a_machine_with_a_gic_v2_boots_carries_on_and_resizes() {
                 .collect();
             assert_eq!(counts.len(), usize::from(cpus), "{timer}");
             assert!(counts.iter().all(|count| *count > 0), "{timer}");
+            stopped_by_itself(&mut console, &vm, cpus).await;
         }
         if let Some((_, address)) = &network {
             ping(address);
@@ -561,4 +562,42 @@ async fn a_machine_with_a_gic_v2_boots_carries_on_and_resizes() {
     }
     stop.cancel();
     serving.await.unwrap().unwrap();
+}
+
+/// The machine stops its highest processor by itself (PSCI CPU_OFF), and a
+/// shrink by one then takes it at once: nothing waits for the machine to
+/// give up a processor it no longer runs (worker/vmm/vmm.ts, orders.resize).
+async fn stopped_by_itself(console: &mut Console, vm: &Arc<Vm>, cpus: u8) {
+    let highest = cpus - 1;
+    let fewer = format!("0-{}", highest - 1);
+    console
+        .run(
+            vm,
+            &format!(
+                "echo 0 >/sys/devices/system/cpu/cpu{highest}/online; cat /sys/devices/system/cpu/online"
+            ),
+            "stopped",
+        )
+        .await;
+    let asked = Instant::now();
+    let resizing = vm.clone();
+    tokio::task::spawn_blocking(move || resizing.resize_processors(highest))
+        .await
+        .expect("the resize ends")
+        .expect("the processors change");
+    let took = asked.elapsed();
+    let size = vm.size();
+    let online = console
+        .run(vm, "cat /sys/devices/system/cpu/online", "online")
+        .await;
+    println!(
+        "virtax-try: the machine stopped processor {highest} by itself; a shrink to {highest} answered in {took:?}, the vmm has {} processors: {online}",
+        size.cpus
+    );
+    assert!(
+        took < Duration::from_secs(2),
+        "the shrink waited for a processor the machine no longer runs: {took:?}"
+    );
+    assert_eq!(size.cpus, u32::from(highest));
+    assert_eq!(online.split_whitespace().nth(2), Some(fewer.as_str()));
 }
