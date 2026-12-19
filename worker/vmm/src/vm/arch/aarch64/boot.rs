@@ -4,6 +4,7 @@ use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 use super::image::{HEADER, Header};
 use super::{layout, tree};
+use crate::fitting::InterruptController;
 
 pub struct Kernel<'a> {
     pub kernel: &'a HostFile,
@@ -24,6 +25,7 @@ pub fn load(
     made: u8,
     windows: &[(u64, u64)],
     kernel: &Kernel<'_>,
+    controller: InterruptController,
 ) -> anyhow::Result<Loaded> {
     let image = std::fs::read(kernel.kernel.as_path())
         .with_context(|| format!("cannot read the kernel {}", kernel.kernel))?;
@@ -72,6 +74,7 @@ pub fn load(
         command_line: kernel.command_line,
         initramfs,
         windows,
+        controller,
     })?;
     anyhow::ensure!(
         u64::try_from(bytes.len())? <= layout::DEVICE_TREE_MAX,

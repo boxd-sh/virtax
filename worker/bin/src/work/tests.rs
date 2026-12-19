@@ -1199,7 +1199,7 @@ impl Vmm for FakeVmm {
             return Err(Status::unavailable("this vmm holds no taps"));
         }
         self.0.lock().unwrap().held_taps = taps;
-        Ok(Response::new(vmm::Spare {}))
+        Ok(Response::new(vmm::Spare::default()))
     }
 
     async fn holding(
@@ -1235,7 +1235,7 @@ impl Vmm for FakeVmm {
         }
         let holding = match self.busy() {
             Ok(busy) => vmm::holding_answer::Holding::Busy(Box::new(busy.into_inner())),
-            Err(_) => vmm::holding_answer::Holding::Spare(vmm::Spare {}),
+            Err(_) => vmm::holding_answer::Holding::Spare(vmm::Spare::default()),
         };
         Ok(Response::new(vmm::HoldingAnswer {
             holding: Some(holding),

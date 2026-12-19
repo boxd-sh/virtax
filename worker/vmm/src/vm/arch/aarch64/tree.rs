@@ -5,9 +5,11 @@
 
 use super::fdt::{Tree, Unfinished};
 use super::layout;
+use crate::proto::saved::InterruptController;
 
 const GIC: u32 = 1;
 const ITS: u32 = 2;
+const V2M: u32 = 4;
 const PERIPHERAL_CLOCK: u32 = 3;
 const PERIPHERAL_HZ: u32 = 24_000_000;
 const SPI: u32 = 0;
@@ -28,6 +30,7 @@ pub struct Machine<'a> {
     pub command_line: &'a str,
     pub initramfs: Option<(u64, u64)>,
     pub windows: &'a [(u64, u64)],
+    pub controller: InterruptController,
 }
 
 /// The affinity KVM gives processor `id` when it is made (reset_mpidr in
@@ -99,35 +102,23 @@ pub fn write(machine: &Machine<'_>) -> Result<Vec<u8>, Unfinished> {
     tree.begin("timer");
     tree.text("compatible", "arm,armv8-timer");
     tree.empty("always-on");
+    // A GICv2's PPI names the processors it reaches in bits 15:8 of its flags
+    // (GIC_CPU_MASK_SIMPLE, the arm,gic binding); a GICv3's does not.
+    let reach = match machine.controller {
+        InterruptController::GicV3 => 0,
+        InterruptController::GicV2 => ((1_u32 << machine.made.min(8)) - 1) << 8,
+    };
     let timers: Vec<u32> = TIMER_PPIS
         .iter()
-        .flat_map(|ppi| [PPI, *ppi, LEVEL_HIGH])
+        .flat_map(|ppi| [PPI, *ppi, LEVEL_HIGH | reach])
         .collect();
     tree.cells("interrupts", &timers);
     tree.end();
 
-    tree.begin(&format!("intc@{:x}", layout::GIC_DISTRIBUTOR));
-    tree.text("compatible", "arm,gic-v3");
-    tree.empty("interrupt-controller");
-    tree.cell("#interrupt-cells", 3);
-    tree.cell("#address-cells", 2);
-    tree.cell("#size-cells", 2);
-    tree.empty("ranges");
-    let mut reg = pair(layout::GIC_DISTRIBUTOR, layout::GIC_DISTRIBUTOR_SIZE);
-    reg.extend(pair(
-        layout::GIC_REDISTRIBUTORS,
-        layout::redistributors(machine.made),
-    ));
-    tree.cells("reg", &reg);
-    tree.cell("phandle", GIC);
-    tree.begin(&format!("its@{:x}", layout::GIC_ITS));
-    tree.text("compatible", "arm,gic-v3-its");
-    tree.empty("msi-controller");
-    tree.cell("#msi-cells", 1);
-    tree.cells("reg", &pair(layout::GIC_ITS, layout::GIC_ITS_SIZE));
-    tree.cell("phandle", ITS);
-    tree.end();
-    tree.end();
+    match machine.controller {
+        InterruptController::GicV3 => gic_v3(&mut tree, machine),
+        InterruptController::GicV2 => gic_v2(&mut tree),
+    }
 
     tree.begin(&format!("uart@{:x}", layout::SERIAL));
     tree.text("compatible", "ns16550a");
@@ -189,11 +180,66 @@ pub fn write(machine: &Machine<'_>) -> Result<Vec<u8>, Unfinished> {
         })
         .collect();
     tree.cells("ranges", &ranges);
-    tree.cells("msi-map", &[0, ITS, 0, DEVICE_IDS]);
+    match machine.controller {
+        InterruptController::GicV3 => tree.cells("msi-map", &[0, ITS, 0, DEVICE_IDS]),
+        InterruptController::GicV2 => tree.cell("msi-parent", V2M),
+    }
     tree.end();
 
     tree.end();
     tree.finish()
+}
+
+/// The GICv3 and its ITS (arm,gic-v3 and arm,gic-v3-its).
+fn gic_v3(tree: &mut Tree, machine: &Machine<'_>) {
+    tree.begin(&format!("intc@{:x}", layout::GIC_DISTRIBUTOR));
+    tree.text("compatible", "arm,gic-v3");
+    tree.empty("interrupt-controller");
+    tree.cell("#interrupt-cells", 3);
+    tree.cell("#address-cells", 2);
+    tree.cell("#size-cells", 2);
+    tree.empty("ranges");
+    let mut reg = pair(layout::GIC_DISTRIBUTOR, layout::GIC_DISTRIBUTOR_SIZE);
+    reg.extend(pair(
+        layout::GIC_REDISTRIBUTORS,
+        layout::redistributors(machine.made),
+    ));
+    tree.cells("reg", &reg);
+    tree.cell("phandle", GIC);
+    tree.begin(&format!("its@{:x}", layout::GIC_ITS));
+    tree.text("compatible", "arm,gic-v3-its");
+    tree.empty("msi-controller");
+    tree.cell("#msi-cells", 1);
+    tree.cells("reg", &pair(layout::GIC_ITS, layout::GIC_ITS_SIZE));
+    tree.cell("phandle", ITS);
+    tree.end();
+    tree.end();
+}
+
+/// The GICv2 (arm,cortex-a15-gic: the distributor and the CPU interface)
+/// and its GICv2m frame (arm,gic-v2m-frame), which says its SPIs itself as
+/// well as in its MSI_TYPER.
+fn gic_v2(tree: &mut Tree) {
+    tree.begin(&format!("intc@{:x}", layout::GIC_DISTRIBUTOR));
+    tree.text("compatible", "arm,cortex-a15-gic");
+    tree.empty("interrupt-controller");
+    tree.cell("#interrupt-cells", 3);
+    tree.cell("#address-cells", 2);
+    tree.cell("#size-cells", 2);
+    tree.empty("ranges");
+    let mut reg = pair(layout::GIC_DISTRIBUTOR, layout::GIC_V2_DISTRIBUTOR_SIZE);
+    reg.extend(pair(layout::GIC_V2_CPU, layout::GIC_V2_CPU_SIZE));
+    tree.cells("reg", &reg);
+    tree.cell("phandle", GIC);
+    tree.begin(&format!("v2m@{:x}", layout::GIC_V2M));
+    tree.text("compatible", "arm,gic-v2m-frame");
+    tree.empty("msi-controller");
+    tree.cells("reg", &pair(layout::GIC_V2M, layout::GIC_V2M_SIZE));
+    tree.cell("arm,msi-base-spi", layout::V2M_FIRST_SPI);
+    tree.cell("arm,msi-num-spis", layout::V2M_SPIS);
+    tree.cell("phandle", V2M);
+    tree.end();
+    tree.end();
 }
 
 #[cfg(test)]
@@ -208,6 +254,7 @@ mod tests {
             command_line: "console=ttyS0",
             initramfs: Some((0xa000_0000, 0xa010_0000)),
             windows,
+            controller: InterruptController::GicV3,
         }
     }
 
@@ -252,6 +299,75 @@ mod tests {
             );
         }
         assert!(!contains(&bytes, b"cpu@102\0"));
+    }
+
+    #[test]
+    fn a_machine_with_a_gic_v2_has_its_gic_and_its_frame_and_nothing_of_a_gic_v3() {
+        let windows = [(layout::MMIO32, layout::MMIO32_SIZE)];
+        let bytes = write(&Machine {
+            cpus: 4,
+            made: 8,
+            controller: InterruptController::GicV2,
+            ..machine(&windows)
+        })
+        .unwrap();
+        for needle in [
+            &b"arm,cortex-a15-gic\0"[..],
+            b"arm,gic-v2m-frame\0",
+            b"msi-controller\0",
+            b"msi-parent\0",
+            b"arm,msi-base-spi\0",
+            b"arm,msi-num-spis\0",
+            b"v2m@8020000\0",
+        ] {
+            assert!(
+                contains(&bytes, needle),
+                "{}",
+                String::from_utf8_lossy(needle)
+            );
+        }
+        for absent in [&b"arm,gic-v3\0"[..], b"arm,gic-v3-its\0", b"msi-map\0"] {
+            assert!(
+                !contains(&bytes, absent),
+                "{}",
+                String::from_utf8_lossy(absent)
+            );
+        }
+        let mut reg = Vec::new();
+        for cell in pair(layout::GIC_DISTRIBUTOR, layout::GIC_V2_DISTRIBUTOR_SIZE)
+            .into_iter()
+            .chain(pair(layout::GIC_V2_CPU, layout::GIC_V2_CPU_SIZE))
+        {
+            reg.extend_from_slice(&cell.to_be_bytes());
+        }
+        assert!(
+            contains(&bytes, &reg),
+            "the distributor and the CPU interface"
+        );
+        let mut timer = Vec::new();
+        for cell in [PPI, 13, LEVEL_HIGH | (0xff << 8)] {
+            timer.extend_from_slice(&cell.to_be_bytes());
+        }
+        assert!(
+            contains(&bytes, &timer),
+            "the timer reaches all 8 processors"
+        );
+    }
+
+    #[test]
+    fn a_machine_with_a_gic_v3_is_given_the_tree_it_was_given_before() {
+        let windows = [(layout::MMIO32, layout::MMIO32_SIZE)];
+        let bytes = write(&machine(&windows)).unwrap();
+        assert!(!contains(&bytes, b"arm,cortex-a15-gic\0"));
+        assert!(!contains(&bytes, b"msi-parent\0"));
+        let mut timer = Vec::new();
+        for cell in [PPI, 13, LEVEL_HIGH] {
+            timer.extend_from_slice(&cell.to_be_bytes());
+        }
+        assert!(
+            contains(&bytes, &timer),
+            "no processor mask on a GICv3's PPIs"
+        );
     }
 
     #[test]

@@ -128,7 +128,7 @@ fn transport_of(
     memory: GuestMemoryMmap,
 ) -> Transport {
     let vm = crate::vm::arch::machine_for_tests();
-    let routes = Arc::new(Routes::new(Arc::new(vm)).expect("routes"));
+    let routes = Arc::new(Routes::new(Arc::new(vm), Default::default()).expect("routes"));
     Transport::new(
         label,
         Box::new(Taking {

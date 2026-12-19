@@ -15,7 +15,7 @@ use super::layout;
 
 pub const LINES: u32 = 32;
 
-pub struct Irqchip {
+pub struct V3 {
     pub(super) gic: DeviceFd,
     pub(super) its: DeviceFd,
     pub(super) cpus: std::sync::OnceLock<u8>,
@@ -50,7 +50,7 @@ fn at(device: &DeviceFd, kind: u32, address: &u64) -> anyhow::Result<()> {
     )
 }
 
-pub fn create(vm: &VmFd) -> anyhow::Result<Irqchip> {
+pub fn create(vm: &VmFd) -> anyhow::Result<V3> {
     let gic = device(vm, kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V3, "GICv3")?;
     at(&gic, KVM_VGIC_V3_ADDR_TYPE_DIST, &layout::GIC_DISTRIBUTOR)?;
     at(
@@ -71,14 +71,14 @@ pub fn create(vm: &VmFd) -> anyhow::Result<Irqchip> {
         vm.check_extension(Cap::MsiDevid),
         "this host's KVM cannot route a message interrupt by its device (KVM_CAP_MSI_DEVID)"
     );
-    Ok(Irqchip {
+    Ok(V3 {
         gic,
         its,
         cpus: std::sync::OnceLock::new(),
     })
 }
 
-pub fn ready(irqchip: &Irqchip, cpus: u8) -> anyhow::Result<()> {
+pub fn ready(irqchip: &V3, cpus: u8) -> anyhow::Result<()> {
     let _ = irqchip.cpus.set(cpus);
     set(
         &irqchip.gic,
@@ -110,7 +110,7 @@ pub(super) mod saved {
     use kvm_ioctls::DeviceFd;
 
     use super::super::{layout, tree};
-    use super::{Irqchip, LINES, set};
+    use super::{LINES, V3, set};
     use crate::proto::saved::{GicDevice, GicRegister};
 
     const ITS_CONTROL: u64 = 0x0;
@@ -243,7 +243,7 @@ pub(super) mod saved {
         places
     }
 
-    fn device(irqchip: &Irqchip, which: GicDevice) -> &DeviceFd {
+    fn device(irqchip: &V3, which: GicDevice) -> &DeviceFd {
         match which {
             GicDevice::Distributor => &irqchip.gic,
             GicDevice::Translation => &irqchip.its,
@@ -276,7 +276,7 @@ pub(super) mod saved {
         set(device, KVM_DEV_ARM_VGIC_GRP_CTRL, u64::from(what), 0)
     }
 
-    pub fn save(irqchip: &Irqchip, cpus: u8) -> anyhow::Result<Vec<GicRegister>> {
+    pub fn save(irqchip: &V3, cpus: u8) -> anyhow::Result<Vec<GicRegister>> {
         control(&irqchip.its, KVM_DEV_ARM_ITS_SAVE_TABLES).map_err(|error| {
             error.context("cannot write the ITS's tables into the machine's memory")
         })?;
@@ -297,7 +297,7 @@ pub(super) mod saved {
             .collect())
     }
 
-    pub fn restore(irqchip: &Irqchip, saved: &[GicRegister]) -> anyhow::Result<()> {
+    pub fn restore(irqchip: &V3, saved: &[GicRegister]) -> anyhow::Result<()> {
         for register in saved {
             let which = GicDevice::try_from(register.device)
                 .map_err(|_| anyhow::anyhow!("the state names an unknown part of the GIC"))?;
