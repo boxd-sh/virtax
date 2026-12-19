@@ -3,7 +3,7 @@ import type { NodeName, Placed } from "../types/cluster";
 import type { NoSuchNode, NotWorker } from "../types/control";
 import type { Chunk } from "../types/init";
 import type { Architecture, BlockName, MachineAddress, MachineId, NetName, NoSuchMachine, Phase, WrongPhase } from "../types/machine";
-import { needed, type AddressTaken, type GicV2Processors, type InterruptController, type Needs, type NoInterruptControllerThere, type NotOfTheNetwork, type OtherArchitecture, type Size, type Device, type DiskFrozen, type DiskInUse, type Inside, type NoRoom, type NoSuchDisk, type NoSuchNetwork, type NoSuchSecret, type NoSuchStore, type NotReady, type SecretRef } from "../types/model";
+import { needed, type AddressTaken, type GicV2Processors, type InterruptController, type Needs, type NoInterruptControllerThere, type NoPlugThere, type NotOfTheNetwork, type OtherArchitecture, type Size, type Device, type DiskFrozen, type DiskInUse, type Inside, type NoRoom, type NoSuchDisk, type NoSuchNetwork, type NoSuchSecret, type NoSuchStore, type NotReady, type SecretRef } from "../types/model";
 import type { NoSuchGuestService } from "../types/services";
 import { read, stream, write, type Ctx } from "./answer";
 import { diskFrozen, noSuchDisk, secretMissing, user } from "./disk";
@@ -105,6 +105,14 @@ function node(world: World, name: NodeName): NoSuchNode | NotWorker | undefined 
   if (member?.kind === "worker") return undefined;
   if (member || world.controls.some((each) => each.name === name)) return { failure: "invalid", reason: "the node is not a worker", node: name };
   return { failure: "missing", reason: "no such node", node: name };
+}
+
+/** An arm64 machine takes and gives up a device only while it is stopped and nothing is asked of it. */
+function noPlugThere(world: World, machine: MachineId): NoPlugThere | undefined {
+  const placed = world.machines.find((each) => each.id === machine);
+  if (!placed || needed(placed) !== "arm64") return undefined;
+  if (placed.phase === "stopped" && placed.wanted === "stopped" && !moving(placed)) return undefined;
+  return { failure: "unavailable", reason: "a device is not plugged into or taken from an arm64 machine while it runs yet", architecture: "arm64" };
 }
 
 export function found(world: World, machine: MachineId): Placed | NoSuchMachine {
@@ -361,6 +369,8 @@ export function machineArea(ctx: Ctx): Api["machine"] {
       }),
     plug: (request) =>
       write(ctx, (world) => {
+        const notThere = noPlugThere(world, request.machine);
+        if (notThere) return notThere;
         const machine = phased(world, request.machine, ["running", "stopped"]);
         if ("failure" in machine) return machine;
         if (machine.shape.devices.some((device) => device.name === request.device.name)) {
@@ -374,6 +384,8 @@ export function machineArea(ctx: Ctx): Api["machine"] {
       }),
     unplug: (request) =>
       write(ctx, (world) => {
+        const notThere = noPlugThere(world, request.machine);
+        if (notThere) return notThere;
         const machine = phased(world, request.machine, ["running", "stopped"]);
         if ("failure" in machine) return machine;
         if (request.name === "boot") return { failure: "conflict" as const, reason: "a machine cannot lose the block it starts from" as const, block: request.name };
