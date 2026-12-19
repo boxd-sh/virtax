@@ -323,7 +323,12 @@ fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSen
         match gate.wanted_by(id) {
             Wanted::Run => {}
             Wanted::Pause => {
-                settle(&mut lock(&cell));
+                let mut vcpu = lock(&cell);
+                // A start the machine was answered SUCCESS for is applied
+                // before the pause, so that a state taken now has it.
+                buses.psci.before_run(id, &vcpu);
+                settle(&mut vcpu);
+                drop(vcpu);
                 match gate.park(id) {
                     Wanted::Stop => break None,
                     _ => continue,

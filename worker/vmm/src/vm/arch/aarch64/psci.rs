@@ -128,7 +128,10 @@ impl Psci {
             Ok(())
         })();
         if let Err(error) = started {
-            tracing::warn!(processor = id, %error, "cannot start a processor the machine asked for");
+            tracing::warn!(processor = id, %error, "cannot start a processor the machine asked for; it may ask again");
+            if let Some(on) = self.on.get(id) {
+                on.store(false, Ordering::SeqCst);
+            }
         }
     }
 
