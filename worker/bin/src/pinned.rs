@@ -11,6 +11,9 @@ use crate::state::AnyLayer;
 
 /// What the link to the storage server says about pins, as it stands.
 pub struct Said<'a> {
+    /// Whether this worker's view is current ([`Cluster::follows_now`]):
+    /// nothing is unpinned from a view that may lack what was agreed.
+    pub current: bool,
     pub conversation: u64,
     pub keeps_pins: bool,
     pub pinned: &'a BTreeMap<AnyLayer, PinnedHere>,
@@ -32,6 +35,8 @@ impl Pinning {
     /// what it was told; else what joined and what left. What the server says
     /// it keeps pinned and is not wanted, as one left pinned while this
     /// worker's program was not running, is unpinned once a conversation.
+    /// Nothing is unpinned while the view is not current: a view not caught
+    /// up after a start may name no pins, and an unpin throws a copy away.
     pub fn orders(&mut self, wanted: &BTreeSet<AnyLayer>, said: &Said<'_>) -> Vec<Order> {
         if !said.keeps_pins {
             self.conversation = None;
@@ -43,16 +48,22 @@ impl Pinning {
             self.unpinned.clear();
         }
         let pin: BTreeSet<AnyLayer> = wanted.difference(&self.sent).cloned().collect();
-        let unpin: BTreeSet<AnyLayer> = self
-            .sent
-            .iter()
-            .chain(said.pinned.keys())
-            .filter(|kept| !wanted.contains(*kept) && !self.unpinned.contains(*kept))
-            .cloned()
-            .collect();
         self.unpinned.retain(|kept| !wanted.contains(kept));
+        let unpin: BTreeSet<AnyLayer> = match said.current {
+            true => self
+                .sent
+                .iter()
+                .chain(said.pinned.keys())
+                .filter(|kept| !wanted.contains(*kept) && !self.unpinned.contains(*kept))
+                .cloned()
+                .collect(),
+            false => BTreeSet::new(),
+        };
         self.unpinned.extend(unpin.iter().cloned());
-        self.sent.clone_from(wanted);
+        match said.current {
+            true => self.sent.clone_from(wanted),
+            false => self.sent.extend(wanted.iter().cloned()),
+        }
         let mut orders = Vec::new();
         if !pin.is_empty() {
             let (layers, states) = split(pin);
@@ -74,12 +85,14 @@ pub async fn keep<C: Cluster>(cluster: &C, link: &Link, stop: tokio_util::sync::
     let mut heard = link.heard.changes();
     let mut pinning = Pinning::default();
     loop {
+        let current = cluster.follows_now();
         let kept = cluster.pinned_here();
         let conversation = link.heard.conversation();
         let orders = link.heard.read(|heard| {
             pinning.orders(
                 &kept,
                 &Said {
+                    current,
                     conversation,
                     keeps_pins: heard.keeps_pins,
                     pinned: &heard.pinned,
@@ -93,6 +106,7 @@ pub async fn keep<C: Cluster>(cluster: &C, link: &Link, stop: tokio_util::sync::
             () = stop.cancelled() => return,
             _ = agreed.changed() => {}
             _ = heard.changed() => {}
+            () = cluster.follows(), if !current => {}
         }
     }
 }
@@ -120,6 +134,7 @@ mod tests {
 
     fn said(conversation: u64, pinned: &BTreeMap<AnyLayer, PinnedHere>) -> Said<'_> {
         Said {
+            current: true,
             conversation,
             keeps_pins: true,
             pinned,
@@ -231,6 +246,35 @@ mod tests {
         assert_eq!(
             pinning.orders(&wanted(&[]), &said(1, &nothing)),
             vec![unpin(&["image"], &[])]
+        );
+    }
+
+    /// A view that is not current unpins nothing, neither what left the
+    /// wanted set nor what the server keeps and is not wanted; what it wants
+    /// is pinned all the same. Once current, what really went is unpinned.
+    #[test]
+    fn nothing_is_unpinned_from_a_view_that_is_not_current() {
+        let mut pinning = Pinning::default();
+        let pinned = BTreeMap::from([
+            (disk("image"), PinnedHere::Whole),
+            (disk("gone"), PinnedHere::Whole),
+        ]);
+        let behind = |pinned| Said {
+            current: false,
+            ..said(1, pinned)
+        };
+        assert!(
+            pinning.orders(&wanted(&[]), &behind(&pinned)).is_empty(),
+            "a view naming no pins yet unpins nothing"
+        );
+        assert_eq!(
+            pinning.orders(&wanted(&[disk("app")]), &behind(&pinned)),
+            vec![pin(&["app"], &[])]
+        );
+        assert_eq!(
+            pinning.orders(&wanted(&[disk("image")]), &said(1, &pinned)),
+            vec![pin(&["image"], &[]), unpin(&["app", "gone"], &[])],
+            "once current: what it wants pinned, and what really went unpinned"
         );
     }
 }

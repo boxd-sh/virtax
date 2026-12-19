@@ -207,9 +207,6 @@ pub trait Cluster: Send + Sync + 'static {
 
     fn decide(&self, change: Change) -> impl Future<Output = Result<(), String>> + Send;
 
-    /// Why this worker is held up: its build cannot apply what the cluster
-    /// agreed, so its view stays where it was and nothing may be decided
-    /// from it. None while it follows the cluster.
     /// Every layer and point's state the cluster's record pins to this
     /// worker: kept whole on its own disk for as long as it is pinned. None
     /// where the record says nothing of pins.
@@ -217,6 +214,9 @@ pub trait Cluster: Send + Sync + 'static {
         std::collections::BTreeSet::new()
     }
 
+    /// Why this worker is held up: its build cannot apply what the cluster
+    /// agreed, so its view stays where it was and nothing may be decided
+    /// from it. None while it follows the cluster.
     fn held(&self) -> Option<String> {
         None
     }

@@ -14,6 +14,8 @@ use crate::state::{AnyLayer, State};
 struct KeepsPins {
     orders: Arc<Mutex<Vec<wire::ordered::Order>>>,
     stop: tokio_util::sync::CancellationToken,
+    /// The disk layers it says it keeps pinned as the conversation starts.
+    kept: Vec<&'static str>,
 }
 
 fn told(told: wire::told::Told) -> Result<wire::TalkAnswer, tonic::Status> {
@@ -31,17 +33,18 @@ impl StorageLink for KeepsPins {
         request: tonic::Request<tonic::Streaming<wire::TalkRequest>>,
     ) -> Result<tonic::Response<tonic::codegen::BoxStream<wire::TalkAnswer>>, tonic::Status> {
         let (to_worker, for_worker) = mpsc::channel(8);
-        for said in [
+        let kept = self.kept.iter().map(|layer| {
             told(wire::told::Told::Pinned(wire::TellPinned {
-                of: Some(LocalLayer::Disk("gone".into()).into()),
+                of: Some(LocalLayer::Disk((*layer).into()).into()),
                 whole: true,
                 lacks: 0,
-            })),
-            told(wire::told::Told::Sizes(wire::TellSizes {
-                keeps_pins: true,
-                ..Default::default()
-            })),
-        ] {
+            }))
+        });
+        let sizes = told(wire::told::Told::Sizes(wire::TellSizes {
+            keeps_pins: true,
+            ..Default::default()
+        }));
+        for said in kept.chain(std::iter::once(sizes)) {
             to_worker.send(said).await.expect("the worker listens");
         }
         let mut from_worker = request.into_inner();
@@ -73,10 +76,13 @@ impl StorageLink for KeepsPins {
     }
 }
 
-/// The cluster as this worker sees it, whose record pins `wanted` to it.
+/// The cluster as this worker sees it, whose record pins `wanted` to it;
+/// its view is current once `current` says so, as a worker's view is once it
+/// has applied a report of its own program.
 struct Pinning {
     local: Arc<Local>,
     wanted: Arc<Mutex<BTreeSet<AnyLayer>>>,
+    current: watch::Sender<bool>,
 }
 
 impl Cluster for Pinning {
@@ -114,6 +120,14 @@ impl Cluster for Pinning {
 
     fn pinned_here(&self) -> BTreeSet<AnyLayer> {
         self.wanted.lock().unwrap().clone()
+    }
+
+    fn follows_now(&self) -> bool {
+        *self.current.borrow()
+    }
+
+    async fn follows(&self) {
+        let _ = self.current.subscribe().wait_for(|current| *current).await;
     }
 }
 
@@ -155,6 +169,7 @@ async fn the_storage_server_pins_what_is_wanted_here_and_unpins_what_is_not() {
     let server = KeepsPins {
         orders: orders.clone(),
         stop: stop.clone(),
+        kept: vec!["gone"],
     };
     let (serving_at, serving) = (at.clone(), stop.clone());
     tokio::spawn(async move {
@@ -182,6 +197,7 @@ async fn the_storage_server_pins_what_is_wanted_here_and_unpins_what_is_not() {
         let pinning = Pinning {
             local: local.clone(),
             wanted: wanted.clone(),
+            current: watch::channel(true).0,
         };
         let (link, stop) = (link.clone(), stop.clone());
         tokio::spawn(async move {
@@ -212,6 +228,99 @@ async fn the_storage_server_pins_what_is_wanted_here_and_unpins_what_is_not() {
             layers: vec![disk("image")],
             states: vec!["p".into()],
         })
+    );
+    stop.cancel();
+    keeping.await.unwrap();
+}
+
+/// A worker's program started again while its storage server ran on, which
+/// kept its pins (image, still pinned; gone, unpinned while the program was
+/// down): its view names no pins until it has caught up, and it unpins
+/// nothing from it; once caught up it pins what is pinned to it and unpins
+/// only what really went.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_started_again_unpins_nothing_before_its_view_is_current() {
+    let directory = tempfile::tempdir().unwrap();
+    let at = directory.path().join("storage.sock");
+    let stop = tokio_util::sync::CancellationToken::new();
+    let orders = Arc::new(Mutex::new(Vec::new()));
+    let server = KeepsPins {
+        orders: orders.clone(),
+        stop: stop.clone(),
+        kept: vec!["image", "gone"],
+    };
+    let (serving_at, serving) = (at.clone(), stop.clone());
+    tokio::spawn(async move {
+        virtax_program::serve_unix(
+            tonic::transport::Server::builder().add_service(StorageLinkServer::new(server)),
+            &serving_at,
+            serving,
+        )
+        .await
+    });
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 << 20, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let link = Arc::new(Link::open(at, local.clone()));
+    let wanted = Arc::new(Mutex::new(BTreeSet::new()));
+    let (current, _) = watch::channel(false);
+    let pinning = Arc::new(Pinning {
+        local: local.clone(),
+        wanted: wanted.clone(),
+        current,
+    });
+    let keeping = {
+        let (pinning, link, stop) = (pinning.clone(), link.clone(), stop.clone());
+        tokio::spawn(async move {
+            crate::pinned::keep(&*pinning, &link, stop).await;
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !link
+            .heard
+            .read(|heard| heard.keeps_pins && heard.pinned.len() == 2)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the storage server says what it kept");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        orders.lock().unwrap().is_empty(),
+        "nothing is ordered from a view that names no pins and is not current: {:?}",
+        orders.lock().unwrap()
+    );
+    *wanted.lock().unwrap() = BTreeSet::from([AnyLayer::Disk("image".into())]);
+    pinning.current.send_replace(true);
+    let all = ordered(&orders, 2).await;
+    assert!(
+        all.contains(&wire::ordered::Order::Pin(wire::OrderPin {
+            layers: vec![disk("image")],
+            states: Vec::new(),
+        })),
+        "what is pinned to it is ordered pinned again: {all:?}"
+    );
+    assert!(
+        all.contains(&wire::ordered::Order::Unpin(wire::OrderUnpin {
+            layers: vec![disk("gone")],
+            states: Vec::new(),
+        })),
+        "what really went is unpinned once the view is current: {all:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !orders.lock().unwrap().iter().any(|order| matches!(
+            order,
+            wire::ordered::Order::Unpin(unpin) if unpin.layers.contains(&disk("image"))
+        )),
+        "what is pinned is never unpinned: {:?}",
+        orders.lock().unwrap()
     );
     stop.cancel();
     keeping.await.unwrap();
