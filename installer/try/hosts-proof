@@ -18,18 +18,27 @@
 #
 # FILE is the caller's, sourced by bash; nothing of it is kept in the repository:
 #   PROOF_KEY=~/keys/proof              the ssh key the hosts let in
-#   PROOF_KNOWN_HOSTS=~/keys/known      the hosts' keys, checked (StrictHostKeyChecking yes)
+#   PROOF_KNOWN_HOSTS=~/keys/known      the hosts' keys, checked (StrictHostKeyChecking yes); left out for hosts made
+#                                       for the run, whose keys are taken when first met, into the run's own file
 #   PROOF_USER=ubuntu                   the hosts' user, with sudo -n
-#   PROOF_RELEASE=~/rel/releases/V      a release's directory: manifest.json, SHA256SUMS and its files
+#   PROOF_RELEASE=~/rel/releases/V      a release's directory (manifest.json, SHA256SUMS and its files), served here;
+#                or https://.../releases/V   a release's address, which every host and this computer fetch from;
+#                or V                   a version, fetched from PROOF_RELEASE_STORE (the official store unless given)
 #   PROOF_HOST_<NAME>="PUBLIC PRIVATE CARD [SECOND]"
 #                                       a host: the address ssh and callers reach, its own address in the subnet,
-#                                       its card, and a second address of the card (given by the cloud, added and
-#                                       removed here) where a stage puts a second node on the host. NAME is one of:
+#                                       its card ("-" to have the host say it), and a second address of the card
+#                                       (given by the cloud, added and removed here) where a stage puts a second
+#                                       node on the host. NAME is one of:
 #     SINGLE                            single: the host
 #     CONTROL                           mixed: control and ingress (ingress at SECOND)
-#     X86 ARM_A ARM_B                   mixed: the workers; beside: ARM_A (control at its SECOND) and ARM_B
-#   PROOF_POOL_HOST=ARM_B               mixed and beside: the host whose device is the pool
-#   PROOF_POOL_DEVICE=/dev/nvme1n1      ... the device, served whole and discarded first (at least 64 GiB a worker)
+#     X86 ARM_A ARM_B                   mixed: the workers (X86 may be left out: a cluster of arm64 alone);
+#                                       beside: ARM_A (control at its SECOND) and ARM_B
+#   PROOF_POOL_HOST=ARM_B               mixed and beside: the host whose device is the pool (ARM_B unless given)
+#   PROOF_POOL_DEVICE=/dev/nvme1n1      ... the device, served whole and discarded first (at least 64 GiB a worker);
+#                                       "auto" (or left out): the host's first whole disk of 128 GiB or more with no
+#                                       partition, file system or mount
+#   PROOF_JUDGE_ONLY="idle disk net"    mixed: move-judge's machines (all five unless given), and
+#   PROOF_JUDGE_MOVES=20                ... the moves of idle, disk and net (move-judge's 20 unless given)
 #   PROOF_BLINK_OCI=~/blink-oci         optional: an OCI layout holding the blink host service's index (arm64 and
 #   PROOF_CRANE=~/bin/crane             amd64); served from a registry made here, run in pretend mode on every worker
 #   PROOF_DIR=~/.cache/virtax/hosts-proof   where each run's files, looks and logs go
@@ -67,11 +76,25 @@ done
 [ -r "$file" ] || { echo "hosts-proof: cannot read $file" >&2; exit 2; }
 # shellcheck disable=SC1090 # the caller's file
 . "$file"
-: "${PROOF_KEY:?FILE says no PROOF_KEY}" "${PROOF_KNOWN_HOSTS:?FILE says no PROOF_KNOWN_HOSTS}" "${PROOF_RELEASE:?FILE says no PROOF_RELEASE}"
+: "${PROOF_KEY:?FILE says no PROOF_KEY}" "${PROOF_RELEASE:?FILE says no PROOF_RELEASE}"
 user=${PROOF_USER:-ubuntu}
 port=${PROOF_PORT:-8099}
-release=$(cd "$PROOF_RELEASE" && pwd)
-version=$(jq -r .version "$release/manifest.json") || { echo "hosts-proof: $release has no manifest.json" >&2; exit 2; }
+# The release: a directory served from here (release), or an address every end fetches from (release_url).
+release="" release_url=""
+if [ -d "$PROOF_RELEASE" ]; then
+    release=$(cd "$PROOF_RELEASE" && pwd)
+    version=$(jq -r .version "$release/manifest.json") || { echo "hosts-proof: $release has no manifest.json" >&2; exit 2; }
+elif [[ "$PROOF_RELEASE" == http*://*/releases/* ]]; then
+    release_url=${PROOF_RELEASE%/releases/*}
+    version=${PROOF_RELEASE##*/releases/}
+    version=${version%/}
+else
+    release_url=${PROOF_RELEASE_STORE:-https://storage.googleapis.com/virtax-releases}
+    version=$PROOF_RELEASE
+    if [ "$version" = latest ]; then
+        version=$(curl -fsSL "$release_url/releases/latest") || { echo "hosts-proof: $release_url/releases/latest says no version" >&2; exit 2; }
+    fi
+fi
 run=${PROOF_DIR:-$HOME/.cache/virtax/hosts-proof}/$stage-$(date -u +%Y%m%dT%H%M%S)
 mkdir -p "$run/bin" "$run/looks"
 failures=0
@@ -89,15 +112,28 @@ field_of() {
     [ -n "$value" ] || { echo "hosts-proof: FILE says no PROOF_HOST_$1" >&2; exit 2; }
     awk -v n="$2" '{ print $n }' <<<"$value"
 }
+# Whether FILE gives host NAME.
+have() { [ -n "$(eval "printf '%s' \"\${PROOF_HOST_$1:-}\"")" ]; }
 public() { field_of "$1" 1; }
 private() { field_of "$1" 2; }
-card() { field_of "$1" 3; }
+# The host's card: as FILE says, or, said as "-", the one the host's default route leaves by (asked once).
+card() {
+    local said
+    said=$(field_of "$1" 3)
+    if [ "$said" != - ] && [ -n "$said" ]; then echo "$said"; return; fi
+    $dry && { echo card0; return; }
+    [ -s "$run/card.$1" ] || on "$1" "ip -o -4 route get 1.1.1.1 | sed -n 's/.* dev \([^ ]*\).*/\1/p'" >"$run/card.$1"
+    cat "$run/card.$1"
+}
 second() { field_of "$1" 4; }
 
-# ssh as the installer and move-judge use it: this key and these known hosts alone.
+# ssh as the installer and move-judge use it: this key and these known hosts alone (the caller's, checked; or the
+# run's own, for hosts made for the run, each key taken when first met and checked from then on).
+known_hosts=${PROOF_KNOWN_HOSTS:-$run/known_hosts}
+strict=$([ -n "${PROOF_KNOWN_HOSTS:-}" ] && echo yes || echo accept-new)
 cat >"$run/bin/ssh" <<EOF
 #!/bin/sh
-exec /usr/bin/ssh -i "$PROOF_KEY" -o IdentitiesOnly=yes -o UserKnownHostsFile="$PROOF_KNOWN_HOSTS" -o StrictHostKeyChecking=yes -o BatchMode=yes -o ServerAliveInterval=30 "\$@"
+exec /usr/bin/ssh -i "$PROOF_KEY" -o IdentitiesOnly=yes -o UserKnownHostsFile="$known_hosts" -o StrictHostKeyChecking=$strict -o BatchMode=yes -o ServerAliveInterval=30 "\$@"
 EOF
 chmod +x "$run/bin/ssh"
 export PATH="$run/bin:$PATH"
@@ -126,13 +162,19 @@ on_script() {
 this_arch=$(uname -m)
 install=$run/bin/virtax-install
 vx=$run/bin/vx
-cp "$release/virtax-install-linux-$this_arch" "$install" && chmod +x "$install" || { echo "hosts-proof: the release has no virtax-install for linux-$this_arch" >&2; exit 2; }
-tar -xzf "$release/vx-linux-$this_arch.tar.gz" -C "$run/bin" vx || { echo "hosts-proof: the release has no vx for linux-$this_arch" >&2; exit 2; }
+if [ -n "$release" ]; then
+    cp "$release/virtax-install-linux-$this_arch" "$install" && chmod +x "$install" || { echo "hosts-proof: the release has no virtax-install for linux-$this_arch" >&2; exit 2; }
+    tar -xzf "$release/vx-linux-$this_arch.tar.gz" -C "$run/bin" vx || { echo "hosts-proof: the release has no vx for linux-$this_arch" >&2; exit 2; }
+else
+    curl -fsSL -o "$install" "$release_url/releases/$version/virtax-install-linux-$this_arch" && chmod +x "$install" &&
+        curl -fsSL "$release_url/releases/$version/vx-linux-$this_arch.tar.gz" | tar -xz -C "$run/bin" vx ||
+        { echo "hosts-proof: $release_url/releases/$version has no virtax-install or vx for linux-$this_arch" >&2; exit 2; }
+fi
 
 # The release, served at 127.0.0.1:PORT here (where virtax-install reads its manifest) and on each host (where
 # install-node.sh fetches its own architecture's files), so that one url serves both ends with no tunnel.
 serve_here() {
-    $dry && return 0
+    $dry || [ -n "$release_url" ] && return 0
     mkdir -p "$run/release/releases"
     ln -sfn "$release" "$run/release/releases/$version"
     python3 -m http.server "$port" --bind 127.0.0.1 --directory "$run/release" >"$run/release.log" 2>&1 &
@@ -144,6 +186,7 @@ serve_here() {
 stop_serving_here() { [ -f "$run/release.pid" ] && kill "$(cat "$run/release.pid")" 2>/dev/null; rm -f "$run/release.pid"; }
 serve_on() {
     local host=$1 arch files
+    [ -n "$release_url" ] && return 0
     $dry && { printf '  [%s] the release served at 127.0.0.1:%s\n' "$host" "$port"; return 0; }
     arch=$(on "$host" uname -m)
     files=(manifest.json SHA256SUMS "virtax-server-linux-$arch.tar.gz" "virtax-guest-$arch.tar.gz")
@@ -236,6 +279,20 @@ take_down() {
     local host=$1 forward=0
     [ -f "$run/looks/$host.before" ] && forward=$(sed -n 's/^forward //p' "$run/looks/$host.before")
     down_script "$forward" "$(second "$host" 2>/dev/null)" "$(card "$host")" | on_script "$host" | sed "s/^/  [$host] /"
+}
+
+# The pool's device on HOST: PROOF_POOL_DEVICE, or the host's first whole disk of 128 GiB or more with no partition,
+# file system or mount.
+pool_device() {
+    local said=${PROOF_POOL_DEVICE:-auto}
+    [ "$said" != auto ] && { echo "$said"; return; }
+    $dry && { echo /dev/found-on-the-host; return; }
+    on "$1" 'for d in $(lsblk -dbnpo NAME,TYPE,SIZE | awk '"'"'$2 == "disk" && $3 >= 137438953472 {print $1}'"'"'); do
+        [ "$(lsblk -nro NAME "$d" | wc -l)" = 1 ] || continue
+        sudo blkid -p "$d" >/dev/null 2>&1 && continue
+        findmnt -S "$d" >/dev/null && continue
+        echo "$d"; break
+    done'
 }
 
 # The pool: HOST's DEVICE, discarded and served whole over NVMe/TCP at its private address, by a unit of this tool.
@@ -379,11 +436,14 @@ empty_disk() {
     [ -n "$id" ] && vxq disk wait "$id" >/dev/null && echo "disk $id" >>"$run/made" && echo "$id"
 }
 # new_machine DISK NAME [create's options...]: a running machine serving /index.html on 8080.
+# The first machine m1's create to running is the cold boot's figure.
 new_machine() {
-    local disk=$1 name=$2 id
+    local disk=$1 name=$2 id began
     shift 2
+    began=$(date +%s%3N)
     id=$(vxq --json machine create "$disk" --name "$name" "$@" --wait -- httpd -f -p 8080 | jq -r '.id // empty')
     [ -n "$id" ] || return 1
+    [ "$name" = m1 ] && figure cold_boot_ms $(($(date +%s%3N) - began)) >&2
     echo "machine $id" >>"$run/made"
     in_m "$id" "echo 'page of $name' > /index.html" || return 1
     echo "$id"
@@ -471,10 +531,13 @@ counter_goes_on() {
         ok "$what: the note is kept and the counter goes on ($a -> $b)" || failed "$what: note $(in_m "$m" 'cat /tmp/note'), counter $a -> $b"
 }
 prove_hibernate() {
-    local m=$1 what=$2 began
+    local m=$1 what=$2 began asleep
     began=$(date +%s%3N)
-    vxq machine hibernate "$m" --wait >/dev/null && vxq machine wake "$m" --wait >/dev/null || { failed "$what: hibernate or wake refused"; return 1; }
-    figure "hibernate_wake_${what// /_}_ms" $(($(date +%s%3N) - began))
+    vxq machine hibernate "$m" --wait >/dev/null || { failed "$what: hibernate refused"; return 1; }
+    asleep=$(date +%s%3N)
+    vxq machine wake "$m" --wait >/dev/null || { failed "$what: wake refused"; return 1; }
+    figure "hibernate_ms_${what// /_}" $((asleep - began))
+    figure "wake_ms_${what// /_}" $(($(date +%s%3N) - asleep))
     counter_goes_on "$m" "$what, after hibernate and wake"
 }
 
@@ -604,7 +667,25 @@ judge_moves() {
     local a=$1 b=$2 only=$3 allowed=$4 ssh_map=$5 log=$run/judge.log line
     say "move-judge $a <-> $b ($only), JUDGE_ARCHITECTURE=arm64"
     VX=$vx JUDGE_ARCHITECTURE=arm64 JUDGE_ONLY="$only" JUDGE_SSH="$ssh_map" TRY_ALLOWED="$allowed" \
-        JUDGE_BIGDISK_SIZE=20G JUDGE_BIGDISK_FILL=8 "$judge" "$a" "$b" >"$log" 2>&1
+        JUDGE_MOVES=${PROOF_JUDGE_MOVES:-20} JUDGE_BIGDISK_SIZE=20G JUDGE_BIGDISK_FILL=8 "$judge" "$a" "$b" >"$log" 2>&1
+    # Over all its moves, from its own record (moves.tsv, no header: 1 machine, 4 outcome, 20 held_us, 21 differs).
+    local notes
+    notes=$(sed -n 's/^notes in \([^ ]*\) (moves.tsv.*/\1/p' "$log" | tail -1)
+    if [ -n "$notes" ] && [ -f "$notes/moves.tsv" ]; then
+        cp "$notes/moves.tsv" "$run/moves.tsv"
+        figure moves "$(wc -l <"$run/moves.tsv")"
+        figure moves_called_off "$(awk -F'\t' '($4 == "called-off" || $4 == "round-bound")' "$run/moves.tsv" | wc -l)"
+        figure differing_pages "$(awk -F'\t' '{ s += $21 } END { print s + 0 }' "$run/moves.tsv")"
+        awk -F'\t' '$4 == "moved" && $20 ~ /^[0-9]+$/ { print $20 / 1000 }' "$run/moves.tsv" | sort -n >"$run/held_ms"
+        if [ -s "$run/held_ms" ]; then
+            figure held_ms_median "$(awk '{ v[NR] = $1 } END { print v[int((NR + 1) / 2)] }' "$run/held_ms")"
+            figure held_ms_worst "$(tail -1 "$run/held_ms")"
+        else
+            failed "move-judge's record has no held time for any move"
+        fi
+    else
+        failed "move-judge left no record of its moves"
+    fi
     grep -E '^judge-[a-z]+: [0-9]+ moves' "$log" | while read -r line; do
         figure "judge_${line%%:*}" "$(sed 's/^[^:]*: //; s/ /_/g' <<<"$line")"
     done
@@ -662,101 +743,38 @@ chmod +x /loop.sh; nohup /loop.sh > /tmp/loop.log 2>&1 &'
 }
 
 # ---- the stages ----
-architecture_of() { case "$(on "$1" uname -m)" in aarch64) echo arm64 ;; *) echo x86-64 ;; esac; }
-add_second() {
-    local host=$1
-    on "$host" "ip -4 -o addr show $(card "$host") | grep -q ' $(second "$host")/' || { sudo ip addr add $(second "$host")/24 dev $(card "$host") && mkdir -p ~/virtax-proof && touch ~/virtax-proof/second-added; }"
-}
-target_of() {
-    printf '[worker.storage.target]\nhost_nqn = "nqn.2026-12.dev.virtax:proof-%s"\nhost_id = "%s"\n' "$1" "$(cat /proc/sys/kernel/random/uuid)"
-}
-release_table() { printf '[release]\nurl = "http://127.0.0.1:%s"\nversion = "%s"\n' "$port" "$version"; }
-
-stage_single() {
-    local pub priv arch net net2 m1 m3 d4 m2
-    pub=$(public SINGLE) priv=$(private SINGLE)
-    echo "$pub" >"$run/address"
-    hosts=(SINGLE)
-    look SINGLE before
-    serve_here
-    serve_on SINGLE || return
-    registry_up SINGLE
-    arch=$($dry && echo arm64 || architecture_of SINGLE)
-    {
-        release_table
-        printf '\n[cluster]\nssh = "%s@%s"\nat = "%s"\nname_servers = ["1.1.1.1", "8.8.8.8"]\n' "$user" "$pub" "$priv"
-        printf '\n[[cluster.ranges]]\nname = "ports"\nuse = "ports"\nblocks = ["%s/32"]\nonly = [{ from = 30000, to = 32767 }]\n' "$priv"
-        printf '\n[cluster.worker]\noutside = "%s"\n' "$(card SINGLE)"
-        blink_table
-        printf '\n[[control]]\nname = "ctl-0"\n\n[[worker]]\nname = "worker-0"\n[worker.storage.pools.local]\nfile = "/var/lib/virtax/pool.img"\nsize = "64GiB"\n'
-        printf '\n[[ingress]]\nname = "ingress-0"\naddresses = ["%s"]\n' "$priv"
-    } >"$run/cluster.toml"
-    up SINGLE || return
-    $dry && return
-    export VIRTAX_API=$pub
-    vxq node list
-    net=$(vxq --json network create --name web | jq -r .id) && echo "network $net" >>"$run/made"
+# A machine of ARCH on NET (on worker ON, when given), whose public port is reached at ADDRESS and whose worker's host is
+# HOST: the basics, a public port, resize, hibernate and wake, a point and a machine from it; then the plugs into a
+# running machine: a disk, a net of a second network, a plug right after create, and a wake with both plugged.
+machine_steps() {
+    local arch=$1 address=$2 net=$3 on=$4 host=$5 net2 m1 m2 m3 d4 where=()
+    [ -n "$on" ] && where=(--on "$on")
     net2=$(vxq --json network create --name side | jq -r .id) && echo "network $net2" >>"$run/made"
-    m1=$(new_machine "$(new_disk m1 "$arch")" m1 --net "eth0=$net" --cpus 1 --most-cpus 4 --memory 1G --most-memory 4G) || { failed "no machine m1"; return; }
-    m3=$(new_machine "$(new_disk m3 "$arch")" m3 --net "eth0=$net2" --cpus 1 --memory 1G) || { failed "no machine m3"; return; }
+    m1=$(new_machine "$(new_disk m1 "$arch")" m1 "${where[@]}" --net "eth0=$net" --cpus 1 --most-cpus 4 --memory 1G --most-memory 4G) || { failed "no machine m1"; return; }
+    echo "$m1" >"$run/machine.m1"
+    m3=$(new_machine "$(new_disk m3 "$arch")" m3 "${where[@]}" --net "eth0=$net2" --cpus 1 --memory 1G) || { failed "no machine m3"; return; }
     prove_basics "$m1" "$arch"
-    prove_port "$m1" "$pub" m1
-    prove_resize "$m1" single
+    prove_port "$m1" "$address" m1
+    prove_resize "$m1" "$arch"
     start_counter "$m1"
     prove_hibernate "$m1" "a running machine"
     m2=$(from_point "$m1" m2 "" "eth0=$net") || return
     prove_plug_disk "$m1" "$m2"
-    prove_plug_net "$m1" "$net2" "$m3" SINGLE
+    prove_plug_net "$m1" "$net2" "$m3" "$host"
     d4=$(new_disk quick-boot "$arch") && prove_plug_at_create "$d4" "$net"
     prove_plugged_wake "$m1" "$net" "$net2" "$m3"
-    prove_blink "$m1" worker-0
 }
 
-stage_mixed() {
-    local cpub cpriv pool nguid net x1 a1 a2 xd ad x1a a1a s1 s2 d e b
-    cpub=$(public CONTROL) cpriv=$(private CONTROL)
-    echo "$cpub" >"$run/address"
-    pool=${PROOF_POOL_HOST:?FILE says no PROOF_POOL_HOST}
-    hosts=(CONTROL X86 ARM_A ARM_B)
-    for h in "${hosts[@]}"; do look "$h" before; done
-    add_second CONTROL
-    serve_here
-    for h in X86 ARM_A ARM_B; do serve_on "$h" || return; done
-    serve_on CONTROL || return
-    registry_up CONTROL
-    nguid=$(cat /proc/sys/kernel/random/uuid)
-    pool_up "$pool" "${PROOF_POOL_DEVICE:?FILE says no PROOF_POOL_DEVICE}" "$nguid" || { failed "no pool on $pool"; return; }
-    {
-        release_table
-        printf '\n[cluster]\nname_servers = ["1.1.1.1", "8.8.8.8"]\n'
-        printf '\n[[cluster.ranges]]\nname = "ports"\nuse = "ports"\nblocks = ["%s/32"]\nonly = [{ from = 30000, to = 32767 }]\n' "$cpriv"
-        printf '\n[cluster.worker.storage.target]\npaths = ["%s:4420"]\nsubsystem = "nqn.2026-12.dev.virtax:proof"\n' "$(private "$pool")"
-        printf '\n[cluster.worker.storage.pools.shared]\nnguid = "%s"\n' "$nguid"
-        blink_table
-        printf '\n[[control]]\nname = "ctl-0"\nssh = "%s@%s"\nat = "%s"\n' "$user" "$cpub" "$cpriv"
-        printf '\n[[ingress]]\nname = "ingress-0"\nssh = "%s@%s"\nat = "%s"\naddresses = ["%s"]\nedge = ["%s"]\n' "$user" "$cpub" "$(second CONTROL)" "$cpriv" "$(card CONTROL)"
-        for h in X86 ARM_A ARM_B; do
-            printf '\n[[worker]]\nname = "worker-%s"\nssh = "%s@%s"\nat = "%s"\noutside = "%s"\n' "$(tr 'A-Z_' 'a-z-' <<<"$h")" "$user" "$(public "$h")" "$(private "$h")" "$(card "$h")"
-            target_of "$(tr 'A-Z_' 'a-z-' <<<"$h")"
-        done
-    } >"$run/cluster.toml"
-    up CONTROL X86 ARM_A ARM_B || return
-    $dry && return
-    export VIRTAX_API=$cpub
-    vxq node list
-    local said
-    said=$(vxq node list | awk '$2 == "worker" {print $1 "=" $3}' | sort | tr '\n' ' ')
-    [ "$said" = "worker-arm-a=arm64 worker-arm-b=arm64 worker-x86=x86-64 " ] && ok "each worker says its architecture: $said" || failed "the workers' architectures: $said"
-    figure totals "$(vxq cluster totals | grep 'By architecture' | sed 's/ *By architecture: //; s/ /_/g')"
-    net=$(vxq --json network create --name web | jq -r .id) && echo "network $net" >>"$run/made"
-    xd=$(new_disk x86-boot x86-64) ad=$(new_disk arm-boot arm64)
+# The parts of mixed with an x86-64 worker beside the arm64 ones (stage_mixed's net, cpub and a1 are seen here).
+cross_architecture() {
+    local xd x1a a1a s1 s2 d e b
+    xd=$(new_disk x86-boot x86-64)
     x1=$(new_machine "$xd" x1 --net "eth0=$net" --cpus 1 --most-cpus 4 --memory 1G --most-memory 4G) || { failed "no x86-64 machine"; return; }
+    echo "$x1" >"$run/machine.x1"
     a1=$(new_machine "$ad" a1 --on worker-arm-a --net "eth0=$net" --cpus 1 --memory 1G) || { failed "no arm64 machine"; return; }
     a2=$(new_machine "$(new_disk arm2-boot arm64)" a2 --net "eth0=$net" --cpus 1 --memory 1G) || { failed "no second arm64 machine"; return; }
-    [ "$(worker_of "$x1")" = worker-x86 ] && [ "$(worker_of "$a1")" = worker-arm-a ] && [[ "$(worker_of "$a2")" == worker-arm-* ]] &&
-        ok "placed by architecture: x1 on worker-x86, a1 on worker-arm-a, a2 on $(worker_of "$a2")" || failed "placement: x1 $(worker_of "$x1"), a2 $(worker_of "$a2")"
+    [ "$(worker_of "$x1")" = worker-x86 ] && ok "placed by architecture: x1 on worker-x86" || failed "placement: x1 on $(worker_of "$x1")"
     prove_basics "$x1" x86-64
-    prove_basics "$a1" arm64
     refused "worker-arm-a is arm64 and the machine is x86-64" vxq machine create "$(new_disk x86-refused x86-64)" --name refused --on worker-arm-a --wait -- sleep 60
     refused "worker-arm-b is arm64 and the machine is x86-64" vxq machine move "$x1" --to worker-arm-b --wait
     refused "worker-x86 is x86-64 and the machine is arm64" vxq machine move "$a1" --to worker-x86 --wait
@@ -815,12 +833,98 @@ stage_mixed() {
     [ "$(in_m "$x1" 'od -A n -t x1 -j 18 -N 1 /pc/bin/busybox' | tr -d ' ')" = b7 ] && [ "$(sum_of "$x1" /pc/4m.bin)" = "$(sum_of "$a1" /4m.bin)" ] &&
         ok "an arm64 point's disk is read on x86-64 (e_machine 0xb7, the same 4 MiB)" || failed "the arm64 point's disk is not read on x86-64"
     vxq machine unplug "$x1" pc >/dev/null
-    judge_moves worker-arm-a worker-arm-b "idle disk net heavy bigdisk" "x1 a1 a2" \
+}
+
+architecture_of() { case "$(on "$1" uname -m)" in aarch64) echo arm64 ;; *) echo x86-64 ;; esac; }
+add_second() {
+    local host=$1
+    on "$host" "ip -4 -o addr show $(card "$host") | grep -q ' $(second "$host")/' || { sudo ip addr add $(second "$host")/24 dev $(card "$host") && mkdir -p ~/virtax-proof && touch ~/virtax-proof/second-added; }"
+}
+target_of() {
+    printf '[worker.storage.target]\nhost_nqn = "nqn.2026-12.dev.virtax:proof-%s"\nhost_id = "%s"\n' "$1" "$(cat /proc/sys/kernel/random/uuid)"
+}
+release_table() { printf '[release]\nurl = "%s"\nversion = "%s"\n' "${release_url:-http://127.0.0.1:$port}" "$version"; }
+
+stage_single() {
+    local pub priv arch net
+    pub=$(public SINGLE) priv=$(private SINGLE)
+    echo "$pub" >"$run/address"
+    hosts=(SINGLE)
+    look SINGLE before
+    serve_here
+    serve_on SINGLE || return
+    registry_up SINGLE
+    arch=$($dry && echo arm64 || architecture_of SINGLE)
+    {
+        release_table
+        printf '\n[cluster]\nssh = "%s@%s"\nat = "%s"\nname_servers = ["1.1.1.1", "8.8.8.8"]\n' "$user" "$pub" "$priv"
+        printf '\n[[cluster.ranges]]\nname = "ports"\nuse = "ports"\nblocks = ["%s/32"]\nonly = [{ from = 30000, to = 32767 }]\n' "$priv"
+        printf '\n[cluster.worker]\noutside = "%s"\n' "$(card SINGLE)"
+        blink_table
+        printf '\n[[control]]\nname = "ctl-0"\n\n[[worker]]\nname = "worker-0"\n[worker.storage.pools.local]\nfile = "/var/lib/virtax/pool.img"\nsize = "64GiB"\n'
+        printf '\n[[ingress]]\nname = "ingress-0"\naddresses = ["%s"]\n' "$priv"
+    } >"$run/cluster.toml"
+    up SINGLE || return
+    $dry && return
+    export VIRTAX_API=$pub
+    vxq node list
+    net=$(vxq --json network create --name web | jq -r .id) && echo "network $net" >>"$run/made"
+    machine_steps "$arch" "$pub" "$net" "" SINGLE
+    prove_blink "$(cat "$run/machine.m1")" worker-0
+}
+
+stage_mixed() {
+    local cpub cpriv pool nguid net x1="" a1 a2 ad b workers=() said expected
+    cpub=$(public CONTROL) cpriv=$(private CONTROL)
+    echo "$cpub" >"$run/address"
+    pool=${PROOF_POOL_HOST:-ARM_B}
+    for h in X86 ARM_A ARM_B; do have "$h" && workers+=("$h"); done
+    have ARM_A && have ARM_B || { echo "hosts-proof: mixed needs ARM_A and ARM_B" >&2; exit 2; }
+    hosts=(CONTROL "${workers[@]}")
+    for h in "${hosts[@]}"; do look "$h" before; done
+    add_second CONTROL
+    serve_here
+    for h in "${hosts[@]}"; do serve_on "$h" || return; done
+    registry_up CONTROL
+    nguid=$(cat /proc/sys/kernel/random/uuid)
+    pool_up "$pool" "$(pool_device "$pool")" "$nguid" || { failed "no pool on $pool"; return; }
+    {
+        release_table
+        printf '\n[cluster]\nname_servers = ["1.1.1.1", "8.8.8.8"]\n'
+        printf '\n[[cluster.ranges]]\nname = "ports"\nuse = "ports"\nblocks = ["%s/32"]\nonly = [{ from = 30000, to = 32767 }]\n' "$cpriv"
+        printf '\n[cluster.worker.storage.target]\npaths = ["%s:4420"]\nsubsystem = "nqn.2026-12.dev.virtax:proof"\n' "$(private "$pool")"
+        printf '\n[cluster.worker.storage.pools.shared]\nnguid = "%s"\n' "$nguid"
+        blink_table
+        printf '\n[[control]]\nname = "ctl-0"\nssh = "%s@%s"\nat = "%s"\n' "$user" "$cpub" "$cpriv"
+        printf '\n[[ingress]]\nname = "ingress-0"\nssh = "%s@%s"\nat = "%s"\naddresses = ["%s"]\nedge = ["%s"]\n' "$user" "$cpub" "$(second CONTROL)" "$cpriv" "$(card CONTROL)"
+        for h in "${workers[@]}"; do
+            printf '\n[[worker]]\nname = "worker-%s"\nssh = "%s@%s"\nat = "%s"\noutside = "%s"\n' "$(tr 'A-Z_' 'a-z-' <<<"$h")" "$user" "$(public "$h")" "$(private "$h")" "$(card "$h")"
+            target_of "$(tr 'A-Z_' 'a-z-' <<<"$h")"
+        done
+    } >"$run/cluster.toml"
+    up "${hosts[@]}" || return
+    $dry && return
+    export VIRTAX_API=$cpub
+    vxq node list
+    said=$(vxq node list | awk '$2 == "worker" {print $1 "=" $3}' | sort | tr '\n' ' ')
+    expected="worker-arm-a=arm64 worker-arm-b=arm64 $(have X86 && echo 'worker-x86=x86-64 ')"
+    [ "$said" = "$expected" ] && ok "each worker says its architecture: $said" || failed "the workers' architectures: $said"
+    figure totals "$(vxq cluster totals | grep 'By architecture' | sed 's/ *By architecture: //; s/ /_/g')"
+    net=$(vxq --json network create --name web | jq -r .id) && echo "network $net" >>"$run/made"
+    ad=$(new_disk arm-boot arm64)
+    a1=$(new_machine "$ad" a1 --on worker-arm-a --net "eth0=$net" --cpus 1 --memory 1G) || { failed "no arm64 machine"; return; }
+    a2=$(new_machine "$(new_disk arm2-boot arm64)" a2 --net "eth0=$net" --cpus 1 --memory 1G) || { failed "no second arm64 machine"; return; }
+    [ "$(worker_of "$a1")" = worker-arm-a ] && [[ "$(worker_of "$a2")" == worker-arm-* ]] &&
+        ok "placed by architecture: a1 on worker-arm-a, a2 on $(worker_of "$a2")" || failed "placement: a1 on $(worker_of "$a1"), a2 on $(worker_of "$a2")"
+    prove_basics "$a1" arm64
+    if have X86; then cross_architecture; x1=$(cat "$run/machine.x1"); fi
+    machine_steps arm64 "$cpub" "$net" worker-arm-a ARM_A
+    judge_moves worker-arm-a worker-arm-b "${PROOF_JUDGE_ONLY:-idle disk net heavy bigdisk}" "x1 a1 a2 m1 m2 m3 m5 quick" \
         "worker-arm-a=$user@$(public ARM_A) worker-arm-b=$user@$(public ARM_B)"
     b=$(new_machine "$(new_disk blinker-boot arm64)" blinker --on worker-arm-a --net "eth0=$net" --cpus 1 --memory 1G) || return
     prove_port "$b" "$cpub" blinker
     prove_blink "$b" worker-arm-a
-    prove_blink "$x1" worker-x86
+    [ -n "$x1" ] && prove_blink "$x1" worker-x86
     blinker_moves "$b" worker-arm-a worker-arm-b "http://$cpub:$(cat "$run/port.blinker")/"
 }
 
@@ -828,7 +932,7 @@ stage_beside() {
     local apub pool nguid net one two m n
     apub=$(public ARM_A)
     echo "$apub" >"$run/address"
-    pool=${PROOF_POOL_HOST:?FILE says no PROOF_POOL_HOST}
+    pool=${PROOF_POOL_HOST:-ARM_B}
     hosts=(ARM_A ARM_B)
     for h in "${hosts[@]}"; do look "$h" before; done
     add_second ARM_A
@@ -836,7 +940,7 @@ stage_beside() {
     for h in "${hosts[@]}"; do serve_on "$h" || return; done
     registry_up "$pool"
     nguid=$(cat /proc/sys/kernel/random/uuid)
-    pool_up "$pool" "${PROOF_POOL_DEVICE:?FILE says no PROOF_POOL_DEVICE}" "$nguid" || { failed "no pool on $pool"; return; }
+    pool_up "$pool" "$(pool_device "$pool")" "$nguid" || { failed "no pool on $pool"; return; }
     {
         release_table
         printf '\n[cluster]\nname_servers = ["1.1.1.1", "8.8.8.8"]\n'

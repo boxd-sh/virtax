@@ -59,12 +59,16 @@ printf '1000 200\n1100 200\n1200 000\n2300 200\n2400 200\n' >"$here/poll"
 echo $$ >"$here/poll.pid"
 read -r -a p <<<"$(kill() { :; }; poll_end "$here/poll")"
 check "five polls, four answered, the longest gap 1200 ms" "[ '${p[*]}' = '5 4 1200' ]"
-cat >"$here/judge" <<'JUDGE'
+mkdir -p "$here/judge-notes"
+row() { printf '%s\t%s\tworker-a>worker-b\t%s' "$1" "$2" "$3"; for _ in $(seq 5 19); do printf '\t-'; done; printf '\t%s\t0\n' "$4"; }
+{ row judge-idle 1 moved 33000; row judge-idle 2 moved 65000; row judge-disk 1 called-off -; } >"$here/judge-notes/moves.tsv"
+cat >"$here/judge" <<JUDGE
 #!/bin/sh
 cat <<LOG
 judge-idle: 20 moves, moved 20
 judge-disk: 20 moves, moved 19, called-off 1
 judge-idle held_us: min 29000 median 33000 max 65000
+notes in $here/judge-notes (moves.tsv, failures); run began 2026-01-01T00:00:00 UTC
 PASS
 LOG
 JUDGE
@@ -74,4 +78,6 @@ judge_moves a b "idle disk" "" "" >/dev/null
 check "move-judge's PASS passes" "[ \$failures = 0 ]"
 check "its counts are figures" "grep -q 'judge_judge-disk 20_moves,_moved_19,_called-off_1' '$run/figures'"
 check "its held times are figures" "grep -q 'judge_judge-idle_held_us min_29000_median_33000_max_65000' '$run/figures'"
+check "from its record: three moves, one called off" "grep -qx 'figure: moves 3' '$run/figures' && grep -qx 'figure: moves_called_off 1' '$run/figures'"
+check "from its record: held 33 ms the median, 65 ms the worst" "grep -qx 'figure: held_ms_median 33' '$run/figures' && grep -qx 'figure: held_ms_worst 65' '$run/figures'"
 if [ $bad -eq 0 ]; then echo PASS; else echo "FAIL ($bad)"; exit 1; fi

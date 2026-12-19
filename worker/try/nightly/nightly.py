@@ -95,7 +95,7 @@ class Failed(Exception):
 class Stage:
     """One stage's run: its arguments, its clock, its log, what it made and its result."""
 
-    def __init__(self, name, cleanup_reserve):
+    def __init__(self, name, cleanup_reserve, staging=True):
         parser = argparse.ArgumentParser(prog=name)
         parser.add_argument("--out")
         parser.add_argument("--budget", type=int, default=0)
@@ -122,6 +122,12 @@ class Stage:
         self.notes = []
         self.made = []
         self.removed = set()
+        self.staging = staging
+        if not staging:
+            # A stage on hosts made for it alone (arm, bucket): staging is not reached, and its own tools do the work.
+            self.sha, self.vx_path = None, None
+            self.say(f"{name} of run {args.run}: on hosts made for it")
+            return
         sha, directory = staging_build()
         self.sha = sha
         self.vx_path = f"{directory}/vx" if directory else "/usr/local/bin/vx"
@@ -421,13 +427,14 @@ def move_held(worker, path, since, machine):
     return micro("held_us", switch), micro("still_us", switch)
 
 
-def main(stage_name, cleanup_reserve, body, cleanup=None):
+def main(stage_name, cleanup_reserve, body, cleanup=None, staging=True):
     """Runs BODY(stage) as the stage NAME, or its cleanup; exits 0 when it ran to its end, 2 when it could not.
     CLEANUP(stage), when given, removes in --cleanup what a stopped run made outside the API (it returns the
-    names it could not remove)."""
-    stage = Stage(stage_name, cleanup_reserve)
+    names it could not remove). A stage with STAGING false runs on hosts made for it alone: staging is not read
+    after it, and its cleanup is CLEANUP's alone."""
+    stage = Stage(stage_name, cleanup_reserve, staging)
     if stage.cleaning:
-        status = cleanup_main(stage)
+        status = cleanup_main(stage) if staging else 0
         if cleanup:
             left = cleanup(stage)
             if left:
@@ -447,8 +454,9 @@ def main(stage_name, cleanup_reserve, body, cleanup=None):
         if stage.made:
             stage.say(f"removing what it made: {len(stage.made) - len(stage.removed)} things")
             stage.remove_made()
-    import hosts  # noqa: PLC0415: hosts imports this module
+    if staging:
+        import hosts  # noqa: PLC0415: hosts imports this module
 
-    hosts.after_stage(stage)
+        hosts.after_stage(stage)
     stage.finish(extra)
     sys.exit(0)
