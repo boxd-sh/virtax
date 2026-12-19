@@ -52,6 +52,16 @@ pub fn forward(vm: &VmFd) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// An argument of the call `called` as it means it: a 32-bit call's are its
+/// registers' low halves, whatever the upper ones hold.
+fn of_call(called: u32, value: u64) -> u64 {
+    if called == CPU_ON_32 {
+        value & 0xffff_ffff
+    } else {
+        value
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Start {
     entry: u64,
@@ -151,16 +161,11 @@ impl Psci {
         };
         let answer = match u32::try_from(function) {
             Ok(called @ (CPU_ON | CPU_ON_32)) => {
-                // The 32-bit call's arguments are the registers' low halves.
-                let width = |value: u64| {
-                    if called == CPU_ON_32 {
-                        value & 0xffff_ffff
-                    } else {
-                        value
-                    }
-                };
-                let (mpidr, entry, context) =
-                    (width(argument(1)), width(argument(2)), width(argument(3)));
+                let (mpidr, entry, context) = (
+                    of_call(called, argument(1)),
+                    of_call(called, argument(2)),
+                    of_call(called, argument(3)),
+                );
                 self.start(mpidr, entry, context, &kick)
             }
             Ok(CPU_OFF) => {
@@ -237,6 +242,13 @@ pub fn tell(memory: &GuestMemoryMmap, vm: &VmFd, given: &[bool]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_32_bit_start_reads_its_arguments_low_halves_and_a_64_bit_one_whole() {
+        let value = 0xdead_beef_8008_0000;
+        assert_eq!(of_call(CPU_ON_32, value), 0x8008_0000);
+        assert_eq!(of_call(CPU_ON, value), value);
+    }
 
     #[test]
     fn an_mpidr_names_the_processor_the_device_tree_gave_it() {
