@@ -172,6 +172,8 @@ failures! {
     model::NoRoom => "virtax.machine.NoRoom", Exhausted, "no worker has room for the machine";
     model::NoFirmwareThere => "virtax.machine.NoFirmwareThere", Unavailable, "efi machines of arm64 are not there yet: the firmware for them is not part of virtax";
     model::OtherArchitecture => "virtax.machine.OtherArchitecture", Conflict, "the boot disk is of another architecture than the machine";
+    model::GicV2Processors => "virtax.machine.GicV2Processors", Invalid, "a machine with a gic-v2 has at most 8 processors";
+    model::NoInterruptControllerThere => "virtax.machine.NoInterruptControllerThere", Invalid, "only an arm64 machine has an interrupt controller to choose";
     model::NetworkInUse => "virtax.machine.NetworkInUse", Conflict, "machines still have nets on the network";
     model::DiskInUse => "virtax.machine.DiskInUse", Conflict, "a machine has the disk as a block";
     model::DiskFrozen => "virtax.machine.DiskFrozen", Conflict, "a frozen disk can be copied, and no machine can have it as a block";
@@ -2906,6 +2908,9 @@ struct Started {
     /// From the eighth rules: the architecture an efi machine was said to
     /// be of, outright.
     architecture: Option<i32>,
+    /// From the eighth rules: the interrupt controller an oci machine was
+    /// said to have, outright.
+    interrupt_controller: Option<i32>,
 }
 
 const STEP: u64 = 128 << 20;
@@ -2978,6 +2983,7 @@ fn started(state: &State, start: Option<model::Start>) -> Result<Started, Refusa
                 inside: Some(inside),
                 from: None,
                 architecture: None,
+                interrupt_controller: oci.interrupt_controller,
             })
         }
         Some(model::start::From::Efi(efi)) => {
@@ -2991,6 +2997,7 @@ fn started(state: &State, start: Option<model::Start>) -> Result<Started, Refusa
                 inside: None,
                 from: None,
                 architecture: efi.architecture,
+                interrupt_controller: None,
             })
         }
         Some(model::start::From::Point(from)) => {
@@ -3015,6 +3022,7 @@ fn started(state: &State, start: Option<model::Start>) -> Result<Started, Refusa
                 inside,
                 from: Some(point),
                 architecture: None,
+                interrupt_controller: None,
             })
         }
         None => Err(malformed("what the machine starts from")),
@@ -3093,15 +3101,18 @@ fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
         lines_up(point, &devices)?;
     }
     let needs = match crate::rules::eighth(state) {
-        true => Some(architecture::machine_needs(
-            state.table::<Disks>().get(&start.disk),
-            start.kind == Kind::Efi,
-            start.architecture,
-            start.from.as_ref().map(|point| {
-                point.needs.unwrap_or(model::Needs {
-                    architecture: model::Architecture::X8664 as i32,
-                })
-            }),
+        true => Some(architecture::with_controller(
+            state,
+            architecture::machine_needs(
+                state.table::<Disks>().get(&start.disk),
+                start.kind == Kind::Efi,
+                start.architecture,
+                start.from.as_ref().map(architecture::point_needs_of),
+            )?,
+            start.interrupt_controller,
+            start.from.is_some(),
+            start.cpus,
+            start.most.map(|most| most.cpus),
         )?),
         false => None,
     };
@@ -3109,7 +3120,7 @@ fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
         cpus: start.cpus,
         memory: start.memory,
         reach: place::Reach::of(&devices),
-        architecture: needs.map(|needs| needs.architecture),
+        needs,
     };
     let unready = start
         .from
@@ -3701,10 +3712,16 @@ fn resize(state: &mut State, change: proto::ResizeMachine) -> Applied {
     let machine = machine_at(state, &change.machine)?;
     running(machine)?;
     let shape = machine.shape.clone().unwrap_or_default();
-    let most = shape.most.unwrap_or(model::Most {
+    let mut most = shape.most.unwrap_or(model::Most {
         cpus: shape.cpus,
         memory: shape.memory,
     });
+    if crate::rules::eighth(state)
+        && architecture::needed(architecture::needs_of(machine))
+            == Some(model::InterruptController::GicV2)
+    {
+        most.cpus = most.cpus.min(architecture::GIC_V2_MOST);
+    }
     let cpus = change.cpus.unwrap_or(shape.cpus);
     let memory = change.memory.unwrap_or(shape.memory);
     if cpus > most.cpus || memory > most.memory {
@@ -7190,6 +7207,7 @@ mod tests {
                 made: None,
                 start: Some(model::Start {
                     from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                        interrupt_controller: None,
                         disk: String::from("d1"),
                         size: Some(model::Size {
                             cpus: 1,
@@ -7243,6 +7261,7 @@ mod tests {
                 made: None,
                 start: Some(model::Start {
                     from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                        interrupt_controller: None,
                         disk: String::from("d1"),
                         size: Some(model::Size {
                             cpus: 1,

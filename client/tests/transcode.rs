@@ -55,6 +55,7 @@ fn placed(id: String, described: Described) -> Placed {
         tags: described.tags.map(|tags| tags.tags).unwrap_or_default(),
         needs: Some(Needs {
             architecture: Architecture::X8664.into(),
+            interrupt_controller: None,
         }),
         ..Placed::default()
     }

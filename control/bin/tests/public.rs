@@ -175,6 +175,7 @@ async fn machine(
         .create(machine::CreateRequest {
             start: Some(Start {
                 from: Some(start::From::Oci(Box::new(FromOci {
+                    interrupt_controller: None,
                     disk: made.id,
                     size: Some(Size {
                         cpus: 1,
@@ -2342,6 +2343,7 @@ async fn a_nets_rules_and_names_are_answered_as_the_typescript_fake_answers_them
         let start = |disk: String| {
             Some(Start {
                 from: Some(start::From::Oci(Box::new(FromOci {
+                    interrupt_controller: None,
                     disk,
                     size: Some(Size {
                         cpus: 1,

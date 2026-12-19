@@ -1800,6 +1800,7 @@ fn lacking_of(lacking: model::Lacking) -> Option<Lacking> {
             has: Architecture::of_wire(it.has)?,
             needs: Architecture::of_wire(it.needs)?,
         }),
+        model::lacking::Key::InterruptController(_) => None,
     }
 }
 

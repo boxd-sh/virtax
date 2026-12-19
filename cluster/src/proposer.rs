@@ -878,15 +878,14 @@ pub fn has_told(
         .table::<crate::state::Members>()
         .get(&String::from(from))
     {
-        Some(member) => member.has,
-        None => {
-            agreed
-                .table::<crate::state::ControlBuilds>()
-                .get(&String::from(from))?
-                .has
-        }
+        Some(member) => member.has.as_ref(),
+        None => agreed
+            .table::<crate::state::ControlBuilds>()
+            .get(&String::from(from))?
+            .has
+            .as_ref(),
     };
-    (known != Some(has)).then(|| crate::proto::HasSaid {
+    (known != Some(&has)).then(|| crate::proto::HasSaid {
         node: String::from(from),
         has: Some(has),
     })
@@ -1197,7 +1196,7 @@ impl nodes_server::Nodes for Nodes {
         }
         let agreed = self.repository.agreed().1;
         let endpoint = endpoint_told(&agreed, &request.from, &usage).filter(|_| leading);
-        let has = has_told(&agreed, &request.from, usage.has).filter(|_| leading);
+        let has = has_told(&agreed, &request.from, usage.has.clone()).filter(|_| leading);
         let kept = agreed
             .table::<crate::state::Pools>()
             .get(&request.from)

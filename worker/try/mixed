@@ -3,7 +3,10 @@
 # of each architecture and a machine of each, placed on its own worker; the refusals (a machine of arm64 named on the
 # x86-64 worker, no worker that covers it, an efi machine of arm64, a point of arm64 with an x86-64 boot disk); a move
 # refused across architectures; a drain that leaves the arm64 machine where it is, saying why; the totals by
-# architecture; and, with --raise, rules 7 raised to 8 with a machine running. The steps and their checks are
+# architecture; with --stand-ins, the interrupt controller with two more arm64 stand-ins, one giving a GICv2 alone and
+# one giving both (a machine whose caller says none, one with a GICv2 named on a worker of a GICv3 alone, too many
+# processors for a GICv2, a move from GICv2 to a GICv3 alone refused and one between two GICv2 workers taken); and,
+# with --raise, rules 7 raised to 8 with a machine running. The steps and their checks are
 # control/bin/examples/mixed.rs, through the control API.
 #
 #   mixed --stand-ins [--raise [OLD_CONTROL]]   here, with stand-in workers: a control node of this tree on a loopback
@@ -108,4 +111,12 @@ if $raise; then
   first=$(sed -n 's/^ok: machine \(mch_[^ ]*\) runs on w-x86 at rules 7$/\1/p' "$here/at-seven")
   "$mixed" raised "$at" "$first" w-x86 || exit 1
 fi
-"$mixed" drive "$at" w-x86 w-arm
+"$mixed" drive "$at" w-x86 w-arm || exit 1
+echo "ok: two more arm64 stand-ins join, one giving a gic-v2 alone and one giving both"
+for one in "w-v2 127.0.$octets.4 v2" "w-both 127.0.$octets.5 both"; do
+  set -- $one
+  GIC=$3 VIRTAX_NODE_KEY=$key "$mixed" stand-in "$at" "$1" "$2" arm64 "$rules" >>"$here/stand-ins.log" 2>&1 &
+  pids+=($!)
+  "$mixed" join "$at" "$1" "$2" || exit 1
+done
+"$mixed" gic "$at" w-arm w-v2 w-both

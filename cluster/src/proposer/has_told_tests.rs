@@ -4,6 +4,7 @@ use virtax_machine::proto::{Architecture, Has};
 
 const ARM: Has = Has {
     architecture: Architecture::Arm64 as i32,
+    interrupt_controllers: Vec::new(),
 };
 
 fn state(rules: u32) -> State {
@@ -72,7 +73,8 @@ fn an_arm64_worker_says_it_is_held_up_until_the_cluster_applies_the_eighth_rules
         crate::held_for_architecture(
             &state(7),
             Has {
-                architecture: Architecture::X8664 as i32
+                architecture: Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
             }
         ),
         None

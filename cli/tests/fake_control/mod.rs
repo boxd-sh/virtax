@@ -96,6 +96,7 @@ fn member(kind: learner::Kind, membership: Membership, placement: Option<Placeme
 fn has(architecture: virtax_machine::proto::Architecture) -> virtax_machine::proto::Has {
     virtax_machine::proto::Has {
         architecture: architecture.into(),
+        interrupt_controllers: Vec::new(),
     }
 }
 

@@ -514,6 +514,7 @@ fn a_change_that_writes_a_machine_in_place_answers_the_machine_as_it_wrote_it() 
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                    interrupt_controller: None,
                     disk: String::from("mch_o-disk"),
                     size: Some(size()),
                     inside: Some(model::Inside {

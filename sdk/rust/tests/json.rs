@@ -129,6 +129,7 @@ fn machines() -> Vec<cluster::Placed> {
     let everything = cluster::Placed {
         needs: Some(model::Needs {
             architecture: model::Architecture::X8664.into(),
+            interrupt_controller: None,
         }),
         arriving: None,
         id: "mch_1".into(),
@@ -172,6 +173,7 @@ fn machines() -> Vec<cluster::Placed> {
         cluster::Placed {
             needs: Some(model::Needs {
                 architecture: model::Architecture::Arm64.into(),
+                interrupt_controller: None,
             }),
             ..fake::placed("mch_3", model::Phase::Stopped)
         },
@@ -282,6 +284,7 @@ async fn a_disk_a_network_and_a_point_are_the_same_json_as_the_apis() {
         model::Point {
             needs: Some(model::Needs {
                 architecture: model::Architecture::Arm64.into(),
+                interrupt_controller: None,
             }),
             id: "pnt_1".into(),
             of: "mch_1".into(),
@@ -305,6 +308,7 @@ async fn a_disk_a_network_and_a_point_are_the_same_json_as_the_apis() {
             shape: Some(shape_of_everything()),
             needs: Some(model::Needs {
                 architecture: model::Architecture::X8664.into(),
+                interrupt_controller: None,
             }),
             failed: Some("its machine stopped".into()),
             ..Default::default()

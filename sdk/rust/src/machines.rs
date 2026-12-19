@@ -947,6 +947,7 @@ impl CreateOci {
             .common
             .request(virtax_machine::proto::start::From::Oci(Box::new(
                 virtax_machine::proto::FromOci {
+                    interrupt_controller: None,
                     disk: self.boot.into(),
                     size: Some(size),
                     inside: Some(self.inside.wire()),

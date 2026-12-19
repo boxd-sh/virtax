@@ -6,6 +6,7 @@ use super::Answered;
 fn needs(architecture: Architecture) -> Option<Needs> {
     Some(Needs {
         architecture: architecture as i32,
+        interrupt_controller: None,
     })
 }
 
@@ -17,13 +18,22 @@ fn a_machine_made_before_the_eighth_rules_is_answered_as_needing_x86_64() {
     );
 }
 
+/// An arm64 machine that keeps no interrupt controller, as one with a GICv3
+/// does, is answered with its GICv3 said.
+fn answered_arm64() -> Option<Needs> {
+    Some(Needs {
+        architecture: Architecture::Arm64 as i32,
+        interrupt_controller: Some(virtax_machine::proto::InterruptController::GicV3 as i32),
+    })
+}
+
 #[test]
 fn a_machine_that_says_what_it_needs_is_answered_as_it_says() {
     let placed = Placed {
         needs: needs(Architecture::Arm64),
         ..Placed::default()
     };
-    assert_eq!(placed.answered().needs, needs(Architecture::Arm64));
+    assert_eq!(placed.answered().needs, answered_arm64());
 }
 
 #[test]
@@ -40,7 +50,7 @@ fn a_point_that_says_what_it_needs_is_answered_as_it_says() {
         needs: needs(Architecture::Arm64),
         ..Point::default()
     };
-    assert_eq!(point.answered().needs, needs(Architecture::Arm64));
+    assert_eq!(point.answered().needs, answered_arm64());
 }
 
 /// Every handler that answers one machine or one point answers it through

@@ -575,7 +575,7 @@ fn of_workers_with_the_same_room_the_pick_is_the_one_that_joined_first_and_a_rej
         worker(&mut state, name, 8, 16 << 30);
     }
     let need = place::Need {
-        architecture: None,
+        needs: None,
         cpus: 1,
         memory: 1 << 30,
         reach: place::Reach::Anywhere,

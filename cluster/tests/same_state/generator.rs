@@ -334,6 +334,7 @@ impl Log {
                 size,
             }),
             false => model::start::From::Oci(Box::new(model::FromOci {
+                interrupt_controller: None,
                 disk: disk.clone(),
                 size,
                 inside: Some(model::Inside {
@@ -2427,7 +2428,10 @@ impl Log {
         let x86 = model::Architecture::X8664 as i32;
         self.push(C::HasSaid(proto::HasSaid {
             node: String::from(WORKERS[0]),
-            has: Some(model::Has { architecture: arm }),
+            has: Some(model::Has {
+                architecture: arm,
+                interrupt_controllers: Vec::new(),
+            }),
         }));
         self.arm64_disk("d-arm-early");
         let mut named: Vec<String> = Vec::new();
@@ -2458,12 +2462,18 @@ impl Log {
         self.rules = 8;
         self.push(C::HasSaid(proto::HasSaid {
             node: String::from(WORKERS[0]),
-            has: Some(model::Has { architecture: arm }),
+            has: Some(model::Has {
+                architecture: arm,
+                interrupt_controllers: Vec::new(),
+            }),
         }));
         for worker in &WORKERS[1..] {
             self.push(C::HasSaid(proto::HasSaid {
                 node: String::from(*worker),
-                has: Some(model::Has { architecture: x86 }),
+                has: Some(model::Has {
+                    architecture: x86,
+                    interrupt_controllers: Vec::new(),
+                }),
             }));
         }
         for disk in ["d-arm", "d-arm-named", "d-arm-efi"] {
@@ -2471,6 +2481,7 @@ impl Log {
         }
         let oci = |disk: &str| {
             model::start::From::Oci(Box::new(model::FromOci {
+                interrupt_controller: None,
                 disk: String::from(disk),
                 size: Some(model::Size {
                     cpus: 1,
@@ -2519,6 +2530,71 @@ impl Log {
             machine: String::from("m-arm"),
             to: String::from(WORKERS[1]),
             ..Default::default()
+        }));
+        self.interrupt_controllers();
+    }
+
+    /// The interrupt controller at the eighth rules: an arm64 worker that
+    /// gives both, a machine said to have a GICv2, one of too many
+    /// processors for it, the resize past 8, the worker then giving a GICv2
+    /// alone, and a machine whose caller says none, which gets a GICv2.
+    fn interrupt_controllers(&mut self) {
+        let arm = model::Architecture::Arm64 as i32;
+        let v3 = model::InterruptController::GicV3 as i32;
+        let v2 = model::InterruptController::GicV2 as i32;
+        let says = |controllers: Vec<i32>| proto::HasSaid {
+            node: String::from(WORKERS[0]),
+            has: Some(model::Has {
+                architecture: arm,
+                interrupt_controllers: controllers,
+            }),
+        };
+        self.push(C::HasSaid(says(vec![v3, v2])));
+        let oci = |disk: &str, cpus: u32, controller: Option<i32>| {
+            model::start::From::Oci(Box::new(model::FromOci {
+                interrupt_controller: controller,
+                disk: String::from(disk),
+                size: Some(model::Size {
+                    cpus,
+                    memory: 1 << 28,
+                    most: None,
+                }),
+                inside: None,
+            }))
+        };
+        for (id, disk, cpus, controller) in [
+            ("m-arm-v2", "d-arm-v2", 2, Some(v2)),
+            ("m-arm-v2-big", "d-arm-v2-big", 9, Some(v2)),
+        ] {
+            self.arm64_disk(disk);
+            self.push(C::CreateMachine(proto::CreateMachine {
+                id: String::from(id),
+                made: None,
+                start: Some(model::Start {
+                    from: Some(oci(disk, cpus, controller)),
+                }),
+                described: None,
+                devices: Vec::new(),
+                on: String::new(),
+            }));
+        }
+        self.transition("m-arm-v2", model::Phase::Running, WORKERS[0]);
+        self.push(C::ResizeMachine(proto::ResizeMachine {
+            machine: String::from("m-arm-v2"),
+            cpus: Some(9),
+            memory: None,
+        }));
+        self.push(C::HasSaid(says(vec![v2])));
+        self.arm64_disk("d-arm-default");
+        self.push(C::CreateMachine(proto::CreateMachine {
+            id: String::from("m-arm-default"),
+            made: None,
+            start: Some(model::Start {
+                from: Some(oci("d-arm-default", 1, None)),
+            }),
+            described: None,
+            devices: Vec::new(),
+            on: String::new(),
         }));
     }
 
@@ -3322,6 +3398,7 @@ impl Log {
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                    interrupt_controller: None,
                     disk: String::from(disk),
                     size: Some(growable_size()),
                     inside: Some(model::Inside {
@@ -3779,6 +3856,7 @@ impl Log {
             made: None,
             start: Some(model::Start {
                 from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                    interrupt_controller: None,
                     disk: disk.clone(),
                     size: Some(growable_size()),
                     inside: Some(model::Inside {

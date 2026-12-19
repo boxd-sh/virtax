@@ -536,6 +536,7 @@ pub fn host_has() -> virtax_machine::proto::Has {
     };
     virtax_machine::proto::Has {
         architecture: architecture as i32,
+        interrupt_controllers: Vec::new(),
     }
 }
 

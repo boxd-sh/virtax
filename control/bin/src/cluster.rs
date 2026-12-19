@@ -86,7 +86,7 @@ fn controls(api: &Api) -> Vec<Control> {
                     .map(|row| *row.applies()),
                 cpus: row.and_then(|row| row.cpus),
                 memory_total: row.and_then(|row| row.memory_total),
-                has: row.and_then(|row| row.has),
+                has: row.and_then(|row| row.has.clone()),
             }
         })
         .collect()

@@ -253,6 +253,7 @@ async fn reached(last: u8) -> Reached {
         .create(machine::CreateRequest {
             start: Some(Start {
                 from: Some(start::From::Oci(Box::new(FromOci {
+                    interrupt_controller: None,
                     disk: made.id.clone(),
                     size: Some(Size {
                         cpus: 1,

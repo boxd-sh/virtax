@@ -40,7 +40,10 @@ fn has(state: &mut State, node: &str, architecture: i32) -> Outcome {
         state,
         change(Change::HasSaid(proto::HasSaid {
             node: String::from(node),
-            has: Some(Has { architecture }),
+            has: Some(Has {
+                architecture,
+                interrupt_controllers: Vec::new(),
+            }),
         })),
     )
 }
@@ -139,6 +142,7 @@ fn oci(state: &mut State, id: &str, disk: &str, on: &str) -> Outcome {
             id: String::from(id),
             start: Some(model::Start {
                 from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                    interrupt_controller: None,
                     disk: String::from(disk),
                     size: size(),
                     inside: None,
@@ -176,9 +180,27 @@ fn why(outcome: &Outcome) -> (String, model::NoRoom) {
 
 #[test]
 fn a_worker_covers_a_machine_of_its_own_architecture_alone() {
-    let x86 = Has { architecture: X86 };
-    assert!(covers(x86, Needs { architecture: X86 }).is_empty());
-    let lacks = covers(x86, Needs { architecture: ARM });
+    let x86 = Has {
+        architecture: X86,
+        interrupt_controllers: Vec::new(),
+    };
+    assert!(
+        covers(
+            &x86,
+            Needs {
+                architecture: X86,
+                interrupt_controller: None
+            }
+        )
+        .is_empty()
+    );
+    let lacks = covers(
+        &x86,
+        Needs {
+            architecture: ARM,
+            interrupt_controller: None,
+        },
+    );
     assert_eq!(
         lacks,
         vec![Lacking {
@@ -204,14 +226,29 @@ fn a_machine_of_arm64_goes_only_on_a_worker_of_arm64_and_says_why_when_none_can_
     assert_eq!(disk.architecture, Some(ARM));
     let placed: proto::Placed = done(&oci(&mut state, "m-1", "dsk-arm", ""));
     assert_eq!(placed.on.as_deref(), Some("w-arm"));
-    assert_eq!(placed.needs, Some(Needs { architecture: ARM }));
+    assert_eq!(
+        placed.needs,
+        Some(Needs {
+            architecture: ARM,
+            interrupt_controller: None
+        })
+    );
 
     image_disk(&mut state, "dsk-arm-2", Some(ARM));
     let (named, detail) = why(&oci(&mut state, "m-2", "dsk-arm-2", "w-x86"));
     assert_eq!(named, "w-x86 is x86-64 and the machine is arm64");
     assert_eq!(
         detail.lacks,
-        covers(Has { architecture: X86 }, Needs { architecture: ARM })
+        covers(
+            &Has {
+                architecture: X86,
+                interrupt_controllers: Vec::new()
+            },
+            Needs {
+                architecture: ARM,
+                interrupt_controller: None
+            }
+        )
     );
 
     done::<proto::Member>(&apply_to(
@@ -238,7 +275,13 @@ fn a_machine_of_x86_64_in_a_cluster_of_x86_64_is_refused_in_the_words_it_was_bef
     );
     worker(&mut state, "w-1", X86);
     let placed: proto::Placed = done(&oci(&mut state, "m-1", "dsk-x86", ""));
-    assert_eq!(placed.needs, Some(Needs { architecture: X86 }));
+    assert_eq!(
+        placed.needs,
+        Some(Needs {
+            architecture: X86,
+            interrupt_controller: None
+        })
+    );
 }
 
 #[test]
@@ -315,7 +358,13 @@ fn a_point_carries_its_machine_s_needs_and_a_copy_its_disk_s_architecture() {
         .get(&String::from("pnt-1"))
         .cloned()
         .expect("captured");
-    assert_eq!(point.needs, Some(Needs { architecture: ARM }));
+    assert_eq!(
+        point.needs,
+        Some(Needs {
+            architecture: ARM,
+            interrupt_controller: None
+        })
+    );
     let frozen = state
         .table::<Disks>()
         .get(&String::from("dsk-pnt"))
@@ -402,3 +451,6 @@ fn a_draining_worker_s_machine_that_no_other_worker_covers_stays_and_says_why() 
         "and the worker is not drained while it has the machine"
     );
 }
+
+#[path = "gic_tests.rs"]
+mod gic;
