@@ -14,8 +14,8 @@ pub enum Pinned {
 
 /// Every layer this worker is to keep whole for `pinned`, each once: of a
 /// disk, the layers under the one its machine writes; of a point, those of
-/// its disks and its memory. Only layers whole in the pool are kept: one
-/// still on its way there joins once it is.
+/// its disks, its memory and its state. Only what is whole in the pool is
+/// kept: what is still on its way there joins once it is.
 pub fn layers<'a>(
     state: &State,
     pinned: impl IntoIterator<Item = &'a Pinned>,
@@ -38,6 +38,9 @@ pub fn layers<'a>(
                         .cloned()
                         .map(AnyLayer::Memory),
                 );
+                if found.kept_in_pool {
+                    kept.insert(AnyLayer::State(point.clone()));
+                }
             }
         }
     }
@@ -198,11 +201,24 @@ mod tests {
     }
 
     #[test]
-    fn a_pinned_point_keeps_its_disks_and_its_whole_memory() {
-        let state = state();
+    fn a_pinned_point_keeps_its_disks_its_whole_memory_and_its_state() {
+        let mut state = state();
+        let pinned = [Pinned::Point("p".into())];
         let mut wanted = disks(&["image", "taken"]);
         wanted.insert(AnyLayer::Memory("memory-whole".into()));
-        assert_eq!(layers(&state, &[Pinned::Point("p".into())]), wanted);
+        wanted.insert(AnyLayer::State("p".into()));
+        assert_eq!(layers(&state, &pinned), wanted);
+        state
+            .points
+            .get_mut(&PointId::from("p"))
+            .unwrap()
+            .kept_in_pool = false;
+        wanted.remove(&AnyLayer::State("p".into()));
+        assert_eq!(
+            layers(&state, &pinned),
+            wanted,
+            "a state not in the pool yet is not kept yet"
+        );
     }
 
     #[test]
@@ -218,7 +234,7 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(kept.len(), 4);
+        assert_eq!(kept.len(), 5);
     }
 
     #[test]
