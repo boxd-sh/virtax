@@ -3588,6 +3588,9 @@ fn move_machine(state: &mut State, change: proto::MoveMachine) -> Applied {
     }
     settled(state, &change.machine)?;
     let machine = machine_at(state, &change.machine)?;
+    if crate::rules::ninth(state) && machine.arriving.is_some() {
+        return Err(on_its_way(machine));
+    }
     if !change.draining.is_empty() {
         let still_on = machine.on.as_deref() == Some(change.draining.as_str());
         let still_drains = state
