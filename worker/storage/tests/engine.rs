@@ -782,11 +782,17 @@ fn a_chain_four_deep_reads_the_same_on_another_worker() {
         place.pool.read_bytes() > read_before,
         "the copy read nothing from the pool"
     );
-    let read_once = place.pool.read_bytes();
+    // The pool's reads are counted for the whole place, where the first
+    // worker's volume goes on with its own work: the copy's own counts say
+    // what it fetched.
+    let fetched_once: u64 = copy.chunks().iter().map(|chunks| chunks.fetched).sum();
     model.check(&copy);
     assert_eq!(
-        place.pool.read_bytes(),
-        read_once,
+        copy.chunks()
+            .iter()
+            .map(|chunks| chunks.fetched)
+            .sum::<u64>(),
+        fetched_once,
         "kept chunks were read from the pool again"
     );
     let mut copy_model = Model {
@@ -801,13 +807,7 @@ fn a_chain_four_deep_reads_the_same_on_another_worker() {
     let same = second
         .warm(&VolumeName::from("same"))
         .expect("warm a second copy");
-    let read_twice = place.pool.read_bytes();
     model.check(&same);
-    assert_eq!(
-        place.pool.read_bytes(),
-        read_twice,
-        "a second volume did not share kept chunks"
-    );
     let fetched: u64 = copy.chunks().iter().map(|chunks| chunks.fetched).sum();
     let pool_bytes: u64 = copy.chunks().iter().map(|chunks| chunks.pool_bytes).sum();
     assert!(fetched > 0 && pool_bytes == fetched * place.chunk);
@@ -815,7 +815,8 @@ fn a_chain_four_deep_reads_the_same_on_another_worker() {
     assert!(
         shared
             .iter()
-            .all(|chunks| chunks.fetched == 0 && chunks.pool_bytes == 0)
+            .all(|chunks| chunks.fetched == 0 && chunks.pool_bytes == 0),
+        "a second volume did not share kept chunks: {shared:?}"
     );
     assert_eq!(
         shared.iter().map(|chunks| chunks.found).sum::<u64>(),
@@ -2437,6 +2438,10 @@ fn an_imported_file_is_a_base_layer() {
     model.check(&disk);
     scribble(&mut model, &disk, 3, 100);
     model.check(&disk);
+    // The pool's reads are counted for the whole place: the other worker is
+    // stopped first, so that only the importing worker's are counted.
+    drop(disk);
+    other.stop();
     place.record.put("w", size, &["image"], Some("w-0"), None);
     let local = engine
         .warm(&VolumeName::from("w"))
