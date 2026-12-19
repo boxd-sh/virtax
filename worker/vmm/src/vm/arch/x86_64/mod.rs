@@ -222,6 +222,16 @@ pub fn growth(size: u64) -> u64 {
     layout::above(size)
 }
 
+/// An x86-64 VM's addresses are not bounded here.
+pub fn address_bits(_kvm: &Kvm) -> u32 {
+    u32::MAX
+}
+
+/// Every machine fits an x86-64 VM's addresses.
+pub fn fits(_bits: u32, _size: u64, _room: Room, _assets: u64) -> anyhow::Result<()> {
+    Ok(())
+}
+
 pub fn bars() -> u64 {
     layout::MMIO32
 }

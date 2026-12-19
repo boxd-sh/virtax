@@ -718,6 +718,12 @@ impl Built {
             giver,
         } = memory::make(backing, size, room.memory)?;
         room.memory = growth.as_ref().map_or(0, |growth| growth.size);
+        arch::fits(
+            arch::address_bits(&kvm),
+            size,
+            room,
+            assets.as_ref().map_or(0, |mapping| mapping.bytes()),
+        )?;
         steps.mark("vm");
         memory::register(&vm, &guest)?;
         steps.mark("memory");
