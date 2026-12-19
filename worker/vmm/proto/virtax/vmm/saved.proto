@@ -35,6 +35,8 @@ message Processor {
   bytes debug_regs = 7;
   bytes lapic = 8;
   repeated Msr msrs = 9;
+  // x86-64: KVM's kvm_vcpu_events. arm64: its first 16 bytes (the pending
+  // SError and its syndrome); empty in a state of an arm64 build before.
   bytes events = 10;
   uint32 tsc_khz = 11;
   // arm64: every register KVM_GET_REG_LIST names, as KVM_GET_ONE_REG reads it.
