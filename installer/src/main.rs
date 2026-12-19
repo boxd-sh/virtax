@@ -15,6 +15,9 @@ mod endpoint_host_tests;
 #[cfg(test)]
 mod endpoint_tests;
 mod failure;
+mod firewall;
+#[cfg(test)]
+mod firewall_tests;
 #[cfg(test)]
 mod follows_tests;
 #[cfg(test)]
