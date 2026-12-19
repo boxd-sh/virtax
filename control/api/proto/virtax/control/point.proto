@@ -46,6 +46,9 @@ message RemoveAnswer {
 
 message PinRequest {
   string point = 1;
+  // The workers to keep it on; every worker of its architecture when none
+  // is given.
+  repeated string on = 2;
 }
 
 message UnpinRequest {

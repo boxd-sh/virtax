@@ -1048,6 +1048,7 @@ fn pinned() -> model::Pinned {
         on: vec!["worker-1".to_owned()],
         workers: 2,
         waiting: Some("worker-2 is fetching it".to_owned()),
+        to: Vec::new(),
     }
 }
 
