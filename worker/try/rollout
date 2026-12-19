@@ -558,11 +558,15 @@ stage() {
 # pgrep -f, which hang on a process stuck in the kernel).
 # What the tool sends a host to run its own functions there: a guard first, then the functions NAME... A host script
 # runs only what it is sent, so a function it calls that the list leaves out is "command not found" there; the guard
-# says so on the script's own stderr (kept as fd 9, whatever the call redirected) and stops the whole script at once (bash runs the handler in a child, where exit alone would not
-# stop it; $$ is still the script's own shell), so ssh returns non-zero and a caller never compares what a script cut
-# short printed. worker/try/rollout-shipped-test checks every list against what its functions call.
+# says so and stops the whole script at once (bash runs the handler in a child, where exit alone would not stop it;
+# $$ is still the script's own shell), so ssh returns non-zero and a caller never compares what a script cut short
+# printed. It says so on the script's own stderr, whatever the failing call redirected, by opening that shell's
+# descriptor 2 through /proc for the one message: the guard keeps no descriptor of its own open, so nothing a host
+# script leaves running (started_as's programs) inherits the ssh session's pipe and holds it open after the script
+# ends. worker/try/rollout-shipped-test checks every list against what its functions call, and that a program a host
+# script starts leaves the session to close.
 shipped() {
-    printf '%s\n' 'exec 9>&2' 'command_not_found_handle() { printf "rollout: %s is not a command on %s, nor a function this host script was sent: the script stops here\n" "$1" "$(hostname)" >&9; kill -TERM $$; exit 127; }'
+    printf '%s\n' 'command_not_found_handle() { { printf "rollout: %s is not a command on %s, nor a function this host script was sent: the script stops here\n" "$1" "$(hostname)" >"/proc/$$/fd/2"; } 2>/dev/null || printf "rollout: %s is not a command on %s, nor a function this host script was sent: the script stops here\n" "$1" "$(hostname)" >&2; kill -TERM $$; exit 127; }'
     declare -f "$@"
 }
 
