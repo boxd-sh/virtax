@@ -21,7 +21,16 @@ use virtax_vmm::vm::{Backing, Beginning, Ending, Setup, Vm, memory};
 const BOOT: Duration = Duration::from_secs(300);
 const UP: &str = "virtax-guest: up";
 const VOLUME: &str = "virtax-try-root";
-const MOST: u32 = 4;
+/// The most processors the machine is given, 4 unless VIRTAX_TRY_MOST says
+/// another, to the 8 a gic-v2 allows.
+fn most() -> u8 {
+    let most = optional("VIRTAX_TRY_MOST").map_or(4, |most| {
+        most.parse()
+            .unwrap_or_else(|_| panic!("VIRTAX_TRY_MOST is not a count: {most}"))
+    });
+    assert!((2..=8).contains(&most), "VIRTAX_TRY_MOST is 2 to 8");
+    most
+}
 
 fn wanted(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
@@ -210,7 +219,7 @@ fn machine(memory: u64, address: Option<&str>) -> Machine {
         cpus: 1,
         memory: Bytes(memory),
         most: Most {
-            cpus: MOST,
+            cpus: u32::from(most()),
             memory: Bytes(memory),
         },
         blocks: Blocks {
@@ -274,7 +283,7 @@ async fn a_machine_with_a_gic_v2_boots_carries_on_and_resizes() {
     let _daemon = serve_volume(
         &disk,
         &virtax_vmm::storage::socket(&vhost, &VolumeName::from(VOLUME)),
-        MOST as u16,
+        u16::from(most()),
     );
 
     let ledger = Arc::new(Mutex::new(Ledger::default()));
@@ -481,17 +490,18 @@ async fn a_machine_with_a_gic_v2_boots_carries_on_and_resizes() {
     // The vmm gives or takes a processor and the machine starts or stops it
     // by PSCI: the guest module does that on being told, and this machine,
     // which has none, does it by hand.
-    for (cpus, by_hand) in [(MOST as u8, 1), (1, 0)] {
+    for (cpus, by_hand) in [(most(), 1), (1, 0)] {
         let asked = Instant::now();
         let resizing = vm.clone();
         let resized = tokio::task::spawn_blocking(move || resizing.resize_processors(cpus));
         // As the module would, once the vmm has asked.
         tokio::time::sleep(Duration::from_millis(500)).await;
         // The vmm takes processors back one at a time, the highest first.
-        let order = match by_hand {
-            1 => "1 2 3",
-            _ => "3 2 1",
-        };
+        let mut order: Vec<String> = (1..most()).map(|cpu| cpu.to_string()).collect();
+        if by_hand == 0 {
+            order.reverse();
+        }
+        let order = order.join(" ");
         type_line(
             &vm,
             &format!(
@@ -519,7 +529,7 @@ async fn a_machine_with_a_gic_v2_boots_carries_on_and_resizes() {
         };
         println!("virtax-try: resized to {cpus} in {took:?}: {online}");
         assert_eq!(online.split_whitespace().nth(2), Some(wanted.as_str()));
-        if cpus == MOST as u8 {
+        if cpus == most() {
             // The timer's PPI reaches every processor: the CPU mask a GICv2's
             // PPIs carry in the tree.
             let timer = console
