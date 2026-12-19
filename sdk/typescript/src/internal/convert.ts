@@ -77,7 +77,8 @@ export function pinnedOut(wire: Wire): { pinned?: Pinned } {
   if (!present(wire, "pinned")) return {};
   const pinned: Wire = wire["pinned"];
   const waiting = present(pinned, "waiting") && pinned["waiting"] !== "" ? { waiting: String(pinned["waiting"]) } : {};
-  return { pinned: { on: [...(pinned["on"] ?? [])], workers: Number(pinned["workers"] ?? 0), ...waiting } };
+  const to = (pinned["to"] ?? []).length > 0 ? { to: [...pinned["to"]] } : {};
+  return { pinned: { on: [...(pinned["on"] ?? [])], ...to, workers: Number(pinned["workers"] ?? 0), ...waiting } };
 }
 
 export function enumValue(value: string, prefix: string): string {

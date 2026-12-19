@@ -593,10 +593,20 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     if (doubted !== undefined) throw new Failed("conflict", "what the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer holds", { disk: doubted }, "virtax.cluster.DiskInDoubt");
   };
   const disk = (id: string) => get("disk", state.disks, id);
-  // A pin as this control keeps it: every worker of the architecture has all of it at once, since it has no pool to fetch from; a disk that says no
-  // architecture is kept on every worker.
-  const pinnedOf = (architecture: string | undefined): W => {
-    const workers = state.members.filter((member: W) => member["node"]?.["worker"] && (architecture === undefined || (member["has"]?.["architecture"] ?? "ARCHITECTURE_X86_64") === architecture));
+  // A pin as this control keeps it: every worker it is pinned to has all of it at once, since it has no pool to fetch from. Pinned to none named, it is
+  // kept on every worker of the architecture, and a disk that says no architecture on every worker; each worker named is one of the architecture.
+  const pinnedOf = (architecture: string | undefined, named: string[] = []): W => {
+    const fits = (member: W) => architecture === undefined || (member["has"]?.["architecture"] ?? "ARCHITECTURE_X86_64") === architecture;
+    for (const name of named) {
+      const node = state.members.find((m: W) => (m["node"]["worker"] ?? m["node"]["ingress"])?.["name"] === name);
+      if (!node && !state.controls.some((c: W) => c["name"] === name)) throw new Failed("missing", "no such node", { node: name });
+      if (!node?.["node"]["worker"]) throw new Failed("invalid", "the node is not a worker", { node: name });
+      if (!fits(node)) {
+        throw new Failed("conflict", "the worker is of another architecture than what is pinned", { worker: name, architecture: node["has"]?.["architecture"] ?? "ARCHITECTURE_X86_64", pinned: architecture }, "virtax.machine.WorkerOtherArchitecture");
+      }
+    }
+    if (named.length > 0) return { on: [...named], to: [...named], workers: named.length };
+    const workers = state.members.filter((member: W) => member["node"]?.["worker"] && fits(member));
     return { on: workers.map((member: W) => member["node"]["worker"]["name"]), workers: workers.length };
   };
 
@@ -1183,7 +1193,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Disk.Pin": ({ request }) => {
       const d = disk(request["disk"]);
       if (d["ready"] === false) throw new Failed("conflict", "it is still being made", { disk: request["disk"] });
-      d["pinned"] = pinnedOf(d["architecture"] ?? undefined);
+      d["pinned"] = pinnedOf(d["architecture"] ?? undefined, request["on"] ?? []);
       return d;
     },
     "Disk.Unpin": ({ request }) => {
@@ -1432,7 +1442,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Point.Pin": ({ request }) => {
       const point = get("point", state.points, request["point"]);
       if (point["ready"] === false) throw new Failed("conflict", "it is still being made", { point: request["point"] });
-      point["pinned"] = pinnedOf(point["needs"]?.["architecture"] ?? "ARCHITECTURE_X86_64");
+      point["pinned"] = pinnedOf(point["needs"]?.["architecture"] ?? "ARCHITECTURE_X86_64", request["on"] ?? []);
       const { inside: _inside, ...answered } = point;
       return answered;
     },

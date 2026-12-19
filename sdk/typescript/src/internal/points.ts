@@ -1,4 +1,4 @@
-import type { Cancel, Described, DiskId, Matching, Ref } from "../common.js";
+import type { Cancel, Described, DiskId, Matching, NodeName, Ref } from "../common.js";
 import type { Machine } from "../machine.js";
 import type { Point, Points } from "../point.js";
 import { VirtaxError } from "../errors.js";
@@ -52,8 +52,8 @@ export class Points$ implements Points {
     return answered;
   }
 
-  async pin(point: Ref<Point>): Promise<Point> {
-    return pointOut(await this.wire.unary("Point", "Pin", { point: inward("point", ref(point)) }));
+  async pin(point: Ref<Point>, options: { on?: readonly NodeName[] } = {}): Promise<Point> {
+    return pointOut(await this.wire.unary("Point", "Pin", { point: inward("point", ref(point)), on: [...(options.on ?? [])] }));
   }
 
   async unpin(point: Ref<Point>): Promise<Point> {
