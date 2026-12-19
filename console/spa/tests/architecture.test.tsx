@@ -368,3 +368,12 @@ describe("plugging into an arm64 machine", () => {
     expect(await fake.machine.unplug({ machine: made.id, name: "data" })).toMatchObject({ id: made.id });
   }, 30000);
 });
+
+describe("joining a node", () => {
+  test("the fake refuses a node under a control node's name", async () => {
+    const fake = kit.fakeApi(() => "rows");
+    const asked = await fake.cluster.join({ node: { kind: "worker", name: "ctl-0", at: "10.0.1.99" } as never });
+    expect(asked).toEqual({ failure: "conflict", reason: "a control node of the cluster has this name", node: "ctl-0" });
+    expect(((await fake.cluster.nodes({})) as { members: Member[] }).members.some((one) => one.name === "ctl-0")).toBe(false);
+  });
+});

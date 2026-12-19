@@ -15,7 +15,7 @@ import type {
   NotIssued,
   OutsideZones,
 } from "./types/certificates";
-import type { Control, Draining, Learner, Member, NodeName, Placed, PoolVolumeSeen, Position, Seconds, Serving, Totals, Wanted } from "./types/cluster";
+import type { Control, Draining, Learner, Member, NodeName, NodeNameTaken, Placed, PoolVolumeSeen, Position, Seconds, Serving, Totals, Wanted } from "./types/cluster";
 import type { DiskInDoubt, Event, NoSuchNode, NotDrained, NotWorker } from "./types/control";
 import type { Busy, CrossDevice, Denied, Entry, Exists, IsDirectory, Loop, NoSpace, NotEmpty, NotRegular, BadPath, Path, Read, ReadOnly, SizeMismatch, TooLong, Walk } from "./types/files";
 import type { Gateway, GatewayId, KeyTwice, NoSuchGateway, NoSuchKey as NoSuchSshKey, NotAKey, PublicKey, SshKey, SshKeyId } from "./types/gateways";
@@ -150,7 +150,7 @@ type Refusal = NoSuchMachine | NoInit | WrongPhase | Unreachable;
 
 export type Api = {
   cluster: {
-    join(request: { node: Learner }): Answer<Member<Serving> | NoLeader>;
+    join(request: { node: Learner }): Answer<Member<Serving> | NodeNameTaken | NoLeader>;
     drain(request: { node: NodeName }): Answer<Member<Draining> | NoSuchNode | NotWorker | NoLeader>;
     exclude(request: { node: NodeName }): Answer<Member | NoSuchNode | NotWorker | NoLeader>;
     include(request: { node: NodeName }): Answer<Member | NoSuchNode | NotWorker | NoLeader>;

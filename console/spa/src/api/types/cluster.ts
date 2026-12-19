@@ -1,5 +1,6 @@
 import type { Architecture, Bytes, MachineId, Phase } from "./machine";
 import type { Described, Has, Inside, Made, Needs, Shape } from "./model";
+import type { Conflict } from "./failures";
 
 export type NodeName = string;
 export type NodeAddress = string;
@@ -13,6 +14,8 @@ export type Worker = { kind: "worker"; name: NodeName; at: NodeAddress };
 export type EndpointSeen = { as: number; endpoint: string; links: { link: string; up: boolean }[] };
 
 export type Learner = Ingress | Worker;
+
+export type NodeNameTaken = Conflict<"a control node of the cluster has this name", { node: NodeName }>;
 export type Node = Control | Learner;
 
 export type Serving = { membership: "serving" };
