@@ -1341,3 +1341,73 @@ fn below_the_ninth_rules_a_second_move_of_an_arriving_machine_is_applied_as_befo
         "every node applies a log at rules 8 with its own build alike"
     );
 }
+
+/// The call-off the state keeps of `m1`: its last one, and how many times
+/// it was called off.
+fn calls_off(state: &State) -> (Option<proto::LastCalledOff>, Option<u64>) {
+    (
+        held::machine(state, 0).called_off,
+        state
+            .table::<CallsOff>()
+            .get(&String::from("m1"))
+            .map(|called_off| called_off.off().times),
+    )
+}
+
+fn stayed_by_w2(why: &str) -> proto::Change {
+    report(
+        "w2",
+        20,
+        Reported::Stayed(proto::reported::Stayed {
+            machine: String::from("m1"),
+            why: String::from(why),
+            doing: proto::Doing::Move as i32,
+            at: None,
+            point: String::new(),
+        }),
+    )
+}
+
+#[test]
+fn from_the_ninth_rules_a_bring_back_leaves_the_move_called_off_once() {
+    let mut state = switched(9);
+    assert_eq!(
+        calls_off(&state),
+        (None, None),
+        "arriving, nothing called off"
+    );
+    done(apply(&mut state, back_naming("w1", "w2")));
+    assert_eq!(
+        calls_off(&state),
+        (
+            Some(proto::LastCalledOff {
+                doing: proto::Doing::Move as i32,
+                why: String::from(
+                    "the move was undone: it was brought back to w1 before w2 ran it"
+                ),
+                at: None,
+            }),
+            Some(1)
+        ),
+        "the move undone ends in its call-off"
+    );
+
+    let mut state = switched(9);
+    let why = "a move of it was cut short: it is taken back here";
+    done(apply(&mut state, stayed_by_w2(why)));
+    let called = calls_off(&state);
+    assert_eq!(called.1, Some(1), "the worker called it off first");
+    done(apply(&mut state, back_naming("w1", "w2")));
+    assert_eq!(
+        calls_off(&state),
+        called,
+        "once for one move: the worker's stays"
+    );
+}
+
+#[test]
+fn below_the_ninth_rules_a_bring_back_records_no_call_off() {
+    let mut state = switched(8);
+    done(apply(&mut state, back_naming("w1", "w2")));
+    assert_eq!(calls_off(&state), (None, None));
+}

@@ -2174,7 +2174,9 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
 /// hibernated stays wanted so, and is hibernated there. A stop ended arriving.
 /// Only under the second rules.
 fn bring_back(state: &mut State, back: &proto::BringBack) -> Applied {
-    let (to, from, answer, disks) = change_machine(state, &back.machine, |machine| {
+    let ninth = crate::rules::ninth(state);
+    let times = times_called_off(state, &back.machine);
+    let (to, from, answer, disks, undone) = change_machine(state, &back.machine, |machine| {
         let to = match (machine.arriving.is_some(), machine.on.clone()) {
             (true, Some(to)) => to,
             (false, Some(on))
@@ -2202,12 +2204,33 @@ fn bring_back(state: &mut State, back: &proto::BringBack) -> Applied {
         let from = arriving.from;
         machine.on = Some(from.clone());
         machine.moving = None;
+        let undone = (ninth && machine.called_off.is_none()).then(|| {
+            format!("the move was undone: it was brought back to {from} before {to} ran it")
+        });
+        if let Some(why) = &undone {
+            machine.called_off = Some(proto::LastCalledOff {
+                doing: proto::Doing::Move.into(),
+                why: why.clone(),
+                at: None,
+            });
+        }
         let answer = Answer::of(&*machine);
         let disks: HashSet<String> = blocks(machine.shape.as_ref())
             .map(|block| block.disk.clone())
             .collect();
-        Ok((to, from, answer, disks))
+        Ok((to, from, answer, disks, undone))
     })??;
+    if let Some(why) = undone {
+        let Ok(_) = state.put::<CallsOff>(CallOff::new(
+            back.machine.clone(),
+            proto::CalledOff {
+                doing: proto::Doing::Move.into(),
+                why,
+                times,
+                at: None,
+            },
+        ));
+    }
     let mut live: HashSet<proto::StoredLayerName> = HashSet::new();
     for disk in &disks {
         state.update::<Volumes, _>(&String::from(disk), |volume| {
