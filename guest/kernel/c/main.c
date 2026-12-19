@@ -362,6 +362,22 @@ static atomic_t slots_down = ATOMIC_INIT(0);
  * came. Those going first, so that a slot that went and came back between
  * two runs is found anew.
  */
+/*
+ * Bus 0 scanned again as the kernel scans it at boot: on a host whose
+ * configuration is kept (probe-only, as the vmm's is), each new device's
+ * BARs are claimed where the vmm set them before anything is assigned, so
+ * that only what nobody set is given an address; pci_rescan_bus would
+ * assign them all afresh.
+ */
+static void found(struct pci_bus *bus)
+{
+	pci_scan_child_bus(bus);
+	if (pci_has_flag(PCI_PROBE_ONLY) || pci_find_host_bridge(bus)->preserve_config)
+		pci_bus_claim_resources(bus);
+	pci_assign_unassigned_bus_resources(bus);
+	pci_bus_add_devices(bus);
+}
+
 static void plug(struct work_struct *work)
 {
 	u32 down = atomic_xchg(&slots_down, 0);
@@ -393,7 +409,7 @@ static void plug(struct work_struct *work)
 		struct pci_bus *bus = pci_find_bus(0, 0);
 
 		if (bus) {
-			pci_rescan_bus(bus);
+			found(bus);
 			pr_info("slots %#x came: bus 0 is scanned again\n", up);
 		} else {
 			pr_warn("slots %#x came, and the machine has no PCI bus 0 to find them on\n", up);
@@ -516,7 +532,12 @@ static void virtax_guest_remove(struct platform_device *device)
 	if (slots)
 		virtax_guest_forget_slots(page);
 	free_irq(platform_get_irq(device, 0), NULL);
-	cancel_work_sync(&plugging);
+	/*
+	 * Nothing new comes once the line is freed; what came already is done,
+	 * so that each device asked to go is let go and written back, and the
+	 * vmm never waits out its patience for it.
+	 */
+	flush_work(&plugging);
 	if (slots)
 		iounmap(slots);
 	slots = NULL;
