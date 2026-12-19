@@ -328,7 +328,7 @@ mod tests {
             "below the frame"
         );
         assert!(
-            route(70, DOORBELL as u32, 0, 1020).is_none(),
+            route(70, DOORBELL as u32, 0, 1019).is_none(),
             "past the frame"
         );
         assert!(
