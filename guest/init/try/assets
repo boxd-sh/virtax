@@ -90,7 +90,7 @@ name=$(cat "$out/init/.library")
 rm -f "$out/init/.library"
 
 if [ -n "$tree" ]; then
-    module=$(VIRTAX_KERNEL_HEADERS=$tree cargo build --release --package virtax-guest-module --message-format=json |
+    module=$(VIRTAX_KERNEL_HEADERS=$tree cargo build --release --locked --package virtax-guest-module --message-format=json |
         sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*guest\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' | tail -n 1)/module/virtax_guest.ko
     release=$(cat "$tree/include/config/kernel.release")
     test "$(/usr/sbin/modinfo -F vermagic "$module" | cut -d ' ' -f 1)" = "$release" ||
