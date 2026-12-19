@@ -233,5 +233,10 @@ fn a_tie_in_placement_goes_to_the_worker_that_joined_first_from_the_fifth_rules(
     for name in ["w9", "w1"] {
         let Ok(_) = state.put::<crate::state::Members>(worker(name));
     }
-    assert_eq!(place::pick(&state, need, None).ok().as_deref(), Some("w9"));
+    assert_eq!(
+        place::pick(&state, need, None, place::MadeFrom::NOTHING)
+            .ok()
+            .as_deref(),
+        Some("w9")
+    );
 }

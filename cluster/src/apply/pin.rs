@@ -495,6 +495,41 @@ pub fn forget_worker(state: &mut State, worker: &str) {
     state.delete::<PinsHeld>(&String::from(worker));
 }
 
+/// What of all that is pinned a machine made from `point` and with `disks`
+/// reads: the layers placement looks for whole on a worker. None below the
+/// ninth rules.
+pub fn pinned_read_by(state: &State, point: Option<&str>, disks: &[String]) -> BTreeSet<LayerKey> {
+    if !crate::rules::ninth(state) {
+        return BTreeSet::new();
+    }
+    let pinned: BTreeSet<LayerKey> = pinned_things(state)
+        .flat_map(|(thing, _)| layers_of(state, thing))
+        .collect();
+    if pinned.is_empty() {
+        return pinned;
+    }
+    let mut reads: BTreeSet<LayerKey> = disks
+        .iter()
+        .flat_map(|disk| layers_of(state, Thing::Disk(disk)))
+        .collect();
+    if let Some(point) = point {
+        reads.extend(layers_of(state, Thing::Point(point)));
+    }
+    reads.intersection(&pinned).cloned().collect()
+}
+
+/// Whether the worker `member` said it has every one of `layers` whole.
+pub fn holds(state: &State, member: &proto::Member, layers: &BTreeSet<LayerKey>) -> bool {
+    let Some(name) = member_name(member) else {
+        return false;
+    };
+    let Some(held) = state.table::<PinsHeld>().get(&String::from(name)) else {
+        return layers.is_empty();
+    };
+    let whole: BTreeSet<LayerKey> = held.whole.iter().map(LayerKey::of).collect();
+    layers.is_subset(&whole)
+}
+
 impl LayerKey {
     /// The layer's name as the pool knows it; none for a layer named
     /// without a name.
