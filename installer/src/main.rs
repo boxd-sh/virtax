@@ -29,6 +29,8 @@ mod kernels_tests;
 #[cfg(test)]
 mod license_tests;
 #[cfg(test)]
+mod machines_block_tests;
+#[cfg(test)]
 mod module_load_tests;
 #[cfg(test)]
 mod module_source_tests;

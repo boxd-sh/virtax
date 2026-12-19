@@ -423,6 +423,18 @@ pub async fn run(
 
     if dry_run {
         preflight_refusal(ingress_beside_worker(&spec, &hosts_by_target(&spec)))?;
+        for (node, name) in crate::spec::named_nodes(&spec) {
+            println!(
+                "virtax-install: node '{node}' is at a name, {name}: a dry run does not resolve it, so whether the machines' block {} holds its address is the run's to find",
+                crate::spec::machines_block(&spec).2
+            );
+        }
+        for pool in shared_namespaces(&spec).keys() {
+            println!(
+                "virtax-install: {}; a run asks a running cluster for it",
+                not_yet_known(pool)
+            );
+        }
         if hosts_by_target(&spec)
             .values()
             .collect::<BTreeSet<_>>()
@@ -451,12 +463,62 @@ pub async fn run(
             .unwrap_or("no package: this installer refuses its workers")
     );
 
+    let mut resolved = Vec::new();
+    for (node, name) in crate::spec::named_nodes(&spec) {
+        let found: Vec<Ipv4Addr> =
+            match tokio::time::timeout(NAME_LOOKUP, tokio::net::lookup_host((name.as_str(), 0)))
+                .await
+            {
+                Ok(Ok(found)) => found
+                    .filter_map(|address| match address.ip() {
+                        std::net::IpAddr::V4(address) => Some(address),
+                        std::net::IpAddr::V6(_) => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+        if found.is_empty() {
+            println!(
+                "virtax-install: node '{node}' is at {name}: not resolved here, so whether the machines' block holds it is not judged"
+            );
+        }
+        resolved.extend(
+            found
+                .into_iter()
+                .map(|address| (node.clone(), name.clone(), address)),
+        );
+    }
+    crate::spec::check_machines_block(&spec, &resolved)?;
     let Preflown {
         changes: changes_a_running_cluster,
         hosts,
         ours,
         single,
     } = preflight(&spec, &manifest, &state, base_url).await?;
+    preflight_refusal(
+        pool_room_asked(&spec, async {
+            let key = state.api_key.as_deref()?;
+            let session = match tokio::time::timeout(
+                LEADER_FOR_THE_CHECK,
+                ControlSession::connect_leader(&spec.control, key),
+            )
+            .await
+            {
+                Ok(Ok(session)) => session,
+                Ok(Err(error)) => return Some(Err(error)),
+                Err(_) => {
+                    return Some(Err(anyhow::anyhow!(
+                        "no leader answered within {} s",
+                        LEADER_FOR_THE_CHECK.as_secs()
+                    )));
+                }
+            };
+            let answer = session.pool().await;
+            session.close().await;
+            Some(answer)
+        })
+        .await,
+    )?;
     let one = crate::one_host::look(&spec, &hosts).await?;
     if one.is_none() {
         let mut marked = state.was_single_node();
@@ -1619,6 +1681,120 @@ pub(crate) fn one_target_address(spec: &ClusterSpec) -> Result<()> {
         crate::one_host::host_address(spec)?;
     }
     Ok(())
+}
+
+/// Each pool volume that is a namespace of the shared target, with the workers of the file that share it.
+pub(crate) fn shared_namespaces(spec: &ClusterSpec) -> BTreeMap<String, Vec<String>> {
+    let mut shared: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for node in &spec.worker {
+        for (pool, kind) in &node.storage.pools {
+            if matches!(kind, crate::spec::StoragePoolSpec::Namespace { .. }) {
+                shared
+                    .entry(pool.clone())
+                    .or_default()
+                    .push(node.name.clone());
+            }
+        }
+    }
+    shared
+}
+
+/// How long the run waits for a node's name to resolve, before it says the name is not judged.
+const NAME_LOOKUP: Duration = Duration::from_secs(3);
+
+/// What is said of a pool volume whose size cannot be known before its first worker opens it.
+pub(crate) fn not_yet_known(pool: &str) -> String {
+    format!(
+        "pool volume '{pool}': its size is known once the first worker has opened it, so whether it has a piece of {} GiB for each worker that shares it is not judged before this run",
+        virtax_cluster::apply::POOL_PIECE >> 30
+    )
+}
+
+/// What is said of a pool volume when control of a running cluster could not be asked.
+pub(crate) fn not_asked(pool: &str, error: &anyhow::Error) -> String {
+    format!(
+        "control could not be asked ({error:#}), so whether pool volume '{pool}' has a piece for each worker that shares it is not judged before this run"
+    )
+}
+
+/// What the run says of the shared pool volumes, and what it refuses of them, given what control said: none where
+/// the state holds no key (a first run, whose volumes no worker has opened yet), an error where control of a running
+/// cluster could not be asked (no leader in time, no connection, or Cluster/Pool failed).
+pub(crate) fn pool_room_judged(
+    spec: &ClusterSpec,
+    asked: Option<Result<virtax_control_api::cluster::PoolAnswer>>,
+) -> (Vec<String>, Vec<String>) {
+    let shared = shared_namespaces(spec);
+    if shared.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let (sizes, said): (BTreeMap<String, u64>, Vec<String>) = match asked {
+        Some(Ok(answer)) => {
+            let sizes: BTreeMap<String, u64> = answer
+                .volumes
+                .into_iter()
+                .map(|volume| (volume.volume, volume.size))
+                .collect();
+            let unseen = shared
+                .keys()
+                .filter(|pool| !sizes.contains_key(*pool))
+                .map(|pool| not_yet_known(pool))
+                .collect();
+            (sizes, unseen)
+        }
+        Some(Err(error)) => (
+            BTreeMap::new(),
+            shared.keys().map(|pool| not_asked(pool, &error)).collect(),
+        ),
+        None => (
+            BTreeMap::new(),
+            shared.keys().map(|pool| not_yet_known(pool)).collect(),
+        ),
+    };
+    let refused = pool_room(spec, &sizes);
+    (said, refused)
+}
+
+/// [`pool_room_judged`] of what `ask` gives, its lines said.
+pub(crate) async fn pool_room_asked(
+    spec: &ClusterSpec,
+    ask: impl std::future::Future<Output = Option<Result<virtax_control_api::cluster::PoolAnswer>>>,
+) -> Vec<String> {
+    if shared_namespaces(spec).is_empty() {
+        return Vec::new();
+    }
+    let (said, refused) = pool_room_judged(spec, ask.await);
+    for line in said {
+        println!("virtax-install: {line}");
+    }
+    refused
+}
+
+/// Each pool volume of known size, by name, that has fewer pieces than the workers of the file that share it: the
+/// cluster hands a pool out in pieces of [`POOL_PIECE`], one to a worker at a time, so the workers past its pieces
+/// never have their disks made ready.
+///
+/// [`POOL_PIECE`]: virtax_cluster::apply::POOL_PIECE
+pub(crate) fn pool_room(spec: &ClusterSpec, sizes: &BTreeMap<String, u64>) -> Vec<String> {
+    let piece = virtax_cluster::apply::POOL_PIECE;
+    let gib = |bytes: u64| bytes as f64 / f64::from(1u32 << 30);
+    shared_namespaces(spec)
+        .into_iter()
+        .filter_map(|(pool, workers)| {
+            let size = *sizes.get(&pool)?;
+            let pieces = size.div_ceil(piece);
+            (pieces < workers.len() as u64).then(|| {
+                format!(
+                    "pool volume '{pool}' is {:.1} GiB and {} workers share it ({}): the cluster hands a pool out in pieces of {} GiB, one to a worker at a time, so it serves {pieces} of them and the others' disks never become ready; give it more than {} GiB, or have fewer workers share it",
+                    gib(size),
+                    workers.len(),
+                    workers.join(", "),
+                    piece >> 30,
+                    (workers.len() as u64 - 1) * (piece >> 30)
+                )
+            })
+        })
+        .collect()
 }
 
 /// Each node's host as a dry run knows it, by the target it is reached at: nodes reached at one target are on one

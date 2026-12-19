@@ -11,8 +11,8 @@ use virtax_cluster::proto::{
 };
 use virtax_control_api::cluster::cluster_client::ClusterClient;
 use virtax_control_api::cluster::{
-    DrainRequest, JoinRequest, LeaveRequest, NodesAnswer, NodesRequest, UndrainRequest,
-    VersionRequest,
+    DrainRequest, JoinRequest, LeaveRequest, NodesAnswer, NodesRequest, PoolAnswer, PoolRequest,
+    UndrainRequest, VersionRequest,
 };
 use virtax_control_api::license::license_client::LicenseClient;
 use virtax_control_api::license::{InstallRequest, LicenseSeen, license_seen};
@@ -269,6 +269,17 @@ impl ControlSession {
 
     pub async fn nodes(&self) -> Result<NodesAnswer> {
         nodes_on_port(self.tunnel.local_port(), &self.api_key).await
+    }
+
+    /// Each pool volume as the cluster sees it, its size among what it says.
+    pub async fn pool(&self) -> Result<PoolAnswer> {
+        let mut client = cluster_client_on_port(self.tunnel.local_port()).await?;
+        let request = authorized_request(PoolRequest {}, &self.api_key)?;
+        Ok(client
+            .pool(request)
+            .await
+            .context("Cluster/Pool RPC failed")?
+            .into_inner())
     }
 
     pub async fn join_worker(&self, name: &str, at: &str, claims: bool) -> Result<bool> {
