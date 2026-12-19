@@ -111,6 +111,7 @@ pub fn route(gsi: u32, low: u32, high: u32, data: u32) -> Option<kvm_irq_routing
 /// processor's CPU interface. A register banked per processor (the private
 /// interrupts' words, the SGIs' pending) is read and set by its vcpu_index.
 pub(super) mod saved {
+    use anyhow::Context;
     use kvm_bindings::{
         KVM_DEV_ARM_VGIC_GRP_CPU_REGS, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, kvm_device_attr,
     };
@@ -240,7 +241,26 @@ pub(super) mod saved {
         Ok(saved)
     }
 
+    /// How many processors a saved GIC names: one past the highest
+    /// vcpu_index of its banked and CPU-interface registers (attr bits 63:32).
+    fn processors_named(saved: &[GicRegister]) -> u64 {
+        saved
+            .iter()
+            .map(|register| (register.attribute >> 32) + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Sets the registers back, in the state's order, into a GIC made for at
+    /// least the processors the state names: refused in words before any is
+    /// set when the machine is built for fewer.
     pub fn restore(irqchip: &V2, saved: &[GicRegister]) -> anyhow::Result<()> {
+        let cpus = *irqchip.cpus.get().context("the GIC was never set up")?;
+        let named = processors_named(saved);
+        anyhow::ensure!(
+            named <= u64::from(cpus),
+            "the state's GICv2 is of a machine with {named} processors, and this one is built for {cpus}: a state is set back only into a machine with room for every processor it names"
+        );
         for register in saved {
             anyhow::ensure!(
                 matches!(
@@ -270,6 +290,27 @@ pub(super) mod saved {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_state_names_one_processor_past_its_highest_bank() {
+            let register = |cpu: u64, offset: u64| GicRegister {
+                device: GicDevice::Distributor.into(),
+                group: KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
+                attribute: (cpu << 32) | offset,
+                value: 0,
+            };
+            assert_eq!(processors_named(&[]), 0);
+            assert_eq!(processors_named(&[register(0, 0)]), 1);
+            assert_eq!(
+                processors_named(&[register(0, 0x100), register(3, 0x100), register(1, 0x80)]),
+                4
+            );
+            let named: Vec<_> = places(6)
+                .into_iter()
+                .map(|place| register(place.attribute >> 32, place.attribute & 0xffff_ffff))
+                .collect();
+            assert_eq!(processors_named(&named), 6, "every place of a GIC of 6");
+        }
 
         #[test]
         fn iidr_comes_first_and_the_distributor_s_control_after_its_state() {
