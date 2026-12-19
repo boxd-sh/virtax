@@ -109,6 +109,12 @@ pub fn carried(memory: &GuestMemoryMmap) -> anyhow::Result<()> {
     )
 }
 
+/// Whether a guest module is in the machine to be told: every one says so in
+/// the page as it loads (`knows`).
+pub fn known(memory: &GuestMemoryMmap) -> anyhow::Result<bool> {
+    Ok(read(memory)?.is_some_and(|page| page.knows & KNOWS_RESUMES != 0))
+}
+
 /// Tells a guest module that knows of resumes that its machine was resumed,
 /// with the host's clock: the count of resumes goes on and nothing else on
 /// the page changes, so a carry not yet taken in is not lost and the

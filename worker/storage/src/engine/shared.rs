@@ -191,10 +191,12 @@ impl Shared {
         {
             tracing::error!(%volume, %error, "the store's identity cannot be written: the volume stays refused here until it is dropped again");
         }
-        if let Told::GivenBack { segments, .. } = &told {
-            self.pools.give_back(segments);
-        }
+        // A stopped engine tells the cluster nothing: nor does it let go of
+        // a segment in its pool, which the cluster still lists.
         if !self.is_stopped() {
+            if let Told::GivenBack { segments, .. } = &told {
+                self.pools.give_back(segments);
+            }
             self.cluster.tell(told);
         }
     }

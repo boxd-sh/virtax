@@ -2969,6 +2969,18 @@ impl PoolIo for ReadsCounted {
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
         self.pool.write_then(at, data, done);
     }
+
+    fn writes_in_flight(&self) -> u64 {
+        self.pool.writes_in_flight()
+    }
+
+    fn reads_given_back_empty(&self) -> bool {
+        self.pool.reads_given_back_empty()
+    }
+
+    fn fresh(&self, at: u64, len: u64) {
+        self.pool.fresh(at, len);
+    }
 }
 
 /// A follower reads a log of many small batches, as a database that flushes
@@ -3078,6 +3090,18 @@ impl PoolIo for Counted {
     }
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
         self.pool.write_then(at, data, done);
+    }
+
+    fn writes_in_flight(&self) -> u64 {
+        self.pool.writes_in_flight()
+    }
+
+    fn reads_given_back_empty(&self) -> bool {
+        self.pool.reads_given_back_empty()
+    }
+
+    fn fresh(&self, at: u64, len: u64) {
+        self.pool.fresh(at, len);
     }
 }
 
@@ -3211,4 +3235,77 @@ fn a_follow_into_the_next_segment_reads_one_block_where_the_batches_end() {
         [4096],
         "one block where the batches end"
     );
+}
+
+/// A place granted to a live layer whose writer never wrote its header (it
+/// stopped between the grant and the header), on a pool that keeps a place's
+/// bytes until it is written again (the file, NVMe), while the follower's
+/// view lacks the segments the log went on into: the follower takes the
+/// place for one not written, as before, reads again from the newest
+/// checkpoint with the places the writer left, and the volume is taken over
+/// whole. It never waits on such a place for its header.
+#[test]
+fn a_place_granted_and_never_written_holds_no_take_over_on_a_pool_that_keeps_bytes() {
+    let place = Place::small();
+    if !place.on_the_file() {
+        return;
+    }
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let destination = place.worker("worker-1");
+    destination.follow(&volume, None).expect("a follow");
+    scribble(&mut model, &disk, 9, 150);
+    disk.flush().expect("a flush");
+    destination
+        .follow(&volume, Some(pushed(&place, "v-0")))
+        .expect("a follow on");
+    let before = contents(&place, &held_by(&place, "worker-0", "v-0"));
+    for round in 0..12u64 {
+        model.write(
+            &disk,
+            round * 2 * MIB,
+            &pattern(20 + round, (2 * MIB) as usize),
+        );
+    }
+    disk.flush().expect("a flush");
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    let written: Vec<(PoolName, u64)> = contents(&place, &released.held)
+        .into_iter()
+        .filter(|now| !before.contains(now))
+        .map(|(on, at, _)| (on, at))
+        .collect();
+    assert!(!written.is_empty(), "the writer wrote places since");
+    let withheld: Vec<_> = {
+        let mut state = place.record.state.lock().expect("record");
+        let (withheld, kept): (Vec<_>, Vec<_>) = state
+            .segments
+            .drain(..)
+            .partition(|segment| written.contains(&(segment.on.clone(), segment.at)));
+        state.segments = kept;
+        withheld
+    };
+    // Granted to the layer, its header never written.
+    let _ = held_stray(&place, "worker-0", "v-0");
+    let followed = destination
+        .follow(&volume, Some(released.tail.end))
+        .expect("a follow that knows only its view");
+    place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .segments
+        .extend(withheld);
+    switched(&place, "v-0", "worker-0", "worker-1");
+    let taken = destination
+        .take_over(&volume, &released.tail, false)
+        .unwrap_or_else(|error| panic!("a take over after {followed:?}: {error}"));
+    model.check(&taken);
 }
