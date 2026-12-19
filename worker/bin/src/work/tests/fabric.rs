@@ -421,6 +421,7 @@ impl Bed {
 fn expect() -> tonic::Request<crate::proto::ExpectRequest> {
     tonic::Request::new(crate::proto::ExpectRequest {
         position: 0,
+        regions: Vec::new(),
         assets: false,
         attempt: String::new(),
         machine: "m".into(),

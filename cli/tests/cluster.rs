@@ -65,7 +65,7 @@ fn events_start_after_a_position() {
 
 mod fake_control;
 
-use fake_control::{serve, text};
+use fake_control::{X86_ONLY, serve, text};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nodes_list_controls_then_members_by_name() {
@@ -81,29 +81,29 @@ async fn nodes_list_controls_then_members_by_name() {
     assert_eq!(
         listed.lines().next(),
         Some(
-            "NAME  KIND     ARCHITECTURE  INTERRUPT CONTROLLERS  ADDRESS      MEMBERSHIP  PLACEMENT  HEALTH  BUILD  RULES"
+            "NAME  KIND     ARCHITECTURE  FEATURES        ADDRESS      MEMBERSHIP  PLACEMENT  HEALTH  BUILD  RULES"
         )
     );
     let lines: Vec<&str> = listed.lines().collect();
     for (line, why) in [
         (
-            "c-1   control  x86-64                               127.42.0.1",
-            "a control node shows its architecture, never interrupt controllers",
+            "c-1   control  x86-64                        127.42.0.1",
+            "a control node shows its architecture, never features",
         ),
         (
-            "c-2   control                                       10.0.0.2",
+            "c-2   control                                10.0.0.2",
             "a node that has not said shows neither",
         ),
         (
-            "i-1   ingress  arm64                                i-1.example  serving                alive",
+            "i-1   ingress  arm64                         i-1.example  serving                alive",
             "an ingress node shows none, whatever its host gives",
         ),
         (
-            "w-1   worker   arm64         gic-v3, gic-v2         w-1.example  serving     included   alive",
+            "w-1   worker   arm64         gic-v3, gic-v2  w-1.example  serving     included   alive",
             "an arm64 worker shows what it gives, joined with a comma and a space",
         ),
         (
-            "w-2   worker                                        w-2.example  draining    excluded   alive",
+            "w-2   worker                                 w-2.example  draining    excluded   alive",
             "a worker that has not said shows neither",
         ),
     ] {
@@ -117,7 +117,7 @@ async fn a_node_shows_its_architecture_when_it_has_said_one() {
     let output = fake.vx(&["node", "get", "w-5"]).await;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert!(
-        text(&output.stdout).starts_with("                 Name: w-5\n                 Kind: worker\n         Architecture: arm64\nInterrupt controllers: gic-v2\n              Address: w-5.example\n"),
+        text(&output.stdout).starts_with("        Name: w-5\n        Kind: worker\nArchitecture: arm64\n    Features: gic-v2\n     Address: w-5.example\n"),
         "{}",
         text(&output.stdout)
     );
@@ -307,4 +307,38 @@ async fn a_worker_shows_its_endpoint_in_a_fabric_with_each_link() {
     assert_eq!(endpoint["endpoint"], "192.0.2.21", "{answer}");
     assert_eq!(endpoint["as"], 4_200_001_021u64, "{answer}");
     assert_eq!(endpoint["links"][1]["up"], false, "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cluster_whose_nodes_have_no_features_lists_no_features_column() {
+    let fake = serve(X86_ONLY).await;
+    let output = fake.vx(&["node", "list"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let listed = text(&output.stdout);
+    assert_eq!(
+        listed.lines().next(),
+        Some(
+            "NAME  KIND     ARCHITECTURE  ADDRESS      MEMBERSHIP  PLACEMENT  HEALTH  BUILD  RULES"
+        ),
+        "{listed}"
+    );
+    assert!(!listed.contains("FEATURES"), "{listed}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_without_features_has_no_features_line_and_json_keeps_the_apis_shape() {
+    let fake = serve("127.42.0.51").await;
+    let output = fake.vx(&["node", "get", "w-6"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let shown = text(&output.stdout);
+    assert!(shown.contains("Architecture: x86-64\n"), "{shown}");
+    assert!(!shown.contains("Features"), "{shown}");
+    let output = fake.vx(&["node", "get", "w-5", "--json"]).await;
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(
+        answer["has"]["interruptControllers"],
+        serde_json::json!(["gic-v2"]),
+        "{answer}"
+    );
+    assert!(answer.get("features").is_none(), "{answer}");
 }

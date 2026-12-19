@@ -3211,6 +3211,7 @@ struct Recorded {
     local: Local,
     registered: Mutex<Vec<Change>>,
     full: std::sync::atomic::AtomicBool,
+    no_piece: Mutex<Option<String>>,
 }
 
 impl Cluster for Recorded {
@@ -3233,6 +3234,10 @@ impl Cluster for Recorded {
     fn register(&self, change: Change) {
         self.registered.lock().unwrap().push(change.clone());
         self.local.register(change);
+    }
+
+    fn no_piece(&self) -> Option<String> {
+        self.no_piece.lock().unwrap().clone()
     }
 
     async fn decide(&self, change: Change) -> Result<(), String> {
@@ -3278,6 +3283,7 @@ fn recorded(directory: &Path) -> Arc<Recorded> {
         .unwrap(),
         registered: Mutex::new(Vec::new()),
         full: std::sync::atomic::AtomicBool::new(false),
+        no_piece: Mutex::new(None),
     })
 }
 
@@ -3753,7 +3759,6 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
                     gently: None,
                     held_still_at_most: None,
                     arriving: None,
-                    move_called_off: false,
                     begin: Some(begin_of("n", &[])),
                 },
             );
@@ -4006,7 +4011,6 @@ fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
         gently: None,
         held_still_at_most: None,
         arriving: None,
-        move_called_off: false,
     };
     state
         .machines
@@ -5398,6 +5402,7 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
     let expect = || {
         tonic::Request::new(crate::proto::ExpectRequest {
             position: 0,
+            regions: Vec::new(),
             assets: false,
             attempt: String::new(),
             machine: "m".into(),
@@ -7301,7 +7306,6 @@ fn a_move_carries_each_net_with_its_own_scope_and_never_guesses_one() {
         gently: None,
         held_still_at_most: None,
         arriving: None,
-        move_called_off: false,
     };
     let id = MachineId::from("m");
     let nets = crate::work::nets_with_scopes("vx-", &id, &machine);

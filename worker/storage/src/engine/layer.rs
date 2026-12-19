@@ -99,6 +99,9 @@ pub struct Layer {
     /// Segments with no place the cleaner began while the layer saw the
     /// pool short, moving what it empties.
     cleaner_begun_while_short: std::sync::atomic::AtomicU64,
+    /// The layer's last decisions about room, for a test that stops to say.
+    #[cfg(feature = "testing")]
+    traced: Mutex<std::collections::VecDeque<String>>,
     /// How many segments with no place yet the guest's writes may begin
     /// before the worker's room is looked at again (Engine::look_at_room):
     /// the band holds between looks, whatever the load. u64::MAX while the
@@ -112,6 +115,11 @@ pub struct Layer {
     unlent: Mutex<Option<(u32, u32)>>,
     /// One past the last segment a guest's write waits for room in, or 0.
     room_wanted: std::sync::atomic::AtomicU64,
+    /// The log's end when cleaning was last refused for room on its way to
+    /// a guest's write ([`Layer::relocate_step`]), else `u64::MAX`.
+    cleaning_refused_at: std::sync::atomic::AtomicU64,
+    /// The bytes the log takes for the write that waits for room last.
+    room_needed: std::sync::atomic::AtomicU64,
     /// When room for a waiting write may be asked again, and the wait after
     /// that while it is refused: doubled up to a second, reset by a grant.
     room_asked: Mutex<(Instant, Duration)>,
@@ -453,10 +461,14 @@ impl Layer {
             short_spells: std::sync::atomic::AtomicU64::new(0),
             guest_begun_while_short: std::sync::atomic::AtomicU64::new(0),
             cleaner_begun_while_short: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "testing")]
+            traced: Mutex::default(),
             may_begin: std::sync::atomic::AtomicU64::new(u64::MAX),
             begun_since_look: std::sync::atomic::AtomicU64::new(0),
             unlent: Mutex::new(None),
             room_wanted: std::sync::atomic::AtomicU64::new(0),
+            cleaning_refused_at: std::sync::atomic::AtomicU64::new(u64::MAX),
+            room_needed: std::sync::atomic::AtomicU64::new(0),
             room_asked: Mutex::new((Instant::now(), ROOM_ASKED_FIRST)),
             owed: std::sync::atomic::AtomicU64::new(0),
             borrowed: std::sync::atomic::AtomicU64::new(0),
@@ -544,7 +556,9 @@ impl Layer {
     /// the run's place: what was written over since is left as it is. Answers
     /// how many bytes it moved. It goes a step of at most [`RELOCATE_STEP`]
     /// bytes at a time, so a guest's write waits behind at most one step.
-    pub fn relocate(&self, runs: &[Moving], data: &[u8]) -> Result<u64, AppendError> {
+    /// None when a step was refused for room already on its way to a
+    /// guest's write ([`Layer::relocate_step`]): the pass ends there.
+    pub fn relocate(&self, runs: &[Moving], data: &[u8]) -> Result<Option<u64>, AppendError> {
         let mut moved = 0;
         let mut start = 0;
         while start < runs.len() {
@@ -554,13 +568,16 @@ impl Layer {
                 bytes += runs[end].sectors * 512;
                 end += 1;
             }
-            moved += self.relocate_step(&runs[start..end], data)?;
+            let Some(step) = self.relocate_step(&runs[start..end], data)? else {
+                return Ok(None);
+            };
+            moved += step;
             start = end;
         }
-        Ok(moved)
+        Ok(Some(moved))
     }
 
-    fn relocate_step(&self, runs: &[Moving], data: &[u8]) -> Result<u64, AppendError> {
+    fn relocate_step(&self, runs: &[Moving], data: &[u8]) -> Result<Option<u64>, AppendError> {
         let mut log = self.log();
         if log.phase != Phase::Live || log.released {
             return Err(AppendError::Sealed);
@@ -590,7 +607,7 @@ impl Layer {
             }
         }
         if writes.is_empty() {
-            return Ok(0);
+            return Ok(Some(0));
         }
         // While the pool is short the guest's writes are appended only by
         // their own, which wait for room (Layer::wait_for_room).
@@ -606,6 +623,45 @@ impl Layer {
         );
         if short {
             let (_, begun) = self.reach(&log, &writes);
+            // A guest's write waits for room. A segment the cleaner begins
+            // takes room, and the one it empties comes back only after a
+            // checkpoint its copy makes due again: begun on end, a pool a
+            // write takes time to reach would clean and checkpoint on end
+            // while the guest waits. So the cleaner begins none while room is
+            // already on its way (segments below what is pushed that the map
+            // no longer reaches, beyond what repays a loan), nor while the
+            // segment the log ends in has room for the waiting write: that
+            // room is the write's, and cleaning stops there (see `clean`);
+            // nor while the tail's loan is short (more segments with no place
+            // than returns): a segment begun would be one more to borrow for,
+            // where a copy into room the log holds adds a return and none to
+            // borrow for; unless the segment begun would take enough segments,
+            // read least first, to make the loan whole with it. A segment it
+            // begins leaves room for the write (see `victim`).
+            self.trace(|| {
+                format!(
+                    "copy {moved} begins {begun} at end {} pushed {}: wants {} room_for_write {} on_its_way {} loan_short {} repays {} unlent {:?} needed {}",
+                    log.end,
+                    log.pushed,
+                    self.wants_room(),
+                    self.room_for_the_write(&log),
+                    self.room_on_its_way(&log),
+                    self.loan_short(),
+                    self.a_begun_segment_repays(&log),
+                    self.unlent_now(),
+                    self.room_needed.load(std::sync::atomic::Ordering::Acquire),
+                )
+            });
+            if begun > 0
+                && self.wants_room()
+                && (self.room_for_the_write(&log)
+                    || self.room_on_its_way(&log)
+                    || (self.loan_short() && !self.a_begun_segment_repays(&log)))
+            {
+                self.cleaning_refused_at
+                    .store(log.end, std::sync::atomic::Ordering::Release);
+                return Ok(None);
+            }
             self.cleaner_begun_while_short
                 .fetch_add(begun, std::sync::atomic::Ordering::AcqRel);
         }
@@ -613,7 +669,152 @@ impl Layer {
         Self::answer(&drained, &appended);
         drop(log);
         self.changed.notify_all();
-        appended.map(|()| moved)
+        appended.map(|()| Some(moved))
+    }
+
+    /// Keeps what `what` says among the layer's last decisions about room,
+    /// for a test: nothing is kept, nor said, in a build for machines.
+    #[cfg(feature = "testing")]
+    pub(super) fn trace(&self, what: impl FnOnce() -> String) {
+        let line = format!("{:?} {}", std::time::SystemTime::now(), what());
+        let mut traced = self
+            .traced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if traced.len() >= 300 {
+            traced.pop_front();
+        }
+        traced.push_back(line);
+    }
+
+    #[cfg(not(feature = "testing"))]
+    pub(super) fn trace(&self, _what: impl FnOnce() -> String) {}
+
+    /// The layer's last decisions about room, oldest first.
+    #[cfg(feature = "testing")]
+    pub(super) fn traced(&self) -> Vec<String> {
+        self.traced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn unlent_now(&self) -> Option<(u32, u32)> {
+        *self
+            .unlent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether room is on its way to a guest's write that waits: the layer
+    /// holds segments below what is pushed that its map no longer reaches,
+    /// more than repay what it was lent, which a checkpoint and a give-back
+    /// free; and only while the tail is wholly placed: that checkpoint is
+    /// written once the push reaches the log's end, which a tail with no
+    /// place keeps it from.
+    fn room_on_its_way(&self, log: &Log) -> bool {
+        self.unreached_below(log.pushed) > self.owed.load(std::sync::atomic::Ordering::Acquire)
+            && self.unplaced_in(log) == 0
+    }
+
+    /// The bytes the log takes for `writes`: theirs and their batches'.
+    fn needs(&self, writes: &[Write<'_>]) -> u64 {
+        let data: u64 = writes
+            .iter()
+            .map(|write| match write {
+                Write::Data { data, .. } => data.len() as u64,
+                Write::Zero { .. } => 0,
+            })
+            .sum();
+        data + self.batches(writes).len() as u64 * 2 * BLOCK_U64
+    }
+
+    /// Whether the segment the log ends in has room for the guest's write
+    /// that waits for room.
+    fn room_for_the_write(&self, log: &Log) -> bool {
+        let segment = self.store.segment_size();
+        let left = (log.end / segment + 1) * segment - log.end;
+        left >= self.room_needed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether a guest's write waits for room the log already has for it,
+    /// and the loan its tail waits for lacks nothing (each segment emptied
+    /// repays one): no more is cleaned for room until the write takes it.
+    fn room_made_for_the_write(&self) -> bool {
+        self.wants_room() && !self.loan_short() && self.room_for_the_write(&self.log())
+    }
+
+    /// Whether a segment begun to copy into would take enough of the segments
+    /// below what is pushed, read least first, to make the tail's loan whole
+    /// with it: emptied, each is a return, and the segment begun is one more
+    /// to borrow for.
+    fn a_begun_segment_repays(&self, log: &Log) -> bool {
+        let Some((needed, returns)) = *self
+            .unlent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        else {
+            return true;
+        };
+        let segment = self.store.segment_size();
+        let room = (log.end / segment + 1) * segment - log.end + segment;
+        let before = self.store.ordinal(log.pushed.min(log.end));
+        let map = self
+            .map
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut read: Vec<u64> = map
+            .live()
+            .range(..before)
+            .map(|(_, bytes)| *bytes)
+            .collect();
+        drop(map);
+        read.sort_unstable();
+        let mut taken = 0u64;
+        let mut emptied = 0u32;
+        for bytes in read {
+            if taken + bytes > room {
+                break;
+            }
+            taken += bytes;
+            emptied += 1;
+        }
+        returns + emptied > needed + self.checkpoint_room_lacking()
+    }
+
+    /// How many places the layer's next checkpoint lacks in its slot, which a
+    /// loan of the tail must leave a return for: one while that slot holds
+    /// none (its first is taken only while the pool has room), else none.
+    pub(super) fn checkpoint_room_lacking(&self) -> u32 {
+        let held = self.checkpoints();
+        u32::from(!held.places[usize::from(held.next_slot)].contains_key(&0))
+    }
+
+    /// Whether the log's tail has more segments with no place than the
+    /// layer gives back, so that no loan is lent it.
+    fn loan_short(&self) -> bool {
+        self.unlent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|(needed, returns)| needed > returns)
+    }
+
+    /// Whether a pass of cleaning would only be refused again, and need not
+    /// read what it would copy: one was refused at the log's end as it is,
+    /// and the write that waits has room there still, or room is on its way.
+    fn cleaning_waits_for_room(&self) -> bool {
+        let log = self.log();
+        self.is_short()
+            && self.wants_room()
+            && self
+                .cleaning_refused_at
+                .load(std::sync::atomic::Ordering::Acquire)
+                == log.end
+            && (self.room_for_the_write(&log)
+                || self.room_on_its_way(&log)
+                || (self.loan_short() && !self.a_begun_segment_repays(&log)))
     }
 
     /// Keeps the log from `from` on, not given back, until `until`, for a
@@ -1144,7 +1345,13 @@ impl Layer {
     /// How many segments of the log below what is pushed the layer holds
     /// that its map no longer reaches: what a checkpoint gives back.
     pub(super) fn unreached_below_pushed(&self) -> u64 {
-        let before = self.store.ordinal(self.log().pushed);
+        let pushed = self.log().pushed;
+        self.unreached_below(pushed)
+    }
+
+    /// As [`Layer::unreached_below_pushed`], below `pushed`.
+    fn unreached_below(&self, pushed: u64) -> u64 {
+        let before = self.store.ordinal(pushed);
         let map = self
             .map
             .read()
@@ -1195,6 +1402,11 @@ impl Layer {
     /// hold no place in the pool yet.
     pub(super) fn unplaced_tail(&self) -> u64 {
         let log = self.log();
+        self.unplaced_in(&log)
+    }
+
+    /// As [`Layer::unplaced_tail`], of `log` as it is held.
+    fn unplaced_in(&self, log: &Log) -> u64 {
         // Nothing written past what is pushed: no tail, even in a segment
         // the log has not been given a place for yet.
         if log.phase != Phase::Live || log.released || log.dropped || log.pushed >= log.end {
@@ -1204,7 +1416,6 @@ impl Layer {
         let last = self
             .store
             .ordinal(log.end.saturating_sub(BLOCK_U64 + 1).max(log.pushed));
-        drop(log);
         (first..=last)
             .filter(|ordinal| self.store.place(*ordinal).is_none())
             .count() as u64
@@ -1322,6 +1533,17 @@ impl Layer {
                 break;
             };
             let (began, said) = since.get_or_insert_with(|| {
+                self.trace(|| {
+                    format!(
+                        "guest waits through {through} needing {} at end {} pushed {} short {short} unlent {:?}",
+                        self.needs(writes),
+                        log.end,
+                        log.pushed,
+                        self.unlent_now()
+                    )
+                });
+                self.room_needed
+                    .store(self.needs(writes), std::sync::atomic::Ordering::Release);
                 self.waiting_since
                     .store(now_ms().max(1), std::sync::atomic::Ordering::Relaxed);
                 let now = Instant::now();
@@ -1338,6 +1560,16 @@ impl Layer {
                 Ok((log, _)) => log,
                 Err(poisoned) => poisoned.into_inner().0,
             };
+        }
+        if let Some((began, _)) = since {
+            self.trace(|| {
+                format!(
+                    "guest goes on after {:?} at end {} pushed {} short {saw_short}",
+                    began.elapsed(),
+                    log.end,
+                    log.pushed
+                )
+            });
         }
         if let Some((began, _)) = since
             && began.elapsed() >= ROOM_SAID_EVERY
@@ -2535,6 +2767,12 @@ fn victim(shared: &Shared, layer: &Layer) -> Option<Victim> {
     }
     let tail = layer.store.ordinal(log.end);
     let pushed = layer.store.ordinal(log.pushed.min(log.end));
+    // What the log still holds room for past its end, in the segment it
+    // ends in, placed already: a copy goes there before it begins one.
+    let held_room = match layer.store.place(tail) {
+        Some(_) => (u64::from(tail) + 1) * shared.segment - log.end,
+        None => 0,
+    };
     drop(log);
     let map = layer
         .map
@@ -2545,12 +2783,31 @@ fn victim(shared: &Shared, layer: &Layer) -> Option<Victim> {
     let holding = live.len() as u64 * shared.segment;
     let over = holding > bounded(reached, LOG_BOUND_PERCENT) + 2 * shared.segment;
     // While the pool is short and a guest's write waits for room, the
-    // segment the fewest bytes are read from is cleaned whatever its share:
-    // the room it frees is what the layer can make itself.
+    // segment the fewest bytes are read from is cleaned if its copy, past
+    // the room the log holds, leaves room for the write in the segment it
+    // begins: that room, and the segment it empties, are what the layer
+    // makes itself for the write. One read more than that leaves the write
+    // too little, and copied on end would only grow the log. With no such
+    // segment, the layer holds more than leaves it room: the write
+    // waits for room from outside (the pool is full, an operator's matter),
+    // the log's end does not move and no pass reads, and the engine says
+    // the volume waits (Engine::waiting_volumes, told to the worker, and a
+    // warning every ROOM_SAID_EVERY). So does a layer whose tail is already
+    // longer than every return below what is pushed at a pool at its
+    // reserve, which the push lagging as the pool fills leaves: no loan is
+    // lent it (see `borrow`), and it waits for another layer's give-back or
+    // an operator. A volume `waiting_volumes` names is one of these, not a
+    // hang.
     let for_room =
         layer.is_short() && layer.room_wanted.load(std::sync::atomic::Ordering::Acquire) != 0;
     let most = match (for_room, over) {
-        (true, _) => shared.segment,
+        (true, _) => {
+            let needed = layer
+                .room_needed
+                .load(std::sync::atomic::Ordering::Acquire)
+                .min(shared.segment);
+            held_room + shared.segment - needed
+        }
         (false, true) => shared.segment / 10 * 9,
         (false, false) => shared.segment / 2,
     };
@@ -2649,17 +2906,33 @@ fn clean(shared: &Arc<Shared>, layer: &Arc<Layer>, written: u64) -> bool {
         if shared.is_stopped() {
             return cleaned;
         }
+        if layer.is_short() && layer.room_made_for_the_write() {
+            return cleaned;
+        }
         let Some(chosen) = victim(shared, layer) else {
             return cleaned;
         };
+        layer.trace(|| {
+            format!(
+                "victim {} live {} for_room {} over {}",
+                chosen.ordinal, chosen.live, chosen.for_room, chosen.over
+            )
+        });
         let left = budget.get_or_insert_with(|| allowance(written, shared.segment, &chosen));
         if *left == 0 {
             return cleaned;
         }
         let ordinal = chosen.ordinal;
         let started = Instant::now();
+        // Refused already at the log's end as it is: nothing is read to be
+        // refused again until the log or the room changes.
+        if layer.cleaning_waits_for_room() {
+            return cleaned;
+        }
         match clean_segment(shared, layer, ordinal, left) {
-            Ok(moved) => {
+            // Refused for room on its way to a guest's write: the pass ends.
+            Ok(None) => return cleaned,
+            Ok(Some(moved)) => {
                 cleaned = true;
                 tracing::debug!(layer = %layer.name, ordinal, moved, took = ?started.elapsed(), "a segment of the log is cleaned");
             }
@@ -2677,7 +2950,7 @@ fn clean_segment(
     layer: &Layer,
     ordinal: u32,
     budget: &mut u64,
-) -> Result<u64, AppendError> {
+) -> Result<Option<u64>, AppendError> {
     let from = u64::from(ordinal) * shared.segment;
     let to = from + shared.segment;
     let mut runs: Vec<Extent> = Vec::new();
@@ -2721,19 +2994,25 @@ fn clean_segment(
             done += sectors;
             *budget = budget.saturating_sub(sectors * 512);
             if data.len() as u64 >= CLEAN_READ || *budget == 0 {
-                moved += layer.relocate(&moving, &data)?;
+                let Some(step) = layer.relocate(&moving, &data)? else {
+                    return Ok(None);
+                };
+                moved += step;
                 moving.clear();
                 data.clear();
                 if *budget == 0 {
-                    return Ok(moved);
+                    return Ok(Some(moved));
                 }
             }
         }
     }
     if !moving.is_empty() {
-        moved += layer.relocate(&moving, &data)?;
+        let Some(step) = layer.relocate(&moving, &data)? else {
+            return Ok(None);
+        };
+        moved += step;
     }
-    Ok(moved)
+    Ok(Some(moved))
 }
 
 /// Gives back the segments of the log that lie wholly before the newest
@@ -3109,6 +3388,19 @@ fn checkpoint_segment(
 /// keeps for what is new: only as many as the segments it holds that its map
 /// no longer reaches, which a checkpoint past what is borrowed for gives back.
 /// None when the worker lends none, or not all.
+///
+/// So what a layer has borrowed is at every instant at most what it gives
+/// back (its returns: placed segments below what is pushed that the map no
+/// longer reaches, less what it owes already), and those returns are
+/// certain: a loan places the whole tail, so the push reaches the log's end,
+/// the checkpoint is written there (a checkpoint is taken at the log's end
+/// and written once the push has reached it), and it gives them back. A loan
+/// of part of the tail would leave the push short of the end and the
+/// checkpoint unwritten: repaid only by room from outside, it would hold part
+/// of what is kept for what is new with nothing on its way back. For the same
+/// reason a loan leaves one return for the next checkpoint's place while its
+/// slot holds none (`checkpoint_room_lacking`): lent it, the checkpoint can be
+/// written, and the rest comes back.
 fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPlace>, EngineError> {
     let (wanted, returns) = {
         let log = layer.log();
@@ -3138,8 +3430,15 @@ fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPla
     };
     let owed =
         u32::try_from(layer.owed.load(std::sync::atomic::Ordering::Acquire)).unwrap_or(u32::MAX);
-    let returns = returns.saturating_sub(owed);
+    // What the next checkpoint needs a place for is kept out of what is lent:
+    // that checkpoint is what turns the returns into room.
+    let returns = returns
+        .saturating_sub(owed)
+        .saturating_sub(layer.checkpoint_room_lacking());
     if count == 0 || count > returns {
+        if layer.unlent_now() != Some((count, returns)) {
+            layer.trace(|| format!("unlent: wanted {wanted:?}, returns {returns}, owed {owed}, checkpoint lacking {}", layer.checkpoint_room_lacking()));
+        }
         // A tail longer than what the layer gives back is a layer that
         // grows: lent nothing, it waits for room, and says by how much.
         *layer
@@ -3150,6 +3449,7 @@ fn borrow(shared: &Shared, layer: &Layer, ordinal: u32) -> Result<Option<PoolPla
     }
     let any = AnyLayer::Disk(layer.name.clone());
     let lent = shared.cluster.lend(any.clone(), count, returns);
+    layer.trace(|| format!("lend {wanted:?} on {returns} returns: lent {}", lent.len()));
     if lent.len() != wanted.len() {
         if !lent.is_empty() {
             tracing::info!(layer = %layer.name, asked = count, lent = lent.len(), "a loan lent in part is given back");
@@ -3228,6 +3528,7 @@ fn room_for_waiting(shared: &Shared, layer: &Layer) {
         };
         layer.store.set_place(ordinal, place);
     }
+    layer.trace(|| format!("room for the waiting write granted, {first}..={last}"));
     layer
         .short
         .store(false, std::sync::atomic::Ordering::Release);

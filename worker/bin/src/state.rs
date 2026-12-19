@@ -241,11 +241,6 @@ pub struct Machine {
     /// workers: moved here, not yet run or paused on the worker it is on.
     #[serde(default)]
     pub arriving: Option<NodeName>,
-    /// The cluster has called off a move of the machine, and nothing has
-    /// moved or asked to move it since: while it is arriving, the call-off is
-    /// of the move it arrives by.
-    #[serde(default)]
-    pub move_called_off: bool,
     /// An arm64 machine's interrupt controller, from what it needs of a
     /// worker (the cluster's Needs): gic-v3 unless it needs a gic-v2, and
     /// gic-v3 for an x86-64 machine, whose vmm takes no other.
@@ -660,7 +655,6 @@ impl State {
             found.moving = None;
             found.from = None;
             found.arriving = Some(switch.from.clone());
-            found.move_called_off = false;
             found.regions.clear();
         }
         self.forget_unreferenced_memory();
@@ -1503,12 +1497,10 @@ impl State {
                 doing: Doing::Move,
                 ..
             } => {
-                let found = self
-                    .machines
+                self.machines
                     .get_mut(machine)
-                    .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?;
-                found.moving = None;
-                found.move_called_off = true;
+                    .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?
+                    .moving = None;
                 Ok(())
             }
             Change::Stayed {
@@ -2152,7 +2144,6 @@ mod tests {
             gently: None,
             held_still_at_most: None,
             arriving: None,
-            move_called_off: false,
             begin: None,
         }
     }

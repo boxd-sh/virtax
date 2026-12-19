@@ -9,7 +9,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 use virtax_vmm::vm::arch::Shown as Processors;
 
-use crate::names::{MachineId, NodeName};
+use crate::names::{MachineId, MemoryLayerName, NodeName};
 use crate::proto::{self as wire, workers_server::Workers};
 
 pub type Client = wire::workers_client::WorkersClient<
@@ -35,6 +35,8 @@ pub enum Asked {
         /// The agreed position at which the other worker saw the move; 0
         /// when it does not say.
         position: u64,
+        /// The machine's regions, with a machine sent again; none otherwise.
+        regions: Vec<crate::state::Region>,
     },
     Bring(wire::Coming),
     Forget {
@@ -425,6 +427,7 @@ impl Workers for Peers {
             attempt,
             assets,
             position,
+            regions,
         } = request.into_inner();
         self.runs_here(&machine, built.as_ref())?;
         self.ask(Asked::Expect {
@@ -434,6 +437,18 @@ impl Workers for Peers {
             attempt,
             shows: assets,
             position,
+            regions: regions
+                .into_iter()
+                .map(|region| crate::state::Region {
+                    at: region.at,
+                    size: region.size,
+                    layers: region
+                        .layers
+                        .into_iter()
+                        .map(MemoryLayerName::from)
+                        .collect(),
+                })
+                .collect(),
         })
         .await?;
         Ok(Response::new(wire::ExpectAnswer {

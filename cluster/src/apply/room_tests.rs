@@ -229,3 +229,36 @@ fn room_given_back_sent_again_after_no_answer_is_refused_and_changes_nothing() {
     );
     assert!(state == before, "the second giving back changes nothing");
 }
+
+#[test]
+fn a_worker_with_no_piece_when_none_is_left_is_told_why_and_no_other_is() {
+    let mut state = cluster(64);
+    assert_eq!(no_piece(&state, "w2"), None, "a piece is left");
+    assert_eq!(piece(&mut state, "w1"), (0, 64));
+    assert_eq!(refused(want(&mut state, "w2")), "virtax.cluster.PoolFull");
+    let said = no_piece(&state, "w2").expect("w2 holds none and none is left");
+    assert_eq!(
+        said,
+        "the pool volume pool-a of 64 GiB is shared by 2 workers, and each needs a piece of 64 GiB of its own"
+    );
+    assert!(said.len() < 120, "{said}");
+    assert_eq!(
+        no_piece(&state, "w1"),
+        None,
+        "w1 holds a piece: its pool is full"
+    );
+}
+
+#[test]
+fn a_pool_of_several_volumes_is_said_whole() {
+    let mut state = cluster(64);
+    let _ = state.put::<PoolSizes>(PoolSize::new(String::from("pool-b"), 32 * GIB));
+    assert_eq!(piece(&mut state, "w1"), (0, 64));
+    assert_eq!(piece(&mut state, "w1"), (0, 32));
+    assert_eq!(
+        no_piece(&state, "w2").as_deref(),
+        Some(
+            "the pool's 2 volumes, 96 GiB in all, are shared by 2 workers, and each needs a piece of 64 GiB of its own"
+        )
+    );
+}

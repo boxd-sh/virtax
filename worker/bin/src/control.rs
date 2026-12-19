@@ -199,7 +199,6 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                         gently: None,
                         held_still_at_most: None,
                         arriving: None,
-                        move_called_off: false,
                         begin,
                     },
                 );
@@ -425,7 +424,6 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                         gently: None,
                         held_still_at_most: None,
                         arriving: None,
-                        move_called_off: false,
                         begin,
                     },
                 );

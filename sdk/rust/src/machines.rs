@@ -1327,8 +1327,16 @@ impl Move {
         };
         let client = self.client.clone();
         Arriving::moving(self.client, self.id, async move {
-            let placed = client.services.machine.clone().r#move(request).await?;
-            Ok(placed.into_inner().moving.map(NodeName::from))
+            let placed = client
+                .services
+                .machine
+                .clone()
+                .r#move(request)
+                .await?
+                .into_inner();
+            let to = placed.moving.map(NodeName::from);
+            let from = to.as_ref().and(placed.on.map(NodeName::from));
+            Ok((from, to))
         })
     }
 }

@@ -6778,9 +6778,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 attempt,
                 shows,
                 position,
+                regions,
             } => {
                 caught_up(&*self.parts.cluster, position).await;
-                self.expect(&machine, from, built, attempt, shows).await
+                self.expect(&machine, from, built, attempt, shows, regions)
+                    .await
             }
             Asked::Bring(coming) => self.bring_coming(coming).await,
             Asked::Forget {
@@ -6819,21 +6821,45 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         built: Option<vmm::AsBuilt>,
         attempt: String,
         shows: bool,
+        regions: Vec<crate::state::Region>,
     ) -> anyhow::Result<()> {
-        let state = self.parts.cluster.state();
-        let machine = state
+        let mut state = self.parts.cluster.state();
+        let found = state
             .machines
             .get(id)
             .ok_or_else(|| anyhow!("no such machine {id} is on its way here"))?;
-        let sent_again = machine.on.as_ref() == Some(&self.node())
-            && machine.moving.is_none()
+        let sent_again = found.on.as_ref() == Some(&self.node())
+            && found.moving.is_none()
             && lock(&self.arriving).contains(id);
-        if machine.moving.as_ref() != Some(&self.node()) && !sent_again {
+        if found.moving.as_ref() != Some(&self.node()) && !sent_again {
             bail!("machine {id} is not being moved to this worker");
         }
         if sent_again {
             tracing::info!(%id, %from, "a machine that moved here and whose memory was lost with this worker's restart is sent again");
+            // The switch let go of its regions in the cluster's state; the
+            // worker it moved from says them, from the machine it holds, and
+            // this worker, the one it is on, tells them to the cluster, which
+            // takes them from it alone: whenever they are not the record's.
+            if !regions.is_empty() && found.regions != regions {
+                self.parts
+                    .cluster
+                    .decide(Change::Regions {
+                        machine: id.clone(),
+                        regions,
+                    })
+                    .await
+                    .map_err(|why| {
+                        anyhow!(
+                            "its regions, sent with it again, are not told to the cluster: {why}"
+                        )
+                    })?;
+                state = self.parts.cluster.state();
+            }
         }
+        let machine = state
+            .machines
+            .get(id)
+            .ok_or_else(|| anyhow!("no such machine {id} is on its way here"))?;
         let earlier = lock(&self.expecting)
             .get(id)
             .map(|expected| (expected.from.clone(), expected.attempt.clone()));
@@ -9326,6 +9352,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         built: built.clone(),
                         attempt: self.attempt.clone(),
                         position: seen_at,
+                        regions: Vec::new(),
                     }),
                 )
                 .await

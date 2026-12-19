@@ -233,8 +233,9 @@ export interface ExecOptions extends Cancel {
 
 /**
  * How a wait on a machine ended: it got where it was asked to be; what was asked was called off, with the cluster's
- * own words for why; or someone asked for something else of the machine meanwhile. Each carries the machine as it is
- * then. Tell them apart with `"arrived" in arrival` and so on.
+ * own words for why; or someone asked for something else of the machine meanwhile, which for a move includes a machine
+ * found on a third worker with nothing under way: it was moved on from where it went, or placed again, before a read saw
+ * it land. Each carries the machine as it is then. Tell them apart with `"arrived" in arrival` and so on.
  */
 export type Arrival =
   | { readonly arrived: Machine }
