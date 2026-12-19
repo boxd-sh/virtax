@@ -3171,9 +3171,19 @@ fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
             },
         )),
     );
+    let made_with: Vec<String> = std::iter::once(start.disk.clone())
+        .chain(devices.iter().filter_map(|device| match device {
+            model::device::Kind::Block(block) => Some(block.disk.clone()),
+            _ => None,
+        }))
+        .collect();
+    let from = place::MadeFrom {
+        point: start.from.as_ref().map(|point| point.id.as_str()),
+        disks: &made_with,
+    };
     let on = match unready {
-        Some(theirs) if change.on.is_empty() => place::on(state, &theirs, need, None)?,
-        _ => place::near(state, &change.on, need, open)?,
+        Some(theirs) if change.on.is_empty() => place::on(state, &theirs, need, None, from)?,
+        _ => place::near(state, &change.on, need, open, from)?,
     };
     let boot = model::device::Kind::Block(model::BlockDevice {
         name: String::from(BOOT_BLOCK),
@@ -3316,7 +3326,8 @@ fn settle_unplaced(state: &mut State) {
                     machine.on.is_none() && machine.waiting.as_deref() == Some(why)
                 })
         };
-        let _ = match place::to_start(state, &named, need, &disks) {
+        let from = machine.from.clone();
+        let _ = match place::to_start(state, &named, need, &disks, from.as_deref()) {
             Ok(place::Placing::Waits(why)) if says(state, &why) => Ok(()),
             Ok(placing) => {
                 if matches!(placing, place::Placing::On(_)) {
@@ -3394,7 +3405,13 @@ fn start(state: &mut State, change: proto::StartMachine) -> Applied {
     let need = place::Need::of_machine(state, machine);
     let placing = match (&machine.on, change.on.is_empty()) {
         (Some(on), true) => place::Placing::On(on.clone()),
-        _ => place::to_start(state, &change.on, need, &disks_of(machine))?,
+        _ => place::to_start(
+            state,
+            &change.on,
+            need,
+            &disks_of(machine),
+            machine.from.as_deref(),
+        )?,
     };
     asked(state, &change.machine, &change.on, &placing);
     change_machine(state, &change.machine, |machine| {
@@ -3538,7 +3555,13 @@ fn wake(state: &mut State, change: proto::WakeMachine) -> Applied {
         return Err(wrong_phase(machine.wanted()));
     }
     let need = place::Need::of_machine(state, machine);
-    let placing = place::to_start(state, &change.on, need, &disks_of(machine))?;
+    let placing = place::to_start(
+        state,
+        &change.on,
+        need,
+        &disks_of(machine),
+        machine.from.as_deref(),
+    )?;
     asked(state, &change.machine, &change.on, &placing);
     change_machine(state, &change.machine, |machine| {
         machine.arriving = None;
@@ -3590,7 +3613,13 @@ fn move_machine(state: &mut State, change: proto::MoveMachine) -> Applied {
         return Ok(Answer::of(machine));
     }
     let need = place::Need::of_machine(state, machine);
-    let to = match place::on(state, &change.to, need, from.as_deref()) {
+    let to = match place::on(
+        state,
+        &change.to,
+        need,
+        from.as_deref(),
+        place::MadeFrom::NOTHING,
+    ) {
         Ok(to) => to,
         Err(refusal) if !change.draining.is_empty() && crate::rules::eighth(state) => {
             let why: Option<model::NoRoom> = (refusal.detail_type == "virtax.machine.NoRoom")

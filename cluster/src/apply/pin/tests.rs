@@ -655,3 +655,89 @@ fn what_is_pinned_to_a_worker_is_what_names_it_and_what_is_pinned_to_all_of_its_
     assert_eq!(pinned_to(&state, "w-arm"), disks(&["d-any", "d-named"]));
     assert!(pinned_to(&state, "nobody").is_empty());
 }
+
+fn sized(state: &mut State, name: &str, memory_total: u64) {
+    done::<proto::Member>(&apply_to(
+        state,
+        change(Change::Capacity(proto::Capacity {
+            node: String::from(name),
+            cpus: 8,
+            memory_total,
+            ..Default::default()
+        })),
+    ));
+}
+
+fn need(memory: u64) -> super::super::place::Need {
+    super::super::place::Need {
+        cpus: 1,
+        memory,
+        ..Default::default()
+    }
+}
+
+fn picked(state: &State, memory: u64, disks: &[String]) -> Option<String> {
+    super::super::place::pick(
+        state,
+        need(memory),
+        None,
+        super::super::place::MadeFrom { point: None, disks },
+    )
+    .ok()
+}
+
+#[test]
+fn placement_takes_a_worker_that_has_all_of_what_is_pinned_of_the_machine_when_it_can() {
+    let mut state = at(9);
+    for name in ["w1", "w2"] {
+        worker(&mut state, name, Architecture::X8664, Some(10 * SEGMENT));
+    }
+    sized(&mut state, "w1", 16 << 30);
+    sized(&mut state, "w2", 4 << 30);
+    disk(&mut state, "d1");
+    let disks = [String::from("d1")];
+    assert_eq!(
+        picked(&state, 1 << 30, &disks).as_deref(),
+        Some("w1"),
+        "nothing pinned"
+    );
+    done::<model::Disk>(&pin_disk(&mut state, "d1", true));
+    assert_eq!(
+        picked(&state, 1 << 30, &disks).as_deref(),
+        Some("w1"),
+        "pinned, but no worker has it yet"
+    );
+    done::<proto::Noted>(&said(&mut state, "w2", &["d1-base"], &[]));
+    assert_eq!(picked(&state, 1 << 30, &disks).as_deref(), Some("w2"));
+    assert_eq!(
+        picked(&state, 8 << 30, &disks).as_deref(),
+        Some("w1"),
+        "the pin never keeps a machine from a worker that can take it"
+    );
+    assert_eq!(
+        picked(&state, 1 << 30, &[]).as_deref(),
+        Some("w1"),
+        "a machine made of nothing pinned"
+    );
+}
+
+#[test]
+fn what_is_pinned_of_a_machine_is_every_pinned_layer_its_disks_and_point_read() {
+    let mut state = at(9);
+    disk(&mut state, "d1");
+    disk(&mut state, "d2");
+    let _ = state.update::<Volumes, _>(&String::from("d2"), |volume| {
+        volume.chain.insert(
+            0,
+            proto::ChainLayer {
+                layer: String::from("d1-base"),
+                is: Is::Frozen as i32,
+            },
+        );
+    });
+    let d2 = [String::from("d2")];
+    assert!(pinned_read_by(&state, None, &d2).is_empty());
+    done::<model::Disk>(&pin_disk(&mut state, "d1", true));
+    assert_eq!(pinned_read_by(&state, None, &d2), keys(&["d1-base"]));
+    assert!(pinned_read_by(&at(8), None, &d2).is_empty());
+}
