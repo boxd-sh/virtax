@@ -34,7 +34,7 @@ export function drainAway(world: World, node: NodeName): void {
       return;
     }
     const machine = left[0];
-    const to = place(world, node, needed(machine));
+    const to = place(world, node, machine.needs);
     if (to && machine.phase === "running") move(world, machine, to, 0, 0);
     else {
       if (to) machine.on = to;

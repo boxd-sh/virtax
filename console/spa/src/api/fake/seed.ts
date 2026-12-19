@@ -87,7 +87,7 @@ function seedWorld(): World {
     { kind: "worker", name: "wrk-3", at: "10.0.1.13", membership: "draining", placement: "included", health: "alive" },
     { kind: "ingress", name: "ing-0", at: "10.0.2.10", membership: "serving", health: "alive", architecture: "x86-64" },
     { kind: "ingress", name: "ing-1", at: "10.0.2.11", membership: "serving", health: "alive", architecture: "arm64" },
-    { kind: "worker", name: "wrk-3", at: "10.0.1.13", membership: "serving", placement: "included", health: "alive", cpus: 64, memoryTotal: 256 * GiB, memoryInUse: 0, memoryGiven: 0, overcommit: 2, has: { architecture: "arm64" } },
+    { kind: "worker", name: "wrk-3", at: "10.0.1.13", membership: "serving", placement: "included", health: "alive", cpus: 64, memoryTotal: 256 * GiB, memoryInUse: 0, memoryGiven: 0, overcommit: 2, has: { architecture: "arm64", interruptControllers: ["gic-v3", "gic-v2"] } },
   ];
   world.members = members;
 
