@@ -6109,19 +6109,30 @@ fn short_waits_are_not_said_and_buy_no_turns() {
     engine.stop();
 }
 
-/// A disk hovering at its reserve, its writes waiting a second at a time:
+/// A disk hovering at its reserve, its writes waiting and going on in turn:
 /// each wait is said once, and once that it ended.
 #[test]
 fn a_disk_hovering_at_its_reserve_says_each_wait_once() {
+    const LOOK_AGAIN: Duration = Duration::from_secs(1);
     let place = Place::small();
     let engine = place.worker("worker-0");
     let watched = Watched::new(&engine, PLENTY);
-    for _ in 0..3 {
+    // Each wait lasts until it is said, and each room until its end is said:
+    // how soon the keeper looks is the host's pace, not what is told here.
+    for waits in 1..=3u64 {
         watched.set(0);
-        std::thread::sleep(Duration::from_millis(1000));
+        let said = until_kept(&engine, Duration::from_secs(10), |kept| {
+            kept.short_said >= waits
+        });
+        assert_eq!(said.short_said, waits, "the wait said once: {said:?}");
         watched.set(PLENTY);
-        std::thread::sleep(Duration::from_millis(1500));
+        let back = until_kept(&engine, Duration::from_secs(10), |kept| {
+            kept.back_said >= waits
+        });
+        assert_eq!(back.back_said, waits, "and its end once: {back:?}");
     }
+    // A look and more after the last: nothing is said twice.
+    std::thread::sleep(LOOK_AGAIN + Duration::from_millis(1500));
     let kept = engine.room_kept();
     assert_eq!(
         kept.short_said, 3,

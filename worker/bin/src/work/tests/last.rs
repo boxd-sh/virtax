@@ -194,6 +194,7 @@ async fn coming_networked(
     );
     client
         .expect(crate::proto::ExpectRequest {
+            position: 0,
             assets: false,
             attempt: String::new(),
             machine: "m".into(),
@@ -484,6 +485,7 @@ impl Coming {
     async fn expect_attempt(&mut self, attempt: &str) {
         self.client
             .expect(crate::proto::ExpectRequest {
+                position: 0,
                 assets: false,
                 machine: "m".into(),
                 from: "worker-0".into(),
@@ -881,6 +883,7 @@ async fn a_worker_that_lost_a_machines_last_runs_it_once_it_is_sent_again() {
     assert_eq!(lost.code(), tonic::Code::NotFound, "{}", lost.message());
     client
         .expect(crate::proto::ExpectRequest {
+            position: 0,
             assets: false,
             attempt: "again".into(),
             machine: "m".into(),
@@ -1100,6 +1103,7 @@ async fn sent_again(
 ) -> Result<(), tonic::Status> {
     client
         .expect(crate::proto::ExpectRequest {
+            position: 0,
             assets: false,
             attempt: attempt.into(),
             machine: "m".into(),
