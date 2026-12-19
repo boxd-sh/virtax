@@ -4216,6 +4216,18 @@ mod sent {
             self.inner.read(key, from, into, by, done);
         }
 
+        fn read_if(
+            &self,
+            key: &str,
+            from: u64,
+            into: Vec<u8>,
+            tag: ETag,
+            by: std::time::Instant,
+            done: ReadAnswer,
+        ) {
+            self.inner.read_if(key, from, into, tag, by, done);
+        }
+
         fn write(
             &self,
             key: &str,

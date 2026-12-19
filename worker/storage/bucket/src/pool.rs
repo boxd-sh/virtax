@@ -750,6 +750,40 @@ impl Inner {
         }
     }
 
+    /// Piece `id`'s bytes in the bucket and the tag of the writing they are
+    /// of: the tag by a HEAD, then the bytes by a GET on it, so that a put on
+    /// the tag writes over exactly what was read. Where the object changed
+    /// between the two it is asked again, a few times.
+    fn filled(self: &Arc<Self>, id: u64) -> Result<(Vec<u8>, usize, Option<ETag>), BucketError> {
+        for _ in 0..FILL_ROUNDS {
+            let etag = match self.head(id)? {
+                None => return Ok((vec![0; self.piece()], 0, None)),
+                Some((_, etag)) => etag,
+            };
+            let (sent, came) = mpsc::channel();
+            Inner::fetch_on(
+                self,
+                id,
+                etag.clone(),
+                Instant::now(),
+                Box::new(move |read| {
+                    let _ = sent.send(read);
+                }),
+            );
+            match came
+                .recv()
+                .map_err(|_| BucketError(String::from("the read was never answered")))??
+            {
+                Some((data, len)) => return Ok((data, len, etag)),
+                None => continue,
+            }
+        }
+        Err(BucketError(format!(
+            "{} was written again under each of {FILL_ROUNDS} reads of it",
+            self.key(id)
+        )))
+    }
+
     /// Answers whether it was held as empty, a fresh piece.
     fn ensure(self: &Arc<Self>, id: u64, whole: bool) -> Result<bool, BucketError> {
         let fresh = {
@@ -761,27 +795,7 @@ impl Inner {
         };
         let (data, len, etag) = match whole || fresh {
             true => (vec![0; self.piece()], 0, None),
-            false => {
-                // The tag first, then the bytes: if the object changes between
-                // the two, the tag is the older one, and the first put on it
-                // is refused rather than written over the newer writing.
-                let etag = self.head(id)?.and_then(|(_, etag)| etag);
-                let (sent, came) = mpsc::channel();
-                Inner::fetch_counted(
-                    self,
-                    id,
-                    0,
-                    vec![0; self.piece()],
-                    Instant::now(),
-                    Box::new(move |read| {
-                        let _ = sent.send(read);
-                    }),
-                );
-                let (data, len) = came
-                    .recv()
-                    .map_err(|_| BucketError(String::from("the read was never answered")))??;
-                (data, len, etag)
-            }
+            false => self.filled(id)?,
         };
         // What the bucket has of it, and as which writing: its first put is
         // on that writing, and goes on from its end where the store appends.
@@ -1090,6 +1104,57 @@ impl Inner {
         }
     }
 
+    /// Bytes of piece `id` from its start, of the writing `tag` names: none
+    /// when the object is another writing now. Without a tag, or where the
+    /// store reads on none, whatever writing is there.
+    fn fetch_on(inner: &Arc<Self>, id: u64, tag: Option<ETag>, first: Instant, done: OnTagDone) {
+        let Some(tag) = tag else {
+            return Inner::fetch_counted(
+                inner,
+                id,
+                0,
+                vec![0; inner.piece()],
+                first,
+                Box::new(move |read| done(read.map(Some))),
+            );
+        };
+        let key = inner.key(id);
+        let by = Instant::now() + inner.settings.request;
+        let again = Arc::clone(inner);
+        let len = inner.piece();
+        let asked = key.clone();
+        inner.objects.read_if(
+            &asked,
+            0,
+            vec![0; len],
+            tag.clone(),
+            by,
+            Box::new(move |read| match read {
+                Ok((mut into, Read::Bytes(got))) => {
+                    let got = got.min(len);
+                    into[got..].fill(0);
+                    done(Ok(Some((into, got))));
+                }
+                // Gone since its HEAD: another writing than the tag's.
+                Ok((_, Read::Absent)) | Err(Failure::Refused) => done(Ok(None)),
+                Err(Failure::Denied(_)) => Inner::fetch_on(&again, id, None, first, done),
+                Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+                    if first.elapsed() < again.settings.patience =>
+                {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(AGAIN_AFTER);
+                        Inner::fetch_on(&again, id, Some(tag), first, done);
+                    });
+                }
+                Err(failure) => done(Err(BucketError(format!(
+                    "the bucket did not give {key}: {failure}"
+                )))),
+            }),
+        );
+    }
+}
+
+impl Inner {
     /// Deletes pieces `ids`, all at once, each asked again within the
     /// volume's patience: answers those the bucket did not delete, and why.
     fn delete_pieces(inner: &Arc<Self>, ids: &[u64]) -> Vec<(u64, Failure)> {
@@ -1184,6 +1249,12 @@ impl Inner {
         );
     }
 }
+
+type OnTagDone = Box<dyn FnOnce(Result<Option<(Vec<u8>, usize)>, BucketError>) + Send>;
+
+/// How many times a piece is read again on its tag when it was written
+/// again between its HEAD and its GET, before the write that needs it fails.
+const FILL_ROUNDS: u32 = 4;
 
 type CountedDone = Box<dyn FnOnce(Result<(Vec<u8>, usize), BucketError>) + Send>;
 

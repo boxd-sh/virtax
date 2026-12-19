@@ -80,6 +80,25 @@ pub trait Objects: Send + Sync + 'static {
     /// Reads bytes `[from, from + into.len())` of `key` into `into`, by `by`.
     fn read(&self, key: &str, from: u64, into: Vec<u8>, by: Instant, done: ReadAnswer);
 
+    /// As [`Objects::read`], only of the writing `tag` names: `Refused`
+    /// when the object is another writing, so that the bytes read and the
+    /// tag a put goes on are of one writing. `Denied` where the store reads
+    /// on no tag.
+    fn read_if(
+        &self,
+        key: &str,
+        from: u64,
+        into: Vec<u8>,
+        tag: ETag,
+        by: Instant,
+        done: ReadAnswer,
+    ) {
+        let _ = (key, from, into, tag, by);
+        done(Err(Failure::Denied(String::from(
+            "the store reads on no tag",
+        ))));
+    }
+
     /// Writes `data` as the whole object `key`, on `condition`, by `by`.
     fn write(
         &self,
