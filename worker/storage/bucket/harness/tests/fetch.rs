@@ -216,8 +216,10 @@ async fn a_slow_read_is_hedged_after_the_learned_delay() {
             in_flight: InFlight::Fixed(NonZeroUsize::new(4).expect("not 0")),
             hedge: Hedge::After {
                 quantile: 0.9,
+                times: 1.0,
                 least: Duration::from_millis(1),
                 most_size: 1 << 20,
+                drain_up_to: 0,
             },
             ..FetchSettings::default()
         },
@@ -247,6 +249,102 @@ async fn a_slow_read_is_hedged_after_the_learned_delay() {
         (1..60).contains(&counts.hedges) && counts.hedges_won > 0,
         "{counts:?}"
     );
+}
+
+/// 200 reads of 4 KiB from a store with a long tail, hedged after p90; the
+/// fetcher's counts and how many connections the client opened.
+async fn hedged_reads(drain_up_to: u64) -> (virtax_bucket::Counts, u64) {
+    let rig = rig(
+        Faults {
+            first_byte: Latency::Tailed {
+                median: Duration::from_millis(2),
+                p99: Duration::from_millis(60),
+            },
+            ..Faults::default()
+        },
+        FetchSettings {
+            in_flight: InFlight::Fixed(NonZeroUsize::new(4).expect("not 0")),
+            hedge: Hedge::After {
+                quantile: 0.9,
+                times: 1.0,
+                least: Duration::from_millis(1),
+                most_size: 1 << 20,
+                drain_up_to,
+            },
+            ..FetchSettings::default()
+        },
+    )
+    .await;
+    let object = pattern(MIB);
+    rig.store.insert("p/a", object.clone());
+    let a = key("p/a");
+    for n in 0..200_usize {
+        let at = n * 4096;
+        let mut into = vec![0; 4096];
+        rig.fetcher
+            .fetch(
+                &mut [Want {
+                    key: &a,
+                    at: u64::try_from(at).expect("fits"),
+                    into: &mut into,
+                }],
+                soon(5),
+            )
+            .await
+            .expect("read");
+        assert_eq!(into, object[at..at + 4096], "the winner's bytes, at {at}");
+    }
+    // The losers left to finish are given the time to.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    (rig.fetcher.counts(), rig.fetcher.client().traffic().opened)
+}
+
+#[tokio::test]
+async fn a_hedge_that_loses_a_small_read_keeps_its_connection() {
+    let (dropped, opened_dropping) = hedged_reads(0).await;
+    let (drained, opened_draining) = hedged_reads(1 << 20).await;
+    assert!(
+        dropped.hedges >= 5 && drained.hedges >= 5,
+        "{dropped:?} {drained:?}"
+    );
+    assert!(drained.hedges_won > 0, "{drained:?}");
+    assert!(
+        opened_dropping >= dropped.hedges / 2,
+        "a loser dropped mid-answer takes its connection with it: {opened_dropping} opened, {dropped:?}"
+    );
+    assert!(
+        opened_draining <= 12,
+        "a loser read to its end gives its connection back: {opened_draining} opened, {drained:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_store_that_answers_before_the_floor_is_never_hedged() {
+    let rig = rig(
+        Faults {
+            first_byte: Latency::Fixed(Duration::from_millis(4)),
+            ..Faults::default()
+        },
+        FetchSettings::default(),
+    )
+    .await;
+    rig.store.insert("p/a", pattern(MIB));
+    let a = key("p/a");
+    for n in 0..100_u64 {
+        let mut into = vec![0; 4096];
+        rig.fetcher
+            .fetch(
+                &mut [Want {
+                    key: &a,
+                    at: n * 4096,
+                    into: &mut into,
+                }],
+                soon(5),
+            )
+            .await
+            .expect("read");
+    }
+    assert_eq!(rig.fetcher.counts().hedges, 0, "{:?}", rig.fetcher.counts());
 }
 
 #[tokio::test]

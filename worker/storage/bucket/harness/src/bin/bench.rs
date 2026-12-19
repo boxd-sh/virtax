@@ -297,8 +297,10 @@ fn settings(in_flight: usize, hedge: Hedge) -> FetchSettings {
 fn hedged() -> Hedge {
     Hedge::After {
         quantile: 0.95,
+        times: 1.0,
         least: Duration::from_millis(1),
         most_size: MIB,
+        drain_up_to: 0,
     }
 }
 
