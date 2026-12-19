@@ -33,6 +33,8 @@ mod one_host;
 #[cfg(test)]
 mod one_host_tests;
 #[cfg(test)]
+mod pi_shape_tests;
+#[cfg(test)]
 mod reconcile_tests;
 #[cfg(test)]
 mod refusals_tests;
