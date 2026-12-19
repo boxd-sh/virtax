@@ -170,12 +170,20 @@ struct State {
 
 pub struct Msix {
     routes: Arc<Routes>,
-    device: u32,
+    /// The device the messages are sent as (arm64's ITS translates by it):
+    /// its slot's, set again when a restore puts it in another slot.
+    device: AtomicU32,
     vectors: Vec<Vector>,
     state: Mutex<State>,
 }
 
 impl Msix {
+    /// Sends the messages as `device` from now on: before a restore sets the
+    /// routes, for a device put back in another slot than it was made in.
+    pub fn set_device(&self, device: u32) {
+        self.device.store(device, Ordering::Relaxed);
+    }
+
     pub fn new(routes: Arc<Routes>, count: u16, device: u32) -> io::Result<Self> {
         routes.hold(u32::from(count))?;
         let vectors = (0..count)
@@ -195,7 +203,7 @@ impl Msix {
         let count = usize::from(count);
         Ok(Self {
             routes,
-            device,
+            device: AtomicU32::new(device),
             vectors,
             state: Mutex::new(State {
                 enabled: false,
@@ -334,7 +342,8 @@ impl Msix {
         let mut changes = Vec::new();
         for index in 0..state.entries.len() {
             let entry = state.entries[index];
-            let route = deliverable(state, &entry).then(|| entry.message(self.device));
+            let route = deliverable(state, &entry)
+                .then(|| entry.message(self.device.load(Ordering::Relaxed)));
             if route != entry.msi {
                 state.entries[index].msi = route;
                 changes.push((self.vectors[index].gsi, route));

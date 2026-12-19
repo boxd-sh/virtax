@@ -996,6 +996,11 @@ fn vendor(kind: u8, offset: u64, size: u64, multiplier: Option<u32>) -> Vec<u8> 
 }
 
 impl Function for Transport {
+    fn relocate(&mut self, slot: usize) {
+        self.msix
+            .set_device(u32::try_from(slot).unwrap_or(u32::MAX) << 3);
+    }
+
     fn join(&mut self) -> anyhow::Result<()> {
         self.backend.join()
     }
