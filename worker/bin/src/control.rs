@@ -392,6 +392,12 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                     .taken
                     .clone()
                     .ok_or_else(|| anyhow!("point {point} is not taken yet"))?;
+                let begin = state
+                    .machines
+                    .get(&found.of)
+                    .and_then(|of| of.begin.as_deref())
+                    .map(|begin| named(begin, &machine))
+                    .transpose()?;
                 let mut disks = Vec::new();
                 for disk in &taken.disks {
                     let copy = VolumeName::from(format!("{machine}.{}", disk.name));
@@ -418,7 +424,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                         gently: None,
                         held_still_at_most: None,
                         arriving: None,
-                        begin: None,
+                        begin,
                     },
                 );
                 anyhow::Ok(())
@@ -499,6 +505,17 @@ fn mounted(
     let mut told = virtax_init_proto::init::BeginRequest::decode(begin)
         .context("what init is told is no BeginRequest")?;
     change(&mut told.mounts);
+    Ok(told.encode_to_vec())
+}
+
+/// `begin`, of the machine a point was taken from, told to the machine
+/// `machine` carried on from it: init keeps mounting its disks and taking its
+/// nets as they change.
+fn named(begin: &[u8], machine: &MachineId) -> anyhow::Result<Vec<u8>> {
+    use prost::Message;
+    let mut told = virtax_init_proto::init::BeginRequest::decode(begin)
+        .context("what init is told is no BeginRequest")?;
+    told.machine = machine.0.clone();
     Ok(told.encode_to_vec())
 }
 
@@ -631,4 +648,33 @@ pub fn show(state: &State) -> Vec<String> {
         ));
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+    use virtax_init_proto::init::{BeginRequest, Mount};
+
+    use super::*;
+
+    #[test]
+    fn a_machine_carried_on_is_told_its_own_name_and_keeps_the_mounts() {
+        let begin = BeginRequest {
+            machine: "m2".to_owned(),
+            mounts: vec![Mount {
+                block: "data".to_owned(),
+                at: "/data".to_owned(),
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let told = BeginRequest::decode(named(&begin, &MachineId::from("m4")).unwrap().as_slice())
+            .unwrap();
+        assert_eq!(told.machine, "m4");
+        assert_eq!(told.mounts.len(), 1);
+        assert_eq!(
+            (told.mounts[0].block.as_str(), told.mounts[0].at.as_str()),
+            ("data", "/data")
+        );
+    }
 }
