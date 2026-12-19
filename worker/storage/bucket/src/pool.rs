@@ -88,6 +88,10 @@ struct Piece {
     /// Written since its last put began.
     dirty: bool,
     putting: bool,
+    /// When a put of it failed for good after a try the store may have
+    /// taken: that try may still land, so the segment is not given back
+    /// until the request's deadline has passed since.
+    abandoned: Option<Instant>,
     /// The piece's bytes handed to its put as they were, with no copy, while
     /// `data` is empty: a full piece put whole.
     sent: Option<bytes::Bytes>,
@@ -296,12 +300,17 @@ impl BucketPool {
         let mut unanswered: Vec<Answered> = Vec::new();
         {
             let mut state = self.inner.lock();
-            // A put of it still on its way could land after another worker
-            // writes there: not yet; it is given back once the put is in.
-            if ids
-                .iter()
-                .any(|id| state.pieces.get(id).is_some_and(|piece| piece.putting))
-            {
+            // A put of it still on its way, or asked again, could land after
+            // another worker writes there: not yet; it is given back once the
+            // put is in. So is one given up whose last try the store may have
+            // taken, until the request's deadline has passed since: a write
+            // never outlives its segment's grant.
+            let settled = self.inner.settings.request;
+            if ids.iter().any(|id| {
+                state.pieces.get(id).is_some_and(|piece| {
+                    piece.putting || piece.abandoned.is_some_and(|when| when.elapsed() < settled)
+                })
+            }) {
                 return Ok(false);
             }
             for id in &ids {
@@ -784,6 +793,7 @@ impl Inner {
         // on that writing, and goes on from its end where the store appends.
         let put_len = if etag.is_some() { len } else { 0 };
         self.lock().pieces.entry(id).or_insert(Piece {
+            abandoned: None,
             data,
             len,
             etag,
@@ -932,6 +942,9 @@ impl Inner {
                 )
             }
             Err(failure) => {
+                if put.maybe_taken || matches!(failure, Failure::Late | Failure::Gone(_)) {
+                    piece.abandoned = Some(Instant::now());
+                }
                 piece.dirty = true;
                 piece.whole_next = true;
                 (
