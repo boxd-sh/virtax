@@ -1560,7 +1560,15 @@ fn a_loan_met(ending: Ending) -> bool {
     let since = Instant::now();
     while stats(&source, "v-0").borrowed == 0 {
         if since.elapsed() > Duration::from_secs(30) {
-            settle(&source);
+            // The attempt is dropped, and undone: the room taken to make the
+            // pool short is given back, so the layer places its tail and
+            // settles, and the next attempt begins at a pool that is not.
+            hand_back(&place, usize::MAX);
+            assert!(
+                source.settle(Duration::from_secs(60)),
+                "an attempt never lent settles once its pool is not short: {:?}",
+                stats(&source, "v-0")
+            );
             return false;
         }
         thread::sleep(Duration::from_millis(1));
