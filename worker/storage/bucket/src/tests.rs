@@ -381,3 +381,83 @@ fn a_piece_grown_a_block_at_a_time_stays_well_within_the_stores_parts() {
     assert!(objects.appended() < 10_000);
     assert_eq!(objects.get(TAIL).unwrap().len() as u64, PIECE);
 }
+
+#[test]
+fn a_write_that_fills_a_piece_is_answered_when_its_put_is_and_one_that_does_not_at_once() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    // The piece held here first: a write into a piece not held reads it
+    // from the bucket before it merges into it.
+    pool.write(0, &pattern(1, 4096)).unwrap();
+    objects.set_latency(Duration::from_millis(200));
+    let (sent, came) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    let answer = |sent: std::sync::mpsc::Sender<(&'static str, Duration)>, name| {
+        Box::new(move |written: Result<(), BucketError>| {
+            written.unwrap();
+            let _ = sent.send((name, started.elapsed()));
+        }) as crate::pool::WriteThen
+    };
+    pool.write_then(
+        0,
+        &pattern(1, (2 * MIB) as usize),
+        answer(sent.clone(), "half"),
+    );
+    let (name, took) = came.recv().unwrap();
+    assert_eq!(name, "half");
+    assert!(
+        took < Duration::from_millis(100),
+        "a piece not full: at once, {took:?}"
+    );
+    pool.write_then(
+        2 * MIB,
+        &pattern(2, (2 * MIB) as usize),
+        answer(sent, "filled"),
+    );
+    let (name, took) = came.recv().unwrap();
+    assert_eq!(name, "filled");
+    assert!(
+        took >= Duration::from_millis(200),
+        "the piece's put answered first: {took:?}"
+    );
+    assert_eq!(
+        objects
+            .get("cluster/pool-a/00000000/00")
+            .map(|piece| piece.len() as u64),
+        Some(4 * MIB)
+    );
+}
+
+#[test]
+fn a_full_piece_handed_to_its_put_reads_as_written_and_takes_a_write_after() {
+    let objects = Arc::new(MemoryObjects::with_latency(Duration::from_millis(100)));
+    let pool = pool(&objects);
+    let written = pattern(3, (4 * MIB) as usize);
+    let (sent, came) = std::sync::mpsc::channel();
+    pool.write_then(
+        0,
+        &written,
+        Box::new(move |done| {
+            let _ = sent.send(done);
+        }),
+    );
+    let mut read = vec![0; 8192];
+    pool.read(4096, &mut read).unwrap();
+    assert_eq!(
+        differs(&read, &written[4096..4096 + 8192]),
+        None,
+        "read while its put is on its way"
+    );
+    came.recv().unwrap().unwrap();
+    pool.write(0, &pattern(9, 4096)).unwrap();
+    pool.flush().unwrap();
+    let kept = objects.get("cluster/pool-a/00000000/00").unwrap();
+    assert_eq!(differs(&kept[..4096], &pattern(9, 4096)), None);
+    assert_eq!(differs(&kept[4096..], &written[4096..]), None);
+}
+
+#[test]
+fn a_bucket_says_it_wants_more_writes_in_flight_than_a_disk() {
+    let pool = pool(&Arc::new(MemoryObjects::default()));
+    assert_eq!(pool.writes_in_flight(), 256 << 20);
+}

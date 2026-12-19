@@ -347,6 +347,10 @@ fn bucket_for(size: u64, segment: u64) -> Option<(TestBucket, virtax_storage::bu
     // broken on purpose does at once.
     settings.request = Duration::from_secs(5);
     settings.patience = Duration::from_secs(2);
+    // A save flushes as often as on a disk, so that the suite's saves that
+    // fail and carry on find what they flushed (a bucket's own 256 MiB is
+    // the pool's tests' and the bench's).
+    settings.writes_in_flight = 64 << 20;
     let bucket = match pool.as_deref() {
         Ok("bucket") => {
             let objects = match std::env::var_os("VIRTAX_TEST_BUCKET_APPENDS") {

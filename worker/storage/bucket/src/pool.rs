@@ -43,6 +43,9 @@ pub struct Settings {
     /// How many tails this worker keeps once they are in the bucket, so
     /// that the next writing of each needs no read of it.
     pub tails_kept: usize,
+    /// How many bytes of writes a save keeps on their way to the bucket, and
+    /// writes between its flushes.
+    pub writes_in_flight: u64,
 }
 
 /// One object's bytes, unless a pool volume says otherwise.
@@ -50,6 +53,8 @@ pub const PIECE: u64 = 4 << 20;
 const REQUEST: Duration = Duration::from_secs(30);
 const PATIENCE: Duration = Duration::from_secs(150);
 const TAILS_KEPT: usize = 64;
+/// A save's writes on their way: 64 puts of 4 MiB.
+pub const WRITES_IN_FLIGHT: u64 = 256 << 20;
 const AGAIN_AFTER: Duration = Duration::from_secs(1);
 
 impl Settings {
@@ -63,6 +68,7 @@ impl Settings {
             patience: PATIENCE,
             conditional: true,
             tails_kept: TAILS_KEPT,
+            writes_in_flight: WRITES_IN_FLIGHT,
         }
     }
 }
@@ -82,6 +88,85 @@ struct Piece {
     /// Written since its last put began.
     dirty: bool,
     putting: bool,
+    /// The piece's bytes handed to its put as they were, with no copy, while
+    /// `data` is empty: a full piece put whole.
+    sent: Option<bytes::Bytes>,
+    /// Writes that filled the piece, answered when its next put is.
+    waiting: Vec<Answered>,
+    /// Those answered when the put under way is.
+    answering: Vec<Answered>,
+}
+
+/// A write's answer, for one of the pieces it wrote.
+type Answered = Box<dyn FnOnce(Result<(), BucketError>) + Send>;
+
+impl Piece {
+    /// The piece's bytes, wherever they are.
+    fn bytes(&self) -> &[u8] {
+        match &self.sent {
+            Some(sent) if self.data.is_empty() => sent,
+            _ => &self.data,
+        }
+    }
+
+    /// Its bytes as its own again, to be written into: a copy of what was
+    /// handed to a put, once.
+    fn own(&mut self) {
+        if let Some(sent) = self.sent.take()
+            && self.data.is_empty()
+        {
+            self.data = sent.to_vec();
+        }
+    }
+}
+
+/// Answers a write once each of its pieces has: the first failure, or done.
+struct Joined {
+    left: std::sync::atomic::AtomicUsize,
+    failed: Mutex<Option<BucketError>>,
+    done: Mutex<Option<WriteThen>>,
+}
+
+pub type WriteThen = Box<dyn FnOnce(Result<(), BucketError>) + Send>;
+
+impl Joined {
+    fn new(done: WriteThen) -> Arc<Self> {
+        Arc::new(Self {
+            left: std::sync::atomic::AtomicUsize::new(1),
+            failed: Mutex::new(None),
+            done: Mutex::new(Some(done)),
+        })
+    }
+
+    fn part(self: &Arc<Self>) -> Answered {
+        self.left.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let joined = Arc::clone(self);
+        Box::new(move |answered| joined.answer(answered))
+    }
+
+    fn answer(&self, answered: Result<(), BucketError>) {
+        if let Err(error) = answered {
+            self.failed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert(error);
+        }
+        if self.left.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            let done = self
+                .done
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            let failed = self
+                .failed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(done) = done {
+                done(failed.map_or(Ok(()), Err));
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -170,6 +255,7 @@ impl BucketPool {
         let piece = self.inner.settings.piece;
         let ids: Vec<u64> = (at / piece..(at + len).div_ceil(piece)).collect();
         let until = Instant::now() + self.inner.settings.patience * 2;
+        let mut unanswered: Vec<Answered> = Vec::new();
         {
             let mut state = self.inner.lock();
             while ids
@@ -190,9 +276,16 @@ impl BucketPool {
                     .0;
             }
             for id in &ids {
-                state.pieces.remove(id);
+                if let Some(piece) = state.pieces.remove(id) {
+                    unanswered.extend(piece.waiting.into_iter().chain(piece.answering));
+                }
             }
             state.kept.retain(|kept| !ids.contains(kept));
+        }
+        for answered in unanswered {
+            answered(Err(BucketError(String::from(
+                "the segment was given back before its write reached the bucket",
+            ))));
         }
         let (sent, came) = mpsc::channel();
         for id in &ids {
@@ -211,6 +304,35 @@ impl BucketPool {
     }
 
     pub fn write(&self, at: u64, data: &[u8]) -> Result<(), BucketError> {
+        let (sent, came) = std::sync::mpsc::channel();
+        self.write_then(
+            at,
+            data,
+            Box::new(move |written| {
+                let _ = sent.send(written);
+            }),
+        );
+        came.recv()
+            .map_err(|_| BucketError(String::from("the write was never answered")))?
+    }
+
+    /// How many bytes of writes a save keeps on their way, and writes between
+    /// its flushes.
+    pub fn writes_in_flight(&self) -> u64 {
+        self.inner.settings.writes_in_flight
+    }
+
+    /// Writes `data` at `at` and answers `done`: a write that fills a piece
+    /// once that piece's put is answered, so that what a caller keeps on its
+    /// way is what the bucket has not taken yet; a write into a piece not
+    /// full yet at once, as only a flush puts it.
+    pub fn write_then(&self, at: u64, data: &[u8], done: WriteThen) {
+        let joined = Joined::new(done);
+        let written = self.write_joined(at, data, &joined);
+        joined.answer(written);
+    }
+
+    fn write_joined(&self, at: u64, data: &[u8], joined: &Arc<Joined>) -> Result<(), BucketError> {
         let mut puts = Vec::new();
         for (id, within, from, len) in self.inner.spans(at, data.len()) {
             self.inner
@@ -219,12 +341,17 @@ impl BucketPool {
             if let Some(why) = &state.fenced {
                 return Err(BucketError(why.clone()));
             }
+            let whole = self.inner.piece();
             let piece = state.pieces.get_mut(&id).expect("ensured");
+            piece.own();
             piece.data[within..within + len].copy_from_slice(&data[from..from + len]);
             piece.len = piece.len.max(within + len);
             piece.changed_from = piece.changed_from.min(within);
             piece.dirty = true;
-            let full = piece.len == piece.data.len();
+            let full = piece.len == whole;
+            if full {
+                piece.waiting.push(joined.part());
+            }
             state.kept.retain(|kept| *kept != id);
             if full && let Some(put) = self.inner.begin(&mut state, id) {
                 puts.push(put);
@@ -327,7 +454,7 @@ impl BucketPool {
                 .filter(|(id, within, from, len)| match state.pieces.get(id) {
                     Some(piece) => {
                         into[*from..*from + *len]
-                            .copy_from_slice(&piece.data[*within..*within + *len]);
+                            .copy_from_slice(&piece.bytes()[*within..*within + *len]);
                         false
                     }
                     None => true,
@@ -450,6 +577,9 @@ impl Inner {
             whole_next: false,
             dirty: false,
             putting: false,
+            sent: None,
+            waiting: Vec::new(),
+            answering: Vec::new(),
         });
         Ok(())
     }
@@ -481,7 +611,22 @@ impl Inner {
         };
         piece.changed_from = usize::MAX;
         piece.whole_next = false;
-        let data = bytes::Bytes::copy_from_slice(&piece.data[from..piece.len]);
+        let waiting = std::mem::take(&mut piece.waiting);
+        piece.answering.extend(waiting);
+        let whole = self.piece();
+        let data = match (from, piece.len == whole && piece.data.len() == whole) {
+            // A full piece put whole: its buffer is the put's body as it is,
+            // and kept for reads until the piece is let go.
+            (0, true) => {
+                let body = bytes::Bytes::from(std::mem::take(&mut piece.data));
+                piece.sent = Some(body.clone());
+                body
+            }
+            _ => {
+                piece.own();
+                bytes::Bytes::copy_from_slice(&piece.data[from..piece.len])
+            }
+        };
         state.putting += 1;
         Some(Put {
             id,
@@ -564,7 +709,23 @@ impl Inner {
                 )
             }
         };
-        let full = piece.len == piece.data.len();
+        let full = piece.len == self.piece();
+        let answers = std::mem::take(&mut piece.answering);
+        // Taken: its writes are answered done. Refused or failed: with why.
+        // An append the store would not take: they wait for the whole
+        // piece's put.
+        let answer = match (&refusal, piece.whole_next && !clean) {
+            (Some((_, why)), _) => Some(Err(BucketError(why.clone()))),
+            (None, true) => None,
+            (None, false) => Some(Ok(())),
+        };
+        let answers = match answer {
+            Some(answer) => Some((answers, answer)),
+            None => {
+                piece.waiting.extend(answers);
+                None
+            }
+        };
         match refusal {
             Some((true, why)) => state.fenced = Some(why),
             Some((false, why)) => state.failed = Some(why),
@@ -593,6 +754,12 @@ impl Inner {
             }
         }
         self.changed.notify_all();
+        drop(state);
+        if let Some((answers, answer)) = answers {
+            for answered in answers {
+                answered(answer.clone());
+            }
+        }
     }
 
     /// Deletes piece `id`, asking again within the volume's patience, and

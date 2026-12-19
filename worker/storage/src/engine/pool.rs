@@ -29,6 +29,13 @@ pub trait PoolIo: Send + Sync {
     fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure>;
     fn flush(&self) -> Result<(), PoolFailure>;
 
+    /// How many bytes of writes a save keeps on their way to the pool, and
+    /// writes between its flushes: 16 MiB, a disk's, unless the pool is one
+    /// a write takes longer to reach.
+    fn writes_in_flight(&self) -> u64 {
+        16 << 20
+    }
+
     /// Lets go of the segment `[at, at + len)`, given back to the cluster:
     /// done before the cluster is told, so that nothing of it is let go of
     /// once another worker may write there. Nothing, for a pool that keeps
@@ -420,6 +427,10 @@ impl PoolIo for virtax_bucket::BucketPool {
         virtax_bucket::BucketPool::give_back(self, at, len).map_err(bucket_failure)
     }
 
+    fn writes_in_flight(&self) -> u64 {
+        virtax_bucket::BucketPool::writes_in_flight(self)
+    }
+
     fn read_then(&self, at: u64, len: usize, done: ReadDone) {
         virtax_bucket::BucketPool::read_then(
             self,
@@ -439,10 +450,20 @@ impl PoolIo for virtax_bucket::BucketPool {
     }
 
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
-        done(virtax_bucket::BucketPool::write(self, at, &data).map_err(bucket_failure));
+        virtax_bucket::BucketPool::write_then(
+            self,
+            at,
+            &data,
+            Box::new(move |written| done(written.map_err(bucket_failure))),
+        );
     }
 
     fn write_bytes_then(&self, at: u64, data: Bytes, done: WriteDone) {
-        done(virtax_bucket::BucketPool::write(self, at, &data).map_err(bucket_failure));
+        virtax_bucket::BucketPool::write_then(
+            self,
+            at,
+            &data,
+            Box::new(move |written| done(written.map_err(bucket_failure))),
+        );
     }
 }
