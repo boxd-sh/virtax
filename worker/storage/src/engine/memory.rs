@@ -14,7 +14,9 @@ use super::format::{
     BLOCK, BLOCK_U64, MemoryHeader, MemoryIndex, PIECE, Saving, SavingPlace, SegmentKind, data_crc,
     tag,
 };
+use super::pin::Said;
 use super::place::{PoolPlace, Stream, flush_all};
+use super::pool::{FilePool, PoolIo};
 use super::store::escaped;
 use super::{EngineError, PageSink, PageSource};
 
@@ -618,14 +620,19 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let _bringing = self.working_on(layer, InUse::Brought)?;
         let started = Instant::now();
-        let segments = self.shared.cluster.layer(layer)?;
         let any = AnyLayer::Memory(layer.clone());
-        let found = self.shared.pools.find(&any, &segments)?;
-        let places = found.memory;
         let layout = Stream {
             segment: self.shared.segment,
         };
-        let (header, index) = self.whole_index(layer, &places)?;
+        let (places, header, index, from) = match self.local_memory(layer) {
+            Some((places, (header, index))) => (places, header, index, "this worker's disk"),
+            None => {
+                let segments = self.shared.cluster.layer(layer)?;
+                let places = self.shared.pools.find(&any, &segments)?.memory;
+                let (header, index) = self.whole_index(layer, &places)?;
+                (places, header, index, "the pool")
+            }
+        };
         let runs = Runs::new(index.pages);
         let pieces = runs.total.div_ceil(PIECE);
         let crcs = &index.crcs;
@@ -839,8 +846,163 @@ impl Engine {
             module_write_ms = module.ms(BRING_WRITERS),
             buffers_wait_ms = buffers.ms(1),
             finish_ms = ms(finishing.elapsed()),
-            "a layer of memory was brought from the pool"
+            from,
+            "a layer of memory was brought"
         );
         Ok(())
+    }
+}
+
+/// How much of a pinned layer of memory is read from the pool at once.
+const COPIED_AT_ONCE: u64 = 16 << 20;
+
+impl Engine {
+    fn pinned_memory_file(&self, layer: &MemoryLayerName) -> std::path::PathBuf {
+        self.shared
+            .memory_root
+            .with_file_name("pinned-memory")
+            .join(escaped(layer.as_str()))
+    }
+
+    /// The copy a pin keeps on this worker of `layer`, when it is pinned and
+    /// the copy is whole: its places, each segment of the pool whole in the
+    /// copy at its ordinal's place, and its index. A copy is only ever there whole: it is written
+    /// aside and renamed into place.
+    fn local_memory(
+        &self,
+        layer: &MemoryLayerName,
+    ) -> Option<(BTreeMap<u32, PoolPlace>, (MemoryHeader, MemoryIndex))> {
+        if !self.pins.holds(&AnyLayer::Memory(layer.clone())) {
+            return None;
+        }
+        let file = self.pinned_memory_file(layer);
+        let len = std::fs::metadata(&file).ok()?.len();
+        let pool: Arc<dyn PoolIo> = Arc::new(FilePool::create(&file, len, 512).ok()?);
+        let name = PoolName::from("pinned");
+        let segment = self.shared.segment;
+        let places: BTreeMap<u32, PoolPlace> = (0..len.div_ceil(segment))
+            .filter_map(|ordinal| {
+                Some((
+                    u32::try_from(ordinal).ok()?,
+                    PoolPlace::local(Arc::clone(&pool), name.clone(), ordinal * segment),
+                ))
+            })
+            .collect();
+        match self.whole_index(layer, &places) {
+            Ok(index) => Some((places, index)),
+            Err(error) => {
+                tracing::warn!(%layer, %error, "a pinned layer of memory's copy here does not read whole: it is read from the pool");
+                None
+            }
+        }
+    }
+
+    /// Whether pinned `layer` is whole on this worker.
+    pub(super) fn pinned_memory_here(&self, layer: &MemoryLayerName) -> bool {
+        self.local_memory(layer).is_some()
+    }
+
+    /// Brings pinned `layer` from the pool to this worker's disk, unless the
+    /// disk is tight; answers how far it is.
+    pub(super) fn bring_pinned_memory(&self, layer: &MemoryLayerName) -> Said {
+        if self.pinned_memory_here(layer) {
+            return Said::WHOLE;
+        }
+        match self.copy_pinned_memory(layer) {
+            Ok(said) => said,
+            Err(error) => {
+                tracing::info!(%layer, %error, "a pinned layer of memory did not come");
+                Said::COMING
+            }
+        }
+    }
+
+    fn copy_pinned_memory(&self, layer: &MemoryLayerName) -> Result<Said, EngineError> {
+        let any = AnyLayer::Memory(layer.clone());
+        let segments = self.shared.cluster.layer(layer)?;
+        let places = self.shared.pools.find(&any, &segments)?.memory;
+        self.whole_index(layer, &places)?;
+        let segment = self.shared.segment;
+        let len = places
+            .keys()
+            .next_back()
+            .map_or(0, |last| (u64::from(*last) + 1) * segment);
+        if self.tight.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(Said {
+                whole: false,
+                lacks: len,
+            });
+        }
+        let file = self.pinned_memory_file(layer);
+        let io = |what: &str| {
+            let what = format!("{what} the pinned copy of {any} at {}", file.display());
+            move |source| EngineError::Io { what, source }
+        };
+        let directory = file.parent().unwrap_or(&file).to_owned();
+        std::fs::create_dir_all(&directory).map_err(io("making the directory of"))?;
+        let making = directory.join(format!(".{}.making", escaped(layer.as_str())));
+        let copied = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&making)
+            .map_err(io("starting"))?;
+        let written = (|| {
+            let mut buffer = Vec::new();
+            for (ordinal, place) in &places {
+                let mut within = 0;
+                while within < segment {
+                    if self.shared.is_stopped()
+                        || !self.pins.holds(&any)
+                        || self.tight.load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        return Ok(false);
+                    }
+                    let step = COPIED_AT_ONCE.min(segment - within);
+                    buffer.resize(usize::try_from(step).unwrap_or(0), 0);
+                    virtax_pool::in_background(|| place.pool.read(place.at + within, &mut buffer))?;
+                    std::os::unix::fs::FileExt::write_all_at(
+                        &copied,
+                        &buffer,
+                        u64::from(*ordinal) * segment + within,
+                    )
+                    .map_err(io("writing"))?;
+                    within += step;
+                }
+            }
+            copied.set_len(len).map_err(io("sizing"))?;
+            copied.sync_all().map_err(io("syncing"))?;
+            std::fs::rename(&making, &file).map_err(io("putting in place"))?;
+            Ok::<bool, EngineError>(true)
+        })();
+        if !matches!(written, Ok(true)) {
+            let _ = std::fs::remove_file(&making);
+        }
+        if !written? {
+            return Ok(Said::COMING);
+        }
+        if !self.pins.holds(&any) {
+            self.unpin_memory(layer);
+            return Ok(Said::COMING);
+        }
+        if !self.pinned_memory_here(layer) {
+            self.unpin_memory(layer);
+            return Ok(Said::COMING);
+        }
+        tracing::info!(%layer, bytes = len, "a pinned layer of memory is whole on this worker");
+        Ok(Said::WHOLE)
+    }
+
+    /// Lets go of the copy a pin kept here of `layer`. A bring reading it
+    /// goes on: its file is gone only once the bring closes it.
+    pub(super) fn unpin_memory(&self, layer: &MemoryLayerName) {
+        let file = self.pinned_memory_file(layer);
+        match std::fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(%layer, file = %file.display(), %error, "an unpinned layer of memory's copy was not removed")
+            }
+        }
     }
 }
