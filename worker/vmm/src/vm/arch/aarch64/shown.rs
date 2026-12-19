@@ -76,7 +76,7 @@ impl Register {
     fn signed(self, field: u32) -> bool {
         matches!(
             (self, field),
-            (Self::Pfr0, 4 | 5) | (Self::Mmfr0, 6 | 7) | (Self::Dfr0, 2)
+            (Self::Pfr0, 4 | 5) | (Self::Mmfr0, 6 | 7) | (Self::Dfr0, 2 | 9)
         )
     }
 
@@ -234,6 +234,17 @@ mod tests {
         let without_fp = shown(0, 0xf << 16);
         assert_eq!(machine.lacks(&without_fp).len(), 1);
         assert!(without_fp.lacks(&machine).is_empty());
+    }
+
+    #[test]
+    fn double_lock_absent_is_less_than_present() {
+        let with = Shown::of([(Register::Midr, V1), (Register::Dfr0, 0)]);
+        let without = Shown::of([(Register::Midr, V1), (Register::Dfr0, 0xf << 36)]);
+        assert_eq!(
+            with.lacks(&without),
+            ["ID_AA64DFR0_EL1 bits 36..39 0x0 (this host has 0xf)"]
+        );
+        assert!(without.lacks(&with).is_empty());
     }
 
     #[test]

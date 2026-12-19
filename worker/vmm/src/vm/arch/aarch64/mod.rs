@@ -195,7 +195,11 @@ mod machine {
                             fd: 0,
                             flags: kvm_bindings::KVM_CREATE_DEVICE_TEST,
                         };
-                        vm.create_device(&mut device).is_ok()
+                        // A device asked for in test is not made and has no
+                        // descriptor: the kernel leaves `fd` as given (0), and
+                        // the wrapper kvm-ioctls returns would close stdin when
+                        // dropped, so it is forgotten, never dropped.
+                        vm.create_device(&mut device).map(std::mem::forget).is_ok()
                     })
                 };
                 let mut found = Vec::new();
@@ -293,6 +297,34 @@ mod machine {
 
     pub fn growth(size: u64) -> u64 {
         layout::above(size)
+    }
+
+    /// The bits of address a VM of this host has: kvm-ioctls makes it with
+    /// the host's IPA limit when KVM says one (KVM_CAP_ARM_VM_IPA_SIZE), else
+    /// with KVM's default.
+    pub fn address_bits(kvm: &Kvm) -> u32 {
+        u32::try_from(kvm.get_host_ipa_limit())
+            .ok()
+            .filter(|bits| *bits > 0)
+            .unwrap_or(layout::DEFAULT_ADDRESS_BITS)
+    }
+
+    /// Whether a machine of `size` with `room` to grow and assets of `assets`
+    /// bytes fits `bits` of addresses: refused in words when its last address
+    /// (its assets', or its 64-bit window's) is past them.
+    pub fn fits(bits: u32, size: u64, room: Room, assets: u64) -> anyhow::Result<()> {
+        let end = layout::assets(size, room.memory) + assets;
+        let most = 1_u64 << bits;
+        anyhow::ensure!(
+            end <= most,
+            "a machine of {} GiB with room for {} GiB more, its devices' window and its assets reach {} GiB of addresses: it does not fit this host's {} bits of addresses ({} GiB)",
+            size >> 30,
+            room.memory >> 30,
+            end.div_ceil(1 << 30),
+            bits,
+            most >> 30
+        );
+        Ok(())
     }
 
     pub fn bars() -> u64 {
@@ -395,6 +427,25 @@ mod machine {
         match entry {
             Entry::Kernel { entry, tree } if id == 0 => cpu::registers(vcpu, entry, tree),
             Entry::Kernel { .. } | Entry::Later => Ok(()),
+        }
+    }
+
+    #[cfg(test)]
+    mod fits_tests {
+        use super::{Room, fits};
+
+        const GIB: u64 = 1 << 30;
+
+        #[test]
+        fn a_machine_past_its_vm_s_addresses_is_refused_in_words() {
+            let room = |memory| Room { cpus: 1, memory };
+            assert!(fits(40, 16 * GIB, room(16 * GIB), GIB).is_ok());
+            assert!(fits(48, 800 * GIB, room(200 * GIB), 0).is_ok());
+            let refused = fits(40, 800 * GIB, room(200 * GIB), 0).expect_err("past 1 TiB");
+            assert_eq!(
+                refused.to_string(),
+                "a machine of 800 GiB with room for 200 GiB more, its devices' window and its assets reach 1066 GiB of addresses: it does not fit this host's 40 bits of addresses (1024 GiB)"
+            );
         }
     }
 }

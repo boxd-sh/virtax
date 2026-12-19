@@ -56,6 +56,9 @@ pub const KERNEL_ALIGN: u64 = 2 << 20;
 pub const KERNEL: u64 = RAM + KERNEL_ALIGN;
 pub const DEVICE_TREE_MAX: u64 = 2 << 20;
 pub const MMIO64_SIZE: u64 = 64 << 30;
+/// The bits of address of a VM made with type 0 (KVM_VM_TYPE_ARM_IPA_SIZE
+/// unset), on a host whose KVM says no IPA limit.
+pub const DEFAULT_ADDRESS_BITS: u32 = 40;
 
 pub const SERIAL_SPI: u32 = 1;
 pub const EVENT_SPI: u32 = 2;
