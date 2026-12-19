@@ -29,11 +29,19 @@ pub trait PoolIo: Send + Sync {
     fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure>;
     fn flush(&self) -> Result<(), PoolFailure>;
 
-    /// How many bytes of writes a save keeps on their way to the pool, and
-    /// writes between its flushes: 16 MiB, a disk's, unless the pool is one
-    /// a write takes longer to reach.
+    /// How many bytes of writes a save keeps on their way to the pool: 16
+    /// MiB, a disk's, unless the pool is one a write takes longer to reach.
+    /// A save flushes every this many bytes, or every 64 MiB if that is more.
     fn writes_in_flight(&self) -> u64 {
         16 << 20
+    }
+
+    /// Whether a place given back reads as nothing at once (a bucket deletes
+    /// it), where the others keep its bytes until it is written again: a
+    /// follower that finds such a place granted again and empty waits for it
+    /// to be written, where on the others it reads again from the checkpoint.
+    fn reads_given_back_empty(&self) -> bool {
+        false
     }
 
     /// Takes `[at, at + len)`, a segment just granted to this worker, as
@@ -430,6 +438,10 @@ impl PoolIo for virtax_bucket::BucketPool {
 
     fn give_back(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
         virtax_bucket::BucketPool::give_back(self, at, len).map_err(bucket_failure)
+    }
+
+    fn reads_given_back_empty(&self) -> bool {
+        true
     }
 
     fn writes_in_flight(&self) -> u64 {

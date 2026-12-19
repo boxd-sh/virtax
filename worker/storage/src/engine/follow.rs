@@ -730,8 +730,17 @@ impl Engine {
             .chain(found.map.values())
             .map(|place| (place.name.clone(), place.at))
             .collect();
+        // Only where the pool reads a place given back as nothing: on the
+        // others a place that reads as no segment of the layer is one never
+        // written, and the follower reads again from the checkpoint.
         following.unwritten.extend(
             new.iter()
+                .filter(|segment| {
+                    self.shared
+                        .pools
+                        .place(segment)
+                        .is_ok_and(|place| place.pool.reads_given_back_empty())
+                })
                 .map(|segment| (segment.on.clone(), segment.at))
                 .filter(|place| !read.contains(place)),
         );
@@ -825,6 +834,7 @@ impl Engine {
                     following.log = log;
                     following.checkpoint = checkpoint;
                     following.known = known;
+                    following.unwritten.clear();
                     again = false;
                 }
             }
