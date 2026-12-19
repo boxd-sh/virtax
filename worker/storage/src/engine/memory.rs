@@ -620,24 +620,59 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let _bringing = self.working_on(layer, InUse::Brought)?;
         let started = Instant::now();
+        if let Some((places, (header, index))) = self.local_memory(layer) {
+            match self.bring_from(
+                layer,
+                sink,
+                &places,
+                header,
+                index,
+                "this worker's disk",
+                started,
+            ) {
+                Ok(()) => return Ok(()),
+                // What the copy reads wrong, the pool may read right: a wake
+                // the pool can serve never fails for the copy. What the
+                // module refuses (an Io) it would refuse from the pool too.
+                Err(
+                    error @ (EngineError::Corrupt(..)
+                    | EngineError::Pool(_)
+                    | EngineError::NotWhole(_)),
+                ) => {
+                    tracing::warn!(%layer, %error, "a pinned layer of memory's copy here does not read right: it is let go of and fetched again, and the layer is brought from the pool");
+                    self.copy_failed(layer);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let any = AnyLayer::Memory(layer.clone());
+        let segments = self.shared.cluster.layer(layer)?;
+        let places = self.shared.pools.find(&any, &segments)?.memory;
+        let (header, index) = self.whole_index(layer, &places)?;
+        self.bring_from(layer, sink, &places, header, index, "the pool", started)
+    }
+
+    /// Brings `layer`, read from `places` with its `header` and `index`, into
+    /// `sink`: from the pool, or from the copy a pin keeps here.
+    #[allow(clippy::too_many_arguments)]
+    fn bring_from(
+        &self,
+        layer: &MemoryLayerName,
+        sink: &dyn PageSink,
+        places: &BTreeMap<u32, PoolPlace>,
+        header: MemoryHeader,
+        index: MemoryIndex,
+        from: &str,
+        started: Instant,
+    ) -> Result<(), EngineError> {
         let any = AnyLayer::Memory(layer.clone());
         let layout = Stream {
             segment: self.shared.segment,
-        };
-        let (places, header, index, from) = match self.local_memory(layer) {
-            Some((places, (header, index))) => (places, header, index, "this worker's disk"),
-            None => {
-                let segments = self.shared.cluster.layer(layer)?;
-                let places = self.shared.pools.find(&any, &segments)?.memory;
-                let (header, index) = self.whole_index(layer, &places)?;
-                (places, header, index, "the pool")
-            }
         };
         let runs = Runs::new(index.pages);
         let pieces = runs.total.div_ceil(PIECE);
         let crcs = &index.crcs;
         let runs = &runs;
-        let places = &places;
         let any = &any;
         let shared = &self.shared;
         let stopped = || shared.is_stopped();
@@ -857,11 +892,15 @@ impl Engine {
 const COPIED_AT_ONCE: u64 = 16 << 20;
 
 impl Engine {
-    fn pinned_memory_file(&self, layer: &MemoryLayerName) -> std::path::PathBuf {
-        self.shared
-            .memory_root
-            .with_file_name("pinned-memory")
-            .join(escaped(layer.as_str()))
+    pub(super) fn pinned_memory_file(&self, layer: &MemoryLayerName) -> std::path::PathBuf {
+        self.pinned_memory_dir().join(escaped(layer.as_str()))
+    }
+
+    /// The copy of pinned `layer` read wrong: it is let go of, and the pin
+    /// fetches it again.
+    fn copy_failed(&self, layer: &MemoryLayerName) {
+        self.unpin_memory(layer);
+        self.pins.again(&AnyLayer::Memory(layer.clone()));
     }
 
     /// The copy a pin keeps on this worker of `layer`, when it is pinned and
@@ -875,9 +914,11 @@ impl Engine {
         if !self.pins.holds(&AnyLayer::Memory(layer.clone())) {
             return None;
         }
-        let file = self.pinned_memory_file(layer);
-        let len = std::fs::metadata(&file).ok()?.len();
-        let pool: Arc<dyn PoolIo> = Arc::new(FilePool::create(&file, len, 512).ok()?);
+        // Opened as it is, for reading only: a copy removed meanwhile is not
+        // made again, empty, in its place.
+        let opened = FilePool::open_to_read(&self.pinned_memory_file(layer), 512).ok()?;
+        let len = opened.size();
+        let pool: Arc<dyn PoolIo> = Arc::new(opened);
         let name = PoolName::from("pinned");
         let segment = self.shared.segment;
         let places: BTreeMap<u32, PoolPlace> = (0..len.div_ceil(segment))
@@ -927,7 +968,7 @@ impl Engine {
             .keys()
             .next_back()
             .map_or(0, |last| (u64::from(*last) + 1) * segment);
-        if self.tight.load(std::sync::atomic::Ordering::Acquire) {
+        if !self.room_for(COPIED_AT_ONCE.min(len)) {
             return Ok(Said {
                 whole: false,
                 lacks: len,
@@ -952,13 +993,10 @@ impl Engine {
             for (ordinal, place) in &places {
                 let mut within = 0;
                 while within < segment {
-                    if self.shared.is_stopped()
-                        || !self.pins.holds(&any)
-                        || self.tight.load(std::sync::atomic::Ordering::Acquire)
-                    {
+                    let step = COPIED_AT_ONCE.min(segment - within);
+                    if self.shared.is_stopped() || !self.pins.holds(&any) || !self.room_for(step) {
                         return Ok(false);
                     }
-                    let step = COPIED_AT_ONCE.min(segment - within);
                     buffer.resize(usize::try_from(step).unwrap_or(0), 0);
                     virtax_pool::in_background(|| place.pool.read(place.at + within, &mut buffer))?;
                     std::os::unix::fs::FileExt::write_all_at(

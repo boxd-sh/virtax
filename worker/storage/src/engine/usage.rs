@@ -66,7 +66,7 @@ impl Engine {
             size: disk.size,
             used: disk.used,
             unpushed,
-            cached: here.saturating_sub(unpushed).saturating_sub(pinned),
+            cached: here.saturating_sub(unpushed).saturating_sub(pinned) + self.unclaimed_bytes(),
         }
     }
 }

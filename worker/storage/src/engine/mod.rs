@@ -1,4 +1,5 @@
 mod cluster;
+mod copies;
 mod disk;
 #[allow(clippy::module_inception)]
 mod engine;

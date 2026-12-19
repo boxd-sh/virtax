@@ -2,7 +2,6 @@
 //! behind what machines read, and never let go of for room while pinned.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
@@ -65,6 +64,15 @@ impl Pins {
         self.changed.notify_all();
     }
 
+    /// `layer`, pinned, is to be fetched again: its copy was let go of.
+    pub(super) fn again(&self, layer: &AnyLayer) {
+        let mut layers = self.lock();
+        if let Some(said) = layers.get_mut(layer) {
+            *said = None;
+        }
+        self.changed.notify_all();
+    }
+
     pub(super) fn holds(&self, layer: &AnyLayer) -> bool {
         self.lock().contains_key(layer)
     }
@@ -77,6 +85,7 @@ impl Engine {
     /// [`Told::Pinned`]: on each change, and again when it is pinned again
     /// (the worker pins again on each new link).
     pub fn pin(&self, layers: &[AnyLayer]) {
+        self.pins_ordered();
         let mut pinned = self.pins.lock();
         for layer in layers {
             match pinned.get(layer) {
@@ -149,7 +158,9 @@ impl Engine {
                 .known(name)
                 .is_some_and(|layer| layer.store.chunks_lacking().is_empty()),
             AnyLayer::State(point) => self.pinned_state_here(point),
-            AnyLayer::Memory(memory) => self.pinned_memory_here(memory),
+            // Whole until unpinned, or until a bring finds it read wrong:
+            // nothing else writes or removes it.
+            AnyLayer::Memory(memory) => self.pinned_memory_file(memory).exists(),
         }
     }
 
@@ -166,15 +177,16 @@ impl Engine {
         if chunks.is_empty() {
             return Said::WHOLE;
         }
-        let want = chunks.len() as u64 * layer.store.chunk_size();
-        if self.tight.load(Ordering::Acquire) {
+        let chunk = layer.store.chunk_size();
+        let want = chunks.len() as u64 * chunk;
+        if !self.room_for(AT_ONCE.min(chunks.len()) as u64 * chunk) {
             return Said {
                 whole: false,
                 lacks: want,
             };
         }
         for batch in chunks.chunks(AT_ONCE) {
-            if self.tight.load(Ordering::Acquire)
+            if !self.room_for(batch.len() as u64 * chunk)
                 || self.shared.is_stopped()
                 || !self.is_pinned(name)
             {
@@ -216,6 +228,7 @@ fn keep_pinned(weak: &Weak<Engine>, pins: &Pins, shared: &super::shared::Shared)
         if shared.is_stopped() {
             return;
         }
+        engine.sweep_unclaimed();
         let pinned: Vec<(AnyLayer, Option<Said>)> = pins
             .lock()
             .iter()
