@@ -880,7 +880,9 @@ fn ssh_address(ssh: &str) -> Option<Ipv4Addr> {
         .ok()
 }
 
-/// Every address the file gives a node, with what it is to the node: the one it is reached at, listens at or is at.
+/// Every address the file gives a node, with what it is to the node: the one it is reached at, listens at or is at,
+/// a control node's API's, and an ingress node's public addresses, which are on its host's card (a range's spans are
+/// ports, not addresses).
 fn node_addresses(spec: &ClusterSpec) -> Vec<(String, &'static str, Ipv4Addr)> {
     let mut said = Vec::new();
     let mut add = |name: &str, what: &'static str, address: Option<Ipv4Addr>| {
@@ -891,6 +893,11 @@ fn node_addresses(spec: &ClusterSpec) -> Vec<(String, &'static str, Ipv4Addr)> {
     for node in &spec.control {
         add(&node.name, "is at", node.at.parse().ok());
         add(&node.name, "listens at", node.listen.and_then(v4));
+        add(
+            &node.name,
+            "has its API listen at",
+            node.api_listen.map(|at| at.ip()).and_then(v4),
+        );
         add(&node.name, "is reached at", ssh_address(&node.ssh));
     }
     for node in &spec.worker {
@@ -902,6 +909,13 @@ fn node_addresses(spec: &ClusterSpec) -> Vec<(String, &'static str, Ipv4Addr)> {
         add(&node.name, "is at", node.at.parse().ok());
         add(&node.name, "listens at", node.listen.and_then(v4));
         add(&node.name, "is reached at", ssh_address(&node.ssh));
+        for public in &node.addresses {
+            add(
+                &node.name,
+                "carries the public address",
+                public.split('/').next().and_then(|at| at.parse().ok()),
+            );
+        }
     }
     said
 }

@@ -429,11 +429,10 @@ pub async fn run(
                 crate::spec::machines_block(&spec).2
             );
         }
-        for (pool, (_, workers)) in shared_namespaces(&spec) {
+        for pool in shared_namespaces(&spec).keys() {
             println!(
-                "virtax-install: pool volume '{pool}' is a namespace {} workers share: its size is read from the workers by the run, which refuses it if it has fewer pieces of {} GiB than workers",
-                workers.len(),
-                virtax_cluster::apply::POOL_PIECE >> 30
+                "virtax-install: {}; a run asks a running cluster for it",
+                not_yet_known(pool)
             );
         }
         one_target_address(&spec)?;
@@ -458,18 +457,48 @@ pub async fn run(
 
     let mut resolved = Vec::new();
     for (node, name) in crate::spec::named_nodes(&spec) {
-        if let Ok(found) = tokio::net::lookup_host((name.as_str(), 0)).await {
-            for address in found {
-                if let std::net::IpAddr::V4(address) = address.ip() {
-                    resolved.push((node.clone(), name.clone(), address));
-                }
-            }
+        let found: Vec<Ipv4Addr> =
+            match tokio::time::timeout(NAME_LOOKUP, tokio::net::lookup_host((name.as_str(), 0)))
+                .await
+            {
+                Ok(Ok(found)) => found
+                    .filter_map(|address| match address.ip() {
+                        std::net::IpAddr::V4(address) => Some(address),
+                        std::net::IpAddr::V6(_) => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+        if found.is_empty() {
+            println!(
+                "virtax-install: node '{node}' is at {name}: not resolved here, so whether the machines' block holds it is not judged"
+            );
         }
+        resolved.extend(
+            found
+                .into_iter()
+                .map(|address| (node.clone(), name.clone(), address)),
+        );
     }
     crate::spec::check_machines_block(&spec, &resolved)?;
     let (changes_a_running_cluster, hosts, ours) =
         preflight(&spec, &manifest, &state, base_url).await?;
-    preflight_refusal(pool_room(&spec, &namespace_sizes(&spec).await))?;
+    preflight_refusal(
+        pool_room_asked(&spec, async {
+            let key = state.api_key.as_deref()?;
+            let session = tokio::time::timeout(
+                LEADER_FOR_THE_CHECK,
+                ControlSession::connect_leader(&spec.control, key),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            let answer = session.pool().await;
+            session.close().await;
+            Some(answer)
+        })
+        .await,
+    )?;
     if let Some(one) = crate::one_host::look(&spec, &hosts).await? {
         crate::one_host::place(&mut spec, one)?;
         spec.validate()?;
@@ -1552,21 +1581,15 @@ pub(crate) fn one_target_address(spec: &ClusterSpec) -> Result<()> {
     Ok(())
 }
 
-/// Each pool volume that is a namespace of the shared target, with its normalized id and the workers that share it.
-pub(crate) fn shared_namespaces(spec: &ClusterSpec) -> BTreeMap<String, (String, Vec<String>)> {
-    let mut shared: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+/// Each pool volume that is a namespace of the shared target, with the workers of the file that share it.
+pub(crate) fn shared_namespaces(spec: &ClusterSpec) -> BTreeMap<String, Vec<String>> {
+    let mut shared: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for node in &spec.worker {
         for (pool, kind) in &node.storage.pools {
-            if let crate::spec::StoragePoolSpec::Namespace { nguid } = kind {
-                let id: String = nguid
-                    .chars()
-                    .filter(|c| *c != '-')
-                    .map(|c| c.to_ascii_lowercase())
-                    .collect();
+            if matches!(kind, crate::spec::StoragePoolSpec::Namespace { .. }) {
                 shared
                     .entry(pool.clone())
-                    .or_insert_with(|| (id, Vec::new()))
-                    .1
+                    .or_default()
                     .push(node.name.clone());
             }
         }
@@ -1574,45 +1597,51 @@ pub(crate) fn shared_namespaces(spec: &ClusterSpec) -> BTreeMap<String, (String,
     shared
 }
 
-/// What a worker's host says of the namespaces it holds now: each one's id and its size in bytes, as the kernel's
-/// block devices give them. A worker that has not yet connected to the target holds none.
-pub(crate) const NAMESPACE_SIZES: &str = r#"for d in /sys/block/nvme*; do [ -r "$d/nguid" ] && [ -r "$d/size" ] || continue; echo "nguid $(tr -d '-' <"$d/nguid" | tr 'A-F' 'a-f') $(( $(cat "$d/size") * 512 ))"; done"#;
+/// How long the run waits for a node's name to resolve, before it says the name is not judged.
+const NAME_LOOKUP: Duration = Duration::from_secs(3);
 
-/// The sizes [`NAMESPACE_SIZES`] said, by namespace id.
-pub(crate) fn namespace_sizes_said(said: &str) -> BTreeMap<String, u64> {
-    said.lines()
-        .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            match (
-                words.next(),
-                words.next(),
-                words.next().and_then(|size| size.parse().ok()),
-            ) {
-                (Some("nguid"), Some(id), Some(size)) => Some((id.to_owned(), size)),
-                _ => None,
-            }
-        })
-        .collect()
+/// What is said of a pool volume whose size cannot be known before its first worker opens it.
+pub(crate) fn not_yet_known(pool: &str) -> String {
+    format!(
+        "pool volume '{pool}': its size is known once the first worker has opened it, so whether it has a piece of {} GiB for each worker that shares it is not judged before this run",
+        virtax_cluster::apply::POOL_PIECE >> 30
+    )
 }
 
-/// The sizes of the namespaces the file's workers share, as the workers that hold them now say; none known of a
-/// namespace no worker holds yet.
-async fn namespace_sizes(spec: &ClusterSpec) -> BTreeMap<String, u64> {
-    let mut sizes = BTreeMap::new();
-    if shared_namespaces(spec).is_empty() {
-        return sizes;
+/// Each shared pool volume short of pieces for the workers the file has share it, judged from its size as the
+/// cluster sees it (control's Cluster/Pool, which `ask` gives: none where there is no running cluster to ask). A
+/// volume the cluster does not see yet, and every one where control cannot be asked, is said as not judged.
+pub(crate) async fn pool_room_asked(
+    spec: &ClusterSpec,
+    ask: impl std::future::Future<Output = Option<Result<virtax_control_api::cluster::PoolAnswer>>>,
+) -> Vec<String> {
+    let shared = shared_namespaces(spec);
+    if shared.is_empty() {
+        return Vec::new();
     }
-    for node in &spec.worker {
-        if let Ok(said) = ssh::run(&node.ssh, NAMESPACE_SIZES).await {
-            sizes.extend(namespace_sizes_said(&said.stdout));
+    let sizes: BTreeMap<String, u64> = match ask.await {
+        Some(Ok(answer)) => answer
+            .volumes
+            .into_iter()
+            .map(|volume| (volume.volume, volume.size))
+            .collect(),
+        Some(Err(error)) => {
+            println!(
+                "virtax-install: the cluster's pool could not be asked ({error:#}), so its room is not judged"
+            );
+            BTreeMap::new()
         }
+        None => BTreeMap::new(),
+    };
+    for pool in shared.keys().filter(|pool| !sizes.contains_key(*pool)) {
+        println!("virtax-install: {}", not_yet_known(pool));
     }
-    sizes
+    pool_room(spec, &sizes)
 }
 
-/// Each pool volume of known size that has fewer pieces than the workers that share it, refused with the volume, its
-/// size, the workers and the size it needs: the cluster hands a pool out in pieces of [`POOL_PIECE`], one to a worker
-/// at a time, so the workers past its pieces never have their disks made ready.
+/// Each pool volume of known size, by name, that has fewer pieces than the workers of the file that share it: the
+/// cluster hands a pool out in pieces of [`POOL_PIECE`], one to a worker at a time, so the workers past its pieces
+/// never have their disks made ready.
 ///
 /// [`POOL_PIECE`]: virtax_cluster::apply::POOL_PIECE
 pub(crate) fn pool_room(spec: &ClusterSpec, sizes: &BTreeMap<String, u64>) -> Vec<String> {
@@ -1620,12 +1649,12 @@ pub(crate) fn pool_room(spec: &ClusterSpec, sizes: &BTreeMap<String, u64>) -> Ve
     let gib = |bytes: u64| bytes as f64 / f64::from(1u32 << 30);
     shared_namespaces(spec)
         .into_iter()
-        .filter_map(|(pool, (id, workers))| {
-            let size = *sizes.get(&id)?;
+        .filter_map(|(pool, workers)| {
+            let size = *sizes.get(&pool)?;
             let pieces = size.div_ceil(piece);
             (pieces < workers.len() as u64).then(|| {
                 format!(
-                    "pool volume '{pool}' is {:.1} GiB and {} workers share it ({}): the cluster hands a pool out in pieces of {} GiB, one to a worker at a time, so it serves {pieces} of them and the others' disks never become ready; it needs more than {} GiB",
+                    "pool volume '{pool}' is {:.1} GiB and {} workers share it ({}): the cluster hands a pool out in pieces of {} GiB, one to a worker at a time, so it serves {pieces} of them and the others' disks never become ready; give it more than {} GiB, or have fewer workers share it",
                     gib(size),
                     workers.len(),
                     workers.join(", "),

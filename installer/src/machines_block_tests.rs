@@ -1,11 +1,12 @@
 //! Two refusals made before any host is changed: a host's own address inside the machines' block, and a shared pool
 //! volume with fewer pieces than the workers that share it.
 
-use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
 use crate::spec::{ClusterSpec, check_machines_block, named_nodes};
-use crate::up::{namespace_sizes_said, pool_room};
+use virtax_control_api::cluster::{PoolAnswer, PoolVolumeSeen};
+
+use crate::up::{not_yet_known, pool_room_asked};
 
 fn worker(name: &str, at: &str) -> String {
     format!(
@@ -99,44 +100,99 @@ fn a_node_at_a_name_is_checked_as_the_run_resolves_it() {
     assert!(check_machines_block(&spec, &outside).is_ok());
 }
 
-#[test]
-fn a_shared_namespace_with_fewer_pieces_than_workers_is_refused_and_one_with_enough_taken() {
+/// Control's answer for one pool volume of `size` bytes, as Cluster/Pool gives it.
+fn seen(volume: &str, size: u64) -> PoolAnswer {
+    PoolAnswer {
+        volumes: vec![PoolVolumeSeen {
+            volume: volume.to_owned(),
+            size,
+            ..Default::default()
+        }],
+        reserve: 0,
+    }
+}
+
+#[tokio::test]
+async fn a_shared_pool_control_sees_with_fewer_pieces_than_workers_is_refused_and_one_with_enough_taken()
+ {
     let spec = ClusterSpec::parse(&file("192.0.2.10", None)).expect("the file");
-    let sizes =
-        |bytes: u64| BTreeMap::from([("000000000000400080000000000000aa".to_owned(), bytes)]);
     assert_eq!(
-        pool_room(&spec, &sizes(64 << 30)),
+        pool_room_asked(&spec, async { Some(Ok(seen("pool", 64 << 30))) }).await,
         [
-            "pool volume 'pool' is 64.0 GiB and 2 workers share it (worker-1, worker-2): the cluster hands a pool out in pieces of 64 GiB, one to a worker at a time, so it serves 1 of them and the others' disks never become ready; it needs more than 64 GiB"
+            "pool volume 'pool' is 64.0 GiB and 2 workers share it (worker-1, worker-2): the cluster hands a pool out in pieces of 64 GiB, one to a worker at a time, so it serves 1 of them and the others' disks never become ready; give it more than 64 GiB, or have fewer workers share it"
         ]
     );
     assert!(
-        pool_room(&spec, &sizes(100 << 30)).is_empty(),
+        pool_room_asked(&spec, async { Some(Ok(seen("pool", 100 << 30))) })
+            .await
+            .is_empty(),
         "two pieces, the last shorter"
     );
+}
+
+/// No running cluster to ask, control that cannot be asked, or a volume it does not see yet: nothing is refused,
+/// and the volume is said as not judged.
+#[tokio::test]
+async fn a_pool_whose_size_cannot_be_known_yet_is_said_and_not_judged() {
+    let spec = ClusterSpec::parse(&file("192.0.2.10", None)).expect("the file");
     assert!(
-        pool_room(&spec, &BTreeMap::new()).is_empty(),
-        "a size no worker says yet is not judged"
+        pool_room_asked(&spec, async { None }).await.is_empty(),
+        "a fresh cluster"
+    );
+    assert!(
+        pool_room_asked(&spec, async {
+            Some(Err(anyhow::anyhow!("Cluster/Pool RPC failed")))
+        })
+        .await
+        .is_empty(),
+        "control could not be asked"
+    );
+    assert!(
+        pool_room_asked(&spec, async { Some(Ok(seen("another", 1 << 30))) })
+            .await
+            .is_empty(),
+        "the cluster does not see this volume yet"
+    );
+    assert_eq!(
+        not_yet_known("pool"),
+        "pool volume 'pool': its size is known once the first worker has opened it, so whether it has a piece of 64 GiB for each worker that shares it is not judged before this run"
+    );
+}
+
+/// A control node's API address and an ingress node's public addresses are on the host's card: inside the block,
+/// they are refused as the others are.
+#[test]
+fn the_api_s_address_and_an_ingress_node_s_public_address_are_checked_too() {
+    let api = file("192.0.2.10", None).replacen(
+        "at = \"192.0.2.10\"\n",
+        "at = \"192.0.2.10\"\napi_listen = \"10.64.9.9:7400\"\n",
+        1,
+    );
+    let said = ClusterSpec::parse(&api)
+        .expect_err("the API inside")
+        .to_string();
+    assert!(
+        said.starts_with(
+            "node 'ctl-0' has its API listen at 10.64.9.9, inside the machines' block"
+        ),
+        "{said}"
+    );
+    let ingress = format!(
+        "{}\n[[ingress]]\nname = \"ingress-0\"\nssh = \"ubuntu@192.0.2.40\"\nat = \"192.0.2.40\"\naddresses = [\"10.64.7.7/32\"]\n",
+        file("192.0.2.10", None)
+    );
+    let said = ClusterSpec::parse(&ingress)
+        .expect_err("a public address inside")
+        .to_string();
+    assert!(
+        said.starts_with(
+            "node 'ingress-0' carries the public address 10.64.7.7, inside the machines' block"
+        ),
+        "{said}"
     );
 }
 
 #[test]
-fn a_worker_s_namespaces_are_read_by_id_and_size() {
-    let said =
-        "nguid 000000000000400080000000000000aa 68719476736\nnguid 0123 512\nsomething else\n";
-    assert_eq!(
-        namespace_sizes_said(said),
-        BTreeMap::from([
-            (
-                "000000000000400080000000000000aa".to_owned(),
-                68_719_476_736
-            ),
-            ("0123".to_owned(), 512),
-        ])
-    );
-    assert_eq!(
-        virtax_cluster::apply::POOL_PIECE,
-        64 << 30,
-        "the cluster's own piece"
-    );
+fn the_piece_is_the_cluster_s_own() {
+    assert_eq!(virtax_cluster::apply::POOL_PIECE, 64 << 30);
 }
