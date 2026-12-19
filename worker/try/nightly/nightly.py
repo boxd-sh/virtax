@@ -101,6 +101,7 @@ class Stage:
         parser.add_argument("--budget", type=int, default=0)
         parser.add_argument("--run", required=True)
         parser.add_argument("--cleanup", action="store_true")
+        parser.add_argument("--aws", help="the runner's file, for a stage on hosts made for it (aws.py)")
         args = parser.parse_args()
         if not args.cleanup and not (args.out and args.budget):
             parser.error("--out and --budget are wanted unless --cleanup is given")
@@ -108,6 +109,7 @@ class Stage:
         self.run = args.run
         self.label = f"virtax.test=nightly-{args.run}"
         self.cleaning = args.cleanup
+        self.aws = args.aws
         self.began = time.monotonic()
         self.budget = args.budget
         self.reserve = min(cleanup_reserve, max(30, args.budget // 3)) if args.budget else 0

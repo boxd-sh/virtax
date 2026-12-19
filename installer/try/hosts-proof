@@ -36,7 +36,7 @@
 #   PROOF_POOL_HOST=ARM_B               mixed and beside: the host whose device is the pool (ARM_B unless given)
 #   PROOF_POOL_DEVICE=/dev/nvme1n1      ... the device, served whole and discarded first (at least 64 GiB a worker);
 #                                       "auto" (or left out): the host's first whole disk of 128 GiB or more with no
-#                                       partition, file system or mount
+#                                       partition, file system or mount, a cloud's block volume before a local one
 #   PROOF_JUDGE_ONLY="idle disk net"    mixed: move-judge's machines (all five unless given), and
 #   PROOF_JUDGE_MOVES=20                ... the moves of idle, disk and net (move-judge's 20 unless given)
 #   PROOF_BLINK_OCI=~/blink-oci         optional: an OCI layout holding the blink host service's index (arm64 and
@@ -282,7 +282,7 @@ take_down() {
 }
 
 # The pool's device on HOST: PROOF_POOL_DEVICE, or the host's first whole disk of 128 GiB or more with no partition,
-# file system or mount.
+# file system or mount, an EBS volume before an instance's local disk.
 pool_device() {
     local said=${PROOF_POOL_DEVICE:-auto}
     [ "$said" != auto ] && { echo "$said"; return; }
@@ -291,8 +291,8 @@ pool_device() {
         [ "$(lsblk -nro NAME "$d" | wc -l)" = 1 ] || continue
         sudo blkid -p "$d" >/dev/null 2>&1 && continue
         findmnt -S "$d" >/dev/null && continue
-        echo "$d"; break
-    done'
+        printf "%s %s\n" "$(grep -qi "elastic block store" "/sys/block/${d#/dev/}/device/model" 2>/dev/null && echo 0 || echo 1)" "$d"
+    done | sort -n | head -1 | cut -d" " -f2'
 }
 
 # The pool: HOST's DEVICE, discarded and served whole over NVMe/TCP at its private address, by a unit of this tool.
