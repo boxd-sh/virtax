@@ -7548,7 +7548,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             missing,
             Arc::clone(&running.given),
         );
-        let telling = crate::inside::tell(id.0.clone(), running.socket.clone(), told.clone());
+        let telling = crate::inside::tell(
+            id.0.clone(),
+            running.socket.clone(),
+            told.clone(),
+            running.begun.load(Ordering::Acquire),
+        );
         let (after, mut told_orders, machine) = (
             Arc::clone(&running.after),
             running.orders.clone(),
