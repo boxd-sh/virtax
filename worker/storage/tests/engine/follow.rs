@@ -3698,3 +3698,57 @@ fn a_take_over_reads_every_place_of_the_live_layer_again() {
     destination.stop();
     source.stop();
 }
+
+/// A live layer left with two places for its checkpoint slot's first
+/// segment (the newer checkpoint in the second) passes to the worker that
+/// follows it: that worker, its writer from the take-over, settles the slot
+/// from the newer, gives the other place back once it carries the layer on,
+/// and a third worker opens it as written.
+#[test]
+fn a_take_over_settles_a_checkpoint_slot_with_two_places_from_the_newer() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(8 * MIB);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let destination = place.worker("worker-1");
+    written_through_checkpoints(&source, &mut model, &disk, 2, 10);
+    destination
+        .follow(&volume, Some(pushed(&place, "v-0")))
+        .expect("a follow");
+    let (had, second) = source
+        .checkpoint_slot_twice(&volume, virtax_storage::engine::Twice::Newer)
+        .expect("a second place");
+    written_through_checkpoints(&source, &mut model, &disk, 1, 40);
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    let told = place.record.told().len();
+    let taken = destination
+        .take_over(&volume, &released.tail, false)
+        .expect("a take over settles the slot");
+    model.check(&taken);
+    let given = given_back_since(&place, told);
+    assert!(
+        given.contains(&had),
+        "the older checkpoint's place is given back: {given:?}"
+    );
+    assert!(
+        !given.contains(&second),
+        "the newer checkpoint's place is kept: {given:?}"
+    );
+    source.give_up_volume(&volume).expect("given up");
+    settle(&destination);
+    destination.stop();
+    source.stop();
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-2"));
+    let third = place.worker("worker-2");
+    model.check(&third.warm(&volume).expect("opened elsewhere"));
+    third.stop();
+}

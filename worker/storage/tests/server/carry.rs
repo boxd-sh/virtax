@@ -585,14 +585,30 @@ async fn killed_once(kill: Option<(&'static str, u32)>) -> usize {
         let vmm = Vmm::connect(&socket, &mut machine, used);
         vmm.kick.write(1).expect("kicked");
         let waited = std::time::Instant::now();
+        let mut answers: Vec<(Duration, u16, Option<u64>)> = Vec::new();
         while !machine.in_flight.is_empty() {
-            assert!(
-                waited.elapsed() < PATIENCE,
-                "still in flight: {:?}",
-                machine.in_flight
-            );
+            if waited.elapsed() >= PATIENCE {
+                let available: u16 = machine
+                    .memory
+                    .read_obj(GuestAddress(AVAILABLE + 2))
+                    .expect("read");
+                panic!(
+                    "still in flight {:?} after the kick: {:?}; {in_flight_at_kill} were in flight at the kill, and the machine sent none after it; the ring: available {available}, used {}; the second server answered {} since the kick, the last {:?}; its log is this test run's standard error, at the level VIRTAX_LOG asks",
+                    waited.elapsed(),
+                    machine.in_flight,
+                    machine.used,
+                    answers.len(),
+                    &answers[answers.len().saturating_sub(16)..],
+                );
+            }
             std::thread::sleep(Duration::from_millis(1));
+            let before = machine.in_flight.clone();
             machine.reap();
+            for (head, write) in before {
+                if !machine.in_flight.contains_key(&head) {
+                    answers.push((waited.elapsed(), head, write));
+                }
+            }
         }
         let wrong: Vec<u64> = (0..512u64)
             .map(|slot| slot * 8)

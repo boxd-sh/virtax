@@ -110,6 +110,7 @@ impl Alone {
                         gently: None,
                         held_still_at_most: None,
                         arriving: None,
+                        move_called_off: false,
                     },
                 );
             })

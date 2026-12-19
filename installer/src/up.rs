@@ -423,6 +423,27 @@ pub async fn run(
 
     if dry_run {
         preflight_refusal(ingress_beside_worker(&spec, &hosts_by_target(&spec)))?;
+        for (node, name) in crate::spec::named_nodes(&spec) {
+            println!(
+                "virtax-install: node '{node}' is at a name, {name}: a dry run does not resolve it, so whether the machines' block {} holds its address is the run's to find",
+                crate::spec::machines_block(&spec).2
+            );
+        }
+        for pool in shared_namespaces(&spec).keys() {
+            println!(
+                "virtax-install: {}; a run asks a running cluster for it",
+                not_yet_known(pool)
+            );
+        }
+        if hosts_by_target(&spec)
+            .values()
+            .collect::<BTreeSet<_>>()
+            .len()
+            > 1
+        {
+            preflight_refusal(single_node_stays(&spec, &[], state.was_single_node()))?;
+        }
+        one_target_address(&spec)?;
         print_dry_run(&spec, &state, &rendered);
         println!(
             "virtax-install: a dry run reaches no host: the hosts were not looked at, nor whether each service runs its file's program, and the cluster's rules were not asked, so whether the release can follow them is not known"
@@ -442,9 +463,76 @@ pub async fn run(
             .unwrap_or("no package: this installer refuses its workers")
     );
 
-    let (changes_a_running_cluster, hosts, ours) =
-        preflight(&spec, &manifest, &state, base_url).await?;
-    if let Some(one) = crate::one_host::look(&spec, &hosts).await? {
+    let mut resolved = Vec::new();
+    for (node, name) in crate::spec::named_nodes(&spec) {
+        let found: Vec<Ipv4Addr> =
+            match tokio::time::timeout(NAME_LOOKUP, tokio::net::lookup_host((name.as_str(), 0)))
+                .await
+            {
+                Ok(Ok(found)) => found
+                    .filter_map(|address| match address.ip() {
+                        std::net::IpAddr::V4(address) => Some(address),
+                        std::net::IpAddr::V6(_) => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+        if found.is_empty() {
+            println!(
+                "virtax-install: node '{node}' is at {name}: not resolved here, so whether the machines' block holds it is not judged"
+            );
+        }
+        resolved.extend(
+            found
+                .into_iter()
+                .map(|address| (node.clone(), name.clone(), address)),
+        );
+    }
+    crate::spec::check_machines_block(&spec, &resolved)?;
+    let Preflown {
+        changes: changes_a_running_cluster,
+        hosts,
+        ours,
+        single,
+    } = preflight(&spec, &manifest, &state, base_url).await?;
+    preflight_refusal(
+        pool_room_asked(&spec, async {
+            let key = state.api_key.as_deref()?;
+            let session = match tokio::time::timeout(
+                LEADER_FOR_THE_CHECK,
+                ControlSession::connect_leader(&spec.control, key),
+            )
+            .await
+            {
+                Ok(Ok(session)) => session,
+                Ok(Err(error)) => return Some(Err(error)),
+                Err(_) => {
+                    return Some(Err(anyhow::anyhow!(
+                        "no leader answered within {} s",
+                        LEADER_FOR_THE_CHECK.as_secs()
+                    )));
+                }
+            };
+            let answer = session.pool().await;
+            session.close().await;
+            Some(answer)
+        })
+        .await,
+    )?;
+    let one = crate::one_host::look(&spec, &hosts).await?;
+    if one.is_none() {
+        let mut marked = state.was_single_node();
+        if stale_single_node_mark(marked, &ours, &single) {
+            state.unmark_single_node()?;
+            marked = false;
+            println!(
+                "virtax-install: the state says a single node, but no host of this file runs its keys or holds a single node's network: the mark is stale (an install that never finished, or a single node taken off by hand), and is taken off"
+            );
+        }
+        preflight_refusal(single_node_stays(&spec, &single, marked))?;
+    }
+    if let Some(one) = one {
+        state.mark_single_node()?;
         crate::one_host::place(&mut spec, one)?;
         spec.validate()?;
         rendered = render_all(&spec, &state)?;
@@ -670,7 +758,7 @@ async fn preflight(
     manifest: &ReleaseManifest,
     state: &ClusterState,
     base_url: &str,
-) -> Result<(bool, BTreeMap<String, String>, Vec<String>)> {
+) -> Result<Preflown> {
     println!("virtax-install: running preflight checks over SSH...");
     let mut checks = tokio::task::JoinSet::new();
     let mut asked = asking(spec)?;
@@ -759,6 +847,7 @@ async fn preflight(
         )
         .collect();
     let mut ours = Vec::new();
+    let mut single = Vec::new();
     let mut hosts = BTreeMap::new();
     while let Some(joined) = checks.join_next().await {
         match joined.context("preflight task panicked")? {
@@ -773,6 +862,9 @@ async fn preflight(
                     Identity::Same => {
                         running.push(installed_release(&said));
                         ours.push(name.clone());
+                        if said.lines().any(|line| line.trim() == "single-node here") {
+                            single.push(name.clone());
+                        }
                     }
                     Identity::Fresh => {}
                 }
@@ -801,7 +893,12 @@ async fn preflight(
         let leftovers = leftovers_of(spec, &others).await;
         not_this_cluster(others, leftovers)?;
     }
-    Ok((changes_release(&running, &manifest.version), hosts, ours))
+    Ok(Preflown {
+        changes: changes_release(&running, &manifest.version),
+        hosts,
+        ours,
+        single,
+    })
 }
 
 /// What a run says when the cluster the nodes `ours` run, with the keys of a state that held no API key, has no key
@@ -1040,9 +1137,10 @@ async fn somewhere_to_move(
 }
 
 /// The first change of a run, after its last refusal: on a single node, what makes its network is written to its
-/// host before control is installed there; on any other cluster it is removed from every node's host, so that a host
-/// that was a single node is taken back from it as its nodes are installed again (install-node.sh takes the network
-/// off a host without the file).
+/// host before control is installed there; on any other cluster it is taken off every node's host. This cluster's own
+/// single node never gets here with more hosts ([`single_node_stays`] refuses it); a host that holds the network of
+/// another single node, whose cluster was removed and whose unit stayed, is taken back from it here, its unit stopped
+/// before its file goes ([`single_node_taken_off`]), and install-node.sh then takes the unit off.
 async fn single_node_files(spec: &ClusterSpec) -> Result<()> {
     for (target, env) in crate::one_host::single_node_files(spec) {
         match env {
@@ -1051,11 +1149,7 @@ async fn single_node_files(spec: &ClusterSpec) -> Result<()> {
                     .await?;
             }
             None => {
-                let removed = ssh::run(
-                    &target,
-                    &format!("sudo rm -fv -- {}", crate::one_host::SINGLE_NODE_ENV),
-                )
-                .await?;
+                let removed = ssh::run(&target, &single_node_taken_off()).await?;
                 if !removed.stdout.trim().is_empty() {
                     println!(
                         "virtax-install: {target} is no single node any more: its single node's network is taken off as its nodes are installed"
@@ -1065,6 +1159,16 @@ async fn single_node_files(spec: &ClusterSpec) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What takes a former single node's network off a host: its unit stopped first, while the file its stop reads is
+/// still there (the stop runs `virtax-ingress single-node down` with the arguments the file gives), then the file
+/// removed; install-node.sh then takes the unit itself off.
+pub(crate) fn single_node_taken_off() -> String {
+    format!(
+        "if [ -e {env} ]; then sudo systemctl disable --now virtax-single-node.service >/dev/null 2>&1 || true; fi; sudo rm -fv -- {env}",
+        env = crate::one_host::SINGLE_NODE_ENV
+    )
 }
 
 /// The higher of the rules answered so far and `rules`: every control node
@@ -1132,7 +1236,11 @@ pub(crate) fn asking(spec: &ClusterSpec) -> Result<BTreeMap<String, Asked>> {
     let mut asked = BTreeMap::new();
     for name in names {
         let salt = fresh_salt()?;
-        let script = identity_script(CONFIGURATIONS, &salt, authority);
+        let mut script = identity_script(CONFIGURATIONS, &salt, authority);
+        script.push_str(&format!(
+            "[ ! -e {} ] || echo 'single-node here'\n",
+            crate::one_host::SINGLE_NODE_ENV
+        ));
         asked.insert(
             name.clone(),
             Asked {
@@ -1505,6 +1613,188 @@ pub(crate) fn ingress_beside_worker(
         }
     }
     refusals
+}
+
+/// What a preflight found of the hosts before any is changed.
+pub(crate) struct Preflown {
+    /// Whether the run changes the release of a host that runs the cluster.
+    pub(crate) changes: bool,
+    /// Each node's host, as the host says who it is.
+    pub(crate) hosts: BTreeMap<String, String>,
+    /// The nodes that run this state's cluster.
+    pub(crate) ours: Vec<String>,
+    /// Those of them whose host holds a single node's network.
+    pub(crate) single: Vec<String>,
+}
+
+/// Whether the state's single-node mark is stale, as the run finds the hosts: no host of the file runs this state's
+/// keys (`ours`) and none holds a single node's network (`single`), so nothing of a single node is left to keep.
+pub(crate) fn stale_single_node_mark(marked: bool, ours: &[String], single: &[String]) -> bool {
+    marked && ours.is_empty() && single.is_empty()
+}
+
+/// The refusal of a file that gives more hosts to a cluster installed as a single node, before any host is changed:
+/// a single node stays one, and a cluster of several hosts is installed fresh once it is taken off its host. `single`
+/// are this cluster's nodes whose host holds a single node's network, as the run found them; `marked` is whether the
+/// state says the cluster was installed as a single node, all a dry run can know.
+pub(crate) fn single_node_stays(
+    spec: &ClusterSpec,
+    single: &[String],
+    marked: bool,
+) -> Vec<String> {
+    if single.is_empty() && !marked {
+        return Vec::new();
+    }
+    let hosts: BTreeSet<&str> = spec
+        .control
+        .iter()
+        .map(|node| node.ssh.as_str())
+        .chain(spec.worker.iter().map(|node| node.ssh.as_str()))
+        .chain(spec.ingress.iter().map(|node| node.ssh.as_str()))
+        .collect();
+    let found = match single.is_empty() {
+        true => {
+            "the state says it was installed as one; the run decides it from the hosts".to_owned()
+        }
+        false => format!("its nodes {} run as one", single.join(", ")),
+    };
+    vec![format!(
+        "this cluster is a single node ({found}), and this file gives it more hosts ({}): a single node takes no more hosts, and nothing of it is stopped, moved or taken off by this run. A cluster of several hosts is installed fresh, with a state directory of its own, once the single node is taken off its host",
+        hosts.into_iter().collect::<Vec<_>>().join(", ")
+    )]
+}
+
+/// What a dry run can tell of a file whose nodes are all reached at one target, and so all on one host, as the run
+/// finds them: they are a single node, which says the host's own address once; the run's refusal of any other, in its
+/// words ([`crate::one_host::host_address`]). Nodes reached at several targets may still be on one host, which only
+/// the run can tell.
+pub(crate) fn one_target_address(spec: &ClusterSpec) -> Result<()> {
+    let targets: BTreeSet<&str> = spec
+        .control
+        .iter()
+        .map(|node| node.ssh.as_str())
+        .chain(spec.worker.iter().map(|node| node.ssh.as_str()))
+        .chain(spec.ingress.iter().map(|node| node.ssh.as_str()))
+        .collect();
+    let nodes = spec.control.len() + spec.worker.len() + spec.ingress.len();
+    if nodes > 1 && targets.len() == 1 {
+        crate::one_host::host_address(spec)?;
+    }
+    Ok(())
+}
+
+/// Each pool volume that is a namespace of the shared target, with the workers of the file that share it.
+pub(crate) fn shared_namespaces(spec: &ClusterSpec) -> BTreeMap<String, Vec<String>> {
+    let mut shared: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for node in &spec.worker {
+        for (pool, kind) in &node.storage.pools {
+            if matches!(kind, crate::spec::StoragePoolSpec::Namespace { .. }) {
+                shared
+                    .entry(pool.clone())
+                    .or_default()
+                    .push(node.name.clone());
+            }
+        }
+    }
+    shared
+}
+
+/// How long the run waits for a node's name to resolve, before it says the name is not judged.
+const NAME_LOOKUP: Duration = Duration::from_secs(3);
+
+/// What is said of a pool volume whose size cannot be known before its first worker opens it.
+pub(crate) fn not_yet_known(pool: &str) -> String {
+    format!(
+        "pool volume '{pool}': its size is known once the first worker has opened it, so whether it has a piece of {} GiB for each worker that shares it is not judged before this run",
+        virtax_cluster::apply::POOL_PIECE >> 30
+    )
+}
+
+/// What is said of a pool volume when control of a running cluster could not be asked.
+pub(crate) fn not_asked(pool: &str, error: &anyhow::Error) -> String {
+    format!(
+        "control could not be asked ({error:#}), so whether pool volume '{pool}' has a piece for each worker that shares it is not judged before this run"
+    )
+}
+
+/// What the run says of the shared pool volumes, and what it refuses of them, given what control said: none where
+/// the state holds no key (a first run, whose volumes no worker has opened yet), an error where control of a running
+/// cluster could not be asked (no leader in time, no connection, or Cluster/Pool failed).
+pub(crate) fn pool_room_judged(
+    spec: &ClusterSpec,
+    asked: Option<Result<virtax_control_api::cluster::PoolAnswer>>,
+) -> (Vec<String>, Vec<String>) {
+    let shared = shared_namespaces(spec);
+    if shared.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let (sizes, said): (BTreeMap<String, u64>, Vec<String>) = match asked {
+        Some(Ok(answer)) => {
+            let sizes: BTreeMap<String, u64> = answer
+                .volumes
+                .into_iter()
+                .map(|volume| (volume.volume, volume.size))
+                .collect();
+            let unseen = shared
+                .keys()
+                .filter(|pool| !sizes.contains_key(*pool))
+                .map(|pool| not_yet_known(pool))
+                .collect();
+            (sizes, unseen)
+        }
+        Some(Err(error)) => (
+            BTreeMap::new(),
+            shared.keys().map(|pool| not_asked(pool, &error)).collect(),
+        ),
+        None => (
+            BTreeMap::new(),
+            shared.keys().map(|pool| not_yet_known(pool)).collect(),
+        ),
+    };
+    let refused = pool_room(spec, &sizes);
+    (said, refused)
+}
+
+/// [`pool_room_judged`] of what `ask` gives, its lines said.
+pub(crate) async fn pool_room_asked(
+    spec: &ClusterSpec,
+    ask: impl std::future::Future<Output = Option<Result<virtax_control_api::cluster::PoolAnswer>>>,
+) -> Vec<String> {
+    if shared_namespaces(spec).is_empty() {
+        return Vec::new();
+    }
+    let (said, refused) = pool_room_judged(spec, ask.await);
+    for line in said {
+        println!("virtax-install: {line}");
+    }
+    refused
+}
+
+/// Each pool volume of known size, by name, that has fewer pieces than the workers of the file that share it: the
+/// cluster hands a pool out in pieces of [`POOL_PIECE`], one to a worker at a time, so the workers past its pieces
+/// never have their disks made ready.
+///
+/// [`POOL_PIECE`]: virtax_cluster::apply::POOL_PIECE
+pub(crate) fn pool_room(spec: &ClusterSpec, sizes: &BTreeMap<String, u64>) -> Vec<String> {
+    let piece = virtax_cluster::apply::POOL_PIECE;
+    let gib = |bytes: u64| bytes as f64 / f64::from(1u32 << 30);
+    shared_namespaces(spec)
+        .into_iter()
+        .filter_map(|(pool, workers)| {
+            let size = *sizes.get(&pool)?;
+            let pieces = size.div_ceil(piece);
+            (pieces < workers.len() as u64).then(|| {
+                format!(
+                    "pool volume '{pool}' is {:.1} GiB and {} workers share it ({}): the cluster hands a pool out in pieces of {} GiB, one to a worker at a time, so it serves {pieces} of them and the others' disks never become ready; give it more than {} GiB, or have fewer workers share it",
+                    gib(size),
+                    workers.len(),
+                    workers.join(", "),
+                    piece >> 30,
+                    (workers.len() as u64 - 1) * (piece >> 30)
+                )
+            })
+        })
+        .collect()
 }
 
 /// Each node's host as a dry run knows it, by the target it is reached at: nodes reached at one target are on one

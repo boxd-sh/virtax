@@ -32,6 +32,8 @@ pub use engine::{
 };
 pub use import::Imported;
 pub use layer::NewestCheckpoint;
+#[cfg(feature = "testing")]
+pub use layer::Twice;
 pub use layer::{KEPT_FOR_FOLLOWER_MOST, LOG_BOUND_PERCENT, LogStats};
 pub use place::{Readability, readability};
 pub use pool::{FilePool, LetGo, PoolFailure, PoolIo, ReadDone, WriteDone};
