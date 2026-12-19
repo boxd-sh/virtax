@@ -28,6 +28,10 @@ struct State {
     /// live layer of a volume that exists is granted none while the free
     /// ones are at or under this, and may be lent as a worker lends.
     kept: usize,
+    /// Set by a test: a segment asked for is answered only once it is let
+    /// go, as a worker slow to answer would; and how many were asked.
+    grants_held: bool,
+    grants_asked: u64,
 }
 
 impl State {
@@ -92,6 +96,8 @@ impl Record {
                 volume_asks: 0,
                 agreed_at_freeze: std::collections::VecDeque::new(),
                 kept: 0,
+                grants_held: false,
+                grants_asked: 0,
             })),
         }
     }
@@ -234,6 +240,10 @@ impl Cluster for View {
     }
 
     fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
+        self.record.state.lock().expect("record").grants_asked += 1;
+        while self.record.state.lock().expect("record").grants_held {
+            thread::sleep(Duration::from_millis(2));
+        }
         let mut state = self.record.state.lock().expect("record");
         if state.writes_of_an_existing_disk(&layer) && state.free() <= state.kept {
             return Err(Asking::No(PoolFull));
@@ -603,11 +613,13 @@ fn watch(what: &str, limit: Duration, place: &Place, layers: &[(&Arc<Engine>, &s
             "WATCH {what}: not ended within {limit:?}; the pool: {free} free, {kept} kept"
         );
         for (engine, layer) in &watched {
+            let name = LayerName::from(layer.as_str());
             let _ = writeln!(
                 err,
-                "WATCH {what}: {layer}: room seen {:?}; {:?}",
+                "WATCH {what}: {layer}: room seen {:?}; {:?}\nWATCH {what}: {layer}: its last decisions about room:\n{}",
                 engine.last_room(),
-                engine.log_stats(&LayerName::from(layer.as_str()))
+                engine.log_stats(&name),
+                engine.traced(&name).join("\n")
             );
         }
         std::process::exit(101);
@@ -5666,8 +5678,11 @@ fn chunks_kept_while_the_disk_had_room_are_let_go_of_at_once_when_writes_wait_ag
     until_kept(&other, Duration::from_secs(10), |kept| {
         kept.freed > before.freed
     });
+    // At once, not at the end of the back-off: after three turns that freed
+    // nothing the keeper waits 4 s and more, so 3 s tells the two apart,
+    // and leaves a loaded host the time a look and a turn take.
     assert!(
-        waiting.elapsed() < Duration::from_millis(800),
+        waiting.elapsed() < Duration::from_secs(3),
         "what was kept was let go of {:?} after the writes began to wait",
         waiting.elapsed()
     );
