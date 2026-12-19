@@ -151,3 +151,10 @@ test("a waited move still arriving with a call-off recorded reads again, and end
   expect(arrival.why).toBe(why);
   expect(arrival.calledOff.on).toBe("worker-0");
 });
+
+test("a waited move found on a third worker with nothing under way ends as overtaken", async () => {
+  const { arrival } = await afterTheMove([placed({ on: "worker-2" })]);
+  expect("overtaken" in arrival).toBe(true);
+  if (!("overtaken" in arrival)) return;
+  expect(arrival.overtaken.on).toBe("worker-2");
+});

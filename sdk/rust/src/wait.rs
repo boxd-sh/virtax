@@ -31,7 +31,8 @@ pub enum Arrival {
         why: String,
     },
     /// Someone asked for something else of the machine meanwhile: it is now wanted otherwise, and the wait ended
-    /// there.
+    /// there. For a move, also a machine found on a third worker with nothing under way: it was moved on from where
+    /// it went, or placed again, before a read saw it land.
     Overtaken(Machine),
 }
 
@@ -196,16 +197,17 @@ fn judged(now: Machine, until: &Until, asked: Option<Doing>) -> Option<Arrival> 
         Until::Moved { .. } if !matches!(now.wanted, Phase::Running | Phase::Paused) => {
             Some(Arrival::Overtaken(now))
         }
-        Until::Moved {
-            from: Some(from), ..
-        } if undone(&now, from) => {
-            let why = format!("the move was undone: the machine is on {from} again");
-            Some(Arrival::CalledOff {
-                machine: now,
-                doing: Doing::Move,
-                why,
-            })
-        }
+        Until::Moved { from, to: Some(to) } if settled_elsewhere(&now, to) => match from {
+            Some(from) if now.on.as_ref() == Some(from) => {
+                let why = format!("the move was undone: the machine is on {from} again");
+                Some(Arrival::CalledOff {
+                    machine: now,
+                    doing: Doing::Move,
+                    why,
+                })
+            }
+            _ => Some(Arrival::Overtaken(now)),
+        },
         Until::Moved { to: None, .. }
             if now.moving.is_none()
                 && now.arriving.is_none()
@@ -217,12 +219,16 @@ fn judged(now: Machine, until: &Until, asked: Option<Doing>) -> Option<Arrival> 
     }
 }
 
-/// A move undone by a bring-back that no call-off records, as a cluster below rules 9 leaves it: the machine back on
-/// the worker it was on when the move was asked, with no move under way and no arrival. The move's answer had it
-/// moving, and it stays so until the switch or a call-off, so no read after the answer shows this before the move was
-/// tried.
-fn undone(now: &Machine, from: &NodeName) -> bool {
-    now.on.as_ref() == Some(from) && now.moving.is_none() && now.arriving.is_none()
+/// A move over without the machine on the worker it was going to: on a worker, with nothing under way, nothing
+/// arriving and no call-off recorded, yet not on `to`. Back on the worker it was on when the move was asked, the move
+/// was undone by a bring-back no call-off records, as a cluster below rules 9 leaves it. On a third worker it moved on
+/// from there, or was placed again, before a read saw it land. The move's answer had it moving, and it stays so until
+/// the switch or a call-off, so no read after the answer shows this before the move was tried.
+fn settled_elsewhere(now: &Machine, to: &NodeName) -> bool {
+    now.on.is_some()
+        && now.on.as_ref() != Some(to)
+        && now.moving.is_none()
+        && now.arriving.is_none()
 }
 
 const STARTED_WITHIN: Duration = Duration::from_millis(250);

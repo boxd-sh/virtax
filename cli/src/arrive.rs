@@ -157,27 +157,29 @@ fn landed(machine: &Machine, to: &NodeName) -> bool {
     there || machine.arriving.as_ref() == Some(to)
 }
 
-/// A move over without the machine on the worker it was going to, and with
-/// no call-off said: never taken for one that succeeded.
-fn not_taken_there(machine: &Machine, until: &Until) -> Option<Failure> {
+/// A move over without the machine on the worker it was going to: nothing
+/// under way, nothing arriving and no call-off recorded, yet not on `to`.
+/// Back on the worker it was on when the move was asked, the move was undone
+/// by a bring-back no call-off records, as a cluster below rules 9 leaves it.
+/// On a third worker it moved on from there, or was placed again, before a
+/// read saw it land: the wait says where it is now, with no error. On no
+/// worker it is being placed again, and is read again.
+fn not_there(machine: &Machine, until: &Until) -> Option<NotThere> {
     let Until::Moved { from, to: Some(to) } = until else {
         return None;
     };
-    if let Some(from) = from
-        && machine.on.as_ref() == Some(from)
-    {
-        return Some(undone(machine.id.as_str(), from));
+    match machine.on.as_ref() {
+        Some(on) if on == to => None,
+        Some(on) if Some(on) == from.as_ref() => Some(NotThere::Undone(on.clone())),
+        Some(_) => Some(NotThere::Elsewhere),
+        None => Some(NotThere::Unplaced),
     }
-    (machine.on.as_ref() != Some(to)).then(|| {
-        Failure::new(Class::Conflict, "the move did not take the machine there")
-            .detail("machine", machine.id.as_str())
-            .detail("to", to.as_str())
-            .detail(
-                "on",
-                machine.on.as_ref().map_or("no worker", |on| on.as_str()),
-            )
-            .detail("phase", machine.phase.as_str())
-    })
+}
+
+enum NotThere {
+    Undone(NodeName),
+    Elsewhere,
+    Unplaced,
 }
 
 /// A move undone by a bring-back that no call-off records, as a cluster below
@@ -256,10 +258,11 @@ impl Following {
                 return Err(called_off_as(&self.machine, off.doing, off.why.clone()));
             }
             if arrived(&machine, &until) {
-                if let Some(failure) = not_taken_there(&machine, &until) {
-                    return Err(failure);
+                match not_there(&machine, &until) {
+                    Some(NotThere::Undone(from)) => return Err(undone(&self.machine, &from)),
+                    Some(NotThere::Unplaced) => {}
+                    Some(NotThere::Elsewhere) | None => return Ok(Arrived(machine)),
                 }
-                return Ok(Arrived(machine));
             }
             if machine.waiting.is_some() && machine.waiting != said {
                 said.clone_from(&machine.waiting);

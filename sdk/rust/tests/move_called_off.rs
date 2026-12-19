@@ -333,3 +333,14 @@ async fn a_move_still_arriving_with_a_call_off_recorded_reads_again_and_ends_in_
         "{arrival:?}"
     );
 }
+
+/// A machine on a third worker with nothing under way, nothing arriving and no call-off was moved on from where it
+/// went, or placed again, before a read saw it land: the wait ends as overtaken, never reading on.
+#[tokio::test]
+async fn a_move_found_on_a_third_worker_with_nothing_under_way_ends_as_overtaken() {
+    let arrival = after_the_move(vec![on("worker-2", |_| {})]).await;
+    assert!(
+        matches!(&arrival, Arrival::Overtaken(machine) if machine.on.as_ref().map(|on| on.as_str()) == Some("worker-2")),
+        "{arrival:?}"
+    );
+}

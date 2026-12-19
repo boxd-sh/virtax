@@ -43,6 +43,9 @@ enum After {
     /// Arriving on worker-1 with the move's call-off already recorded; then
     /// brought back to worker-0.
     ArrivingCalledOffThenBack,
+    /// On worker-2 with nothing under way, nothing arriving and no call-off:
+    /// moved on from worker-1, or placed again, before a read saw it land.
+    Elsewhere,
 }
 
 impl After {
@@ -203,6 +206,12 @@ impl machine::machine_server::Machine for Fake {
                     on: Some("worker-1".into()),
                     moving: Some("worker-2".into()),
                     ..placed(false)
+                },
+                After::Elsewhere => cluster::Placed {
+                    on: Some("worker-2".into()),
+                    moving: None,
+                    called_off: None,
+                    ..placed(true)
                 },
                 After::ArrivingThenBack
                 | After::ArrivingThenSettled
@@ -398,5 +407,25 @@ async fn a_waited_move_still_arriving_with_its_call_off_recorded_reads_again() {
     assert!(
         fake.reads.load(Ordering::SeqCst) >= 3,
         "read again after the record that arrives"
+    );
+}
+
+/// A machine on a third worker with nothing under way, nothing arriving and
+/// no call-off was moved on, or placed again, before a read saw it land: the
+/// wait says where it is now, with no error.
+#[tokio::test]
+async fn a_waited_move_found_on_a_third_worker_says_where_it_is_now() {
+    let fake = serve_as(After::Elsewhere).await;
+    let output = vx(
+        &fake,
+        &["machine", "move", "mch_1", "--to", "worker-1", "--wait"],
+    )
+    .await;
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "out: {printed}\nerr: {said}");
+    assert!(
+        printed.contains("The machine mch_1 is on worker-2."),
+        "{printed}"
     );
 }

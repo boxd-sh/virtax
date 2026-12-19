@@ -317,11 +317,13 @@ function judged(now: Machine, until: Until, asked: Doing | undefined): Arrival |
   if (asked !== undefined && now.calledOff?.doing === asked && !arrivingThere) return { calledOff: now, doing: now.calledOff.doing, why: now.calledOff.why };
   if ("moved" in until) {
     if (now.wanted !== "running" && now.wanted !== "paused") return { overtaken: now };
-    // Back on the worker it was on when the move was asked, with no move under way, no arrival and no call-off: a bring-back that no call-off
-    // records, as a cluster below rules 9 leaves it. The move's answer had it moving, and it stays so until the switch or a call-off, so no read after
-    // the answer shows this before the move was tried.
-    if (until.from !== undefined && now.on === until.from && now.moving === undefined && now.arriving === undefined) {
-      return { calledOff: now, doing: "move", why: `the move was undone: the machine is on ${until.from} again` };
+    // On a worker other than the one it went to, with nothing under way, nothing arriving and no call-off recorded. Back on the worker it was on
+    // when the move was asked, the move was undone by a bring-back no call-off records, as a cluster below rules 9 leaves it; on a third worker it
+    // was moved on from where it went, or placed again, before a read saw it land. The move's answer had it moving, and it stays so until the
+    // switch or a call-off, so no read after the answer shows this before the move was tried.
+    if (until.moved !== undefined && now.on !== undefined && now.on !== until.moved && now.moving === undefined && now.arriving === undefined) {
+      if (now.on === until.from) return { calledOff: now, doing: "move", why: `the move was undone: the machine is on ${until.from} again` };
+      return { overtaken: now };
     }
     // Not landed: still arriving where it went, which the worker it came from can still undo. Only a move whose answer did not say where it was
     // going has got there once no move is under way and none arrives.
