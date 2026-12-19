@@ -34,6 +34,10 @@ pub enum Refusal {
         stale: bool,
         right: bool,
     },
+    #[error(
+        "the store takes no conditional deletes: a delete that lands late would take a writing made after it was asked (a delete on a tag no longer the object's taken: {stale}; a delete on the object's own tag refused: {right})"
+    )]
+    NoConditionalDelete { stale: bool, right: bool },
 }
 
 const PROBE: Duration = Duration::from_secs(30);
@@ -77,16 +81,17 @@ fn read(
     came.recv().unwrap_or(Err(Failure::Late))
 }
 
-fn delete(objects: &dyn Objects, key: &str) {
+fn delete(objects: &dyn Objects, key: &str, tag: Option<ETag>) -> Result<(), Failure> {
     let (sent, came) = mpsc::channel();
     objects.delete(
         key,
+        tag,
         Instant::now() + PROBE,
         Box::new(move |deleted| {
             let _ = sent.send(deleted);
         }),
     );
-    let _ = came.recv();
+    came.recv().unwrap_or(Err(Failure::Late))
 }
 
 /// Probes the bucket under `prefix` with objects of its own, which it
@@ -97,7 +102,7 @@ pub fn probe(objects: &dyn Objects, prefix: &str) -> Result<Probed, Refusal> {
         .map_or(0, |since| since.as_nanos());
     let key = format!("{prefix}/probe-{stamp:x}");
     let probed = probe_at(objects, &key);
-    delete(objects, &key);
+    let _ = delete(objects, &key, None);
     probed
 }
 
@@ -132,17 +137,32 @@ fn probe_at(objects: &dyn Objects, key: &str) -> Result<Probed, Refusal> {
     );
     let match_kept = etag != etag_second
         && matches!(
-            write(objects, key, &first, Condition::IfMatch(etag)),
+            write(objects, key, &first, Condition::IfMatch(etag.clone())),
             Err(Failure::Refused)
         );
     // And a write on the object's own tag is taken: a store that refuses
     // every If-Match would fence every tail at its second flush.
-    let right_kept = write(objects, key, &second, Condition::IfMatch(etag_second)).is_ok();
+    let right = write(objects, key, &second, Condition::IfMatch(etag_second)).ok();
+    let right_kept = right.is_some();
     if !(absent_kept && match_kept && right_kept) {
         return Err(Refusal::NoConditions {
             if_absent: !absent_kept,
             stale: !match_kept,
             right: !right_kept,
+        });
+    }
+    // A delete on the first writing's tag leaves the second; one on the
+    // object's own tag takes it.
+    let stale_kept = matches!(
+        delete(objects, key, Some(etag.clone())),
+        Err(Failure::Refused)
+    ) && matches!(read(objects, key, 0, 16), Ok((_, Read::Bytes(16))));
+    let right_taken = delete(objects, key, right).is_ok()
+        && matches!(read(objects, key, 0, 16), Ok((_, Read::Absent)));
+    if !(stale_kept && right_taken) {
+        return Err(Refusal::NoConditionalDelete {
+            stale: !stale_kept,
+            right: !right_taken,
         });
     }
     let conditional = true;

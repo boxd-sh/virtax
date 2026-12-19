@@ -4242,10 +4242,11 @@ mod sent {
             );
         }
 
-        fn delete(&self, key: &str, by: std::time::Instant, done: DeleteAnswer) {
+        fn delete(&self, key: &str, tag: Option<ETag>, by: std::time::Instant, done: DeleteAnswer) {
             let at = self.sent(key, String::from("delete"));
             self.inner.delete(
                 key,
+                tag,
                 by,
                 Box::new(move |deleted| {
                     Self::answered(at, format!("{deleted:?}"));

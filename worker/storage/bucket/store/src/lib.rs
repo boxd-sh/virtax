@@ -75,6 +75,9 @@ pub enum Wrong {
     IfAbsent,
     /// `If-Match` is not kept: a write over another tag succeeds.
     IfMatch,
+    /// `If-Match` is not kept on a delete: one on another tag takes the
+    /// object.
+    DeleteIfMatch,
 }
 
 impl Wrong {
@@ -84,6 +87,7 @@ impl Wrong {
             Self::StaleReads => 2,
             Self::IfAbsent => 4,
             Self::IfMatch => 8,
+            Self::DeleteIfMatch => 16,
         }
     }
 }
@@ -594,8 +598,32 @@ impl S3 for Store {
     ) -> S3Result<S3Response<DeleteObjectOutput>> {
         self.counted();
         self.allowed(&req)?;
-        locked(&self.state.objects).remove(&req.input.key);
-        self.landed(&req.input.key, "delete", String::new(), "");
+        let key = &req.input.key;
+        let if_match = req
+            .input
+            .if_match
+            .as_ref()
+            .filter(|_| !self.wrong(Wrong::DeleteIfMatch));
+        let condition = if_match.map_or(String::new(), |tag| format!("IfMatch({tag:?})"));
+        let mut objects = locked(&self.state.objects);
+        if let Some(wanted) = if_match {
+            match objects.get(key) {
+                None => {
+                    drop(objects);
+                    self.landed(key, "refused: absent", condition, "");
+                    return Err(s3_error!(NoSuchKey, "no object has the key"));
+                }
+                Some(kept) if !matches(wanted, &kept.tag) => {
+                    drop(objects);
+                    self.landed(key, "refused: tag", condition, "");
+                    return Err(s3_error!(PreconditionFailed, "the tag does not match"));
+                }
+                Some(_) => {}
+            }
+        }
+        objects.remove(key);
+        drop(objects);
+        self.landed(key, "delete", condition, "");
         Ok(S3Response::new(DeleteObjectOutput::default()))
     }
 

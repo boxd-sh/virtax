@@ -401,13 +401,31 @@ impl Client {
     ///
     /// When the store refuses; a key that is not there is deleted already.
     pub async fn delete(&self, key: &Key) -> Result<(), Error> {
+        self.deleted(key, HeaderMap::new()).await
+    }
+
+    /// `key` deleted only if the object there is still the writing `tag`
+    /// names (`If-Match`): a delete that lands late takes nothing written
+    /// after it was asked.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::PreconditionFailed`] when the object is another writing; a
+    /// key that is not there is deleted already.
+    pub async fn delete_if(&self, key: &Key, tag: &ETag) -> Result<(), Error> {
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::IF_MATCH, header(tag.as_str())?);
+        self.deleted(key, headers).await
+    }
+
+    async fn deleted(&self, key: &Key, headers: HeaderMap) -> Result<(), Error> {
         let (status, answer, body) = self
             .inner
             .send(Asked {
                 method: Method::DELETE,
                 key: Some(key),
                 query: &[],
-                headers: HeaderMap::new(),
+                headers,
                 body: Bytes::new(),
                 payload: Payload::Empty,
             })

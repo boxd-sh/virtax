@@ -349,6 +349,9 @@ impl BucketPool {
             state.deleting.extend(ids.iter().copied());
         }
         let failed = Inner::delete_pieces(&self.inner, &ids);
+        // A delete cut and asked again may land after its last answer: the
+        // writes waiting for the segment go on only once none can.
+        self.inner.settled(&ids);
         let puts: Vec<Put> = {
             let mut state = self.inner.lock();
             for id in &ids {
@@ -1075,13 +1078,25 @@ impl Inner {
 }
 
 impl Inner {
+    /// Waits until nothing asked of the store of the pieces `ids` can land.
+    fn settled(&self, ids: &[u64]) {
+        while let Some(at) = ids
+            .iter()
+            .filter_map(|id| self.objects.settled_by(&self.key(*id)))
+            .max()
+            .filter(|at| *at > Instant::now())
+        {
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+        }
+    }
+
     /// Deletes pieces `ids`, all at once, each asked again within the
     /// volume's patience: answers those the bucket did not delete, and why.
     fn delete_pieces(inner: &Arc<Self>, ids: &[u64]) -> Vec<(u64, Failure)> {
         let (sent, came) = mpsc::channel();
         let first = Instant::now();
         for id in ids {
-            Inner::delete_piece(inner, *id, first, sent.clone());
+            Inner::tag_to_delete(inner, *id, first, sent.clone());
         }
         drop(sent);
         came.iter()
@@ -1091,7 +1106,10 @@ impl Inner {
             .collect()
     }
 
-    fn delete_piece(
+    /// The tag piece `id` has as its delete is ordered, taken once: every try
+    /// of the delete is on it, so none that lands late takes a writing made
+    /// after. No object there is a piece deleted already.
+    fn tag_to_delete(
         inner: &Arc<Self>,
         id: u64,
         first: Instant,
@@ -1100,8 +1118,52 @@ impl Inner {
         let key = inner.key(id);
         let by = Instant::now() + inner.settings.request;
         let again = Arc::clone(inner);
+        inner.objects.head(
+            &key,
+            by,
+            Box::new(move |head| match head {
+                Ok(None) => {
+                    let _ = sent.send((id, Ok(())));
+                }
+                Ok(Some((_, Some(tag)))) => Inner::delete_piece(&again, id, tag, first, sent),
+                Ok(Some((_, None))) => {
+                    let _ = sent.send((
+                        id,
+                        Err(Failure::Denied(String::from(
+                            "the store gave the piece no tag to delete it on",
+                        ))),
+                    ));
+                }
+                Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+                    if first.elapsed() < again.settings.patience =>
+                {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(AGAIN_AFTER);
+                        Inner::tag_to_delete(&again, id, first, sent);
+                    });
+                }
+                Err(failure) => {
+                    let _ = sent.send((id, Err(failure)));
+                }
+            }),
+        );
+    }
+
+    /// Piece `id` deleted if it is still the writing `tag` names: another
+    /// writing there now (refused) is not ours to delete, and done too.
+    fn delete_piece(
+        inner: &Arc<Self>,
+        id: u64,
+        tag: ETag,
+        first: Instant,
+        sent: mpsc::Sender<(u64, Result<(), Failure>)>,
+    ) {
+        let key = inner.key(id);
+        let by = Instant::now() + inner.settings.request;
+        let again = Arc::clone(inner);
         inner.objects.delete(
             &key,
+            Some(tag.clone()),
             by,
             Box::new(move |deleted| match deleted {
                 Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
@@ -1109,8 +1171,11 @@ impl Inner {
                 {
                     std::thread::spawn(move || {
                         std::thread::sleep(AGAIN_AFTER);
-                        Inner::delete_piece(&again, id, first, sent);
+                        Inner::delete_piece(&again, id, tag, first, sent);
                     });
+                }
+                Ok(()) | Err(Failure::Refused) => {
+                    let _ = sent.send((id, Ok(())));
                 }
                 deleted => {
                     let _ = sent.send((id, deleted));

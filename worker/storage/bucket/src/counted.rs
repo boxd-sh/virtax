@@ -109,10 +109,11 @@ impl Objects for Counted {
         );
     }
 
-    fn delete(&self, key: &str, by: Instant, done: DeleteAnswer) {
+    fn delete(&self, key: &str, tag: Option<ETag>, by: Instant, done: DeleteAnswer) {
         let failed = Arc::clone(&self.failed);
         self.objects.delete(
             key,
+            tag,
             by,
             Box::new(move |deleted: Result<(), Failure>| {
                 failed.count(&deleted);
@@ -123,6 +124,10 @@ impl Objects for Counted {
 
     fn appends(&self) -> bool {
         self.objects.appends()
+    }
+
+    fn settled_by(&self, key: &str) -> Option<Instant> {
+        self.objects.settled_by(key)
     }
 
     fn append(

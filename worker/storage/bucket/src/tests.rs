@@ -215,8 +215,14 @@ impl Objects for Refusing {
         self.0.write(key, data, condition, tried, by, done);
     }
 
-    fn delete(&self, key: &str, by: Instant, done: crate::objects::DeleteAnswer) {
-        self.0.delete(key, by, done);
+    fn delete(
+        &self,
+        key: &str,
+        tag: Option<ETag>,
+        by: Instant,
+        done: crate::objects::DeleteAnswer,
+    ) {
+        self.0.delete(key, tag, by, done);
     }
 
     fn appends(&self) -> bool {
@@ -433,7 +439,11 @@ fn a_write_into_a_segment_being_deleted_reads_nothing_of_it_and_is_put_after_the
         came.recv_timeout(Duration::from_millis(200)).is_err(),
         "a full piece is not put while the delete is on its way"
     );
-    assert_eq!(objects.keys(), Vec::<String>::new(), "nothing put yet");
+    assert_ne!(
+        objects.get("cluster/pool-a/00000001/00").as_deref(),
+        Some(&full[..]),
+        "nothing put yet"
+    );
     objects.release_answers();
     assert_eq!(deleting.join().unwrap(), Ok(true));
     assert_eq!(
@@ -1036,6 +1046,113 @@ fn a_pools_failed_answers_are_counted_by_kind() {
     pool.write(4096, &pattern(2, 4096)).unwrap();
     pool.flush().expect_err("another writing is there");
     assert_eq!(pool.counts().failed.refused, 1, "the fence's refusal");
+}
+
+/// A delete of a segment given back is answered late and lands later still,
+/// after the delete asked again was taken: the write that waits for the
+/// segment goes on only once the late delete has landed, and is not undone.
+#[test]
+fn a_delete_that_lands_late_does_not_undo_the_writing_after_it() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = self::pool(&objects);
+    let piece = usize::try_from(PIECE).expect("fits");
+    objects.put(
+        "cluster/pool-a/00000001/00",
+        bytes::Bytes::from(pattern(9, piece)),
+    );
+    assert_eq!(pool.give_back(SEGMENT, SEGMENT), Ok(true));
+    objects.land_late(1, Duration::from_millis(1500));
+    let deleting = {
+        let pool = pool.clone();
+        std::thread::spawn(move || pool.delete(SEGMENT, SEGMENT))
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    // Written into while its delete is on its way: taken as empty, put once
+    // the delete is done.
+    pool.write(SEGMENT, &pattern(3, piece))
+        .expect("written after the delete");
+    assert_eq!(deleting.join().expect("deleted"), Ok(true));
+    std::thread::sleep(Duration::from_millis(1700));
+    let kept = objects
+        .get("cluster/pool-a/00000001/00")
+        .expect("the writing after the delete stands");
+    assert_eq!(differs(&kept, &pattern(3, piece)), None);
+}
+
+/// A store as [`MemoryObjects`], that does not say until when what was cut
+/// may land: the pool waits for nothing, and only a request's condition keeps
+/// what lands late from taking effect.
+struct Unsettled(Arc<MemoryObjects>);
+
+impl Objects for Unsettled {
+    fn read(
+        &self,
+        key: &str,
+        from: u64,
+        into: Vec<u8>,
+        by: Instant,
+        done: crate::objects::ReadAnswer,
+    ) {
+        self.0.read(key, from, into, by, done);
+    }
+
+    fn write(
+        &self,
+        key: &str,
+        data: bytes::Bytes,
+        condition: Condition,
+        tried: crate::objects::Tried,
+        by: Instant,
+        done: crate::objects::WriteAnswer,
+    ) {
+        self.0.write(key, data, condition, tried, by, done);
+    }
+
+    fn delete(
+        &self,
+        key: &str,
+        tag: Option<ETag>,
+        by: Instant,
+        done: crate::objects::DeleteAnswer,
+    ) {
+        self.0.delete(key, tag, by, done);
+    }
+
+    fn head(&self, key: &str, by: Instant, done: crate::objects::HeadAnswer) {
+        self.0.head(key, by, done);
+    }
+}
+
+/// A delete of a segment given back is answered late and lands only after
+/// the segment was written again: it is on the tag the piece had when the
+/// delete was ordered, so the store refuses it, and the writing stands.
+#[test]
+fn a_delete_that_lands_late_is_refused_by_its_tag() {
+    let objects = Arc::new(MemoryObjects::default());
+    let settings = Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT);
+    let pool = BucketPool::new(Arc::new(Unsettled(Arc::clone(&objects))), settings);
+    let piece = usize::try_from(PIECE).expect("fits");
+    objects.put(
+        "cluster/pool-a/00000001/00",
+        bytes::Bytes::from(pattern(9, piece)),
+    );
+    assert_eq!(pool.give_back(SEGMENT, SEGMENT), Ok(true));
+    objects.land_late(1, Duration::from_millis(1500));
+    assert_eq!(pool.delete(SEGMENT, SEGMENT), Ok(true));
+    assert_eq!(
+        objects.get("cluster/pool-a/00000001/00"),
+        None,
+        "deleted on asking again"
+    );
+    pool.fresh(SEGMENT, SEGMENT);
+    pool.write(SEGMENT, &pattern(3, piece))
+        .expect("written after the delete");
+    pool.flush().expect("flushed");
+    std::thread::sleep(Duration::from_millis(1700));
+    let kept = objects
+        .get("cluster/pool-a/00000001/00")
+        .expect("the writing after the delete stands");
+    assert_eq!(differs(&kept, &pattern(3, piece)), None);
 }
 
 /// A worker's first put of a piece is answered late, asked again, and given
