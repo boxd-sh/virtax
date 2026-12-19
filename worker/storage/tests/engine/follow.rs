@@ -3438,14 +3438,14 @@ fn a_volume_moved_away_and_back_is_written_on_what_the_other_worker_wrote() {
 /// A file pool whose next checkpoint header, once armed, is held until let
 /// go: the place is granted to the layer, and reads as nothing meanwhile.
 struct CheckpointHeaderHeld {
-    pool: Arc<FilePool>,
+    pool: Arc<dyn PoolIo>,
     armed: AtomicBool,
     holding: Mutex<bool>,
     let_go: std::sync::Condvar,
 }
 
 impl CheckpointHeaderHeld {
-    fn new(pool: Arc<FilePool>) -> Self {
+    fn new(pool: Arc<dyn PoolIo>) -> Self {
         Self {
             pool,
             armed: AtomicBool::new(false),
@@ -3515,7 +3515,7 @@ fn a_place_read_before_its_header_was_written_is_read_again_and_its_slot_carried
         .record
         .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
     let mut model = Model::new(SIZE);
-    let pool = Arc::new(CheckpointHeaderHeld::new(Arc::clone(&place.pool)));
+    let pool = Arc::new(CheckpointHeaderHeld::new(place.base()));
     let source = place.worker_on("worker-0", Arc::clone(&pool) as Arc<dyn PoolIo>);
     let disk = source.warm(&volume).expect("warm");
     let destination = place.worker("worker-1");
@@ -3602,10 +3602,10 @@ fn a_place_read_before_its_header_was_written_is_read_again_and_its_slot_carried
     );
 }
 
-/// A file pool that counts reads of a segment's first block, a header, once
+/// A pool volume that counts reads of a segment's first block, a header, once
 /// asked to.
 struct HeadersCounted {
-    pool: Arc<FilePool>,
+    pool: Arc<dyn PoolIo>,
     segment: u64,
     counting: AtomicBool,
     read: Mutex<BTreeSet<u64>>,
@@ -3660,7 +3660,7 @@ fn a_take_over_reads_every_place_of_the_live_layer_again() {
     let source = place.worker("worker-0");
     let disk = source.warm(&volume).expect("warm");
     let counted = Arc::new(HeadersCounted {
-        pool: Arc::clone(&place.pool),
+        pool: place.base(),
         segment: place.segment,
         counting: AtomicBool::new(false),
         read: Mutex::new(BTreeSet::new()),
