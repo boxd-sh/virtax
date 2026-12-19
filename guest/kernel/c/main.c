@@ -270,17 +270,37 @@ static bool followed;
 static DECLARE_DELAYED_WORK(following, follow);
 
 /*
+ * Sets the vmm has given since the work last ran: the interrupt counts them,
+ * and the work tells /sys/kernel/virtax/processors's readers, since
+ * sysfs_notify sleeps (it takes kernfs's rwsem) and so has no place in the
+ * interrupt.
+ */
+static atomic_t regivens = ATOMIC_INIT(0);
+
+/* The longest wait between two tries of what the kernel refuses. */
+#define VIRTAX_RETRY_MOST (64 * HZ)
+
+/*
  * Each processor the page gives is brought online and each other one taken
  * offline, but processor 0, which always runs. A set of no processor is a vmm
  * that keeps none, and changes nothing. What the kernel refuses (a processor
- * busy to take offline) is tried again a second later.
+ * busy to take offline) is tried again a second later, then after twice as
+ * long each time, up to a minute, and said once, until a try succeeds or the
+ * vmm gives a set again.
  */
 static void follow(struct work_struct *work)
 {
+	static unsigned long wait;
+	static bool said;
 	u64 set[VIRTAX_PROCESSORS / 64];
 	unsigned int cpu;
 	bool again = false;
 
+	if (atomic_xchg(&regivens, 0)) {
+		sysfs_notify(directory, NULL, "processors");
+		wait = 0;
+		said = false;
+	}
 	if (!followed)
 		return;
 	virtax_guest_processors(page, set);
@@ -294,15 +314,23 @@ static void follow(struct work_struct *work)
 			continue;
 		error = wanted ? add_cpu(cpu) : remove_cpu(cpu);
 		if (error) {
+			if (!said)
+				pr_warn("processor %u not %s: %d, tried again after 1 s, then twice as long each time up to %d s, said this once\n",
+					cpu, wanted ? "brought online" : "taken offline", error,
+					VIRTAX_RETRY_MOST / HZ);
+			said = true;
 			again = true;
-			pr_warn_ratelimited("processor %u not %s: %d, tried again\n", cpu,
-					    wanted ? "brought online" : "taken offline", error);
 			continue;
 		}
 		pr_info("processor %u %s, as given\n", cpu, wanted ? "online" : "offline");
 	}
-	if (again)
-		mod_delayed_work(system_wq, &following, HZ);
+	if (!again) {
+		wait = 0;
+		said = false;
+		return;
+	}
+	wait = wait ? min(wait * 2, (unsigned long)VIRTAX_RETRY_MOST) : HZ;
+	mod_delayed_work(system_wq, &following, wait);
 }
 
 static irqreturn_t notice(int irq, void *unused)
@@ -316,13 +344,16 @@ static irqreturn_t notice(int irq, void *unused)
 	regiven = memcmp(now, given, sizeof(now)) != 0;
 	if (regiven) {
 		memcpy(given, now, sizeof(now));
-		sysfs_notify(directory, NULL, "processors");
+		atomic_inc(&regivens);
 		mod_delayed_work(system_wq, &following, 0);
 	}
-	if (!carried && !resumed && !regiven)
-		return IRQ_NONE;
 	if (carried || resumed)
 		schedule_work(&restoring);
+	/*
+	 * The line is the module's alone: a notice that changed nothing (a vmm
+	 * that tells the same set again) is still its own, never spurious, so
+	 * that the kernel never disables the line and leaves carries unheard.
+	 */
 	return IRQ_HANDLED;
 }
 
