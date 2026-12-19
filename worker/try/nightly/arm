@@ -1,16 +1,10 @@
 #!/usr/bin/env python3
 """The nightly's proof of arm64 on hosts made for it: installer/try/hosts-proof's mixed stage, with no x86-64 worker.
 
-The runner makes the hosts before this stage and destroys them after it, and hands it one file, whose path is in
-NIGHTLY_HOSTS (JSON):
-
-    {"user": "ubuntu", "key": "/path/of/the/run's/private/key", "release": "VERSION or https://.../releases/VERSION",
-     "hosts": [{"role": "control", "public": "A", "private": "B", "second": "C", "architecture": "arm64"},
-               {"role": "worker", "public": "A", "private": "B", "architecture": "arm64"}, ...]}
-
-One control host (a small one: control, and an ingress node beside it at `second`, an address the runner gave its
-card) and two arm64 workers (bare metal; the second's first empty local disk of 128 GiB or more is the pool, served
-over NVMe/TCP). The hosts' keys are taken when first met. Nothing of the file is kept in the repository.
+The runner's file (aws.py, --aws FILE) gives a small arm64 `control` host with a `second` address (control, and an
+ingress node beside it at that address) and two arm64 bare-metal workers, `worker-0` and `worker-1`; the one with
+`pool_disk` carries an empty disk that hosts-proof serves over NVMe/TCP as the pool. The hosts' keys are taken when
+first met.
 
 hosts-proof brings the cluster up from the release and proves it: each worker's architecture said; a machine from an
 arm64 image (exec, DNS, a public port); resize 1 -> 2 -> 4 -> 1 seen inside; hibernate and wake under a counter; a
@@ -24,26 +18,17 @@ Figures (judged night to night): up_seconds, cold_boot_ms (create to running), w
 held_ms_worst (move-judge's moves, from the workers' journals), moves, moves_called_off, differing_pages,
 port_longest_gap_ms (the public port during the moves).
 
-    arm --out DIR --budget SECONDS --run RUN
-    arm --cleanup --run RUN          takes the hosts down when a run stopped before hosts-proof did
+    arm --out DIR --budget SECONDS --run RUN --aws FILE
+    arm --cleanup --run RUN --aws FILE     takes the hosts down when a run stopped before hosts-proof did
 """
 
-import json
-import os
-import re
-import shlex
-import signal
-import subprocess
 import sys
-import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import aws  # noqa: E402
 import nightly  # noqa: E402
 
-# The proof tool: the repository's, unless HOSTS_PROOF names another (a test's stand-in).
-TOOL = Path(os.environ.get("HOSTS_PROOF") or Path(__file__).resolve().parents[3] / "installer" / "try" / "hosts-proof")
-# hosts-proof's figures this stage keeps: its name -> (the figure's name here, unit, which way is better).
 FIGURES = {
     "up_seconds": ("up_seconds", "s", "lower"),
     "cold_boot_ms": ("cold_boot_ms", "ms", "lower"),
@@ -55,121 +40,43 @@ FIGURES = {
     "differing_pages": ("differing_pages", "pages", "lower"),
     "port_longest_gap_ms": ("port_longest_gap_ms", "ms", "lower"),
 }
-HOSTS = ("CONTROL", "ARM_A", "ARM_B")
+NAMES = ("CONTROL", "ARM_A", "ARM_B")
 
 
-def handed():
-    """The runner's file, read and checked: (its fields, the control host, the two workers)."""
-    path = os.environ.get("NIGHTLY_HOSTS")
-    if not path:
-        raise nightly.Failed("NIGHTLY_HOSTS names no file")
-    given = json.loads(Path(path).read_text())
-    for key in ("user", "key", "release", "hosts"):
-        if not given.get(key):
-            raise nightly.Failed(f"the runner's file says no {key}")
-    controls = [host for host in given["hosts"] if host.get("role") == "control"]
-    workers = [host for host in given["hosts"] if host.get("role") == "worker"]
-    if len(controls) != 1 or not controls[0].get("second"):
-        raise nightly.Failed("the runner's file wants one control host, with a second address for ingress")
-    if len(workers) != 2 or any(host.get("architecture") != "arm64" for host in workers):
-        raise nightly.Failed("the runner's file wants two arm64 workers")
-    return given, controls[0], workers
-
-
-def proof_file(stage, given, control, workers):
-    """hosts-proof's FILE for the runner's hosts, in DIR."""
-    lines = {
-        "PROOF_KEY": given["key"],
-        "PROOF_USER": given["user"],
-        "PROOF_RELEASE": given["release"],
-        "PROOF_DIR": str(stage.out / "proof"),
-        "PROOF_HOST_CONTROL": f"{control['public']} {control['private']} - {control['second']}",
-        "PROOF_HOST_ARM_A": f"{workers[0]['public']} {workers[0]['private']} -",
-        "PROOF_HOST_ARM_B": f"{workers[1]['public']} {workers[1]['private']} -",
-        "PROOF_POOL_HOST": "ARM_B",
-        "PROOF_POOL_DEVICE": "auto",
-        "PROOF_JUDGE_ONLY": "idle",
-        "PROOF_JUDGE_MOVES": "20",
-    }
-    path = stage.out / "proof.env"
-    path.write_text("".join(f"{key}={shlex.quote(value)}\n" for key, value in lines.items()))
+def prepared(stage):
+    """hosts-proof's FILE for the runner's hosts, checked for what this stage needs."""
+    file = aws.given(stage)
+    control, first, second = (aws.role(file, name) for name in ("control", "worker-0", "worker-1"))
+    if not control or not control.get("second"):
+        raise nightly.Failed("the runner's file wants a control host with a second address for ingress")
+    if not first or not second or first["arch"] != "arm64" or second["arch"] != "arm64":
+        raise nightly.Failed("the runner's file wants two arm64 workers, worker-0 and worker-1")
+    pool = "ARM_A" if first.get("pool_disk") else "ARM_B" if second.get("pool_disk") else None
+    if not pool:
+        raise nightly.Failed("the runner's file says no worker with pool_disk")
+    path = aws.proof_file(stage, file, {"CONTROL": control, "ARM_A": first, "ARM_B": second},
+                          {"PROOF_POOL_HOST": pool, "PROOF_POOL_DEVICE": "auto", "PROOF_JUDGE_ONLY": "idle",
+                           "PROOF_JUDGE_MOVES": "20"})
+    stage.notes.append(f"release {aws.release(file)}; control {control.get('type')} with ingress beside it, "
+                       f"workers {first.get('type')} and {second.get('type')}, the pool on {pool}.")
     return path
 
 
-def check_name(text):
-    """A check's name that stays the same night to night: its words, without the numbers, sums and addresses."""
-    return re.sub(r"\s+", " ", re.sub(r"\b[0-9a-f]{12,}\b|(?<![\w#-])[0-9]+(\.[0-9]+)*\b", "#", text)).strip()[:120]
-
-
-def tool(stage, arguments, timeout):
-    """Runs hosts-proof with ARGUMENTS for at most TIMEOUT seconds: its checks become this stage's, its figures are
-    returned, and whether it ended with PASS."""
-    figures, verdict = {}, None
-    process = subprocess.Popen([str(TOOL), *arguments], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                               start_new_session=True)
-    timer = threading.Timer(timeout, lambda: os.killpg(process.pid, signal.SIGTERM))
-    timer.start()
-    try:
-        for line in process.stdout:
-            line = line.rstrip("\n")
-            stage.say(f"| {line}")
-            said = re.match(r"^\S+ (ok|FAILED): (.*)$", line)
-            if said:
-                stage.check(check_name(said.group(2)), said.group(1) == "ok", said.group(2))
-            elif line.startswith("figure: "):
-                parts = line.split()
-                if len(parts) >= 3:
-                    figures[parts[1]] = parts[2]
-            elif line.startswith(("PASS", "FAIL")):
-                verdict = line
-        process.wait()
-    finally:
-        timer.cancel()
-    if process.returncode < 0:
-        stage.check("hosts-proof ended within the stage's budget", False, f"stopped after {timeout:.0f} s")
-    return figures, verdict
-
-
-def number(text):
-    try:
-        value = float(text)
-    except (TypeError, ValueError):
-        return None
-    return int(value) if value.is_integer() else value
-
-
 def body(stage):
-    given, control, workers = handed()
-    path = proof_file(stage, given, control, workers)
-    stage.notes.append(f"release {given['release']}; control and ingress on one arm64 host, two arm64 workers.")
-    figures, verdict = tool(stage, ["mixed", str(path)], max(60, stage.left()))
-    for name, (kept, unit, better) in FIGURES.items():
-        stage.figure(kept, number(figures.get(name)), unit, better)
-    stage.check("hosts-proof says PASS", verdict == "PASS", verdict or "it said nothing")
-    if verdict != "PASS" and verdict is not None:
-        stage.notes.append("hosts-proof took the hosts down after its last step, as it always does.")
-    if verdict is None:
-        stage.notes.append("hosts-proof was stopped: the hosts are taken down by hosts-proof down.")
-        down(stage, path)
-
-
-def down(stage, path):
-    """Takes the run's hosts down with hosts-proof down; returns the hosts it could not."""
-    done = subprocess.run([str(TOOL), "down", str(path), *HOSTS], capture_output=True, text=True, timeout=900)
-    for line in (done.stdout + done.stderr).splitlines():
-        stage.say(f"| {line}")
-    return [] if done.returncode == 0 else list(HOSTS)
+    path = prepared(stage)
+    figures, verdict = aws.run(stage, ["mixed", str(path)], max(60, stage.left()))
+    aws.keep(stage, figures, FIGURES)
+    aws.finish(stage, path, NAMES, verdict)
 
 
 def cleanup(stage):
+    aws.cleanup_out(stage)
     try:
-        given, control, workers = handed()
-    except (nightly.Failed, OSError, ValueError) as error:
+        path = prepared(stage)
+    except nightly.Failed as error:
         print(f"nothing to take down: {error}")
         return []
-    stage.out = Path(os.environ.get("TMPDIR", "/tmp")) / f"nightly-arm-{stage.run}"
-    stage.out.mkdir(parents=True, exist_ok=True)
-    return down(stage, proof_file(stage, given, control, workers))
+    return aws.down(stage, path, NAMES)
 
 
 nightly.main("arm", 900, body, cleanup, staging=False)

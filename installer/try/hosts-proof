@@ -36,7 +36,10 @@
 #   PROOF_POOL_HOST=ARM_B               mixed and beside: the host whose device is the pool (ARM_B unless given)
 #   PROOF_POOL_DEVICE=/dev/nvme1n1      ... the device, served whole and discarded first (at least 64 GiB a worker);
 #                                       "auto" (or left out): the host's first whole disk of 128 GiB or more with no
-#                                       partition, file system or mount
+#                                       partition, file system or mount, a cloud's block volume before a local one
+#   PROOF_ADDRESSES=10.128.0.0/10       optional: the block the cluster gives machines; unless given, the installer's
+#                                       10.64.0.0/10, or, where a host's own address is in it (a cloud's subnet),
+#                                       10.128.0.0/10, or else 172.16.0.0/12
 #   PROOF_JUDGE_ONLY="idle disk net"    mixed: move-judge's machines (all five unless given), and
 #   PROOF_JUDGE_MOVES=20                ... the moves of idle, disk and net (move-judge's 20 unless given)
 #   PROOF_BLINK_OCI=~/blink-oci         optional: an OCI layout holding the blink host service's index (arm64 and
@@ -282,7 +285,7 @@ take_down() {
 }
 
 # The pool's device on HOST: PROOF_POOL_DEVICE, or the host's first whole disk of 128 GiB or more with no partition,
-# file system or mount.
+# file system or mount, an EBS volume before an instance's local disk.
 pool_device() {
     local said=${PROOF_POOL_DEVICE:-auto}
     [ "$said" != auto ] && { echo "$said"; return; }
@@ -291,8 +294,8 @@ pool_device() {
         [ "$(lsblk -nro NAME "$d" | wc -l)" = 1 ] || continue
         sudo blkid -p "$d" >/dev/null 2>&1 && continue
         findmnt -S "$d" >/dev/null && continue
-        echo "$d"; break
-    done'
+        printf "%s %s\n" "$(grep -qi "elastic block store" "/sys/block/${d#/dev/}/device/model" 2>/dev/null && echo 0 || echo 1)" "$d"
+    done | sort -n | head -1 | cut -d" " -f2'
 }
 
 # The pool: HOST's DEVICE, discarded and served whole over NVMe/TCP at its private address, by a unit of this tool.
@@ -375,10 +378,44 @@ REGISTRY
     kill "$tunnel" 2>/dev/null
 }
 
+# The block the cluster gives machines (the cluster file's addresses), clear of every host's own addresses, and the
+# address the blink host service is given in it (its .0.10). Set by choose_addresses once a stage knows its hosts.
+machines_block="" service_at=""
+in_block() {
+    local second=${1#*.}
+    second=${second%%.*}
+    case "$2" in
+    10.64.0.0/10) [[ "$1" == 10.* ]] && [ "$second" -ge 64 ] && [ "$second" -le 127 ] ;;
+    10.128.0.0/10) [[ "$1" == 10.* ]] && [ "$second" -ge 128 ] && [ "$second" -le 191 ] ;;
+    172.16.0.0/12) [[ "$1" == 172.* ]] && [ "$second" -ge 16 ] && [ "$second" -le 31 ] ;;
+    *) return 1 ;;
+    esac
+}
+choose_addresses() {
+    local block h a taken
+    if [ -n "${PROOF_ADDRESSES:-}" ]; then
+        machines_block=$PROOF_ADDRESSES
+    else
+        for block in 10.64.0.0/10 10.128.0.0/10 172.16.0.0/12; do
+            taken=false
+            for h in "${hosts[@]}"; do
+                for a in "$(private "$h")" "$(second "$h")"; do
+                    [ -n "$a" ] && in_block "$a" "$block" && taken=true
+                done
+            done
+            $taken || { machines_block=$block; break; }
+        done
+        [ -n "$machines_block" ] || { echo "hosts-proof: the hosts' addresses leave no block for machines: give PROOF_ADDRESSES" >&2; exit 2; }
+    fi
+    service_at="$(cut -d. -f1-2 <<<"${machines_block%/*}").0.10"
+    [ "$machines_block" = 10.64.0.0/10 ] || say "machines are given $machines_block: a host's own address is in the installer's 10.64.0.0/10"
+}
+addresses_line() { printf 'addresses = "%s"\n' "$machines_block"; }
+
 # The blink host service's table, when there is an image.
 blink_table() {
     [ -n "$blink_image" ] || return 0
-    printf '\n[[cluster.host_services]]\nname = "blink"\nat = "10.64.0.10"\nimage = "%s"\nconfig = { pretend = true }\n' "$blink_image"
+    printf '\n[[cluster.host_services]]\nname = "blink"\nat = "%s"\nimage = "%s"\nconfig = { pretend = true }\n' "$service_at" "$blink_image"
 }
 
 # virtax-install up of the stage's cluster file, an undo armed on each host first and taken back after; the time it
@@ -657,8 +694,8 @@ prove_plugged_wake() {
 prove_blink() {
     local m=$1 worker=$2 answer
     [ -n "$blink_image" ] || return 0
-    until_in "$m" 60 'wget -T 3 -qO- http://10.64.0.10/who' >/dev/null
-    answer=$(in_m "$m" 'wget -T 5 -qO- --post-data= http://10.64.0.10/blink')
+    until_in "$m" 60 "wget -T 3 -qO- http://$service_at/who" >/dev/null
+    answer=$(in_m "$m" "wget -T 5 -qO- --post-data= http://$service_at/blink")
     [ "$answer" = "$worker" ] && ok "blink answers $answer" || failed "blink answers \"$answer\", not $worker"
 }
 
@@ -708,14 +745,15 @@ poll_end() {
 # The blinker: an arm64 machine on A asking blink every half second, moved A -> B -> A ... six times; its lines must
 # switch worker at every move with no "no answer". POLL_URL, when given, is polled from here throughout.
 blinker_moves() {
-    local blinker=$1 a=$2 b=$3 poll_url=$4 n to answer counts started=$SECONDS
-    in_m "$blinker" 'cat > /loop.sh <<"LOOP"
+    local blinker=$1 a=$2 b=$3 poll_url=$4 n to answer counts started=$SECONDS loop
+    loop='cat > /loop.sh <<"LOOP"
 while true; do
-  if w=$(wget -q -T 2 -O - --post-data "" http://10.64.0.10/blink 2>&1); then echo "$(date +%H:%M:%S) blinked on $w"; else echo "$(date +%H:%M:%S) no answer: $w"; fi
+  if w=$(wget -q -T 2 -O - --post-data "" http://SERVICE_AT/blink 2>&1); then echo "$(date +%H:%M:%S) blinked on $w"; else echo "$(date +%H:%M:%S) no answer: $w"; fi
   sleep 0.5
 done
 LOOP
 chmod +x /loop.sh; nohup /loop.sh > /tmp/loop.log 2>&1 &'
+    in_m "$blinker" "${loop//SERVICE_AT/$service_at}"
     [ -n "$poll_url" ] && poll_start "$poll_url" "$run/poll"
     sleep 3
     for n in 1 2 3 4 5 6; do
@@ -850,6 +888,7 @@ stage_single() {
     pub=$(public SINGLE) priv=$(private SINGLE)
     echo "$pub" >"$run/address"
     hosts=(SINGLE)
+    choose_addresses
     look SINGLE before
     serve_here
     serve_on SINGLE || return
@@ -858,6 +897,7 @@ stage_single() {
     {
         release_table
         printf '\n[cluster]\nssh = "%s@%s"\nat = "%s"\nname_servers = ["1.1.1.1", "8.8.8.8"]\n' "$user" "$pub" "$priv"
+        addresses_line
         printf '\n[[cluster.ranges]]\nname = "ports"\nuse = "ports"\nblocks = ["%s/32"]\nonly = [{ from = 30000, to = 32767 }]\n' "$priv"
         printf '\n[cluster.worker]\noutside = "%s"\n' "$(card SINGLE)"
         blink_table
@@ -881,6 +921,7 @@ stage_mixed() {
     for h in X86 ARM_A ARM_B; do have "$h" && workers+=("$h"); done
     have ARM_A && have ARM_B || { echo "hosts-proof: mixed needs ARM_A and ARM_B" >&2; exit 2; }
     hosts=(CONTROL "${workers[@]}")
+    choose_addresses
     for h in "${hosts[@]}"; do look "$h" before; done
     add_second CONTROL
     serve_here
@@ -891,6 +932,7 @@ stage_mixed() {
     {
         release_table
         printf '\n[cluster]\nname_servers = ["1.1.1.1", "8.8.8.8"]\n'
+        addresses_line
         printf '\n[[cluster.ranges]]\nname = "ports"\nuse = "ports"\nblocks = ["%s/32"]\nonly = [{ from = 30000, to = 32767 }]\n' "$cpriv"
         printf '\n[cluster.worker.storage.target]\npaths = ["%s:4420"]\nsubsystem = "nqn.2026-12.dev.virtax:proof"\n' "$(private "$pool")"
         printf '\n[cluster.worker.storage.pools.shared]\nnguid = "%s"\n' "$nguid"
@@ -934,6 +976,7 @@ stage_beside() {
     echo "$apub" >"$run/address"
     pool=${PROOF_POOL_HOST:-ARM_B}
     hosts=(ARM_A ARM_B)
+    choose_addresses
     for h in "${hosts[@]}"; do look "$h" before; done
     add_second ARM_A
     serve_here
@@ -944,6 +987,7 @@ stage_beside() {
     {
         release_table
         printf '\n[cluster]\nname_servers = ["1.1.1.1", "8.8.8.8"]\n'
+        addresses_line
         blink_table
         printf '\n[cluster.worker]\novercommit = 1.0\n'
         printf '\n[cluster.worker.storage.target]\npaths = ["%s:4420"]\nsubsystem = "nqn.2026-12.dev.virtax:proof"\n' "$(private "$pool")"
