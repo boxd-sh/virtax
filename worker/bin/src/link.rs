@@ -302,6 +302,7 @@ impl TryFrom<wire::Ordered> for Order {
                 store: known.store,
                 volumes: known.volumes.into_iter().map(VolumeName::from).collect(),
             },
+            O::Pin(_) | O::Unpin(_) => return Err(()),
         })
     }
 }
@@ -1711,7 +1712,8 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Released(_)
         | T::Resumed(_)
         | T::Followed(_)
-        | T::Behind(_) => {
+        | T::Behind(_)
+        | T::Pinned(_) => {
             return None;
         }
     })

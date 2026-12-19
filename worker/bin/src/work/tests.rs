@@ -2488,6 +2488,7 @@ impl FakeStorage {
                     })
                     .collect()
             }
+            O::Pin(_) | O::Unpin(_) => Vec::new(),
         }
     }
 
@@ -2533,6 +2534,7 @@ impl StorageLink for FakeStorage {
                 store: store.as_ref().map(|(id, _)| id.clone()).unwrap_or_default(),
                 fresh: store.is_some_and(|(_, fresh)| fresh),
                 answers_known_store: false,
+                keeps_pins: false,
             })))
             .await
             .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
