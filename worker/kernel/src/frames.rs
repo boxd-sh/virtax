@@ -157,6 +157,11 @@ fn keep(done: Reading, holding: &mut Holding) {
 }
 
 /// Reads every function of a disassembly.
+///
+/// Known limit: a symbol in the middle of a function is read as a function
+/// of its own, so two halves of one frame are judged apart; a NAME.cold part
+/// is the one kind of part counted with its function. The same holds for
+/// read_arm64.
 pub fn read(disassembly: &str) -> Result<Frames, Unreadable> {
     let mut functions = 0;
     let mut holding = Holding::new();
@@ -360,9 +365,6 @@ fn displacement(text: &str) -> Option<i64> {
     Some(if negative { -signed } else { signed })
 }
 
-/// Known limit: a symbol in the middle of a function is read as a function
-/// of its own, so two halves of one frame are judged apart; a NAME.cold part
-/// is the one kind of part counted with its function.
 /// How one arm64 instruction moves the stack pointer, from its text with the
 /// spaces and the comment dropped (`subsp,sp,#0x40`, `stpx29,x30,[sp,#-48]!`).
 fn arm64_move(instruction: &str) -> Move {

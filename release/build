@@ -115,12 +115,16 @@ host_module_source=$("$here/build-host-dkms" "$version" "$out" "$scratch/module-
 host_module_source_arm64=$(sed -n 's/^arm64 //p' "$scratch/module-sources")
 say "the host module's source is sha256 $host_module_source"
 host_module_deb=$(cd "$out" && ls virtax-host-dkms_*_all.deb)
-package_digest=$("$here/package-digest" "$host_module_source")
+package_digest=$("$here/package-digest" "$host_module_source" ${host_module_source_arm64:+"$host_module_source_arm64"})
 passed=$(awk -v package="package=$package_digest" '$1 == package' "$here/module-passed")
-if [ -z "$passed" ]; then
-    echo "release/module-passed holds no pass of the module's gate for this package (source $host_module_source, package $package_digest: the source with the dkms.conf and the scripts the package runs as root): run worker/kernel/try/gate and commit the line it writes there; a release publishes no package the module's tests did not run against" >&2
-    exit 1
-fi
+# A pass for each source the package carries: x86-64's, and arm64's when its tree is there, each run on its own
+# processor (worker/kernel/try/gate).
+for source in "$host_module_source" ${host_module_source_arm64:+"$host_module_source_arm64"}; do
+    if ! awk -v source="source=$source" '$2 == source' <<<"$passed" | grep -q .; then
+        echo "release/module-passed holds no pass of the module's gate for this package's source $source (package $package_digest: the sources with the dkms.conf and the scripts the package runs as root): run worker/kernel/try/gate on the processor whose source it is and commit the line it writes there; a release publishes no package the module's tests did not run against" >&2
+        exit 1
+    fi
+done
 while read -r line; do
     say "the module's gate passed this source: $line"
 done <<<"$passed"
