@@ -104,7 +104,8 @@ failures=0
 
 say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 ok() { say "ok: $*"; }
-failed() { say "FAILED: $*"; failures=$((failures + 1)); }
+# A failure is counted in the run's own file as well, so that one said inside a $(...) is not lost with its subshell.
+failed() { say "FAILED: $*"; echo "$*" >>"$run/failed"; failures=$((failures + 1)); }
 figure() { printf 'figure: %s %s\n' "$1" "$2" | tee -a "$run/figures"; }
 known() { say "known: $*"; }
 
@@ -257,7 +258,7 @@ units=$(systemctl list-unit-files 'virtax*' --no-legend | awk '{print $1}')
 for u in $units; do sudo systemctl disable --now "$u" >/dev/null 2>&1; done
 for u in $units; do f=/sys/fs/cgroup/system.slice/$u/cgroup.procs; [ -f "$f" ] && sudo sh -c "cat $f | xargs -r kill -9"; done
 sudo systemctl stop virtax-proof-release virtax-proof-undo.timer >/dev/null 2>&1
-for id in $(sudo bpftool link list 2>/dev/null | awk '/tcx/ {sub(":", "", $1); print $1}'); do sudo bpftool link detach id "$id"; done
+for id in $(sudo bpftool link list 2>/dev/null | awk '/^[0-9]+: +tcx/ {sub(":", "", $1); print $1}'); do sudo bpftool link detach id "$id"; done
 for l in $(ip -o link | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -E '^(virtax|vx-)'); do sudo ip link del "$l" 2>/dev/null; done
 for n in $(ip netns list | awk '{print $1}' | grep -E '^vx-'); do sudo ip netns del "$n"; done
 for t in $(sudo nft list tables 2>/dev/null | awk '{print $3}' | grep -E '^virtax'); do sudo nft delete table ip "$t"; done
@@ -596,7 +597,7 @@ from_point() {
     d=$(vxq --json machine create "$boot" --point "$p" --name "$name" "${args[@]}" --wait | jq -r '.id // empty')
     [ -n "$d" ] || { failed "no machine from the point of $m"; return 1; }
     echo "machine $d" >>"$run/made"
-    counter_goes_on "$d" "the machine from the point"
+    counter_goes_on "$d" "the machine from the point" >&2
     echo "$d"
 }
 
@@ -1036,7 +1037,8 @@ finish() {
     stop_serving_here
     [ -f "$run/figures" ] && { say "figures:"; sed 's/^figure: /  /' "$run/figures"; }
     say "run's files: $run"
-    if [ $failures -ne 0 ]; then echo "FAIL ($failures)"; exit 1; fi
+    [ -s "$run/failed" ] && failures=$(wc -l <"$run/failed")
+    if [ "$failures" -ne 0 ]; then echo "FAIL ($failures)"; exit 1; fi
     if $dry; then echo "PASS (dry run: nothing was proved)"; else echo PASS; fi
 }
 

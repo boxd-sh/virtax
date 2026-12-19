@@ -64,6 +64,25 @@ choose_addresses >/dev/null
 check "PROOF_ADDRESSES is taken as given" "[ '$machines_block $service_at' = '100.64.0.0/16 100.64.0.10' ]"
 check "the cluster file says it" "[ \"\$(addresses_line)\" = 'addresses = \"100.64.0.0/16\"' ]"
 unset PROOF_ADDRESSES
+rm -f "$run/failed"
+inner=$(failed "said inside a subshell")
+check "a failure said inside \$(...) is counted all the same" "[ \$(wc -l <'$run/failed') = 1 ] && [ -n '$inner' ]"
+rm -f "$run/failed"
+vxq() {
+    case "$*" in
+    *"machine capture"*) echo '{"id": "pnt_1"}' ;;
+    *"point get"*) echo '{"disks": [{"name": "boot", "disk": "dsk_b"}, {"name": "kept", "disk": "dsk_k"}]}' ;;
+    *"disk copy"*) echo '{"id": "dsk_c"}' ;;
+    *"machine create"*) echo '{"id": "mch_from_point"}' ;;
+    *) : ;;
+    esac
+}
+counter_goes_on() { ok "$2: the counter goes on"; }
+id=$(from_point mch_m m5 "kept:/kept" "eth0=net_a")
+check "from_point hands back the machine's id alone" "[ '$id' = mch_from_point ]"
+printf '4: tcx  prog 409  \n\tifindex enp1s0(2)  attach_type tcx_ingress  \n7: xdp  prog 12\n' >"$here/links"
+check "the take-down's tcx links are told by their ids alone" "[ \"\$(awk '/^[0-9]+: +tcx/ {sub(\":\", \"\", \$1); print \$1}' '$here/links')\" = 4 ]"
+check "and the take-down reads them so" "down_script 0 '' eth0 | grep -qF \"awk '/^[0-9]+: +tcx/\""
 failures=0
 refused "worker-a is arm64" sh -c 'echo "error: no worker has room"; echo "  why: worker-a is arm64 and the machine is x86-64"; exit 5' >/dev/null
 check "a refusal in the words asked passes" "[ \$failures = 0 ]"
