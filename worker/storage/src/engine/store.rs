@@ -791,14 +791,36 @@ impl LayerStore {
             .unwrap_or_default()
     }
 
+    /// Segment `ordinal` of the log is at `place`, and no other segment is:
+    /// a place is one segment's at a time, so an ordinal still named for it
+    /// from its life before (given back, then granted again) is forgotten,
+    /// and never given back for the segment that holds the place now.
     pub fn set_place(&self, ordinal: u32, place: PoolPlace) {
         if let Ok(mut places) = self.places.write() {
+            places.retain(|at, held| {
+                *at == ordinal || held.name != place.name || held.at != place.at
+            });
             places.insert(ordinal, place);
         }
     }
 
     pub fn place(&self, ordinal: u32) -> Option<PoolPlace> {
         self.places.read().ok()?.get(&ordinal).cloned()
+    }
+
+    /// Every segment of the log with a place in the pool, and its place:
+    /// for a test.
+    #[cfg(feature = "testing")]
+    pub fn placed_at(&self) -> Vec<(u32, PoolPlace)> {
+        self.places
+            .read()
+            .map(|places| {
+                places
+                    .iter()
+                    .map(|(ordinal, place)| (*ordinal, place.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// The segments of the log that have a place in the pool.

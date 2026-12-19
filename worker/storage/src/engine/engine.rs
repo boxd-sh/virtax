@@ -687,6 +687,22 @@ impl Engine {
         Ok(disk)
     }
 
+    /// The places in the pool of the log of layer `name`, open here, by
+    /// ordinal: for a test.
+    #[cfg(feature = "testing")]
+    pub fn log_places(&self, name: &LayerName) -> Vec<(u32, PoolName, u64)> {
+        self.known(name)
+            .map(|layer| {
+                layer
+                    .store
+                    .placed_at()
+                    .into_iter()
+                    .map(|(ordinal, place)| (ordinal, place.name, place.at))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// What the log of `name` holds, while this engine has the layer.
     pub fn log_stats(&self, name: &LayerName) -> Option<LogStats> {
         self.known(name).map(|layer| layer.stats())
