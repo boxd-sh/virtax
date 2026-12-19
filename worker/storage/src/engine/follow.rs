@@ -69,6 +69,12 @@ struct Following {
     /// row read short of it: the worker asks again for the same bound when
     /// a disk let go for a switch is not read up to where it was let go.
     short: Option<(u64, u32)>,
+    /// Places the cluster names for the live layer whose headers read as
+    /// nothing: given back and granted to it again for a later segment, and
+    /// not written for it yet, as a pool that lets go of a place given back
+    /// (a bucket) reads. A follower that lacks a segment while it knows one
+    /// waits for it to be written, as for a place not granted yet.
+    unwritten: BTreeSet<(PoolName, u64)>,
 }
 
 /// How a follow's read of a live layer's log went: what stopped it before
@@ -323,6 +329,7 @@ impl Engine {
                         known,
                         carried: BTreeSet::new(),
                         short: None,
+                        unwritten: BTreeSet::new(),
                     }),
                 });
                 tracing::info!(%volume, %live, frozen = record.chain.frozen.len(), "a volume open on another worker is followed here");
@@ -696,10 +703,14 @@ impl Engine {
             following.checkpoint.retain(|_, place| kept(place));
             for place in &gone {
                 following.known.remove(place);
+                following.unwritten.remove(place);
             }
         }
         let new: Vec<Segment> = of_layer(&any, segments)
-            .filter(|segment| !following.known.contains(&(segment.on.clone(), segment.at)))
+            .filter(|segment| {
+                let place = (segment.on.clone(), segment.at);
+                !following.known.contains(&place) || following.unwritten.contains(&place)
+            })
             .cloned()
             .collect();
         if new.is_empty() {
@@ -711,6 +722,21 @@ impl Engine {
                 layer: live.clone(),
                 by: by.clone(),
             });
+        }
+        let read: BTreeSet<(PoolName, u64)> = found
+            .log
+            .values()
+            .chain(found.checkpoint.values())
+            .chain(found.map.values())
+            .map(|place| (place.name.clone(), place.at))
+            .collect();
+        following.unwritten.extend(
+            new.iter()
+                .map(|segment| (segment.on.clone(), segment.at))
+                .filter(|place| !read.contains(place)),
+        );
+        for place in &read {
+            following.unwritten.remove(place);
         }
         following.log.extend(found.log);
         following.checkpoint.extend(found.checkpoint);
@@ -778,7 +804,7 @@ impl Engine {
                     caught.again = read_again(reading_again, following.replay.at);
                     return Ok(caught);
                 }
-                Stopped::Lacks(ordinal) if !again => {
+                Stopped::Lacks(ordinal) if !again || !following.unwritten.is_empty() => {
                     tracing::info!(layer = %live, ordinal, at = following.replay.at, ?through, "a followed live layer waits for its next segment's place");
                     caught.stopped = Some(stopped);
                     caught.again = read_again(reading_again, following.replay.at);

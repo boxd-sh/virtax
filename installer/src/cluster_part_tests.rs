@@ -526,3 +526,67 @@ fn init_asks_which_starter_on_a_terminal_and_writes_the_full_cluster_without_one
     .expect("forced");
     assert_eq!(std::fs::read_to_string(&path).expect("the file"), CLUSTER);
 }
+
+/// A worker whose push_before_stop is over the most its storage server takes
+/// is refused before any change, in words that say the most and why; the
+/// most itself is taken.
+#[test]
+fn a_push_before_stop_over_the_most_is_refused_before_any_change() {
+    const FILE: &str = r#"
+[cluster]
+ssh = "root@h"
+at = "192.0.2.1"
+
+[cluster.worker]
+outside = "eth0"
+
+[cluster.worker.storage]
+local = "/srv/storage"
+push_before_stop = 60
+
+[cluster.worker.storage.target]
+paths = ["198.51.100.1:4420"]
+subsystem = "nqn.2024-08.example:block"
+host_nqn = "nqn.2014-08.example:hosts"
+
+[cluster.worker.storage.pools.a]
+nguid = "00000000-0000-4000-8000-0000000000aa"
+
+[cluster.worker.storage.pools.b]
+nguid = "00000000-0000-4000-8000-0000000000bb"
+
+[[control]]
+name = "c"
+ssh = "root@other"
+at = "192.0.2.2"
+
+[[worker]]
+name = "w"
+outside = "eth1"
+
+[worker.storage]
+push_before_stop_seconds = 30
+
+[worker.storage.target]
+host_nqn = "nqn.2014-08.example:w"
+host_id = "00000000-0000-4000-8000-000000000001"
+
+[worker.storage.pools.b]
+nguid = "00000000-0000-4000-8000-0000000000cc"
+"#;
+    let over = FILE.replace(
+        "push_before_stop_seconds = 30",
+        "push_before_stop_seconds = 101",
+    );
+    let refused = ClusterSpec::parse(&over).expect_err("101 seconds is refused");
+    let said = format!("{refused:#}");
+    assert!(
+        said.contains("at most 100 seconds") && said.contains("120 seconds"),
+        "{said}"
+    );
+    let most = FILE.replace(
+        "push_before_stop_seconds = 30",
+        "push_before_stop_seconds = 100",
+    );
+    ClusterSpec::parse(&most).expect("100 seconds is taken");
+}

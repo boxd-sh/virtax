@@ -1,0 +1,207 @@
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use bytes::Bytes;
+use tokio::time::Instant;
+use virtax_bucket::{
+    Addressing, Client, Condition, Config, Deadlines, Endpoint, Error, FetchSettings, Fetcher, Key,
+    Provider, Service, Wire,
+};
+use virtax_bucket_harness::{Faults, Front, Metadata, Proxy, Share, key_of};
+use virtax_bucket_store::Store;
+
+const BUCKET: &str = "pool--euc1-az1--x-s3";
+const REGION: &str = "eu-central-1";
+
+fn key(text: &str) -> Key {
+    Key::new(text).expect("a key")
+}
+
+fn taking_host_keys(store: &Store) {
+    for generation in 0..64 {
+        let (access, secret) = key_of(generation);
+        store.accept_key(&access, &secret);
+    }
+}
+
+async fn client(at: SocketAddr, service: Service, credentials: Provider) -> Result<Client, Error> {
+    let (endpoint, addressing, bucket) = match service {
+        Service::S3Express => (
+            Endpoint {
+                port: 80,
+                address: Some(at),
+                ..Endpoint::zonal(BUCKET, REGION).expect("a directory bucket's name")
+            },
+            Addressing::VirtualHosted,
+            BUCKET,
+        ),
+        Service::S3 => (
+            Endpoint {
+                host: at.ip().to_string(),
+                port: at.port(),
+                address: None,
+            },
+            Addressing::Path,
+            "bucket",
+        ),
+    };
+    Client::connect(Config {
+        endpoint,
+        bucket: bucket.to_owned(),
+        region: REGION.to_owned(),
+        addressing,
+        service,
+        credentials,
+        wire: Wire::Plain,
+        deadlines: Deadlines {
+            connect: Duration::from_secs(1),
+            first_byte: Duration::from_secs(1),
+            stall: Duration::from_secs(1),
+        },
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_host_s_credentials_are_taken_with_imdsv2_and_renewed_before_they_end() {
+    let metadata = Metadata::start(Duration::from_secs(5))
+        .await
+        .expect("metadata");
+    metadata.rotate(true);
+    let store = Store::new();
+    taking_host_keys(&store);
+    let (at, task) = store.serve().await.expect("served");
+    std::mem::forget(task);
+    let client = client(at, Service::S3, Provider::host(metadata.at()))
+        .await
+        .expect("connected with the host's credentials");
+    let started = std::time::Instant::now();
+    let mut n = 0;
+    while started.elapsed() < Duration::from_secs(4) {
+        client
+            .put(
+                &key(&format!("k/{n}")),
+                Bytes::from_static(b"x"),
+                &Condition::Always,
+            )
+            .await
+            .expect("written with the host's key");
+        n += 1;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (read, refused) = metadata.counts();
+    assert!(read >= 3, "the credentials read {read} times");
+    assert_eq!(refused, 0, "every question carried the token");
+    let host_keys = store
+        .keys_seen()
+        .into_iter()
+        .filter(|access| access.starts_with("ASIAHOST"))
+        .count();
+    assert!(host_keys >= 2, "the renewed keys were used: {host_keys}");
+}
+
+#[tokio::test]
+async fn a_host_without_a_metadata_service_has_no_key() {
+    let nothing = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let gone = nothing.local_addr().expect("its address");
+    drop(nothing);
+    let store = Store::new();
+    let (at, task) = store.serve().await.expect("served");
+    std::mem::forget(task);
+    let started = std::time::Instant::now();
+    let connected = client(at, Service::S3, Provider::host(gone)).await;
+    assert!(
+        matches!(connected, Err(Error::NoHostKey(_))),
+        "{:?}",
+        connected.err()
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn a_directory_bucket_s_session_is_asked_for_with_the_host_s_key() {
+    let metadata = Metadata::start(Duration::from_secs(3600))
+        .await
+        .expect("metadata");
+    let store = Store::directory(Duration::from_secs(300));
+    taking_host_keys(&store);
+    let domain = Endpoint::zonal(BUCKET, REGION).expect("a name").host;
+    let (at, task) = store.serve_named(Some(&domain)).await.expect("served");
+    std::mem::forget(task);
+    let client = client(at, Service::S3Express, Provider::host(metadata.at()))
+        .await
+        .expect("a session asked for with the host's key");
+    client
+        .put(&key("x"), Bytes::from_static(b"x"), &Condition::IfAbsent)
+        .await
+        .expect("written in the session");
+    assert_eq!(store.sessions_made(), 1);
+    assert!(
+        store
+            .keys_seen()
+            .iter()
+            .any(|access| access == &key_of(0).0)
+    );
+}
+
+#[tokio::test]
+async fn an_append_cut_after_the_store_took_it_is_ours() {
+    let store = Store::directory(Duration::from_secs(300));
+    let domain = Endpoint::zonal(BUCKET, REGION).expect("a name").host;
+    let (upstream, task) = store.serve_named(Some(&domain)).await.expect("served");
+    std::mem::forget(task);
+    let proxy = Proxy::start(upstream, Front::Plain, Faults::default(), 9)
+        .await
+        .expect("proxied");
+    let fetcher = Fetcher::new(
+        client(
+            proxy.at(),
+            Service::S3Express,
+            Provider::fixed(virtax_bucket::Credentials {
+                access_key: virtax_bucket_store::ACCESS_KEY.to_owned(),
+                secret: virtax_bucket::Secret::new(virtax_bucket_store::SECRET_KEY.to_owned()),
+                token: None,
+            }),
+        )
+        .await
+        .expect("a session"),
+        FetchSettings::default(),
+    );
+    let by = Instant::now() + Duration::from_secs(10);
+    fetcher
+        .store(
+            &key("tail"),
+            Bytes::from_static(b"abc"),
+            &Condition::Always,
+            by,
+        )
+        .await
+        .expect("the tail's first writing");
+    proxy.set(Faults {
+        reset: Share::ALL,
+        ..Faults::default()
+    });
+    let appending = {
+        let fetcher = fetcher.clone();
+        tokio::spawn(async move {
+            fetcher
+                .append(&key("tail"), 3, Bytes::from_static(b"def"), None, by)
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    proxy.set(Faults::default());
+    let appended = appending.await.expect("joined");
+    assert!(appended.is_ok(), "{appended:?}");
+    assert_eq!(store.object("tail").as_deref(), Some(&b"abcdef"[..]));
+    let again = fetcher
+        .append(&key("tail"), 3, Bytes::from_static(b"zzz"), None, by)
+        .await;
+    assert!(
+        matches!(
+            again,
+            Err(virtax_bucket::Failed::Refused(Error::WrongOffset))
+        ),
+        "{again:?}"
+    );
+}

@@ -1,0 +1,107 @@
+//! What the bucket pool asks of an S3-compatible store's client: an object's
+//! bytes read into a buffer the caller owns, an object written whole on a
+//! condition, an object deleted, each by a deadline. The client retries,
+//! hedges and spreads its requests as it sees fit within that deadline; the
+//! pool never sees how.
+
+use std::time::Instant;
+
+/// The ETag the store gave the last writing of an object.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ETag(pub String);
+
+impl ETag {
+    #[must_use]
+    pub fn new(tag: impl Into<String>) -> Self {
+        Self(tag.into())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// What a read found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Read {
+    /// This many bytes were read into the front of the buffer: fewer than
+    /// asked when the object ends sooner.
+    Bytes(usize),
+    /// No such object.
+    Absent,
+}
+
+/// On what a write is made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Condition {
+    Always,
+    /// Only if there is no such object.
+    IfAbsent,
+    /// Only if the object is still the writing that gave this ETag.
+    IfMatch(ETag),
+}
+
+/// Why a request did not do what it asked, once its deadline has passed or
+/// at once when waiting cannot help.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Failure {
+    #[error("the store refused the write's condition")]
+    Refused,
+    #[error("the store did not answer in time")]
+    Late,
+    #[error("the store kept asking to slow down")]
+    Throttled,
+    #[error("the store refuses the key: {0}")]
+    Denied(String),
+    #[error("the store cannot be reached or keeps failing: {0}")]
+    Gone(String),
+}
+
+pub type ReadAnswer = Box<dyn FnOnce(Result<(Vec<u8>, Read), Failure>) + Send>;
+pub type WriteAnswer = Box<dyn FnOnce(Result<ETag, Failure>) + Send>;
+pub type DeleteAnswer = Box<dyn FnOnce(Result<(), Failure>) + Send>;
+
+pub trait Objects: Send + Sync + 'static {
+    /// Reads bytes `[from, from + into.len())` of `key` into `into`, by `by`.
+    fn read(&self, key: &str, from: u64, into: Vec<u8>, by: Instant, done: ReadAnswer);
+
+    /// Writes `data` as the whole object `key`, on `condition`, by `by`.
+    fn write(
+        &self,
+        key: &str,
+        data: bytes::Bytes,
+        condition: Condition,
+        by: Instant,
+        done: WriteAnswer,
+    );
+
+    /// Deletes `key`, by `by`; an absent key counts as deleted.
+    fn delete(&self, key: &str, by: Instant, done: DeleteAnswer);
+
+    /// Whether the store appends to an object (S3 Express One Zone's write
+    /// offset): where it does, a tail grown is written by its new bytes alone.
+    fn appends(&self) -> bool {
+        false
+    }
+
+    /// Appends `data` to `key`, which is `offset` bytes long, on
+    /// `condition`, by `by`. `Refused` when the object is not `offset` long or
+    /// not the writing the condition names; `Denied` where the store does not
+    /// append or the object has as many parts as it may, and the whole object
+    /// is to be written instead.
+    fn append(
+        &self,
+        key: &str,
+        offset: u64,
+        data: bytes::Bytes,
+        condition: Condition,
+        by: Instant,
+        done: WriteAnswer,
+    ) {
+        let _ = (key, offset, data, condition, by);
+        done(Err(Failure::Denied(String::from(
+            "the store does not append",
+        ))));
+    }
+}

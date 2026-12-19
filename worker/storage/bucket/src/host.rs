@@ -1,0 +1,196 @@
+use std::net::SocketAddr;
+use std::sync::{Arc, PoisonError, RwLock, Weak};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use jiff::Timestamp;
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+
+use crate::sign::{Credentials, Secret, Token};
+
+/// Where an EC2 instance's metadata service answers.
+pub const METADATA: SocketAddr = SocketAddr::new(
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 169, 254)),
+    80,
+);
+/// How long a metadata token lasts: the most IMDSv2 gives.
+const TOKEN_SECONDS: &str = "21600";
+/// The longest a question to the metadata service may take.
+const ASKED: Duration = Duration::from_secs(2);
+/// New credentials are there at least five minutes before the old end
+/// (EC2's "Retrieve security credentials from instance metadata"): asked for
+/// four minutes before.
+const EARLY: Duration = Duration::from_secs(4 * 60);
+const AGAIN: Duration = Duration::from_secs(10);
+
+/// A host's own credentials, from its instance role through IMDSv2, kept
+/// fresh while a client uses them.
+pub struct HostCredentials {
+    metadata: SocketAddr,
+    held: RwLock<Option<Credentials>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum NoHostKey {
+    #[error("the metadata service is out of reach: {0}")]
+    Reach(String),
+    #[error("the metadata service answered {status} to {asked}")]
+    Status { asked: &'static str, status: u16 },
+    #[error("the metadata service's answer cannot be read: {0}")]
+    Unreadable(String),
+    #[error("the host has no role")]
+    NoRole,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Document {
+    code: String,
+    access_key_id: String,
+    secret_access_key: String,
+    token: String,
+    expiration: String,
+}
+
+impl HostCredentials {
+    #[must_use]
+    pub fn new(metadata: SocketAddr) -> Arc<Self> {
+        Arc::new(Self {
+            metadata,
+            held: RwLock::new(None),
+        })
+    }
+
+    pub(crate) fn get(&self) -> Result<Credentials, String> {
+        self.held
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| "the host's credentials have not come yet".to_owned())
+    }
+
+    /// Asks the metadata service now; answers when the credentials end.
+    pub(crate) async fn refresh(&self) -> Result<Timestamp, NoHostKey> {
+        let token = ask(self.metadata, http::Method::PUT, "/latest/api/token", None).await?;
+        let token = String::from_utf8(token.to_vec())
+            .map_err(|error| NoHostKey::Unreadable(error.to_string()))?;
+        let roles = ask(
+            self.metadata,
+            http::Method::GET,
+            "/latest/meta-data/iam/security-credentials/",
+            Some(&token),
+        )
+        .await?;
+        let role = std::str::from_utf8(&roles)
+            .map_err(|error| NoHostKey::Unreadable(error.to_string()))?
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|role| !role.is_empty())
+            .ok_or(NoHostKey::NoRole)?
+            .to_owned();
+        let document = ask(
+            self.metadata,
+            http::Method::GET,
+            &format!("/latest/meta-data/iam/security-credentials/{role}"),
+            Some(&token),
+        )
+        .await?;
+        let document: Document = serde_json::from_slice(&document)
+            .map_err(|error| NoHostKey::Unreadable(error.to_string()))?;
+        if document.code != "Success" {
+            return Err(NoHostKey::Unreadable(format!(
+                "its code is {:?}",
+                document.code
+            )));
+        }
+        let expires: Timestamp = document
+            .expiration
+            .parse()
+            .map_err(|_| NoHostKey::Unreadable("its expiration is not a time".to_owned()))?;
+        *self.held.write().unwrap_or_else(PoisonError::into_inner) = Some(Credentials {
+            access_key: document.access_key_id,
+            secret: Secret::new(document.secret_access_key),
+            token: Some(Token::Security(Secret::new(document.token))),
+        });
+        Ok(expires)
+    }
+}
+
+/// Keeps `host`'s credentials fresh until no client holds them.
+pub(crate) async fn refreshing(host: Weak<HostCredentials>, mut expires: Timestamp) {
+    loop {
+        let left = Timestamp::now().duration_until(expires);
+        let left = match left.is_negative() {
+            true => Duration::ZERO,
+            false => left.unsigned_abs(),
+        };
+        tokio::time::sleep(left.saturating_sub(EARLY).max(Duration::from_secs(1))).await;
+        let Some(host) = host.upgrade() else {
+            return;
+        };
+        match host.refresh().await {
+            Ok(until) => expires = until,
+            Err(error) => {
+                tracing::warn!(%error, "the host's credentials were not renewed; the last are used while they last");
+                tokio::time::sleep(AGAIN).await;
+            }
+        }
+    }
+}
+
+async fn ask(
+    at: SocketAddr,
+    method: http::Method,
+    path: &str,
+    token: Option<&str>,
+) -> Result<Bytes, NoHostKey> {
+    let asked: &'static str = match token {
+        None => "the token",
+        Some(_) => "the role's credentials",
+    };
+    timeout(ASKED, async {
+        let stream = TcpStream::connect(at)
+            .await
+            .map_err(|error| NoHostKey::Reach(error.to_string()))?;
+        let (mut send, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|error| NoHostKey::Reach(error.to_string()))?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let mut request = http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(http::header::HOST, at.ip().to_string());
+        request = match token {
+            None => request.header("x-aws-ec2-metadata-token-ttl-seconds", TOKEN_SECONDS),
+            Some(token) => request.header("x-aws-ec2-metadata-token", token),
+        };
+        let request = request
+            .body(Full::new(Bytes::new()))
+            .map_err(|error| NoHostKey::Unreadable(error.to_string()))?;
+        let response = send
+            .send_request(request)
+            .await
+            .map_err(|error| NoHostKey::Reach(error.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(NoHostKey::Status {
+                asked,
+                status: status.as_u16(),
+            });
+        }
+        Ok(response
+            .into_body()
+            .collect()
+            .await
+            .map_err(|error| NoHostKey::Reach(error.to_string()))?
+            .to_bytes())
+    })
+    .await
+    .map_err(|_| NoHostKey::Reach("no answer in time".to_owned()))?
+}

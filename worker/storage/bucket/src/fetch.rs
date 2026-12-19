@@ -1,0 +1,810 @@
+use std::collections::VecDeque;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::future::try_join_all;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, sleep, timeout_at};
+
+use crate::{Client, Condition, ETag, Error, Key, Piece, Range};
+
+/// Bytes `at ..` of `key`, as many as `into` holds.
+#[derive(Debug)]
+pub struct Want<'a> {
+    pub key: &'a Key,
+    pub at: u64,
+    pub into: &'a mut [u8],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InFlight {
+    Fixed(NonZeroUsize),
+    /// One more after as many answers as are in flight; half as many after a
+    /// SlowDown.
+    Adaptive {
+        first: NonZeroUsize,
+        most: NonZeroUsize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hedge {
+    Off,
+    /// A second request for a read of at most `most_size` bytes once the first
+    /// has taken longer than `quantile` of the last ones like it.
+    After {
+        quantile: f64,
+        least: Duration,
+        most_size: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FetchSettings {
+    /// A longer want is split into reads of this size, in parallel.
+    pub part: NonZeroU64,
+    pub in_flight: InFlight,
+    pub hedge: Hedge,
+    /// Wants of one key this close are read together, up to `part` in all.
+    pub join_gap: u64,
+    pub first_back_off: Duration,
+    pub most_back_off: Duration,
+}
+
+impl Default for FetchSettings {
+    fn default() -> Self {
+        Self {
+            part: NonZeroU64::new(8 << 20).unwrap_or(NonZeroU64::MIN),
+            in_flight: InFlight::Adaptive {
+                first: NonZeroUsize::new(16).unwrap_or(NonZeroUsize::MIN),
+                most: NonZeroUsize::new(256).unwrap_or(NonZeroUsize::MIN),
+            },
+            hedge: Hedge::After {
+                quantile: 0.95,
+                least: Duration::from_millis(2),
+                most_size: 1 << 20,
+            },
+            join_gap: 64 << 10,
+            first_back_off: Duration::from_millis(20),
+            most_back_off: Duration::from_secs(1),
+        }
+    }
+}
+
+/// Why a fetch or a store did not finish.
+#[derive(Debug, thiserror::Error)]
+pub enum Failed {
+    #[error("the store refused: {0}")]
+    Refused(#[source] Error),
+    #[error("not done by the deadline after {tries} tries; the last failure: {last:?}")]
+    Deadline { tries: u32, last: Option<Error> },
+    /// A conditional write's condition failed after an earlier try of it may
+    /// have been written: the object there may be this one.
+    #[error("the condition failed after a try that may have been written")]
+    Unsure,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub requests: u64,
+    pub retries: u64,
+    pub slowed: u64,
+    pub hedges: u64,
+    pub hedges_won: u64,
+    pub in_flight_limit: u64,
+}
+
+/// Reads and writes with deadlines in place of errors: what can be asked again
+/// is asked again, backing off, until it is done or the deadline comes.
+#[derive(Clone)]
+pub struct Fetcher {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    client: Client,
+    settings: FetchSettings,
+    limit: Arc<Limit>,
+    learned: Mutex<Learned>,
+    random: Mutex<u64>,
+    counts: Counters,
+}
+
+#[derive(Default)]
+struct Counters {
+    requests: AtomicU64,
+    retries: AtomicU64,
+    slowed: AtomicU64,
+    hedges: AtomicU64,
+    hedges_won: AtomicU64,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn bump(counter: &AtomicU64) {
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+struct Read<'a, 'b> {
+    key: &'a Key,
+    pieces: Vec<Piece<'b>>,
+}
+
+impl Read<'_, '_> {
+    fn end(&self) -> u64 {
+        self.pieces
+            .last()
+            .map_or(0, |last| last.at + len(last.into))
+    }
+
+    fn span(&self) -> u64 {
+        match (self.pieces.first(), self.pieces.last()) {
+            (Some(first), Some(last)) => last.at + len(last.into) - first.at,
+            _ => 0,
+        }
+    }
+}
+
+fn len(bytes: &[u8]) -> u64 {
+    u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+}
+
+impl Fetcher {
+    #[must_use]
+    pub fn new(client: Client, settings: FetchSettings) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                limit: Arc::new(Limit::new(
+                    settings.in_flight,
+                    settings.first_back_off,
+                    settings.most_back_off,
+                )),
+                client,
+                settings,
+                learned: Mutex::new(Learned::default()),
+                random: Mutex::new(0x5eed),
+                counts: Counters::default(),
+            }),
+        }
+    }
+
+    /// Every want filled by `by`: long ones split into parts read in parallel,
+    /// near ones of a key joined into one read, each straight into its buffer.
+    ///
+    /// # Errors
+    ///
+    /// [`Failed::Refused`] at once when the store refuses in a way asking
+    /// again cannot change; [`Failed::Deadline`] when `by` comes first.
+    pub async fn fetch(&self, wants: &mut [Want<'_>], by: Instant) -> Result<(), Failed> {
+        let reads = plan(wants, &self.inner.settings);
+        try_join_all(reads.into_iter().map(|mut read| async move {
+            let end = read.end();
+            match self.inner.read(&mut read, by).await? {
+                reached if reached >= end => Ok(()),
+                size => Err(Failed::Refused(Error::Beyond { size })),
+            }
+        }))
+        .await
+        .map(|_| ())
+    }
+
+    /// Bytes `from ..` of `key` into `into` in one GET, so that they are all of
+    /// one writing of the object, never split; how many there were, fewer than
+    /// `into` holds where the object ends first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Fetcher::fetch`]; an absent object is `Refused(Error::NotFound)`.
+    pub async fn fetch_whole(
+        &self,
+        key: &Key,
+        from: u64,
+        into: &mut [u8],
+        by: Instant,
+    ) -> Result<usize, Failed> {
+        if into.is_empty() {
+            return Ok(0);
+        }
+        let mut read = Read {
+            key,
+            pieces: vec![Piece { at: from, into }],
+        };
+        let reached = self.inner.read(&mut read, by).await?;
+        Ok(usize::try_from(reached.saturating_sub(from))
+            .unwrap_or(usize::MAX)
+            .min(read.pieces[0].into.len()))
+    }
+
+    /// `body` at `key` by `by`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Fetcher::fetch`]; [`Failed::Unsure`] when a conditional write's
+    /// condition failed after an earlier try may have gone through.
+    pub async fn store(
+        &self,
+        key: &Key,
+        body: Bytes,
+        condition: &Condition,
+        by: Instant,
+    ) -> Result<ETag, Failed> {
+        let inner = &self.inner;
+        let mut tries = 0;
+        let mut last = None;
+        let mut maybe_written = false;
+        loop {
+            let attempt = timeout_at(by, async {
+                let _permit = inner.limit.acquire().await;
+                bump(&inner.counts.requests);
+                inner.client.put(key, body.clone(), condition).await
+            })
+            .await;
+            match attempt {
+                Err(_) => return Err(Failed::Deadline { tries, last }),
+                Ok(Ok(tag)) => {
+                    inner.limit.answered();
+                    return Ok(tag);
+                }
+                Ok(Err(Error::PreconditionFailed)) if maybe_written => {
+                    return Err(Failed::Unsure);
+                }
+                Ok(Err(error)) if !error.retryable() => return Err(Failed::Refused(error)),
+                Ok(Err(error)) => {
+                    maybe_written |= !matches!(error, Error::SlowDown { .. });
+                    tries += 1;
+                    if let Waited::PastDeadline = inner.wait(&error, tries, by).await {
+                        return Err(Failed::Deadline {
+                            tries,
+                            last: Some(error),
+                        });
+                    }
+                    last = Some(error);
+                }
+            }
+        }
+    }
+
+    /// `body` at the end of `key`, which is `offset` bytes long, by `by`
+    /// (S3 Express One Zone's write offset). A try cut after the store may
+    /// have taken it is settled by reading back: ours if the object is now
+    /// `offset` and `body` long and ends with `body`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Fetcher::fetch`]; `Refused(Error::WrongOffset)` when the object
+    /// is not `offset` long and not ours.
+    pub async fn append(
+        &self,
+        key: &Key,
+        offset: u64,
+        body: Bytes,
+        tag: Option<&ETag>,
+        by: Instant,
+    ) -> Result<ETag, Failed> {
+        let inner = &self.inner;
+        let mut tries = 0;
+        let mut last = None;
+        let mut maybe_written = false;
+        loop {
+            let attempt = timeout_at(by, async {
+                let _permit = inner.limit.acquire().await;
+                bump(&inner.counts.requests);
+                match tag {
+                    Some(tag) => inner.client.append_if(key, offset, body.clone(), tag).await,
+                    None => inner.client.append(key, offset, body.clone()).await,
+                }
+            })
+            .await;
+            match attempt {
+                Err(_) => return Err(Failed::Deadline { tries, last }),
+                Ok(Ok(tag)) => {
+                    inner.limit.answered();
+                    return Ok(tag);
+                }
+                Ok(Err(Error::WrongOffset | Error::PreconditionFailed)) if maybe_written => {
+                    return self.appended(key, offset, &body, by).await;
+                }
+                Ok(Err(error)) if !error.retryable() => return Err(Failed::Refused(error)),
+                Ok(Err(error)) => {
+                    maybe_written |= !matches!(error, Error::SlowDown { .. });
+                    tries += 1;
+                    if let Waited::PastDeadline = inner.wait(&error, tries, by).await {
+                        return Err(Failed::Deadline {
+                            tries,
+                            last: Some(error),
+                        });
+                    }
+                    last = Some(error);
+                }
+            }
+        }
+    }
+
+    async fn appended(
+        &self,
+        key: &Key,
+        offset: u64,
+        body: &Bytes,
+        by: Instant,
+    ) -> Result<ETag, Failed> {
+        let client = &self.inner.client;
+        let late = || Failed::Deadline {
+            tries: 0,
+            last: None,
+        };
+        let head = timeout_at(by, client.head(key))
+            .await
+            .map_err(|_| late())?
+            .map_err(Failed::Refused)?;
+        let end = offset + len(body);
+        let Some(head) = head.filter(|head| head.size == end) else {
+            return Err(Failed::Refused(Error::WrongOffset));
+        };
+        let mut there = vec![0; body.len()];
+        let count = self.fetch_whole(key, offset, &mut there, by).await?;
+        match count == body.len() && there == body[..] {
+            true => head.etag.ok_or(Failed::Refused(Error::WrongOffset)),
+            false => Err(Failed::Refused(Error::WrongOffset)),
+        }
+    }
+
+    /// `key` gone by `by`; an absent key counts as deleted.
+    ///
+    /// # Errors
+    ///
+    /// As [`Fetcher::fetch`].
+    pub async fn delete(&self, key: &Key, by: Instant) -> Result<(), Failed> {
+        let inner = &self.inner;
+        let mut tries = 0;
+        let mut last = None;
+        loop {
+            let attempt = timeout_at(by, async {
+                let _permit = inner.limit.acquire().await;
+                bump(&inner.counts.requests);
+                inner.client.delete(key).await
+            })
+            .await;
+            match attempt {
+                Err(_) => return Err(Failed::Deadline { tries, last }),
+                Ok(Ok(())) => {
+                    inner.limit.answered();
+                    return Ok(());
+                }
+                Ok(Err(error)) if !error.retryable() => return Err(Failed::Refused(error)),
+                Ok(Err(error)) => {
+                    tries += 1;
+                    if let Waited::PastDeadline = inner.wait(&error, tries, by).await {
+                        return Err(Failed::Deadline {
+                            tries,
+                            last: Some(error),
+                        });
+                    }
+                    last = Some(error);
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn client(&self) -> &Client {
+        &self.inner.client
+    }
+
+    #[must_use]
+    pub fn counts(&self) -> Counts {
+        let counts = &self.inner.counts;
+        Counts {
+            requests: counts.requests.load(Ordering::Relaxed),
+            retries: counts.retries.load(Ordering::Relaxed),
+            slowed: counts.slowed.load(Ordering::Relaxed),
+            hedges: counts.hedges.load(Ordering::Relaxed),
+            hedges_won: counts.hedges_won.load(Ordering::Relaxed),
+            in_flight_limit: u64::try_from(self.inner.limit.limit()).unwrap_or(u64::MAX),
+        }
+    }
+}
+
+fn plan<'a, 'b>(wants: &'b mut [Want<'a>], settings: &FetchSettings) -> Vec<Read<'a, 'b>> {
+    let part = usize::try_from(settings.part.get()).unwrap_or(usize::MAX);
+    let mut parts: Vec<(&'a Key, Piece<'b>)> = Vec::new();
+    for want in wants.iter_mut() {
+        let mut at = want.at;
+        for into in want.into.chunks_mut(part) {
+            let step = len(into);
+            parts.push((want.key, Piece { at, into }));
+            at += step;
+        }
+    }
+    parts.sort_by(|(one, a), (other, b)| one.cmp(other).then(a.at.cmp(&b.at)));
+    let mut reads: Vec<Read<'a, 'b>> = Vec::new();
+    for (key, piece) in parts {
+        let end = piece.at + len(piece.into);
+        let joins = reads.last().is_some_and(|read| {
+            let first = read.pieces.first().map_or(0, |first| first.at);
+            let last = read
+                .pieces
+                .last()
+                .map_or(0, |last| last.at + len(last.into));
+            read.key == key
+                && piece.at >= last
+                && piece.at - last <= settings.join_gap
+                && end - first <= settings.part.get()
+        });
+        match (joins, reads.last_mut()) {
+            (true, Some(read)) => read.pieces.push(piece),
+            _ => reads.push(Read {
+                key,
+                pieces: vec![piece],
+            }),
+        }
+    }
+    reads
+}
+
+impl Inner {
+    async fn read(&self, read: &mut Read<'_, '_>, by: Instant) -> Result<u64, Failed> {
+        let mut tries = 0;
+        let mut last = None;
+        loop {
+            let attempt = timeout_at(by, async {
+                let _permit = self.limit.acquire().await;
+                self.attempt(read).await
+            })
+            .await;
+            match attempt {
+                Err(_) => return Err(Failed::Deadline { tries, last }),
+                Ok(Ok(reached)) => {
+                    self.limit.answered();
+                    return Ok(reached);
+                }
+                Ok(Err(error)) if !error.retryable() => return Err(Failed::Refused(error)),
+                Ok(Err(error)) => {
+                    tries += 1;
+                    if let Waited::PastDeadline = self.wait(&error, tries, by).await {
+                        return Err(Failed::Deadline {
+                            tries,
+                            last: Some(error),
+                        });
+                    }
+                    last = Some(error);
+                }
+            }
+        }
+    }
+
+    async fn wait(&self, error: &Error, tries: u32, by: Instant) -> Waited {
+        bump(&self.counts.retries);
+        let asked = match error {
+            Error::SlowDown { retry_after } => {
+                bump(&self.counts.slowed);
+                self.limit.slowed();
+                *retry_after
+            }
+            _ => None,
+        };
+        let ceiling = self
+            .settings
+            .first_back_off
+            .saturating_mul(1 << tries.saturating_sub(1).min(16))
+            .min(self.settings.most_back_off);
+        let wait = ceiling
+            .mul_f64(self.unit())
+            .max(asked.unwrap_or(Duration::ZERO));
+        match Instant::now() + wait < by {
+            true => {
+                sleep(wait).await;
+                Waited::Enough
+            }
+            false => {
+                tokio::time::sleep_until(by).await;
+                Waited::PastDeadline
+            }
+        }
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "53 bits are exact")]
+    fn unit(&self) -> f64 {
+        let mut state = locked(&self.random);
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) >> 11) as f64 / (1_u64 << 53) as f64
+    }
+
+    fn hedge_after(&self, span: u64) -> Option<Duration> {
+        match self.settings.hedge {
+            Hedge::Off => None,
+            Hedge::After {
+                quantile,
+                least,
+                most_size,
+            } => (span <= most_size)
+                .then(|| locked(&self.learned).quantile(span, quantile))
+                .flatten()
+                .map(|after| after.max(least)),
+        }
+    }
+
+    async fn attempt(&self, read: &mut Read<'_, '_>) -> Result<u64, Error> {
+        let span = read.span();
+        let started = Instant::now();
+        bump(&self.counts.requests);
+        let Some(after) = self.hedge_after(span) else {
+            let done = self.client.get_pieces(read.key, &mut read.pieces).await;
+            if done.is_ok() {
+                locked(&self.learned).add(span, started.elapsed());
+            }
+            return done;
+        };
+        let range = Range::new(
+            read.pieces.first().map_or(0, |first| first.at),
+            NonZeroU64::new(span).unwrap_or(NonZeroU64::MIN),
+        );
+        let mut scratch = vec![0; usize::try_from(span).unwrap_or(0)];
+        let won = {
+            let first = self.client.get_pieces(read.key, &mut read.pieces);
+            tokio::pin!(first);
+            tokio::select! {
+                done = &mut first => {
+                    if done.is_ok() {
+                        locked(&self.learned).add(span, started.elapsed());
+                    }
+                    return done;
+                }
+                () = sleep(after) => {}
+            }
+            bump(&self.counts.hedges);
+            bump(&self.counts.requests);
+            let mut hedge = [Piece {
+                at: range.start(),
+                into: &mut scratch,
+            }];
+            let second = self.client.get_pieces(read.key, &mut hedge);
+            tokio::pin!(second);
+            let mut first_failed = None;
+            let mut second_failed = None;
+            loop {
+                tokio::select! {
+                    done = &mut first, if first_failed.is_none() => match done {
+                        Ok(reached) => break Ok(Won::First(reached)),
+                        Err(error) if second_failed.is_some() => break Err(error),
+                        Err(error) => first_failed = Some(error),
+                    },
+                    done = &mut second, if second_failed.is_none() => match done {
+                        Ok(reached) => break Ok(Won::Second(reached)),
+                        Err(error) => match first_failed.take() {
+                            Some(first) => break Err(first),
+                            None => second_failed = Some(error),
+                        },
+                    },
+                }
+            }
+        };
+        locked(&self.learned).add(span, started.elapsed());
+        match won? {
+            Won::First(reached) => Ok(reached),
+            Won::Second(reached) => {
+                bump(&self.counts.hedges_won);
+                let base = range.start();
+                let held = usize::try_from(reached.saturating_sub(base))
+                    .unwrap_or(usize::MAX)
+                    .min(scratch.len());
+                for piece in &mut read.pieces {
+                    let from = usize::try_from(piece.at - base).unwrap_or(usize::MAX);
+                    let to = (from + piece.into.len()).min(held);
+                    if from < to {
+                        piece.into[..to - from].copy_from_slice(&scratch[from..to]);
+                    }
+                }
+                Ok(reached)
+            }
+        }
+    }
+}
+
+enum Won {
+    First(u64),
+    Second(u64),
+}
+
+enum Waited {
+    Enough,
+    PastDeadline,
+}
+
+/// How long recent reads took, by the power of two of their size.
+#[derive(Default)]
+struct Learned {
+    classes: Vec<VecDeque<Duration>>,
+}
+
+const KEPT: usize = 256;
+const LEAST_LEARNED: usize = 32;
+
+impl Learned {
+    fn class(span: u64) -> usize {
+        usize::try_from(u64::BITS - span.saturating_sub(1).leading_zeros()).unwrap_or(0)
+    }
+
+    fn add(&mut self, span: u64, took: Duration) {
+        let class = Self::class(span);
+        if self.classes.len() <= class {
+            self.classes.resize_with(class + 1, VecDeque::new);
+        }
+        let kept = &mut self.classes[class];
+        if kept.len() == KEPT {
+            kept.pop_front();
+        }
+        kept.push_back(took);
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "an index below KEPT"
+    )]
+    fn quantile(&self, span: u64, quantile: f64) -> Option<Duration> {
+        let kept = self.classes.get(Self::class(span))?;
+        if kept.len() < LEAST_LEARNED {
+            return None;
+        }
+        let mut sorted: Vec<Duration> = kept.iter().copied().collect();
+        sorted.sort_unstable();
+        let at = ((sorted.len() - 1) as f64 * quantile.clamp(0.0, 1.0)) as usize;
+        sorted.get(at).copied()
+    }
+}
+
+/// A semaphore whose size can shrink: a permit given back while the limit is
+/// over its new size is kept back instead. After a SlowDown no request starts
+/// until a pause has passed, the longer the more SlowDowns come in a row.
+struct Limit {
+    semaphore: Arc<Semaphore>,
+    mode: InFlight,
+    first_pause: Duration,
+    most_pause: Duration,
+    state: Mutex<LimitState>,
+}
+
+struct LimitState {
+    limit: usize,
+    owed: usize,
+    answered: usize,
+    cut: Option<Instant>,
+    pause: Duration,
+    quiet_until: Option<Instant>,
+}
+
+/// After one cut, a burst of SlowDowns from requests already in flight does not
+/// cut again for this long.
+const CUT_AGAIN: Duration = Duration::from_millis(100);
+
+struct Permit {
+    permit: Option<OwnedSemaphorePermit>,
+    limit: Arc<Limit>,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut state = locked(&self.limit.state);
+        if let Some(permit) = self.permit.take() {
+            match state.owed {
+                0 => drop(permit),
+                _ => {
+                    state.owed -= 1;
+                    permit.forget();
+                }
+            }
+        }
+    }
+}
+
+impl Limit {
+    fn new(mode: InFlight, first_pause: Duration, most_pause: Duration) -> Self {
+        let first = match mode {
+            InFlight::Fixed(fixed) => fixed.get(),
+            InFlight::Adaptive { first, .. } => first.get(),
+        };
+        Self {
+            semaphore: Arc::new(Semaphore::new(first)),
+            mode,
+            first_pause,
+            most_pause,
+            state: Mutex::new(LimitState {
+                limit: first,
+                owed: 0,
+                answered: 0,
+                cut: None,
+                pause: Duration::ZERO,
+                quiet_until: None,
+            }),
+        }
+    }
+
+    fn limit(&self) -> usize {
+        locked(&self.state).limit
+    }
+
+    async fn acquire(self: &Arc<Self>) -> Permit {
+        loop {
+            self.quiet().await;
+            let permit = Permit {
+                permit: Arc::clone(&self.semaphore).acquire_owned().await.ok(),
+                limit: Arc::clone(self),
+            };
+            if self.quiet_until().is_none() {
+                return permit;
+            }
+        }
+    }
+
+    fn quiet_until(&self) -> Option<Instant> {
+        locked(&self.state)
+            .quiet_until
+            .filter(|until| *until > Instant::now())
+    }
+
+    async fn quiet(&self) {
+        while let Some(until) = self.quiet_until() {
+            tokio::time::sleep_until(until).await;
+        }
+    }
+
+    fn answered(&self) {
+        let mut state = locked(&self.state);
+        state.pause = Duration::ZERO;
+        let InFlight::Adaptive { most, .. } = self.mode else {
+            return;
+        };
+        state.answered += 1;
+        if state.answered >= state.limit && state.limit < most.get() {
+            state.answered = 0;
+            state.limit += 1;
+            match state.owed {
+                0 => self.semaphore.add_permits(1),
+                _ => state.owed -= 1,
+            }
+        }
+    }
+
+    fn slowed(&self) {
+        let now = Instant::now();
+        let mut state = locked(&self.state);
+        if state.quiet_until.is_none_or(|until| until <= now) {
+            state.pause = match state.pause.is_zero() {
+                true => self.first_pause,
+                false => state.pause.saturating_mul(2).min(self.most_pause),
+            };
+            state.quiet_until = Some(now + state.pause);
+        }
+        if state.cut.is_some_and(|cut| now - cut < CUT_AGAIN) {
+            return;
+        }
+        state.cut = Some(now);
+        if let InFlight::Fixed(_) = self.mode {
+            return;
+        }
+        let kept = (state.limit / 2).max(1);
+        state.owed += state.limit - kept;
+        state.limit = kept;
+        state.answered = 0;
+        while state.owed > 0 {
+            let Ok(idle) = self.semaphore.try_acquire() else {
+                break;
+            };
+            idle.forget();
+            state.owed -= 1;
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "fetch_tests.rs"]
+mod tests;

@@ -28,6 +28,21 @@ pub trait PoolIo: Send + Sync {
     fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure>;
     fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure>;
     fn flush(&self) -> Result<(), PoolFailure>;
+
+    /// How many bytes of writes a save keeps on their way to the pool, and
+    /// writes between its flushes: 16 MiB, a disk's, unless the pool is one
+    /// a write takes longer to reach.
+    fn writes_in_flight(&self) -> u64 {
+        16 << 20
+    }
+
+    /// Lets go of the segment `[at, at + len)`, given back to the cluster:
+    /// done before the cluster is told, so that nothing of it is let go of
+    /// once another worker may write there. Nothing, for a pool that keeps
+    /// nothing apart from the bytes in place.
+    fn give_back(&self, _at: u64, _len: u64) -> Result<(), PoolFailure> {
+        Ok(())
+    }
     fn read_then(&self, at: u64, len: usize, done: ReadDone);
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone);
 
@@ -374,5 +389,81 @@ impl PoolIo for virtax_pool::PoolVolume {
         virtax_pool::PoolVolume::write_bytes_then(self, at, data, move |written| {
             done(written.map_err(failure))
         });
+    }
+}
+
+fn bucket_failure(error: virtax_bucket::BucketError) -> PoolFailure {
+    PoolFailure(error.0)
+}
+
+/// A pool volume in a bucket: its own writes are merged into whole pieces
+/// and put as the engine flushes; see [`virtax_bucket`].
+impl PoolIo for virtax_bucket::BucketPool {
+    fn size(&self) -> u64 {
+        virtax_bucket::BucketPool::size(self)
+    }
+
+    fn block(&self) -> u32 {
+        virtax_bucket::BucketPool::block(self)
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        virtax_bucket::BucketPool::read(self, at, into).map_err(bucket_failure)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        virtax_bucket::BucketPool::write(self, at, data).map_err(bucket_failure)
+    }
+
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        virtax_bucket::BucketPool::write_zeroes(self, at, len).map_err(bucket_failure)
+    }
+
+    fn flush(&self) -> Result<(), PoolFailure> {
+        virtax_bucket::BucketPool::flush(self).map_err(bucket_failure)
+    }
+
+    fn give_back(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        virtax_bucket::BucketPool::give_back(self, at, len).map_err(bucket_failure)
+    }
+
+    fn writes_in_flight(&self) -> u64 {
+        virtax_bucket::BucketPool::writes_in_flight(self)
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        virtax_bucket::BucketPool::read_then(
+            self,
+            at,
+            len,
+            Box::new(move |read| done(read.map_err(bucket_failure))),
+        );
+    }
+
+    fn read_into_then(&self, at: u64, into: Vec<u8>, done: ReadDone) {
+        virtax_bucket::BucketPool::read_into_then(
+            self,
+            at,
+            into,
+            Box::new(move |read| done(read.map_err(bucket_failure))),
+        );
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        virtax_bucket::BucketPool::write_then(
+            self,
+            at,
+            &data,
+            Box::new(move |written| done(written.map_err(bucket_failure))),
+        );
+    }
+
+    fn write_bytes_then(&self, at: u64, data: Bytes, done: WriteDone) {
+        virtax_bucket::BucketPool::write_then(
+            self,
+            at,
+            &data,
+            Box::new(move |written| done(written.map_err(bucket_failure))),
+        );
     }
 }

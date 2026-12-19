@@ -301,6 +301,7 @@ async fn layers_kept_for_a_machine_placed_here_go_with_its_own_region_when_it_ha
             taps: Vec::new(),
             volumes: Vec::new(),
             left: Vec::new(),
+            served: Default::default(),
         },
     );
     alone.worker.shared.sweep_left_over();
@@ -445,6 +446,7 @@ async fn a_machine_kept_for_that_runs_here_and_stops_leaves_nothing_held() {
             taps: Vec::new(),
             volumes: Vec::new(),
             left: Vec::new(),
+            served: Default::default(),
         },
     );
     alone.worker.shared.sweep_left_over();
