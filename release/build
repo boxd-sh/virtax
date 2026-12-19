@@ -135,6 +135,17 @@ install -m 0755 "$repo/installer/node/install-node.sh" "$server_stage/install-no
 for unit in "$repo"/installer/node/systemd/*.service; do
     install -m 0644 "$unit" "$server_stage/systemd/$(basename "$unit")"
 done
+# The worker's unit names the guest's kernel and firmware as x86_64 has them; aarch64's bundle carries a unit of its
+# own, whose machine boots the guest's Image with no firmware.
+if [ "$arch" = aarch64 ]; then
+    x86_guest="--kernel /usr/share/virtax/guest/bzImage --firmware /usr/share/virtax/guest/firmware.fd"
+    worker_unit="$server_stage/systemd/virtax-worker.service"
+    grep -qF -- "$x86_guest" "$worker_unit" || {
+        echo "release: the worker's unit does not name the guest's kernel as this build knows it, so aarch64's cannot be made from it" >&2
+        exit 1
+    }
+    sed -i "s#$x86_guest#--kernel /usr/share/virtax/guest/Image#" "$worker_unit"
+fi
 "$here/license-files" "$server_stage"
 tar -C "$server_stage" -czf "$out/virtax-server-linux-$arch.tar.gz" .
 

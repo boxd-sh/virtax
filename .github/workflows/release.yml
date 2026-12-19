@@ -271,6 +271,10 @@ jobs:
     # of the builder's own system, and the guest's files are compared byte
     # for byte with the release before. A cross-build would run none of it.
     # The same size as x86-64's, for the same reason.
+    # A failure here holds the release whole, x86-64's files included: sums
+    # and publish need this job, and no release goes out without arm64. Mend
+    # it and run the workflow again for the same commit; nothing is published
+    # in between.
     runs-on: blacksmith-32vcpu-ubuntu-2404-arm
     timeout-minutes: 150
     permissions:
