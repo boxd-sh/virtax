@@ -480,6 +480,15 @@ impl Disk for Answers {
                     lacks: 3 << 30,
                 },
             )),
+            "d-arm" => Ok(Response::new(model::Disk {
+                architecture: Some(model::Architecture::Arm64.into()),
+                pinned: Some(model::Pinned {
+                    on: Vec::new(),
+                    workers: 0,
+                    waiting: None,
+                }),
+                ..disk("d-arm")
+            })),
             id => Ok(Response::new(model::Disk {
                 pinned: Some(model::Pinned {
                     on: vec!["worker-1".to_owned()],
