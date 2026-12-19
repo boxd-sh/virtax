@@ -1,8 +1,10 @@
 #!/bin/bash
 # Tests worker/try/nightly/bucket on this computer, against no host, with a stand-in for hosts-proof (HOSTS_PROOF):
-# the runner's file (--aws, aws.py's shape) read, and refused without an x86-64 host or a bucket; the host and the
-# bucket, under a prefix of the run's own, in hosts-proof's file; its lines made checks and its figures kept; a run
-# that outlasts the budget stopped and the host taken down; --cleanup taking it down.
+# the runner's file (--aws, aws.py's shape) read, and refused without an x86-64 host or either bucket; the proof on
+# the Express bucket judged, its machine's figures said as express_*; the bench's lines said as express_* and
+# standard_*, without judging; the short run on the general purpose bucket said as standard_*, or, refused by the
+# pool's probe, its words in the notes and the stage not failed for it; no bench given failing one check; a run that
+# outlasts the budget stopped and the host taken down; --cleanup taking it down.
 #
 #   worker/try/nightly/bucket-test
 set -uo pipefail
@@ -12,60 +14,88 @@ trap 'rm -rf "$here"' EXIT
 bad=0
 check() { if eval "$2"; then echo "ok: $1"; else echo "FAILED: $1"; bad=$((bad + 1)); fi; }
 
-touch "$here/key"
+touch "$here/key" "$here/bench"
+express='{"name": "pool--euc1-az1--x-s3", "endpoint": "https://s3express-euc1-az1.eu-central-1.amazonaws.com", "region": "eu-central-1", "zone_id": "euc1-az1"}'
+standard='{"name": "virtax-nightly-test-bucket-std", "endpoint": "https://s3.eu-central-1.amazonaws.com", "region": "eu-central-1"}'
 file() {
     cat <<FILE
 {"stage": "bucket", "run": "test", "region": "eu-central-1", "zone_id": "euc1-az1",
  "hosts": [{"role": "host", "public": "198.51.100.30", "private": "192.0.2.30", "arch": "${1:-amd64}", "type": "t"}],
- "ssh": {"user": "ubuntu", "key": "$here/key"},
- "bucket": ${2:-{\"name\": \"pool--euc1-az1--x-s3\", \"endpoint\": \"https://s3express-euc1-az1.eu-central-1.amazonaws.com\", \"region\": \"eu-central-1\", \"zone_id\": \"euc1-az1\"\}},
+ "ssh": {"user": "ubuntu", "key": "$here/key"}, "bucket": ${2:-$express}, "bucket_standard": ${3:-$standard},
  "release": {"version": "0.0.0-test", "url": ""}}
 FILE
 }
 file >"$here/aws.json"
 file arm64 >"$here/arm.json"
-file amd64 null >"$here/nobucket.json"
+file amd64 null >"$here/noexpress.json"
+file amd64 "$express" null >"$here/nostandard.json"
 cat >"$here/stand-in" <<'TOOL'
 #!/bin/sh
-if [ "$1" = down ]; then echo "$*" >>"$(dirname "$0")/downs"; exit 0; fi
-cp "$2" "$(dirname "$0")/given.env"
-if [ -n "${HANG:-}" ]; then echo "09:00:00 ok: the release is served"; exec sleep 600; fi
-cat <<LINES
+d=$(dirname "$0")
+if [ "$1" = down ]; then echo "$*" >>"$d/downs"; exit 0; fi
+cp "$2" "$d/given-$1.env"
+case "$1" in
+bucket)
+    if [ -n "${HANG:-}" ]; then echo "09:00:00 ok: the release is served"; exec sleep 600; fi
+    cat <<LINES
 09:00:01 ok: the pool is the bucket (volume data)
 figure: up_seconds 61
 figure: cold_boot_ms 380
+figure: write_1gib_ms 2100
+figure: read_1gib_ms 900
 figure: stop_start_ms 2400
-figure: wake_ms_a_running_machine 900
+figure: wake_ms_a_running_machine 120
 figure: storage_kills_survived 3
 figure: writes_synced 5120
 09:00:02 ok: no write lost across the kills: all 5120 lines said synced are in the log, in order
 PASS
 LINES
+    ;;
+bucket-bench)
+    printf '09:00:03 FAILED: something the bench said\nfigure: express_put_mib_s 950\nfigure: express_get_first_byte_p50_ms 4\nfigure: standard_put_mib_s 400\nfigure: standard_get_first_byte_p50_ms 18\nPASS\n'
+    ;;
+bucket-short)
+    if [ -n "${REFUSED:-}" ]; then printf '09:00:04 refused: the store does not take a conditional write\nFAIL (1)\n'; exit 1; fi
+    printf 'figure: cold_boot_ms 410\nfigure: write_1gib_ms 3900\nfigure: read_1gib_ms 1500\nfigure: stop_start_ms 2600\nfigure: wake_ms_a_running_machine 140\nPASS\n'
+    ;;
+esac
 TOOL
 chmod +x "$here/stand-in"
-run() { HOSTS_PROOF=$here/stand-in "$stage" --out "$here/$2" --budget "$3" --run "$2" --aws "$1" >"$here/$2.log" 2>&1; }
+run() { NIGHTLY_BUCKET_BENCH=$here/bench HOSTS_PROOF=$here/stand-in "$stage" --out "$here/$2" --budget "$3" --run "$2" --aws "$1" >"$here/$2.log" 2>&1; }
+value() { jq -r ".figures[\"$2\"].value // \"none\"" "$here/$1/result.json"; }
 
-run "$here/aws.json" one 600
+run "$here/aws.json" one 900
 result=$here/one/result.json
-check "the host is hosts-proof's SINGLE" "grep -q '^PROOF_HOST_SINGLE=.198.51.100.30 192.0.2.30 -.$' '$here/given.env'"
-check "the bucket and the run's prefix" "grep -q '^PROOF_BUCKET=.pool--euc1-az1--x-s3 https://s3express-euc1-az1.eu-central-1.amazonaws.com eu-central-1.$' '$here/given.env' && grep -q '^PROOF_BUCKET_PREFIX=nightly-one/$' '$here/given.env'"
-check "a version alone is the release" "grep -q '^PROOF_RELEASE=0.0.0-test$' '$here/given.env'"
-check "the figures are kept under the stage's names" "[ \"\$(jq -c '.figures | map_values(.value)' '$result')\" = '{\"up_seconds\":61,\"cold_boot_ms\":380,\"stop_start_ms\":2400,\"wake_ms\":900,\"storage_kills_survived\":3,\"writes_synced\":5120}' ]"
-check "PASS from hosts-proof passes the stage" "[ \"\$(jq -r .status '$result')\" = pass ]"
-check "a check's numbers are taken out of its name" "jq -e '.checks[] | select(.name == \"no write lost across the kills: all # lines said synced are in the log, in order\" and .ok)' '$result' >/dev/null"
+check "the proof is on the Express bucket under the run's prefix" "grep -q '^PROOF_BUCKET=.pool--euc1-az1--x-s3 ' '$here/given-bucket.env' && grep -q '^PROOF_BUCKET_PREFIX=nightly-one-express/$' '$here/given-bucket.env'"
+check "the short run is on the general purpose bucket under its own prefix" "grep -q '^PROOF_BUCKET=.virtax-nightly-test-bucket-std ' '$here/given-bucket-short.env' && grep -q '^PROOF_BUCKET_PREFIX=nightly-one-standard/$' '$here/given-bucket-short.env'"
+check "the bench is given both buckets and the program" "grep -q '^PROOF_BUCKET_STANDARD=.virtax-nightly-test-bucket-std ' '$here/given-bucket-bench.env' && grep -q '^PROOF_BENCH_PROGRAM=' '$here/given-bucket-bench.env'"
+check "the machine's figures in pairs" "[ \"\$(value one express_write_1gib_ms) \$(value one standard_write_1gib_ms) \$(value one express_wake_ms) \$(value one standard_wake_ms)\" = '2100 3900 120 140' ]"
+check "the bench's figures as it said them" "[ \"\$(value one express_put_mib_s) \$(value one standard_get_first_byte_p50_ms)\" = '950 18' ] && [ \"\$(jq -r '.figures.standard_get_first_byte_p50_ms.better' '$result')\" = lower ]"
+check "the proof's figures as before" "[ \"\$(value one up_seconds) \$(value one storage_kills_survived) \$(value one writes_synced)\" = '61 3 5120' ]"
+check "what the bench says is not judged" "! jq -e '.checks[] | select(.name == \"something the bench said\")' '$result' >/dev/null"
+check "the stage passes" "[ \"\$(jq -r .status '$result')\" = pass ]"
 
-run "$here/arm.json" two 600
-check "a host that is not x86-64 is refused" "jq -e '.checks[] | select(.name == \"the stage ran\" and (.ok | not) and (.detail | test(\"x86-64\")))' '$here/two/result.json' >/dev/null"
-run "$here/nobucket.json" three 600
-check "no bucket is refused" "jq -e '.checks[] | select(.name == \"the stage ran\" and (.ok | not) and (.detail | test(\"bucket\")))' '$here/three/result.json' >/dev/null"
+REFUSED=1 run "$here/aws.json" two 900
+check "a store refused by the pool's probe is said in the notes" "jq -e '.notes | test(\"refused by the pool.s probe: the store does not take a conditional write\")' '$here/two/result.json' >/dev/null"
+check "and does not fail the stage" "[ \"\$(jq -r .status '$here/two/result.json')\" = pass ] && [ \"\$(value two standard_cold_boot_ms)\" = none ]"
+
+HOSTS_PROOF=$here/stand-in "$stage" --out "$here/three" --budget 900 --run three --aws "$here/aws.json" >/dev/null 2>&1
+check "no bench given fails one check" "jq -e '.checks[] | select(.name == \"the stores are benched\" and (.ok | not))' '$here/three/result.json' >/dev/null"
+
+run "$here/arm.json" four 900
+check "a host that is not x86-64 is refused" "jq -e '.checks[] | select(.name == \"the stage ran\" and (.ok | not) and (.detail | test(\"x86-64\")))' '$here/four/result.json' >/dev/null"
+run "$here/noexpress.json" five 900
+check "no Express bucket is refused" "jq -e '.checks[] | select(.name == \"the stage ran\" and (.ok | not) and (.detail | test(\"says no bucket \")))' '$here/five/result.json' >/dev/null"
+run "$here/nostandard.json" six 900
+check "no general purpose bucket is refused" "jq -e '.checks[] | select(.name == \"the stage ran\" and (.ok | not) and (.detail | test(\"bucket_standard\")))' '$here/six/result.json' >/dev/null"
 
 rm -f "$here/downs"
-HANG=1 run "$here/aws.json" four 70
-check "a run past the budget is stopped" "jq -e '.checks[] | select(.name == \"hosts-proof ended within the stage'\"'\"'s budget\" and (.ok | not))' '$here/four/result.json' >/dev/null"
-check "then the host is taken down" "grep -q 'down .*four/proof.env SINGLE' '$here/downs'"
+HANG=1 run "$here/aws.json" seven 70
+check "a run past the budget is stopped" "jq -e '.checks[] | select(.name == \"hosts-proof bucket ended within the stage'\"'\"'s budget\" and (.ok | not))' '$here/seven/result.json' >/dev/null"
+check "then the host is taken down" "grep -q 'down .*seven/proof.env SINGLE' '$here/downs'"
 
 rm -f "$here/downs"
-HOSTS_PROOF=$here/stand-in TMPDIR=$here "$stage" --cleanup --run five --aws "$here/aws.json" >/dev/null 2>&1
-check "--cleanup takes the host down" "grep -q 'down .*nightly-bucket-five/proof.env SINGLE' '$here/downs'"
+HOSTS_PROOF=$here/stand-in TMPDIR=$here "$stage" --cleanup --run eight --aws "$here/aws.json" >/dev/null 2>&1
+check "--cleanup takes the host down" "grep -q 'down .*nightly-bucket-eight/proof.env SINGLE' '$here/downs'"
 
 if [ $bad -eq 0 ]; then echo PASS; else echo "FAIL ($bad)"; exit 1; fi

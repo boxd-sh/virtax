@@ -1,24 +1,38 @@
 #!/usr/bin/env python3
-"""The nightly's proof of a pool that is a bucket: installer/try/hosts-proof's bucket stage on a host made for it.
+"""The nightly's proof of a pool that is a bucket, and the speeds of an S3 Express and a general purpose bucket side by
+side: installer/try/hosts-proof's bucket, bucket-bench and bucket-short stages on a host made for it.
 
-The runner's file (aws.py, --aws FILE) gives one x86-64 bare-metal `host` and the run's `bucket` (an S3 Express
-directory bucket: its name, endpoint and region). The host's role reaches the bucket: the cluster file names no key.
-The pool is the part of the bucket under a prefix of the run's own; the runner empties the bucket when it destroys it.
+The runner's file (aws.py, --aws FILE) gives one x86-64 bare-metal `host`, the run's `bucket` (S3 Express One Zone:
+its name, endpoint and region) and its `bucket_standard` (a general purpose bucket in the same region). The host's
+role may put, get, list and delete in both: the cluster file names no key. Each pool is the part of its bucket under
+a prefix of the run's own; the runner empties both buckets when it destroys them.
 
-hosts-proof brings a single node up from the release, its pool the bucket, and proves it: the pool is the bucket;
-a machine from an image with a disk on the bucket (exec, DNS, a public port); 16 MiB written and synced, read back
-after a stop and a start; hibernate and wake under a counter; a point and a machine from it reading the same file;
-the storage server killed three times under a writer that appends numbered lines and says each once synced, the
-writer going on after each, and every line it said synced in the log, in order, after the kills and again after a
-stop and a start. Then it takes the host down and looks at it again. Each of its "ok:" and "FAILED:" lines is a check.
+1. The proof, on the Express bucket (what passes or fails the stage): hosts-proof brings a single node up from the
+   release, its pool the bucket, and proves it: the pool is the bucket; a machine from an image with a disk on the
+   bucket (exec, DNS, a public port); 1 GiB written with fsync and read back with the guest's caches dropped; 16 MiB
+   written and synced, read back after a stop and a start; hibernate and wake under a counter; a point and a machine
+   from it reading the same file; the storage server killed three times under a writer that appends numbered lines
+   and says each once synced, the writer going on after each, and every line it said synced in the log, in order,
+   after the kills and again after a stop and a start. Then it takes the host down and looks at it again. Each of its
+   "ok:" and "FAILED:" lines is a check.
+2. The stores alone: the bench (NIGHTLY_BUCKET_BENCH, a program for the host, run with NIGHTLY_BUCKET_BENCH_ARGS) on
+   the host against each bucket, at most 200 s a bucket; each name=value it prints is a figure express_NAME or
+   standard_NAME.
+3. A machine on the general purpose bucket: a short single node whose pool is `bucket_standard`, saying only what
+   a machine's start, stop and start, wake and 1 GiB cost there. A store the pool's probe refuses at the storage
+   server's start is a result: its words are said in the notes, and its figures are not asked for.
+Steps 2 and 3 measure: nothing of them passes or fails the stage but a figure that could not be measured at all.
 
-Figures (judged night to night): up_seconds, cold_boot_ms, stop_start_ms, wake_ms, storage_kills_survived (of 3),
-writes_synced (the writer's lines across the kills).
+Figures (judged night to night): up_seconds, storage_kills_survived (of 3), writes_synced; in pairs, express_X and
+standard_X for cold_boot_ms, stop_start_ms, wake_ms, write_1gib_ms, read_1gib_ms (the proof's on Express, step 3's
+on the general purpose bucket), and the bench's. The pool's requests and bytes come when the cluster's own export of
+the storage server's counters is there.
 
     bucket --out DIR --budget SECONDS --run RUN --aws FILE
     bucket --cleanup --run RUN --aws FILE     takes the host down when a run stopped before hosts-proof did
 """
 
+import os
 import sys
 from pathlib import Path
 
@@ -26,46 +40,101 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import aws  # noqa: E402
 import nightly  # noqa: E402
 
-# The pool's requests and bytes come when the cluster's own export of the storage server's counters is there.
 FIGURES = {
     "up_seconds": ("up_seconds", "s", "lower"),
-    "cold_boot_ms": ("cold_boot_ms", "ms", "lower"),
-    "stop_start_ms": ("stop_start_ms", "ms", "lower"),
-    "wake_ms_a_running_machine": ("wake_ms", "ms", "lower"),
     "storage_kills_survived": ("storage_kills_survived", "kills", "higher"),
     "writes_synced": ("writes_synced", "lines", "higher"),
 }
+# A machine's figures, said for each store as express_NAME and standard_NAME.
+PAIRED = {
+    "cold_boot_ms": ("cold_boot_ms", "ms", "lower"),
+    "stop_start_ms": ("stop_start_ms", "ms", "lower"),
+    "wake_ms_a_running_machine": ("wake_ms", "ms", "lower"),
+    "write_1gib_ms": ("write_1gib_ms", "ms", "lower"),
+    "read_1gib_ms": ("read_1gib_ms", "ms", "lower"),
+}
 NAMES = ("SINGLE",)
+BENCH_ARGS = "--nightly --endpoint {endpoint} --bucket {bucket} --prefix {prefix} --region {region}"
+# The bench's lines that are a time are lower-is-better; the rest (throughputs, requests) are said as they are.
+LOWER = ("_ms", "_s", "_latency")
 
 
-def prepared(stage):
-    """hosts-proof's FILE for the runner's host and bucket, checked for what this stage needs."""
+def bucket_line(bucket):
+    return f"{bucket['name']} {bucket['endpoint']} {bucket['region']}"
+
+
+def prepared(stage, which="express", name="proof.env"):
+    """hosts-proof's FILE for the runner's host and one of its buckets, checked for what this stage needs."""
     file = aws.given(stage)
     host = aws.role(file, "host")
     if not host or host["arch"] != "amd64":
         raise nightly.Failed("the runner's file wants one x86-64 host, role host")
-    bucket = file.get("bucket") or {}
-    if not all(bucket.get(key) for key in ("name", "endpoint", "region")):
-        raise nightly.Failed("the runner's file says no bucket with a name, an endpoint and a region")
-    path = aws.proof_file(stage, file, {"SINGLE": host},
-                          {"PROOF_BUCKET": f"{bucket['name']} {bucket['endpoint']} {bucket['region']}",
-                           "PROOF_BUCKET_PREFIX": f"nightly-{stage.run}/"})
-    stage.notes.append(f"release {aws.release(file)}; a single node on {host.get('type')}, its pool the bucket "
-                       f"{bucket['name']} under nightly-{stage.run}/.")
-    return path
+    express, standard = file.get("bucket") or {}, file.get("bucket_standard") or {}
+    for label, bucket in (("bucket", express), ("bucket_standard", standard)):
+        if not all(bucket.get(key) for key in ("name", "endpoint", "region")):
+            raise nightly.Failed(f"the runner's file says no {label} with a name, an endpoint and a region")
+    extra = {"PROOF_BUCKET": bucket_line(express if which == "express" else standard),
+             "PROOF_BUCKET_PREFIX": f"nightly-{stage.run}-{which}/",
+             "PROOF_BUCKET_STANDARD": bucket_line(standard),
+             "PROOF_DIR": str(stage.out / "proof")}
+    bench = os.environ.get("NIGHTLY_BUCKET_BENCH")
+    if bench:
+        extra["PROOF_BENCH_PROGRAM"] = bench
+        extra["PROOF_BENCH_ARGS"] = os.environ.get("NIGHTLY_BUCKET_BENCH_ARGS", BENCH_ARGS)
+    path = aws.proof_file(stage, file, {"SINGLE": host}, extra)
+    path.rename(stage.out / name)
+    return stage.out / name, file, host
+
+
+def paired(stage, figures, store):
+    for name, (as_named, unit, better) in PAIRED.items():
+        value = aws.number(figures.get(name))
+        stage.figure(f"{store}_{as_named}", value, unit, better)
+        if value is None:
+            stage.check(f"the {store} bucket's {as_named} is measured", False, "no figure")
 
 
 def body(stage):
-    path = prepared(stage)
-    figures, verdict = aws.run(stage, ["bucket", str(path)], max(60, stage.left()))
+    path, file, host = prepared(stage)
+    stage.notes.append(f"release {aws.release(file)}; a single node on {host.get('type')}; Express "
+                       f"{file['bucket']['name']}, general purpose {file['bucket_standard']['name']}.")
+    figures, verdict, _ = aws.run(stage, ["bucket", str(path)], max(60, stage.left()))
     aws.keep(stage, figures, FIGURES)
+    paired(stage, figures, "express")
     aws.finish(stage, path, NAMES, verdict)
+    if verdict is None:
+        return
+
+    if not os.environ.get("NIGHTLY_BUCKET_BENCH"):
+        stage.check("the stores are benched", False, "NIGHTLY_BUCKET_BENCH names no bench")
+    else:
+        bench, _, _ = prepared(stage, "express", "bench.env")
+        figures, verdict, _ = aws.run(stage, ["bucket-bench", str(bench)], max(60, min(stage.left(), 600)), checks=False)
+        for name, value in sorted(figures.items()):
+            if name.startswith(("express_", "standard_")):
+                lower = name.endswith(LOWER)
+                stage.figure(name, aws.number(value), name.rsplit("_", 1)[-1] if lower else "", "lower" if lower else "higher")
+        for store in ("express", "standard"):
+            if not any(name.startswith(f"{store}_") for name in figures):
+                stage.check(f"the {store} bucket is benched", False, "the bench said no figure for it")
+        if verdict is None:
+            aws.down(stage, bench, NAMES)
+
+    short, _, _ = prepared(stage, "standard", "standard.env")
+    figures, verdict, refused = aws.run(stage, ["bucket-short", str(short)], max(60, stage.left()), checks=False)
+    if refused:
+        stage.notes.append(f"The general purpose bucket was refused by the pool's probe: {refused}")
+        stage.say(f"the general purpose bucket is refused: {refused}")
+    else:
+        paired(stage, figures, "standard")
+    if verdict is None:
+        aws.down(stage, short, NAMES)
 
 
 def cleanup(stage):
     aws.cleanup_out(stage)
     try:
-        path = prepared(stage)
+        path, _, _ = prepared(stage)
     except nightly.Failed as error:
         print(f"nothing to take down: {error}")
         return []
