@@ -166,6 +166,9 @@ if [ "$native" = x86-64 ]; then
             --skip a_drain_waited_on_ends_when_the_worker_is_drained \
             --skip a_join_refused_for_ever_fails_in_the_same_words_and_says_what_to_do \
             --skip a_join_refused_until_the_worker_says_its_rules_is_let_in
+        # The cluster's log raised to the eighth rules must leave the chain the x86-64 run leaves, byte for byte: its
+        # one test of the cluster runs here too, small enough for emulation.
+        cargo test --package virtax-cluster --test two_architectures --target aarch64-unknown-linux-gnu
     )
 fi
 # shellcheck disable=SC2086

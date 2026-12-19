@@ -331,10 +331,7 @@ fn generated() -> Vec<Change> {
             at: String::from(at),
             kind: proto::NodeKind::Worker as i32,
             applies: Some(proto::Applies { from: 1, to: 4 }),
-            has: Some(virtax_machine::proto::Has {
-                architecture: virtax_machine::proto::Architecture::X8664 as i32,
-                interrupt_controllers: Vec::new(),
-            }),
+            has: None,
         }));
         log.push(C::Health(proto::FoundHealth {
             node: String::from(name),
