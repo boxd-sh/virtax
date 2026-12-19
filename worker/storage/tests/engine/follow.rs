@@ -3246,3 +3246,267 @@ fn a_follow_into_the_next_segment_reads_one_block_where_the_batches_end() {
         "one block where the batches end"
     );
 }
+
+/// A file pool whose next checkpoint header, once armed, is held until let
+/// go: the place is granted to the layer, and reads as nothing meanwhile.
+struct CheckpointHeaderHeld {
+    pool: Arc<FilePool>,
+    armed: AtomicBool,
+    holding: Mutex<bool>,
+    let_go: std::sync::Condvar,
+}
+
+impl CheckpointHeaderHeld {
+    fn new(pool: Arc<FilePool>) -> Self {
+        Self {
+            pool,
+            armed: AtomicBool::new(false),
+            holding: Mutex::new(false),
+            let_go: std::sync::Condvar::new(),
+        }
+    }
+
+    fn holds(&self) -> bool {
+        *self.holding.lock().expect("holding")
+    }
+
+    fn release(&self) {
+        *self.holding.lock().expect("holding") = false;
+        self.let_go.notify_all();
+    }
+}
+
+impl PoolIo for CheckpointHeaderHeld {
+    fn size(&self) -> u64 {
+        self.pool.size()
+    }
+    fn refresh(&self) -> Result<u64, PoolFailure> {
+        self.pool.refresh()
+    }
+    fn block(&self) -> u32 {
+        self.pool.block()
+    }
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        self.pool.read(at, into)
+    }
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        let checkpoint_header = data.len() > 6 && &data[..4] == b"VXSG" && data[6] == 5;
+        if checkpoint_header && self.armed.swap(false, Ordering::SeqCst) {
+            let mut holding = self.holding.lock().expect("holding");
+            *holding = true;
+            while *holding {
+                holding = self.let_go.wait(holding).expect("holding");
+            }
+        }
+        self.pool.write(at, data)
+    }
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        self.pool.write_zeroes(at, len)
+    }
+    fn flush(&self) -> Result<(), PoolFailure> {
+        self.pool.flush()
+    }
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        self.pool.read_then(at, len, done);
+    }
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        self.pool.write_then(at, data, done);
+    }
+}
+
+/// A place granted to a live layer for a checkpoint slot is read by the
+/// worker following it before the slot's header is written there: the
+/// follower reads it again once it is, and when the volume passes to it, it
+/// carries on in the same slot's place and begins no second one; a third
+/// worker opens the layer and reads it as written.
+#[test]
+fn a_place_read_before_its_header_was_written_is_read_again_and_its_slot_carried_on() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let pool = Arc::new(CheckpointHeaderHeld::new(Arc::clone(&place.pool)));
+    let source = place.worker_on("worker-0", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    let disk = source.warm(&volume).expect("warm");
+    let destination = place.worker("worker-1");
+    destination.follow(&volume, None).expect("a follow");
+    pool.armed.store(true, Ordering::SeqCst);
+    // Written a MiB at a time until the slot's header is held, and no more:
+    // the follower is then as far as what is pushed.
+    let writing = {
+        let (disk, pool) = (Arc::clone(&disk), Arc::clone(&pool));
+        thread::spawn(move || {
+            let mut round = 0u64;
+            while !pool.holds() && round < 400 {
+                model.write(
+                    &disk,
+                    (round % 8) * MIB,
+                    &pattern(300 + round, MIB as usize),
+                );
+                disk.flush().expect("a flush");
+                round += 1;
+            }
+            model
+        })
+    };
+    let since = Instant::now();
+    while !pool.holds() {
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "a checkpoint slot is granted and its header written"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    // The follower's read of the layer's places while the slot's header is
+    // not written, its last before the take-over: the place reads as
+    // nothing.
+    destination
+        .follow(&volume, Some(stats(&source, "v-0").pushed))
+        .expect("a follow while the header is held");
+    pool.release();
+    let mut model = writing.join().expect("the writes");
+    settle(&source);
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    let taken = destination
+        .take_over(&volume, &released.tail, false)
+        .expect("a take over");
+    source.give_up_volume(&volume).expect("given up");
+    // Written on until it has written checkpoints in both slots.
+    let first = stats(&destination, "v-0").checkpoint;
+    let mut written = BTreeSet::new();
+    for round in 0..40u64 {
+        scribble(&mut model, &taken, 500 + round, 150);
+        overwrite(&mut model, &taken, 4, MIB);
+        taken.flush().expect("a flush");
+        settle(&destination);
+        let now = stats(&destination, "v-0").checkpoint;
+        if now != first {
+            written.insert(now);
+        }
+        if written.len() >= 3 {
+            break;
+        }
+    }
+    assert!(
+        written.len() >= 3,
+        "it wrote checkpoints in both slots: {written:?}"
+    );
+    assert!(
+        stats(&destination, "v-0").checkpoint > released.tail.end,
+        "the worker it passed to wrote a checkpoint of its own"
+    );
+    model.check(&taken);
+    destination.stop();
+    source.stop();
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-2"));
+    let third = place.worker("worker-2");
+    model.check(
+        &third
+            .warm(&volume)
+            .expect("one place for each checkpoint slot"),
+    );
+}
+
+/// A file pool that counts reads of a segment's first block, a header, once
+/// asked to.
+struct HeadersCounted {
+    pool: Arc<FilePool>,
+    segment: u64,
+    counting: AtomicBool,
+    read: Mutex<BTreeSet<u64>>,
+}
+
+impl PoolIo for HeadersCounted {
+    fn size(&self) -> u64 {
+        self.pool.size()
+    }
+    fn refresh(&self) -> Result<u64, PoolFailure> {
+        self.pool.refresh()
+    }
+    fn block(&self) -> u32 {
+        self.pool.block()
+    }
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        self.pool.read(at, into)
+    }
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        self.pool.write(at, data)
+    }
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        self.pool.write_zeroes(at, len)
+    }
+    fn flush(&self) -> Result<(), PoolFailure> {
+        self.pool.flush()
+    }
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        if self.counting.load(Ordering::SeqCst) && at.is_multiple_of(self.segment) && len == 4096 {
+            self.read.lock().expect("read").insert(at);
+        }
+        self.pool.read_then(at, len, done);
+    }
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        self.pool.write_then(at, data, done);
+    }
+}
+
+/// A worker that takes a volume over trusts nothing it read of the live
+/// layer while another worker wrote it: the take-over reads the header of
+/// every place the layer holds again, so that a place granted again since,
+/// read under its life before's header as a segment of the log or another
+/// checkpoint slot, is taken as it is now.
+#[test]
+fn a_take_over_reads_every_place_of_the_live_layer_again() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let counted = Arc::new(HeadersCounted {
+        pool: Arc::clone(&place.pool),
+        segment: place.segment,
+        counting: AtomicBool::new(false),
+        read: Mutex::new(BTreeSet::new()),
+    });
+    let destination = place.worker_on("worker-1", Arc::clone(&counted) as Arc<dyn PoolIo>);
+    destination.follow(&volume, None).expect("a follow");
+    for round in 0..4u64 {
+        scribble(&mut model, &disk, 700 + round, 150);
+        overwrite(&mut model, &disk, 4, MIB);
+        disk.flush().expect("a flush");
+        destination
+            .follow(&volume, Some(pushed(&place, "v-0")))
+            .expect("a follow on");
+    }
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    let held: BTreeSet<u64> = held_by(&place, "worker-1", "v-0")
+        .into_iter()
+        .map(|(_, at)| at)
+        .collect();
+    counted.counting.store(true, Ordering::SeqCst);
+    let taken = destination
+        .take_over(&volume, &released.tail, false)
+        .expect("a take over");
+    counted.counting.store(false, Ordering::SeqCst);
+    let read = counted.read.lock().expect("read").clone();
+    assert!(
+        held.is_subset(&read),
+        "every place of the layer read again: held {held:?}, read {read:?}"
+    );
+    model.check(&taken);
+    source.give_up_volume(&volume).expect("given up");
+    destination.stop();
+    source.stop();
+}
