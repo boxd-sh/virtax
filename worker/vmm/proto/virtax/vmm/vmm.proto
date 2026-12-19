@@ -259,6 +259,12 @@ message Seen {
 }
 
 // This host's processors lack what the machine's processors show it.
+// An unplug the machine's guest did not let go of in time (arm64): the device
+// stays the machine's, whole, and may be asked for again.
+message NotGivenUp {
+  string name = 1;
+}
+
 message CannotShow {
   // Each thing the machine was shown that this host cannot show.
   repeated string lacks = 1;

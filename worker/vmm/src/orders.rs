@@ -299,6 +299,18 @@ fn plugs_while_running(plugs: bool) -> Result<(), Status> {
     ))
 }
 
+/// The machine did not let the device `name` go in time: it keeps it.
+fn not_given_up(name: &str) -> Status {
+    failure(
+        Code::Unavailable,
+        "the machine did not give the device up in time: it keeps it, and it may be asked again",
+        "virtax.vmm.NotGivenUp",
+        &proto::NotGivenUp {
+            name: name.to_owned(),
+        },
+    )
+}
+
 fn cannot_show(lacks: Vec<String>) -> Status {
     failure(
         Code::Unavailable,
@@ -1777,11 +1789,7 @@ impl vmm_server::Vmm for Orders {
             };
             if let Some(vm) = running {
                 match vm.unplug(kind, name) {
-                    Ok(crate::vm::hotplug::Ejected::Kept) => {
-                        return Err(Status::unavailable(format!(
-                            "the machine did not give {name} up in time: it keeps it, and it may be asked again"
-                        )));
-                    }
+                    Ok(crate::vm::hotplug::Ejected::Kept) => return Err(not_given_up(name)),
                     Ok(ejected) => tracing::info!(device = %name, ?ejected, "unplugged"),
                     Err(crate::vm::Unplugging::Missing(_)) => {
                         tracing::warn!(device = %name, "the machine had no such device to unplug")

@@ -723,3 +723,18 @@ fn a_running_arm64_machine_takes_and_gives_up_no_device() {
 fn a_running_x86_64_machine_takes_and_gives_up_devices() {
     assert!(plugs_while_running(true).is_ok());
 }
+
+/// A device the machine did not let go of in time is refused in the spec's
+/// words, naming it.
+#[test]
+fn a_device_not_given_up_in_time_is_refused_naming_it() {
+    let refused = not_given_up("data");
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    assert_eq!(
+        refused.message(),
+        "the machine did not give the device up in time: it keeps it, and it may be asked again"
+    );
+    let detail: proto::NotGivenUp =
+        virtax_program::failure_detail(&refused, "virtax.vmm.NotGivenUp").expect("it names it");
+    assert_eq!(detail.name, "data");
+}
