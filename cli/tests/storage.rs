@@ -775,3 +775,48 @@ async fn a_pin_with_no_worker_of_its_architecture_says_so() {
         text(&output.stdout)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pin_to_named_workers_says_how_many_of_them_have_it() {
+    let fake = serve("127.41.0.45").await;
+    let output = fake
+        .vx(&[
+            "point", "pin", "p-1", "--on", "worker-1", "--on", "worker-2",
+        ])
+        .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("Pinned: on 2 of 2 workers\n"),
+        "{}",
+        text(&output.stdout)
+    );
+    let output = fake
+        .vx(&[
+            "disk",
+            "pin",
+            "d-1",
+            "--on=worker-1",
+            "--on",
+            "worker-3",
+            "--json",
+        ])
+        .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(
+        answer["pinned"],
+        serde_json::json!({ "on": ["worker-1"], "to": ["worker-1", "worker-3"], "workers": 2, "waiting": "worker-2 is fetching it" })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pin_to_a_worker_of_another_architecture_is_refused() {
+    let fake = serve("127.41.0.46").await;
+    let output = fake.vx(&["disk", "pin", "d-1", "--on", "pi-one"]).await;
+    assert_eq!(output.status.code(), Some(4));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        text(&output.stderr),
+        "error: the worker is of another architecture than what is pinned\n  architecture: arm64\n  pinned: x86-64\n  worker: pi-one\n"
+    );
+}
