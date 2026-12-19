@@ -994,7 +994,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         }
                     }
                 }
-                Ok(Err(status)) if Instant::now() >= back_next => {
+                Ok(Err(status))
+                    if Instant::now() >= back_next
+                        || super::cannot_run_there(&status).is_some() =>
+                {
                     tracing::warn!(%id, %to, "the worker the machine moved to does not run it ({}): the machine is asked back", status.message());
                     let back = self.ask_back(id, to).await;
                     asked_back |= back.asked();
