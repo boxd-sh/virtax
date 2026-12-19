@@ -496,19 +496,19 @@ impl Engine {
                 following.frozen[at] = Some(self.frozen_layer(name, &segments, None)?);
             }
         }
-        // The checkpoints' places are read again: one the follower read
-        // before it was granted again (its life before's header then) is
-        // taken as its header says now, so that the layer carries on in the
-        // slots the pool has.
-        let checkpoints: Vec<(PoolName, u64)> = following
-            .checkpoint
-            .values()
-            .map(|place| (place.name.clone(), place.at))
-            .collect();
+        // Every place of the layer is read again, one header each: what the
+        // follower read while another worker wrote the layer (a place
+        // granted again since, read under its life before's header as a
+        // segment of the log or another checkpoint slot) is taken as its
+        // header says now, so that the layer carries on in the places and
+        // slots the pool has. The log below the replay is read no more.
+        let at = following.replay.at;
+        let segment = self.shared.segment;
+        following.known.clear();
         following.checkpoint.clear();
-        for place in &checkpoints {
-            following.known.remove(place);
-        }
+        following
+            .log
+            .retain(|ordinal, _| (u64::from(*ordinal) + 1) * segment > at);
         self.learn(&tail.live, following, &segments)?;
         self.catch_up(&tail.live, following, Some(tail.end), &segments)?;
         if following.replay.seq != tail.seq || following.replay.at < tail.end {
@@ -684,7 +684,10 @@ impl Engine {
         // Known: the places read as the layer's. One read before its header
         // was written, or still holding another life's, is read again at the
         // next follow and at the take-over.
-        Ok((replay, found.log, found.checkpoint, found.read))
+        let overwritten: Vec<(PoolName, u64)> = found.overwritten_places().collect();
+        let mut known = found.read;
+        known.extend(overwritten);
+        Ok((replay, found.log, found.checkpoint, known))
     }
 
     /// Takes up what the cluster has of the live layer that it did not have
@@ -725,6 +728,7 @@ impl Engine {
                 by: by.clone(),
             });
         }
+        following.known.extend(found.overwritten_places());
         following.log.extend(found.log);
         following.checkpoint.extend(found.checkpoint);
         following.known.extend(found.read);

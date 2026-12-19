@@ -30,6 +30,14 @@ pub struct Pools {
 }
 
 impl Found {
+    /// The places sealed for the layer that hold another layer: said once,
+    /// and known from then on as they are, not read at every follow.
+    pub fn overwritten_places(&self) -> impl Iterator<Item = (PoolName, u64)> + '_ {
+        self.overwritten
+            .iter()
+            .map(|(name, at, _)| (name.clone(), *at))
+    }
+
     /// The places of [`Found::strays`], to be written as the layer's own.
     pub fn stray_places(&self, pools: &Pools) -> Result<Vec<PoolPlace>, EngineError> {
         self.strays
