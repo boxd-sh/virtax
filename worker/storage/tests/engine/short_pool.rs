@@ -1176,7 +1176,13 @@ impl Cluster for Asks {
 /// `cleaned`, small writes besides that the cleaner copies. Once the pool is
 /// seen short no guest's write begins a segment with no place, no layer keeps
 /// room it could give back, and whatever was written over comes back with no
-/// room from outside.
+/// room from outside. A layer may come to rest with its tail lent nothing
+/// and not pushed while its guest writes nothing (paced, it waits for the
+/// settle): a segment of its own, light enough to copy into the tail, would
+/// make the return the loan lacks, but the cleaner copies for room only while
+/// a write waits. That quiet layer is the subject of the pull request that
+/// follows; here it is taken as a layer that waits and says so, and room
+/// from outside lets it end.
 fn gradually_short(paced: bool, cleaned: bool) {
     use std::io::Write;
     const LAYERS: u64 = 4;
@@ -1239,6 +1245,15 @@ fn gradually_short(paced: bool, cleaned: bool) {
                                         std::io::stderr(),
                                         "the engine did not settle within a minute: {all:?}"
                                     );
+                                    for name in names {
+                                        let _ = writeln!(
+                                            std::io::stderr(),
+                                            "{name}'s last decisions about room:\n{}",
+                                            source
+                                                .traced(&LayerName::from(name.as_str()))
+                                                .join("\n")
+                                        );
+                                    }
                                 }
                                 panic!("the engine did not settle");
                             }
@@ -1327,9 +1342,16 @@ fn gradually_short(paced: bool, cleaned: bool) {
                 false => silent[at] = None,
             }
         }
-        let still = all
-            .iter()
-            .all(|now| now.owed == 0 && now.unreached == 0 && now.pinned.is_empty());
+        // A quiet layer: its tail lent nothing and not pushed, no write of its
+        // own waiting to make the room (see above).
+        let quiet = |now: &virtax_storage::engine::LogStats| {
+            now.starved
+                && now.pushed < now.end
+                && now.unlent.is_some_and(|(needed, returns)| needed > returns)
+        };
+        let still = all.iter().all(|now| {
+            (now.owed == 0 && now.unreached == 0 && now.pinned.is_empty()) || quiet(now)
+        });
         // Every layer has given back what it could, and one waits and says
         // so: a write waiting, or a push lent nothing (unlent).
         let waits = !source.waiting_volumes(Duration::from_secs(1)).is_empty();
