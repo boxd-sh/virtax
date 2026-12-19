@@ -2600,6 +2600,11 @@ fn print_dry_run(spec: &ClusterSpec, state: &ClusterState, rendered: &RenderedCl
     println!("  control: {} node(s)", rendered.controls.len());
     println!("  worker:  {} node(s)", rendered.workers.len());
     println!("  ingress: {} node(s)", rendered.ingress.len());
+    if !(rendered.workers.is_empty() && rendered.ingress.is_empty()) {
+        println!(
+            "  forwarding: turned on where it is off on each worker's and ingress node's host (net.ipv4.ip_forward = 1, kept by /etc/sysctl.d/60-virtax-forward.conf); a host that forwards already is left as it is"
+        );
+    }
 }
 
 fn print_summary(
