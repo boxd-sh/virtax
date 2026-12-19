@@ -5455,6 +5455,7 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "crc32c",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
