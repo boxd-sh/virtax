@@ -174,3 +174,61 @@ fn a_give_back_told_again_on_a_new_link_waits_once() {
     assert_eq!(record.look(&mut deleting, &[64]), vec![64], "once");
     assert!(deleting.idle());
 }
+
+fn holds(deleting: &Deleting, at: u64) -> bool {
+    deleting.held().holds(&pool(), at)
+}
+
+#[test]
+fn a_segment_is_held_in_use_from_its_give_back_until_its_delete_is_told_ended() {
+    let record = Record::new();
+    let mut deleting = Deleting::default();
+    assert_eq!(record.look(&mut deleting, &[64]), Vec::<u64>::new());
+    assert!(holds(&deleting, 64), "told given back");
+    record.agree(64, 12);
+    let ready = record.look(&mut deleting, &[]);
+    assert_eq!(ready, vec![64]);
+    assert!(
+        !holds(&deleting, 64),
+        "answered to be ordered, not yet ordered"
+    );
+    let now = Instant::now();
+    deleting.ordered_at(&[(pool(), 64)], now);
+    assert!(holds(&deleting, 64), "ordered: its delete may still land");
+    assert!(!deleting.idle());
+    assert_eq!(deleting.deleted(&[(pool(), 128)], now), Vec::new());
+    assert!(holds(&deleting, 64), "another's end lets it go on");
+    assert_eq!(deleting.deleted(&[(pool(), 64)], now), Vec::new());
+    assert!(
+        !holds(&deleting, 64),
+        "told ended: no request of it can land"
+    );
+    assert!(deleting.idle());
+}
+
+#[test]
+fn a_segment_waiting_for_the_workers_following_is_held_too() {
+    let record = Record::new();
+    let mut deleting = Deleting::default();
+    let telling = deleting.begin_telling([VolumeName::from("v-0")]);
+    record.agree(64, 20);
+    assert_eq!(record.look(&mut deleting, &[64]), Vec::<u64>::new());
+    assert!(holds(&deleting, 64));
+    deleting.end_telling(telling);
+    assert_eq!(record.look(&mut deleting, &[]), vec![64]);
+}
+
+#[test]
+fn an_order_never_told_ended_is_let_go_of_after_a_while_and_said() {
+    let mut deleting = Deleting::default();
+    let long_ago = Instant::now() - ORDERED_MOST - Duration::from_secs(1);
+    deleting.ordered_at(&[(pool(), 64)], long_ago);
+    assert!(holds(&deleting, 64));
+    assert_eq!(
+        deleting.deleted(&[], Instant::now()),
+        vec![(pool(), 64)],
+        "let go of, to be said"
+    );
+    assert!(!holds(&deleting, 64));
+    assert!(deleting.idle());
+}

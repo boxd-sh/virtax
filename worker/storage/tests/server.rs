@@ -46,6 +46,8 @@ impl Default for Record {
 mod attach_again;
 #[path = "server/carry.rs"]
 mod carry;
+#[path = "server/deleted.rs"]
+mod deleted;
 #[path = "server/known_store.rs"]
 mod known_store;
 #[path = "server/stop_stall.rs"]
