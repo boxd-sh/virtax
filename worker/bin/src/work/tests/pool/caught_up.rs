@@ -40,6 +40,7 @@ fn ask_layer(question: u64, writing: bool) -> wire::Asked {
         ask: Some(wire::asked::Ask::Layer(wire::AskLayer {
             layer: "mch_saved.0".into(),
             writing,
+            any: None,
         })),
     }
 }

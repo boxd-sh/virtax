@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 use virtax_machine::Bytes;
 use virtax_storage::engine::{
     AnyLayer, Asking, Chain, Cluster, Disk, DiskError, DropFor, Engine, EngineConfig, EngineError,
-    FilePool, InUse, LOG_BOUND_PERCENT, LayerName, LocalLayer, MemoryLayerName, NoSuchLayer,
-    NoSuchPoint, NoSuchVolume, NodeName, PageSink, PageSource, Pages, PointId, PoolFailure,
-    PoolFull, PoolIo, PoolName, ReadDone, Readability, Refused, RoomKept, Segment, Told, Use,
-    Volume, VolumeName, WriteDone, readability,
+    FilePool, InUse, LOG_BOUND_PERCENT, LayerName, LocalLayer, MemoryLayerName, NoSuchDiskLayer,
+    NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PageSink, PageSource, Pages, PointId,
+    PoolFailure, PoolFull, PoolIo, PoolName, ReadDone, Readability, Refused, RoomKept, Segment,
+    Told, Use, Volume, VolumeName, WriteDone, readability,
 };
 
 const MIB: u64 = 1 << 20;
@@ -268,6 +268,23 @@ impl Cluster for View {
             .collect();
         if segments.is_empty() {
             return Err(Asking::No(NoSuchLayer {
+                layer: layer.clone(),
+            }));
+        }
+        Ok(segments)
+    }
+
+    fn disk_layer(&self, layer: &LayerName) -> Result<Vec<Segment>, Asking<NoSuchDiskLayer>> {
+        let state = self.record.state.lock().expect("record");
+        let wanted = AnyLayer::Disk(layer.clone());
+        let segments: Vec<Segment> = state
+            .segments
+            .iter()
+            .filter(|segment| segment.layer() == Some(&wanted))
+            .cloned()
+            .collect();
+        if segments.is_empty() {
+            return Err(Asking::No(NoSuchDiskLayer {
                 layer: layer.clone(),
             }));
         }
@@ -3665,6 +3682,9 @@ mod starved;
 
 #[path = "engine/shared_layer.rs"]
 mod shared_layer;
+
+#[path = "engine/pin.rs"]
+mod pin;
 
 #[path = "engine/follow.rs"]
 mod follow;

@@ -310,6 +310,15 @@ impl Orders {
     ) {
         tracing::info!(?order, "ordered");
         let jobs = match order {
+            Order::Pin(layers) => {
+                self.engine.pin(&layers);
+                Vec::new()
+            }
+            Order::Unpin(layers) => {
+                self.engine.unpin(&layers);
+                self.link.unpinned(&layers);
+                Vec::new()
+            }
             Order::Warm {
                 volume,
                 until_resumed,

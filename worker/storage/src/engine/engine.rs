@@ -108,6 +108,7 @@ impl Drop for Ahead {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InUse {
     Served,
+    Pinned,
     Pushed,
     Saved,
     Brought,
@@ -117,6 +118,7 @@ impl fmt::Display for InUse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             InUse::Served => "served here",
+            InUse::Pinned => "pinned here",
             InUse::Pushed => "being pushed to the pool",
             InUse::Saved => "being saved to the pool",
             InUse::Brought => "being brought from the pool",
@@ -159,7 +161,7 @@ pub struct Engine {
     /// volume: given back once it is resumed, as the worker it came from may
     /// still write them until then.
     held_strays: Mutex<HashMap<VolumeName, HeldStrays>>,
-    forgetting: RwLock<()>,
+    pub(super) forgetting: RwLock<()>,
     /// How many times `forgetting` was held for writing: an open that asked
     /// the worker for its volume before it took the lock for reading asks
     /// again when this moved meanwhile.
@@ -173,6 +175,8 @@ pub struct Engine {
     /// The leave to read frozen layers ahead of opening them, shared by every
     /// warm of this engine.
     reading_ahead: Arc<ReadingAhead>,
+    /// The layers pinned here.
+    pub(super) pins: Arc<super::pin::Pins>,
 }
 
 impl From<StoreError> for EngineError {
@@ -250,6 +254,7 @@ impl Engine {
             wanted: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
             kept_room: Arc::default(),
             reading_ahead: ReadingAhead::new(READ_AHEAD),
+            pins: Arc::default(),
         });
         let shared = Arc::clone(&engine.shared);
         engine
@@ -271,6 +276,7 @@ impl Engine {
         engine.clear_dropped();
         engine.put_back_held()?;
         Engine::keep_room(&engine);
+        Engine::keep_pins(&engine);
         let weak = Arc::downgrade(&engine);
         engine
             .shared
@@ -692,7 +698,7 @@ impl Engine {
         self.known(name).map(|layer| layer.stats())
     }
 
-    fn known(&self, name: &LayerName) -> Option<Arc<Layer>> {
+    pub(super) fn known(&self, name: &LayerName) -> Option<Arc<Layer>> {
         self.layers.lock().ok()?.get(name).cloned()
     }
 
@@ -1096,6 +1102,16 @@ impl Engine {
         self.shared
             .cleaning_held
             .store(held, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Frozen layer `name`, open here from `segments`, the places the
+    /// cluster has for it.
+    pub(super) fn open_frozen(
+        &self,
+        name: &LayerName,
+        segments: &[Segment],
+    ) -> Result<Arc<Layer>, EngineError> {
+        self.frozen_layer(name, segments, None)
     }
 
     fn frozen_layer(
@@ -2097,6 +2113,7 @@ impl Engine {
             })
             .collect();
         used.extend(self.followed_layers());
+        used.extend(self.pins.pinned());
         used
     }
 
@@ -2194,6 +2211,7 @@ impl Engine {
         let mut refused = Vec::new();
         for layer in layers {
             let by = match layer {
+                LocalLayer::Disk(name) if self.is_pinned(name) => Some(InUse::Pinned),
                 LocalLayer::Disk(name) if served.contains(name) => Some(InUse::Served),
                 LocalLayer::Disk(name) if pushed.contains(name) => Some(InUse::Pushed),
                 LocalLayer::Disk(name) => {
@@ -2378,6 +2396,7 @@ impl Engine {
     /// in a pool write that never answers is left to end with the program.
     pub fn stop_within(&self, within: Duration) {
         self.shared.halt();
+        self.pins.wake();
         let pushing = self
             .pushing
             .lock()

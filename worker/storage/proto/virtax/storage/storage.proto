@@ -115,6 +115,13 @@ message AskLayer {
   // the worker's program started. A read of a layer saved long before does
   // not wait for that. False from a storage server of a build before.
   bool writing = 2;
+  // Set for a pin: the places the worker's view has for this layer, of any
+  // kind, a disk's among them; `layer` is then unset. Never set by a storage
+  // server of a build before, nor before the worker has ordered a pin. A
+  // worker of a build before answers as for an unset `layer`, which the
+  // server takes as no answer: the pin is told not whole, lacking 0, and
+  // asked again later.
+  AnyLayer any = 3;
 }
 
 message AskState {
