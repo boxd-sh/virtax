@@ -1068,6 +1068,9 @@ struct Shared<C, P> {
     /// switch is agreed is never started from its disks for want of what was
     /// sent, which a restart loses.
     arriving: Mutex<BTreeSet<MachineId>>,
+    /// The machines moved here whose disks this worker could not open, while
+    /// the cluster still has them on their way here.
+    unopened: Mutex<BTreeMap<MachineId, Unopened>>,
     /// The machines whose last came straight and which are not yet run here,
     /// nor failed to: a move's run is answered only once each has.
     landing: Landing,
@@ -1954,6 +1957,44 @@ fn kept_rests(path: &std::path::Path, below: Duration) -> std::collections::VecD
 #[error("{0}")]
 struct SentLost(String);
 
+/// Keeps a machine marked as having its disks opened here until dropped.
+struct Opening {
+    runs: runs::Runs,
+    id: MachineId,
+}
+
+impl Opening {
+    fn begin(runs: &runs::Runs, id: &MachineId) -> anyhow::Result<Self> {
+        runs::begin_opening(runs, id)?;
+        Ok(Self {
+            runs: Arc::clone(runs),
+            id: id.clone(),
+        })
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        runs::opening(&self.runs, &self.id, false);
+    }
+}
+
+/// The machine moved here cannot run here: its disks could not be opened, and
+/// everything this worker had of them is let go. The worker it moved from has
+/// it back at once, and sends nothing again.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct CannotOpen(String);
+
+/// Where a machine whose disks this worker could not open is in letting go of
+/// them: until every one is given up, it says only that it does not run the
+/// machine yet; once they are, that it cannot run it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Unopened {
+    GivingUp(String),
+    Given(String),
+}
+
 /// Drops by reason as the log says them: `reason=count` each, in order.
 fn said_drops(drops: &[(&str, u64)]) -> String {
     drops
@@ -2024,6 +2065,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             tracing::info!(%id, "a machine kept as arriving here is no longer on its way here: it is let go");
             self.arriving(&id, false);
         }
+        lock(&self.unopened).retain(|id, unopened| {
+            let on_its_way = state.machines.get(id).is_some_and(|machine| {
+                machine.on.as_ref() == Some(&node) || machine.moving.as_ref() == Some(&node)
+            });
+            if !on_its_way && matches!(unopened, Unopened::Given(_)) {
+                tracing::info!(%id, "a machine whose disks could not be opened here is no longer on its way here: that is forgotten");
+            }
+            on_its_way || matches!(unopened, Unopened::GivingUp(_))
+        });
     }
 
     /// The volumes the storage server does not serve, each with its live
@@ -2248,7 +2298,7 @@ struct Absent {
 
 /// Why a worker that answered `status` to an expect can never run the
 /// machine, in its own words, when that is what it answered.
-fn cannot_run_there(status: &tonic::Status) -> Option<String> {
+pub(crate) fn cannot_run_there(status: &tonic::Status) -> Option<String> {
     virtax_program::failure_detail::<crate::proto::CannotRunHere>(
         status,
         crate::peers::CANNOT_RUN_HERE,
@@ -2551,6 +2601,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 receiving: tokio::sync::Mutex::default(),
                 arrivals: Mutex::default(),
                 arriving: Mutex::new(arriving),
+                unopened: Mutex::default(),
                 landing: Arc::default(),
                 runs: Arc::default(),
                 longest: LONGEST,
@@ -2959,6 +3010,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 let done = shared.runs_here(&machine).await;
                 let _ = ran.send(done.map_err(|error| {
                     let why = format!("{error:#}");
+                    if error.is::<CannotOpen>() {
+                        return crate::peers::NotRun::Cannot(why);
+                    }
                     match sends_again && error.is::<SentLost>() {
                         true => crate::peers::NotRun::Lost(why),
                         false => crate::peers::NotRun::Refused(why),
@@ -6328,6 +6382,19 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let straight = lock(&self.landing).contains(id) || lock(&self.arrivals).contains_key(id);
         let ran = tokio::time::timeout(RUNNING_HERE, async {
             loop {
+                match lock(&self.unopened).get(id) {
+                    Some(Unopened::Given(why)) => {
+                        return Err(anyhow::Error::new(CannotOpen(format!(
+                            "machine {id} cannot run here: its disks could not be opened ({why}), and all this worker had of them is let go"
+                        ))));
+                    }
+                    Some(Unopened::GivingUp(why)) => {
+                        return Err(anyhow!(
+                            "machine {id} does not run here yet: its disks could not be opened ({why}) and are being let go"
+                        ));
+                    }
+                    None => {}
+                }
                 if lock(&self.arrivals).contains_key(id) {
                     return Ok(());
                 }
@@ -8035,6 +8102,53 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             })
     }
 
+    /// Lets go of the disks of `id` this worker could not open, asking the
+    /// storage server to give each up again until it has answered, however
+    /// long that takes: a TakeOver ordered here may still land, and the
+    /// worker it moved from must not write them again before. Then it ends
+    /// their follow too. Only then does this worker say that it cannot run
+    /// the machine, and promise nothing before. Nothing here orders them
+    /// resumed: a Resume follows only a start that ran, and every start of
+    /// `id` stops at its first step from now on.
+    async fn let_go_unopened(
+        &mut self,
+        id: &MachineId,
+        volumes: &[VolumeName],
+        error: &anyhow::Error,
+    ) {
+        let why = format!("{error:#}");
+        tracing::warn!(%id, "the disks of a machine that moved here could not be opened: it cannot run here, and they are given up again before it says so: {why}");
+        crate::waiting::says(
+            id,
+            crate::waiting::Source::Moved,
+            format!("its disks could not be opened here and are being let go: {why}"),
+        );
+        while let Err(not) = self.give_up_disks(volumes).await {
+            if !self.parts.cluster.state().machines.contains_key(id) {
+                tracing::info!(%id, "a machine whose disks are being let go here is gone from the cluster");
+                break;
+            }
+            tracing::warn!(%id, "the disks this worker could not open are not given up yet: it does not say it cannot run the machine, and asks again: {not:#}");
+        }
+        // A failed take-over keeps its follow, which a GiveUp does not end.
+        self.unfollow_disks(volumes);
+        if let Some(entry) = lock(&self.held).0.get_mut(id) {
+            entry.volumes.clear();
+            entry.left.clear();
+        }
+        self.keep_held(durable::Keeping::Synced);
+        runs::opening(&self.shared.runs, id, false);
+        lock(&self.shared.unopened).insert(id.clone(), Unopened::Given(why.clone()));
+        crate::waiting::says(
+            id,
+            crate::waiting::Source::Moved,
+            format!(
+                "it cannot run here: its disks could not be opened ({why}); the worker it moved from has it back"
+            ),
+        );
+        tracing::info!(%id, "the disks this worker could not open are given up: it says it cannot run the machine");
+    }
+
     async fn start_now(
         &mut self,
         state: &State,
@@ -8043,6 +8157,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         keeping: durable::Keeping,
         window: &mut Option<durable::Window>,
     ) -> anyhow::Result<()> {
+        if let Some(unopened) = lock(&self.shared.unopened).get(id) {
+            let why = match unopened {
+                Unopened::GivingUp(why) | Unopened::Given(why) => why.clone(),
+            };
+            bail!(
+                "its disks could not be opened here, and it is never started here from them: {why}"
+            );
+        }
         self.shared.may_run_here(id, &wanted.shape.nets)?;
         let seen = Instant::now();
         let mut waits = LastWaits::default();
@@ -8113,6 +8235,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .map(|disk| disk.volume.clone())
             .collect();
         let taken_over = switched.is_some() && self.disks_left_here(&volumes);
+        // From the TakeOver on, nothing is said of whether the machine runs
+        // here until its disks are open here or given up again: until the
+        // machine is started past this, however this start ends.
+        let _opening = match taken_over {
+            true => Some(Opening::begin(&self.shared.runs, id)?),
+            false => None,
+        };
         let disks_ready = match taken_over {
             true => self.take_over_disks(&volumes).await,
             false => {
@@ -8121,10 +8250,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
         };
         if let Err(error) = disks_ready {
+            if taken_over {
+                lock(&self.shared.unopened)
+                    .insert(id.clone(), Unopened::GivingUp(format!("{error:#}")));
+            }
             if adopted.is_some() {
                 durable::Window::ends(window);
                 self.shared.end_kept(id).await;
                 self.give_up_machine(id, Leaving::Stays).await?;
+            }
+            if taken_over {
+                self.let_go_unopened(id, &volumes, &error).await;
             }
             return Err(error);
         }

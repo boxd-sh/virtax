@@ -72,6 +72,11 @@ pub struct RunsHere {
     /// no promise is made over what the guest wrote.
     ended: BTreeMap<MachineId, Guest>,
     promised: BTreeMap<MachineId, Promise>,
+    /// The machines this worker is opening the disks of, from the moment it
+    /// orders them taken over until they are open here or every one is given
+    /// up again: nothing is said or promised of their guests meanwhile, since
+    /// a take-over ordered here may still land.
+    opening: std::collections::BTreeSet<MachineId>,
     path: Option<PathBuf>,
     steps: Steps,
     /// The position of this worker's view when it was last followed.
@@ -159,7 +164,7 @@ pub fn written_with(runs: &Runs, steps: Arc<dyn super::durable::Steps>) {
 /// since) promises too, since it has not run the guest since then.
 pub fn answer(runs: &Runs, id: &MachineId, at: Option<u64>, keep: bool) -> Answer {
     let mut here = lock(runs);
-    if !here.ready {
+    if !here.ready || here.opening.contains(id) {
         return Answer::CannotTell;
     }
     match here.guests.get(id).or_else(|| here.ended.get(id)) {
@@ -178,6 +183,29 @@ pub fn answer(runs: &Runs, id: &MachineId, at: Option<u64>, keep: bool) -> Answe
             Answer::DoesNot
         }
     }
+}
+
+/// Marks `id` as having its disks opened here, unless this worker promised
+/// not to run it: then nothing of it is to be opened. While it is marked,
+/// whether its guest runs here cannot be told, so nothing is promised.
+pub fn begin_opening(runs: &Runs, id: &MachineId) -> anyhow::Result<()> {
+    let mut here = lock(runs);
+    if here.promised.contains_key(id) {
+        bail!(
+            "this worker said it does not run the machine, and the cluster has not placed it here anew: its disks are not opened here"
+        );
+    }
+    here.opening.insert(id.clone());
+    Ok(())
+}
+
+/// `id`'s disks are no longer being opened here.
+pub fn opening(runs: &Runs, id: &MachineId, opening: bool) {
+    let mut here = lock(runs);
+    match opening {
+        true => here.opening.insert(id.clone()),
+        false => here.opening.remove(id),
+    };
 }
 
 /// Refuses whatever this worker would take of `id` (what is sent of it, or
