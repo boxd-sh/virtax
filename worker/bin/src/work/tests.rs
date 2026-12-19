@@ -24,6 +24,7 @@ mod ahead;
 mod alter;
 mod arrived;
 mod back;
+mod behind;
 mod fabric;
 
 /// A worker's peers as the tests serve them: what `Peers` answers, and a
@@ -5381,6 +5382,7 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
     use crate::proto::workers_server::Workers;
     let expect = || {
         tonic::Request::new(crate::proto::ExpectRequest {
+            position: 0,
             assets: false,
             attempt: String::new(),
             machine: "m".into(),

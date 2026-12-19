@@ -101,6 +101,11 @@ const STOP_WAITS_AT_MOST: Duration = Duration::from_secs(40);
 /// How long a move asks again a worker it moves to that cannot be reached,
 /// as one that is starting up, before the move is called off.
 const REACHING: Duration = Duration::from_secs(5);
+/// The longest a worker a machine moves to waits to apply the agreed position
+/// at which the worker it moves from saw the move, before it answers from
+/// what it sees: one a position or two behind expects the machine once it
+/// has caught up, rather than refusing it.
+const CATCHING_UP: Duration = Duration::from_secs(5);
 /// The longest the worker a machine moves to may take to say it expects it,
 /// the layers it brings from the pool for it included.
 #[cfg(not(test))]
@@ -2180,6 +2185,41 @@ async fn found_again<C: Cluster, P: Processes>(
         }
         Ok(_) | Err(_) => None,
     }
+}
+
+/// Waits, at most [`CATCHING_UP`], until this worker has applied the agreed
+/// `position`; at once when it has, or when none is given (0). Whether it
+/// has by then.
+async fn caught_up<C: Cluster + ?Sized>(cluster: &C, position: u64) -> bool {
+    if cluster.position() >= position {
+        return true;
+    }
+    let behind = cluster.position();
+    let mut changes = cluster.changes();
+    let reached = tokio::time::timeout(CATCHING_UP, async {
+        while cluster.position() < position {
+            tokio::select! {
+                _ = changes.changed() => {}
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+    })
+    .await
+    .is_ok();
+    match reached {
+        true => tracing::info!(
+            position,
+            behind,
+            "this worker applied the position at which the worker a machine moves from saw the move, and answers it"
+        ),
+        false => tracing::warn!(
+            position,
+            at = cluster.position(),
+            "this worker did not apply within {} s the position at which the worker a machine moves from saw the move: it answers from what it sees",
+            CATCHING_UP.as_secs()
+        ),
+    }
+    reached
 }
 
 fn asked_about(asked: &crate::peers::Asked) -> MachineId {
@@ -6717,7 +6757,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 built,
                 attempt,
                 shows,
-            } => self.expect(&machine, from, built, attempt, shows).await,
+                position,
+            } => {
+                caught_up(&*self.parts.cluster, position).await;
+                self.expect(&machine, from, built, attempt, shows).await
+            }
             Asked::Bring(coming) => self.bring_coming(coming).await,
             Asked::Forget {
                 machine,
@@ -9246,6 +9290,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.attempt = fresh(&id.0);
         self.again = 0;
         self.drop_move_peer(id);
+        let seen_at = self.parts.cluster.position();
         self.progress(id, to, crate::progress::Step::Preparing);
         let built = self.as_built().await;
         let _shows = self.shows(id, built.as_ref()).await;
@@ -9260,6 +9305,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         from: self.shared.node().0,
                         built: built.clone(),
                         attempt: self.attempt.clone(),
+                        position: seen_at,
                     }),
                 )
                 .await
