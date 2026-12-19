@@ -281,6 +281,23 @@ fn other_assets(taken: &SeenName, handed: Option<&SeenName>) -> Status {
     )
 }
 
+/// Whether a device may be plugged into or taken from a machine that runs
+/// here: not on arm64, whose machine would not learn of it; refused before
+/// anything is touched.
+fn plugs_while_running() -> Result<(), Status> {
+    if crate::vm::arch::PLUGS {
+        return Ok(());
+    }
+    Err(failure(
+        Code::Unavailable,
+        "a device is not plugged into or taken from an arm64 machine while it runs yet",
+        "virtax.machine.NoPlugThere",
+        &virtax_machine::proto::NoPlugThere {
+            architecture: virtax_machine::proto::Architecture::Arm64.into(),
+        },
+    ))
+}
+
 fn cannot_show(lacks: Vec<String>) -> Status {
     failure(
         Code::Unavailable,
@@ -1636,6 +1653,9 @@ impl vmm_server::Vmm for Orders {
                 (Phase::Stopped, _) => None,
                 (phase, _) => return Err(wrong_phase(phase)),
             };
+            if running.is_some() {
+                plugs_while_running()?;
+            }
             match plug {
                 proto::plug_request::Plug::Block(proto::PlugBlock { block, file }) => {
                     let block = block
@@ -1716,6 +1736,9 @@ impl vmm_server::Vmm for Orders {
                 (Phase::Stopped, _) => None,
                 (phase, _) => return Err(wrong_phase(phase)),
             };
+            if running.is_some() {
+                plugs_while_running()?;
+            }
             let (kind, name) = match &unplug {
                 proto::unplug_request::Unplug::Block(name) => {
                     if held.machine.boot.block.as_str() == name {

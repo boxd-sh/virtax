@@ -454,3 +454,64 @@ async fn a_size_given_before_a_storage_restart_is_given_again() {
     .expect("the size is given again to the storage server started again");
     trial.end().await;
 }
+
+/// A vmm that will not plug a device into its running machine (an arm64 one,
+/// NoPlugThere): the disk is not plugged, nothing else is done to the
+/// machine, and its words are what holds the machine back, as the worker says
+/// them to the cluster.
+#[tokio::test]
+async fn a_disk_an_arm64_vmm_will_not_plug_while_its_machine_runs_holds_the_machine_back_in_its_words()
+ {
+    let trial = running_named("m-arm", None).await;
+    let (local, processes) = (trial.local.clone(), trial.processes.clone());
+    until_did(&processes, "m-arm", |did| {
+        did.contains(&began(&["eth0"], &[]))
+    })
+    .await;
+    processes
+        .running
+        .lock()
+        .unwrap()
+        .values()
+        .for_each(|(_, vmm)| vmm.0.lock().unwrap().refuses_plugs = true);
+    change_named(&local, "m-arm", &|m| {
+        m.disks.push(Disk {
+            name: "data".into(),
+            volume: "m-arm.data".into(),
+        });
+        m.begin = Some(begin_mounting("m-arm", &["data"]));
+    });
+    let id = MachineId::from("m-arm");
+    let said = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let told = crate::waiting::told(&id);
+            if let Some(said) = told
+                .into_iter()
+                .flatten()
+                .find(|said| said.contains("disk data cannot be added"))
+            {
+                return said;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the machine is not held back: told {:?}, did {:?}",
+            crate::waiting::told(&id),
+            did_of(&processes, "m-arm")
+        )
+    });
+    assert!(
+        said.contains("disk data cannot be added")
+            && said.contains(
+                "a device is not plugged into or taken from an arm64 machine while it runs yet"
+            ),
+        "{said}"
+    );
+    assert!(
+        !did_of(&processes, "m-arm").contains(&Did::Plugged("data".into())),
+        "the disk is not plugged"
+    );
+}

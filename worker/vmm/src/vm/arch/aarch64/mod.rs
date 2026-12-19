@@ -70,6 +70,9 @@ mod machine {
         vm
     }
     pub const PROCESSORS_FIRST: bool = true;
+    /// A running machine is not told of a device plugged in or taken away
+    /// yet: plug and unplug are refused while it runs (NoPlugThere).
+    pub const PLUGS: bool = false;
     /// A restored machine's GIC and ITS are set back before its devices take
     /// their message routes and their backends their call fds: an MSI the
     /// ITS cannot yet translate is lost (arm-vgic-its.rst, ITS Restore
