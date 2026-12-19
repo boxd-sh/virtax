@@ -156,16 +156,25 @@ async fn settle(
     }
 }
 
-/// A move has arrived once a read shows the machine arriving elsewhere from the worker it was moving to: a drain or a
-/// second move took it on from there, which it can only be once it had landed there.
+/// Whether a read shows the move to `to` landed, whatever is asked of the machine afterwards: on `to` and no longer
+/// arriving there, so the move can no longer be undone; or arriving elsewhere from `to`, which it can only be once it
+/// had landed there.
+fn landed(now: &Machine, to: &NodeName) -> bool {
+    (now.on.as_ref() == Some(to) && now.arriving.is_none()) || now.arriving.as_ref() == Some(to)
+}
+
+/// A move's landing is judged before any call-off: a call-off that stands with the machine landed is a later
+/// operation's, or this move's own before the worker it went to said it runs the machine there. While the machine is
+/// still arriving where it went, nothing is decided, and a call-off ends the wait only once it is brought back.
 fn judged(now: Machine, until: &Until, asked: Option<Doing>) -> Option<Arrival> {
-    if let Until::Moved(Some(to)) = until
-        && now.arriving.as_ref() == Some(to)
-    {
-        return Some(Arrival::Arrived(now));
-    }
+    let arriving_there = match until {
+        Until::Moved(Some(to)) if landed(&now, to) => return Some(Arrival::Arrived(now)),
+        Until::Moved(Some(to)) => now.on.as_ref() == Some(to),
+        _ => false,
+    };
     if let Some(off) = &now.called_off
         && Some(off.doing) == asked
+        && !arriving_there
     {
         let (doing, why) = (off.doing, off.why.clone());
         return Some(Arrival::CalledOff {
@@ -181,10 +190,9 @@ fn judged(now: Machine, until: &Until, asked: Option<Doing>) -> Option<Arrival> 
         Until::Moved(_) if !matches!(now.wanted, Phase::Running | Phase::Paused) => {
             Some(Arrival::Overtaken(now))
         }
-        Until::Moved(to)
+        Until::Moved(None)
             if now.moving.is_none()
                 && now.arriving.is_none()
-                && to.as_ref().is_none_or(|to| now.on.as_ref() == Some(to))
                 && matches!(now.phase, Phase::Running | Phase::Paused) =>
         {
             Some(Arrival::Arrived(now))

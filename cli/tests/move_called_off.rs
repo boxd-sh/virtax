@@ -40,13 +40,20 @@ enum After {
     /// Put on worker-1 at the switch and arriving there when read; then
     /// running there, no longer arriving.
     ArrivingThenSettled,
+    /// Arriving on worker-1 with the move's call-off already recorded; then
+    /// brought back to worker-0.
+    ArrivingCalledOffThenBack,
 }
 
 impl After {
     fn says_moved(self) -> bool {
         matches!(
             self,
-            Self::DrainedOn | Self::MovingOn | Self::ArrivingThenBack | Self::ArrivingThenSettled
+            Self::DrainedOn
+                | Self::MovingOn
+                | Self::ArrivingThenBack
+                | Self::ArrivingThenSettled
+                | Self::ArrivingCalledOffThenBack
         )
     }
 }
@@ -166,7 +173,11 @@ impl machine::machine_server::Machine for Fake {
         }
         Ok(Response::new(match (self.after, read) {
             (After::ArrivingThenBack | After::ArrivingThenSettled, 1) => arriving_on_worker_1(),
-            (After::ArrivingThenBack, _) => placed(false),
+            (After::ArrivingCalledOffThenBack, 1) => cluster::Placed {
+                called_off: placed(false).called_off,
+                ..arriving_on_worker_1()
+            },
+            (After::ArrivingThenBack | After::ArrivingCalledOffThenBack, _) => placed(false),
             (After::ArrivingThenSettled, _) => cluster::Placed {
                 arriving: None,
                 ..arriving_on_worker_1()
@@ -193,7 +204,9 @@ impl machine::machine_server::Machine for Fake {
                     moving: Some("worker-2".into()),
                     ..placed(false)
                 },
-                After::ArrivingThenBack | After::ArrivingThenSettled => unreachable!(),
+                After::ArrivingThenBack
+                | After::ArrivingThenSettled
+                | After::ArrivingCalledOffThenBack => unreachable!(),
             },
         }))
     }
@@ -361,5 +374,26 @@ async fn a_waited_move_lands_once_its_machine_no_longer_arrives() {
     assert!(
         fake.reads.load(Ordering::SeqCst) >= 3,
         "read once it settled"
+    );
+}
+
+/// While the machine is still arriving where it went, a call-off already
+/// recorded decides nothing: the wait reads again, and ends in the call-off
+/// once the machine is brought back.
+#[tokio::test]
+async fn a_waited_move_still_arriving_with_its_call_off_recorded_reads_again() {
+    let fake = serve_as(After::ArrivingCalledOffThenBack).await;
+    let output = vx(
+        &fake,
+        &["machine", "move", "mch_1", "--to", "worker-1", "--wait"],
+    )
+    .await;
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(4), "out: {printed}\nerr: {said}");
+    assert!(said.contains("the operation was called off"), "{said}");
+    assert!(
+        fake.reads.load(Ordering::SeqCst) >= 3,
+        "read again after the record that arrives"
     );
 }
