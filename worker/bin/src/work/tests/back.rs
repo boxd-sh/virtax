@@ -128,7 +128,6 @@ async fn a_machine_the_cluster_does_not_bring_back_because_the_other_runs_it_is_
 /// sending in flight ends, nothing is sent after it, and the machine runs on
 /// here.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "sending again reports the machine's regions from the worker it moved from, which the cluster refuses from any worker but the machine's (NotItsWorker): it never sends again on a real cluster"]
 async fn a_machine_brought_back_while_it_is_sent_again_is_sent_no_more_and_runs_on_here() {
     let name = "prepared-again-lost-each-time-back-mid";
     let handed = hand_over_ending(name, Some(built()), "worker-0").await;
@@ -468,4 +467,33 @@ async fn a_report_of_a_machine_on_another_worker_is_refused_by_the_apply_and_by_
         .await
         .expect_err("the stand-in refuses it as the cluster does");
     assert!(refused.contains("on worker-1"), "{refused}");
+}
+
+/// The regions of a machine sent again, which the switch let go, are the
+/// worker's to tell that has the machine: the cluster's own apply takes them
+/// from the worker it moved to, and refuses them from the one it moved from.
+#[tokio::test]
+async fn a_machine_s_regions_are_taken_from_the_worker_it_moved_to_and_not_from_the_one_it_left() {
+    let regions = Change::Regions {
+        machine: MachineId::from("mch_back"),
+        regions: vec![crate::state::Region {
+            at: 0,
+            size: 64 * MIB,
+            layers: vec![MemoryLayerName::from("mch_back.1")],
+        }],
+    };
+    let source = Applied::switched("mch_back");
+    assert!(
+        source.decide(regions.clone()).await.is_err(),
+        "the worker it moved from is refused"
+    );
+    let destination = Applied {
+        node: NodeName::from("worker-1"),
+        ..Applied::switched("mch_back")
+    };
+    destination
+        .decide(regions)
+        .await
+        .expect("the worker it moved to tells them");
+    assert!(destination.refused.lock().unwrap().is_empty());
 }

@@ -214,6 +214,7 @@ async fn an_expect_asked_again_keeps_one_vmm_for_the_machine() {
         .client
         .expect(crate::proto::ExpectRequest {
             position: 0,
+            regions: Vec::new(),
             assets: false,
             attempt: String::new(),
             machine: "m".into(),

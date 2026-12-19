@@ -426,6 +426,7 @@ async fn arriving_within(seen: &str, source: Source, within: Duration) -> Arrivi
     client
         .expect(crate::proto::ExpectRequest {
             position: 0,
+            regions: Vec::new(),
             assets: says,
             attempt: String::new(),
             machine: "m".into(),

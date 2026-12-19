@@ -801,21 +801,23 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let started = Instant::now();
         // The switch let go of the machine's regions in the cluster's state;
         // the worker it moved to makes its regions for the pages from them.
-        let regions: Vec<crate::state::Region> = lock(&self.held)
+        // That worker, the one the machine is on, tells them to the cluster:
+        // they go with the expect.
+        let regions: Vec<crate::proto::SentRegion> = lock(&self.held)
             .0
             .get(id)
-            .map(|held| held.regions.iter().map(super::HeldRegion::region).collect())
+            .map(|held| {
+                held.regions
+                    .iter()
+                    .map(super::HeldRegion::region)
+                    .map(|region| crate::proto::SentRegion {
+                        at: region.at,
+                        size: region.size,
+                        layers: region.layers.into_iter().map(|layer| layer.0).collect(),
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
-        if !regions.is_empty() {
-            self.parts
-                .cluster
-                .decide(crate::state::Change::Regions {
-                    machine: id.clone(),
-                    regions,
-                })
-                .await
-                .map_err(|why| anyhow!("its regions are not told to the cluster again: {why}"))?;
-        }
         self.attempt = fresh(&id.0);
         self.again = 0;
         let mut peer = self
@@ -832,6 +834,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 built: None,
                 attempt: self.attempt.clone(),
                 position: self.parts.cluster.position(),
+                regions,
             }),
         )
         .await
