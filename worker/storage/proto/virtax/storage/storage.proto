@@ -251,6 +251,10 @@ message TellSizes {
   // store until then. A server of a build before leaves it unset and never
   // tells it, so a worker holds nothing for it.
   bool answers_known_store = 5;
+  // This server takes OrderPin and OrderUnpin and tells TellPinned. A server
+  // of a build before leaves it unset, and a worker sends it no pin order: it
+  // would refuse it as an order of no kind.
+  bool keeps_pins = 6;
 }
 
 message Told {
@@ -274,7 +278,17 @@ message Told {
     TellSaving saving = 15;
     TellReleased released = 16;
     TellBehind behind = 19;
+    TellPinned pinned = 20;
   }
+}
+
+// How far a layer that was ordered pinned is on this worker's own disk: whole
+// once all of it is there; lacks, when it is not, the room this worker's own
+// disk is short of for it, 0 while it is being fetched.
+message TellPinned {
+  AnyLayer layer = 1;
+  bool whole = 2;
+  uint64 lacks = 3;
 }
 
 // A volume this storage server does not serve: the record has its live
@@ -434,6 +448,19 @@ message OrderForget {
 
 message OrderLocal {}
 
+// Have all of each of these finished layers on this worker's own disk,
+// fetched from the pool behind what machines read, and never let them go for
+// room. Sent only to a server that said keeps_pins.
+message OrderPin {
+  repeated AnyLayer layers = 1;
+}
+
+// Keep these layers as any layer that is in the pool again: while there is
+// room. Sent only to a server that said keeps_pins.
+message OrderUnpin {
+  repeated AnyLayer layers = 1;
+}
+
 message OrderGrow {
   string volume = 1;
   uint64 size = 2;
@@ -473,6 +500,8 @@ message Ordered {
     OrderGrow grow = 10;
     OrderRelease release = 12;
     OrderKnownStore known_store = 20;
+    OrderPin pin = 21;
+    OrderUnpin unpin = 22;
   }
   optional TraceContext trace = 11;
 }
