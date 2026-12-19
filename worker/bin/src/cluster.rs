@@ -549,6 +549,31 @@ fn store(
     Ok(())
 }
 
+impl Local {
+    /// Why the cluster takes `change` from no worker but another: a report of
+    /// a machine the cluster has on a worker, from a worker it is neither on
+    /// nor moving to, as the cluster's own apply refuses it (NotItsWorker).
+    fn not_its_worker(&self, change: &Change) -> Option<String> {
+        let machine = match change {
+            Change::Transition { machine, .. }
+            | Change::Regions { machine, .. }
+            | Change::Moved { machine, .. }
+            | Change::Stayed { machine, .. }
+            | Change::Waiting { machine, .. } => machine,
+            _ => return None,
+        };
+        let state = self.state.lock().expect("the state is not poisoned");
+        let placed = state.machines.get(machine)?;
+        let on = placed.on.as_ref()?;
+        (*on != self.node && placed.moving.as_ref() != Some(&self.node)).then(|| {
+            format!(
+                "machine {machine} is on {on}, not on {}, nor moving to it: its worker reports it",
+                self.node
+            )
+        })
+    }
+}
+
 impl Cluster for Local {
     fn node(&self) -> &NodeName {
         &self.node
@@ -599,6 +624,10 @@ impl Cluster for Local {
             tracing::info!(?change, "dropped as a change of nothing");
             return;
         }
+        if let Some(why) = self.not_its_worker(&change) {
+            tracing::warn!(?change, %why, "the cluster turned a change down");
+            return;
+        }
         match self.change(|state| state.apply(&change)) {
             Ok(Ok(())) => tracing::info!(?change, "registered"),
             Ok(Err(refused)) => {
@@ -610,6 +639,9 @@ impl Cluster for Local {
 
     async fn decide(&self, change: Change) -> Result<(), String> {
         proposing(&reported::reporting(&change));
+        if let Some(why) = self.not_its_worker(&change) {
+            return Err(why);
+        }
         match self.change(|state| state.apply(&change)) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(refused)) => Err(refused.to_string()),
