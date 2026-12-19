@@ -750,18 +750,6 @@ fn a_return_held_behind_a_tail_with_no_place_is_not_room_on_its_way() {
             .map(|at| (*at, at + 100))
             .collect(),
     );
-    // The push holds the tail's first place before the pool is filled: a
-    // segment behind, the layer is one short of its room, which is the next
-    // test's state, not this one's.
-    let mut moving = Moving::traced(&source, "v-0");
-    loop {
-        let now = stats(&source, "v-0");
-        if now.unplaced < 3 {
-            break;
-        }
-        moving.goes_on("the push placing the tail's first segment", &now);
-        thread::sleep(Duration::from_millis(2));
-    }
     fill_to(&place, KEPT);
     held.let_go();
     // The guest writes once the layer has seen the pool short, as a look
