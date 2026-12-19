@@ -405,6 +405,12 @@ fn a_named_worker_that_leaves_drops_out_of_the_pin_and_the_last_takes_it_away() 
         "pinned to nobody, it is pinned no longer"
     );
     assert!(is_pinned(&state, "d2"), "a pin to all stays");
+    worker(&mut state, "w3", Architecture::X8664, Some(10 * SEGMENT));
+    assert_eq!(
+        pinned_to(&state, "w3"),
+        [PinnedTo::Disk(String::from("d2"))],
+        "d1 never becomes pinned to every worker for it"
+    );
 }
 
 #[test]
