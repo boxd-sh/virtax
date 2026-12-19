@@ -321,8 +321,8 @@ async fn a_machine_started_with_two_nets() {
     LOGS.call_once(virtax_program::logs);
     let directory = tempfile::tempdir().expect("a directory");
     let (vm, channel) = booted(&[MAIN, SIDE], &[("main", "vxt0"), ("side", "vxt1")], directory.path()).await;
-    wait_links(&channel, 2).await;
     begin(&channel, &[MAIN, SIDE]).await;
+    wait_links(&channel, 2).await;
     routes(&channel, "started with main and side").await;
     begin(&channel, &[MAIN, SIDE]).await;
     routes(&channel, "a second begin with both").await;
