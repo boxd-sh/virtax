@@ -3200,6 +3200,7 @@ struct Recorded {
     local: Local,
     registered: Mutex<Vec<Change>>,
     full: std::sync::atomic::AtomicBool,
+    no_piece: Mutex<Option<String>>,
 }
 
 impl Cluster for Recorded {
@@ -3222,6 +3223,10 @@ impl Cluster for Recorded {
     fn register(&self, change: Change) {
         self.registered.lock().unwrap().push(change.clone());
         self.local.register(change);
+    }
+
+    fn no_piece(&self) -> Option<String> {
+        self.no_piece.lock().unwrap().clone()
     }
 
     async fn decide(&self, change: Change) -> Result<(), String> {
@@ -3267,6 +3272,7 @@ fn recorded(directory: &Path) -> Arc<Recorded> {
         .unwrap(),
         registered: Mutex::new(Vec::new()),
         full: std::sync::atomic::AtomicBool::new(false),
+        no_piece: Mutex::new(None),
     })
 }
 
@@ -5385,6 +5391,7 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
     let expect = || {
         tonic::Request::new(crate::proto::ExpectRequest {
             position: 0,
+            regions: Vec::new(),
             assets: false,
             attempt: String::new(),
             machine: "m".into(),

@@ -2784,6 +2784,11 @@ fn the_log_kept_for_a_follower_is_given_back_once_the_keep_lapses() {
         at.saturating_sub(from) / SEGMENT
             < u64::from(virtax_storage::engine::KEPT_FOR_FOLLOWER_MOST)
     };
+    // A write of 2 MiB may carry the log's end further than its own bytes:
+    // one that does not fit what is left of its segment begins the next,
+    // behind a header, and the cleaner may copy as much as was written. So
+    // the test writes on only while two segments more stay within.
+    const MARGIN: u64 = 2 * SEGMENT;
     let kept_at = Instant::now();
     assert!(source.keep_log_for(&volume, &LayerName::from("v-0"), from, KEPT));
     let kept_for_it = |stats: &virtax_storage::engine::LogStats| {
@@ -2801,7 +2806,7 @@ fn the_log_kept_for_a_follower_is_given_back_once_the_keep_lapses() {
         settle(&source);
         kept = stats(&source, "v-0");
         if kept.kept_for_follower > 0
-            || !within(pushed(&place, "v-0") + 2 * MIB)
+            || !within(pushed(&place, "v-0") + MARGIN)
             || kept_at.elapsed() > KEPT / 2
         {
             break;
@@ -2827,7 +2832,7 @@ fn the_log_kept_for_a_follower_is_given_back_once_the_keep_lapses() {
     );
     thread::sleep(KEPT.saturating_sub(kept_at.elapsed()) + Duration::from_millis(100));
     let lapsed = tokio_free_until(Duration::from_secs(20), || {
-        if within(pushed(&place, "v-0") + 2 * MIB) {
+        if within(pushed(&place, "v-0") + MARGIN) {
             overwrite(&mut model, &disk, 1, 2 * MIB);
             disk.flush().expect("a flush");
         }
@@ -2840,9 +2845,10 @@ fn the_log_kept_for_a_follower_is_given_back_once_the_keep_lapses() {
         "the lapsed keep's segments are given back and nothing is kept: {:?}",
         stats(&source, "v-0")
     );
+    let (pushed, now) = (pushed(&place, "v-0"), stats(&source, "v-0"));
     assert!(
-        within(pushed(&place, "v-0")),
-        "given back with the follower still within what is kept for one"
+        within(pushed),
+        "given back with the follower still within what is kept for one: read from {from}, pushed {pushed}, {now:?}"
     );
     model.check(&disk);
 }
@@ -3245,4 +3251,641 @@ fn a_follow_into_the_next_segment_reads_one_block_where_the_batches_end() {
         [4096],
         "one block where the batches end"
     );
+}
+
+/// A file pool whose next checkpoint header, once armed, is held until let
+/// go: the place is granted to the layer, and reads as nothing meanwhile.
+struct CheckpointHeaderHeld {
+    pool: Arc<FilePool>,
+    armed: AtomicBool,
+    holding: Mutex<bool>,
+    let_go: std::sync::Condvar,
+}
+
+impl CheckpointHeaderHeld {
+    fn new(pool: Arc<FilePool>) -> Self {
+        Self {
+            pool,
+            armed: AtomicBool::new(false),
+            holding: Mutex::new(false),
+            let_go: std::sync::Condvar::new(),
+        }
+    }
+
+    fn holds(&self) -> bool {
+        *self.holding.lock().expect("holding")
+    }
+
+    fn release(&self) {
+        *self.holding.lock().expect("holding") = false;
+        self.let_go.notify_all();
+    }
+}
+
+impl PoolIo for CheckpointHeaderHeld {
+    fn size(&self) -> u64 {
+        self.pool.size()
+    }
+    fn refresh(&self) -> Result<u64, PoolFailure> {
+        self.pool.refresh()
+    }
+    fn block(&self) -> u32 {
+        self.pool.block()
+    }
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        self.pool.read(at, into)
+    }
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        let checkpoint_header = data.len() > 6 && &data[..4] == b"VXSG" && data[6] == 5;
+        if checkpoint_header && self.armed.swap(false, Ordering::SeqCst) {
+            let mut holding = self.holding.lock().expect("holding");
+            *holding = true;
+            while *holding {
+                holding = self.let_go.wait(holding).expect("holding");
+            }
+        }
+        self.pool.write(at, data)
+    }
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        self.pool.write_zeroes(at, len)
+    }
+    fn flush(&self) -> Result<(), PoolFailure> {
+        self.pool.flush()
+    }
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        self.pool.read_then(at, len, done);
+    }
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        self.pool.write_then(at, data, done);
+    }
+}
+
+/// A place granted to a live layer for a checkpoint slot is read by the
+/// worker following it before the slot's header is written there: the
+/// follower reads it again once it is, and when the volume passes to it, it
+/// carries on in the same slot's place and begins no second one; a third
+/// worker opens the layer and reads it as written.
+#[test]
+fn a_place_read_before_its_header_was_written_is_read_again_and_its_slot_carried_on() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let pool = Arc::new(CheckpointHeaderHeld::new(Arc::clone(&place.pool)));
+    let source = place.worker_on("worker-0", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    let disk = source.warm(&volume).expect("warm");
+    let destination = place.worker("worker-1");
+    destination.follow(&volume, None).expect("a follow");
+    pool.armed.store(true, Ordering::SeqCst);
+    // Written a MiB at a time until the slot's header is held, and no more:
+    // the follower is then as far as what is pushed.
+    let writing = {
+        let (disk, pool) = (Arc::clone(&disk), Arc::clone(&pool));
+        thread::spawn(move || {
+            let mut round = 0u64;
+            while !pool.holds() && round < 400 {
+                model.write(
+                    &disk,
+                    (round % 8) * MIB,
+                    &pattern(300 + round, MIB as usize),
+                );
+                disk.flush().expect("a flush");
+                round += 1;
+            }
+            model
+        })
+    };
+    let since = Instant::now();
+    while !pool.holds() {
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "a checkpoint slot is granted and its header written"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    // The follower's read of the layer's places while the slot's header is
+    // not written, its last before the take-over: the place reads as
+    // nothing.
+    destination
+        .follow(&volume, Some(stats(&source, "v-0").pushed))
+        .expect("a follow while the header is held");
+    pool.release();
+    let mut model = writing.join().expect("the writes");
+    settle(&source);
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    let taken = destination
+        .take_over(&volume, &released.tail, false)
+        .expect("a take over");
+    source.give_up_volume(&volume).expect("given up");
+    // Written on until it has written checkpoints in both slots.
+    let first = stats(&destination, "v-0").checkpoint;
+    let mut written = BTreeSet::new();
+    for round in 0..40u64 {
+        scribble(&mut model, &taken, 500 + round, 150);
+        overwrite(&mut model, &taken, 4, MIB);
+        taken.flush().expect("a flush");
+        settle(&destination);
+        let now = stats(&destination, "v-0").checkpoint;
+        if now != first {
+            written.insert(now);
+        }
+        if written.len() >= 3 {
+            break;
+        }
+    }
+    assert!(
+        written.len() >= 3,
+        "it wrote checkpoints in both slots: {written:?}"
+    );
+    assert!(
+        stats(&destination, "v-0").checkpoint > released.tail.end,
+        "the worker it passed to wrote a checkpoint of its own"
+    );
+    model.check(&taken);
+    destination.stop();
+    source.stop();
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-2"));
+    let third = place.worker("worker-2");
+    model.check(
+        &third
+            .warm(&volume)
+            .expect("one place for each checkpoint slot"),
+    );
+}
+
+/// A file pool that counts reads of a segment's first block, a header, once
+/// asked to.
+struct HeadersCounted {
+    pool: Arc<FilePool>,
+    segment: u64,
+    counting: AtomicBool,
+    read: Mutex<BTreeSet<u64>>,
+}
+
+impl PoolIo for HeadersCounted {
+    fn size(&self) -> u64 {
+        self.pool.size()
+    }
+    fn refresh(&self) -> Result<u64, PoolFailure> {
+        self.pool.refresh()
+    }
+    fn block(&self) -> u32 {
+        self.pool.block()
+    }
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        self.pool.read(at, into)
+    }
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        self.pool.write(at, data)
+    }
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        self.pool.write_zeroes(at, len)
+    }
+    fn flush(&self) -> Result<(), PoolFailure> {
+        self.pool.flush()
+    }
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        if self.counting.load(Ordering::SeqCst) && at.is_multiple_of(self.segment) && len == 4096 {
+            self.read.lock().expect("read").insert(at);
+        }
+        self.pool.read_then(at, len, done);
+    }
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        self.pool.write_then(at, data, done);
+    }
+}
+
+/// A worker that takes a volume over trusts nothing it read of the live
+/// layer while another worker wrote it: the take-over reads the header of
+/// every place the layer holds again, so that a place granted again since,
+/// read under its life before's header as a segment of the log or another
+/// checkpoint slot, is taken as it is now.
+#[test]
+fn a_take_over_reads_every_place_of_the_live_layer_again() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let counted = Arc::new(HeadersCounted {
+        pool: Arc::clone(&place.pool),
+        segment: place.segment,
+        counting: AtomicBool::new(false),
+        read: Mutex::new(BTreeSet::new()),
+    });
+    let destination = place.worker_on("worker-1", Arc::clone(&counted) as Arc<dyn PoolIo>);
+    destination.follow(&volume, None).expect("a follow");
+    for round in 0..4u64 {
+        scribble(&mut model, &disk, 700 + round, 150);
+        overwrite(&mut model, &disk, 4, MIB);
+        disk.flush().expect("a flush");
+        destination
+            .follow(&volume, Some(pushed(&place, "v-0")))
+            .expect("a follow on");
+    }
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    let held: BTreeSet<u64> = held_by(&place, "worker-1", "v-0")
+        .into_iter()
+        .map(|(_, at)| at)
+        .collect();
+    counted.counting.store(true, Ordering::SeqCst);
+    let taken = destination
+        .take_over(&volume, &released.tail, false)
+        .expect("a take over");
+    counted.counting.store(false, Ordering::SeqCst);
+    let read = counted.read.lock().expect("read").clone();
+    assert!(
+        held.is_subset(&read),
+        "every place of the layer read again: held {held:?}, read {read:?}"
+    );
+    model.check(&taken);
+    source.give_up_volume(&volume).expect("given up");
+    destination.stop();
+    source.stop();
+}
+
+/// A live layer left with two places for its checkpoint slot's first
+/// segment (the newer checkpoint in the second) passes to the worker that
+/// follows it: that worker, its writer from the take-over, settles the slot
+/// from the newer, gives the other place back once it carries the layer on,
+/// and a third worker opens it as written.
+#[test]
+fn a_take_over_settles_a_checkpoint_slot_with_two_places_from_the_newer() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(8 * MIB);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let destination = place.worker("worker-1");
+    written_through_checkpoints(&source, &mut model, &disk, 2, 10);
+    destination
+        .follow(&volume, Some(pushed(&place, "v-0")))
+        .expect("a follow");
+    let (had, second) = source
+        .checkpoint_slot_twice(&volume, virtax_storage::engine::Twice::Newer)
+        .expect("a second place");
+    written_through_checkpoints(&source, &mut model, &disk, 1, 40);
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    let told = place.record.told().len();
+    let taken = destination
+        .take_over(&volume, &released.tail, false)
+        .expect("a take over settles the slot");
+    model.check(&taken);
+    let given = given_back_since(&place, told);
+    assert!(
+        given.contains(&had),
+        "the older checkpoint's place is given back: {given:?}"
+    );
+    assert!(
+        !given.contains(&second),
+        "the newer checkpoint's place is kept: {given:?}"
+    );
+    source.give_up_volume(&volume).expect("given up");
+    settle(&destination);
+    destination.stop();
+    source.stop();
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-2"));
+    let third = place.worker("worker-2");
+    model.check(&third.warm(&volume).expect("opened elsewhere"));
+    third.stop();
+}
+
+/// No two segments of `engine`'s log of v-0 name one place: a place is one
+/// segment's at a time.
+fn one_segment_a_place(engine: &Engine, when: &str) {
+    let places = engine.log_places(&LayerName::from("v-0"));
+    let mut seen: std::collections::BTreeMap<(PoolName, u64), u32> =
+        std::collections::BTreeMap::new();
+    for (ordinal, on, at) in &places {
+        if let Some(other) = seen.insert((on.clone(), *at), *ordinal) {
+            panic!(
+                "{when}: segments {other} and {ordinal} of the log both name {on}@{at}: {places:?}"
+            );
+        }
+    }
+}
+
+/// A pool that remembers the segments it was asked to read, in order.
+struct LastRead {
+    pool: Arc<FilePool>,
+    segment: u64,
+    read: Mutex<Vec<u64>>,
+}
+
+impl LastRead {
+    fn seen(&self, at: u64) {
+        self.read.lock().expect("read").push(at - at % self.segment);
+    }
+}
+
+impl PoolIo for LastRead {
+    fn size(&self) -> u64 {
+        self.pool.size()
+    }
+
+    fn refresh(&self) -> Result<u64, PoolFailure> {
+        self.pool.refresh()
+    }
+
+    fn block(&self) -> u32 {
+        self.pool.block()
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        self.seen(at);
+        self.pool.read(at, into)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        self.pool.write(at, data)
+    }
+
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        self.pool.write_zeroes(at, len)
+    }
+
+    fn flush(&self) -> Result<(), PoolFailure> {
+        self.pool.flush()
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        self.seen(at);
+        self.pool.read_then(at, len, done);
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        self.pool.write_then(at, data, done);
+    }
+}
+
+/// A segment the writer gives back after its follower's last look, the one
+/// the follower read last, is granted again to the layer once the follower
+/// has taken it over. The take-over keeps of what it read before only what
+/// it reads again, so the old ordinal goes with the old life of the place:
+/// when that ordinal is judged dead, nothing is given back for it, and the
+/// segment that holds the place now stays the layer's. A third worker that
+/// follows the layer and takes it over reads it as written.
+#[test]
+fn a_segment_given_back_after_the_followers_last_look_is_never_given_back_again_for_another() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    const DISK: u64 = 8 * MIB;
+    place
+        .record
+        .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(DISK);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let read = Arc::new(LastRead {
+        pool: Arc::clone(&place.pool),
+        segment: place.segment,
+        read: Mutex::new(Vec::new()),
+    });
+    let destination = place.worker_on("worker-1", Arc::clone(&read) as Arc<dyn PoolIo>);
+    let _watch = watch(
+        "a segment given back after the follower's last look",
+        Duration::from_secs(240),
+        &place,
+        &[],
+    );
+    // 1. The follower reads the log as it is.
+    model.write(&disk, 0, &pattern(1, DISK as usize));
+    disk.flush().expect("a flush");
+    assert!(source.settle(Duration::from_secs(60)));
+    destination
+        .follow(&volume, Some(pushed(&place, "v-0")))
+        .expect("a follow");
+    let followed = std::mem::take(&mut *read.read.lock().expect("read"));
+    assert!(!followed.is_empty(), "the follower read");
+    // 2. The writer writes everything over and gives back what no read
+    // reaches any more; the follower does not look again. The place given
+    // back that the follower read last, a segment of the log near where its
+    // replay ends (a checkpoint slot is never given back), is the stale one.
+    let told = place.record.told().len();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut round = 0;
+    let stale = loop {
+        let given: Vec<u64> = given_back_since(&place, told)
+            .into_iter()
+            .map(|(_, at)| at)
+            .collect();
+        if let Some(stale) = followed.iter().rev().find(|at| given.contains(at)) {
+            break *stale;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the writer gives back a segment the follower read"
+        );
+        model.write(&disk, 0, &pattern(2 + round, DISK as usize));
+        disk.flush().expect("a flush");
+        assert!(source.settle(Duration::from_secs(60)));
+        round += 1;
+    };
+    // 3. The follower takes the layer over.
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    let taken = destination
+        .take_over(&volume, &released.tail, false)
+        .expect("a take over");
+    one_segment_a_place(&destination, "after the take-over");
+    model.check(&taken);
+    source.give_up_volume(&volume).expect("given up");
+    // 4. The place given back is the lowest free one, which a grant takes
+    // first: the new writer's next segment takes it.
+    {
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            if segment.usage == Use::Free && segment.at < stale {
+                segment.usage = Use::Held {
+                    by: NodeName::from("worker-9"),
+                    layer: AnyLayer::Disk(LayerName::from("other-0")),
+                };
+            }
+        }
+    }
+    for round in 0..4u64 {
+        model.write(&taken, 0, &pattern(20 + round, DISK as usize));
+        taken.flush().expect("a flush");
+        assert!(destination.settle(Duration::from_secs(60)));
+    }
+    model.check(&taken);
+    one_segment_a_place(&destination, "after the new writer wrote on");
+    let held = held_by(&place, "worker-1", "v-0");
+    for (ordinal, on, at) in destination.log_places(&LayerName::from("v-0")) {
+        assert!(
+            held.contains(&(on.clone(), at)),
+            "segment {ordinal} of the log at {on}@{at} is held for the layer: {held:?}"
+        );
+    }
+    // 5. A third worker follows the layer from the pool and takes it over.
+    let third = place.worker("worker-2");
+    third
+        .follow(&volume, Some(pushed(&place, "v-0")))
+        .expect("the layer is followed from the pool");
+    let released = destination
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-0", "worker-1", "worker-2");
+    let again = third
+        .take_over(&volume, &released.tail, false)
+        .expect("the layer is taken over from the pool");
+    model.check(&again);
+    destination.give_up_volume(&volume).expect("given up");
+    third.stop();
+    destination.stop();
+    source.stop();
+}
+
+/// v-0 written on worker-0 in distinct MiBs (every segment stays reached)
+/// and checkpointed past its first segment, followed on worker-1, then let
+/// go of for a switch to it: the model, the source, the follower, the tail
+/// it was let go at, and segment 0's place with what the record has there.
+#[allow(clippy::type_complexity)]
+fn followed_then_let_go(
+    place: &Place,
+) -> (
+    Model,
+    Arc<Engine>,
+    Arc<Engine>,
+    virtax_storage::engine::Released,
+    (PoolName, u64),
+    Use,
+) {
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    for at in 0..12u64 {
+        model.write(&disk, at * MIB, &pattern(at + 1, MIB as usize));
+    }
+    disk.flush().expect("a flush");
+    settle(&source);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while source
+        .log_stats(&LayerName::from("v-0"))
+        .is_none_or(|stats| stats.checkpoint < place.segment)
+    {
+        assert!(Instant::now() < deadline, "a checkpoint past segment 0");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let (_, on, at) = source
+        .log_places(&LayerName::from("v-0"))
+        .into_iter()
+        .find(|(ordinal, _, _)| *ordinal == 0)
+        .expect("segment 0 of the log has a place");
+    let destination = place.worker("worker-1");
+    destination
+        .follow(&volume, Some(pushed(place, "v-0")))
+        .expect("a follow");
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(place, "v-0", "worker-0", "worker-1");
+    let usage = place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .segments
+        .iter()
+        .find(|segment| segment.on == on && segment.at == at)
+        .map(|segment| segment.usage.clone())
+        .expect("the place in the record");
+    (model, source, destination, released, (on, at), usage)
+}
+
+/// A take-over while segment 0 of the log, which the follower's map reaches
+/// below where it read from, has no place in the worker's first answers (a
+/// view behind): tried again, the volume asked again, it opens once a later
+/// answer names it, and reads as written.
+#[test]
+fn a_take_over_whose_segment_has_no_place_in_the_first_answers_opens_once_a_later_one_names_it() {
+    let place = Place::small();
+    let (model, source, destination, released, lost, usage) = followed_then_let_go(&place);
+    record_at(&place, &lost, Use::Free);
+    let asked = place.record.state.lock().expect("record").volume_asks;
+    let giving = {
+        let state = Arc::clone(&place.record.state);
+        let lost = lost.clone();
+        thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while state.lock().expect("record").volume_asks == asked {
+                assert!(Instant::now() < deadline, "the volume is asked");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let mut state = state.lock().expect("record");
+            for segment in &mut state.segments {
+                if segment.on == lost.0 && segment.at == lost.1 {
+                    segment.usage = usage.clone();
+                }
+            }
+        })
+    };
+    let taken = destination
+        .take_over(&VolumeName::from("v"), &released.tail, false)
+        .expect("taken over once the place is named");
+    giving.join().expect("the place given in a later answer");
+    model.check(&taken);
+    source
+        .give_up_volume(&VolumeName::from("v"))
+        .expect("given up");
+}
+
+/// The same take-over when the place is never named: refused at the bound,
+/// naming the segment, and the follower is left as it was: once the place is
+/// named, a second take-over opens and reads as written.
+#[test]
+fn a_take_over_whose_segment_never_has_a_place_is_refused_at_the_bound_and_can_be_taken_over_again()
+{
+    let place = Place::small();
+    let (model, source, destination, released, lost, usage) = followed_then_let_go(&place);
+    record_at(&place, &lost, Use::Free);
+    destination.asking_again_at_most(Duration::from_secs(1));
+    let asked = place.record.state.lock().expect("record").volume_asks;
+    match destination.take_over(&VolumeName::from("v"), &released.tail, false) {
+        Err(EngineError::Unplaced { layer, segments }) => {
+            assert_eq!(layer, LayerName::from("v-0"));
+            assert_eq!(segments, vec![0], "the segment is named");
+        }
+        Ok(_) => panic!("taken over with a segment no place holds"),
+        Err(other) => panic!("refused, but not for what it lacks: {other}"),
+    }
+    assert!(
+        place.record.state.lock().expect("record").volume_asks > asked + 1,
+        "the volume is asked again before the take-over is refused"
+    );
+    record_at(&place, &lost, usage);
+    let taken = destination
+        .take_over(&VolumeName::from("v"), &released.tail, false)
+        .expect("the follower, as it was, is taken over once the place is named");
+    model.check(&taken);
+    source
+        .give_up_volume(&VolumeName::from("v"))
+        .expect("given up");
 }

@@ -12,6 +12,13 @@ pub(super) static RUNS_ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Every machine the source asked the cluster to have back, in order.
 pub(super) static BROUGHT_BACK: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// For each expect worker-1 was asked, its machine and how many regions it
+/// carried for worker-1 to tell the cluster.
+pub(super) static EXPECT_REGIONS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+
+/// The machines whose move was called off in the cluster, as each was.
+pub(super) static CALLED_OFF: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 /// The workers a test holds up, by the path their peer is served at: why,
 /// and the view each keeps while the cluster goes on without it.
 static HELD: Mutex<BTreeMap<PathBuf, (String, Arc<State>)>> = Mutex::new(BTreeMap::new());
@@ -126,6 +133,14 @@ impl Cluster for Peered {
     }
 
     async fn decide(&self, change: Change) -> Result<(), String> {
+        if let Change::Stayed {
+            machine,
+            doing: crate::state::Doing::Move,
+            ..
+        } = &change
+        {
+            CALLED_OFF.lock().unwrap().push(machine.0.clone());
+        }
         let decided = self.local.decide(change).await;
         match (decided, self.held()) {
             (Ok(()), Some(held)) => Err(format!("{}: {held}", crate::real::AGREED_WHILE_HELD)),
@@ -356,6 +371,10 @@ pub(super) async fn hand_over_shaped(
         Some(here) => peers.processors(here),
         None => peers,
     };
+    let peers = match super::shown::msrs_for(name) {
+        Some(here) => peers.msrs(here),
+        None => peers,
+    };
     let peer_serving = {
         let (at, stop, taken) = (peer_at.clone(), stop.clone(), Arc::clone(&taken));
         tokio::spawn(async move {
@@ -396,8 +415,16 @@ pub(super) async fn hand_over_shaped(
                         comings.lock().unwrap().push(coming);
                     }
                     crate::peers::Asked::Expect {
-                        built, shows: said, ..
+                        machine,
+                        built,
+                        shows: said,
+                        regions,
+                        ..
                     } => {
+                        EXPECT_REGIONS
+                            .lock()
+                            .unwrap()
+                            .push((machine.0.clone(), regions.len()));
                         expected.lock().unwrap().push(built);
                         shows.lock().unwrap().push(said);
                     }
@@ -858,6 +885,7 @@ async fn the_worker_a_machine_moves_to_is_told_how_its_vmm_here_has_it_built() {
         }],
         assets: Some("the assets the machine sees".into()),
         shown: "leaf 0x7.0 Ebx 0x1".into(),
+        msrs: vec![0x10, 0x1db],
     };
     let Handed {
         expected, shows, ..

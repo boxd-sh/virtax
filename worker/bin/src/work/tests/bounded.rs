@@ -278,6 +278,7 @@ async fn a_hand_over_taken_up_after_the_move_was_forgotten_takes_nothing() {
     let expect = || {
         tonic::Request::new(crate::proto::ExpectRequest {
             position: 0,
+            regions: Vec::new(),
             assets: false,
             attempt: String::new(),
             machine: "m".into(),
@@ -429,6 +430,7 @@ async fn a_hand_over_taken_up_before_the_move_is_forgotten_leaves_nothing_once_i
     let expect = || {
         tonic::Request::new(crate::proto::ExpectRequest {
             position: 0,
+            regions: Vec::new(),
             assets: false,
             attempt: String::new(),
             machine: "m".into(),

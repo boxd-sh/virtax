@@ -171,18 +171,14 @@ fn write_on(socket: &Path, writing: &AtomicBool) -> Vec<Instant> {
     answered
 }
 
-/// The reserve below which a storage server's writes wait for room, set
-/// under the size of the file system its test's local store is on, so that
-/// the test measures the stop and not the room.
+/// The reserve below which a storage server's writes wait for room: 1 MiB,
+/// as carry's tests set it, so that the test measures the stop and not the
+/// room. The reserve is one for the whole process, and its tests run side by
+/// side: a quarter of the temp file system, as was set here, is more than is
+/// free on a host whose temp file system is fuller than three quarters, and
+/// held another test's writes waiting for room.
 fn reserve_under_the_temp_directory() {
-    let path = std::ffi::CString::new(std::env::temp_dir().as_os_str().as_encoded_bytes())
-        .expect("a path");
-    // SAFETY: statvfs fills the struct it is given from a nul-terminated path.
-    let mut seen: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: as above.
-    assert_eq!(unsafe { libc::statvfs(path.as_ptr(), &mut seen) }, 0);
-    let total = seen.f_blocks.saturating_mul(seen.f_frsize);
-    virtax_storage::reserve_for_tests(total / 4);
+    virtax_storage::reserve_for_tests(1 << 20);
 }
 
 /// Stops a server whose disk a machine writes, or no machine, and answers

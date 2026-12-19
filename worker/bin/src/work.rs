@@ -1367,7 +1367,7 @@ struct Back {
 }
 
 enum Job {
-    Ask(crate::peers::Asking),
+    Ask(Box<crate::peers::Asking>),
     Leave,
     /// The still copy of a machine that moved to `to`, which lost what was
     /// sent of it: sent again, whole.
@@ -2477,7 +2477,7 @@ fn say_reset(id: &MachineId, reset: &[String]) {
 }
 
 async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
-    let answer = tokio::time::timeout(ASKING, orders.holding(vmm::HoldingRequest {}))
+    let answer = tokio::time::timeout(ASKING, orders.holding(vmm::HoldingRequest::default()))
         .await
         .context("the vmm does not answer")?
         .map_err(refused("say what it holds"))?
@@ -3970,7 +3970,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 continue;
             }
             let job = match self.asks.get_mut(&id).and_then(VecDeque::pop_front) {
-                Some(asking) => Job::Ask(asking),
+                Some(asking) => Job::Ask(Box::new(asking)),
                 None if self.send_again.contains_key(&id) => {
                     let Some((to, why)) = self.send_again.remove(&id) else {
                         continue;
@@ -6762,9 +6762,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 attempt,
                 shows,
                 position,
+                regions,
             } => {
                 caught_up(&*self.parts.cluster, position).await;
-                self.expect(&machine, from, built, attempt, shows).await
+                self.expect(&machine, from, built, attempt, shows, regions)
+                    .await
             }
             Asked::Bring(coming) => self.bring_coming(coming).await,
             Asked::Forget {
@@ -6803,21 +6805,45 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         built: Option<vmm::AsBuilt>,
         attempt: String,
         shows: bool,
+        regions: Vec<crate::state::Region>,
     ) -> anyhow::Result<()> {
-        let state = self.parts.cluster.state();
-        let machine = state
+        let mut state = self.parts.cluster.state();
+        let found = state
             .machines
             .get(id)
             .ok_or_else(|| anyhow!("no such machine {id} is on its way here"))?;
-        let sent_again = machine.on.as_ref() == Some(&self.node())
-            && machine.moving.is_none()
+        let sent_again = found.on.as_ref() == Some(&self.node())
+            && found.moving.is_none()
             && lock(&self.arriving).contains(id);
-        if machine.moving.as_ref() != Some(&self.node()) && !sent_again {
+        if found.moving.as_ref() != Some(&self.node()) && !sent_again {
             bail!("machine {id} is not being moved to this worker");
         }
         if sent_again {
             tracing::info!(%id, %from, "a machine that moved here and whose memory was lost with this worker's restart is sent again");
+            // The switch let go of its regions in the cluster's state; the
+            // worker it moved from says them, from the machine it holds, and
+            // this worker, the one it is on, tells them to the cluster, which
+            // takes them from it alone: whenever they are not the record's.
+            if !regions.is_empty() && found.regions != regions {
+                self.parts
+                    .cluster
+                    .decide(Change::Regions {
+                        machine: id.clone(),
+                        regions,
+                    })
+                    .await
+                    .map_err(|why| {
+                        anyhow!(
+                            "its regions, sent with it again, are not told to the cluster: {why}"
+                        )
+                    })?;
+                state = self.parts.cluster.state();
+            }
         }
+        let machine = state
+            .machines
+            .get(id)
+            .ok_or_else(|| anyhow!("no such machine {id} is on its way here"))?;
         let earlier = lock(&self.expecting)
             .get(id)
             .map(|expected| (expected.from.clone(), expected.attempt.clone()));
@@ -9296,7 +9322,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.drop_move_peer(id);
         let seen_at = self.parts.cluster.position();
         self.progress(id, to, crate::progress::Step::Preparing);
-        let built = self.as_built().await;
+        let built = self.as_built_for_a_move().await;
         let _shows = self.shows(id, built.as_ref()).await;
         if let Some(mut peer) = self.parts.cluster.peer(to) {
             let since = Instant::now();
@@ -9310,6 +9336,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         built: built.clone(),
                         attempt: self.attempt.clone(),
                         position: seen_at,
+                        regions: Vec::new(),
                     }),
                 )
                 .await
@@ -9490,7 +9517,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 HeldFor::Move(to.clone(), still + at_most),
             )
             .await?;
-        if self.as_built().await != *built {
+        if !built::built_the_same(&self.as_built().await, built) {
             bail!(
                 "its vmm here has it built otherwise than when {to} was asked to expect it; it runs on here, and the move can be tried again"
             );

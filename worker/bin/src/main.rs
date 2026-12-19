@@ -1041,6 +1041,22 @@ async fn serve<C: cluster::Cluster>(
             peers
         }
     };
+    let peers = match virtax_vmm::vm::arch::msrs_here() {
+        Ok(here) => {
+            tracing::info!(
+                msrs = here.len(),
+                "the MSRs this host's KVM takes are read once, now: a machine moving here whose state carries another is refused before it is held still"
+            );
+            peers.msrs(here)
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "the MSRs this host's KVM takes are not known: a machine moving here whose state carries one it does not take is only found so when it is restored"
+            );
+            peers
+        }
+    };
     let showing = peers.showing();
     let workers = {
         let peers_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(

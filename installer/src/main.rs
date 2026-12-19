@@ -29,6 +29,8 @@ mod kernels_tests;
 #[cfg(test)]
 mod license_tests;
 #[cfg(test)]
+mod machines_block_tests;
+#[cfg(test)]
 mod module_load_tests;
 #[cfg(test)]
 mod module_source_tests;
@@ -44,6 +46,8 @@ mod reconcile_tests;
 #[cfg(test)]
 mod refusals_tests;
 mod render;
+#[cfg(test)]
+mod single_node_stays_tests;
 #[cfg(test)]
 mod single_node_tests;
 mod spec;

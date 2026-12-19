@@ -2212,6 +2212,10 @@ impl Cluster for Real {
         .await
     }
 
+    fn no_piece(&self) -> Option<String> {
+        virtax_cluster::apply::no_piece(&self.cluster.repository().agreed().1, &self.node.0)
+    }
+
     fn node(&self) -> &NodeName {
         &self.node
     }

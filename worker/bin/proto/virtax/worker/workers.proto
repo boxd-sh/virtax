@@ -104,6 +104,17 @@ message ExpectRequest {
   // answers, rather than refusing a move it does not know of yet. 0 from a
   // worker that does not say: answered from what this worker sees.
   uint64 position = 6;
+  // With a machine sent again to the worker it moved to, which lost what was
+  // sent: its regions of memory, which the switch let go in the cluster's
+  // state. That worker, the one the machine is on, tells them to the cluster
+  // itself. Empty from a worker that does not say, and for any other expect.
+  repeated SentRegion regions = 7;
+}
+
+message SentRegion {
+  uint64 at = 1;
+  uint64 size = 2;
+  repeated string layers = 3;
 }
 
 message ExpectAnswer {
