@@ -310,7 +310,9 @@ function judged(now: Machine, until: Until, asked: Doing | undefined): Arrival |
   if (asked !== undefined && now.calledOff?.doing === asked) return { calledOff: now, doing: now.calledOff.doing, why: now.calledOff.why };
   if (until === "moved") {
     if (now.wanted !== "running" && now.wanted !== "paused") return { overtaken: now };
-    return now.moving === undefined && (now.phase === "running" || now.phase === "paused") ? { arrived: now } : undefined;
+    // Put on the worker it went to at the switch, it has not got there while that worker holds it as arriving: the worker it came from can still
+    // bring it back, and a move brought back ends in its call-off.
+    return now.moving === undefined && now.arriving === undefined && (now.phase === "running" || now.phase === "paused") ? { arrived: now } : undefined;
   }
   if (now.wanted !== until.phase) return { overtaken: now };
   return now.phase === until.phase ? { arrived: now } : undefined;
