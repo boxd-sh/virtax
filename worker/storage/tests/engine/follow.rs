@@ -2981,6 +2981,14 @@ impl PoolIo for ReadsCounted {
     fn fresh(&self, at: u64, len: u64) {
         self.pool.fresh(at, len);
     }
+
+    fn give_back(
+        &self,
+        at: u64,
+        len: u64,
+    ) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
+        self.pool.give_back(at, len)
+    }
 }
 
 /// A follower reads a log of many small batches, as a database that flushes
@@ -3102,6 +3110,14 @@ impl PoolIo for Counted {
 
     fn fresh(&self, at: u64, len: u64) {
         self.pool.fresh(at, len);
+    }
+
+    fn give_back(
+        &self,
+        at: u64,
+        len: u64,
+    ) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
+        self.pool.give_back(at, len)
     }
 }
 

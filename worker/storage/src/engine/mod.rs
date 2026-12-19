@@ -34,7 +34,7 @@ pub use import::Imported;
 pub use layer::NewestCheckpoint;
 pub use layer::{KEPT_FOR_FOLLOWER_MOST, LOG_BOUND_PERCENT, LogStats};
 pub use place::{Readability, readability};
-pub use pool::{FilePool, PoolFailure, PoolIo, ReadDone, WriteDone};
+pub use pool::{FilePool, LetGo, PoolFailure, PoolIo, ReadDone, WriteDone};
 pub use room::RoomKept;
 pub use virtax_host_module::Pages;
 

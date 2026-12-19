@@ -13,6 +13,9 @@ use crate::objects::{
     WriteAnswer,
 };
 
+/// An answer held until the test releases it.
+type HeldAnswer = Box<dyn FnOnce() + Send>;
+
 #[derive(Default)]
 pub struct MemoryObjects {
     kept: Mutex<HashMap<String, (bytes::Bytes, ETag)>>,
@@ -28,6 +31,8 @@ pub struct MemoryObjects {
     /// While set, every request fails as a store that cannot be reached.
     broken: AtomicBool,
     requests: AtomicU64,
+    /// Answers held, while it holds them.
+    held: Mutex<Option<Vec<HeldAnswer>>>,
     gets: AtomicU64,
     read_bytes: AtomicU64,
     appended: AtomicU64,
@@ -150,8 +155,30 @@ impl MemoryObjects {
 
     /// Answers `answer` after the latency, never before the request is
     /// made and never past its deadline.
+    /// Holds every answer from now on until [`Self::release_answers`]: what
+    /// is asked is done, as a store does, and only its answer waits.
+    pub fn hold_answers(&self) {
+        *self.held_answers() = Some(Vec::new());
+    }
+
+    /// Gives every answer held, in the order asked, and holds no more.
+    pub fn release_answers(&self) {
+        let held = self.held_answers().take().unwrap_or_default();
+        for answer in held {
+            answer();
+        }
+    }
+
+    fn held_answers(&self) -> std::sync::MutexGuard<'_, Option<Vec<HeldAnswer>>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn later(&self, by: Instant, answer: impl FnOnce(bool) + Send + 'static) {
         self.requests.fetch_add(1, Ordering::Relaxed);
+        if let Some(held) = self.held_answers().as_mut() {
+            held.push(Box::new(move || answer(true)));
+            return;
+        }
         let latency = Duration::from_nanos(self.latency.load(Ordering::Relaxed));
         if latency.is_zero() {
             answer(Instant::now() <= by);

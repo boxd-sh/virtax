@@ -256,9 +256,11 @@ impl BucketPool {
     }
 
     /// Lets go of the pieces of `[at, at + len)`, a segment given back:
-    /// waits for any put of them still on its way, so that none lands after
-    /// another worker writes there, forgets what it holds of them, and
-    /// deletes them all at once, each asked again within the patience.
+    /// forgets what it holds of them; not yet (false) while a put of one is
+    /// still on its way, which could land after another worker writes there. The pieces stay in
+    /// the bucket, as a pool volume's bytes stay until written over: a
+    /// follower that has not learned of the give-back still reads them as
+    /// they were. They are deleted only once no one can read them (to come).
     pub fn give_back(&self, at: u64, len: u64) -> Result<bool, BucketError> {
         let piece = self.inner.settings.piece;
         let ids: Vec<u64> = (at / piece..(at + len).div_ceil(piece)).collect();
@@ -776,6 +778,13 @@ impl Inner {
             (None, false) => Some(Ok(())),
         };
         let answers = match answer {
+            // Fenced: the writes waiting for the piece's next put get the
+            // same answer, as no put of it comes.
+            Some(Err(why)) if matches!(refusal, Some((true, _))) => {
+                let mut answers = answers;
+                answers.append(&mut piece.waiting);
+                Some((answers, Err(why)))
+            }
             Some(answer) => Some((answers, answer)),
             None => {
                 piece.waiting.extend(answers);
@@ -809,12 +818,27 @@ impl Inner {
                 }
             }
         }
+        // Writes that filled the piece again while this put was on its way
+        // wait for the next: it begins now, as nothing else would begin it
+        // before a flush, which may itself wait for them.
+        let next = match state.fenced.is_none()
+            && state
+                .pieces
+                .get(&put.id)
+                .is_some_and(|piece| !piece.waiting.is_empty() && !piece.putting)
+        {
+            true => self.begin(&mut state, put.id),
+            false => None,
+        };
         self.changed.notify_all();
         drop(state);
         if let Some((answers, answer)) = answers {
             for answered in answers {
                 answered(answer.clone());
             }
+        }
+        if let Some(next) = next {
+            Inner::issue(&self, next, Instant::now());
         }
     }
 

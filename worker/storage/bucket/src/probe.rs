@@ -137,10 +137,7 @@ fn probe_at(objects: &dyn Objects, key: &str) -> Result<Probed, Refusal> {
         );
     // And a write on the object's own tag is taken: a store that refuses
     // every If-Match would fence every tail at its second flush.
-    let right_kept = matches!(
-        write(objects, key, &second, Condition::IfMatch(etag_second)),
-        Ok(_)
-    );
+    let right_kept = write(objects, key, &second, Condition::IfMatch(etag_second)).is_ok();
     if !(absent_kept && match_kept && right_kept) {
         return Err(Refusal::NoConditions {
             if_absent: !absent_kept,
