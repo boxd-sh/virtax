@@ -284,6 +284,13 @@ pub trait Cluster: Send + Sync + 'static {
     /// last said, for the worker to say to the cluster; a size only grows.
     fn sizes(&self, _sizes: std::collections::BTreeMap<String, u64>) {}
 
+    /// Why this worker is given no room of the pool, in words, when it is
+    /// that it holds no piece of it and the cluster has none left to hand
+    /// out; none otherwise.
+    fn no_piece(&self) -> Option<String> {
+        None
+    }
+
     /// Asks the cluster to hand this worker one more piece of the pool; once
     /// it answers, the piece is in [`State::handed`].
     fn room(&self) -> impl Future<Output = Result<(), String>> + Send {
