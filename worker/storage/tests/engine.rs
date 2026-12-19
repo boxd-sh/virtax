@@ -783,6 +783,10 @@ impl PoolIo for Gated {
     fn fresh(&self, at: u64, len: u64) {
         self.pool.fresh(at, len);
     }
+
+    fn give_back(&self, at: u64, len: u64) -> Result<(), virtax_storage::engine::PoolFailure> {
+        self.pool.give_back(at, len)
+    }
 }
 
 /// A write the pool holds: where, what, and whom to answer.
@@ -899,6 +903,10 @@ impl PoolIo for WritesHeld {
 
     fn fresh(&self, at: u64, len: u64) {
         self.pool.fresh(at, len);
+    }
+
+    fn give_back(&self, at: u64, len: u64) -> Result<(), virtax_storage::engine::PoolFailure> {
+        self.pool.give_back(at, len)
     }
 }
 
@@ -3659,6 +3667,10 @@ impl PoolIo for Counted {
     fn fresh(&self, at: u64, len: u64) {
         self.pool.fresh(at, len);
     }
+
+    fn give_back(&self, at: u64, len: u64) -> Result<(), virtax_storage::engine::PoolFailure> {
+        self.pool.give_back(at, len)
+    }
 }
 
 #[test]
@@ -4413,6 +4425,10 @@ impl PoolIo for HeaderCrash {
 
     fn fresh(&self, at: u64, len: u64) {
         self.pool.fresh(at, len);
+    }
+
+    fn give_back(&self, at: u64, len: u64) -> Result<(), virtax_storage::engine::PoolFailure> {
+        self.pool.give_back(at, len)
     }
 }
 
