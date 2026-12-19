@@ -757,12 +757,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// does not run: only for a machine not wanted stopped, and only once `to`
     /// has said it does not run it (a promise it keeps); never while `to`
     /// cannot tell.
-    pub(super) async fn ask_back(&mut self, id: &MachineId, to: &NodeName, first: bool) -> Back {
+    pub(super) async fn ask_back(&mut self, id: &MachineId, to: &NodeName) -> Back {
         if self.wanted_stopped(id) {
             tracing::info!(%id, %to, "the machine is wanted stopped: it is nobody's to bring back");
             return Back::Unasked(String::from("it is wanted stopped"));
         }
-        ask_back(self.parts.cluster.as_ref(), id, to, first).await
+        ask_back(self.parts.cluster.as_ref(), id, to).await
     }
 
     /// Whether the cluster wants `id` stopped now, or has it no more.
@@ -993,7 +993,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
                 Ok(Err(status)) if Instant::now() >= back_next => {
                     tracing::warn!(%id, %to, "the worker the machine moved to does not run it ({}): the machine is asked back", status.message());
-                    let back = self.ask_back(id, to, !asked_back).await;
+                    let back = self.ask_back(id, to).await;
                     asked_back |= back.asked();
                     back_tries += 1;
                     match back.again() {
@@ -1072,16 +1072,12 @@ pub(super) fn back_again(tries: u32) -> Duration {
 /// Asks `to` whether it runs `id`, and only when it says it does not (which
 /// it then keeps to), asks the cluster to have the machine back: never under
 /// rules that know no bringing back, and never while this worker is held up
-/// (its view is not to be acted on). The first time, the move is called off
-/// in the cluster before the machine is brought back, so that nothing reads
-/// the machine back where it was as a move that ended without a reason, nor
-/// the switch before it as one that arrived.
-pub(super) async fn ask_back<C: Cluster>(
-    cluster: &C,
-    id: &MachineId,
-    to: &NodeName,
-    first: bool,
-) -> Back {
+/// (its view is not to be acted on). The move is called off in the cluster
+/// before the machine is brought back, once for the move, so that nothing
+/// reads the machine back where it was as a move that ended without a reason,
+/// nor the switch before it as one that arrived: when the call-off is not
+/// agreed, nothing is brought back, and both are asked again later.
+pub(super) async fn ask_back<C: Cluster>(cluster: &C, id: &MachineId, to: &NodeName) -> Back {
     if let Some(why) = cluster.held() {
         return Back::Unasked(format!(
             "this worker is held up and decides nothing from its view: {why}"
@@ -1098,18 +1094,23 @@ pub(super) async fn ask_back<C: Cluster>(
             return Back::Unasked(format!("{to} cannot say whether it runs the machine"));
         }
     }
-    if first {
-        let called_off = cluster
+    let called_off = cluster
+        .state()
+        .machines
+        .get(id)
+        .is_some_and(|machine| machine.move_called_off);
+    if !called_off
+        && let Err(refused) = cluster
             .decide(Change::Stayed {
                 machine: id.clone(),
                 why: format!("{to} did not run it: it is brought back here"),
                 doing: crate::state::Doing::Move,
                 point: None,
             })
-            .await;
-        if let Err(refused) = called_off {
-            tracing::warn!(%id, %to, "the cluster did not take the move's call-off; the machine is asked back all the same: {refused}");
-        }
+            .await
+    {
+        tracing::warn!(%id, %to, "the cluster did not take the move's call-off: it is not asked back yet: {refused}");
+        return Back::Unasked(format!("the move's call-off is not agreed yet: {refused}"));
     }
     match cluster.bring_back(id, to).await {
         Ok(()) => {

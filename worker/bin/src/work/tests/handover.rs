@@ -143,6 +143,9 @@ impl Cluster for Peered {
             ..
         } = &change
         {
+            if machine.0.contains("-off-refused") {
+                return Err(String::from("no leader now"));
+            }
             CALLED_OFF.lock().unwrap().push(machine.0.clone());
         }
         let decided = self.local.decide(change).await;

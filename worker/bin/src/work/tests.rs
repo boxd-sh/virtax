@@ -3740,6 +3740,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
                     gently: None,
                     held_still_at_most: None,
                     arriving: None,
+                    move_called_off: false,
                     begin: Some(begin_of("n", &[])),
                 },
             );
@@ -3992,6 +3993,7 @@ fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
         gently: None,
         held_still_at_most: None,
         arriving: None,
+        move_called_off: false,
     };
     state
         .machines
@@ -7286,6 +7288,7 @@ fn a_move_carries_each_net_with_its_own_scope_and_never_guesses_one() {
         gently: None,
         held_still_at_most: None,
         arriving: None,
+        move_called_off: false,
     };
     let id = MachineId::from("m");
     let nets = crate::work::nets_with_scopes("vx-", &id, &machine);
