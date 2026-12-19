@@ -441,7 +441,7 @@ impl PoolIo for virtax_bucket::BucketPool {
     }
 
     fn reads_given_back_empty(&self) -> bool {
-        true
+        false
     }
 
     fn writes_in_flight(&self) -> u64 {
