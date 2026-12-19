@@ -831,10 +831,21 @@ fn until_seen(name: &str, wanted: (usize, usize), within: Duration) {
 }
 
 fn stuck(name: &std::ffi::CStr) -> (Ring, Arc<Gated>, Arc<super::Mapped>, (usize, usize)) {
+    stuck_as(name, false)
+}
+
+/// As [`stuck`], the request stuck in the disk a write when `write`.
+fn stuck_as(
+    name: &std::ffi::CStr,
+    write: bool,
+) -> (Ring, Arc<Gated>, Arc<super::Mapped>, (usize, usize)) {
     let block = Arc::new(Gated::default());
     let mapped = Arc::new(super::Mapped::default());
     let ring = ring_with(block.clone(), watcher(), name, mapped.clone());
-    read_request(&ring.memory, 0, 8);
+    match write {
+        true => ring.change(0, OUT, 8),
+        false => read_request(&ring.memory, 0, 8),
+    }
     ring.submit(1);
     while block.started.load(Ordering::SeqCst) < 1 {
         std::thread::sleep(Duration::from_millis(5));
@@ -874,6 +885,26 @@ fn a_vmm_gone_with_a_request_stuck_in_flight_has_its_machine_s_memory_let_go_at_
         0,
         "what the stuck request read went to memory of the server's own"
     );
+}
+
+/// As a stuck read, a write stuck in the disk (waiting for room, or behind
+/// the log's bound) holds nothing of the machine's memory: it is let go at
+/// once when the vmm goes.
+#[test]
+fn a_vmm_gone_with_a_write_stuck_in_flight_has_its_machine_s_memory_let_go_at_once() {
+    let (ring, block, _, (mapped, open)) = stuck_as(c"virtax-write-stuck", true);
+    let Ring {
+        frontend, serving, ..
+    } = ring;
+    drop(frontend);
+    until_seen(
+        "memfd:virtax-write-stuck",
+        (mapped - 1, open - 1),
+        Duration::from_secs(2),
+    );
+    assert!(!serving.is_finished(), "the write is still in flight");
+    block.open();
+    serving.join().unwrap().unwrap();
 }
 
 #[test]
@@ -1002,5 +1033,86 @@ fn an_abandoned_gate_carries_out_nothing_held_even_when_forced() {
     assert_eq!(
         *told.lock().unwrap(),
         ["held dropped", "late dropped", "saved carried out"]
+    );
+}
+
+/// A disk whose writes wait at a gate, then keep a copy of the bytes they
+/// were given: a copy taken late, as a write carried out after its session's
+/// memory may have been let go.
+#[derive(Default)]
+struct LateCopy {
+    open: Mutex<bool>,
+    opened: Condvar,
+    started: AtomicUsize,
+    copied: Mutex<Vec<Vec<u8>>>,
+}
+
+impl Block for LateCopy {
+    type Error = std::io::Error;
+
+    fn size(&self) -> u64 {
+        1 << 30
+    }
+
+    fn read(&self, _: u64, into: &mut [u8]) -> std::io::Result<()> {
+        into.fill(0);
+        Ok(())
+    }
+
+    fn write(&self, _: u64, data: &[u8]) -> std::io::Result<()> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.opened.wait(open).unwrap();
+        }
+        drop(open);
+        self.copied.lock().unwrap().push(data.to_vec());
+        Ok(())
+    }
+
+    fn write_zeroes(&self, _: u64, _: u64) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn discard(&self, _: u64, _: u64) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A vmm that goes while one of its machine's writes is being carried out:
+/// the disk is given the machine's bytes whole, never the zeroes the storage
+/// server's own memory holds once the machine's is let go.
+#[test]
+fn a_write_carried_out_as_its_session_ends_writes_the_machines_bytes() {
+    let block = Arc::new(LateCopy::default());
+    let ring = ring(block.clone(), watcher());
+    std::thread::sleep(ROOM);
+    ring.memory
+        .write_slice(&[0x5a; 4096], GuestAddress(ring.header(0) + 0x1000))
+        .unwrap();
+    ring.change(0, OUT, 8);
+    ring.submit(1);
+    while block.started.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let Ring {
+        frontend, serving, ..
+    } = ring;
+    drop(frontend);
+    std::thread::sleep(Duration::from_millis(100));
+    *block.open.lock().unwrap() = true;
+    block.opened.notify_all();
+    serving.join().unwrap().unwrap();
+    let copied = block.copied.lock().unwrap();
+    assert_eq!(copied.len(), 1);
+    assert!(
+        // The ring's status byte is the data's last: the bytes before it.
+        copied[0][..4095].iter().all(|byte| *byte == 0x5a),
+        "the disk was given the machine's bytes, not zeroes: {:?}",
+        &copied[0][..8]
     );
 }
