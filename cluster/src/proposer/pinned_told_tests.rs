@@ -87,7 +87,7 @@ fn a_layer_not_all_there_is_told_lacking_with_the_room_its_worker_is_short_of() 
             whole: Vec::new(),
             lacking: vec![crate::proto::PinLacking {
                 layer: Some(layer("d1-base")),
-                lacks: Some(5),
+                lacks: Some(256 << 20),
             }],
         })
     );
@@ -95,5 +95,34 @@ fn a_layer_not_all_there_is_told_lacking_with_the_room_its_worker_is_short_of() 
         pinned_told(&agreed, "w-1", &[]),
         None,
         "nothing said, and nothing recorded"
+    );
+}
+
+#[test]
+fn a_room_short_that_moves_by_a_few_mib_between_reports_proposes_nothing() {
+    let mut agreed = state(9);
+    let first =
+        pinned_told(&agreed, "w-1", &[here("d1-base", false, Some(1000 << 20))]).expect("told");
+    assert_eq!(
+        first.lacking[0].lacks,
+        Some(1 << 30),
+        "a quarter GiB a step"
+    );
+    let Ok(_) = agreed.put::<PinsHeld>(first);
+    for lacks in [1001_u64 << 20, 1010 << 20, 769 << 20] {
+        assert_eq!(
+            pinned_told(&agreed, "w-1", &[here("d1-base", false, Some(lacks))]),
+            None,
+            "{} MiB short",
+            lacks >> 20
+        );
+    }
+    assert!(
+        pinned_told(&agreed, "w-1", &[here("d1-base", false, Some(1025 << 20))]).is_some(),
+        "a step further"
+    );
+    assert!(
+        pinned_told(&agreed, "w-1", &[here("d1-base", true, None)]).is_some(),
+        "whole now"
     );
 }

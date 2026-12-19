@@ -245,8 +245,8 @@ message Disk {
 message Pinned {
   // The workers that have all of it on their own disks now.
   repeated string on = 1;
-  // How many workers of its architecture the cluster has: it is on every one
-  // when on names that many.
+  // How many workers it is to be on: those it was pinned to, or else every
+  // worker of its architecture. It is on all of them when on names that many.
   uint32 workers = 2;
   // Why a worker has not all of it yet, in words, when that is known.
   optional string waiting = 3;
