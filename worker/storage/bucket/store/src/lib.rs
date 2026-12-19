@@ -102,6 +102,18 @@ struct State {
     refuse_append: AtomicBool,
     wrong: AtomicU8,
     requests: AtomicU64,
+    landings: Mutex<Vec<Landing>>,
+}
+
+/// A write or a delete as the store applied or refused it: when, to which
+/// key, on which condition, and the tag it made.
+#[derive(Clone, Debug)]
+pub struct Landing {
+    pub at: std::time::Instant,
+    pub key: String,
+    pub what: &'static str,
+    pub condition: String,
+    pub tag: String,
 }
 
 /// The store, shared by its server and the test that looks into it.
@@ -118,6 +130,22 @@ impl Store {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Every write and delete the store applied or refused, in order.
+    #[must_use]
+    pub fn landings(&self) -> Vec<Landing> {
+        locked(&self.state.landings).clone()
+    }
+
+    fn landed(&self, key: &str, what: &'static str, condition: String, tag: &str) {
+        locked(&self.state.landings).push(Landing {
+            at: std::time::Instant::now(),
+            key: key.to_owned(),
+            what,
+            condition,
+            tag: tag.to_owned(),
+        });
     }
 
     /// A directory bucket's store, whose sessions last `sessions_last` (five
@@ -479,19 +507,34 @@ impl S3 for Store {
             ));
         }
         let tag = self.tag();
+        let condition = format!(
+            "{}{}{}",
+            if_none_match
+                .as_ref()
+                .map_or(String::new(), |_| String::from("IfAbsent")),
+            if_match
+                .as_ref()
+                .map_or(String::new(), |tag| format!("IfMatch({tag:?})")),
+            write_offset_bytes.map_or(String::new(), |at| format!(" append@{at}")),
+        );
         let mut objects = locked(&self.state.objects);
         let there = objects.get(&key);
+        let refused = |why: &'static str| self.landed(&key, why, condition.clone(), "");
         if let Some(condition) = &if_none_match
             && !self.wrong(Wrong::IfAbsent)
             && there.is_some()
             && matches(condition, there.map_or("", |kept| kept.tag.as_str()))
         {
+            refused("refused: there");
             return Err(s3_error!(PreconditionFailed, "an object has the key"));
         }
         if let Some(condition) = if_match.as_ref().filter(|_| !self.wrong(Wrong::IfMatch)) {
             match there {
                 Some(kept) if matches(condition, &kept.tag) => {}
-                _ => return Err(s3_error!(PreconditionFailed, "the tag does not match")),
+                _ => {
+                    refused("refused: tag");
+                    return Err(s3_error!(PreconditionFailed, "the tag does not match"));
+                }
             }
         }
         let data = match write_offset_bytes {
@@ -528,6 +571,7 @@ impl S3 for Store {
             Some(_) => there.map_or(1, |kept| kept.parts + 1),
             None => 1,
         };
+        self.landed(&key, "put", condition.clone(), &tag);
         objects.insert(
             key,
             Kept {
@@ -551,6 +595,7 @@ impl S3 for Store {
         self.counted();
         self.allowed(&req)?;
         locked(&self.state.objects).remove(&req.input.key);
+        self.landed(&req.input.key, "delete", String::new(), "");
         Ok(S3Response::new(DeleteObjectOutput::default()))
     }
 
@@ -571,6 +616,7 @@ impl S3 for Store {
             .into_iter()
             .map(|object| {
                 objects.remove(&object.key);
+                self.landed(&object.key, "delete (batch)", String::new(), "");
                 DeletedObject {
                     key: Some(object.key),
                     ..Default::default()
