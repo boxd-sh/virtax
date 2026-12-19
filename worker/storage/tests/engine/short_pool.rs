@@ -79,6 +79,42 @@ fn repaid(engine: &Engine, layer: &str) -> virtax_storage::engine::LogStats {
     }
 }
 
+/// Whether a layer goes on: what it writes, pushes, gives back or borrows
+/// changes at least once a minute. A test that waits on it waits on its
+/// outcome, as long as a loaded host takes, and fails only on a layer
+/// that has stopped.
+struct Moving {
+    seen: Option<(u64, u64, usize, u64, u64)>,
+    since: Instant,
+}
+
+impl Moving {
+    fn new() -> Self {
+        Self {
+            seen: None,
+            since: Instant::now(),
+        }
+    }
+
+    fn goes_on(&mut self, what: &str, now: &virtax_storage::engine::LogStats) {
+        let seen = (
+            now.end,
+            now.pushed,
+            now.given_back.len(),
+            now.borrowed,
+            now.checkpoint,
+        );
+        if self.seen != Some(seen) {
+            self.seen = Some(seen);
+            self.since = Instant::now();
+        }
+        assert!(
+            self.since.elapsed() < Duration::from_secs(60),
+            "{what}: the layer has not moved for a minute: {now:?}"
+        );
+    }
+}
+
 /// Runs `work` on a thread of its own: its answer, or a failure naming
 /// `what` when it does not end within a minute.
 fn within_a_minute<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
@@ -101,12 +137,21 @@ fn within_a_minute<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Sen
 /// room that only what is written over can free). Room from outside lets
 /// them end.
 fn at_the_reserve(cleaned: bool, paced: bool) {
-    at_the_reserve_slowed(cleaned, paced, Duration::ZERO);
+    at_the_reserve_slowed(cleaned, paced, Duration::ZERO, Outside::Comes);
+}
+
+/// Whether room comes from outside once the guest waits settled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outside {
+    Comes,
+    Never,
 }
 
 /// As [`at_the_reserve`], on a pool each command of which takes `slowed`:
-/// one a write takes time to reach, whose push lags the log.
-fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration) {
+/// one a write takes time to reach, whose push lags the log. With
+/// `Outside::Never`, no room comes from outside: the guest's writes end by
+/// what the layer frees itself.
+fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration, outside: Outside) {
     let place = short_place(16);
     if !slowed.is_zero() {
         place.pool.set_delay(slowed);
@@ -173,7 +218,7 @@ fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration) {
         // nothing, and holds nothing its map no longer reaches.
         let still = settled_or_said(&now);
         let waits = !source.waiting_volumes(Duration::from_secs(1)).is_empty();
-        if writing.is_finished() || (still && waits) {
+        if writing.is_finished() || (still && waits && outside == Outside::Comes) {
             break now;
         }
         assert!(
@@ -200,8 +245,9 @@ fn at_the_reserve_slowed(cleaned: bool, paced: bool, slowed: Duration) {
     assert!(free(&place) >= KEPT, "the reserve is whole again: {now:?}");
     model.check(&disk);
     eprintln!(
-        "virtax-at-the-reserve cleaned {cleaned} paced {paced}: borrowed {}, waited {}",
+        "virtax-at-the-reserve cleaned {cleaned} paced {paced}: borrowed {}, log end {}, waited {}",
         now.borrowed,
+        now.end,
         !drained.pushed.eq(&drained.end) || drained.short
     );
 }
@@ -227,12 +273,333 @@ fn the_guest_and_the_cleaner_at_the_reserve_borrow_and_drain_unpaced() {
 }
 
 /// The guest and the cleaner at the reserve of a pool a write takes 5 ms to
-/// reach: what the cleaner copies while the guest's write waits for room
-/// goes only into room the log holds, so the guest's write gets the room it
-/// waits for and the log does not grow on end.
+/// reach: the layer drains and gives back, or the guest waits settled and
+/// room from outside lets it end, within the test's bounds, and the log
+/// does not grow on end while it waits.
 #[test]
 fn the_guest_and_the_cleaner_at_the_reserve_of_a_slow_pool_borrow_and_drain() {
-    at_the_reserve_slowed(true, false, Duration::from_millis(5));
+    at_the_reserve_slowed(true, false, Duration::from_millis(5), Outside::Comes);
+}
+
+/// As above with no room ever from outside: a guest's write that waits
+/// always has a way out, the segment the cleaner empties, and every write
+/// ends.
+#[test]
+fn the_guest_and_the_cleaner_at_the_reserve_of_a_slow_pool_end_with_no_room_from_outside() {
+    at_the_reserve_slowed(true, false, Duration::from_millis(5), Outside::Never);
+}
+
+/// At the reserve of a pool a write takes 5 ms to reach, with no room from
+/// outside, a guest's write waits while every segment of its log is still
+/// partly read (each round writes over the same 2 MiB, and a MiB of six
+/// that only a round six later writes over; cleaning held until then), what
+/// it reads 8 MiB at most, far within its room: nothing is lent
+/// and no checkpoint frees a segment. Its way out is the cleaner, which
+/// begins a segment to empty the one read least into: once cleaning goes
+/// on, every write ends.
+#[test]
+fn a_write_waiting_where_every_segment_is_partly_read_ends_at_the_reserve_of_a_slow_pool() {
+    let place = short_place(16);
+    place.pool.set_delay(Duration::from_millis(5));
+    let volume = VolumeName::from("v");
+    const SIZE: u64 = 32 * MIB;
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    source.hold_cleaning(true);
+    let rounds = Arc::new(AtomicU64::new(0));
+    let writing = {
+        let (disk, rounds) = (Arc::clone(&disk), Arc::clone(&rounds));
+        thread::spawn(move || {
+            for round in 0..40u64 {
+                rounds.store(round, Ordering::SeqCst);
+                model.write(&disk, 0, &pattern(round + 2, (2 * MIB) as usize));
+                model.write(
+                    &disk,
+                    (4 + round % 6) * 2 * MIB,
+                    &pattern(round + 200, MIB as usize),
+                );
+                disk.flush().expect("a flush");
+            }
+            model
+        })
+    };
+    while rounds.load(Ordering::SeqCst) < 4 && !writing.is_finished() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    fill_to(&place, KEPT);
+    let mut moving = Moving::new();
+    let waiting = loop {
+        let now = stats(&source, "v-0");
+        // The guest's write waits for room, and the push has nothing more
+        // it can do: its tail is lent nothing, or all of it is pushed.
+        if now.room_wanted != 0 && (now.unlent.is_some() || now.pushed == now.end) {
+            break now;
+        }
+        assert!(
+            !writing.is_finished(),
+            "the guest's write comes to wait for room: {now:?}"
+        );
+        moving.goes_on("the guest's write coming to wait for room", &now);
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        waiting.unreached == 0 && waiting.borrowed == 0,
+        "every segment is partly read, and nothing is lent: {waiting:?}"
+    );
+    source.hold_cleaning(false);
+    let mut moving = Moving::new();
+    while !writing.is_finished() {
+        let now = stats(&source, "v-0");
+        assert!(
+            now.end < 1 << 30,
+            "the log does not grow on end while the guest's write waits: {now:?}"
+        );
+        moving.goes_on("the guest's writes with no room from outside", &now);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let model = writing.join().expect("the writes");
+    settle(&source);
+    let now = repaid(&source, "v-0");
+    assert_eq!(now.pushed, now.end, "everything written is pushed: {now:?}");
+    assert_eq!(now.owed, 0, "and all it borrowed given back: {now:?}");
+    assert!(free(&place) >= KEPT, "the reserve is whole again: {now:?}");
+    model.check(&disk);
+    eprintln!(
+        "virtax-short-partly-read: log end {}",
+        stats(&source, "v-0").end
+    );
+}
+
+/// At the reserve of a pool a write takes 5 ms to reach, with no room from
+/// outside, a guest whose live data outgrows the layer's room: each round a
+/// MiB that nothing writes over again, until no copy the rules allow makes
+/// room for its write. It then waits for room that cannot come, and nothing
+/// spins:
+/// the log's end and what is pushed stay where they are, cleaning reads
+/// nothing, and the engine says the volume waits (`waiting_volumes`, told
+/// to the worker). Room from outside, enough for it, lets the writes end.
+#[test]
+fn a_write_waiting_where_the_layer_holds_more_than_its_room_waits_and_nothing_spins() {
+    let place = short_place(16);
+    place.pool.set_delay(Duration::from_millis(5));
+    let volume = VolumeName::from("v");
+    const SIZE: u64 = 64 * MIB;
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let mut model = Model::new(SIZE);
+    let rounds = Arc::new(AtomicU64::new(0));
+    let writing = {
+        let (disk, rounds) = (Arc::clone(&disk), Arc::clone(&rounds));
+        thread::spawn(move || {
+            for round in 0..24u64 {
+                rounds.store(round, Ordering::SeqCst);
+                model.write(&disk, 0, &pattern(round + 2, (2 * MIB) as usize));
+                model.write(
+                    &disk,
+                    (2 + round) * 2 * MIB,
+                    &pattern(round + 200, MIB as usize),
+                );
+                disk.flush().expect("a flush");
+            }
+            model
+        })
+    };
+    while rounds.load(Ordering::SeqCst) < 4 && !writing.is_finished() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    fill_to(&place, KEPT);
+    // Waits until the layer holds still with a write waiting: as long as a
+    // loaded host takes, failing only on a layer that moves on end.
+    let mut moving = Moving::new();
+    let mut still: Option<(virtax_storage::engine::LogStats, Instant)> = None;
+    let held = loop {
+        let now = stats(&source, "v-0");
+        assert!(
+            !writing.is_finished(),
+            "the writes outgrow the room: {now:?}"
+        );
+        assert!(now.end < 1 << 30, "the log does not grow on end: {now:?}");
+        let same = still.as_ref().is_some_and(|(was, _)| {
+            (was.end, was.pushed, was.room_wanted) == (now.end, now.pushed, now.room_wanted)
+        });
+        if !same || now.room_wanted == 0 {
+            still = Some((now.clone(), Instant::now()));
+        } else if still
+            .as_ref()
+            .is_some_and(|(_, since)| since.elapsed() >= Duration::from_secs(5))
+        {
+            break now;
+        }
+        if same {
+            moving = Moving::new();
+        } else {
+            moving.goes_on("the layer coming to hold still", &now);
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    // Held still with a write waiting: no copy the rules allow makes room
+    // (none leaves room for the write, or makes the tail's loan whole with
+    // the next checkpoint's place), whichever it is.
+    assert!(held.room_wanted != 0, "a write waits for room: {held:?}");
+    let cleaning = held.spent[3];
+    thread::sleep(Duration::from_secs(2));
+    let later = stats(&source, "v-0");
+    assert_eq!(
+        (later.end, later.pushed),
+        (held.end, held.pushed),
+        "the log's end and what is pushed stay: {later:?}"
+    );
+    assert!(
+        later.spent[3].saturating_sub(cleaning) < Duration::from_millis(200),
+        "cleaning reads nothing while the write waits: {cleaning:?} then {later:?}"
+    );
+    assert!(
+        source
+            .waiting_volumes(Duration::from_secs(1))
+            .contains(&volume),
+        "the engine says the volume waits"
+    );
+    // Room from outside, enough for all it will hold: every other layer's
+    // segment, and nothing kept for what is new.
+    hand_back(&place, usize::MAX);
+    place.record.state.lock().expect("record").kept = 0;
+    let mut moving = Moving::new();
+    while !writing.is_finished() {
+        let now = stats(&source, "v-0");
+        moving.goes_on("the guest's writes once room came", &now);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let model = writing.join().expect("the writes");
+    settle(&source);
+    model.check(&disk);
+    eprintln!("virtax-short-full: log end {}", stats(&source, "v-0").end);
+}
+
+/// The push held two segments and more behind the guest's writes as the
+/// pool fills to its reserve, every segment below what is pushed still
+/// partly read (cleaning held until then): the tail is longer than every
+/// return, so no loan is lent it. While that lasts the cleaner begins no
+/// segment, which would be one more to borrow for, unless the one segment it
+/// begins takes enough to make the loan whole; it copies into room the log
+/// holds, which adds returns, and the log never grows on end. The
+/// write waits, and the engine says the volume waits, or the copies make the
+/// tail's loan whole; room from outside, enough for it, lets the writes end.
+#[test]
+fn a_tail_longer_than_every_return_at_the_reserve_begins_nothing_and_nothing_spins() {
+    let place = short_place(32);
+    let volume = VolumeName::from("v");
+    const SIZE: u64 = 64 * MIB;
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let held = Arc::new(WritesHeld::new(Arc::clone(&place.pool)));
+    held.let_go();
+    let source = place.worker_on("worker-0", Arc::clone(&held) as Arc<dyn PoolIo>);
+    let disk = source.warm(&volume).expect("warm");
+    source.hold_cleaning(true);
+    let mut model = Model::new(SIZE);
+    // 16 MiB read, and a MiB of each 4 written over: no segment below what
+    // is pushed is free of what the map reaches, and enough is read that the
+    // log's bound lets the writes held below go on.
+    for at in 0..8u64 {
+        model.write(&disk, at * 2 * MIB, &pattern(at + 1, (2 * MIB) as usize));
+    }
+    for at in 0..4u64 {
+        model.write(&disk, at * 4 * MIB, &pattern(at + 20, MIB as usize));
+    }
+    disk.flush().expect("a flush");
+    settle(&source);
+    held.hold();
+    for at in 0..3u64 {
+        model.write(
+            &disk,
+            (8 + at) * 2 * MIB,
+            &pattern(at + 40, (2 * MIB) as usize),
+        );
+    }
+    disk.flush().expect("a flush");
+    fill_to(&place, KEPT);
+    held.let_go();
+    let writing = {
+        let disk = Arc::clone(&disk);
+        thread::spawn(move || {
+            for at in 0..4u64 {
+                model.write(
+                    &disk,
+                    (11 + at) * 2 * MIB,
+                    &pattern(at + 60, (2 * MIB) as usize),
+                );
+                disk.flush().expect("a flush");
+            }
+            model
+        })
+    };
+    let short = |now: &virtax_storage::engine::LogStats| {
+        now.unlent
+            .is_some_and(|(needed, returns)| needed >= 2 && needed > returns)
+    };
+    let mut moving = Moving::new();
+    let lacking = loop {
+        let now = stats(&source, "v-0");
+        if short(&now) {
+            break now;
+        }
+        assert!(
+            !writing.is_finished(),
+            "the tail comes to lack more than every return: {now:?}"
+        );
+        moving.goes_on("the tail coming to lack its loan", &now);
+        thread::sleep(Duration::from_millis(20));
+    };
+    source.hold_cleaning(false);
+    let since = Instant::now();
+    let mut before = lacking.clone();
+    while since.elapsed() < Duration::from_secs(3) {
+        thread::sleep(Duration::from_millis(20));
+        let now = stats(&source, "v-0");
+        assert!(now.end < 1 << 30, "the log does not grow on end: {now:?}");
+        // A segment is begun while the loan is short only to make it whole:
+        // once at most, and never again while it stays short.
+        if short(&now) {
+            assert!(
+                now.cleaner_begun_while_short <= lacking.cleaner_begun_while_short + 1,
+                "no more than one segment begun while the tail's loan is short: {now:?}"
+            );
+        }
+        before = now;
+    }
+    if short(&before) {
+        assert!(
+            source
+                .waiting_volumes(Duration::from_secs(1))
+                .contains(&volume),
+            "the engine says the volume waits: {before:?}"
+        );
+    }
+    hand_back(&place, usize::MAX);
+    place.record.state.lock().expect("record").kept = 0;
+    let mut moving = Moving::new();
+    while !writing.is_finished() {
+        let now = stats(&source, "v-0");
+        moving.goes_on("the guest's writes once room came", &now);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let model = writing.join().expect("the writes");
+    settle(&source);
+    model.check(&disk);
+    eprintln!(
+        "virtax-short-lagged: log end {}, lacked {:?}, then {:?}",
+        stats(&source, "v-0").end,
+        lacking.unlent,
+        before.unlent
+    );
 }
 
 /// Many live layers on one worker at the reserve, written on at once with
