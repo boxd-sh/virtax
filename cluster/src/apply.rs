@@ -170,6 +170,8 @@ failures! {
     model::NoSuchPoint => "virtax.machine.NoSuchPoint", Missing, "no such point";
     model::PointFailed => "virtax.machine.PointFailed", Conflict, "the point could not be kept, and never becomes ready";
     model::NoRoom => "virtax.machine.NoRoom", Exhausted, "no worker has room for the machine";
+    model::NoRoomToPin => "virtax.machine.NoRoomToPin", Exhausted, "a worker's own disk has no room to keep all of it";
+    model::WorkerOtherArchitecture => "virtax.machine.WorkerOtherArchitecture", Conflict, "the worker is of another architecture than what is pinned";
     model::NoFirmwareThere => "virtax.machine.NoFirmwareThere", Unavailable, "efi machines of arm64 are not there yet: the firmware for them is not part of virtax";
     model::OtherArchitecture => "virtax.machine.OtherArchitecture", Conflict, "the boot disk is of another architecture than the machine";
     model::GicV2Processors => "virtax.machine.GicV2Processors", Invalid, "a machine with a gic-v2 has at most 8 processors";
@@ -768,6 +770,10 @@ fn applied(state: &mut State, change: Change) -> Applied {
             true => architecture::has_said(state, said),
             false => Err(unknown_below_eighth()),
         },
+        Change::Pin(pin) => match crate::rules::ninth(state) {
+            true => pin::pin(state, pin),
+            false => Err(unknown_below_ninth()),
+        },
         Change::Capacity(change) => place::capacity(state, change),
         Change::CreateCredential(change) => registries::create(state, change),
         Change::UpdateCredential(change) => registries::change(state, change),
@@ -1268,6 +1274,9 @@ fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
     }
     state.delete::<Members>(&change.node);
     state.delete::<Pools>(&change.node);
+    if crate::rules::ninth(state) {
+        pin::worker_left(state, &change.node);
+    }
     let held: Vec<String> = state
         .table::<Volumes>()
         .on::<VolumeByHolder>(&change.node)
@@ -2100,6 +2109,12 @@ fn unknown_below_seventh() -> Refusal {
 /// This build's refusal of a change of the eighth rules while the cluster
 /// applies older ones, as for the seventh.
 fn unknown_below_eighth() -> Refusal {
+    malformed("the change is empty")
+}
+
+/// This build's refusal of a change of the ninth rules while the cluster
+/// applies older ones, as for the eighth.
+fn unknown_below_ninth() -> Refusal {
     malformed("the change is empty")
 }
 
@@ -5263,6 +5278,7 @@ mod place;
 pub mod fabric;
 
 pub mod architecture;
+pub mod pin;
 
 #[cfg(test)]
 mod fabric_tests;

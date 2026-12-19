@@ -115,6 +115,7 @@ virtax.cluster.OwnName
 virtax.cluster.Pair
 virtax.cluster.PauseMachine
 virtax.cluster.Person
+virtax.cluster.Pin
 virtax.cluster.PlaceRun
 virtax.cluster.Placed
 virtax.cluster.Placed.LabelsEntry
@@ -270,6 +271,7 @@ virtax.machine.Most
 virtax.machine.MostGiven
 virtax.machine.Needs
 virtax.machine.NetDevice
+virtax.machine.Pinned
 virtax.machine.Point
 virtax.machine.Point.LabelsEntry
 virtax.machine.PointDisk

@@ -978,3 +978,16 @@ message NotItsVolume {
   string volume = 1;
   string node = 2;
 }
+
+// From rules 9: a disk or a point is pinned, to the workers named or to
+// every worker of its architecture when none is, or pinned no longer.
+// Pinning one that is pinned already pins it to what this change says;
+// unpinning one that is not leaves it as it is.
+message Pin {
+  oneof thing {
+    string disk = 1;
+    string point = 2;
+  }
+  bool pinned = 3;
+  repeated string to = 4;
+}
