@@ -2084,3 +2084,37 @@ async fn a_join_under_a_name_longer_than_a_name_in_dns_is_refused_in_words() {
             .expect("the refusal says the length");
     assert_eq!((detail.length, detail.most), (254, 253));
 }
+
+#[tokio::test]
+async fn a_join_under_a_control_node_s_name_is_refused_in_words() {
+    use cluster::cluster_client::ClusterClient;
+    let bench = bench().await;
+    let mut cs = ClusterClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+    for kind in [
+        cl::learner::Kind::Worker(cl::Worker {
+            name: s("ctl-0"),
+            at: s("10.0.0.9"),
+        }),
+        cl::learner::Kind::Ingress(cl::Ingress {
+            name: s("ctl-0"),
+            at: s("10.0.0.9"),
+        }),
+    ] {
+        let refused = cs
+            .join(cluster::JoinRequest {
+                node: Some(cl::Learner { kind: Some(kind) }),
+                applies: None,
+            })
+            .await
+            .expect_err("a control node's name is refused");
+        assert_eq!(refused.code(), Code::FailedPrecondition);
+        assert_eq!(
+            refused.message(),
+            "a control node of the cluster has this name"
+        );
+        let detail: cl::NodeNameTaken =
+            virtax_program::failure_detail(&refused, "virtax.cluster.NodeNameTaken")
+                .expect("the refusal names the node");
+        assert_eq!(detail.node, "ctl-0");
+    }
+}
