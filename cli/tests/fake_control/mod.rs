@@ -470,7 +470,21 @@ impl Disk for Answers {
         &self,
         request: Request<virtax_control_api::disk::PinRequest>,
     ) -> Result<Response<model::Disk>, Status> {
-        match request.into_inner().disk.as_str() {
+        let request = request.into_inner();
+        if request.on.iter().any(|worker| worker == "pi-one") {
+            return Err(virtax_program::failure(
+                Code::FailedPrecondition,
+                "the worker is of another architecture than what is pinned",
+                "virtax.machine.WorkerOtherArchitecture",
+                &model::WorkerOtherArchitecture {
+                    worker: "pi-one".to_owned(),
+                    architecture: model::Architecture::Arm64.into(),
+                    pinned: model::Architecture::X8664.into(),
+                },
+            ));
+        }
+        let to = request.on;
+        match request.disk.as_str() {
             "d-full" => Err(virtax_program::failure(
                 Code::ResourceExhausted,
                 "a worker's own disk has no room to keep all of it",
@@ -486,14 +500,20 @@ impl Disk for Answers {
                     on: Vec::new(),
                     workers: 0,
                     waiting: None,
+                    to: Vec::new(),
                 }),
                 ..disk("d-arm")
             })),
             id => Ok(Response::new(model::Disk {
                 pinned: Some(model::Pinned {
                     on: vec!["worker-1".to_owned()],
-                    workers: 2,
+                    workers: if to.is_empty() {
+                        2
+                    } else {
+                        u32::try_from(to.len()).unwrap_or(u32::MAX)
+                    },
                     waiting: Some("worker-2 is fetching it".to_owned()),
+                    to,
                 }),
                 ..disk(id)
             })),
@@ -528,13 +548,15 @@ impl Point for Answers {
         &self,
         request: Request<virtax_control_api::point::PinRequest>,
     ) -> Result<Response<model::Point>, Status> {
+        let request = request.into_inner();
         Ok(Response::new(model::Point {
             pinned: Some(model::Pinned {
                 on: vec!["worker-1".to_owned(), "worker-2".to_owned()],
                 workers: 2,
                 waiting: None,
+                to: request.on,
             }),
-            ..a_point(request.into_inner().point)
+            ..a_point(request.point)
         }))
     }
 
