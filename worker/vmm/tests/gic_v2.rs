@@ -519,6 +519,26 @@ async fn a_machine_with_a_gic_v2_boots_carries_on_and_resizes() {
         };
         println!("virtax-try: resized to {cpus} in {took:?}: {online}");
         assert_eq!(online.split_whitespace().nth(2), Some(wanted.as_str()));
+        if cpus == MOST as u8 {
+            // The timer's PPI reaches every processor: the CPU mask a GICv2's
+            // PPIs carry in the tree.
+            let timer = console
+                .run(
+                    &vm,
+                    "sleep 1; grep arch_timer /proc/interrupts | tr -s ' '",
+                    "timer",
+                )
+                .await;
+            println!("virtax-try: the timer on each processor: {timer}");
+            let counts: Vec<u64> = timer
+                .split_whitespace()
+                .skip(3)
+                .take(usize::from(cpus))
+                .map(|count| count.parse().unwrap_or(0))
+                .collect();
+            assert_eq!(counts.len(), usize::from(cpus), "{timer}");
+            assert!(counts.iter().all(|count| *count > 0), "{timer}");
+        }
         if let Some((_, address)) = &network {
             ping(address);
         }
