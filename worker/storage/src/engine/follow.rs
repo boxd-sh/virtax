@@ -503,6 +503,20 @@ impl Engine {
                 following.frozen[at] = Some(self.frozen_layer(name, &segments, None)?);
             }
         }
+        // Every place of the layer is read again, one header each: what the
+        // follower read while another worker wrote the layer (a place
+        // granted again since, read under its life before's header as a
+        // segment of the log or another checkpoint slot) is taken as its
+        // header says now, so that the layer carries on in the places and
+        // slots the pool has. The log below the replay is read no more.
+        let at = following.replay.at;
+        let segment = self.shared.segment;
+        following.known.clear();
+        following.unwritten.clear();
+        following.checkpoint.clear();
+        following
+            .log
+            .retain(|ordinal, _| (u64::from(*ordinal) + 1) * segment > at);
         self.learn(&tail.live, following, &segments)?;
         self.catch_up(&tail.live, following, Some(tail.end), &segments)?;
         if following.replay.seq != tail.seq || following.replay.at < tail.end {
@@ -654,7 +668,7 @@ impl Engine {
 
     /// The live layer's log read from its newest checkpoint in the pool:
     /// the replay, the places of its log and of its checkpoints, and every
-    /// place the cluster has for it.
+    /// place read as the layer's.
     #[allow(clippy::type_complexity)]
     fn read_from_newest(
         &self,
@@ -681,16 +695,19 @@ impl Engine {
         let layer_tag = tag(live.as_str());
         let newest = newest_checkpoint(None, &found.checkpoint, self.shared.segment, layer_tag);
         let replay = Replay::starting(layer_tag, self.shared.segment, newest.as_ref());
-        let known = mine
-            .iter()
-            .map(|segment| (segment.on.clone(), segment.at))
-            .collect();
+        // Known: the places read as the layer's. One read before its header
+        // was written, or still holding another life's, is read again at the
+        // next follow and at the take-over.
+        let overwritten: Vec<(PoolName, u64)> = found.overwritten_places().collect();
+        let mut known = found.read;
+        known.extend(overwritten);
         Ok((replay, found.log, found.checkpoint, known))
     }
 
     /// Takes up what the cluster has of the live layer that it did not have
-    /// when last asked: places granted since are read for which segment of
-    /// the layer they are, and places given back are forgotten.
+    /// when last asked: places granted since, and places not read as the
+    /// layer's yet (a header not written when last read), are read for which
+    /// segment of the layer they are, and places given back are forgotten.
     fn learn(
         &self,
         live: &LayerName,
@@ -753,11 +770,10 @@ impl Engine {
         for place in &read {
             following.unwritten.remove(place);
         }
+        following.known.extend(found.overwritten_places());
         following.log.extend(found.log);
         following.checkpoint.extend(found.checkpoint);
-        following
-            .known
-            .extend(new.iter().map(|segment| (segment.on.clone(), segment.at)));
+        following.known.extend(found.read);
         Ok(())
     }
 
