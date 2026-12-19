@@ -250,6 +250,7 @@ async fn expect_attempt(coming: &mut Coming, attempt: &str) {
         .client
         .expect(crate::proto::ExpectRequest {
             position: 0,
+            regions: Vec::new(),
             assets: false,
             attempt: attempt.into(),
             machine: "m".into(),
@@ -464,6 +465,7 @@ async fn a_stuck_write_holds_nothing_behind_it_and_nothing_is_laid_after_its_att
     .expect("the call-off is answered");
     let second = || crate::proto::ExpectRequest {
         position: 0,
+        regions: Vec::new(),
         assets: false,
         attempt: "second".into(),
         machine: "m".into(),

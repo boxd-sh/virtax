@@ -423,7 +423,6 @@ async fn a_still_copy_is_ended_once_the_worker_it_moved_to_says_it_runs() {
 /// was sent of it, and is ended once that worker runs it; it is never
 /// resumed meanwhile.
 #[tokio::test]
-#[ignore = "sending again reports the machine's regions from the worker it moved from, which the cluster refuses from any worker but the machine's (NotItsWorker): it never sends again on a real cluster"]
 async fn a_still_copy_whose_machine_the_other_worker_lost_is_sent_again_and_then_ended() {
     let mut worker = Restartable::new().await;
     let worker_1 = worker.serve_worker_1();
@@ -565,7 +564,6 @@ async fn a_worker_started_again_answers_whether_it_runs_a_machine_only_once_its_
 /// sent is sent again twice in all, then kept held still: the count of its
 /// sendings outlives the passes that skip it while it is being sent.
 #[tokio::test]
-#[ignore = "sending again reports the machine's regions from the worker it moved from, which the cluster refuses from any worker but the machine's (NotItsWorker): it never sends again on a real cluster"]
 async fn a_still_copy_lost_every_time_it_is_sent_is_sent_again_twice_then_kept_held() {
     let mut worker = Restartable::new().await;
     let worker_1 = worker.serve_worker_1();

@@ -5389,6 +5389,7 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
     let expect = || {
         tonic::Request::new(crate::proto::ExpectRequest {
             position: 0,
+            regions: Vec::new(),
             assets: false,
             attempt: String::new(),
             machine: "m".into(),

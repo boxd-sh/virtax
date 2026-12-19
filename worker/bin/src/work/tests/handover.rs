@@ -12,6 +12,10 @@ pub(super) static RUNS_ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Every machine the source asked the cluster to have back, in order.
 pub(super) static BROUGHT_BACK: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// For each expect worker-1 was asked, its machine and how many regions it
+/// carried for worker-1 to tell the cluster.
+pub(super) static EXPECT_REGIONS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+
 /// The machines whose move was called off in the cluster, as each was.
 pub(super) static CALLED_OFF: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -411,8 +415,16 @@ pub(super) async fn hand_over_shaped(
                         comings.lock().unwrap().push(coming);
                     }
                     crate::peers::Asked::Expect {
-                        built, shows: said, ..
+                        machine,
+                        built,
+                        shows: said,
+                        regions,
+                        ..
                     } => {
+                        EXPECT_REGIONS
+                            .lock()
+                            .unwrap()
+                            .push((machine.0.clone(), regions.len()));
                         expected.lock().unwrap().push(built);
                         shows.lock().unwrap().push(said);
                     }

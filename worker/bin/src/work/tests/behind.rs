@@ -12,6 +12,14 @@ struct Destination {
 }
 
 async fn destination() -> Destination {
+    destination_as(false).await
+}
+
+/// As [`destination`]; with `restarted`, the machine moved here from
+/// worker-0 before this worker's program started again and lost what was
+/// sent of it: the cluster has it here, arriving, with no regions (the switch
+/// let them go), and this worker keeps it as arriving across its restart.
+async fn destination_as(restarted: bool) -> Destination {
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -58,9 +66,18 @@ async fn destination() -> Destination {
             if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
                 m.on = Some("worker-0".into());
                 m.wanted = Phase::Stopped;
+                if restarted {
+                    m.on = Some("worker-1".into());
+                    m.arriving = Some("worker-0".into());
+                    m.wanted = Phase::Running;
+                    m.phase = Phase::Running;
+                }
             }
         })
         .unwrap();
+    if restarted {
+        std::fs::write(directory.path().join("arriving.json"), br#"["m"]"#).unwrap();
+    }
     let stop = CancellationToken::new();
     let here: Arc<Mutex<Here>> = Arc::default();
     let kept: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
@@ -119,6 +136,7 @@ impl Destination {
     fn asked(&self, position: u64) -> tonic::Request<crate::proto::ExpectRequest> {
         tonic::Request::new(crate::proto::ExpectRequest {
             position,
+            regions: Vec::new(),
             assets: false,
             attempt: String::from("m-1"),
             machine: "m".into(),
@@ -221,6 +239,61 @@ async fn a_worker_that_never_reaches_the_move_s_position_refuses_after_waiting_i
         since.elapsed() >= CATCHING_UP,
         "it waited to catch up first: {:?}",
         since.elapsed()
+    );
+    here.stopped().await;
+}
+
+/// A machine sent again to this worker, which lost what was sent with its
+/// restart: the worker it moved from sends the regions the switch let go with
+/// the expect, and this worker, the one the machine is on, tells them to the
+/// cluster before it makes anything for the machine.
+#[tokio::test]
+async fn a_machine_sent_again_has_its_regions_told_by_the_worker_it_moved_to() {
+    use crate::proto::workers_server::Workers;
+    let here = destination_as(true).await;
+    let asked = || {
+        tonic::Request::new(crate::proto::ExpectRequest {
+            position: 0,
+            assets: false,
+            attempt: String::from("m-again"),
+            machine: "m".into(),
+            from: "worker-0".into(),
+            built: None,
+            regions: vec![crate::proto::SentRegion {
+                at: 0,
+                size: 64 * MIB,
+                layers: vec!["m.1".into()],
+            }],
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match here.peers.expect(asked()).await {
+                Ok(_) => return,
+                Err(status) => {
+                    assert!(
+                        !status.message().contains("are not told to the cluster"),
+                        "{}",
+                        status.message()
+                    );
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the machine sent again is expected");
+    let regions = here.local.state().machines[&MachineId::from("m")]
+        .regions
+        .clone();
+    assert_eq!(
+        regions,
+        vec![crate::state::Region {
+            at: 0,
+            size: 64 * MIB,
+            layers: vec![MemoryLayerName::from("m.1")],
+        }],
+        "the regions are the cluster's again, told by this worker"
     );
     here.stopped().await;
 }

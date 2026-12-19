@@ -133,6 +133,7 @@ async fn the_state_of_a_machine_handed_over_here_is_brought_before_the_move_is_a
     peers
         .expect(tonic::Request::new(crate::proto::ExpectRequest {
             position: 0,
+            regions: Vec::new(),
             assets: false,
             attempt: String::new(),
             machine: "m".into(),
