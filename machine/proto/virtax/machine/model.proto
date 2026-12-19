@@ -594,6 +594,13 @@ message NoFirmwareThere {
   Architecture architecture = 1;
 }
 
+// The answer to a plug or an unplug for an arm64 machine that is not
+// stopped: its guest would not learn that the device came or went, so
+// nothing is changed.
+message NoPlugThere {
+  Architecture architecture = 1;
+}
+
 // From rules 8: a machine made with a boot disk of another architecture.
 message OtherArchitecture {
   string disk = 1;

@@ -414,6 +414,20 @@ fn most_filled(start: Option<Start>) -> Option<Start> {
 
 use crate::answered::Answered;
 
+/// The refusal of a plug or an unplug for an arm64 machine that is not
+/// stopped, before anything is proposed, as applying it refuses it; a
+/// machine that is not there is left for the change to answer.
+fn plug_there(state: &virtax_cluster::state::State, machine: &str) -> Result<(), Status> {
+    let Some(placed) = state
+        .table::<virtax_cluster::state::Machines>()
+        .get(&machine.to_owned())
+    else {
+        return Ok(());
+    };
+    virtax_cluster::apply::architecture::plug_there(state, placed)
+        .map_err(crate::failure::of_refusal)
+}
+
 #[tonic::async_trait]
 impl Service for Api {
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Placed>, Status> {
@@ -662,6 +676,7 @@ impl Service for Api {
         let kinds = kinds(request.device.as_slice());
         crate::limits::devices(&request.device)?;
         let state = self.state();
+        plug_there(&state, &request.machine)?;
         let device = self.new_devices(&state, kinds)?.pop();
         self.propose(Change::PlugDevice(PlugDevice {
             machine: request.machine,
@@ -674,6 +689,7 @@ impl Service for Api {
     async fn unplug(&self, request: Request<UnplugRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
+        plug_there(&self.state(), &request.machine)?;
         self.propose(Change::UnplugDevice(UnplugDevice {
             machine: request.machine,
             name: request.name,

@@ -528,6 +528,41 @@ async fn gic(at: &str, v3: &str, v2: &str, both: &str) -> Result<(), Failed> {
     }
     ok(&format!("machine {} with a gic-v2 runs on {v2}", runs.id));
 
+    let data = driving.image_disk(Some(Architecture::Arm64)).await?;
+    let plug = driving
+        .machines
+        .plug(machine::PlugRequest {
+            machine: runs.id.clone(),
+            device: Some(model::Device {
+                kind: Some(model::device::Kind::Block(model::BlockDevice {
+                    name: String::from("data"),
+                    disk: data.id.clone(),
+                    mount_at: None,
+                })),
+            }),
+        })
+        .await
+        .err()
+        .ok_or("a device was plugged into a running arm64 machine")?;
+    let unplug = driving
+        .machines
+        .unplug(machine::UnplugRequest {
+            machine: runs.id.clone(),
+            name: String::from("boot"),
+        })
+        .await
+        .err()
+        .ok_or("a device was taken from a running arm64 machine")?;
+    for (what, refused) in [("plug", &plug), ("unplug", &unplug)] {
+        if detail::<model::NoPlugThere>(refused, "virtax.machine.NoPlugThere").is_none() {
+            return Err(format!("a {what} into a running arm64 machine: {refused:?}").into());
+        }
+    }
+    ok(&format!(
+        "a plug and an unplug for the running arm64 machine: {}",
+        plug.message()
+    ));
+
     let refused = driving
         .machines
         .r#move(machine::MoveRequest {

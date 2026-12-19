@@ -2536,8 +2536,9 @@ impl Log {
 
     /// The interrupt controller at the eighth rules: an arm64 worker that
     /// gives both, a machine said to have a GICv2, one of too many
-    /// processors for it, the resize past 8, the worker then giving a GICv2
-    /// alone, and a machine whose caller says none, which gets a GICv2.
+    /// processors for it, the resize past 8, a device plugged into and one
+    /// taken from the running arm64 machine (refused), the worker then giving
+    /// a GICv2 alone, and a machine whose caller says none, which gets a GICv2.
     fn interrupt_controllers(&mut self) {
         let arm = model::Architecture::Arm64 as i32;
         let v3 = model::InterruptController::GicV3 as i32;
@@ -2583,6 +2584,21 @@ impl Log {
             machine: String::from("m-arm-v2"),
             cpus: Some(9),
             memory: None,
+        }));
+        self.arm64_disk("d-plug");
+        self.push(C::PlugDevice(proto::PlugDevice {
+            machine: String::from("m-arm-v2"),
+            device: Some(proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Block(model::BlockDevice {
+                    name: String::from("data"),
+                    disk: String::from("d-plug"),
+                    mount_at: None,
+                })),
+            }),
+        }));
+        self.push(C::UnplugDevice(proto::UnplugDevice {
+            machine: String::from("m-arm-v2"),
+            name: String::from("boot"),
         }));
         self.push(C::HasSaid(says(vec![v2])));
         self.arm64_disk("d-arm-default");
