@@ -333,11 +333,12 @@ impl DiskHandle {
     /// # Errors
     ///
     /// [`Missing::NoSuchDisk`](crate::Missing::NoSuchDisk) when there is none of this id,
-    /// [`Unready::Disk`](crate::Unready::Disk) while it is being made,
+    /// [`Conflict::NotReady`](crate::Conflict::NotReady) while it is being made,
     /// [`Missing::NoSuchNode`](crate::Missing::NoSuchNode), [`Invalid::NotWorker`](crate::Invalid::NotWorker) and
     /// [`Conflict::WorkerOtherArchitecture`](crate::Conflict::WorkerOtherArchitecture) for a worker named that is
-    /// none of its architecture, and [`Exhausted::NoRoomToPin`](crate::Exhausted::NoRoomToPin) when a worker's own
-    /// disk has no room for all of it: then nothing is pinned.
+    /// none of its architecture, [`Exhausted::NoRoomToPin`](crate::Exhausted::NoRoomToPin) when a worker's own
+    /// disk has no room for all of it: then nothing is pinned, and
+    /// [`Unavailable::RulesNotAgreed`](crate::Unavailable::RulesNotAgreed) while the cluster has not agreed to rules 9.
     pub fn pin(&self) -> PinDisk {
         PinDisk {
             client: self.client.clone(),
@@ -351,7 +352,8 @@ impl DiskHandle {
     ///
     /// # Errors
     ///
-    /// [`Missing::NoSuchDisk`](crate::Missing::NoSuchDisk) when there is none of this id.
+    /// [`Missing::NoSuchDisk`](crate::Missing::NoSuchDisk) when there is none of this id, and
+    /// [`Unavailable::RulesNotAgreed`](crate::Unavailable::RulesNotAgreed) while the cluster has not agreed to rules 9.
     pub async fn unpin(&self) -> Result<Disk, Error> {
         let request = api::UnpinRequest {
             disk: self.id.clone().into(),

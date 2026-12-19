@@ -1229,9 +1229,18 @@ impl p::point_server::Point for Fake {
 
     async fn pin(&self, request: Request<p::PinRequest>) -> Result<Response<model::Point>, Status> {
         self.state.asked("Point.Pin", request.get_ref())?;
+        let request = request.into_inner();
         Ok(Response::new(model::Point {
-            pinned: Some(pinned()),
-            ..point(&request.into_inner().point)
+            pinned: Some(model::Pinned {
+                workers: if request.on.is_empty() {
+                    2
+                } else {
+                    u32::try_from(request.on.len()).unwrap()
+                },
+                to: request.on,
+                ..pinned()
+            }),
+            ..point(&request.point)
         }))
     }
 

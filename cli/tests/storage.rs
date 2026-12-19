@@ -730,7 +730,7 @@ async fn a_pin_a_worker_has_no_room_for_is_refused_naming_the_worker() {
     assert!(output.stdout.is_empty());
     assert_eq!(
         text(&output.stderr),
-        "error: a worker's own disk has no room to keep all of it\n  lacks: 3221225472\n  worker: worker-2\n"
+        "error: a worker's own disk has no room to keep all of it\n  lacks: 3 GiB\n  worker: worker-2\n"
     );
     let output = fake.vx(&["disk", "pin", "d-full", "--json"]).await;
     let problem: serde_json::Value = serde_json::from_slice(&output.stderr).expect("JSON");
@@ -819,4 +819,39 @@ async fn a_pin_to_a_worker_of_another_architecture_is_refused() {
         text(&output.stderr),
         "error: the worker is of another architecture than what is pinned\n  architecture: arm64\n  pinned: x86-64\n  worker: pi-one\n"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pin_is_refused_in_the_words_of_each_failure() {
+    let fake = serve("127.41.0.47").await;
+    let rules = "error: the cluster's nodes do not all run a build that can do this yet\n  agreed: 8\n  needs: 9\n  waitsFor: worker-2\n";
+    for (words, code, said) in [
+        (
+            &["disk", "pin", "d-making"][..],
+            4,
+            "error: it is still being made\n  disk: d-making\n",
+        ),
+        (
+            &["disk", "pin", "d-1", "--on", "nobody"][..],
+            3,
+            "error: no such node\n  node: nobody\n",
+        ),
+        (
+            &["disk", "pin", "d-1", "--on", "c-1"][..],
+            2,
+            "error: the node is not a worker\n  node: c-1\n",
+        ),
+        (&["disk", "pin", "d-rules"][..], 7, rules),
+        (&["point", "unpin", "p-rules"][..], 7, rules),
+    ] {
+        let output = fake.vx(words).await;
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{words:?}: {}",
+            text(&output.stderr)
+        );
+        assert!(output.stdout.is_empty(), "{words:?}");
+        assert_eq!(text(&output.stderr), said, "{words:?}");
+    }
 }

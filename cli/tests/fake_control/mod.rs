@@ -100,6 +100,20 @@ fn has(architecture: virtax_machine::proto::Architecture) -> virtax_machine::pro
     }
 }
 
+/// The cluster has not agreed to the rules the pin needs.
+fn rules_not_agreed() -> Status {
+    virtax_program::failure(
+        Code::Unavailable,
+        "the cluster's nodes do not all run a build that can do this yet",
+        "virtax.control.machine.RulesNotAgreed",
+        &virtax_control_api::machine::RulesNotAgreed {
+            needs: 9,
+            agreed: 8,
+            waits_for: vec!["worker-2".to_owned()],
+        },
+    )
+}
+
 /// An arm64 host that gives these interrupt controllers.
 fn gives(controllers: &[virtax_machine::proto::InterruptController]) -> virtax_machine::proto::Has {
     virtax_machine::proto::Has {
@@ -471,6 +485,39 @@ impl Disk for Answers {
         request: Request<virtax_control_api::disk::PinRequest>,
     ) -> Result<Response<model::Disk>, Status> {
         let request = request.into_inner();
+        if request.on.iter().any(|worker| worker == "nobody") {
+            return Err(virtax_program::failure(
+                Code::NotFound,
+                "no such node",
+                "virtax.cluster.NoSuchNode",
+                &virtax_cluster_proto::NoSuchNode {
+                    node: "nobody".to_owned(),
+                },
+            ));
+        }
+        if request.on.iter().any(|worker| worker == "c-1") {
+            return Err(virtax_program::failure(
+                Code::InvalidArgument,
+                "the node is not a worker",
+                "virtax.cluster.NotWorker",
+                &virtax_cluster_proto::NotWorker {
+                    node: "c-1".to_owned(),
+                },
+            ));
+        }
+        if request.disk == "d-rules" {
+            return Err(rules_not_agreed());
+        }
+        if request.disk == "d-making" {
+            return Err(virtax_program::failure(
+                Code::FailedPrecondition,
+                "it is still being made",
+                "virtax.machine.NotReady",
+                &model::NotReady {
+                    what: Some(model::not_ready::What::Disk("d-making".to_owned())),
+                },
+            ));
+        }
         if request.on.iter().any(|worker| worker == "pi-one") {
             return Err(virtax_program::failure(
                 Code::FailedPrecondition,
@@ -564,7 +611,11 @@ impl Point for Answers {
         &self,
         request: Request<virtax_control_api::point::UnpinRequest>,
     ) -> Result<Response<model::Point>, Status> {
-        Ok(Response::new(a_point(request.into_inner().point)))
+        let point = request.into_inner().point;
+        if point == "p-rules" {
+            return Err(rules_not_agreed());
+        }
+        Ok(Response::new(a_point(point)))
     }
 }
 
