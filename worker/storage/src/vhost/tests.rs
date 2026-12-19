@@ -892,3 +892,115 @@ fn a_vmm_seen_gone_before_its_connection_ends_has_its_machine_s_memory_let_go_at
 
 #[path = "broken.rs"]
 mod broken;
+
+/// A write kicked as the vmm takes the ring's base for a save, while the
+/// worker's disk is short of room: taken after the gate was forced, it is
+/// sent all the same once the queue stops taking, so the base is answered,
+/// the write in it, rather than the save waiting for room.
+#[test]
+fn a_write_taken_as_the_base_is_asked_is_answered_though_the_disk_is_short() {
+    let mut taken = 0;
+    for round in 0..60u32 {
+        let space = Arc::new(Space(AtomicU64::new(1 << 30)));
+        let block = Arc::new(Recorded::default());
+        let mut ring = ring(
+            block.clone(),
+            super::Watcher::start(space, super::BUDGET).unwrap(),
+        );
+        std::thread::sleep(ROOM);
+        ring.change(0, OUT, 8);
+        let (based, base) = channel();
+        let frontend = ring.frontend;
+        let stopping = std::thread::spawn(move || {
+            let _ = based.send(frontend.get_vring_base(0));
+            frontend
+        });
+        // Kicked while the base is being asked: some rounds it is taken
+        // before the gate is forced, some after.
+        std::thread::sleep(Duration::from_micros(u64::from(round % 10) * 20));
+        ring.memory
+            .write_obj(1u16, GuestAddress(AVAILABLE + 2))
+            .unwrap();
+        ring.kick.write(1).unwrap();
+        let answered = base.recv_timeout(Duration::from_secs(5));
+        assert!(
+            answered.is_ok(),
+            "round {round}: the base is answered, the write in it or not, not held for room"
+        );
+        ring.frontend = stopping.join().unwrap();
+        match answered {
+            Ok(Ok(1)) => {
+                assert_eq!(ring.status(0), 0, "round {round}");
+                assert_eq!(block.done(), ["write 4096"], "round {round}");
+                taken += 1;
+            }
+            Ok(Ok(0)) => assert!(block.done().is_empty(), "round {round}"),
+            other => {
+                panic!("round {round}: the base is answered, the write in it or not: {other:?}")
+            }
+        }
+        drop(ring.frontend);
+        ring.serving.join().unwrap().unwrap();
+    }
+    assert!(
+        taken > 0,
+        "some rounds took the write before the queue stopped"
+    );
+}
+
+/// A request at the gate that says what became of it.
+struct Told {
+    name: &'static str,
+    told: Arc<Mutex<Vec<String>>>,
+}
+
+impl super::room::Waiting for Told {
+    fn flush(&self) -> bool {
+        false
+    }
+
+    fn go(self: Box<Self>, done: Box<dyn FnOnce() + Send>) {
+        self.told
+            .lock()
+            .unwrap()
+            .push(format!("{} carried out", self.name));
+        done();
+    }
+
+    fn drop_unanswered(self: Box<Self>) {
+        self.told
+            .lock()
+            .unwrap()
+            .push(format!("{} dropped", self.name));
+    }
+}
+
+/// A session's end abandons its gate while the disk is short of room: what
+/// is held then, and what comes to the gate after, is dropped unanswered,
+/// and a force after it carries out nothing, as the machine's memory is no
+/// longer mapped. A gate not abandoned carries out what it holds when forced.
+#[test]
+fn an_abandoned_gate_carries_out_nothing_held_even_when_forced() {
+    let short =
+        super::Watcher::start(Arc::new(Space(AtomicU64::new(1 << 30))), super::BUDGET).unwrap();
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let request = |name| {
+        Box::new(Told {
+            name,
+            told: told.clone(),
+        }) as Box<dyn super::room::Waiting>
+    };
+    let saved = short.gate("saved".into(), || 0);
+    let ended = short.gate("ended".into(), || 0);
+    std::thread::sleep(ROOM);
+    assert!(saved.admit(request("saved")).is_none(), "held while short");
+    assert!(ended.admit(request("held")).is_none(), "held while short");
+    ended.abandon();
+    assert!(ended.admit(request("late")).is_none());
+    ended.force();
+    saved.force();
+    assert_eq!(
+        *told.lock().unwrap(),
+        ["held dropped", "late dropped", "saved carried out"]
+    );
+}

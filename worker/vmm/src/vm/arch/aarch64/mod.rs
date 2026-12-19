@@ -252,9 +252,14 @@ mod machine {
 
     pub use super::clock::Clock;
 
-    pub fn tell(vm: &VmFd, hotplug: &Hotplug, how: &Boot) -> anyhow::Result<()> {
+    /// Tells a machine carried on: its generation changed, and, when it was
+    /// started by kernel and its guest module is there to take it (`module`),
+    /// the module, on its line. A machine with no module is told nothing more.
+    pub fn tell(vm: &VmFd, hotplug: &Hotplug, how: &Boot, module: bool) -> anyhow::Result<()> {
         hotplug.raise(Event::Generation)?;
-        if let Boot::Kernel { .. } = how {
+        if let Boot::Kernel { .. } = how
+            && module
+        {
             tell_module(vm)?;
         }
         Ok(())
