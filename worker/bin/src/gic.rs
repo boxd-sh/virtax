@@ -18,22 +18,38 @@ pub struct Given {
     pub controllers: Vec<InterruptController>,
     /// Whether the host is arm64, where a machine needs one.
     pub arm64: bool,
+    /// Why KVM could not be asked at all, in words, such as "cannot open
+    /// /dev/kvm: Permission denied (os error 13)": then nothing is known of
+    /// what the host gives, and that is what holds the worker up.
+    pub unasked: Option<String>,
 }
 
 impl Given {
     /// What the host gives, asked of its KVM.
     pub fn asked() -> Self {
+        let (controllers, unasked) = match offered() {
+            Ok(controllers) => (controllers, None),
+            Err(unasked) => (Vec::new(), Some(unasked)),
+        };
         Self {
-            controllers: offered(),
+            controllers,
             arm64: cfg!(target_arch = "aarch64"),
+            unasked,
         }
     }
 
-    /// What holds this worker up for its interrupt controller: on arm64, the
-    /// words of [`NONE_HELD`] when the host gives neither; none on x86-64,
-    /// which needs neither.
+    /// What holds this worker up for its interrupt controller: on arm64, why
+    /// KVM could not be asked when it could not, and otherwise the words of
+    /// [`NONE_HELD`] when the host gives neither; none on x86-64, which needs
+    /// neither.
     pub fn held(&self) -> Option<String> {
-        (self.arm64 && self.controllers.is_empty()).then(|| String::from(NONE_HELD))
+        if !self.arm64 {
+            return None;
+        }
+        match &self.unasked {
+            Some(unasked) => Some(unasked.clone()),
+            None => self.controllers.is_empty().then(|| String::from(NONE_HELD)),
+        }
     }
 
     /// The list the worker says with what it has: empty when the host gives
@@ -49,23 +65,27 @@ impl Given {
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-fn offered() -> Vec<InterruptController> {
-    Vec::new()
+fn offered() -> Result<Vec<InterruptController>, String> {
+    Ok(Vec::new())
 }
 
 /// What the host's KVM makes: a GICv3 and its ITS, a GICv2, asked of a new
-/// VM by test, so that nothing is made and nothing is kept. Nothing when KVM
-/// cannot be asked.
+/// VM by test, so that nothing is made and nothing is kept; or, in words,
+/// why KVM could not be asked.
 #[cfg(target_arch = "aarch64")]
-fn offered() -> Vec<InterruptController> {
+fn offered() -> Result<Vec<InterruptController>, String> {
+    let kvm = kvm::open().map_err(|error| format!("cannot open /dev/kvm: {error}"))?;
     let mut given = Vec::new();
-    if kvm::offers(&[kvm::VGIC_V3, kvm::VGIC_ITS]).unwrap_or(false) {
+    let asked = |kinds: &[u32]| {
+        kvm::offers(&kvm, kinds).map_err(|error| format!("cannot make a VM of /dev/kvm: {error}"))
+    };
+    if asked(&[kvm::VGIC_V3, kvm::VGIC_ITS])? {
         given.push(InterruptController::GicV3);
     }
-    if kvm::offers(&[kvm::VGIC_V2]).unwrap_or(false) {
+    if asked(&[kvm::VGIC_V2])? {
         given.push(InterruptController::GicV2);
     }
-    given
+    Ok(given)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -92,13 +112,17 @@ mod kvm {
     /// _IOWR(KVMIO, 0xe0, struct kvm_create_device), 12 bytes.
     const KVM_CREATE_DEVICE: u64 = (3 << 30) | (12 << 16) | (KVMIO << 8) | 0xe0;
 
-    /// Whether a new VM of this host's KVM can make each of `kinds`, asked by
-    /// test: the kernel says whether it could, and makes nothing.
-    pub fn offers(kinds: &[u32]) -> std::io::Result<bool> {
-        let kvm = std::fs::OpenOptions::new()
+    /// The host's KVM, opened to be asked.
+    pub fn open() -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open("/dev/kvm")?;
+            .open("/dev/kvm")
+    }
+
+    /// Whether a new VM of this host's KVM can make each of `kinds`, asked by
+    /// test: the kernel says whether it could, and makes nothing.
+    pub fn offers(kvm: &std::fs::File, kinds: &[u32]) -> std::io::Result<bool> {
         // SAFETY: KVM_CREATE_VM takes a machine type by value and returns a
         // new file descriptor, or -1.
         let vm = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_CREATE_VM as libc::c_ulong, 0) };
@@ -137,6 +161,7 @@ mod tests {
         Given {
             controllers,
             arm64: true,
+            unasked: None,
         }
     }
 
@@ -145,8 +170,21 @@ mod tests {
         let given = Given {
             controllers: Vec::new(),
             arm64: false,
+            unasked: None,
         };
         assert_eq!(given.held(), None);
+        assert!(given.said().is_empty());
+    }
+
+    #[test]
+    fn an_arm64_host_whose_kvm_cannot_be_opened_is_held_for_that_and_not_for_its_controllers() {
+        let unasked = "cannot open /dev/kvm: Permission denied (os error 13)";
+        let given = Given {
+            controllers: Vec::new(),
+            arm64: true,
+            unasked: Some(String::from(unasked)),
+        };
+        assert_eq!(given.held().as_deref(), Some(unasked));
         assert!(given.said().is_empty());
     }
 
@@ -168,9 +206,9 @@ mod tests {
         );
     }
 
-    /// On an arm64 host whose KVM this test can open, as every worker's host
-    /// can for the worker, the kernel is asked for real: a host with a GICv3 and its ITS, as the arm
-    /// hosts virtax is tried on have, gives one and is not held.
+    /// On an arm64 host the kernel is asked for real: a host with a GICv3 and
+    /// its ITS, as the arm hosts virtax is tried on have, gives one and is not
+    /// held; where this test cannot open KVM, the worker is held for that.
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn an_arm64_host_with_a_gicv3_and_its_its_gives_it() {
@@ -179,7 +217,8 @@ mod tests {
             .write(true)
             .open("/dev/kvm")
         {
-            eprintln!("skipped: cannot open /dev/kvm: {error}");
+            let held = Given::asked().held();
+            assert_eq!(held, Some(format!("cannot open /dev/kvm: {error}")));
             return;
         }
         let given = Given::asked();
