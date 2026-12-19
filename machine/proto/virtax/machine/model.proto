@@ -250,6 +250,9 @@ message Pinned {
   uint32 workers = 2;
   // Why a worker has not all of it yet, in words, when that is known.
   optional string waiting = 3;
+  // The workers it is pinned to, when it was pinned to some and not to all;
+  // workers is then how many they are.
+  repeated string to = 4;
 }
 
 enum Kind {
@@ -566,6 +569,13 @@ message AddressTaken {
 
 message NoInit {
   string machine = 1;
+}
+
+// A worker named in a pin is of another architecture than what is pinned.
+message WorkerOtherArchitecture {
+  string worker = 1;
+  Architecture architecture = 2;
+  Architecture pinned = 3;
 }
 
 // A worker's own disk has no room to keep all of a disk or a point that is

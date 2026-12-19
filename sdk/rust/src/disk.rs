@@ -334,6 +334,7 @@ impl DiskHandle {
     pub async fn pin(&self) -> Result<Disk, Error> {
         let request = api::PinRequest {
             disk: self.id.clone().into(),
+            on: Vec::new(),
         };
         let disk = self.client.services.disk.clone().pin(request).await?;
         Ok(Disk::from_wire(disk.into_inner()))

@@ -247,6 +247,7 @@ impl PointHandle {
     pub async fn pin(&self) -> Result<Point, Error> {
         let request = api::PinRequest {
             point: self.id.clone().into(),
+            on: Vec::new(),
         };
         let point = self.client.services.point.clone().pin(request).await?;
         Point::from_wire(point.into_inner())
