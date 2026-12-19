@@ -389,7 +389,11 @@ async fn plugs_and_unplugs_the_devices_of_a_machine_not_yet_started() {
             tap: "virtax-tap1".into(),
         })),
     };
-    let held = vmm.holding(HoldingRequest {}).await.unwrap().into_inner();
+    let held = vmm
+        .holding(HoldingRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
     let Some(holding_answer::Holding::Busy(taken)) = held.holding else {
         panic!("the vmm holds the machine")
     };

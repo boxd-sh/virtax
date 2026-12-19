@@ -305,9 +305,11 @@ async fn powers_off(never: bool) {
         lookers.push(tokio::spawn(async move {
             while !looking.is_cancelled() {
                 let asked = Instant::now();
-                let answered =
-                    tokio::time::timeout(Duration::from_secs(5), vmm.holding(HoldingRequest {}))
-                        .await;
+                let answered = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    vmm.holding(HoldingRequest::default()),
+                )
+                .await;
                 let took = asked.elapsed();
                 let mut most = longest.lock().expect("not poisoned");
                 *most = (*most).max(took);
@@ -350,8 +352,11 @@ async fn powers_off(never: bool) {
     let asked = Instant::now();
     let mut stopped = false;
     while asked.elapsed() < Duration::from_secs(20) {
-        if let Ok(Ok(answer)) =
-            tokio::time::timeout(Duration::from_secs(5), vmm.holding(HoldingRequest {})).await
+        if let Ok(Ok(answer)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            vmm.holding(HoldingRequest::default()),
+        )
+        .await
             && phase_of(answer.get_ref()) == Some(machine::Phase::Stopped)
         {
             stopped = true;

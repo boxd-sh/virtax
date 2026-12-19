@@ -500,7 +500,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 lost.join(", ")
             );
         }
-        if now_built != built {
+        if !super::built::built_the_same(&now_built, &built) {
             bail!(
                 "its vmm here has it built otherwise than when {to} was asked to expect it; it runs on here, and the move can be tried again"
             );

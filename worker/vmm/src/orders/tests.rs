@@ -401,7 +401,7 @@ fn preparing(from: &Path, assets: Option<&SeenName>) -> proto::PrepareRequest {
 async fn spare(orders: &Orders) -> bool {
     matches!(
         orders
-            .holding(Request::new(proto::HoldingRequest {}))
+            .holding(Request::new(proto::HoldingRequest::default()))
             .await
             .expect("the vmm says what it holds")
             .into_inner()
@@ -496,7 +496,7 @@ fn an_order_never_blocks_a_runtime_worker_while_what_the_vmm_holds_waits_on_the_
             let looking = orders.clone();
             let looked = tokio::spawn(async move {
                 looking
-                    .holding(Request::new(crate::proto::HoldingRequest {}))
+                    .holding(Request::new(crate::proto::HoldingRequest::default()))
                     .await
                     .map(|_| ())
             });

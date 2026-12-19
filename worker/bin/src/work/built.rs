@@ -7,7 +7,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// How this worker's vmm has the machine built, or none when it does not
     /// say: the worker it moves to then takes and starts it at the carry-on.
     pub(super) async fn as_built(&mut self) -> Option<virtax_vmm::AsBuilt> {
-        self.as_built_and_lost().await.0
+        self.asked_built(false).await.0
+    }
+
+    /// As [`Self::as_built`], with the MSRs the machine's state carries, for
+    /// the worker it moves to: asked when a move is prepared, never on a
+    /// start's or a wake's path, and never while the machine is held still.
+    pub(super) async fn as_built_for_a_move(&mut self) -> Option<virtax_vmm::AsBuilt> {
+        self.asked_built(true).await.0
     }
 
     /// Shows the worker the machine moves to the assets it sees, for as long
@@ -44,10 +51,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// As [`Self::as_built`], with the blocks the vmm says it cannot have
     /// back from the storage server, from the same answer.
     pub(super) async fn as_built_and_lost(&mut self) -> (Option<virtax_vmm::AsBuilt>, Vec<String>) {
+        self.asked_built(false).await
+    }
+
+    async fn asked_built(&mut self, msrs: bool) -> (Option<virtax_vmm::AsBuilt>, Vec<String>) {
         let Some(running) = self.running.as_mut() else {
             return (None, Vec::new());
         };
-        let asked = tokio::time::timeout(ASKING, running.orders.holding(vmm::HoldingRequest {}));
+        let asked =
+            tokio::time::timeout(ASKING, running.orders.holding(vmm::HoldingRequest { msrs }));
         let (built, lost) = match asked.await {
             Ok(Ok(answer)) => match answer.into_inner().holding {
                 Some(vmm::holding_answer::Holding::Busy(busy)) => {
@@ -79,4 +91,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         (built, lost)
     }
+}
+
+/// Whether the vmm has the machine built as `then` said, but for the MSRs,
+/// which only an answer for a move says, and which one vmm never changes.
+pub(super) fn built_the_same(now: &Option<vmm::AsBuilt>, then: &Option<vmm::AsBuilt>) -> bool {
+    let without = |built: &Option<vmm::AsBuilt>| {
+        built.clone().map(|built| vmm::AsBuilt {
+            msrs: Vec::new(),
+            ..built
+        })
+    };
+    without(now) == without(then)
 }
