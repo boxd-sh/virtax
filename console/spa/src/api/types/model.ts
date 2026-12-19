@@ -203,6 +203,7 @@ export type NoInit = Conflict<"nothing of virtax runs inside an efi machine", { 
 export type NoRoom = Exhausted<"no worker has room for the machine", { why?: string; lacks?: Lacking[] }>;
 export type NoFirmwareThere = Unavailable<"efi machines of arm64 are not there yet: the firmware for them is not part of virtax", { architecture: Architecture }>;
 export type GicV2Processors = Invalid<"a machine with a gic-v2 has at most 8 processors", { cpus: number }>;
+export type NoPlugThere = Unavailable<"a device is not plugged into or taken from an arm64 machine while it runs yet", { architecture: Architecture }>;
 export type NoInterruptControllerThere = Invalid<"only an arm64 machine has an interrupt controller to choose", { architecture: Architecture }>;
 export type OtherArchitecture = Conflict<"the boot disk is of another architecture than the machine", { disk: DiskId; diskArchitecture: Architecture; machine: Architecture }>;
 

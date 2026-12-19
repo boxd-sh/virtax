@@ -354,3 +354,31 @@ describe("an arm64 machine's interrupt controller", () => {
     expect(made.on).toBe("wrk-3");
   }, 30000);
 });
+
+describe("plugging into an arm64 machine", () => {
+  test("the fake refuses it unless the machine is stopped and nothing is asked of it, and x86-64 is as before", async () => {
+    const fake = kit.fakeApi(() => "rows");
+    const arm = (await fake.disk.fromImage({ image: "docker.io/library/nginx:1.27", architecture: "arm64" })) as Disk;
+    const spare = (await fake.disk.fromImage({ image: "docker.io/library/nginx:1.27", architecture: "arm64" })) as Disk;
+    await fake.disk.ready({ disk: arm.id });
+    await fake.disk.ready({ disk: spare.id });
+    const made = (await fake.machine.create({ from: { kind: "oci", disk: arm.id }, cpus: 1, memory: GiB, command: ["true"] })) as Placed;
+    const refused = { failure: "unavailable", reason: "a device is not plugged into or taken from an arm64 machine while it runs yet", architecture: "arm64" };
+    expect(await fake.machine.plug({ machine: made.id, device: { kind: "block", name: "data", disk: spare.id } })).toEqual(refused);
+    expect(await fake.machine.unplug({ machine: made.id, name: "data" })).toEqual(refused);
+    await fake.machine.stop({ machine: made.id, force: true });
+    for (let tries = 0; tries < 50 && ((await fake.machine.get({ machine: made.id })) as Placed).phase !== "stopped"; tries++) await new Promise((later) => setTimeout(later, 100));
+    expect(await fake.machine.plug({ machine: made.id, device: { kind: "block", name: "data", disk: spare.id } })).toMatchObject({ id: made.id });
+    expect(await fake.machine.unplug({ machine: made.id, name: "data" })).toMatchObject({ id: made.id });
+    const running = ((await fake.machine.list({})) as { machines: Placed[] }).machines.find((one) => one.phase === "running" && (one.needs?.architecture ?? "x86-64") === "x86-64")!;
+    expect(await fake.machine.unplug({ machine: running.id, name: "nothing-of-this-name" })).toMatchObject({ failure: "missing" });
+  }, 30000);
+
+  test("the refusal is shown as other refusals are, with the architecture", async () => {
+    const { Problem } = await import("../src/ui/problem");
+    const { done } = await shown(kit.React.createElement(Problem, { of: { failure: "unavailable", reason: "a device is not plugged into or taken from an arm64 machine while it runs yet", architecture: "arm64" } }));
+    expect(words()).toContain("a device is not plugged into or taken from an arm64 machine while it runs yet");
+    expect(field("architecture")).toBe("arm64");
+    await done();
+  });
+});
