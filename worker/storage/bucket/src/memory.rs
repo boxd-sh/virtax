@@ -25,6 +25,7 @@ pub struct MemoryObjects {
     /// While set, every request fails as a store that cannot be reached.
     broken: AtomicBool,
     requests: AtomicU64,
+    gets: AtomicU64,
     read_bytes: AtomicU64,
     appended: AtomicU64,
     /// How many writes to come it takes and then answers `Late`, as a store
@@ -123,6 +124,11 @@ impl MemoryObjects {
     }
 
     /// How many requests it has been asked.
+    /// How many objects it has been asked to give (GETs).
+    pub fn gets(&self) -> u64 {
+        self.gets.load(Ordering::Relaxed)
+    }
+
     pub fn requests(&self) -> u64 {
         self.requests.load(Ordering::Relaxed)
     }
@@ -150,6 +156,7 @@ impl MemoryObjects {
 
 impl Objects for MemoryObjects {
     fn read(&self, key: &str, from: u64, mut into: Vec<u8>, by: Instant, done: ReadAnswer) {
+        self.gets.fetch_add(1, Ordering::Relaxed);
         if self.broken.load(Ordering::Relaxed) {
             return done(Err(Failure::Gone(String::from("broken on purpose"))));
         }

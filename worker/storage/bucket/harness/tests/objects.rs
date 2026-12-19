@@ -51,6 +51,7 @@ fn rig_with(faults: Faults, secret: &str) -> Rig {
                 connect: Duration::from_secs(1),
                 first_byte: Duration::from_secs(5),
                 stall: Duration::from_secs(1),
+                ..Deadlines::default()
             },
         },
         FetchSettings::default(),
@@ -150,7 +151,7 @@ fn a_wrong_key_is_denied_at_once() {
 }
 
 #[test]
-fn a_store_that_keeps_slowing_down_is_throttled_at_the_deadline() {
+fn a_store_that_keeps_slowing_down_is_throttled_by_the_deadline() {
     let rig = rig(Faults {
         slow_down: Share::ALL,
         ..Faults::default()
@@ -158,7 +159,7 @@ fn a_store_that_keeps_slowing_down_is_throttled_at_the_deadline() {
     let by = Instant::now() + Duration::from_millis(400);
     let read = wait(|done| rig.objects.read("p/a", 0, vec![0; 4], by, done));
     assert!(matches!(read, Err(Failure::Throttled)), "{read:?}");
-    assert!(Instant::now() >= by);
+    assert!(Instant::now() <= by + Duration::from_millis(100));
 }
 
 #[test]
@@ -251,7 +252,7 @@ fn the_probe_finds_each_question_a_store_answers_wrongly() {
 }
 
 #[test]
-fn a_store_out_of_reach_is_gone_at_the_deadline() {
+fn a_store_out_of_reach_is_gone_by_the_deadline() {
     let Rig {
         proxy,
         objects,
@@ -268,5 +269,8 @@ fn a_store_out_of_reach_is_gone_at_the_deadline() {
     let written =
         wait(|done| objects.write("p/a", Bytes::from_static(b"x"), Condition::Always, by, done));
     assert!(matches!(written, Err(Failure::Gone(_))), "{written:?}");
-    assert!(Instant::now() >= by);
+    assert!(
+        Instant::now() <= by + Duration::from_millis(100),
+        "a retry that could not end in time is not waited for"
+    );
 }

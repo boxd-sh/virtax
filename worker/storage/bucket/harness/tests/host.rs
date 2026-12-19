@@ -57,6 +57,7 @@ async fn client(at: SocketAddr, service: Service, credentials: Provider) -> Resu
             connect: Duration::from_secs(1),
             first_byte: Duration::from_secs(1),
             stall: Duration::from_secs(1),
+            ..Deadlines::default()
         },
     })
     .await

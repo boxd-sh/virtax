@@ -31,6 +31,7 @@ async fn client_of(store: &Store, service: Service) -> Client {
             connect: Duration::from_secs(2),
             first_byte: Duration::from_secs(2),
             stall: Duration::from_secs(2),
+            ..Deadlines::default()
         },
     })
     .await
@@ -277,4 +278,15 @@ async fn a_store_that_ignores_ranges_is_refused_unless_the_range_is_the_object()
         .await
         .expect("read");
     assert_eq!(whole, pattern(4096));
+}
+
+#[test]
+fn the_wait_for_an_answer_s_head_grows_with_the_body_sent() {
+    let deadlines = Deadlines::default();
+    assert_eq!(deadlines.first_byte_after(0), deadlines.first_byte);
+    assert_eq!(
+        deadlines.first_byte_after(4 << 20),
+        deadlines.first_byte + Duration::from_secs(4),
+        "4 MiB at the floor of 1 MiB a second"
+    );
 }

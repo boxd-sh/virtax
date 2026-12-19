@@ -131,6 +131,20 @@ pub struct Deadlines {
     pub first_byte: Duration,
     /// The longest wait for the next part of a body.
     pub stall: Duration,
+    /// The slowest rate, in bytes a second, a request's body is let take to
+    /// be sent: the wait for the answer's head starts with the body, so a
+    /// large body over a busy link adds its own time to `first_byte`.
+    pub sending: u64,
+}
+
+impl Deadlines {
+    /// The wait for the head of the answer to a request whose body is `body`
+    /// bytes long.
+    #[must_use]
+    pub fn first_byte_after(&self, body: u64) -> Duration {
+        self.first_byte
+            + Duration::from_micros(body.saturating_mul(1_000_000) / self.sending.max(1))
+    }
 }
 
 impl Default for Deadlines {
@@ -139,6 +153,7 @@ impl Default for Deadlines {
             connect: Duration::from_secs(5),
             first_byte: Duration::from_secs(5),
             stall: Duration::from_secs(5),
+            sending: 1 << 20,
         }
     }
 }

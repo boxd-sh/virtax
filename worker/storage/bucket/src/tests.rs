@@ -482,11 +482,18 @@ fn a_first_write_into_a_fresh_segment_reads_nothing_from_the_bucket() {
         kept[..4096].iter().all(|byte| *byte == 0),
         "what was left is written over"
     );
-    let asked = objects.requests();
-    pool.write(2 * SEGMENT + 4096, &pattern(2, 4096)).unwrap();
-    assert_eq!(
-        objects.requests(),
-        asked + 1,
-        "a piece not fresh is read first"
+    // A piece this worker does not hold, that the bucket does, not fresh:
+    // read first, and what it holds kept around the write.
+    objects.put(
+        "cluster/pool-a/00000002/00",
+        bytes::Bytes::from(vec![5u8; 12288]),
     );
+    let asked = objects.gets();
+    pool.write(2 * SEGMENT + 4096, &pattern(2, 4096)).unwrap();
+    assert_eq!(objects.gets(), asked + 1, "a piece not fresh is read first");
+    pool.flush().unwrap();
+    let kept = objects.get("cluster/pool-a/00000002/00").unwrap();
+    assert!(kept[..4096].iter().all(|byte| *byte == 5));
+    assert_eq!(differs(&kept[4096..8192], &pattern(2, 4096)), None);
+    assert!(kept[8192..].iter().all(|byte| *byte == 5));
 }
