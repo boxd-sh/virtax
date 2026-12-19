@@ -45,6 +45,8 @@ mod reconcile_tests;
 mod refusals_tests;
 mod render;
 #[cfg(test)]
+mod single_node_stays_tests;
+#[cfg(test)]
 mod single_node_tests;
 mod spec;
 mod ssh;

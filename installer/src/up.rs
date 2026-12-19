@@ -423,6 +423,14 @@ pub async fn run(
 
     if dry_run {
         preflight_refusal(ingress_beside_worker(&spec, &hosts_by_target(&spec)))?;
+        if hosts_by_target(&spec)
+            .values()
+            .collect::<BTreeSet<_>>()
+            .len()
+            > 1
+        {
+            preflight_refusal(single_node_stays(&spec, &[], state.was_single_node()))?;
+        }
         one_target_address(&spec)?;
         print_dry_run(&spec, &state, &rendered);
         println!(
@@ -443,9 +451,18 @@ pub async fn run(
             .unwrap_or("no package: this installer refuses its workers")
     );
 
-    let (changes_a_running_cluster, hosts, ours) =
-        preflight(&spec, &manifest, &state, base_url).await?;
-    if let Some(one) = crate::one_host::look(&spec, &hosts).await? {
+    let Preflown {
+        changes: changes_a_running_cluster,
+        hosts,
+        ours,
+        single,
+    } = preflight(&spec, &manifest, &state, base_url).await?;
+    let one = crate::one_host::look(&spec, &hosts).await?;
+    if one.is_none() {
+        preflight_refusal(single_node_stays(&spec, &single, state.was_single_node()))?;
+    }
+    if let Some(one) = one {
+        state.mark_single_node()?;
         crate::one_host::place(&mut spec, one)?;
         spec.validate()?;
         rendered = render_all(&spec, &state)?;
@@ -671,7 +688,7 @@ async fn preflight(
     manifest: &ReleaseManifest,
     state: &ClusterState,
     base_url: &str,
-) -> Result<(bool, BTreeMap<String, String>, Vec<String>)> {
+) -> Result<Preflown> {
     println!("virtax-install: running preflight checks over SSH...");
     let mut checks = tokio::task::JoinSet::new();
     let mut asked = asking(spec)?;
@@ -760,6 +777,7 @@ async fn preflight(
         )
         .collect();
     let mut ours = Vec::new();
+    let mut single = Vec::new();
     let mut hosts = BTreeMap::new();
     while let Some(joined) = checks.join_next().await {
         match joined.context("preflight task panicked")? {
@@ -774,6 +792,9 @@ async fn preflight(
                     Identity::Same => {
                         running.push(installed_release(&said));
                         ours.push(name.clone());
+                        if said.lines().any(|line| line.trim() == "single-node here") {
+                            single.push(name.clone());
+                        }
                     }
                     Identity::Fresh => {}
                 }
@@ -802,7 +823,12 @@ async fn preflight(
         let leftovers = leftovers_of(spec, &others).await;
         not_this_cluster(others, leftovers)?;
     }
-    Ok((changes_release(&running, &manifest.version), hosts, ours))
+    Ok(Preflown {
+        changes: changes_release(&running, &manifest.version),
+        hosts,
+        ours,
+        single,
+    })
 }
 
 /// What a run says when the cluster the nodes `ours` run, with the keys of a state that held no API key, has no key
@@ -1041,9 +1067,10 @@ async fn somewhere_to_move(
 }
 
 /// The first change of a run, after its last refusal: on a single node, what makes its network is written to its
-/// host before control is installed there; on any other cluster it is removed from every node's host, so that a host
-/// that was a single node is taken back from it as its nodes are installed again (install-node.sh takes the network
-/// off a host without the file).
+/// host before control is installed there; on any other cluster it is taken off every node's host. This cluster's own
+/// single node never gets here with more hosts ([`single_node_stays`] refuses it); a host that holds the network of
+/// another single node, whose cluster was removed and whose unit stayed, is taken back from it here, its unit stopped
+/// before its file goes ([`single_node_taken_off`]), and install-node.sh then takes the unit off.
 async fn single_node_files(spec: &ClusterSpec) -> Result<()> {
     for (target, env) in crate::one_host::single_node_files(spec) {
         match env {
@@ -1052,11 +1079,7 @@ async fn single_node_files(spec: &ClusterSpec) -> Result<()> {
                     .await?;
             }
             None => {
-                let removed = ssh::run(
-                    &target,
-                    &format!("sudo rm -fv -- {}", crate::one_host::SINGLE_NODE_ENV),
-                )
-                .await?;
+                let removed = ssh::run(&target, &single_node_taken_off()).await?;
                 if !removed.stdout.trim().is_empty() {
                     println!(
                         "virtax-install: {target} is no single node any more: its single node's network is taken off as its nodes are installed"
@@ -1066,6 +1089,16 @@ async fn single_node_files(spec: &ClusterSpec) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What takes a former single node's network off a host: its unit stopped first, while the file its stop reads is
+/// still there (the stop runs `virtax-ingress single-node down` with the arguments the file gives), then the file
+/// removed; install-node.sh then takes the unit itself off.
+pub(crate) fn single_node_taken_off() -> String {
+    format!(
+        "if [ -e {env} ]; then sudo systemctl disable --now virtax-single-node.service >/dev/null 2>&1 || true; fi; sudo rm -fv -- {env}",
+        env = crate::one_host::SINGLE_NODE_ENV
+    )
 }
 
 /// The higher of the rules answered so far and `rules`: every control node
@@ -1133,7 +1166,11 @@ pub(crate) fn asking(spec: &ClusterSpec) -> Result<BTreeMap<String, Asked>> {
     let mut asked = BTreeMap::new();
     for name in names {
         let salt = fresh_salt()?;
-        let script = identity_script(CONFIGURATIONS, &salt, authority);
+        let mut script = identity_script(CONFIGURATIONS, &salt, authority);
+        script.push_str(&format!(
+            "[ ! -e {} ] || echo 'single-node here'\n",
+            crate::one_host::SINGLE_NODE_ENV
+        ));
         asked.insert(
             name.clone(),
             Asked {
@@ -1506,6 +1543,47 @@ pub(crate) fn ingress_beside_worker(
         }
     }
     refusals
+}
+
+/// What a preflight found of the hosts before any is changed.
+pub(crate) struct Preflown {
+    /// Whether the run changes the release of a host that runs the cluster.
+    pub(crate) changes: bool,
+    /// Each node's host, as the host says who it is.
+    pub(crate) hosts: BTreeMap<String, String>,
+    /// The nodes that run this state's cluster.
+    pub(crate) ours: Vec<String>,
+    /// Those of them whose host holds a single node's network.
+    pub(crate) single: Vec<String>,
+}
+
+/// The refusal of a file that gives more hosts to a cluster installed as a single node, before any host is changed:
+/// a single node stays one, and a cluster of several hosts is installed fresh once it is taken off its host. `single`
+/// are this cluster's nodes whose host holds a single node's network, as the run found them; `marked` is whether the
+/// state says the cluster was installed as a single node, all a dry run can know.
+pub(crate) fn single_node_stays(
+    spec: &ClusterSpec,
+    single: &[String],
+    marked: bool,
+) -> Vec<String> {
+    if single.is_empty() && !marked {
+        return Vec::new();
+    }
+    let hosts: BTreeSet<&str> = spec
+        .control
+        .iter()
+        .map(|node| node.ssh.as_str())
+        .chain(spec.worker.iter().map(|node| node.ssh.as_str()))
+        .chain(spec.ingress.iter().map(|node| node.ssh.as_str()))
+        .collect();
+    let found = match single.is_empty() {
+        true => "the state says it was installed as one".to_owned(),
+        false => format!("its nodes {} run as one", single.join(", ")),
+    };
+    vec![format!(
+        "this cluster is a single node ({found}), and this file gives it more hosts ({}): a single node takes no more hosts, and nothing of it is stopped, moved or taken off by this run. A cluster of several hosts is installed fresh, with a state directory of its own, once the single node is taken off its host",
+        hosts.into_iter().collect::<Vec<_>>().join(", ")
+    )]
 }
 
 /// What a dry run can tell of a file whose nodes are all reached at one target, and so all on one host, as the run

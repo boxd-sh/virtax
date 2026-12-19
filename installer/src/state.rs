@@ -17,6 +17,8 @@ const NODE_KEY: &str = "node-key";
 const CERTIFICATE: &str = "ca.pem";
 const AUTHORITY_KEY: &str = "ca-key.pem";
 const API_KEY: &str = "api-key";
+/// Written when a run installs the cluster as a single node: a single node stays one, and a dry run reads it here.
+const SINGLE_NODE: &str = "single-node";
 const LINKS_FOLLOWED: usize = 40;
 
 #[derive(Debug, Clone)]
@@ -326,6 +328,26 @@ impl ClusterState {
 
     pub fn api_key_path(&self) -> PathBuf {
         self.dir.join(API_KEY)
+    }
+
+    /// Whether a run installed this cluster as a single node. A state made before this was written says nothing, so
+    /// a dry run cannot tell it of such a cluster; the run tells it from the hosts.
+    pub fn was_single_node(&self) -> bool {
+        followed(&self.dir).is_ok_and(|real| real.join(SINGLE_NODE).exists())
+    }
+
+    /// Says in the state that the cluster is installed as a single node.
+    pub fn mark_single_node(&self) -> Result<()> {
+        if self.was_single_node() {
+            return Ok(());
+        }
+        let real = followed(&self.dir)?;
+        write_whole(
+            &Disk,
+            &real,
+            SINGLE_NODE,
+            b"a single node: it takes no more hosts\n",
+        )
     }
 
     pub fn save_api_key(&mut self, key: &str) -> Result<()> {
