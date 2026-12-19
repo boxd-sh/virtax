@@ -76,6 +76,25 @@ fn answer(holding: &Holding) -> proto::HoldingAnswer {
     }
 }
 
+/// The MSRs a Holding asked for: `read` on a thread of its own when it asked,
+/// and nothing read at all when it did not, as every Holding but a move's.
+async fn msrs_asked(asked: bool, read: impl FnOnce() -> Vec<u32> + Send + 'static) -> Vec<u32> {
+    match asked {
+        true => tokio::task::spawn_blocking(read).await.unwrap_or_default(),
+        false => Vec::new(),
+    }
+}
+
+/// Says `msrs` with how a machine that runs is built; nothing else gains them.
+fn with_msrs(answered: &mut proto::HoldingAnswer, msrs: Vec<u32>) {
+    if let Some(proto::holding_answer::Holding::Busy(busy)) = &mut answered.holding
+        && let Some(built) = busy.built.as_mut()
+        && !built.shown.is_empty()
+    {
+        built.msrs = msrs;
+    }
+}
+
 fn busy(held: &Held) -> proto::Busy {
     let shape = match (&held.vm, &held.prepared) {
         (Some(vm), _) => Some((vm.shape(), vm.shown().to_string())),
@@ -984,20 +1003,10 @@ impl vmm_server::Vmm for Orders {
         &self,
         request: Request<proto::HoldingRequest>,
     ) -> Result<Response<proto::HoldingAnswer>, Status> {
-        let msrs = match request.into_inner().msrs {
-            true => tokio::task::spawn_blocking(crate::vm::arch::msrs_carried)
-                .await
-                .unwrap_or_default(),
-            false => Vec::new(),
-        };
+        let msrs = msrs_asked(request.into_inner().msrs, crate::vm::arch::msrs_carried).await;
         self.blocking(move |shared| {
             let mut answered = answer(&lock(&shared.holding));
-            if let Some(proto::holding_answer::Holding::Busy(busy)) = &mut answered.holding
-                && let Some(built) = busy.built.as_mut()
-                && !built.shown.is_empty()
-            {
-                built.msrs = msrs;
-            }
+            with_msrs(&mut answered, msrs);
             Ok(Response::new(answered))
         })
         .await

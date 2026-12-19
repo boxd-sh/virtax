@@ -104,3 +104,34 @@ pub(super) fn built_the_same(now: &Option<vmm::AsBuilt>, then: &Option<vmm::AsBu
     };
     without(now) == without(then)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn built(msrs: Vec<u32>) -> Option<vmm::AsBuilt> {
+        Some(vmm::AsBuilt {
+            memory: 64 << 20,
+            shown: "leaf 0x7.0 Ebx 0x1".into(),
+            msrs,
+            ..Default::default()
+        })
+    }
+
+    /// The hold's compares are as they were: a build said with its MSRs, for
+    /// the move, is the same as the one said without them during the hold.
+    #[test]
+    fn two_builds_that_differ_only_in_their_msrs_are_the_same() {
+        assert!(built_the_same(
+            &built(Vec::new()),
+            &built(vec![0x10, 0x1db])
+        ));
+        assert!(built_the_same(&built(vec![0x10]), &built(vec![0x1db])));
+        let other = built(Vec::new()).map(|built| vmm::AsBuilt {
+            memory: 128 << 20,
+            ..built
+        });
+        assert!(!built_the_same(&other, &built(Vec::new())));
+        assert!(!built_the_same(&None, &built(Vec::new())));
+    }
+}
