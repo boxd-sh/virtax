@@ -427,6 +427,7 @@ up_case() {
     (
         eval "$(sed -n '/^worker_up() {/,/^}/p;/^made_anew() {/,/^}/p' "$tool")"
         speaker_up() { :; } # these workers name no endpoint; rollout-speaker-test tests the speaker
+        unit_cleared() { echo "unit_cleared $1" >> "$CALLS"; }
         unit_started() { echo "unit_started $1" >> "$CALLS"; [ "${START_FAILS:-}" != "$1" ]; }
         export VIRTAX_PROC=$root/proc
         worker_up worker-9 "$node" "$sha" new
