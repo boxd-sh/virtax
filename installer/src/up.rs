@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -728,6 +728,7 @@ async fn preflight(
     }
     failed.extend(endpoints_by_host(&hosts, &endpoints));
     failed.extend(addresses_by_host(&hosts, &addresses(spec)));
+    failed.extend(listens_by_host(&hosts, &listens(spec)?));
     preflight_refusal(failed)?;
     if !others.is_empty() {
         let leftovers = leftovers_of(spec, &others).await;
@@ -1338,8 +1339,65 @@ pub(crate) fn addresses(spec: &ClusterSpec) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Two nodes at one address that are not on one host, as the hosts themselves tell it, both named: nodes on one
-/// host may share its address.
+/// Every node of the file and the address it listens at (its `listen`, else its `at`), in the file's order.
+pub(crate) fn listens(spec: &ClusterSpec) -> Result<Vec<(String, IpAddr)>> {
+    let mut listens = Vec::new();
+    for node in &spec.control {
+        listens.push((node.name.clone(), node.listen_ip()?));
+    }
+    for node in &spec.worker {
+        listens.push((node.name.clone(), node.listen_ip()));
+    }
+    for node in &spec.ingress {
+        listens.push((node.name.clone(), node.listen_ip()?));
+    }
+    Ok(listens)
+}
+
+/// Two nodes on one host, as the hosts themselves tell it, that the file has listen at one address, both named with
+/// the address: every node takes the cluster's ports for the nodes and the replicas at its own address, so the second
+/// could not listen. An address of every address (0.0.0.0, ::) meets every other. A single node is never refused: the
+/// installer gives each of its nodes an address of its own.
+pub(crate) fn listens_by_host(
+    hosts: &BTreeMap<String, String>,
+    listens: &[(String, IpAddr)],
+) -> Vec<String> {
+    let said: Vec<&str> = listens
+        .iter()
+        .filter_map(|(name, _)| hosts.get(name).map(String::as_str))
+        .collect();
+    if said.len() == listens.len() && crate::one_host::all_on_one(&said) {
+        return Vec::new();
+    }
+    let mut refusals = Vec::new();
+    for (index, (name, at)) in listens.iter().enumerate() {
+        for (other, other_at) in &listens[index + 1..] {
+            let (Some(host), Some(other_host)) = (hosts.get(name), hosts.get(other)) else {
+                continue;
+            };
+            if host != other_host
+                || !host.starts_with("machine ")
+                || !(at == other_at || at.is_unspecified() || other_at.is_unspecified())
+            {
+                continue;
+            }
+            let both = if at == other_at {
+                format!("{name} and {other} both listen on {at}")
+            } else {
+                format!("{name} listens on {at} and {other} on {other_at} of one host")
+            };
+            refusals.push(format!(
+                "{both}, and every node takes ports {} and {} there: give one of them an address of its own (`at`, or `listen`)",
+                virtax_cluster::ports::NODES,
+                virtax_cluster::ports::REPLICA,
+            ));
+        }
+    }
+    refusals
+}
+
+/// Two nodes at one address that are not on one host, as the hosts themselves tell it, both named. Nodes on one host
+/// are not refused here; whether they listen at one address is [`listens_by_host`]'s to refuse.
 pub(crate) fn addresses_by_host(
     hosts: &BTreeMap<String, String>,
     addresses: &[(String, String)],

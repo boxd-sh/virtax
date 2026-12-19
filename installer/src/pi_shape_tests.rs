@@ -1,7 +1,8 @@
-//! The shape of a cluster on two small arm64 hosts: the control node beside a worker on the first, a worker alone on
-//! the second, the pool a target on the first, and no ingress node, so no range and neither the API nor the console
-//! published. The installer takes it as two hosts, not a single node, and gives each host its own nodes' files and
-//! units, none twice.
+//! The shape of a cluster on two small arm64 hosts: the control node beside a worker on the first, each at an address
+//! of its own there, a worker alone on the second, the pool a target on the first, and no ingress node, so no range
+//! and neither the API nor the console published. The installer takes it as two hosts, not a single node, and gives
+//! each host its own nodes' files and units, none twice; the two nodes of the first host at one address are refused,
+//! since every node takes the same ports at its address.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
@@ -13,25 +14,26 @@ use crate::spec::ClusterSpec;
 use crate::state::ClusterState;
 use crate::stubs::executable;
 use crate::up::{
-    ReleaseManifest, addresses, addresses_by_host, control_probe_script, host_check,
-    worker_probe_script,
+    ReleaseManifest, addresses, addresses_by_host, control_probe_script, host_check, listens,
+    listens_by_host, worker_probe_script,
 };
 
 const VERSION: &str = "0.1.15";
 
-fn worker(name: &str, host: u8) -> String {
+/// A worker reached through its host's address `host` and at `at`, an address of that host.
+fn worker(name: &str, host: u8, at: u8) -> String {
     format!(
         r#"
 [[worker]]
 name = "{name}"
 ssh = "ubuntu@10.0.0.{host}"
-at = "10.0.0.{host}"
+at = "10.0.0.{at}"
 
 [worker.storage.target]
 paths = ["10.0.0.1:4420"]
 subsystem = "nqn.2026-12.example:pool"
 host_nqn = "nqn.2014-08.example:{name}"
-host_id = "00000000-0000-4000-8000-0000000000{host:02}"
+host_id = "00000000-0000-4000-8000-0000000000{at:02}"
 
 [worker.storage.pools.storage-1]
 nguid = "00000000-0000-4000-8000-0000000000aa"
@@ -39,7 +41,8 @@ nguid = "00000000-0000-4000-8000-0000000000aa"
     )
 }
 
-fn pi_shape() -> String {
+/// The Pi's shape, the first host's worker at `first_worker` of that host.
+fn shape(first_worker: u8) -> String {
     format!(
         r#"
 [release]
@@ -51,9 +54,28 @@ name = "ctl-0"
 ssh = "ubuntu@10.0.0.1"
 at = "10.0.0.1"
 {}{}"#,
-        worker("worker-0", 1),
-        worker("worker-1", 2)
+        worker("worker-0", 1, first_worker),
+        worker("worker-1", 2, 2)
     )
+}
+
+fn pi_shape() -> String {
+    shape(3)
+}
+
+/// Each node on the host `machine 1111` but `worker-1`, on `machine 2222`.
+fn hosts_of(names: &[&str]) -> BTreeMap<String, String> {
+    names
+        .iter()
+        .map(|name| {
+            let host = if *name == "worker-1" {
+                "machine 2222 boot-b"
+            } else {
+                "machine 1111 boot-a"
+            };
+            ((*name).to_owned(), host.to_owned())
+        })
+        .collect()
 }
 
 /// What the probe of a host's nodes checks there: each file by its path, each service by its unit.
@@ -96,8 +118,12 @@ fn two_arm64_hosts_with_control_beside_a_worker_and_no_ingress_node_are_two_host
     );
     assert_eq!(
         addresses_by_host(&hosts, &addresses(&spec)),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        listens_by_host(&hosts, &listens(&spec).expect("listens")),
         Vec::<String>::new(),
-        "the control node and the worker beside it share their host's one address"
+        "the control node and the worker beside it each listen at an address of their own"
     );
 
     let control = control_probe_script(VERSION, &rendered.controls[0]);
@@ -189,4 +215,91 @@ fn two_arm64_hosts_with_control_beside_a_worker_and_no_ingress_node_are_two_host
         "an arm64 host with Ubuntu 26.04's glibc is taken: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn the_control_node_and_the_worker_beside_it_at_one_address_are_refused_naming_both() {
+    let spec = ClusterSpec::parse(&shape(1)).expect("the file is taken as a file");
+    assert_eq!(
+        listens_by_host(
+            &hosts_of(&["ctl-0", "worker-0", "worker-1"]),
+            &listens(&spec).expect("listens")
+        ),
+        [
+            "ctl-0 and worker-0 both listen on 10.0.0.1, and every node takes ports 7401 and 7402 there: give one of them an address of its own (`at`, or `listen`)"
+        ]
+    );
+}
+
+/// What vf-roll's mixed cluster met: an ingress node beside the control node at the host's one address; and a node that
+/// listens on every address meets any other of its host.
+#[test]
+fn an_ingress_node_beside_the_control_node_at_one_address_is_refused_and_every_address_meets_each()
+{
+    let host = |name: &str| (name.to_owned(), "machine 3333 boot-c".to_owned());
+    let elsewhere = ("worker-0".to_owned(), "machine 4444 boot-d".to_owned());
+    let hosts: BTreeMap<String, String> = [host("ctl-0"), host("ingress-0"), elsewhere]
+        .into_iter()
+        .collect();
+    let at = |text: &str| text.parse::<std::net::IpAddr>().expect("an address");
+    let worker = ("worker-0".to_owned(), at("10.77.1.230"));
+    assert_eq!(
+        listens_by_host(
+            &hosts,
+            &[
+                ("ctl-0".to_owned(), at("10.77.1.220")),
+                ("ingress-0".to_owned(), at("10.77.1.220")),
+                worker.clone(),
+            ]
+        ),
+        [
+            "ctl-0 and ingress-0 both listen on 10.77.1.220, and every node takes ports 7401 and 7402 there: give one of them an address of its own (`at`, or `listen`)"
+        ]
+    );
+    assert_eq!(
+        listens_by_host(
+            &hosts,
+            &[
+                ("ctl-0".to_owned(), at("0.0.0.0")),
+                ("ingress-0".to_owned(), at("10.77.1.221")),
+                worker.clone(),
+            ]
+        ),
+        [
+            "ctl-0 listens on 0.0.0.0 and ingress-0 on 10.77.1.221 of one host, and every node takes ports 7401 and 7402 there: give one of them an address of its own (`at`, or `listen`)"
+        ]
+    );
+    let apart: BTreeMap<String, String> = [
+        host("ctl-0"),
+        ("ingress-0".to_owned(), "machine 4444 boot-d".to_owned()),
+    ]
+    .into_iter()
+    .collect();
+    assert!(
+        listens_by_host(
+            &apart,
+            &[
+                ("ctl-0".to_owned(), at("0.0.0.0")),
+                ("ingress-0".to_owned(), at("0.0.0.0"))
+            ]
+        )
+        .is_empty(),
+        "nodes on hosts of their own are not refused"
+    );
+}
+
+/// A single node's file says the host's one address for all three; the installer gives each an address of its own, so
+/// it is not refused.
+#[test]
+fn a_single_node_is_not_refused_for_its_one_address() {
+    let at: std::net::IpAddr = "192.0.2.10".parse().expect("an address");
+    let host = |name: &str| (name.to_owned(), "machine 5555 boot-e".to_owned());
+    let hosts: BTreeMap<String, String> = [host("ctl-0"), host("worker-0"), host("ingress-0")]
+        .into_iter()
+        .collect();
+    let listens: Vec<(String, std::net::IpAddr)> = ["ctl-0", "worker-0", "ingress-0"]
+        .iter()
+        .map(|name| ((*name).to_owned(), at))
+        .collect();
+    assert!(listens_by_host(&hosts, &listens).is_empty());
 }
