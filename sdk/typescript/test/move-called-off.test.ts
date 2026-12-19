@@ -73,29 +73,24 @@ for (const broughtBack of [true, false]) {
   });
 }
 
-test("a waited move back on its source with no move, no arrival and no call-off is not taken for arrived, and ends in the call-off that follows", async () => {
+test("a waited move undone by a bring-back that no call-off records ends as undone, in the wait's own words, and the still-moving read before it ends nothing", async () => {
   let gets = 0;
   server = await fake({
     "Machine.Move": () => placed({ moving: "worker-1" }),
-    "Machine.Get": () => {
-      gets += 1;
-      if (gets === 1) return placed({ moving: "worker-1" });
-      return gets === 2 ? placed() : placed({ called_off: { doing: "DOING_MOVE", why, at: { seconds: 1_798_761_600, nanos: 0 } } });
-    },
+    "Machine.Get": () => (++gets === 1 ? placed({ moving: "worker-1" }) : placed()),
     "Cluster.Events": async (call: { write(event: unknown): void }) => {
       while (gets === 0) await Bun.sleep(5);
       call.write({ at: 7, time: { seconds: 10, nanos: 0 }, changed: { of: "OF_MACHINE", id: "mch_m1", gone: false } });
-      while (gets < 2) await Bun.sleep(5);
-      call.write({ at: 8, time: { seconds: 11, nanos: 0 }, changed: { of: "OF_MACHINE", id: "mch_m1", gone: false } });
       await new Promise(() => {});
     },
   });
   client = await connect({ endpoint: "api.virtax.example" });
   const arrival = await client.machine.move("mch_m1", { to: "worker-1", wait: true });
-  expect(gets).toBeGreaterThanOrEqual(3);
+  expect(gets).toBe(2);
   expect("calledOff" in arrival).toBe(true);
   if (!("calledOff" in arrival)) return;
-  expect(arrival.why).toBe(why);
+  expect(arrival.doing).toBe("move");
+  expect(arrival.why).toBe("the move was undone: the machine is on worker-0 again");
 });
 
 test("a waited move taken on from where it went before a read saw it there has arrived", async () => {

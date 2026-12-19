@@ -954,7 +954,10 @@ impl Move {
             return placed_answer(cx, &machine, view);
         };
         let saying = format!("Moving machine {}", machine.id);
-        let until = arrive::Until::Moved(machine.moving.clone());
+        let until = arrive::Until::Moved {
+            from: machine.moving.as_ref().and(machine.on.clone()),
+            to: machine.moving.clone(),
+        };
         match interruptible(following.until(out, &saying, until)).await {
             Some(arrived) => {
                 let arrived = arrived?;

@@ -50,8 +50,12 @@ impl Arrival {
 #[derive(Clone, Debug)]
 pub(crate) enum Until {
     Phase(Phase),
-    /// A move to the worker its answer said it was going to: `None` only when the answer did not say.
-    Moved(Option<NodeName>),
+    /// A move as its answer said it: from the worker the machine was on, to the one it was going to; either `None`
+    /// only when the answer did not say.
+    Moved {
+        from: Option<NodeName>,
+        to: Option<NodeName>,
+    },
 }
 
 /// A call that waits until the machine is where it was asked to be: `.await` it for the [`Arrival`].
@@ -110,16 +114,16 @@ impl Arriving {
     pub(crate) fn moving(
         client: Client,
         machine: MachineId,
-        ask: impl Future<Output = Result<Option<NodeName>, Error>> + Send + 'static,
+        ask: impl Future<Output = Result<(Option<NodeName>, Option<NodeName>), Error>> + Send + 'static,
     ) -> Self {
         Self(Box::pin(async move {
             let mut events = Following::start(&client, Some(machine.clone())).await?;
-            let to = ask.await?;
+            let (from, to) = ask.await?;
             settle(
                 &client,
                 &mut events,
                 &machine,
-                &Until::Moved(to),
+                &Until::Moved { from, to },
                 Some(Doing::Move),
             )
             .await
@@ -168,8 +172,10 @@ fn landed(now: &Machine, to: &NodeName) -> bool {
 /// still arriving where it went, nothing is decided, and a call-off ends the wait only once it is brought back.
 fn judged(now: Machine, until: &Until, asked: Option<Doing>) -> Option<Arrival> {
     let arriving_there = match until {
-        Until::Moved(Some(to)) if landed(&now, to) => return Some(Arrival::Arrived(now)),
-        Until::Moved(Some(to)) => now.on.as_ref() == Some(to),
+        Until::Moved { to: Some(to), .. } if landed(&now, to) => {
+            return Some(Arrival::Arrived(now));
+        }
+        Until::Moved { to: Some(to), .. } => now.on.as_ref() == Some(to),
         _ => false,
     };
     if let Some(off) = &now.called_off
@@ -187,18 +193,36 @@ fn judged(now: Machine, until: &Until, asked: Option<Doing>) -> Option<Arrival> 
         Until::Phase(phase) if now.wanted != *phase => Some(Arrival::Overtaken(now)),
         Until::Phase(phase) if now.phase == *phase => Some(Arrival::Arrived(now)),
         Until::Phase(_) => None,
-        Until::Moved(_) if !matches!(now.wanted, Phase::Running | Phase::Paused) => {
+        Until::Moved { .. } if !matches!(now.wanted, Phase::Running | Phase::Paused) => {
             Some(Arrival::Overtaken(now))
         }
-        Until::Moved(None)
+        Until::Moved {
+            from: Some(from), ..
+        } if undone(&now, from) => {
+            let why = format!("the move was undone: the machine is on {from} again");
+            Some(Arrival::CalledOff {
+                machine: now,
+                doing: Doing::Move,
+                why,
+            })
+        }
+        Until::Moved { to: None, .. }
             if now.moving.is_none()
                 && now.arriving.is_none()
                 && matches!(now.phase, Phase::Running | Phase::Paused) =>
         {
             Some(Arrival::Arrived(now))
         }
-        Until::Moved(_) => None,
+        Until::Moved { .. } => None,
     }
+}
+
+/// A move undone by a bring-back that no call-off records, as a cluster below rules 9 leaves it: the machine back on
+/// the worker it was on when the move was asked, with no move under way and no arrival. The move's answer had it
+/// moving, and it stays so until the switch or a call-off, so no read after the answer shows this before the move was
+/// tried.
+fn undone(now: &Machine, from: &NodeName) -> bool {
+    now.on.as_ref() == Some(from) && now.moving.is_none() && now.arriving.is_none()
 }
 
 const STARTED_WITHIN: Duration = Duration::from_millis(250);

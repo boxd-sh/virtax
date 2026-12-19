@@ -12,10 +12,12 @@ type Cluster = cluster_api::cluster_client::ClusterClient<virtax_client::Link>;
 #[derive(Clone)]
 pub enum Until {
     Phase(Phase),
-    /// The move over: the machine on the worker it was going to (`None`
-    /// when the answer to the move did not say), or the move ended without
-    /// taking it there.
-    Moved(Option<NodeName>),
+    /// A move, as its answer said it: from the worker the machine was on, to
+    /// the one it was going to (`None` when the answer did not say).
+    Moved {
+        from: Option<NodeName>,
+        to: Option<NodeName>,
+    },
 }
 
 /// The cluster's events, followed from before the operation is asked for so that none is missed: about one machine,
@@ -128,7 +130,7 @@ impl Arrived {
 impl Until {
     fn called_off_by(&self) -> Option<Doing> {
         match self {
-            Self::Moved(_) => Some(Doing::Move),
+            Self::Moved { .. } => Some(Doing::Move),
             Self::Phase(Phase::Hibernated) => Some(Doing::Hibernation),
             Self::Phase(Phase::Running) => Some(Doing::Start),
             Self::Phase(_) => None,
@@ -139,7 +141,7 @@ impl Until {
 fn arrived(machine: &Machine, until: &Until) -> bool {
     match until {
         Until::Phase(wanted) => machine.phase == *wanted,
-        Until::Moved(_) => {
+        Until::Moved { .. } => {
             machine.moving.is_none()
                 && machine.arriving.is_none()
                 && matches!(machine.phase, Phase::Running | Phase::Paused)
@@ -158,9 +160,14 @@ fn landed(machine: &Machine, to: &NodeName) -> bool {
 /// A move over without the machine on the worker it was going to, and with
 /// no call-off said: never taken for one that succeeded.
 fn not_taken_there(machine: &Machine, until: &Until) -> Option<Failure> {
-    let Until::Moved(Some(to)) = until else {
+    let Until::Moved { from, to: Some(to) } = until else {
         return None;
     };
+    if let Some(from) = from
+        && machine.on.as_ref() == Some(from)
+    {
+        return Some(undone(machine.id.as_str(), from));
+    }
     (machine.on.as_ref() != Some(to)).then(|| {
         Failure::new(Class::Conflict, "the move did not take the machine there")
             .detail("machine", machine.id.as_str())
@@ -171,6 +178,19 @@ fn not_taken_there(machine: &Machine, until: &Until) -> Option<Failure> {
             )
             .detail("phase", machine.phase.as_str())
     })
+}
+
+/// A move undone by a bring-back that no call-off records, as a cluster below
+/// rules 9 leaves it: the machine back on the worker it was on when the move
+/// was asked, with no move under way and no arrival. The move's answer had it
+/// moving, and it stays so until the switch or a call-off, so no read after
+/// the answer shows this record before the move was tried.
+fn undone(machine: &str, from: &NodeName) -> Failure {
+    called_off_as(
+        machine,
+        Doing::Move,
+        format!("the move was undone: the machine is on {from} again"),
+    )
 }
 
 fn called_off(machine: &str, off: &cluster_api::MachineCalledOff) -> Failure {
@@ -222,14 +242,13 @@ impl Following {
         let mut said: Option<String> = None;
         loop {
             let mut machine = self.client.machines().get(self.machine.as_str()).await?;
-            if let Until::Moved(Some(to)) = &until
+            if let Until::Moved { to: Some(to), .. } = &until
                 && landed(&machine, to)
             {
                 machine.on = Some(to.clone());
                 return Ok(Arrived(machine));
             }
-            let arriving_there =
-                matches!(&until, Until::Moved(Some(to)) if machine.on.as_ref() == Some(to));
+            let arriving_there = matches!(&until, Until::Moved { to: Some(to), .. } if machine.on.as_ref() == Some(to));
             if let Some(off) = &machine.called_off
                 && until.called_off_by() == Some(off.doing)
                 && !arriving_there

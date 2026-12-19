@@ -285,10 +285,12 @@ async fn a_waited_move_called_off_at_its_bound_fails_with_the_workers_words() {
     );
 }
 
-/// A move whose machine ends on the worker it left, paused, with no call-off
-/// said, is never answered as one that succeeded.
+/// A move undone by a bring-back that no call-off records, as a cluster
+/// below rules 9 leaves it (the machine on the worker it left, no move under
+/// way, no arrival, no call-off), ends the wait as called off, in the wait's
+/// own words, and never as one that succeeded.
 #[tokio::test]
-async fn a_waited_move_that_leaves_the_machine_on_its_source_fails() {
+async fn a_waited_move_undone_with_no_call_off_recorded_ends_as_undone() {
     let fake = serve_as(After::PausedOnSource).await;
     let output = vx(
         &fake,
@@ -297,18 +299,19 @@ async fn a_waited_move_that_leaves_the_machine_on_its_source_fails() {
     .await;
     let printed = String::from_utf8_lossy(&output.stdout);
     let said = String::from_utf8_lossy(&output.stderr);
-    assert_ne!(output.status.code(), Some(0), "out: {printed}\nerr: {said}");
+    assert_eq!(output.status.code(), Some(4), "out: {printed}\nerr: {said}");
     assert!(
         !printed.contains("is on"),
         "no success is printed: {printed}"
     );
+    assert!(said.contains("the operation was called off"), "{said}");
     assert!(
-        said.contains("the move did not take the machine there"),
+        said.contains("the move was undone: the machine is on worker-0 again"),
         "{said}"
     );
     assert!(
-        said.contains("worker-0") && said.contains("paused"),
-        "{said}"
+        fake.reads.load(Ordering::SeqCst) >= 2,
+        "read after the move was answered"
     );
 }
 

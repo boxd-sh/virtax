@@ -304,7 +304,7 @@ function runIn(options: W): W {
 }
 
 /** A phase, or a move to the worker its answer said it was going to (undefined only when the answer did not say). */
-type Until = { phase: Phase } | { moved: NodeName | undefined };
+type Until = { phase: Phase } | { moved: NodeName | undefined; from: NodeName | undefined };
 type Doing = "move" | "hibernation" | "start";
 
 function judged(now: Machine, until: Until, asked: Doing | undefined): Arrival | undefined {
@@ -317,8 +317,14 @@ function judged(now: Machine, until: Until, asked: Doing | undefined): Arrival |
   if (asked !== undefined && now.calledOff?.doing === asked && !arrivingThere) return { calledOff: now, doing: now.calledOff.doing, why: now.calledOff.why };
   if ("moved" in until) {
     if (now.wanted !== "running" && now.wanted !== "paused") return { overtaken: now };
-    // Not landed: still arriving where it went, which the worker it came from can still undo, or back where it came from, which ends in the
-    // call-off that follows. Only a move whose answer did not say where it was going has got there once no move is under way and none arrives.
+    // Back on the worker it was on when the move was asked, with no move under way, no arrival and no call-off: a bring-back that no call-off
+    // records, as a cluster below rules 9 leaves it. The move's answer had it moving, and it stays so until the switch or a call-off, so no read after
+    // the answer shows this before the move was tried.
+    if (until.from !== undefined && now.on === until.from && now.moving === undefined && now.arriving === undefined) {
+      return { calledOff: now, doing: "move", why: `the move was undone: the machine is on ${until.from} again` };
+    }
+    // Not landed: still arriving where it went, which the worker it came from can still undo. Only a move whose answer did not say where it was
+    // going has got there once no move is under way and none arrives.
     return until.moved === undefined && now.moving === undefined && now.arriving === undefined && (now.phase === "running" || now.phase === "paused") ? { arrived: now } : undefined;
   }
   if (now.wanted !== until.phase) return { overtaken: now };
@@ -621,10 +627,12 @@ export class Machines$ implements Machines {
       ...(options.heldStillAtMost !== undefined ? { held_still_at_most: options.heldStillAtMost } : {}),
     };
     if (options.wait) {
-      const until: { moved: NodeName | undefined } = { moved: undefined };
+      const until: { moved: NodeName | undefined; from: NodeName | undefined } = { moved: undefined, from: undefined };
       const ask = async () => {
         const answer = await this.wire.unary("Machine", "Move", request);
         until.moved = answer["moving"] || undefined;
+        // Where it was is known only from an answer that has it moving; one that does not say where it goes says nothing of where it was.
+        until.from = until.moved !== undefined ? answer["on"] || undefined : undefined;
         return answer;
       };
       return this.#arrive(id, ask, until, "move", options.signal);
