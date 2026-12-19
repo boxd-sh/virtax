@@ -84,6 +84,36 @@ printf '4: tcx  prog 409  \n\tifindex enp1s0(2)  attach_type tcx_ingress  \n7: x
 check "the take-down's tcx links are told by their ids alone" "[ \"\$(awk '/^[0-9]+: +tcx/ {sub(\":\", \"\", \$1); print \$1}' '$here/links')\" = 4 ]"
 check "and the take-down reads them so" "down_script 0 '' eth0 | grep -qF \"awk '/^[0-9]+: +tcx/\""
 check "the x86-64 parts make x1 alone, using mixed's own a1" "[ \$(declare -f cross_architecture | grep -c 'new_machine') = 1 ] && ! declare -f cross_architecture | grep -q 'a1=\\\$(new_machine'"
+# A net plugged into a running machine: the worker's tap for its address must be a tap more on the host. The
+# stand-ins keep their state in files: the tool asks them inside $(...).
+plug_net_with() {
+    echo "$1" >"$here/taps"
+    echo "$2" >"$here/taps-plugged"
+    touch "$here/tap-there"
+    vxq() { [ "$2" = unplug ] && rm -f "$here/tap-there"; return 0; }
+    until_in() { return 0; }
+    address_of() { [ "$2" = eth1 ] && echo 10.64.0.9 || echo 10.64.0.4; }
+    in_m() {
+        case "$2" in
+        *wget*) echo "page of " ;;
+        *ping*) [ -e "$here/tap-there" ] ;;
+        esac
+    }
+    on() {
+        case "$2" in
+        *"grep -c virtax-x"*) cat "$here/taps"; cp "$here/taps-plugged" "$here/taps" ;;
+        *journalctl*) echo virtax-x0000a ;;
+        "ip link show virtax-x0000a") [ -e "$here/tap-there" ] ;;
+        esac
+    }
+    failures=0
+    prove_plug_net m1 net_side m3 SINGLE >/dev/null 2>&1
+}
+plug_net_with 2 3
+check "a plug that raises a tap passes" "[ \$failures = 0 ]"
+plug_net_with 2 2
+check "a plug that raises no tap fails" "[ \$failures = 1 ]"
+unset -f vxq until_in address_of in_m on
 failures=0
 refused "worker-a is arm64" sh -c 'echo "error: no worker has room"; echo "  why: worker-a is arm64 and the machine is x86-64"; exit 5' >/dev/null
 check "a refusal in the words asked passes" "[ \$failures = 0 ]"

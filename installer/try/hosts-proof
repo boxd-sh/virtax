@@ -621,15 +621,23 @@ prove_plug_disk() {
 }
 
 # Plug a net of a second network into running M1: its address appears, it carries ping and pages both ways with M3 on
-# that network; unplugged, the address goes, and the host's tap after it. HOST is the worker's host.
+# that network; the host has a tap more, the one its worker says carries the net's address; unplugged, the address
+# goes, and that tap after it. HOST is the worker's host.
 prove_plug_net() {
-    local m1=$1 net2=$2 m3=$3 host=$4 taps_before e1 e3 began
+    local m1=$1 net2=$2 m3=$3 host=$4 taps_before taps_after tap e1 e3 began
     taps_before=$(on "$host" "ip -o link | grep -c virtax-x")
     vxq machine plug "$m1" net eth1 "$net2" >/dev/null || { failed "the net is not plugged into the running machine"; return 1; }
     until_in "$m1" 15 "ip -4 -o addr show eth1 | grep -q inet" >/dev/null || { failed "the plugged net has no address inside in 15 s"; return 1; }
     e1=$(address_of "$m1" eth1)
     e3=$(address_of "$m3" eth0)
-    ok "the plugged net's address $e1 appears; the host has $(on "$host" "ip -o link | grep -c virtax-x") taps (was $taps_before)"
+    ok "the plugged net's address $e1 appears"
+    taps_after=$(on "$host" "ip -o link | grep -c virtax-x")
+    tap=$(on "$host" "sudo journalctl -u virtax-worker --since '-3min' --no-pager -o cat | sed -E 's/\x1b\[[0-9;]*m//g' | grep 'the tap carries its net' | grep ' address=$e1 ' | tail -1 | sed -n 's/.* tap=\([^ ]*\).*/\1/p'")
+    if [ -n "$tap" ] && on "$host" "ip link show $tap" >/dev/null 2>&1 && [ "$taps_after" -gt "$taps_before" ]; then
+        ok "the host has a tap more ($taps_before -> $taps_after): $tap carries the plugged net"
+    else
+        failed "the plug raised no tap on the host: $taps_before taps before, $taps_after after; the worker names ${tap:-no tap} for $e1"
+    fi
     in_m "$m1" "ping -c 3 -W 2 -I eth1 $e3" >/dev/null 2>&1 && in_m "$m3" "ping -c 3 -W 2 $e1" >/dev/null 2>&1 &&
         ok "ping both ways over the plugged net" || failed "no ping both ways over the plugged net"
     [ "$(in_m "$m1" "wget -T 5 -qO- http://$e3:8080/")" = "page of $(vxq --json machine get "$m3" | jq -r .name)" ] &&
@@ -638,9 +646,11 @@ prove_plug_net() {
     vxq machine unplug "$m1" eth1 >/dev/null || failed "the net is not unplugged"
     until_in "$m1" 15 "! ip -o link | grep -q eth1" >/dev/null && ok "unplugged: eth1 and its address are gone inside" || failed "eth1 is still inside after the unplug"
     began=$SECONDS
-    while [ "$(on "$host" "ip -o link | grep -c virtax-x")" != "$taps_before" ] && [ $((SECONDS - began)) -lt 30 ]; do sleep 1; done
-    [ "$(on "$host" "ip -o link | grep -c virtax-x")" = "$taps_before" ] && ok "the host's tap is gone $((SECONDS - began)) s after" ||
-        failed "the host keeps the plugged net's tap 30 s after the unplug"
+    if [ -n "$tap" ]; then
+        while on "$host" "ip link show $tap" >/dev/null 2>&1 && [ $((SECONDS - began)) -lt 30 ]; do sleep 1; done
+        on "$host" "ip link show $tap" >/dev/null 2>&1 && failed "the host keeps the plugged net's tap $tap 30 s after the unplug" ||
+            ok "the host's tap $tap is gone $((SECONDS - began)) s after"
+    fi
     in_m "$m3" "ping -c 2 -W 2 $e1" >/dev/null 2>&1 && failed "the old address still answers after the unplug" || ok "the old address no longer answers"
 }
 
