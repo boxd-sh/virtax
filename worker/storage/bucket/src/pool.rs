@@ -180,6 +180,10 @@ struct State {
     /// Why a put was refused on its condition: another worker wrote the
     /// tail, and nothing more of it is written here.
     fenced: Option<String>,
+    /// Pieces of segments granted to this worker and not written yet: empty,
+    /// whatever the bucket may still hold of them, so a first write into one
+    /// reads nothing from the bucket.
+    fresh: std::collections::HashSet<u64>,
 }
 
 struct Inner {
@@ -281,6 +285,9 @@ impl BucketPool {
                 }
             }
             state.kept.retain(|kept| !ids.contains(kept));
+            for id in &ids {
+                state.fresh.remove(id);
+            }
         }
         for answered in unanswered {
             answered(Err(BucketError(String::from(
@@ -300,6 +307,19 @@ impl BucketPool {
                 failed.len(),
                 ids.len()
             ))),
+        }
+    }
+
+    /// Takes `[at, at + len)`, a segment just granted to this worker, as
+    /// empty: what the bucket still holds of it is no one's, and is written
+    /// over, so its first writes read nothing of it first.
+    pub fn fresh(&self, at: u64, len: u64) {
+        let piece = self.inner.settings.piece;
+        let mut state = self.inner.lock();
+        for id in at / piece..(at + len).div_ceil(piece) {
+            if !state.pieces.contains_key(&id) {
+                state.fresh.insert(id);
+            }
         }
     }
 
@@ -547,10 +567,14 @@ impl Inner {
     /// Has piece `id` held here, read from the bucket first unless it is
     /// to be written whole.
     fn ensure(self: &Arc<Self>, id: u64, whole: bool) -> Result<(), BucketError> {
-        if self.lock().pieces.contains_key(&id) {
-            return Ok(());
-        }
-        let (data, len) = match whole {
+        let fresh = {
+            let mut state = self.lock();
+            if state.pieces.contains_key(&id) {
+                return Ok(());
+            }
+            state.fresh.remove(&id)
+        };
+        let (data, len) = match whole || fresh {
             true => (vec![0; self.piece()], 0),
             false => {
                 let (sent, came) = mpsc::channel();

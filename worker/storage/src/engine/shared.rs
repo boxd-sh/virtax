@@ -236,6 +236,18 @@ impl Shared {
         self.whole.lock().is_ok_and(|whole| whole.contains(layer))
     }
 
+    /// As [`Shared::segment`], for a layer of memory or a point's state: one
+    /// granted is written by this worker alone, once, and sealed, so it holds
+    /// nothing anyone reads and its pool is told so. Not for a disk layer,
+    /// whose live segments pass to other workers and back.
+    pub fn segment_written_once(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
+        let segment = self.cluster.segment(layer)?;
+        if let Ok(place) = self.pools.place(&segment) {
+            place.pool.fresh(place.at, self.segment);
+        }
+        Ok(segment)
+    }
+
     pub fn segment_waiting(&self, layer: &AnyLayer) -> Result<Segment, EngineError> {
         let mut wait = Duration::from_millis(50);
         loop {
