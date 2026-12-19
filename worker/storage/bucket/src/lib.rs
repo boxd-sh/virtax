@@ -5,6 +5,7 @@
 //! waits.
 
 mod client;
+mod counted;
 mod credentials;
 mod fetch;
 mod host;
@@ -22,6 +23,7 @@ use std::fmt;
 use std::time::Duration;
 
 pub use client::{Addressing, Client, Config, Endpoint, ReadTimes, Traffic};
+pub use counted::{Counts as BucketCounts, Failures};
 pub use credentials::{BucketKey, provider};
 pub use fetch::{Counts, Failed, FetchSettings, Fetcher, Hedge, InFlight, Want};
 pub use host::{HostCredentials, METADATA, NoHostKey};

@@ -7079,3 +7079,28 @@ fn a_disk_layers_segments_granted_again_keep_nothing_of_their_life_before() {
     model.check(&disk);
     other.stop();
 }
+
+/// A bucket pool volume says what it asked of its store, for the storage
+/// server's metrics: the client's requests and bytes where the store has a
+/// client (Remote), none held in memory; the file says nothing.
+#[test]
+fn a_bucket_pool_says_what_it_asked_of_its_store() {
+    let place = Place::small();
+    let pool = place.base();
+    pool.write(0, &pattern(81, 4096)).expect("written");
+    pool.flush().expect("flushed");
+    let counts = pool.bucket_counts();
+    match &place.bucket {
+        None => assert_eq!(counts, None, "the file says nothing"),
+        Some((TestBucket::Remote(_), _)) => {
+            let traffic = counts
+                .and_then(|counts| counts.traffic)
+                .expect("the client's traffic");
+            assert!(traffic.requests >= 1 && traffic.sent >= 4096, "{traffic:?}");
+        }
+        Some(_) => {
+            let counts = counts.expect("a bucket says");
+            assert_eq!(counts.traffic, None, "no client of its own");
+        }
+    }
+}

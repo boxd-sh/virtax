@@ -57,6 +57,16 @@ pub mod storage {
     /// How long a machine's write waited for its disk's log to come within
     /// its bound in the pool.
     pub const WRITE_WAIT_DURATION: &str = "virtax.storage.write.wait.duration";
+    /// A bucket pool volume's requests to its store, as its client counts
+    /// them (each retry and hedge one more), by `virtax.pool.volume`.
+    pub const BUCKET_REQUESTS: &str = "virtax.storage.bucket.requests";
+    pub const BUCKET_SENT_BYTES: &str = "virtax.storage.bucket.sent.bytes";
+    pub const BUCKET_RECEIVED_BYTES: &str = "virtax.storage.bucket.received.bytes";
+    pub const BUCKET_CONNECTIONS_OPENED: &str = "virtax.storage.bucket.connections.opened";
+    /// A bucket pool volume's answers from its store that failed, by
+    /// `virtax.pool.volume` and `virtax.failure.class` (late, throttled,
+    /// gone, refused, denied).
+    pub const BUCKET_FAILED: &str = "virtax.storage.bucket.failed";
 }
 
 pub mod raft {

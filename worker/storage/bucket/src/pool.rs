@@ -198,6 +198,8 @@ struct Inner {
     /// for a test that lets the piece go there.
     #[cfg(test)]
     between: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The store's answers that failed, by kind, as `objects` counts them.
+    failed: Arc<crate::counted::Failed>,
     settings: Settings,
     state: Mutex<State>,
     changed: Condvar,
@@ -242,11 +244,16 @@ impl BucketPool {
             settings.piece / u64::from(BLOCK) <= MOST_APPENDS,
             "a piece grown by appends of a block at least never meets the store's {MOST_APPENDS} parts"
         );
+        let failed = Arc::default();
         Self {
             inner: Arc::new(Inner {
-                objects,
                 #[cfg(test)]
                 between: Mutex::new(None),
+                objects: Arc::new(crate::counted::Counted {
+                    objects,
+                    failed: Arc::clone(&failed),
+                }),
+                failed,
                 settings,
                 state: Mutex::default(),
                 changed: Condvar::new(),
@@ -260,6 +267,15 @@ impl BucketPool {
 
     pub fn block(&self) -> u32 {
         BLOCK
+    }
+
+    /// What this pool volume asked of its store: the client's traffic, where
+    /// the store has a client, and the answers that failed, by kind.
+    pub fn counts(&self) -> crate::counted::Counts {
+        crate::counted::Counts {
+            traffic: self.inner.objects.traffic(),
+            failed: self.inner.failed.failures(),
+        }
     }
 
     /// The object that holds piece `id`: its segment, and its place in it.

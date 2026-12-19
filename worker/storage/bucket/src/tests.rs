@@ -1008,3 +1008,32 @@ fn a_grant_let_go_of_is_continued_from_what_another_worker_wrote_when_it_comes_b
     );
     assert_eq!(differs(&piece[8192..], &pattern(3, 4096)), None);
 }
+
+#[test]
+fn a_pools_failed_answers_are_counted_by_kind() {
+    let objects = Arc::new(MemoryObjects::default());
+    let mut settings = Settings::new("p", SEGMENT, SEGMENT);
+    settings.patience = Duration::from_millis(300);
+    let pool = BucketPool::new(Arc::new(Arc::clone(&objects)), settings);
+    assert_eq!(
+        pool.counts(),
+        crate::counted::Counts::default(),
+        "nothing yet, and no client"
+    );
+    pool.write(0, &pattern(1, 4096)).unwrap();
+    pool.flush().unwrap();
+    objects.set_broken(true);
+    let mut read = vec![0; 4096];
+    pool.read(SEGMENT / 2, &mut read).expect_err("broken");
+    objects.set_broken(false);
+    let failed = pool.counts().failed;
+    assert!(failed.gone >= 1, "{failed:?}");
+    assert_eq!(
+        (failed.late, failed.throttled, failed.refused, failed.denied),
+        (0, 0, 0, 0)
+    );
+    objects.put("p/00000000/00", bytes::Bytes::from(pattern(9, 4096)));
+    pool.write(4096, &pattern(2, 4096)).unwrap();
+    pool.flush().expect_err("another writing is there");
+    assert_eq!(pool.counts().failed.refused, 1, "the fence's refusal");
+}
