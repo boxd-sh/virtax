@@ -3794,6 +3794,7 @@ fn resize(state: &mut State, change: proto::ResizeMachine) -> Applied {
     machine_at(state, &change.machine)?;
     settled(state, &change.machine)?;
     let machine = machine_at(state, &change.machine)?;
+    not_arriving(machine, crate::rules::ninth(state))?;
     running(machine)?;
     let shape = machine.shape.clone().unwrap_or_default();
     let mut most = shape.most.unwrap_or(model::Most {
@@ -3826,19 +3827,29 @@ fn resize(state: &mut State, change: proto::ResizeMachine) -> Applied {
 /// Whether a block or net may come to or leave the machine now: not while it
 /// hibernates, nor while it moves, since what the worker it moves to builds
 /// ahead for it has the devices it had when its move began.
-fn pluggable(machine: &proto::Placed) -> Result<(), Refusal> {
+/// From the ninth rules (`ninth`), a machine that has moved and that the
+/// worker it moved to has not run yet is on its way: what would change its
+/// shape waits until that worker runs it or it is brought back.
+fn not_arriving(machine: &proto::Placed, ninth: bool) -> Result<(), Refusal> {
+    match ninth && machine.arriving.is_some() {
+        true => Err(on_its_way(machine)),
+        false => Ok(()),
+    }
+}
+
+fn pluggable(machine: &proto::Placed, ninth: bool) -> Result<(), Refusal> {
     if machine.wanted() == Phase::Hibernated || machine.phase() == Phase::Hibernated {
         return Err(wrong_phase(Phase::Hibernated));
     }
     if machine.moving.is_some() {
         return Err(on_its_way(machine));
     }
-    Ok(())
+    not_arriving(machine, ninth)
 }
 
 fn plug(state: &mut State, change: proto::PlugDevice) -> Applied {
     let machine = machine_at(state, &change.machine)?;
-    pluggable(machine)?;
+    pluggable(machine, crate::rules::ninth(state))?;
     let device = change.device.unwrap_or_default();
     let name = match &device.kind {
         Some(proto::new_device::Kind::Block(block)) => block.name.clone(),
@@ -3965,7 +3976,9 @@ fn open_on(machine: &proto::Placed) -> Option<String> {
 }
 
 fn unplug(state: &mut State, change: proto::UnplugDevice) -> Applied {
+    let ninth = crate::rules::ninth(state);
     if let Ok(machine) = machine_at(state, &change.machine) {
+        not_arriving(machine, ninth)?;
         let after = nets(machine.shape.as_ref()).find(|net| net.name != change.name);
         let first = nets(machine.shape.as_ref()).next();
         if let Some(after) = after
@@ -3976,7 +3989,7 @@ fn unplug(state: &mut State, change: proto::UnplugDevice) -> Applied {
     }
     let (removed, answer) =
         change_machine(state, &change.machine, |machine| -> Result<_, Refusal> {
-            pluggable(machine)?;
+            pluggable(machine, ninth)?;
             if change.name == BOOT_BLOCK {
                 return Err(model::BootBlockStays { block: change.name }.into());
             }

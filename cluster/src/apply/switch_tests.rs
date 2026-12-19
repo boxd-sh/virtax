@@ -1411,3 +1411,79 @@ fn below_the_ninth_rules_a_bring_back_records_no_call_off() {
     done(apply(&mut state, back_naming("w1", "w2")));
     assert_eq!(calls_off(&state), (None, None));
 }
+
+/// A resize to what the machine has, a plug of a net and an unplug of its
+/// first net: what changes a machine's shape.
+fn reshaping() -> [(&'static str, proto::Change); 3] {
+    [
+        (
+            "resize",
+            change(Change::ResizeMachine(proto::ResizeMachine {
+                machine: String::from("m1"),
+                ..Default::default()
+            })),
+        ),
+        (
+            "plug",
+            change(Change::PlugDevice(proto::PlugDevice {
+                machine: String::from("m1"),
+                device: Some(proto::NewDevice {
+                    kind: Some(proto::new_device::Kind::Net(proto::NewNet {
+                        name: String::from("eth1"),
+                        network: String::from("n1"),
+                        address: String::from("10.1.0.3"),
+                        ..Default::default()
+                    })),
+                }),
+            })),
+        ),
+        (
+            "unplug",
+            change(Change::UnplugDevice(proto::UnplugDevice {
+                machine: String::from("m1"),
+                name: String::from("eth0"),
+            })),
+        ),
+    ]
+}
+
+fn ran_on_w2() -> proto::Change {
+    report(
+        "w2",
+        1,
+        Reported::Transition(proto::Transition {
+            machine: String::from("m1"),
+            to: Phase::Running as i32,
+            on: String::from("w2"),
+        }),
+    )
+}
+
+#[test]
+fn from_the_ninth_rules_an_arriving_machine_is_neither_resized_nor_plugged_nor_unplugged() {
+    for (what, asked) in reshaping() {
+        let mut state = switched(9);
+        let before = state.clone();
+        let Outcome::Refused(refusal) = apply(&mut state, asked.clone()) else {
+            panic!("{what} of an arriving machine is taken");
+        };
+        assert_eq!(refusal.detail_type, "virtax.machine.WrongPhase", "{what}");
+        assert!(state == before, "{what}: nothing changes");
+
+        let mut ran = state.clone();
+        done(apply(&mut ran, ran_on_w2()));
+        done(apply(&mut ran, asked.clone()));
+
+        done(apply(&mut state, back_naming("w1", "w2")));
+        done(apply(&mut state, asked));
+    }
+}
+
+#[test]
+fn below_the_ninth_rules_an_arriving_machine_is_resized_plugged_and_unplugged_as_before() {
+    for (what, asked) in reshaping() {
+        let mut state = switched(8);
+        let outcome = apply(&mut state, asked);
+        assert!(matches!(outcome, Outcome::Done(_)), "{what}: {outcome:?}");
+    }
+}
