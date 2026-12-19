@@ -593,9 +593,10 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     if (doubted !== undefined) throw new Failed("conflict", "what the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer holds", { disk: doubted }, "virtax.cluster.DiskInDoubt");
   };
   const disk = (id: string) => get("disk", state.disks, id);
-  // A pin as this control keeps it: every worker of the architecture has all of it at once, since it has no pool to fetch from.
-  const pinnedOf = (architecture: string): W => {
-    const workers = state.members.filter((member: W) => member["node"]?.["worker"] && (member["has"]?.["architecture"] ?? "ARCHITECTURE_X86_64") === architecture);
+  // A pin as this control keeps it: every worker of the architecture has all of it at once, since it has no pool to fetch from; a disk that says no
+  // architecture is kept on every worker.
+  const pinnedOf = (architecture: string | undefined): W => {
+    const workers = state.members.filter((member: W) => member["node"]?.["worker"] && (architecture === undefined || (member["has"]?.["architecture"] ?? "ARCHITECTURE_X86_64") === architecture));
     return { on: workers.map((member: W) => member["node"]["worker"]["name"]), workers: workers.length };
   };
 
@@ -1182,7 +1183,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Disk.Pin": ({ request }) => {
       const d = disk(request["disk"]);
       if (d["ready"] === false) throw new Failed("conflict", "it is still being made", { disk: request["disk"] });
-      d["pinned"] = pinnedOf(d["architecture"] ?? "ARCHITECTURE_X86_64");
+      d["pinned"] = pinnedOf(d["architecture"] ?? undefined);
       return d;
     },
     "Disk.Unpin": ({ request }) => {

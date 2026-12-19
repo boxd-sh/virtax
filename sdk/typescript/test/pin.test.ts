@@ -24,6 +24,15 @@ test("a pinned disk says how far the cluster has got, and an unpinned one says n
   expect((await client.disk.get(disk.id)).pinned).toBeUndefined();
 });
 
+test("a disk from an image is pinned on the workers of its architecture, and none yet when the cluster has none", async () => {
+  cluster = await control();
+  client = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
+  const x86 = await client.disk.fromImage("docker.io/library/alpine:3", {}, { wait: true });
+  expect((await client.disk.pin(x86)).pinned).toEqual({ on: ["worker-1", "worker-2"], workers: 2 });
+  const arm = await client.disk.fromImage("docker.io/library/alpine:3", { architecture: "arm64" }, { wait: true });
+  expect((await client.disk.pin(arm)).pinned).toEqual({ on: [], workers: 0 });
+});
+
 test("a pin answers at once with what a worker still waits for", async () => {
   const point = { id: "pnt_p1", of: "mch_m1", shape: { cpus: 1, memory: 1024 ** 3, kind: "KIND_OCI", devices: [] }, disks: [{ name: "boot", disk: "dsk_frozen" }], ready: true };
   const asked: string[] = [];
