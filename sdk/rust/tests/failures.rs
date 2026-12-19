@@ -674,6 +674,22 @@ fn table() -> Vec<Sent> {
         },
         Sent {
             code: Code::ResourceExhausted,
+            sentence: "a worker's own disk has no room to keep all of it",
+            name: "virtax.machine.NoRoomToPin",
+            detail: model::NoRoomToPin {
+                worker: "worker-2".into(),
+                lacks: 3 << 30,
+            }
+            .encode_to_vec(),
+            shown: &["worker worker-2", "lacks 3 GiB"],
+            class: Class::Exhausted,
+            is: |e| {
+                matches!(e, Error::Exhausted(Exhausted::NoRoomToPin { worker, lacks })
+                    if worker.as_str() == "worker-2" && *lacks == virtax::Bytes::gib(3))
+            },
+        },
+        Sent {
+            code: Code::ResourceExhausted,
             sentence: "no worker has room for the machine",
             name: "virtax.machine.NoRoom",
             detail: model::NoRoom {

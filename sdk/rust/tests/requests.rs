@@ -406,6 +406,19 @@ async fn disks_networks_and_points_send_what_they_were_given() {
         .unwrap();
     assert_eq!(grow.size, 200 << 30);
 
+    let pinned = disk.pin().await.unwrap().pinned.unwrap();
+    assert_eq!(pinned.on, ["worker-1".into()]);
+    assert_eq!(pinned.workers, 2);
+    assert_eq!(pinned.waiting.as_deref(), Some("worker-2 is fetching it"));
+    assert_eq!(disk.unpin().await.unwrap().pinned, None);
+    let [pin] = fake.asked::<d::PinRequest>("Disk.Pin").try_into().unwrap();
+    assert_eq!(pin.disk, "dsk_1");
+    let [unpin] = fake
+        .asked::<d::UnpinRequest>("Disk.Unpin")
+        .try_into()
+        .unwrap();
+    assert_eq!(unpin.disk, "dsk_1");
+
     client.networks().create().name("db").await.unwrap();
     client.network("net_1").update().name("").await.unwrap();
     client.network("net_1").remove().await.unwrap();
@@ -419,6 +432,8 @@ async fn disks_networks_and_points_send_what_they_were_given() {
     point.ready().await.unwrap();
     point.update().tag("kept").await.unwrap();
     point.remove().await.unwrap();
+    assert_eq!(point.pin().await.unwrap().pinned.unwrap().workers, 2);
+    assert_eq!(point.unpin().await.unwrap().pinned, None);
     assert_eq!(
         fake.methods(),
         [
@@ -430,12 +445,16 @@ async fn disks_networks_and_points_send_what_they_were_given() {
             "Disk.Grow",
             "Disk.Ready",
             "Disk.Remove",
+            "Disk.Pin",
+            "Disk.Unpin",
             "Network.Create",
             "Network.Update",
             "Network.Remove",
             "Point.Ready",
             "Point.Update",
             "Point.Remove",
+            "Point.Pin",
+            "Point.Unpin",
         ]
     );
 }
