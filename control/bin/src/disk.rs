@@ -131,24 +131,26 @@ impl Service for Api {
     async fn pin(&self, request: Request<PinRequest>) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        let change = crate::pinned::change(
+        let disk: Disk = crate::pinned::proposed(
             self,
+            &self.control_names(),
             virtax_cluster::proto::pin::Thing::Disk(request.disk),
             Some(request.on),
-        )?;
-        let disk: Disk = self.propose(change).await?;
+        )
+        .await?;
         Ok(Response::new(crate::pinned::disk(&self.state(), disk)))
     }
 
     async fn unpin(&self, request: Request<UnpinRequest>) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        let change = crate::pinned::change(
+        let disk: Disk = crate::pinned::proposed(
             self,
+            &self.control_names(),
             virtax_cluster::proto::pin::Thing::Disk(request.disk),
             None,
-        )?;
-        let disk: Disk = self.propose(change).await?;
+        )
+        .await?;
         Ok(Response::new(crate::pinned::disk(&self.state(), disk)))
     }
 

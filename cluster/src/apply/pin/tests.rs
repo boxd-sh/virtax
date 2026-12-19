@@ -37,7 +37,9 @@ fn refused(outcome: &Outcome) -> Refusal {
     }
 }
 
-/// A worker of `architecture` whose own disk is `disk` bytes, when said.
+/// A worker of `architecture` whose own disk is `disk` bytes, when said,
+/// with the pool's record a worker first handed a piece has: one that says
+/// no segment.
 fn worker(state: &mut State, name: &str, architecture: Architecture, disk: Option<u64>) {
     done::<proto::Member>(&apply_to(
         state,
@@ -56,7 +58,7 @@ fn worker(state: &mut State, name: &str, architecture: Architecture, disk: Optio
         String::from(name),
         proto::WorkerPool {
             stretches: Vec::new(),
-            segment: SEGMENT,
+            segment: 0,
         },
     ));
     let _ = state.update::<Members, _>(&String::from(name), |member| member.disk = disk);
@@ -740,4 +742,32 @@ fn what_is_pinned_of_a_machine_is_every_pinned_layer_its_disks_and_point_read() 
     done::<model::Disk>(&pin_disk(&mut state, "d1", true));
     assert_eq!(pinned_read_by(&state, None, &d2), keys(&["d1-base"]));
     assert!(pinned_read_by(&at(8), None, &d2).is_empty());
+}
+
+#[test]
+fn a_worker_whose_pool_record_says_no_segment_or_who_has_none_judges_the_room_all_the_same() {
+    assert_eq!(
+        SEGMENT,
+        super::super::SEGMENT,
+        "the segment the pool counts by"
+    );
+    for record in ["none", "no segment"] {
+        let mut state = at(9);
+        worker(&mut state, "w1", Architecture::X8664, Some(SEGMENT));
+        if record == "none" {
+            state.delete::<Pools>(&String::from("w1"));
+        }
+        disk(&mut state, "d1");
+        places(&mut state, &[("d1-base", 3)]);
+        let refusal = refused(&pin_disk(&mut state, "d1", true));
+        assert_eq!(
+            model::NoRoomToPin::decode(refusal.detail.as_slice()).expect("the detail reads"),
+            model::NoRoomToPin {
+                worker: String::from("w1"),
+                lacks: 2 * SEGMENT,
+            },
+            "{record}"
+        );
+        assert!(!is_pinned(&state, "d1"), "{record}");
+    }
 }

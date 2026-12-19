@@ -8,7 +8,9 @@ use virtax_cluster::proto::{Pin, change::Change, pin};
 use virtax_cluster::state::State;
 use virtax_machine::proto::{Disk, Point};
 
-use crate::api::Api;
+use prost::Message;
+
+use crate::api::Agrees;
 
 pub fn disk(state: &State, mut disk: Disk) -> Disk {
     if disk.pinned.is_some() {
@@ -24,19 +26,32 @@ pub fn point(state: &State, mut point: Point) -> Point {
     point
 }
 
-/// The change that pins `thing` to `on`, or to every worker when `on` names
-/// none, or pins it no longer; refused before it is proposed while the
-/// cluster applies rules older than the ninth.
-pub fn change(api: &Api, thing: pin::Thing, to: Option<Vec<String>>) -> Result<Change, Status> {
-    let state = api.state();
+/// Proposes that `thing` is pinned to `to`, or to every worker when `to`
+/// names none, or, with no `to`, that it is pinned no longer; refused before
+/// anything is proposed while the cluster applies rules older than the
+/// ninth, naming the nodes among `controls` and the members that hold the
+/// raise back.
+pub async fn proposed<A: Message + Default + Send>(
+    agrees: &impl Agrees,
+    controls: &[String],
+    thing: pin::Thing,
+    to: Option<Vec<String>>,
+) -> Result<A, Status> {
+    let state = agrees.state();
     if !virtax_cluster::rules::ninth(&state) {
-        return Err(api.rules_not_agreed(&state, virtax_cluster::rules::NINTH));
+        return Err(crate::api::rules_not_agreed(
+            &state,
+            controls,
+            virtax_cluster::rules::NINTH,
+        ));
     }
-    Ok(Change::Pin(Pin {
-        thing: Some(thing),
-        pinned: to.is_some(),
-        to: to.unwrap_or_default(),
-    }))
+    agrees
+        .propose(Change::Pin(Pin {
+            thing: Some(thing),
+            pinned: to.is_some(),
+            to: to.unwrap_or_default(),
+        }))
+        .await
 }
 
 #[cfg(test)]
