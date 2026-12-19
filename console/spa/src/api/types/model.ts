@@ -89,9 +89,10 @@ export type Disk = {
 
 export type Kind = "oci" | "efi";
 
-export type Needs = { architecture: Architecture };
-export type Has = { architecture: Architecture };
-export type Lacking = { key: "architecture"; has: Architecture; needs: Architecture };
+export type InterruptController = "gic-v3" | "gic-v2";
+export type Needs = { architecture: Architecture; interruptController?: InterruptController };
+export type Has = { architecture: Architecture; interruptControllers?: InterruptController[] };
+export type Lacking = { key: "architecture"; has: Architecture; needs: Architecture } | { key: "interruptController"; has: InterruptController[]; needs: InterruptController };
 
 export function needed(of: { needs?: Needs }): Architecture {
   return of.needs?.architecture ?? "x86-64";
@@ -164,7 +165,7 @@ export type Inside = Run & Environment & { services?: UsesService[] };
 
 
 export type Start =
-  | ({ from: { kind: "oci"; disk: DiskId } } & Size & Inside)
+  | ({ from: { kind: "oci"; disk: DiskId; interruptController?: InterruptController } } & Size & Inside)
   | ({ from: { kind: "efi"; disk: DiskId; architecture?: Architecture } } & Size)
   | { from: { point: PointId; disk: DiskId } };
 
@@ -201,6 +202,8 @@ export type NotOfTheNetwork = Invalid<"the address is not one of the network's r
 export type NoInit = Conflict<"nothing of virtax runs inside an efi machine", { machine: MachineId }>;
 export type NoRoom = Exhausted<"no worker has room for the machine", { why?: string; lacks?: Lacking[] }>;
 export type NoFirmwareThere = Unavailable<"efi machines of arm64 are not there yet: the firmware for them is not part of virtax", { architecture: Architecture }>;
+export type GicV2Processors = Invalid<"a machine with a gic-v2 has at most 8 processors", { cpus: number }>;
+export type NoInterruptControllerThere = Invalid<"only an arm64 machine has an interrupt controller to choose", { architecture: Architecture }>;
 export type OtherArchitecture = Conflict<"the boot disk is of another architecture than the machine", { disk: DiskId; diskArchitecture: Architecture; machine: Architecture }>;
 
 export type RangeTaken = Conflict<"the range shares addresses with another network's range, or holds an address a net already has", { range: AddressBlock; network?: NetworkId; address?: MachineAddress }>;

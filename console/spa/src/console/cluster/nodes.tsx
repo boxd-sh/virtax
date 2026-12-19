@@ -162,6 +162,7 @@ export function Nodes({ place }: { place: Here }) {
                   sorts: (member) => (member.kind === "worker" ? member.has?.architecture : member.architecture) ?? "",
                   waits: "word",
                 },
+                { heading: "Interrupt controllers", shows: (member) => (member.kind === "worker" ? member.has?.interruptControllers?.join(", ") : undefined), waits: "word" },
                 { heading: "Health", shows: (member) => <HealthMark health={member.health} />, sorts: (member) => member.health, waits: "mark" },
                 { heading: "Membership", shows: (member) => <MembershipMark member={member} />, sorts: (member) => member.membership, waits: "mark" },
                 { heading: "Placement", shows: (member) => (member.kind === "worker" ? <PlacementMark placement={member.placement} /> : undefined), waits: "mark" },

@@ -375,6 +375,7 @@ fn said_when_any(field: &FieldDescriptor) -> bool {
     matches!(
         (field.parent_message().full_name(), field.name()),
         ("virtax.control.cluster.Totals", "by_architecture")
+            | ("virtax.machine.Has", "interrupt_controllers")
     )
 }
 
@@ -459,6 +460,17 @@ fn snake(name: &str) -> String {
 /// several kinds whose kind is none of those this build has, as from a newer
 /// build, reads back as this kind and nothing beside it.
 const UNKNOWN_KIND: &str = "unknown";
+
+/// The word a tagged case is said by: kebab-case, but for what a worker
+/// lacks, whose key is named as the key of Needs is.
+fn tag_word(case: &FieldDescriptor) -> String {
+    match case.containing_oneof() {
+        Some(oneof) if oneof.parent_message().full_name() == "virtax.machine.Lacking" => {
+            camel(case.name())
+        }
+        _ => kebab(case.name()),
+    }
+}
 
 fn kebab(name: &str) -> String {
     name.replace('_', "-")
@@ -585,7 +597,7 @@ fn fields(message: &DynamicMessage, out: &mut Map<String, Value>) {
         let name = camel(oneof.name());
         match (style(&oneof), &value) {
             (Style::Tagged, Wire::Message(inner)) => {
-                out.insert(name, kebab(case.name()).into());
+                out.insert(name, tag_word(&case).into());
                 fields(inner, out);
             }
             (Style::Keyed, Wire::Message(inner)) => {
@@ -873,7 +885,7 @@ fn tagged_case(
     })?;
     oneof
         .fields()
-        .find(|case| kebab(case.name()) == word)
+        .find(|case| tag_word(case) == word)
         .and_then(|case| match case.kind() {
             Kind::Message(inner) => Some((case, inner)),
             _ => None,
@@ -2254,10 +2266,7 @@ mod tests {
             ..member()
         };
         let shaped = answer(&said, "virtax.cluster.Member");
-        assert_eq!(
-            shaped["has"],
-            json!({ "architecture": "arm64", "interruptControllers": [] })
-        );
+        assert_eq!(shaped["has"], json!({ "architecture": "arm64" }));
         assert!(shaped.get("architecture").is_none());
         assert_eq!(
             wire::<cluster::Member>(&shaped, "virtax.cluster.Member"),
@@ -2325,6 +2334,74 @@ mod tests {
         assert_eq!(
             answer(&lacking, "virtax.machine.Lacking"),
             json!({ "key": "architecture", "has": "arm64", "needs": "x86-64" })
+        );
+    }
+
+    #[test]
+    fn a_worker_says_every_interrupt_controller_it_gives() {
+        let said = cluster::Member {
+            has: Some(machine::Has {
+                architecture: machine::Architecture::Arm64.into(),
+                interrupt_controllers: vec![
+                    machine::InterruptController::GicV3.into(),
+                    machine::InterruptController::GicV2.into(),
+                ],
+            }),
+            ..member()
+        };
+        let shaped = answer(&said, "virtax.cluster.Member");
+        assert_eq!(
+            shaped["has"],
+            json!({ "architecture": "arm64", "interruptControllers": ["gic-v3", "gic-v2"] })
+        );
+        assert_eq!(
+            wire::<cluster::Member>(&shaped, "virtax.cluster.Member"),
+            said
+        );
+    }
+
+    #[test]
+    fn a_machine_needs_its_interrupt_controller_and_a_worker_can_lack_it() {
+        let arm = cluster::Placed {
+            needs: Some(machine::Needs {
+                architecture: machine::Architecture::Arm64.into(),
+                interrupt_controller: Some(machine::InterruptController::GicV2.into()),
+            }),
+            ..placed()
+        };
+        assert_eq!(
+            answer(&arm, "virtax.cluster.Placed")["needs"],
+            json!({ "architecture": "arm64", "interruptController": "gic-v2" })
+        );
+        let lacking = machine::Lacking {
+            key: Some(machine::lacking::Key::InterruptController(
+                machine::InterruptControllerLacking {
+                    has: vec![machine::InterruptController::GicV3.into()],
+                    needs: machine::InterruptController::GicV2.into(),
+                },
+            )),
+        };
+        assert_eq!(
+            answer(&lacking, "virtax.machine.Lacking"),
+            json!({ "key": "interruptController", "has": ["gic-v3"], "needs": "gic-v2" })
+        );
+    }
+
+    #[test]
+    fn an_oci_machine_is_asked_for_with_its_interrupt_controller() {
+        let given = json!({
+            "from": {"kind": "oci", "disk": "dsk-1", "interruptController": "gic-v2"},
+            "cpus": 2,
+            "memory": 1_073_741_824,
+        });
+        let create: api::machine::CreateRequest =
+            wire(&given, "virtax.control.machine.CreateRequest");
+        let Some(machine::start::From::Oci(oci)) = create.start.and_then(|start| start.from) else {
+            panic!("an oci machine");
+        };
+        assert_eq!(
+            oci.interrupt_controller,
+            Some(machine::InterruptController::GicV2.into())
         );
     }
 

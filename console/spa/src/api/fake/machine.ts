@@ -3,14 +3,14 @@ import type { NodeName, Placed } from "../types/cluster";
 import type { NoSuchNode, NotWorker } from "../types/control";
 import type { Chunk } from "../types/init";
 import type { Architecture, BlockName, MachineAddress, MachineId, NetName, NoSuchMachine, Phase, WrongPhase } from "../types/machine";
-import { needed, type AddressTaken, type NotOfTheNetwork, type OtherArchitecture, type Size, type Device, type DiskFrozen, type DiskInUse, type Inside, type NoRoom, type NoSuchDisk, type NoSuchNetwork, type NoSuchSecret, type NoSuchStore, type NotReady, type SecretRef } from "../types/model";
+import { needed, type AddressTaken, type GicV2Processors, type InterruptController, type Needs, type NoInterruptControllerThere, type NotOfTheNetwork, type OtherArchitecture, type Size, type Device, type DiskFrozen, type DiskInUse, type Inside, type NoRoom, type NoSuchDisk, type NoSuchNetwork, type NoSuchSecret, type NoSuchStore, type NotReady, type SecretRef } from "../types/model";
 import type { NoSuchGuestService } from "../types/services";
 import { read, stream, write, type Ctx } from "./answer";
 import { diskFrozen, noSuchDisk, secretMissing, user } from "./disk";
 import { bootLog, seedLogs, treeOf } from "./logs";
 import { noSuchNetwork } from "./network";
 import { noSuchPoint } from "./point";
-import { move, moving, place, want } from "./phases";
+import { lacks, move, moving, place, want } from "./phases";
 import { shell } from "./shell";
 import { changed, describe, described, emit, id, later, matches, now, type World } from "./state";
 import { decode, encode } from "./tree";
@@ -18,6 +18,13 @@ import { decode, encode } from "./tree";
 export const noSuchMachine = (machine: MachineId): NoSuchMachine => ({ failure: "missing", reason: "no such machine", machine });
 export const wrongPhase = (phase: Phase): WrongPhase => ({ failure: "conflict", reason: "the machine cannot do this in the phase it is in", phase });
 const noRoom: NoRoom = { failure: "exhausted", reason: "no worker has room for the machine" };
+
+/** The interrupt controller of a new arm64 machine that says none: gic-v3 where any arm64 worker gives one, gic-v2 where arm64 workers are members and none does. */
+function controllerNotSaid(world: World): InterruptController {
+  const arm = world.members.filter((member) => member.kind === "worker" && member.has?.architecture === "arm64");
+  if (arm.some((member) => member.kind === "worker" && (member.has?.interruptControllers ?? ["gic-v3"]).includes("gic-v3"))) return "gic-v3";
+  return arm.length > 0 ? "gic-v2" : "gic-v3";
+}
 
 const otherArchitecture = (disk: string, diskArchitecture: Architecture, machine: Architecture): OtherArchitecture => ({
   failure: "conflict",
@@ -130,12 +137,14 @@ export function machineArea(ctx: Ctx): Api["machine"] {
         let devices: Device[];
         let inherit = {};
         let needs: Architecture = "x86-64";
+        let controller: InterruptController | undefined;
         if ("point" in from) {
           const point = world.points.find((each) => each.id === from.point);
           if (!point) return noSuchPoint(from.point);
           if (!point.ready && !world.machines.some((each) => each.id === point.of)) return { failure: "conflict" as const, reason: "it is still being made" as const, point: point.id };
           kind = point.shape.kind;
           needs = needed(point);
+          controller = point.needs?.interruptController ?? (needs === "arm64" ? "gic-v3" : undefined);
           if (boot.architecture !== undefined && boot.architecture !== needs) return otherArchitecture(boot.id, boot.architecture, needs);
           size = { cpus: point.shape.cpus, memory: point.shape.memory, most: point.shape.most };
           const source = world.machines.find((each) => each.id === point.of);
@@ -158,9 +167,24 @@ export function machineArea(ctx: Ctx): Api["machine"] {
             needs = from.architecture ?? "x86-64";
             if (needs === "arm64") return { failure: "unavailable" as const, reason: "efi machines of arm64 are not there yet: the firmware for them is not part of virtax" as const, architecture: needs };
             if (boot.architecture !== undefined && boot.architecture !== needs) return otherArchitecture(boot.id, boot.architecture, needs);
-          } else needs = boot.architecture ?? "x86-64";
+          } else {
+            needs = boot.architecture ?? "x86-64";
+            if (from.interruptController !== undefined && needs !== "arm64") {
+              const refused: NoInterruptControllerThere = { failure: "invalid", reason: "only an arm64 machine has an interrupt controller to choose", architecture: needs };
+              return refused;
+            }
+            if (needs === "arm64") controller = from.interruptController ?? controllerNotSaid(world);
+          }
           const sized = request as Size;
           size = { cpus: sized.cpus, memory: sized.memory, most: sized.most };
+          if (controller === "gic-v2") {
+            const over = [sized.cpus, sized.most?.cpus].find((cpus) => cpus !== undefined && cpus > 8);
+            if (over !== undefined) {
+              const refused: GicV2Processors = { failure: "invalid", reason: "a machine with a gic-v2 has at most 8 processors", cpus: over };
+              return refused;
+            }
+            if (!sized.most) size.most = { cpus: 8, memory: sized.memory };
+          }
           if (from.kind === "oci") {
             const given = request as Inside;
             if (!given.command && !boot.says) return { failure: "invalid" as const, reason: "no command was given, and the boot disk was not made from an image that says what to run" as const, disk: boot.id };
@@ -185,12 +209,13 @@ export function machineArea(ctx: Ctx): Api["machine"] {
           const bad = node(world, request.on);
           if (bad) return bad;
         }
+        const wanted: Needs = controller ? { architecture: needs, interruptController: controller } : { architecture: needs };
         if (request.on) {
           const named = world.members.find((member) => member.name === request.on);
-          const has = named?.kind === "worker" ? (named.has?.architecture ?? "x86-64") : undefined;
-          if (has !== undefined && has !== needs) return { ...noRoom, lacks: [{ key: "architecture" as const, has, needs }] };
+          const lacking = named?.kind === "worker" ? lacks(named.has, wanted) : [];
+          if (lacking.length > 0) return { ...noRoom, lacks: lacking };
         }
-        const on = request.on ?? place(world, undefined, needs);
+        const on = request.on ?? place(world, undefined, wanted);
         if (!on) return noRoom;
         const machine: Placed = {
           id: id("mch"),
@@ -199,7 +224,7 @@ export function machineArea(ctx: Ctx): Api["machine"] {
           phase: "stopped",
           wanted: "running",
           on,
-          needs: { architecture: needs },
+          needs: wanted,
           made: now(),
         };
         if (inside) machine.inside = inside;
@@ -251,7 +276,7 @@ export function machineArea(ctx: Ctx): Api["machine"] {
         if (doubted) return { failure: "conflict" as const, reason: "what the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer holds" as const, disk: doubted.id };
         const machine = phased(world, request.machine, ["stopped"]);
         if ("failure" in machine) return machine;
-        if (!place(world, undefined, needed(machine)) && !machine.on) return noRoom;
+        if (!place(world, undefined, machine.needs) && !machine.on) return noRoom;
         return want(world, machine, "running");
       }),
     stop: (request) =>
@@ -283,7 +308,7 @@ export function machineArea(ctx: Ctx): Api["machine"] {
       write(ctx, (world) => {
         const machine = phased(world, request.machine, ["hibernated"]);
         if ("failure" in machine) return machine;
-        if (!place(world, undefined, needed(machine))) return noRoom;
+        if (!place(world, undefined, machine.needs)) return noRoom;
         return want(world, machine, "running");
       }),
     capture: (request) =>
@@ -318,7 +343,7 @@ export function machineArea(ctx: Ctx): Api["machine"] {
           if (bad) return bad;
         }
         if (moving(machine) || machine.phase !== "running") return wrongPhase(machine.phase);
-        const to = request.to ?? place(world, machine.on, needed(machine));
+        const to = request.to ?? place(world, machine.on, machine.needs);
         if (!to) return noRoom;
         move(world, machine, to);
         return machine;

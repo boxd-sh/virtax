@@ -1,6 +1,6 @@
 import type { NodeName } from "@/api/types/cluster";
 import type { Architecture, BlockName, Bytes, NetName } from "@/api/types/machine";
-import { bootBlock, type Described, type Device, type Disk, type DiskId, type Network, type Egress, type Environment, type NetworkId, type Point, type PointId, type Run, type CredentialId, type Start, type UsesService } from "@/api/types/model";
+import { bootBlock, type Described, type Device, type Disk, type DiskId, type Network, type Egress, type Environment, type InterruptController, type NetworkId, type Point, type PointId, type Run, type CredentialId, type Start, type UsesService } from "@/api/types/model";
 import { fail, failed, type Failure } from "@/kit/failure";
 import { api } from "../console";
 import { useKept } from "../current";
@@ -35,6 +35,7 @@ export type Draft = {
   devices: Device[];
   on?: NodeName;
   architecture?: Architecture;
+  interruptController?: InterruptController;
   described: Described;
 };
 
@@ -227,7 +228,7 @@ export async function make(draft: Draft, told: (steps: Step[]) => void = () => {
       ? { from: { point: draft.point as PointId, disk: bootDisk } }
       : draft.origin === "efi"
         ? { from: { kind: "efi", disk: bootDisk, ...(draft.architecture ? { architecture: draft.architecture } : {}) }, cpus, memory, ...most(draft, cpus, memory) }
-        : { from: { kind: "oci", disk: bootDisk }, cpus, memory, ...most(draft, cpus, memory), ...inside };
+        : { from: { kind: "oci", disk: bootDisk, ...(draft.interruptController ? { interruptController: draft.interruptController } : {}) }, cpus, memory, ...most(draft, cpus, memory), ...inside };
   const placed = await api.machine.create({ ...start, ...described, devices: [...blocks, ...draft.devices], on: draft.on });
   if (failed(placed)) return failing(says.create, placed);
   mark(says.create, "done");

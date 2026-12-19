@@ -65,6 +65,8 @@ import type {
   NoEndpointThere,
   NoRangeGiven,
   NoFirmwareThere,
+  GicV2Processors,
+  NoInterruptControllerThere,
   OtherArchitecture,
   NotATarget,
   NotAVni,
@@ -213,6 +215,8 @@ export type Api = {
       | NoRoom
       | OtherArchitecture
       | NoFirmwareThere
+      | GicV2Processors
+      | NoInterruptControllerThere
       | RulesNotAgreed
       | NoLeader
     >;

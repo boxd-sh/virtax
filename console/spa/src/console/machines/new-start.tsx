@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { Architecture } from "@/api/types/machine";
-import type { Disk, DiskId, Point, PointId } from "@/api/types/model";
+import type { Disk, DiskId, InterruptController, Point, PointId } from "@/api/types/model";
 import { SelectField } from "@/ui/select-field";
 import { TextField } from "@/ui/text-field";
 import { api } from "../console";
@@ -69,6 +69,20 @@ export function StartFrom({ draft, set }: { draft: Draft; set: (next: Draft) => 
           chosen={draft.architecture}
           choose={(architecture) => set({ ...draft, architecture })}
           hint={boot.by === "image" ? "Which of the image's variants to use. The machine runs only on workers of it." : "The architecture of the system on the disk. The machine runs only on workers of it."}
+        />
+      )}
+      {draft.origin === "oci" && (
+        <SelectField<InterruptController>
+          label="Interrupt controller"
+          shape="segments"
+          none="The cluster's choice"
+          options={[
+            { value: "gic-v3", label: "gic-v3" },
+            { value: "gic-v2", label: "gic-v2" },
+          ]}
+          chosen={draft.interruptController}
+          choose={(interruptController) => set({ ...draft, interruptController })}
+          hint="For a machine of arm64, for its life. A gic-v2 has at most 8 processors, and the machine runs only on workers that give one."
         />
       )}
       {boot.by === "url" && (

@@ -133,6 +133,7 @@ export function PointSheet({ id }: { id: PointId }) {
                 ),
                 Kind: (one) => one.shape.kind,
                 Architecture: (one) => needed(one),
+                "Interrupt controller": (one) => one.needs?.interruptController,
                 Processors: (one) => one.shape.cpus,
                 Memory: (one) => <ByteCount of={one.shape.memory} />,
                 "Can grow to": (one) =>
