@@ -70,7 +70,7 @@ check "the proof is on the Express bucket under the run's prefix" "grep -q '^PRO
 check "the short run is on the general purpose bucket under its own prefix" "grep -q '^PROOF_BUCKET=.virtax-nightly-test-bucket-std ' '$here/given-bucket-short.env' && grep -q '^PROOF_BUCKET_PREFIX=nightly-one-standard/$' '$here/given-bucket-short.env'"
 check "the bench is given both buckets and the program" "grep -q '^PROOF_BUCKET_STANDARD=.virtax-nightly-test-bucket-std ' '$here/given-bucket-bench.env' && grep -q '^PROOF_BENCH_PROGRAM=' '$here/given-bucket-bench.env'"
 check "the machine's figures in pairs" "[ \"\$(value one express_write_1gib_ms) \$(value one standard_write_1gib_ms) \$(value one express_wake_ms) \$(value one standard_wake_ms)\" = '2100 3900 120 140' ]"
-check "the bench's figures under vf-net's names" "[ \"\$(value one express_put_mib_s) \$(value one standard_get_first_byte_ms_p50)\" = '950 18' ]"
+check "the bench's figures under its own names" "[ \"\$(value one express_put_mib_s) \$(value one standard_get_first_byte_ms_p50)\" = '950 18' ]"
 check "a throughput is better higher, a latency lower" "[ \"\$(jq -r '.figures.express_put_mib_s.better + \" \" + .figures.standard_get_first_byte_ms_p50.better' '$result')\" = 'higher lower' ]"
 check "a phase the bench said failed is in the notes" "jq -e '.notes | test(\"failed_wake=throttled\")' '$result' >/dev/null"
 check "its default command is bucket-real nightly" "grep -q '^PROOF_BENCH_ARGS=.nightly --endpoint {endpoint} --bucket {bucket} --prefix {prefix} --region {region}.$' '$here/given-bucket-bench.env'"
