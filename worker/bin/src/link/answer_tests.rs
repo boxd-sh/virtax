@@ -359,6 +359,63 @@ async fn a_layer_whose_only_trace_is_a_grant_of_this_worker_on_its_way_is_answer
     );
 }
 
+/// The storage server asks for a layer by its kind, as it does to fetch a
+/// pinned layer whole: a disk layer the view has is answered with its places,
+/// and one it has not is answered as unknown, never as a layer with none.
+#[tokio::test]
+async fn any_layer_s_places_are_answered_and_one_the_view_has_not_is_unknown() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = slow_cluster(directory.path(), Slow::For(Duration::ZERO));
+    cluster
+        .local
+        .change(|state| {
+            state.layers.insert(
+                LayerName::from("image"),
+                crate::state::Layer {
+                    is: crate::state::LayerIs::Frozen { whole: true },
+                    segments: vec![crate::state::Placed {
+                        on: PoolVolumeName::from("storage-1"),
+                        at: 128 << 20,
+                        by: NodeName::from("worker-0"),
+                    }],
+                },
+            );
+        })
+        .unwrap();
+    let asked = |kind: wire::any_layer::Kind| wire::Asked {
+        question: 5,
+        ask: Some(wire::asked::Ask::Layer(wire::AskLayer {
+            any: Some(wire::AnyLayer { kind: Some(kind) }),
+            ..Default::default()
+        })),
+    };
+    let answered = answer(&cluster, asked(wire::any_layer::Kind::Disk("image".into()))).await;
+    let Some(wire::answered::To::Layer(found)) = answered.to else {
+        panic!("not answered with the layer: {:?}", answered.to);
+    };
+    assert_eq!(found.layer, "image");
+    assert_eq!(
+        found
+            .segments
+            .iter()
+            .map(|segment| (segment.on.as_str(), segment.at))
+            .collect::<Vec<_>>(),
+        vec![("storage-1", 128 << 20)]
+    );
+    for unknown in [
+        wire::any_layer::Kind::Disk("gone".into()),
+        wire::any_layer::Kind::Memory("mch_gone.1".into()),
+        wire::any_layer::Kind::State("gone".into()),
+    ] {
+        let answered = answer(&cluster, asked(unknown.clone())).await;
+        assert!(
+            matches!(answered.to, Some(wire::answered::To::MissingLayer(_))),
+            "{unknown:?} is unknown, not a layer with no places: {:?}",
+            answered.to
+        );
+    }
+}
+
 /// A cluster whose view has not yet applied a report of this worker's
 /// program, as right after the worker started, until `caught` says it has.
 struct Behind {
