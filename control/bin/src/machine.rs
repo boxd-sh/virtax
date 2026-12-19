@@ -289,9 +289,44 @@ pub(crate) async fn moved(agrees: &impl Agrees, request: MoveRequest) -> Result<
         .await
 }
 
-/// The refusal of a move of `machine` while it arrives on the worker it
-/// last moved to, in the words applying a move refuses it with from the
-/// ninth rules; none for a machine that does not arrive, or is not known.
+/// A resize as the cluster decides it, refused before anything is proposed
+/// while this node's copy has the machine arriving, as a move is.
+pub(crate) async fn resized(
+    agrees: &impl Agrees,
+    request: ResizeRequest,
+) -> Result<Placed, Status> {
+    if let Some(refusal) = arriving(&agrees.state(), &request.machine) {
+        return Err(refusal);
+    }
+    agrees
+        .propose(Change::ResizeMachine(ResizeMachine {
+            machine: request.machine,
+            cpus: request.cpus,
+            memory: request.memory,
+        }))
+        .await
+}
+
+/// An unplug as the cluster decides it, refused before anything is
+/// proposed while this node's copy has the machine arriving, as a move is.
+pub(crate) async fn unplugged(
+    agrees: &impl Agrees,
+    request: UnplugRequest,
+) -> Result<Placed, Status> {
+    if let Some(refusal) = arriving(&agrees.state(), &request.machine) {
+        return Err(refusal);
+    }
+    agrees
+        .propose(Change::UnplugDevice(UnplugDevice {
+            machine: request.machine,
+            name: request.name,
+        }))
+        .await
+}
+
+/// The refusal of a move, a resize, a plug or an unplug of `machine` while
+/// it arrives on the worker it last moved to, in the words applying each
+/// refuses it with from the ninth rules; none for a machine that does not arrive, or is not known.
 fn arriving(state: &virtax_cluster::state::State, machine: &str) -> Option<Status> {
     let placed = state
         .table::<virtax_cluster::state::Machines>()
@@ -669,13 +704,7 @@ impl Service for Api {
     async fn resize(&self, request: Request<ResizeRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        self.propose(Change::ResizeMachine(ResizeMachine {
-            machine: request.machine,
-            cpus: request.cpus,
-            memory: request.memory,
-        }))
-        .await
-        .map(crate::answered::answer)
+        resized(self, request).await.map(crate::answered::answer)
     }
 
     async fn plug(&self, request: Request<PlugRequest>) -> Result<Response<Placed>, Status> {
@@ -684,6 +713,9 @@ impl Service for Api {
         let kinds = kinds(request.device.as_slice());
         crate::limits::devices(&request.device)?;
         let state = self.state();
+        if let Some(refusal) = arriving(&state, &request.machine) {
+            return Err(refusal);
+        }
         let device = self.new_devices(&state, kinds)?.pop();
         self.propose(Change::PlugDevice(PlugDevice {
             machine: request.machine,
@@ -696,12 +728,7 @@ impl Service for Api {
     async fn unplug(&self, request: Request<UnplugRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        self.propose(Change::UnplugDevice(UnplugDevice {
-            machine: request.machine,
-            name: request.name,
-        }))
-        .await
-        .map(crate::answered::answer)
+        unplugged(self, request).await.map(crate::answered::answer)
     }
 
     async fn names(&self, request: Request<NamesRequest>) -> Result<Response<Placed>, Status> {
