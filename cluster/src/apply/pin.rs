@@ -8,11 +8,11 @@ use virtax_machine::proto::Architecture;
 
 use super::architecture::{has_of, of, point_needs_of};
 use super::{
-    Answer, Applied, Refusal, State, disk_at, malformed, member_name, model, point_of, proto,
-    worker_at,
+    Answer, Applied, Refusal, State, disk_at, malformed, member_name, model, noted, point_of,
+    proto, worker_at,
 };
 use crate::state::places::LayerKey;
-use crate::state::{Disks, Members, Points, Pools, Taken, Volumes, is_worker};
+use crate::state::{Disks, Members, PinsHeld, Points, Pools, Taken, Volumes, is_worker};
 use proto::chain_layer::Is;
 use proto::stored_layer_name::Name;
 
@@ -167,6 +167,7 @@ fn named_fit(state: &State, thing: Thing<'_>, named: &[String]) -> Result<(), Re
 /// A pin whose every named worker has left keeps nothing anywhere, and is
 /// taken away.
 pub fn worker_left(state: &mut State, worker: &str) {
+    forget_worker(state, worker);
     let named = |pinned: Option<&model::Pinned>| {
         pinned.is_some_and(|pinned| pinned.to.iter().any(|name| name == worker))
     };
@@ -284,6 +285,33 @@ pub fn pinned_layers(state: &State, member: &proto::Member) -> BTreeSet<LayerKey
         .collect()
 }
 
+/// A disk or a point pinned to a worker, by its id.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PinnedTo {
+    Disk(String),
+    Point(String),
+}
+
+/// Every disk and point pinned to the worker `worker`, in the order the
+/// state holds them: those pinned to it by name, and those pinned to every
+/// worker of its architecture. None for a node that is not a worker.
+pub fn pinned_to(state: &State, worker: &str) -> Vec<PinnedTo> {
+    let Some(member) = state
+        .table::<Members>()
+        .get(&String::from(worker))
+        .filter(|member| is_worker(member))
+    else {
+        return Vec::new();
+    };
+    pinned_things(state)
+        .filter(|(thing, pinned)| keepers(state, *thing, pinned).take(member))
+        .map(|(thing, _)| match thing {
+            Thing::Disk(id) => PinnedTo::Disk(String::from(id)),
+            Thing::Point(id) => PinnedTo::Point(String::from(id)),
+        })
+        .collect()
+}
+
 /// How much of the pool `layers` take: each place held or sealed for one of
 /// them, at `segment` bytes a place.
 pub fn size_of(state: &State, layers: &BTreeSet<LayerKey>, segment: u64) -> u64 {
@@ -337,6 +365,134 @@ fn room_for(state: &State, thing: Thing<'_>, keepers: Keepers<'_>) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// What a worker said it has of what is pinned to it: kept as it said it,
+/// and taken out when it says it has nothing of any of it.
+pub fn pinned_said(state: &mut State, said: proto::PinnedSaid) -> Applied {
+    worker_at(state, &said.node)?;
+    match said.whole.is_empty() && said.lacking.is_empty() {
+        true => {
+            state.delete::<PinsHeld>(&said.node);
+        }
+        false => {
+            let Ok(_) = state.put::<PinsHeld>(said);
+        }
+    }
+    noted()
+}
+
+/// How far the cluster has got with keeping `thing` on every worker it is
+/// pinned to, from what each of them last said; none while it is not
+/// pinned.
+pub fn answered(state: &State, thing: Thing<'_>) -> Option<model::Pinned> {
+    let pinned = pin_of(state, thing)?;
+    let layers = layers_of(state, thing);
+    let (mut on, mut workers) = (Vec::new(), 0_u32);
+    let mut lacking: Vec<(&str, Lacking)> = Vec::new();
+    for member in workers_keeping(state, keepers(state, thing, pinned)) {
+        let Some(name) = member_name(member) else {
+            continue;
+        };
+        workers = workers.saturating_add(1);
+        let held = state.table::<PinsHeld>().get(&String::from(name));
+        let whole: BTreeSet<LayerKey> = held
+            .into_iter()
+            .flat_map(|held| &held.whole)
+            .map(LayerKey::of)
+            .collect();
+        if layers.is_subset(&whole) {
+            on.push(String::from(name));
+            continue;
+        }
+        let short: u64 = held
+            .into_iter()
+            .flat_map(|held| &held.lacking)
+            .filter(|lacking| {
+                lacking
+                    .layer
+                    .as_ref()
+                    .is_some_and(|layer| layers.contains(&LayerKey::of(layer)))
+            })
+            .filter_map(|lacking| lacking.lacks)
+            .fold(0, u64::saturating_add);
+        let why = match (short, member.disk) {
+            (0, None) => Lacking::RoomUnsaid,
+            (0, Some(_)) => Lacking::Fetching,
+            (short, _) => Lacking::Short(short),
+        };
+        lacking.push((name, why));
+    }
+    Some(model::Pinned {
+        on,
+        workers,
+        waiting: waiting(&lacking),
+        to: pinned.to.clone(),
+    })
+}
+
+/// Why a worker has not all of a pinned thing, the worst first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lacking {
+    Short(u64),
+    RoomUnsaid,
+    Fetching,
+}
+
+impl Lacking {
+    fn rank(self) -> u8 {
+        match self {
+            Self::Short(_) => 0,
+            Self::RoomUnsaid => 1,
+            Self::Fetching => 2,
+        }
+    }
+}
+
+/// One line for the whole pin: the worst reason a worker has not all of it,
+/// the first worker, in the order they joined, with that reason, and how
+/// many share it.
+fn waiting(lacking: &[(&str, Lacking)]) -> Option<String> {
+    let rank = lacking.iter().map(|(_, why)| why.rank()).min()?;
+    let mut sharing = lacking.iter().filter(|(_, why)| why.rank() == rank);
+    let (first, why) = *sharing.next()?;
+    let others = sharing.count();
+    Some(match (why, others) {
+        (Lacking::Short(short), 0) => format!(
+            "{first}'s own disk has no room for all of it: {} short",
+            in_words(short)
+        ),
+        (Lacking::Short(short), others) => format!(
+            "{} workers' own disks have no room for all of it, {first}'s by {}",
+            others + 1,
+            in_words(short)
+        ),
+        (Lacking::RoomUnsaid, 0) => format!("{first} has not said its room"),
+        (Lacking::RoomUnsaid, others) => format!(
+            "{} workers have not said their room, {first} among them",
+            others + 1
+        ),
+        (Lacking::Fetching, 0) => format!("{first} is fetching it"),
+        (Lacking::Fetching, others) => {
+            format!("{} workers are fetching it, {first} among them", others + 1)
+        }
+    })
+}
+
+/// `bytes` as a person reads them: in GiB from one GiB, in MiB below.
+fn in_words(bytes: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    match bytes >= GIB {
+        true => format!("{}.{} GiB", bytes / GIB, (bytes % GIB) * 10 / GIB),
+        false => format!("{} MiB", bytes.div_ceil(MIB)),
+    }
+}
+
+/// A worker has left the cluster under the ninth rules: what it said it
+/// has of what is pinned goes with it.
+pub fn forget_worker(state: &mut State, worker: &str) {
+    state.delete::<PinsHeld>(&String::from(worker));
 }
 
 impl LayerKey {

@@ -116,6 +116,8 @@ virtax.cluster.Pair
 virtax.cluster.PauseMachine
 virtax.cluster.Person
 virtax.cluster.Pin
+virtax.cluster.PinLacking
+virtax.cluster.PinnedSaid
 virtax.cluster.PlaceRun
 virtax.cluster.Placed
 virtax.cluster.Placed.LabelsEntry

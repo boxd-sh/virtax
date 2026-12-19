@@ -354,6 +354,7 @@ fn usage_request(
         from: node.0.clone(),
         usage: Some(cluster::Usage {
             has: Some(virtax_cluster::host_has()),
+            pinned: Vec::new(),
             endpoint: None,
             networks: Vec::new(),
             load: usage.load,
