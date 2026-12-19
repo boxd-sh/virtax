@@ -173,6 +173,9 @@ pub struct Engine {
     /// The leave to read frozen layers ahead of opening them, shared by every
     /// warm of this engine.
     reading_ahead: Arc<ReadingAhead>,
+    /// Every volume this engine opened or took over since it began: whose
+    /// places a refused put may be of, the volume dropped or not since.
+    written: Mutex<BTreeSet<VolumeName>>,
 }
 
 impl From<StoreError> for EngineError {
@@ -250,7 +253,15 @@ impl Engine {
             wanted: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
             kept_room: Arc::default(),
             reading_ahead: ReadingAhead::new(READ_AHEAD),
+            written: Mutex::default(),
         });
+        for (name, pool) in engine.shared.pools.each() {
+            let (engine, name) = (Arc::downgrade(&engine), name.clone());
+            pool.held_by(Arc::new(move |at| match engine.upgrade() {
+                Some(engine) => engine.holding(&name, at),
+                None => virtax_bucket::Holding::Unknown(String::from("the engine has stopped")),
+            }));
+        }
         let shared = Arc::clone(&engine.shared);
         engine
             .shared
@@ -602,6 +613,7 @@ impl Engine {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
         }
+        self.wrote(volume);
         {
             let _opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
             let slot = self.slot(volume)?;
@@ -1079,6 +1091,99 @@ impl Engine {
             return 0;
         };
         super::layer::give_back_next_checkpoint_slot(&self.shared, &live)
+    }
+
+    /// Whether this worker still holds the segment at `at` of pool volume
+    /// `pool`, by the record as its leader has it: a volume's question is
+    /// answered once this worker's view has applied a report of its own, so
+    /// it knows every grant agreed before it was asked. Held by this worker
+    /// in a volume it wrote: it does. Listed otherwise: it does not.
+    /// So for a layer of memory being saved here and a point's state being
+    /// kept. A place of none of these is not said.
+    /// Notes `volume` as one this engine writes.
+    pub(super) fn wrote(&self, volume: &VolumeName) {
+        if let Ok(mut written) = self.written.lock() {
+            written.insert(volume.clone());
+        }
+    }
+
+    fn holding(&self, pool: &PoolName, at: u64) -> virtax_bucket::Holding {
+        use virtax_bucket::Holding;
+        let node = &self.shared.pools.node;
+        let open: Vec<VolumeName> = match self.written.lock() {
+            Ok(written) => written.iter().cloned().collect(),
+            Err(_) => return Holding::Unknown(String::from("the engine's volumes are poisoned")),
+        };
+        for volume in open {
+            let (_, segments) = match self.shared.cluster.volume(&volume) {
+                Ok(answer) => answer,
+                Err(error) => return Holding::Unknown(error.to_string()),
+            };
+            let Some(segment) = segments
+                .iter()
+                .find(|segment| segment.on == *pool && segment.at == at)
+            else {
+                continue;
+            };
+            // Held by this worker, for whichever layer of the volume: a
+            // freeze grants the next live layer before the chain names it, and
+            // a worker finishes the frozen layers it holds after the volume
+            // opens elsewhere. A take-over holds the places for the worker
+            // that takes over.
+            let held = matches!(&segment.usage, Use::Held { by, .. } if by == node);
+            return match held {
+                true => Holding::Holds,
+                false => Holding::Lost,
+            };
+        }
+        // A layer of memory being saved here, or a point's state being kept.
+        let memory: Vec<MemoryLayerName> = self
+            .memory_work
+            .lock()
+            .map(|work| work.keys().cloned().collect())
+            .unwrap_or_default();
+        let points: Vec<PointId> = self
+            .keeping
+            .lock()
+            .map(|keeping| keeping.iter().cloned().collect())
+            .unwrap_or_default();
+        let asked = memory
+            .into_iter()
+            .map(|layer| {
+                let segments = self
+                    .shared
+                    .cluster
+                    .layer_to_write(&layer)
+                    .map_err(|error| error.to_string());
+                (AnyLayer::Memory(layer), segments)
+            })
+            .chain(points.into_iter().map(|point| {
+                let segments = self
+                    .shared
+                    .cluster
+                    .state_to_write(&point)
+                    .map_err(|error| error.to_string());
+                (AnyLayer::State(point), segments)
+            }));
+        for (any, segments) in asked {
+            let segments = match segments {
+                Ok(segments) => segments,
+                Err(error) => return Holding::Unknown(error),
+            };
+            if let Some(segment) = segments
+                .iter()
+                .find(|segment| segment.on == *pool && segment.at == at)
+            {
+                let held = matches!(&segment.usage, Use::Held { by, layer } if by == node && *layer == any);
+                return match held {
+                    true => Holding::Holds,
+                    false => Holding::Lost,
+                };
+            }
+        }
+        Holding::Unknown(format!(
+            "{pool}:{at} is in no volume written here, nor any layer of memory or state"
+        ))
     }
 
     /// Lets go of the bytes of `segments`, given back by this worker and read

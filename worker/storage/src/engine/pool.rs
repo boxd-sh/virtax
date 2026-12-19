@@ -88,6 +88,11 @@ pub trait PoolIo: Send + Sync {
         false
     }
 
+    /// Takes `holds` as who says whether this worker still holds a place
+    /// the pool's store refused a write of (a bucket's conditional put).
+    /// Nothing, for a pool that refuses no write.
+    fn held_by(&self, _holds: virtax_bucket::Holds) {}
+
     /// Lets go of the bytes of `[at, at + len)`, a segment this worker gave
     /// back that no worker reads any more: not at all (false) when it has
     /// been written to here since. Nothing, for a pool that keeps its bytes
@@ -481,6 +486,10 @@ impl PoolIo for virtax_bucket::BucketPool {
             true => Ok(LetGo::Done),
             false => Ok(LetGo::NotYet),
         }
+    }
+
+    fn held_by(&self, holds: virtax_bucket::Holds) {
+        virtax_bucket::BucketPool::held_by(self, holds);
     }
 
     fn forget(&self, at: u64, len: u64) {

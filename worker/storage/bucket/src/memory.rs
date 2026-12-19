@@ -199,6 +199,11 @@ impl MemoryObjects {
             .push((key.to_owned(), data));
     }
 
+    /// Deletes the object `key` at once, as a delete already done.
+    pub fn delete_now(&self, key: &str) {
+        self.lock().remove(key);
+    }
+
     /// Keeps `data` as the object `key`, as another writer would.
     pub fn put(&self, key: &str, data: bytes::Bytes) {
         let etag = ETag(format!(

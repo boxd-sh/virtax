@@ -744,6 +744,9 @@ impl Gated {
 }
 
 impl PoolIo for Gated {
+    fn held_by(&self, holds: virtax_storage::bucket::Holds) {
+        self.pool.held_by(holds);
+    }
     fn size(&self) -> u64 {
         self.pool.size()
     }
@@ -873,6 +876,9 @@ impl WritesHeld {
 }
 
 impl PoolIo for WritesHeld {
+    fn held_by(&self, holds: virtax_storage::bucket::Holds) {
+        self.pool.held_by(holds);
+    }
     fn size(&self) -> u64 {
         self.pool.size()
     }
@@ -2924,6 +2930,10 @@ impl Limited {
 }
 
 impl PoolIo for Limited {
+    fn held_by(&self, holds: virtax_storage::bucket::Holds) {
+        PoolIo::held_by(&self.pool, holds);
+    }
+
     fn size(&self) -> u64 {
         PoolIo::size(&self.pool)
     }
@@ -3658,6 +3668,9 @@ struct Counted {
 }
 
 impl PoolIo for Counted {
+    fn held_by(&self, holds: virtax_storage::bucket::Holds) {
+        self.pool.held_by(holds);
+    }
     fn size(&self) -> u64 {
         self.pool.size()
     }
@@ -4178,6 +4191,9 @@ mod sent {
         }
         fn deletes_given_back(&self) -> bool {
             self.inner.deletes_given_back()
+        }
+        fn held_by(&self, holds: virtax_storage::bucket::Holds) {
+            self.inner.held_by(holds);
         }
         fn delete(&self, at: u64, len: u64) -> Result<bool, PoolFailure> {
             told(&self.node, "delete", at, len);
@@ -4783,6 +4799,9 @@ struct HeaderCrash {
 }
 
 impl PoolIo for HeaderCrash {
+    fn held_by(&self, holds: virtax_storage::bucket::Holds) {
+        self.pool.held_by(holds);
+    }
     fn size(&self) -> u64 {
         self.pool.size()
     }

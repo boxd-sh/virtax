@@ -2949,6 +2949,9 @@ struct ReadsCounted {
 }
 
 impl PoolIo for ReadsCounted {
+    fn held_by(&self, holds: virtax_storage::bucket::Holds) {
+        self.pool.held_by(holds);
+    }
     fn size(&self) -> u64 {
         self.pool.size()
     }
@@ -3091,6 +3094,9 @@ impl Counted {
 }
 
 impl PoolIo for Counted {
+    fn held_by(&self, holds: virtax_storage::bucket::Holds) {
+        self.pool.held_by(holds);
+    }
     fn size(&self) -> u64 {
         self.pool.size()
     }
@@ -3465,6 +3471,9 @@ impl CheckpointHeaderHeld {
 }
 
 impl PoolIo for CheckpointHeaderHeld {
+    fn held_by(&self, holds: virtax_storage::bucket::Holds) {
+        self.pool.held_by(holds);
+    }
     fn size(&self) -> u64 {
         self.pool.size()
     }
@@ -3612,6 +3621,9 @@ struct HeadersCounted {
 }
 
 impl PoolIo for HeadersCounted {
+    fn held_by(&self, holds: virtax_storage::bucket::Holds) {
+        self.pool.held_by(holds);
+    }
     fn size(&self) -> u64 {
         self.pool.size()
     }

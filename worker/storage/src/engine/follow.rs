@@ -467,6 +467,7 @@ impl Engine {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
         }
+        self.wrote(volume);
         let started = Instant::now();
         let ((record, segments), _opening) = self.volume_then_opening(volume)?;
         let slot = self.slot(volume)?;

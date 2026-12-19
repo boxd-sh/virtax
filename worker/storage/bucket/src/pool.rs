@@ -6,6 +6,53 @@
 //! engine flushes. The one piece a live layer's log is still filling, its
 //! tail, is put again each time it grows, on the condition that it is still
 //! the writing this worker made last.
+//!
+//! # Who may write or delete a piece, and when
+//!
+//! The store arbitrates: nothing asked of it before a segment changed hands
+//! takes effect after the new holder wrote, because every request is on a
+//! condition the new holder's writing breaks.
+//!
+//! - A piece's first write on a fresh grant goes on If-None-Match: `*`. Where
+//!   the life before was deleted, it is taken at no extra request.
+//! - Every later write goes on If-Match of the tag this worker last got for
+//!   the piece. The tag of a piece let go is kept for the grant's life, so a
+//!   piece written whole goes on it with no HEAD. After a restart or a
+//!   retake, one HEAD a piece gives it, or a fill's GET on its HEAD's tag.
+//! - Every delete goes on If-Match of the tag a HEAD gave when it was
+//!   ordered.
+//! - A put refused on its condition (412) is written again only where this
+//!   worker still holds the place by the cluster's record, read as its
+//!   leader has it ([`BucketPool::held_by`]): what is there is then no
+//!   one's (an earlier life not deleted, or a put of one landed late), and
+//!   the piece is put whole on the tag a HEAD gives, at most a few rounds.
+//!   A worker that no longer holds it is fenced. One that cannot reach the
+//!   record writes nothing over: its put fails as one the store did not
+//!   answer, and is asked again at the next flush.
+//!   After one such refusal in a segment, the segment's other fresh pieces
+//!   take their tag by a HEAD first.
+//!
+//! What remains: on a general purpose bucket a single-part object's tag is
+//! the MD5 of its bytes, so a request on tag T is taken by any writing of
+//! the same bytes. A log piece holds a batch descriptor, which carries the
+//! layer's tag and a sequence number, unless a full batch's descriptor sits
+//! in the block right before it (a batch is at most 4 MiB and one block); a
+//! segment's first piece holds its header (layer, ordinal, node). So a late
+//! request is taken by the new holder's writing only where a whole 4 MiB of
+//! payload is the same in both lives, at the same place. Then:
+//!
+//! - a late put on T writes its bytes over the new holder's;
+//! - a late delete on T removes them, and the piece reads as zeroes.
+//!
+//! Two sequences are left to that: a segment granted again without being
+//! deleted (a draining worker's, or a give-back never agreed), and the tries
+//! of an owner declared dead. A live worker's own deletes wait until none of
+//! its tries of a put or a delete of the segment's pieces can land
+//! ([`Objects::settled_by`]), and the segment is granted again only once its
+//! delete is told done, which covers its deleted segments. Each such request
+//! is bounded in time: it lands within a request's deadline after its last
+//! try, or not at all. S3 Express One Zone gives each writing a tag of its
+//! own, and has none of this.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
@@ -190,7 +237,39 @@ struct State {
     /// Pieces being deleted: none of them is put until the delete is done,
     /// and a write into one takes it as empty.
     deleting: std::collections::HashSet<u64>,
+    /// The tag of each piece this worker wrote or read and let go of since,
+    /// for the life of its grant: its next put goes on it, with no HEAD.
+    tags: HashMap<u64, ETag>,
+    /// Segments one of whose fresh pieces the store refused as there
+    /// already: an earlier life not deleted, or a put of it landed late. A
+    /// first write of another of their pieces takes its tag first.
+    occupied: std::collections::HashSet<u64>,
 }
+
+/// Whether this worker still holds the place a put of it was refused at, by
+/// the cluster's record as its leader has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Holding {
+    /// It does: what the store has there is no one's, and is written over
+    /// on its tag.
+    Holds,
+    /// It does not: another worker writes there now.
+    Lost,
+    /// The record could not say.
+    Unknown(String),
+}
+
+/// Asks whether this worker holds the segment that begins at the given
+/// place of the pool volume.
+pub type Holds = Arc<dyn Fn(u64) -> Holding + Send + Sync>;
+
+/// How many times a refused put is written again on the tag there, while
+/// this worker holds its place, before the pool is fenced.
+const CONTESTED_ROUNDS: u32 = 4;
+
+/// How often a pool volume says that a refused put waits for a record it
+/// could not ask.
+const UNASKED_SAID_EVERY: Duration = Duration::from_secs(60);
 
 struct Inner {
     objects: Arc<dyn Objects>,
@@ -203,6 +282,12 @@ struct Inner {
     settings: Settings,
     state: Mutex<State>,
     changed: Condvar,
+    /// Who says whether this worker still holds a place, where someone
+    /// does: without, a refused put fences the pool.
+    holder: Mutex<Option<Holds>>,
+    /// When it last said that a refused put waits for a record it could not
+    /// ask: at most once a minute.
+    unasked_said: Mutex<Option<Instant>>,
 }
 
 /// A put to begin once the state's lock is let go: the whole piece, or the
@@ -217,6 +302,8 @@ struct Put {
     /// store may have taken it, so it is asked again as such, and a refused
     /// condition is settled by reading back before it fences the pool.
     maybe_taken: bool,
+    /// How many times it was refused and written again on the tag there.
+    rounds: u32,
 }
 
 #[derive(Clone)]
@@ -257,6 +344,8 @@ impl BucketPool {
                 settings,
                 state: Mutex::default(),
                 changed: Condvar::new(),
+                holder: Mutex::new(None),
+                unasked_said: Mutex::new(None),
             }),
         }
     }
@@ -276,6 +365,16 @@ impl BucketPool {
             traffic: self.inner.objects.traffic(),
             failed: self.inner.failed.failures(),
         }
+    }
+
+    /// Takes `holds` as who says whether this worker still holds a place
+    /// whose put the store refused.
+    pub fn held_by(&self, holds: Holds) {
+        *self
+            .inner
+            .holder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(holds);
     }
 
     /// The object that holds piece `id`: its segment, and its place in it.
@@ -313,6 +412,7 @@ impl BucketPool {
             for id in &ids {
                 state.fresh.remove(id);
             }
+            self.inner.unknown(&mut state, &ids);
             let segment = self.inner.settings.segment;
             for index in at / segment..(at + len).div_ceil(segment) {
                 state.written.remove(&index);
@@ -346,6 +446,7 @@ impl BucketPool {
             {
                 return Ok(false);
             }
+            self.inner.unknown(&mut state, &ids);
             state.deleting.extend(ids.iter().copied());
         }
         let failed = Inner::delete_pieces(&self.inner, &ids);
@@ -409,6 +510,7 @@ impl BucketPool {
             state.fresh.remove(id);
         }
         state.kept.retain(|kept| !ids.contains(kept));
+        self.inner.unknown(&mut state, &ids);
     }
 
     /// Takes `[at, at + len)`, a segment just granted to this worker, as
@@ -433,6 +535,7 @@ impl BucketPool {
             state.fresh.insert(*id);
         }
         state.kept.retain(|kept| !ids.contains(kept));
+        self.inner.unknown(&mut state, &ids);
     }
 
     pub fn write(&self, at: u64, data: &[u8]) -> Result<(), BucketError> {
@@ -686,6 +789,32 @@ impl Inner {
         usize::try_from(self.settings.piece).expect("a piece fits in memory")
     }
 
+    /// The segment piece `id` is in, by its index.
+    fn segment_of(&self, id: u64) -> u64 {
+        id * self.settings.piece / self.settings.segment
+    }
+
+    /// Lets go of what this worker knows of pieces `ids` beyond their bytes:
+    /// their tags, and their segments found occupied.
+    fn unknown(&self, state: &mut State, ids: &[u64]) {
+        for id in ids {
+            state.tags.remove(id);
+            let segment = self.segment_of(*id);
+            state.occupied.remove(&segment);
+        }
+    }
+
+    /// Lets go of piece `id`'s bytes, keeping the tag of the writing they
+    /// are for its next put.
+    fn let_go(state: &mut State, id: u64) {
+        if let Some(Piece {
+            etag: Some(etag), ..
+        }) = state.pieces.remove(&id)
+        {
+            state.tags.insert(id, etag);
+        }
+    }
+
     fn key(&self, id: u64) -> String {
         let pieces = self.settings.segment / self.settings.piece;
         format!(
@@ -786,16 +915,39 @@ impl Inner {
 
     /// Answers whether it was held as empty, a fresh piece.
     fn ensure(self: &Arc<Self>, id: u64, whole: bool) -> Result<bool, BucketError> {
-        let fresh = {
+        let (fresh, kept, occupied) = {
             let mut state = self.lock();
             if state.pieces.contains_key(&id) {
                 return Ok(false);
             }
-            state.fresh.remove(&id)
+            let segment = self.segment_of(id);
+            (
+                state.fresh.remove(&id),
+                state.tags.remove(&id),
+                state.occupied.contains(&segment),
+            )
         };
-        let (data, len, etag) = match whole || fresh {
-            true => (vec![0; self.piece()], 0, None),
-            false => self.filled(id)?,
+        let (data, len, etag) = match (fresh, whole) {
+            // Its first write goes on there being none, but where another
+            // fresh piece of its segment was found there, on the tag there.
+            (true, _) => (
+                vec![0; self.piece()],
+                0,
+                match occupied {
+                    true => self.head(id)?.and_then(|(_, etag)| etag),
+                    false => None,
+                },
+            ),
+            // Written whole: on the tag it had when let go, or one HEAD's.
+            (false, true) => (
+                vec![0; self.piece()],
+                0,
+                match kept {
+                    Some(etag) => Some(etag),
+                    None => self.head(id)?.and_then(|(_, etag)| etag),
+                },
+            ),
+            (false, false) => self.filled(id)?,
         };
         // What the bucket has of it, and as which writing: its first put is
         // on that writing, and goes on from its end where the store appends.
@@ -828,9 +980,12 @@ impl Inner {
         }
         piece.putting = true;
         piece.dirty = false;
+        // On the writing this worker last had there, or on there being none:
+        // nothing written since by another is written over unasked.
         let condition = match (&piece.etag, self.settings.conditional) {
             (Some(etag), true) => Condition::IfMatch(etag.clone()),
-            _ => Condition::Always,
+            (None, true) => Condition::IfAbsent,
+            (_, false) => Condition::Always,
         };
         // Appended where the store appends and keeps the tail's condition, the
         // bucket's copy is known by its tag, and nothing below its end was
@@ -870,6 +1025,7 @@ impl Inner {
             condition,
             append,
             maybe_taken: false,
+            rounds: 0,
         })
     }
 
@@ -898,6 +1054,87 @@ impl Inner {
         }
     }
 
+    /// A put the store refused on its condition, while this worker may still
+    /// hold its place: written again whole on the tag there now if the
+    /// record says it does; answered refused, which fences, if it says it
+    /// does not; failed, as a put not answered, if it cannot say.
+    fn contested(self: Arc<Self>, put: Put, first: Instant, holder: &Holds) {
+        let segment = self.segment_of(put.id);
+        let refused = |inner: Arc<Self>, put: Put| {
+            let put = Put {
+                rounds: CONTESTED_ROUNDS,
+                ..put
+            };
+            inner.put(put, first, Err(Failure::Refused));
+        };
+        match holder(segment * self.settings.segment) {
+            Holding::Holds => {}
+            Holding::Lost => return refused(self, put),
+            // Not known: nothing is written over, and the put fails as one
+            // the store did not answer, asked again within the volume's
+            // patience; the pool is not fenced for what it could not learn.
+            Holding::Unknown(why) => {
+                let say = {
+                    let mut said = self
+                        .unasked_said
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let due = said.is_none_or(|at| at.elapsed() >= UNASKED_SAID_EVERY);
+                    if due {
+                        *said = Some(Instant::now());
+                    }
+                    due
+                };
+                if say {
+                    tracing::warn!(
+                        key = %self.key(put.id),
+                        %why,
+                        "the store refused a put of a piece, and the cluster's record could not be asked whether this worker still holds its place: nothing is written over, and the put is asked again"
+                    );
+                }
+                return self.put(
+                    put,
+                    first,
+                    Err(Failure::Gone(format!(
+                        "the store refused the put and the record could not say whether this worker holds the place: {why}"
+                    ))),
+                );
+            }
+        }
+        let etag = match self.head(put.id) {
+            Ok(head) => head.and_then(|(_, etag)| etag),
+            Err(_) => return refused(self, put),
+        };
+        let again = {
+            let mut state = self.lock();
+            if matches!(put.condition, Condition::IfAbsent) {
+                state.occupied.insert(segment);
+            }
+            let Some(piece) = state.pieces.get_mut(&put.id) else {
+                drop(state);
+                return refused(self, put);
+            };
+            piece.own();
+            Put {
+                id: put.id,
+                data: bytes::Bytes::copy_from_slice(&piece.data[..piece.len]),
+                condition: match etag {
+                    Some(etag) => Condition::IfMatch(etag),
+                    None => Condition::IfAbsent,
+                },
+                append: None,
+                maybe_taken: false,
+                rounds: put.rounds + 1,
+            }
+        };
+        tracing::info!(
+            key = %self.key(put.id),
+            round = again.rounds,
+            "a put was refused where this worker still holds the place: written again on the tag there"
+        );
+        Inner::issue(&self, again, Instant::now());
+    }
+
     fn put(self: Arc<Self>, mut put: Put, first: Instant, written: Result<ETag, Failure>) {
         let retry = matches!(
             written,
@@ -911,6 +1148,22 @@ impl Inner {
                 std::thread::sleep(AGAIN_AFTER);
                 Inner::issue(&inner, put, first);
             });
+            return;
+        }
+        // Refused on its condition: another writing is there. Where this
+        // worker still holds the place, it is no one's (an earlier life not
+        // deleted, or a put of one that landed late), and is written over on
+        // its tag; asked off the store's thread, as the record may take a
+        // while to answer.
+        let holder = self
+            .holder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let (Err(Failure::Refused), Some(holder)) = (&written, holder)
+            && put.rounds < CONTESTED_ROUNDS
+        {
+            std::thread::spawn(move || self.contested(put, first, &holder));
             return;
         }
         let mut state = self.lock();
@@ -988,9 +1241,7 @@ impl Inner {
         }
         if clean {
             match full {
-                true => {
-                    state.pieces.remove(&put.id);
-                }
+                true => Inner::let_go(&mut state, put.id),
                 false => {
                     state.kept.push_back(put.id);
                     while state.kept.len() > tails_kept {
@@ -1002,7 +1253,7 @@ impl Inner {
                             .get(&oldest)
                             .is_some_and(|piece| !piece.dirty && !piece.putting)
                         {
-                            state.pieces.remove(&oldest);
+                            Inner::let_go(&mut state, oldest);
                         }
                     }
                 }
