@@ -790,6 +790,11 @@ fn a_loan_met(ending: Ending) -> bool {
             settle(&source);
             return false;
         }
+        // The other layer takes the room the writer gives back meanwhile, so
+        // the pool stays short: with a store's latency the writer's own
+        // give-back can come before its tail asks for room, and then the
+        // tail is placed on it and nothing is lent.
+        fill_to(&place, KEPT);
         thread::sleep(Duration::from_millis(1));
     }
     let carried = match ending {
