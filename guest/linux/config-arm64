@@ -217,7 +217,6 @@ CONFIG_NR_CPUS=256
 # CONFIG_HIBERNATION is not set
 # CONFIG_SUSPEND is not set
 # CONFIG_CPU_FREQ is not set
-# CONFIG_NFS_FS is not set
 # CONFIG_NFSD is not set
 # CONFIG_USB_SUPPORT is not set
 # CONFIG_SCSI is not set
@@ -330,3 +329,27 @@ CONFIG_TCP_CONG_ADVANCED=y
 CONFIG_TCP_MD5SIG=y
 CONFIG_XFRM_USER=y
 CONFIG_KPROBES=y
+
+# The rest of what the x86-64 guest has and arm64's would not: NFS (v3 and
+# v4), SELinux started as the x86-64 guest starts it, the process events'
+# connector, kcmp (which x86-64 has through DRM, arm64 through
+# checkpoint/restore), ISO 9660 and MS-DOS file systems, and the x86-64
+# guest's scheduling: 1000 Hz, voluntary preemption chosen at boot. And as
+# there, no transparent huge pages: databases warn of them.
+CONFIG_NFS_FS=y
+CONFIG_NFS_V3=y
+CONFIG_NFS_V4=y
+CONFIG_LSM="landlock,lockdown,yama,loadpin,safesetid,selinux,smack,tomoyo,apparmor,ipe,bpf"
+CONFIG_DEFAULT_SECURITY_SELINUX=y
+CONFIG_SECURITY_SELINUX_BOOTPARAM=y
+CONFIG_CONNECTOR=y
+CONFIG_PROC_EVENTS=y
+CONFIG_CHECKPOINT_RESTORE=y
+CONFIG_KCMP=y
+CONFIG_ISO9660_FS=y
+CONFIG_JOLIET=y
+CONFIG_MSDOS_FS=y
+CONFIG_HZ_1000=y
+CONFIG_PREEMPT_VOLUNTARY=y
+CONFIG_PREEMPT_DYNAMIC=y
+# CONFIG_TRANSPARENT_HUGEPAGE is not set
