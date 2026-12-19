@@ -34,6 +34,7 @@ async fn client_at(at: SocketAddr) -> Client {
             connect: Duration::from_secs(1),
             first_byte: Duration::from_secs(1),
             stall: Duration::from_secs(1),
+            ..Deadlines::default()
         },
     })
     .await
@@ -192,13 +193,53 @@ async fn a_store_that_only_slows_down_gets_the_deadline_and_no_storm() {
         matches!(read, Err(Failed::Deadline { tries, .. }) if tries > 1),
         "{read:?}"
     );
-    assert!(started.elapsed() >= Duration::from_millis(790));
+    assert!(
+        started.elapsed() <= Duration::from_millis(850),
+        "a wait that would pass the deadline is not slept: {:?}",
+        started.elapsed()
+    );
     let counts = rig.fetcher.counts();
     assert_eq!(counts.in_flight_limit, 1, "{counts:?}");
     assert!(
         rig.proxy.counts().requests < 16 * 8,
         "{:?}",
         rig.proxy.counts()
+    );
+}
+
+#[tokio::test]
+async fn requests_that_time_out_lower_the_requests_in_flight() {
+    let rig = rig(
+        Faults {
+            first_byte: Latency::Fixed(Duration::from_millis(1500)),
+            ..Faults::default()
+        },
+        FetchSettings {
+            part: NonZeroU64::new(1 << 20).expect("not 0"),
+            hedge: Hedge::Off,
+            ..FetchSettings::default()
+        },
+    )
+    .await;
+    rig.store.insert("p/a", pattern(16 * MIB));
+    let a = key("p/a");
+    let mut into = vec![0; 16 * MIB];
+    let read = rig
+        .fetcher
+        .fetch(
+            &mut [Want {
+                key: &a,
+                at: 0,
+                into: &mut into,
+            }],
+            soon(3),
+        )
+        .await;
+    assert!(matches!(read, Err(Failed::Deadline { .. })), "{read:?}");
+    let counts = rig.fetcher.counts();
+    assert!(
+        counts.slowed > 0 && counts.in_flight_limit < 16,
+        "a timeout counts as slowed: {counts:?}"
     );
 }
 

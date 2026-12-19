@@ -116,7 +116,7 @@ struct Inner {
     client: Client,
     settings: FetchSettings,
     limit: Arc<Limit>,
-    learned: Mutex<Learned>,
+    learned: Arc<Mutex<Learned>>,
     random: Mutex<u64>,
     counts: Counters,
 }
@@ -174,7 +174,7 @@ impl Fetcher {
                 )),
                 client,
                 settings,
-                learned: Mutex::new(Learned::default()),
+                learned: Arc::new(Mutex::new(Learned::default())),
                 random: Mutex::new(0x5eed),
                 counts: Counters::default(),
             }),
@@ -460,8 +460,8 @@ impl Inner {
         let mut last = None;
         loop {
             let attempt = timeout_at(by, async {
-                let _permit = self.limit.acquire().await;
-                self.attempt(read).await
+                let permit = self.limit.acquire().await;
+                self.attempt(read, permit).await
             })
             .await;
             match attempt {
@@ -493,6 +493,13 @@ impl Inner {
                 self.limit.slowed();
                 *retry_after
             }
+            // A request that timed out is the sign of a link or a store
+            // saturated: fewer are asked at once, as after a SlowDown.
+            Error::Timeout(_) => {
+                bump(&self.counts.slowed);
+                self.limit.slowed();
+                None
+            }
             _ => None,
         };
         let ceiling = self
@@ -508,10 +515,7 @@ impl Inner {
                 sleep(wait).await;
                 Waited::Enough
             }
-            false => {
-                tokio::time::sleep_until(by).await;
-                Waited::PastDeadline
-            }
+            false => Waited::PastDeadline,
         }
     }
 
@@ -548,7 +552,7 @@ impl Inner {
         }
     }
 
-    async fn attempt(&self, read: &mut Read<'_, '_>) -> Result<u64, Error> {
+    async fn attempt(&self, read: &mut Read<'_, '_>, permit: Permit) -> Result<u64, Error> {
         let span = read.span();
         let started = Instant::now();
         bump(&self.counts.requests);
@@ -560,8 +564,9 @@ impl Inner {
             return done;
         };
         if drain {
-            return self.attempt_drained(read, span, after, started).await;
+            return self.attempt_drained(read, span, after, permit).await;
         }
+        let _permit = permit;
         let range = Range::new(
             read.pieces.first().map_or(0, |first| first.at),
             NonZeroU64::new(span).unwrap_or(NonZeroU64::MIN),
@@ -606,9 +611,13 @@ impl Inner {
                 }
             }
         };
-        locked(&self.learned).add(span, started.elapsed());
         match won? {
-            Won::First(reached) => Ok(reached),
+            // Only the first request's own time is learned: a race the hedge
+            // won says only that the first took longer.
+            Won::First(reached) => {
+                locked(&self.learned).add(span, started.elapsed());
+                Ok(reached)
+            }
             Won::Second(reached) => {
                 bump(&self.counts.hedges_won);
                 let base = range.start();
@@ -637,25 +646,34 @@ impl Inner {
         read: &mut Read<'_, '_>,
         span: u64,
         after: Duration,
-        started: Instant,
+        permit: Permit,
     ) -> Result<u64, Error> {
         let base = read.pieces.first().map_or(0, |first| first.at);
         let size = usize::try_from(span).unwrap_or(0);
-        let racer = |client: Client, key: Key| {
-            tokio::spawn(async move {
-                let mut into = vec![0; size];
-                let reached = client
-                    .get_pieces(
-                        &key,
-                        &mut [Piece {
-                            at: base,
-                            into: &mut into,
-                        }],
-                    )
-                    .await;
-                (reached, into)
-            })
-        };
+        // Each racer holds its in-flight permit until it ends, so a loser left
+        // to finish still counts against the limit; the first learns its own
+        // time, whether it wins or not.
+        let racer =
+            |client: Client, key: Key, permit: Permit, learn: Option<Arc<Mutex<Learned>>>| {
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let started = Instant::now();
+                    let mut into = vec![0; size];
+                    let reached = client
+                        .get_pieces(
+                            &key,
+                            &mut [Piece {
+                                at: base,
+                                into: &mut into,
+                            }],
+                        )
+                        .await;
+                    if let (Ok(_), Some(learned)) = (&reached, learn) {
+                        locked(&learned).add(span, started.elapsed());
+                    }
+                    (reached, into)
+                })
+            };
         let joined = |handle: Result<(Result<u64, Error>, Vec<u8>), tokio::task::JoinError>| {
             handle.unwrap_or_else(|_| {
                 (
@@ -666,7 +684,12 @@ impl Inner {
                 )
             })
         };
-        let mut first = racer(self.client.clone(), read.key.clone());
+        let mut first = racer(
+            self.client.clone(),
+            read.key.clone(),
+            permit,
+            Some(Arc::clone(&self.learned)),
+        );
         let won = tokio::select! {
             done = &mut first => Some(joined(done)),
             () = sleep(after) => None,
@@ -674,26 +697,33 @@ impl Inner {
         let (reached, into, second_won) = match won {
             Some((Ok(reached), into)) => (Ok(reached), into, false),
             Some((Err(error), _)) => return Err(error),
-            None => {
-                bump(&self.counts.hedges);
-                bump(&self.counts.requests);
-                let mut second = racer(self.client.clone(), read.key.clone());
-                // Neither is aborted: the one that loses finishes on its own.
-                let (done, other, second_first) = tokio::select! {
-                    done = &mut first => (joined(done), second, false),
-                    done = &mut second => (joined(done), first, true),
-                };
-                match done {
-                    (Ok(reached), into) => (Ok(reached), into, second_first),
-                    (Err(_), _) => {
-                        let (reached, into) = joined(other.await);
-                        (reached, into, !second_first)
+            None => match self.limit.try_acquire() {
+                // No room under the limit for a second request: the first is
+                // waited for alone.
+                None => {
+                    let (reached, into) = joined(first.await);
+                    (reached, into, false)
+                }
+                Some(room) => {
+                    bump(&self.counts.hedges);
+                    bump(&self.counts.requests);
+                    let mut second = racer(self.client.clone(), read.key.clone(), room, None);
+                    // Neither is aborted: the one that loses finishes on its own.
+                    let (done, other, second_first) = tokio::select! {
+                        done = &mut first => (joined(done), second, false),
+                        done = &mut second => (joined(done), first, true),
+                    };
+                    match done {
+                        (Ok(reached), into) => (Ok(reached), into, second_first),
+                        (Err(_), _) => {
+                            let (reached, into) = joined(other.await);
+                            (reached, into, !second_first)
+                        }
                     }
                 }
-            }
+            },
         };
         let reached = reached?;
-        locked(&self.learned).add(span, started.elapsed());
         if second_won {
             bump(&self.counts.hedges_won);
         }
@@ -846,6 +876,17 @@ impl Limit {
                 return permit;
             }
         }
+    }
+
+    /// A permit if one is free now and no pause holds, without waiting.
+    fn try_acquire(self: &Arc<Self>) -> Option<Permit> {
+        if self.quiet_until().is_some() {
+            return None;
+        }
+        Some(Permit {
+            permit: Some(Arc::clone(&self.semaphore).try_acquire_owned().ok()?),
+            limit: Arc::clone(self),
+        })
     }
 
     fn quiet_until(&self) -> Option<Instant> {

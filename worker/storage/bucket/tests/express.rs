@@ -49,6 +49,7 @@ async fn connect(
             connect: Duration::from_secs(2),
             first_byte: Duration::from_secs(2),
             stall: Duration::from_secs(2),
+            ..Deadlines::default()
         },
     })
     .await

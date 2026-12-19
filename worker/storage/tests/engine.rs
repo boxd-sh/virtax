@@ -451,6 +451,7 @@ impl TestBucket {
                     connect: Duration::from_secs(1),
                     first_byte: Duration::from_secs(2),
                     stall: Duration::from_secs(2),
+                    ..client::Deadlines::default()
                 },
             },
             client::FetchSettings::default(),

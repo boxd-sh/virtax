@@ -762,11 +762,15 @@ impl Inner {
                 .exact()
                 .map_or(0, |len| usize::try_from(len).unwrap_or(usize::MAX)),
         );
+        let first_byte = self.config.deadlines.first_byte_after(
+            hyper::body::Body::size_hint(request.body())
+                .exact()
+                .unwrap_or(0),
+        );
         let mut connection = self.pool.take(&self.host).await?;
         let reading = request.method() == Method::GET;
         let sent = std::time::Instant::now();
-        let response =
-            transport::exchange(&mut connection, request, self.config.deadlines.first_byte).await?;
+        let response = transport::exchange(&mut connection, request, first_byte).await?;
         if reading
             && let Some(heads) = self
                 .first_bytes
