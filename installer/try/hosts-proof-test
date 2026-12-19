@@ -48,6 +48,22 @@ if sudo -n true 2>/dev/null; then
 else
     echo "skipped: the looks need sudo -n here"
 fi
+hosts=(SINGLE ARM_B)
+choose_addresses >/dev/null
+check "hosts outside 10.64.0.0/10 leave machines the installer's block" "[ '$machines_block $service_at' = '10.64.0.0/10 10.64.0.10' ]"
+PROOF_HOST_SINGLE="198.51.100.10 10.64.0.10 eth0"
+machines_block=""
+choose_addresses >/dev/null
+check "a host at 10.64.0.10 moves machines to 10.128.0.0/10, blink to 10.128.0.10" "[ '$machines_block $service_at' = '10.128.0.0/10 10.128.0.10' ]"
+PROOF_HOST_ARM_B="198.51.100.50 10.130.0.5 eth0"
+machines_block=""
+choose_addresses >/dev/null
+check "hosts in both move machines to 172.16.0.0/12" "[ '$machines_block' = 172.16.0.0/12 ]"
+PROOF_ADDRESSES=100.64.0.0/16 machines_block=""
+choose_addresses >/dev/null
+check "PROOF_ADDRESSES is taken as given" "[ '$machines_block $service_at' = '100.64.0.0/16 100.64.0.10' ]"
+check "the cluster file says it" "[ \"\$(addresses_line)\" = 'addresses = \"100.64.0.0/16\"' ]"
+unset PROOF_ADDRESSES
 failures=0
 refused "worker-a is arm64" sh -c 'echo "error: no worker has room"; echo "  why: worker-a is arm64 and the machine is x86-64"; exit 5' >/dev/null
 check "a refusal in the words asked passes" "[ \$failures = 0 ]"
