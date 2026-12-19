@@ -177,3 +177,22 @@ fn the_dry_run_says_each_host_s_lines_and_that_it_did_not_look() {
         "  firewall: ubuntu@10.0.0.1 (ctl-0): not looked at in a dry run; a run warns if one drops the API's callers and the other nodes. Should firewalld run there: firewall-cmd --permanent --add-port=7400/tcp --add-port=7480/tcp; firewall-cmd --permanent --zone=trusted --add-source=10.0.0.2/32; firewall-cmd --permanent --zone=trusted --add-source=10.0.0.4/32; firewall-cmd --reload. Should ufw be on: ufw allow 7400/tcp; ufw allow 7480/tcp; ufw allow from 10.0.0.2/32; ufw allow from 10.0.0.4/32"
     );
 }
+
+/// A file whose nodes all have one ssh target may be a single node: the dry run gives none of the several hosts'
+/// lines for it, which would leave a single node's own network dropped, and says its run gives its own.
+#[test]
+fn the_dry_run_gives_a_single_node_no_several_hosts_lines() {
+    let one = FILE
+        .replace("ubuntu@10.0.0.2", "ubuntu@10.0.0.1")
+        .replace("ubuntu@10.0.0.4", "ubuntu@10.0.0.1");
+    let said = dry_run(&ClusterSpec::parse(&one).expect("the file"));
+    assert_eq!(
+        said,
+        [
+            "  firewall: ubuntu@10.0.0.1: not looked at in a dry run; every node is reached at this one target, and a single node's run says its firewall's lines from its own network"
+        ]
+    );
+    assert!(said.iter().all(|line| !line.contains(TUNNEL)
+        && !line.contains("firewall-cmd")
+        && !line.contains("ufw allow")));
+}

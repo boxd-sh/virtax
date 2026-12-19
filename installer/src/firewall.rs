@@ -294,9 +294,24 @@ pub(crate) async fn look(spec: &ClusterSpec, hosts: &BTreeMap<String, String>) {
     }
 }
 
-/// What the dry run says of each host's firewall: it is not looked at, and the lines each firewall would need.
+/// What the dry run says of each host's firewall: it is not looked at, and the lines each firewall would need. A file
+/// whose nodes all have one ssh target may be a single node, whose firewall's lines come from its own network: none
+/// of these is said for it, only that its run says them.
 pub(crate) fn dry_run(spec: &ClusterSpec) -> Vec<String> {
     let machines = machines(spec);
+    let targets: BTreeSet<&str> = spec
+        .control
+        .iter()
+        .map(|node| node.ssh.as_str())
+        .chain(spec.worker.iter().map(|node| node.ssh.as_str()))
+        .chain(spec.ingress.iter().map(|node| node.ssh.as_str()))
+        .collect();
+    if targets.len() == 1 {
+        return vec![format!(
+            "  firewall: {}: not looked at in a dry run; every node is reached at this one target, and a single node's run says its firewall's lines from its own network",
+            targets.first().copied().unwrap_or_default()
+        )];
+    }
     needs(spec, &BTreeMap::new())
         .into_iter()
         .map(|needs| {
