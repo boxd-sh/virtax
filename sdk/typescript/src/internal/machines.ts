@@ -308,6 +308,8 @@ type Until = { phase: Phase } | { moved: NodeName | undefined };
 type Doing = "move" | "hibernation" | "start";
 
 function judged(now: Machine, until: Until, asked: Doing | undefined): Arrival | undefined {
+  // Arriving elsewhere from the worker it was moving to, a drain or a second move took it on from there: it can only be so once it had landed there.
+  if ("moved" in until && until.moved !== undefined && now.arriving?.from === until.moved) return { arrived: now };
   if (asked !== undefined && now.calledOff?.doing === asked) return { calledOff: now, doing: now.calledOff.doing, why: now.calledOff.why };
   if ("moved" in until) {
     if (now.wanted !== "running" && now.wanted !== "paused") return { overtaken: now };

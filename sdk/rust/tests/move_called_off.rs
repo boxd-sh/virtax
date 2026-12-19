@@ -209,3 +209,43 @@ async fn a_move_back_on_its_source_without_a_call_off_is_not_taken_for_arrived()
         "{arrival:?}"
     );
 }
+
+/// A machine taken on from the worker it was moving to before a read saw it there, by a drain or a second move, has
+/// got there: it is arriving elsewhere from that worker, which it can only be once it had landed there.
+#[tokio::test]
+async fn a_move_taken_on_from_where_it_went_before_it_was_read_there_has_arrived() {
+    let (fake, client) = Fake::start().await;
+    let mut placed = fake::placed("mch_1", model::Phase::Running);
+    placed.on = Some("worker-0".into());
+    fake.state.put(placed);
+    fake.behave(Behaviour {
+        quiet: true,
+        ..Behaviour::default()
+    });
+    let waiting = tokio::spawn({
+        let client = client.clone();
+        async move { client.machine("mch_1").move_().to("worker-1").wait().await }
+    });
+    while !fake.methods().iter().any(|method| method == "Machine.Move") {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut on = fake.state.machine("mch_1").unwrap();
+    on.on = Some("worker-2".into());
+    on.moving = None;
+    on.arriving = Some(cluster::Arriving {
+        from: "worker-1".into(),
+    });
+    fake.state.put(on);
+    fake.state.emit(c::event::What::Changed(c::Changed {
+        of: c::changed::Of::Machine.into(),
+        id: "mch_1".into(),
+        gone: false,
+    }));
+    let arrival = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the wait ends")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(arrival, Arrival::Arrived(_)), "{arrival:?}");
+}

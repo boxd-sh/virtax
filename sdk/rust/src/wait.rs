@@ -156,7 +156,14 @@ async fn settle(
     }
 }
 
+/// A move has arrived once a read shows the machine arriving elsewhere from the worker it was moving to: a drain or a
+/// second move took it on from there, which it can only be once it had landed there.
 fn judged(now: Machine, until: &Until, asked: Option<Doing>) -> Option<Arrival> {
+    if let Until::Moved(Some(to)) = until
+        && now.arriving.as_ref() == Some(to)
+    {
+        return Some(Arrival::Arrived(now));
+    }
     if let Some(off) = &now.called_off
         && Some(off.doing) == asked
     {

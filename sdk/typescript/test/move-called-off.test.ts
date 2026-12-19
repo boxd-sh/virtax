@@ -97,3 +97,20 @@ test("a waited move back on its source with no move, no arrival and no call-off 
   if (!("calledOff" in arrival)) return;
   expect(arrival.why).toBe(why);
 });
+
+test("a waited move taken on from where it went before a read saw it there has arrived", async () => {
+  let gets = 0;
+  server = await fake({
+    "Machine.Move": () => placed({ moving: "worker-1" }),
+    "Machine.Get": () => (++gets === 1 ? placed({ moving: "worker-1" }) : placed({ on: "worker-2", arriving: { from: "worker-1" } })),
+    "Cluster.Events": async (call: { write(event: unknown): void }) => {
+      while (gets === 0) await Bun.sleep(5);
+      call.write({ at: 7, time: { seconds: 10, nanos: 0 }, changed: { of: "OF_MACHINE", id: "mch_m1", gone: false } });
+      await new Promise(() => {});
+    },
+  });
+  client = await connect({ endpoint: "api.virtax.example" });
+  const arrival = await client.machine.move("mch_m1", { to: "worker-1", wait: true });
+  expect("arrived" in arrival).toBe(true);
+  expect(gets).toBe(2);
+});
