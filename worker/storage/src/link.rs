@@ -556,6 +556,7 @@ impl Link {
                 .unwrap_or_default(),
             fresh: self.identity.get().is_some_and(|identity| identity.fresh()),
             answers_known_store: true,
+            keeps_pins: false,
         };
         let mut state = self.state();
         state.said.sizes = Some(told.clone());

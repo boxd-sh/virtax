@@ -534,6 +534,9 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
             live: LayerName::from(keep.live.as_str()),
             from: keep.from,
         }),
+        Some(crate::ordered::Order::Pin(_) | crate::ordered::Order::Unpin(_)) => {
+            Err(Unreadable("a pin order, which this server does not take"))
+        }
         None => Err(Unreadable("an order of no kind")),
     }
 }
