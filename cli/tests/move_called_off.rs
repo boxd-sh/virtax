@@ -28,11 +28,34 @@ enum After {
     /// leaves it.
     PausedOnSource,
     /// Moved to worker-1 (the event says so), and taken on to worker-2 by a
-    /// drain before it is read again.
+    /// drain before it is read again: arriving there from worker-1.
     DrainedOn,
     /// Moved to worker-1 (the event says so), and on its way to worker-2 in
     /// a second move, which is called off, when it is read again.
     MovingOn,
+    /// Put on worker-1 at the switch (the event says so) and arriving there
+    /// from worker-0 when read; then brought back to worker-0, the move
+    /// called off.
+    ArrivingThenBack,
+    /// Put on worker-1 at the switch and arriving there when read; then
+    /// running there, no longer arriving.
+    ArrivingThenSettled,
+    /// Arriving on worker-1 with the move's call-off already recorded; then
+    /// brought back to worker-0.
+    ArrivingCalledOffThenBack,
+}
+
+impl After {
+    fn says_moved(self) -> bool {
+        matches!(
+            self,
+            Self::DrainedOn
+                | Self::MovingOn
+                | Self::ArrivingThenBack
+                | Self::ArrivingThenSettled
+                | Self::ArrivingCalledOffThenBack
+        )
+    }
 }
 
 #[derive(Clone, Default)]
@@ -80,46 +103,55 @@ impl clusters::cluster_server::Cluster for Fake {
         _: Request<clusters::EventsRequest>,
     ) -> Result<Response<BoxStream<clusters::Event>>, Status> {
         let reads = self.reads.clone();
-        let changed = async_stream_once(reads, self.after);
-        Ok(Response::new(Box::pin(
-            changed.chain(tokio_stream::pending()),
-        )))
+        Ok(Response::new(Box::pin(after_each_read(reads, self.after))))
     }
 }
 
-fn async_stream_once(
+/// An event after each read of the machine: the first says it moved to
+/// worker-1 when the case has it moved there, every other only that it
+/// changed.
+fn after_each_read(
     reads: Arc<AtomicUsize>,
     after: After,
 ) -> impl tokio_stream::Stream<Item = Result<clusters::Event, Status>> {
-    tokio_stream::once(()).then(move |()| {
+    tokio_stream::iter(1_usize..).then(move |seen| {
         let reads = reads.clone();
         async move {
-            while reads.load(Ordering::SeqCst) == 0 {
+            while reads.load(Ordering::SeqCst) < seen {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
-            let what = match after {
-                After::DrainedOn | After::MovingOn => {
-                    clusters::event::What::MachineMoved(clusters::MachineMoved {
-                        machine: "mch_1".into(),
-                        from: "worker-0".into(),
-                        to: "worker-1".into(),
-                    })
-                }
-                After::CalledOff | After::PausedOnSource => {
-                    clusters::event::What::Changed(clusters::Changed {
-                        of: clusters::changed::Of::Machine.into(),
-                        id: "mch_1".into(),
-                        gone: false,
-                    })
-                }
+            let what = if seen == 1 && after.says_moved() {
+                clusters::event::What::MachineMoved(clusters::MachineMoved {
+                    machine: "mch_1".into(),
+                    from: "worker-0".into(),
+                    to: "worker-1".into(),
+                })
+            } else {
+                clusters::event::What::Changed(clusters::Changed {
+                    of: clusters::changed::Of::Machine.into(),
+                    id: "mch_1".into(),
+                    gone: false,
+                })
             };
             Ok(clusters::Event {
-                at: 7,
+                at: u64::try_from(seen).unwrap_or(u64::MAX),
                 time: None,
                 what: Some(what),
             })
         }
     })
+}
+
+fn arriving_on_worker_1() -> cluster::Placed {
+    cluster::Placed {
+        on: Some("worker-1".into()),
+        moving: None,
+        called_off: None,
+        arriving: Some(cluster::Arriving {
+            from: "worker-0".into(),
+        }),
+        ..placed(true)
+    }
 }
 
 #[tonic::async_trait]
@@ -139,24 +171,42 @@ impl machine::machine_server::Machine for Fake {
         if read == 0 {
             return Ok(Response::new(placed(true)));
         }
-        Ok(Response::new(match self.after {
-            After::CalledOff => placed(false),
-            After::PausedOnSource => cluster::Placed {
-                phase: model::Phase::Paused.into(),
-                moving: None,
-                called_off: None,
-                ..placed(true)
+        Ok(Response::new(match (self.after, read) {
+            (After::ArrivingThenBack | After::ArrivingThenSettled, 1) => arriving_on_worker_1(),
+            (After::ArrivingCalledOffThenBack, 1) => cluster::Placed {
+                called_off: placed(false).called_off,
+                ..arriving_on_worker_1()
             },
-            After::DrainedOn => cluster::Placed {
-                on: Some("worker-2".into()),
-                moving: None,
-                called_off: None,
-                ..placed(true)
+            (After::ArrivingThenBack | After::ArrivingCalledOffThenBack, _) => placed(false),
+            (After::ArrivingThenSettled, _) => cluster::Placed {
+                arriving: None,
+                ..arriving_on_worker_1()
             },
-            After::MovingOn => cluster::Placed {
-                on: Some("worker-1".into()),
-                moving: Some("worker-2".into()),
-                ..placed(false)
+            (after, _) => match after {
+                After::CalledOff => placed(false),
+                After::PausedOnSource => cluster::Placed {
+                    phase: model::Phase::Paused.into(),
+                    moving: None,
+                    called_off: None,
+                    ..placed(true)
+                },
+                After::DrainedOn => cluster::Placed {
+                    on: Some("worker-2".into()),
+                    moving: None,
+                    called_off: None,
+                    arriving: Some(cluster::Arriving {
+                        from: "worker-1".into(),
+                    }),
+                    ..placed(true)
+                },
+                After::MovingOn => cluster::Placed {
+                    on: Some("worker-1".into()),
+                    moving: Some("worker-2".into()),
+                    ..placed(false)
+                },
+                After::ArrivingThenBack
+                | After::ArrivingThenSettled
+                | After::ArrivingCalledOffThenBack => unreachable!(),
             },
         }))
     }
@@ -279,4 +329,71 @@ async fn a_waited_move_that_landed_succeeds_though_the_machine_is_taken_on_befor
         assert_eq!(output.status.code(), Some(0), "out: {printed}\nerr: {said}");
         assert!(printed.contains("is on worker-1"), "{printed}");
     }
+}
+
+/// A move put on its destination at the switch is not over while that worker
+/// holds it as arriving: brought back, the wait ends in the call-off, never
+/// as landed.
+#[tokio::test]
+async fn a_waited_move_brought_back_after_the_switch_fails_with_its_call_off() {
+    let fake = serve_as(After::ArrivingThenBack).await;
+    let output = vx(
+        &fake,
+        &["machine", "move", "mch_1", "--to", "worker-1", "--wait"],
+    )
+    .await;
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(4), "out: {printed}\nerr: {said}");
+    assert!(
+        !printed.contains("is on"),
+        "no success is printed: {printed}"
+    );
+    assert!(said.contains("the operation was called off"), "{said}");
+    assert!(said.contains(WHY), "{said}");
+    assert!(
+        fake.reads.load(Ordering::SeqCst) >= 3,
+        "read after the bring-back"
+    );
+}
+
+/// A move put on its destination at the switch lands once that worker no
+/// longer holds it as arriving.
+#[tokio::test]
+async fn a_waited_move_lands_once_its_machine_no_longer_arrives() {
+    let fake = serve_as(After::ArrivingThenSettled).await;
+    let output = vx(
+        &fake,
+        &["machine", "move", "mch_1", "--to", "worker-1", "--wait"],
+    )
+    .await;
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "out: {printed}\nerr: {said}");
+    assert!(printed.contains("is on worker-1"), "{printed}");
+    assert!(
+        fake.reads.load(Ordering::SeqCst) >= 3,
+        "read once it settled"
+    );
+}
+
+/// While the machine is still arriving where it went, a call-off already
+/// recorded decides nothing: the wait reads again, and ends in the call-off
+/// once the machine is brought back.
+#[tokio::test]
+async fn a_waited_move_still_arriving_with_its_call_off_recorded_reads_again() {
+    let fake = serve_as(After::ArrivingCalledOffThenBack).await;
+    let output = vx(
+        &fake,
+        &["machine", "move", "mch_1", "--to", "worker-1", "--wait"],
+    )
+    .await;
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(4), "out: {printed}\nerr: {said}");
+    assert!(said.contains("the operation was called off"), "{said}");
+    assert!(
+        fake.reads.load(Ordering::SeqCst) >= 3,
+        "read again after the record that arrives"
+    );
 }

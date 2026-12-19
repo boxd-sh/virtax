@@ -500,7 +500,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 lost.join(", ")
             );
         }
-        if now_built != built {
+        if !super::built::built_the_same(&now_built, &built) {
             bail!(
                 "its vmm here has it built otherwise than when {to} was asked to expect it; it runs on here, and the move can be tried again"
             );
@@ -1072,7 +1072,11 @@ pub(super) fn back_again(tries: u32) -> Duration {
 /// Asks `to` whether it runs `id`, and only when it says it does not (which
 /// it then keeps to), asks the cluster to have the machine back: never under
 /// rules that know no bringing back, and never while this worker is held up
-/// (its view is not to be acted on).
+/// (its view is not to be acted on). The move is called off in the cluster
+/// before the machine is brought back, once for the move, so that nothing
+/// reads the machine back where it was as a move that ended without a reason,
+/// nor the switch before it as one that arrived: when the call-off is not
+/// agreed, nothing is brought back, and both are asked again later.
 pub(super) async fn ask_back<C: Cluster>(cluster: &C, id: &MachineId, to: &NodeName) -> Back {
     if let Some(why) = cluster.held() {
         return Back::Unasked(format!(
@@ -1089,6 +1093,24 @@ pub(super) async fn ask_back<C: Cluster>(cluster: &C, id: &MachineId, to: &NodeN
             tracing::warn!(%id, %to, "the worker the machine moved to cannot say whether it runs it: it is not brought back now; it stays held still here");
             return Back::Unasked(format!("{to} cannot say whether it runs the machine"));
         }
+    }
+    let called_off = cluster
+        .state()
+        .machines
+        .get(id)
+        .is_some_and(|machine| machine.move_called_off);
+    if !called_off
+        && let Err(refused) = cluster
+            .decide(Change::Stayed {
+                machine: id.clone(),
+                why: format!("{to} did not run it: it is brought back here"),
+                doing: crate::state::Doing::Move,
+                point: None,
+            })
+            .await
+    {
+        tracing::warn!(%id, %to, "the cluster did not take the move's call-off: it is not asked back yet: {refused}");
+        return Back::Unasked(format!("the move's call-off is not agreed yet: {refused}"));
     }
     match cluster.bring_back(id, to).await {
         Ok(()) => {

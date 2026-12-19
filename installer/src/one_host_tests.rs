@@ -570,3 +570,42 @@ fn a_host_where_firewalld_runs_is_warned_with_the_firewall_cmd_lines_that_let_th
         ]
     );
 }
+
+/// A file whose nodes are all reached at one target is on one host: the dry run refuses it, in the run's own words,
+/// when its nodes say two addresses; a single node's own file passes, and nodes reached at two targets are the run's
+/// to judge.
+#[test]
+fn a_dry_run_refuses_one_target_s_nodes_at_two_addresses_as_the_run_does() {
+    let two = r#"
+[[control]]
+name = "pc-control"
+ssh = "owner@192.168.100.10"
+at = "192.168.100.11"
+
+[[worker]]
+name = "pc"
+ssh = "owner@192.168.100.10"
+at = "192.168.100.10"
+
+[worker.storage.pools.local]
+file = "/var/lib/virtax/pool.img"
+size = "32GiB"
+"#;
+    let spec = ClusterSpec::parse(two).expect("the file");
+    let dry = crate::up::one_target_address(&spec).expect_err("one target, two addresses");
+    let run = host_address(&spec).expect_err("the run's own refusal");
+    assert_eq!(dry.to_string(), run.to_string());
+    assert_eq!(
+        dry.to_string(),
+        "the nodes of this file are all on one host but do not say one address: 'pc-control' says 192.168.100.11 and 'pc' says 192.168.100.10; a single node says the host's own address once, as cluster.at, and the installer gives each node an address of its own"
+    );
+    let single = ClusterSpec::parse(SINGLE_NODE).expect("the single node's starter");
+    crate::up::one_target_address(&single).expect("a single node's own file passes");
+    let apart = ClusterSpec::parse(&two.replacen(
+        "ssh = \"owner@192.168.100.10\"",
+        "ssh = \"owner@192.168.100.11\"",
+        1,
+    ))
+    .expect("the file");
+    crate::up::one_target_address(&apart).expect("two targets are the run's to judge");
+}

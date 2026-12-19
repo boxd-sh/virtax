@@ -12,6 +12,12 @@ pub(super) static RUNS_ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Every machine the source asked the cluster to have back, in order.
 pub(super) static BROUGHT_BACK: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// The machines whose move was called off in the cluster, as each was.
+pub(super) static CALLED_OFF: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// For each machine asked back, whether its move was called off by then.
+pub(super) static OFF_BEFORE_BACK: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+
 /// The workers a test holds up, by the path their peer is served at: why,
 /// and the view each keeps while the cluster goes on without it.
 static HELD: Mutex<BTreeMap<PathBuf, (String, Arc<State>)>> = Mutex::new(BTreeMap::new());
@@ -67,6 +73,11 @@ impl Cluster for Peered {
         _to: &NodeName,
     ) -> Result<(), crate::cluster::Unbrought> {
         BROUGHT_BACK.lock().unwrap().push(machine.0.clone());
+        let off = CALLED_OFF.lock().unwrap().contains(&machine.0);
+        OFF_BEFORE_BACK
+            .lock()
+            .unwrap()
+            .push((machine.0.clone(), off));
         if machine.0.contains("-runs-there") || machine.0.contains("-said-not-but-runs") {
             return Err(crate::cluster::Unbrought::RunsThere);
         }
@@ -126,6 +137,17 @@ impl Cluster for Peered {
     }
 
     async fn decide(&self, change: Change) -> Result<(), String> {
+        if let Change::Stayed {
+            machine,
+            doing: crate::state::Doing::Move,
+            ..
+        } = &change
+        {
+            if machine.0.contains("-off-refused") {
+                return Err(String::from("no leader now"));
+            }
+            CALLED_OFF.lock().unwrap().push(machine.0.clone());
+        }
         let decided = self.local.decide(change).await;
         match (decided, self.held()) {
             (Ok(()), Some(held)) => Err(format!("{}: {held}", crate::real::AGREED_WHILE_HELD)),
@@ -354,6 +376,10 @@ pub(super) async fn hand_over_shaped(
     let taken: Arc<Mutex<Vec<crate::proto::PageChunk>>> = Arc::default();
     let peers = match super::shown::here_for(name) {
         Some(here) => peers.processors(here),
+        None => peers,
+    };
+    let peers = match super::shown::msrs_for(name) {
+        Some(here) => peers.msrs(here),
         None => peers,
     };
     let peer_serving = {
@@ -858,6 +884,7 @@ async fn the_worker_a_machine_moves_to_is_told_how_its_vmm_here_has_it_built() {
         }],
         assets: Some("the assets the machine sees".into()),
         shown: "leaf 0x7.0 Ebx 0x1".into(),
+        msrs: vec![0x10, 0x1db],
     };
     let Handed {
         expected, shows, ..

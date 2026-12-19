@@ -12,7 +12,7 @@ use tonic::Streaming;
 use virtax_client::api::cluster::{self as cluster_api, event::What};
 
 use crate::client::Client;
-use crate::ids::MachineId;
+use crate::ids::{MachineId, NodeName};
 use crate::machine::{Doing, Machine, Phase};
 use crate::{Error, Missing};
 
@@ -47,10 +47,11 @@ impl Arrival {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Until {
     Phase(Phase),
-    Moved,
+    /// A move to the worker its answer said it was going to: `None` only when the answer did not say.
+    Moved(Option<NodeName>),
 }
 
 /// A call that waits until the machine is where it was asked to be: `.await` it for the [`Arrival`].
@@ -104,6 +105,26 @@ impl Arriving {
     ) -> Self {
         Self(Box::pin(arrive(client, machine, until, asked, ask)))
     }
+
+    /// A move, waited for until the machine is on the worker the move's answer says it is going to.
+    pub(crate) fn moving(
+        client: Client,
+        machine: MachineId,
+        ask: impl Future<Output = Result<Option<NodeName>, Error>> + Send + 'static,
+    ) -> Self {
+        Self(Box::pin(async move {
+            let mut events = Following::start(&client, Some(machine.clone())).await?;
+            let to = ask.await?;
+            settle(
+                &client,
+                &mut events,
+                &machine,
+                &Until::Moved(to),
+                Some(Doing::Move),
+            )
+            .await
+        }))
+    }
 }
 
 async fn arrive(
@@ -116,18 +137,44 @@ async fn arrive(
     let mut events = Following::start(&client, machine).await?;
     let machine = ask.await?;
     events.of(machine.clone());
+    settle(&client, &mut events, &machine, &until, asked).await
+}
+
+async fn settle(
+    client: &Client,
+    events: &mut Following,
+    machine: &MachineId,
+    until: &Until,
+    asked: Option<Doing>,
+) -> Result<Arrival, Error> {
     loop {
-        let now = client.machines().get(&machine).await?;
+        let now = client.machines().get(machine).await?;
         if let Some(arrival) = judged(now, until, asked) {
             return Ok(arrival);
         }
-        events.next(&client).await?;
+        events.next(client).await?;
     }
 }
 
-fn judged(now: Machine, until: Until, asked: Option<Doing>) -> Option<Arrival> {
+/// Whether a read shows the move to `to` landed, whatever is asked of the machine afterwards: on `to` and no longer
+/// arriving there, so the move can no longer be undone; or arriving elsewhere from `to`, which it can only be once it
+/// had landed there.
+fn landed(now: &Machine, to: &NodeName) -> bool {
+    (now.on.as_ref() == Some(to) && now.arriving.is_none()) || now.arriving.as_ref() == Some(to)
+}
+
+/// A move's landing is judged before any call-off: a call-off that stands with the machine landed is a later
+/// operation's, or this move's own before the worker it went to said it runs the machine there. While the machine is
+/// still arriving where it went, nothing is decided, and a call-off ends the wait only once it is brought back.
+fn judged(now: Machine, until: &Until, asked: Option<Doing>) -> Option<Arrival> {
+    let arriving_there = match until {
+        Until::Moved(Some(to)) if landed(&now, to) => return Some(Arrival::Arrived(now)),
+        Until::Moved(Some(to)) => now.on.as_ref() == Some(to),
+        _ => false,
+    };
     if let Some(off) = &now.called_off
         && Some(off.doing) == asked
+        && !arriving_there
     {
         let (doing, why) = (off.doing, off.why.clone());
         return Some(Arrival::CalledOff {
@@ -137,18 +184,20 @@ fn judged(now: Machine, until: Until, asked: Option<Doing>) -> Option<Arrival> {
         });
     }
     match until {
-        Until::Phase(phase) if now.wanted != phase => Some(Arrival::Overtaken(now)),
-        Until::Phase(phase) if now.phase == phase => Some(Arrival::Arrived(now)),
+        Until::Phase(phase) if now.wanted != *phase => Some(Arrival::Overtaken(now)),
+        Until::Phase(phase) if now.phase == *phase => Some(Arrival::Arrived(now)),
         Until::Phase(_) => None,
-        Until::Moved if !matches!(now.wanted, Phase::Running | Phase::Paused) => {
+        Until::Moved(_) if !matches!(now.wanted, Phase::Running | Phase::Paused) => {
             Some(Arrival::Overtaken(now))
         }
-        Until::Moved
-            if now.moving.is_none() && matches!(now.phase, Phase::Running | Phase::Paused) =>
+        Until::Moved(None)
+            if now.moving.is_none()
+                && now.arriving.is_none()
+                && matches!(now.phase, Phase::Running | Phase::Paused) =>
         {
             Some(Arrival::Arrived(now))
         }
-        Until::Moved => None,
+        Until::Moved(_) => None,
     }
 }
 

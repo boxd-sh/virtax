@@ -36,3 +36,123 @@ test("a waited move called off at its bound ends with the worker's words, even w
   expect(arrival.calledOff.on).toBe("worker-0");
   expect(gets).toBeGreaterThanOrEqual(2);
 });
+
+for (const broughtBack of [true, false]) {
+  test(`a waited move arriving after the switch ${broughtBack ? "and brought back ends in its call-off" : "lands once it no longer arrives"}`, async () => {
+    let gets = 0;
+    const arriving = placed({ on: "worker-1", arriving: { from: "worker-0" } });
+    const after = broughtBack ? placed({ called_off: { doing: "DOING_MOVE", why, at: { seconds: 1_798_761_600, nanos: 0 } } }) : placed({ on: "worker-1" });
+    server = await fake({
+      "Machine.Move": () => placed({ moving: "worker-1" }),
+      "Machine.Get": () => {
+        gets += 1;
+        if (gets === 1) return placed({ moving: "worker-1" });
+        return gets === 2 ? arriving : after;
+      },
+      "Cluster.Events": async (call: { write(event: unknown): void }) => {
+        while (gets === 0) await Bun.sleep(5);
+        call.write({ at: 7, time: { seconds: 10, nanos: 0 }, machine_moved: { machine: "mch_m1", from: "worker-0", to: "worker-1" } });
+        while (gets < 2) await Bun.sleep(5);
+        call.write({ at: 8, time: { seconds: 11, nanos: 0 }, changed: { of: "OF_MACHINE", id: "mch_m1", gone: false } });
+        await new Promise(() => {});
+      },
+    });
+    client = await connect({ endpoint: "api.virtax.example" });
+    const arrival = await client.machine.move("mch_m1", { to: "worker-1", wait: true });
+    expect(gets).toBeGreaterThanOrEqual(3);
+    if (broughtBack) {
+      expect("calledOff" in arrival).toBe(true);
+      if (!("calledOff" in arrival)) return;
+      expect(arrival.why).toBe(why);
+      expect(arrival.calledOff.on).toBe("worker-0");
+    } else {
+      expect("arrived" in arrival).toBe(true);
+      if (!("arrived" in arrival)) return;
+      expect(arrival.arrived.on).toBe("worker-1");
+    }
+  });
+}
+
+test("a waited move back on its source with no move, no arrival and no call-off is not taken for arrived, and ends in the call-off that follows", async () => {
+  let gets = 0;
+  server = await fake({
+    "Machine.Move": () => placed({ moving: "worker-1" }),
+    "Machine.Get": () => {
+      gets += 1;
+      if (gets === 1) return placed({ moving: "worker-1" });
+      return gets === 2 ? placed() : placed({ called_off: { doing: "DOING_MOVE", why, at: { seconds: 1_798_761_600, nanos: 0 } } });
+    },
+    "Cluster.Events": async (call: { write(event: unknown): void }) => {
+      while (gets === 0) await Bun.sleep(5);
+      call.write({ at: 7, time: { seconds: 10, nanos: 0 }, changed: { of: "OF_MACHINE", id: "mch_m1", gone: false } });
+      while (gets < 2) await Bun.sleep(5);
+      call.write({ at: 8, time: { seconds: 11, nanos: 0 }, changed: { of: "OF_MACHINE", id: "mch_m1", gone: false } });
+      await new Promise(() => {});
+    },
+  });
+  client = await connect({ endpoint: "api.virtax.example" });
+  const arrival = await client.machine.move("mch_m1", { to: "worker-1", wait: true });
+  expect(gets).toBeGreaterThanOrEqual(3);
+  expect("calledOff" in arrival).toBe(true);
+  if (!("calledOff" in arrival)) return;
+  expect(arrival.why).toBe(why);
+});
+
+test("a waited move taken on from where it went before a read saw it there has arrived", async () => {
+  let gets = 0;
+  server = await fake({
+    "Machine.Move": () => placed({ moving: "worker-1" }),
+    "Machine.Get": () => (++gets === 1 ? placed({ moving: "worker-1" }) : placed({ on: "worker-2", arriving: { from: "worker-1" } })),
+    "Cluster.Events": async (call: { write(event: unknown): void }) => {
+      while (gets === 0) await Bun.sleep(5);
+      call.write({ at: 7, time: { seconds: 10, nanos: 0 }, changed: { of: "OF_MACHINE", id: "mch_m1", gone: false } });
+      await new Promise(() => {});
+    },
+  });
+  client = await connect({ endpoint: "api.virtax.example" });
+  const arrival = await client.machine.move("mch_m1", { to: "worker-1", wait: true });
+  expect("arrived" in arrival).toBe(true);
+  expect(gets).toBe(2);
+});
+
+/** The wait's answer when reads after the move show these records, one event after each: the wait is about one move, landed whatever is asked afterwards. */
+async function afterTheMove(records: Record<string, unknown>[]) {
+  let gets = 0;
+  server = await fake({
+    "Machine.Move": () => placed({ moving: "worker-1" }),
+    "Machine.Get": () => {
+      gets += 1;
+      return gets === 1 ? placed({ moving: "worker-1" }) : records[Math.min(gets - 2, records.length - 1)];
+    },
+    "Cluster.Events": async (call: { write(event: unknown): void }) => {
+      for (let seen = 1; ; seen++) {
+        while (gets < seen) await Bun.sleep(5);
+        call.write({ at: seen, time: { seconds: 10 + seen, nanos: 0 }, changed: { of: "OF_MACHINE", id: "mch_m1", gone: false } });
+      }
+    },
+  });
+  client = await connect({ endpoint: "api.virtax.example" });
+  const arrival = await client.machine.move("mch_m1", { to: "worker-1", wait: true });
+  return { arrival, gets };
+}
+
+const offRecorded = { called_off: { doing: "DOING_MOVE", why, at: { seconds: 1_798_761_600, nanos: 0 } } };
+
+test("a waited move on the worker it went to has landed though a second move is under way", async () => {
+  const { arrival } = await afterTheMove([placed({ on: "worker-1", moving: "worker-2" })]);
+  expect("arrived" in arrival).toBe(true);
+});
+
+test("a waited move on the worker it went to has landed though a call-off is recorded", async () => {
+  const { arrival } = await afterTheMove([placed({ on: "worker-1", ...offRecorded })]);
+  expect("arrived" in arrival).toBe(true);
+});
+
+test("a waited move still arriving with a call-off recorded reads again, and ends in the call-off once brought back", async () => {
+  const { arrival, gets } = await afterTheMove([placed({ on: "worker-1", arriving: { from: "worker-0" }, ...offRecorded }), placed({ on: "worker-0", ...offRecorded })]);
+  expect(gets).toBeGreaterThanOrEqual(3);
+  expect("calledOff" in arrival).toBe(true);
+  if (!("calledOff" in arrival)) return;
+  expect(arrival.why).toBe(why);
+  expect(arrival.calledOff.on).toBe("worker-0");
+});
