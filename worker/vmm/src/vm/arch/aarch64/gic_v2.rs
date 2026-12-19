@@ -228,17 +228,41 @@ pub(super) mod saved {
     /// left out and so not set back.
     pub fn save(irqchip: &V2, cpus: u8) -> anyhow::Result<Vec<GicRegister>> {
         let mut saved = Vec::new();
+        let mut left_out = Vec::new();
         for place in places(cpus) {
-            if let Some(value) = read(irqchip, &place)? {
-                saved.push(GicRegister {
+            match read(irqchip, &place)? {
+                Some(value) => saved.push(GicRegister {
                     device: GicDevice::Distributor.into(),
                     group: place.group,
                     attribute: place.attribute,
                     value,
-                });
+                }),
+                None => left_out.push(named(&place)),
             }
         }
+        if !left_out.is_empty() {
+            tracing::debug!(
+                count = left_out.len(),
+                registers = left_out.join(", "),
+                "this KVM reads none of these GICv2 registers (ENXIO): they are left out of the state"
+            );
+        }
         Ok(saved)
+    }
+
+    /// A register as a person looks it up: its group, the processor whose
+    /// bank it is, and its offset in the distributor or the CPU interface.
+    fn named(place: &Place) -> String {
+        let group = match place.group {
+            KVM_DEV_ARM_VGIC_GRP_DIST_REGS => "GICD",
+            KVM_DEV_ARM_VGIC_GRP_CPU_REGS => "GICC",
+            _ => "?",
+        };
+        format!(
+            "{group}+{:#x} of processor {}",
+            place.attribute & 0xffff_ffff,
+            place.attribute >> 32
+        )
     }
 
     /// How many processors a saved GIC names: one past the highest
@@ -290,6 +314,15 @@ pub(super) mod saved {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_register_left_out_is_named_by_its_group_offset_and_processor() {
+            assert_eq!(
+                named(&distributor(3, SGI_PENDING + 4)),
+                "GICD+0xf24 of processor 3"
+            );
+            assert_eq!(named(&interface(1, CPU_APR)), "GICC+0xd0 of processor 1");
+        }
 
         #[test]
         fn a_state_names_one_processor_past_its_highest_bank() {

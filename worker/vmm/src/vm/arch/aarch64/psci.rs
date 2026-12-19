@@ -62,7 +62,7 @@ pub struct Psci {
     init: kvm_vcpu_init,
     presence: Arc<Presence>,
     starts: Vec<Mutex<Option<Start>>>,
-    on: Vec<AtomicBool>,
+    on: Arc<[AtomicBool]>,
     threads: Vec<AtomicU64>,
     seeded: OnceLock<()>,
 }
@@ -79,11 +79,18 @@ impl Psci {
     pub fn new(vm: &VmFd, count: u8, presence: Arc<Presence>) -> anyhow::Result<Self> {
         let init = cpu::preferred(vm)?;
         let count = usize::from(count);
+        let on: Arc<[AtomicBool]> = (0..count).map(|_| AtomicBool::new(false)).collect();
+        // A processor the machine stopped by CPU_OFF is one it no longer
+        // runs: a shrink takes it at once (worker/vmm/vmm.ts, orders.resize).
+        presence.stopped_by(Box::new({
+            let on = on.clone();
+            move |id| on.get(id).is_some_and(|on| !on.load(Ordering::SeqCst))
+        }));
         Ok(Self {
             init,
             presence,
             starts: (0..count).map(|_| Mutex::new(None)).collect(),
-            on: (0..count).map(|_| AtomicBool::new(false)).collect(),
+            on,
             threads: (0..count).map(|_| AtomicU64::new(0)).collect(),
             seeded: OnceLock::new(),
         })
