@@ -659,6 +659,7 @@ impl Cluster for Link {
             crate::asked::Ask::Layer(crate::AskLayer {
                 layer: layer.as_str().to_owned(),
                 writing: false,
+                any: None,
             }),
             wire::layer_answer,
         )
@@ -679,6 +680,7 @@ impl Cluster for Link {
             crate::asked::Ask::Layer(crate::AskLayer {
                 layer: layer.as_str().to_owned(),
                 writing: true,
+                any: None,
             }),
             wire::layer_answer,
         )
