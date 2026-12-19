@@ -32,6 +32,14 @@ enum After {
     /// Moved to worker-1 (the event says so, the switch seen by it), then
     /// back on worker-0 with no call-off recorded when read.
     SwitchEventThenBack,
+    /// Read far behind: on worker-0 arriving from worker-9 (an earlier
+    /// move), then settled there; then this move's switch, arriving on
+    /// worker-1; then back on worker-0 with no call-off recorded.
+    EarlierArrivalThenSwitchThenBack,
+    /// Read first from behind the move's agreement: on worker-0 with the
+    /// move before's call-off; then moving to worker-1; then this move's
+    /// call-off.
+    PreviousCallOffThenOwn,
     /// Moved to worker-1 (the event says so), and taken on to worker-2 by a
     /// drain before it is read again: arriving there from worker-1.
     DrainedOn,
@@ -186,10 +194,30 @@ impl machine::machine_server::Machine for Fake {
         _: Request<machine::GetRequest>,
     ) -> Result<Response<cluster::Placed>, Status> {
         let read = self.reads.fetch_add(1, Ordering::SeqCst);
-        if read == 0 {
+        if read == 0 && self.after != After::PreviousCallOffThenOwn {
             return Ok(Response::new(placed(true)));
         }
         Ok(Response::new(match (self.after, read) {
+            (After::EarlierArrivalThenSwitchThenBack, 1) => cluster::Placed {
+                arriving: Some(cluster::Arriving {
+                    from: "worker-9".into(),
+                }),
+                ..back_on_worker_0()
+            },
+            (After::EarlierArrivalThenSwitchThenBack, 2) => back_on_worker_0(),
+            (After::EarlierArrivalThenSwitchThenBack, 3) => arriving_on_worker_1(),
+            (After::EarlierArrivalThenSwitchThenBack, _) => back_on_worker_0(),
+            (After::PreviousCallOffThenOwn, 0) => cluster::Placed {
+                moving: None,
+                called_off: Some(cluster::LastCalledOff {
+                    doing: cluster::Doing::Move.into(),
+                    why: "the move before".into(),
+                    at: None,
+                }),
+                ..placed(true)
+            },
+            (After::PreviousCallOffThenOwn, 1) => placed(true),
+            (After::PreviousCallOffThenOwn, _) => placed(false),
             (After::StaleThenSwitchedThenBack, 1) => back_on_worker_0(),
             (After::StaleThenSwitchedThenBack, 2) => arriving_on_worker_1(),
             (After::StaleThenSwitchedThenBack | After::SwitchEventThenBack, _) => {
@@ -231,7 +259,9 @@ impl machine::machine_server::Machine for Fake {
                 | After::ArrivingThenSettled
                 | After::ArrivingCalledOffThenBack
                 | After::StaleThenSwitchedThenBack
-                | After::SwitchEventThenBack => unreachable!(),
+                | After::SwitchEventThenBack
+                | After::EarlierArrivalThenSwitchThenBack
+                | After::PreviousCallOffThenOwn => unreachable!(),
             },
         }))
     }
@@ -452,4 +482,45 @@ async fn a_waited_move_found_on_a_third_worker_says_where_it_is_now() {
         printed.contains("The machine mch_1 is on worker-2."),
         "{printed}"
     );
+}
+
+/// A record far behind, arriving on worker-0 from an earlier move, is no
+/// switch of this one: the settled record that follows reads again, and the
+/// wait ends as undone only after this move's own switch.
+#[tokio::test]
+async fn a_record_arriving_from_an_earlier_move_is_no_switch_of_this_one() {
+    let fake = serve_as(After::EarlierArrivalThenSwitchThenBack).await;
+    let output = vx(
+        &fake,
+        &["machine", "move", "mch_1", "--to", "worker-1", "--wait"],
+    )
+    .await;
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(4), "{said}");
+    assert!(
+        said.contains("the move was undone: the machine is on worker-0 again"),
+        "{said}"
+    );
+    assert_eq!(
+        fake.reads.load(Ordering::SeqCst),
+        5,
+        "read past the earlier arrival"
+    );
+}
+
+/// A read from behind the move's agreement still shows the move before's
+/// call-off: it ends nothing, and the wait ends in this move's own words.
+#[tokio::test]
+async fn the_call_off_of_the_move_before_ends_nothing() {
+    let fake = serve_as(After::PreviousCallOffThenOwn).await;
+    let output = vx(
+        &fake,
+        &["machine", "move", "mch_1", "--to", "worker-1", "--wait"],
+    )
+    .await;
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(4), "{said}");
+    assert!(said.contains(WHY), "{said}");
+    assert!(!said.contains("the move before"), "{said}");
+    assert_eq!(fake.reads.load(Ordering::SeqCst), 3);
 }
