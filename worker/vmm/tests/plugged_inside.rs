@@ -315,6 +315,68 @@ async fn a_disk_is_plugged_into_a_running_machine_and_taken_away() {
     assert_eq!(read, "plugged while it runs");
     println!("virtax-try: the plugged disk reads {read:?}");
 
+    let ejected = unplug(&vm).await;
+    println!("virtax-try: taken away: {ejected}");
+    assert_eq!(ejected, "ByTheMachine", "the guest let the disk go itself");
+    seen(&channel, "late", false, "taken away").await;
+
+    plug(&vm, &late).await;
+    seen(&channel, "late", true, "plugged again").await;
+    assert_eq!(unplug(&vm).await, "ByTheMachine");
+    seen(&channel, "late", false, "taken away again").await;
+
+    run(&channel, &["rmmod", "virtax_guest"]).await;
+    until_it_plugs(&vm, false, "its module unloaded").await;
+    tokio::task::spawn_blocking(move || drop(vm))
+        .await
+        .expect("the machine ends");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine with init and the guest module from its assets: needs KVM, VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT, VIRTAX_TRY_ASSETS and VIRTAX_TRY_LIBRARY"]
+async fn a_machine_carried_on_keeps_its_plugged_disk() {
+    LOGS.call_once(virtax_program::logs);
+    let directory = tempfile::tempdir().expect("a directory");
+    let disk = directory.path().join("boot.ext4");
+    std::fs::copy(wanted("VIRTAX_TRY_ROOT"), &disk).expect("the root is copied");
+    let late = directory.path().join("late.img");
+    std::fs::write(&late, b"plugged while it runs\n".repeat(1 << 16))
+        .expect("the late disk is made");
+    let fittings = fittings(&disk, &late);
+    let shown = fittings
+        .assets
+        .as_ref()
+        .expect("the machine is given assets")
+        .shown(&directory.path().join("assets-cache"))
+        .expect("the assets are shown");
+    let backing = Backing::File(Arc::new(memory::plain(GIB).expect("its memory")));
+
+    let vm = Arc::new(
+        start(
+            machine(2, false),
+            fittings.clone(),
+            &shown,
+            backing.clone(),
+            None,
+        )
+        .await,
+    );
+    let channel = reached(&vm).await;
+    InitClient::new(channel.clone())
+        .begin(BeginRequest {
+            run: Some(Run {
+                command: vec!["/bin/sleep".into(), "3600".into()],
+                ..Run::default()
+            }),
+            machine: "virtax-inside-plugged".into(),
+            ..BeginRequest::default()
+        })
+        .await
+        .expect("the machine begins");
+    until_it_plugs(&vm, true, "booted").await;
+
+    plug(&vm, &late).await;
+    seen(&channel, "late", true, "plugged").await;
     vm.pause();
     let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
         &vm.save().expect("the machine is saved"),
@@ -333,19 +395,8 @@ async fn a_disk_is_plugged_into_a_running_machine_and_taken_away() {
         read, "plugged while it runs",
         "the carried machine still reads its plugged disk"
     );
-
-    let ejected = unplug(&vm).await;
-    println!("virtax-try: taken away: {ejected}");
-    assert_eq!(ejected, "ByTheMachine", "the guest let the disk go itself");
-    seen(&channel, "late", false, "taken away").await;
-
-    plug(&vm, &late).await;
-    seen(&channel, "late", true, "plugged again").await;
     assert_eq!(unplug(&vm).await, "ByTheMachine");
-    seen(&channel, "late", false, "taken away again").await;
-
-    run(&channel, &["rmmod", "virtax_guest"]).await;
-    until_it_plugs(&vm, false, "its module unloaded").await;
+    seen(&channel, "late", false, "taken away after carrying on").await;
     tokio::task::spawn_blocking(move || drop(vm))
         .await
         .expect("the machine ends");
