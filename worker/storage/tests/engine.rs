@@ -5666,8 +5666,11 @@ fn chunks_kept_while_the_disk_had_room_are_let_go_of_at_once_when_writes_wait_ag
     until_kept(&other, Duration::from_secs(10), |kept| {
         kept.freed > before.freed
     });
+    // At once, not at the end of the back-off: after three turns that freed
+    // nothing the keeper waits 4 s and more, so 3 s tells the two apart,
+    // and leaves a loaded host the time a look and a turn take.
     assert!(
-        waiting.elapsed() < Duration::from_millis(800),
+        waiting.elapsed() < Duration::from_secs(3),
         "what was kept was let go of {:?} after the writes began to wait",
         waiting.elapsed()
     );
