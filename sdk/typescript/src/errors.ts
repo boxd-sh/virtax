@@ -100,6 +100,8 @@ export type Failure = { readonly message: string } & (
   | { class: "exhausted"; code: "no-room"; why?: string; lacks?: Lacking[] }
   | { class: "conflict"; code: "other-architecture"; disk: DiskId; diskArchitecture: Architecture; machine: Architecture }
   | { class: "unavailable"; code: "no-firmware-there"; architecture: Architecture }
+  | { class: "invalid"; code: "gic-v2-processors"; cpus: number }
+  | { class: "invalid"; code: "no-interrupt-controller-there"; architecture: Architecture }
   | { class: "invalid"; code: "not-a-vni"; vni: number }
   | { class: "invalid"; code: "not-a-target"; target: string }
   | { class: "invalid"; code: "no-targets"; missing: "import" | "export" }

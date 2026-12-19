@@ -100,6 +100,14 @@ fn has(architecture: virtax_machine::proto::Architecture) -> virtax_machine::pro
     }
 }
 
+/// An arm64 host that gives these interrupt controllers.
+fn gives(controllers: &[virtax_machine::proto::InterruptController]) -> virtax_machine::proto::Has {
+    virtax_machine::proto::Has {
+        interrupt_controllers: controllers.iter().map(|one| (*one).into()).collect(),
+        ..has(virtax_machine::proto::Architecture::Arm64)
+    }
+}
+
 fn worker(name: &str) -> learner::Kind {
     learner::Kind::Worker(Worker {
         name: name.to_owned(),
@@ -203,7 +211,7 @@ impl Cluster for Answers {
                     Some(Placement::Excluded),
                 ),
                 Member {
-                    has: Some(has(virtax_machine::proto::Architecture::Arm64)),
+                    has: Some(gives(&[virtax_machine::proto::InterruptController::GicV3])),
                     ..member(
                         learner::Kind::Ingress(Ingress {
                             name: "i-1".to_owned(),
@@ -214,7 +222,10 @@ impl Cluster for Answers {
                     )
                 },
                 Member {
-                    has: Some(has(virtax_machine::proto::Architecture::Arm64)),
+                    has: Some(gives(&[
+                        virtax_machine::proto::InterruptController::GicV3,
+                        virtax_machine::proto::InterruptController::GicV2,
+                    ])),
                     ..member(
                         worker("w-1"),
                         Membership::Serving,
@@ -253,7 +264,7 @@ impl Cluster for Answers {
             });
         }
         if name == "w-5" {
-            found.has = Some(has(virtax_machine::proto::Architecture::Arm64));
+            found.has = Some(gives(&[virtax_machine::proto::InterruptController::GicV2]));
         }
         if name == "w-4" {
             found.endpoint = Some(virtax_cluster_proto::EndpointSeen {
@@ -475,6 +486,10 @@ impl Point for Answers {
 fn a_point(id: String) -> model::Point {
     let failed = (id == "p-failed")
         .then(|| "its machine stopped before all of the point was kept".to_owned());
+    let needs = (id == "p-gic").then(|| model::Needs {
+        architecture: model::Architecture::Arm64.into(),
+        interrupt_controller: Some(model::InterruptController::GicV2.into()),
+    });
     {
         model::Point {
             failed,
@@ -496,6 +511,7 @@ fn a_point(id: String) -> model::Point {
             labels: HashMap::new(),
             tags: vec!["nightly".to_owned()],
             made: Some(moment(SECOND)),
+            needs,
             ..Default::default()
         }
     }

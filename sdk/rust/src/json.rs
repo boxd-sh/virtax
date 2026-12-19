@@ -295,6 +295,7 @@ impl Serialize for crate::Needs {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut out = object(serializer)?;
         out.field("architecture", &self.architecture)?;
+        out.maybe("interruptController", self.interrupt_controller.as_ref())?;
         out.end()
     }
 }
@@ -303,6 +304,9 @@ impl Serialize for crate::Has {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut out = object(serializer)?;
         out.field("architecture", &self.architecture)?;
+        if !self.interrupt_controllers.is_empty() {
+            out.field("interruptControllers", &self.interrupt_controllers)?;
+        }
         out.end()
     }
 }
@@ -313,6 +317,11 @@ impl Serialize for crate::Lacking {
         match self {
             Self::Architecture { has, needs } => {
                 out.field("key", "architecture")?;
+                out.field("has", has)?;
+                out.field("needs", needs)?;
+            }
+            Self::InterruptController { has, needs } => {
+                out.field("key", "interruptController")?;
                 out.field("has", has)?;
                 out.field("needs", needs)?;
             }
@@ -601,6 +610,10 @@ fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<()
         Invalid::NotIssued { certificate } => out.field("certificate", certificate),
         Invalid::NotASpan { held_still_at_most } => {
             out.field("heldStillAtMost", held_still_at_most)
+        }
+        Invalid::GicV2Processors { cpus } => out.field("cpus", cpus),
+        Invalid::NoInterruptControllerThere { architecture } => {
+            out.field("architecture", architecture)
         }
         Invalid::NotAVni { vni } => out.field("vni", vni),
         Invalid::NotATarget { target } => out.field("target", target),

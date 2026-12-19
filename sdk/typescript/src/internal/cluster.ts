@@ -5,7 +5,7 @@ import type { ClusterEvent, Events } from "../events.js";
 import type { Access, ApiKey, Person, Session } from "../access.js";
 import type { GuestService, GuestServices, Hook, HostService, HostServices } from "../services.js";
 import { VirtaxError } from "../errors.js";
-import { architectureOut, describing, described, matching, present, ref, time, timestamp, word } from "./convert.js";
+import { architectureOut, describing, interruptControllerOut, described, matching, present, ref, time, timestamp, word } from "./convert.js";
 import { inward, outward } from "./ids.js";
 import { jsonOut, phaseOut, secretRefOut, type Machines$ } from "./machines.js";
 import type { Wire } from "./wire.js";
@@ -47,7 +47,10 @@ function memberOut(wire: W): Node {
   if (applies) node.applies = applies;
   if (wire["held"]) node.held = wire["held"];
   const architecture = wire["has"] ? architectureOut(wire["has"]["architecture"]) : undefined;
-  if (architecture && kind === "worker") node.has = { architecture };
+  if (architecture && kind === "worker") {
+    const given = (wire["has"]["interrupt_controllers"] ?? []).flatMap((one: unknown) => interruptControllerOut(one) ?? []);
+    node.has = { architecture, ...(given.length > 0 ? { interruptControllers: given } : {}) };
+  }
   if (architecture && kind === "ingress") node.architecture = architecture;
   if (kind === "worker") {
     for (const [field, from] of workerNumbers) if (present(wire, from)) node[field] = Number(wire[from]);

@@ -35,7 +35,7 @@ use crate::ids::{
     CertificateId, CredentialId, DiskId, GatewayId, HostId, IssuerName, KeyId, MachineId,
     NetworkId, NodeName, PointId, PortId, RangeName, SshKeyId, StoreId, ZoneId,
 };
-use crate::machine::{Architecture, Lacking, Most, Phase, SecretRef};
+use crate::machine::{Architecture, InterruptController, Lacking, Most, Phase, SecretRef};
 use crate::units::Bytes;
 use crate::words::words;
 use crate::zones::RecordKind;
@@ -409,6 +409,18 @@ pub enum Invalid {
         /// What was given, in milliseconds.
         held_still_at_most: i64,
     },
+    /// A machine with a gic-v2 has at most 8 processors: it was asked for more, to start with or as the most it may be
+    /// grown to. Nothing was made.
+    GicV2Processors {
+        /// The processors asked.
+        cpus: u32,
+    },
+    /// Only an arm64 machine has an interrupt controller to choose: one was said for a machine of another
+    /// architecture. Nothing was made.
+    NoInterruptControllerThere {
+        /// The machine's architecture.
+        architecture: Architecture,
+    },
     /// This is not a number a fabric knows a routed network by: not a whole number from 1 to 16777215.
     NotAVni {
         /// The number given.
@@ -548,6 +560,10 @@ impl Invalid {
             }
             Self::NotIssued { .. } => "only a certificate from an issuer can be got anew",
             Self::NotASpan { .. } => "the longest a machine may be held still is more than nothing",
+            Self::GicV2Processors { .. } => "a machine with a gic-v2 has at most 8 processors",
+            Self::NoInterruptControllerThere { .. } => {
+                "only an arm64 machine has an interrupt controller to choose"
+            }
             Self::NotAVni { .. } => "this is not a number a fabric knows a routed network by",
             Self::NotATarget { .. } => "this is not a route target",
             Self::NoTargets { .. } => {
@@ -670,6 +686,10 @@ impl fmt::Display for Invalid {
                 "held still at most",
                 format_args!("{held_still_at_most} ms"),
             ),
+            Self::GicV2Processors { cpus } => Said::new(self.reason()).field("cpus", cpus),
+            Self::NoInterruptControllerThere { architecture } => {
+                Said::new(self.reason()).field("architecture", architecture)
+            }
             Self::NotAVni { vni } => Said::new(self.reason()).field("vni", vni),
             Self::NotATarget { target } => Said::new(self.reason()).field("target", target),
             Self::NoTargets { missing } => Said::new(self.reason()).field("missing", missing),
@@ -1800,7 +1820,14 @@ fn lacking_of(lacking: model::Lacking) -> Option<Lacking> {
             has: Architecture::of_wire(it.has)?,
             needs: Architecture::of_wire(it.needs)?,
         }),
-        model::lacking::Key::InterruptController(_) => None,
+        model::lacking::Key::InterruptController(it) => Some(Lacking::InterruptController {
+            has: it
+                .has
+                .into_iter()
+                .filter_map(InterruptController::of_wire)
+                .collect(),
+            needs: InterruptController::of_wire(it.needs)?,
+        }),
     }
 }
 
@@ -1808,6 +1835,13 @@ fn lacking_of(lacking: model::Lacking) -> Option<Lacking> {
 fn lacking(lacking: &Lacking) -> String {
     match lacking {
         Lacking::Architecture { has, needs } => format!("architecture {has}, needs {needs}"),
+        Lacking::InterruptController { has, needs } => format!(
+            "interrupt controller {}, needs {needs}",
+            has.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" and ")
+        ),
     }
 }
 
@@ -2497,6 +2531,16 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
             let it: api::machine::NotASpan = decoded(bytes)?;
             Error::Invalid(Invalid::NotASpan {
                 held_still_at_most: it.held_still_at_most,
+            })
+        }
+        "virtax.machine.GicV2Processors" => {
+            let it: model::GicV2Processors = decoded(bytes)?;
+            Error::Invalid(Invalid::GicV2Processors { cpus: it.cpus })
+        }
+        "virtax.machine.NoInterruptControllerThere" => {
+            let it: model::NoInterruptControllerThere = decoded(bytes)?;
+            Error::Invalid(Invalid::NoInterruptControllerThere {
+                architecture: Architecture::of_wire(it.architecture)?,
             })
         }
         "virtax.machine.NotAVni" => {

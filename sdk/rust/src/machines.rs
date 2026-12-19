@@ -70,6 +70,7 @@ impl Machines {
             boot: boot.into(),
             size,
             inside: Inside::default(),
+            interrupt_controller: None,
         }
     }
 
@@ -867,10 +868,24 @@ pub struct CreateOci {
     boot: DiskId,
     size: Size,
     inside: Inside,
+    interrupt_controller: Option<crate::InterruptController>,
 }
 
 impl CreateOci {
     creating!();
+
+    /// For an arm64 machine, the interrupt controller it has for life: gic-v3, or gic-v2 for a machine of at most 8
+    /// processors, which runs only on workers that give one; unless said, what the cluster chooses.
+    ///
+    /// # Errors
+    ///
+    /// When awaited, [`Invalid::NoInterruptControllerThere`](crate::Invalid::NoInterruptControllerThere) for a boot
+    /// disk of another architecture than arm64, and [`Invalid::GicV2Processors`](crate::Invalid::GicV2Processors)
+    /// for a gic-v2 with more than 8 processors.
+    pub fn interrupt_controller(mut self, controller: crate::InterruptController) -> Self {
+        self.interrupt_controller = Some(controller);
+        self
+    }
 
     /// Never grown past this while it runs.
     pub fn most(mut self, most: Most) -> Self {
@@ -947,7 +962,9 @@ impl CreateOci {
             .common
             .request(virtax_machine::proto::start::From::Oci(Box::new(
                 virtax_machine::proto::FromOci {
-                    interrupt_controller: None,
+                    interrupt_controller: self
+                        .interrupt_controller
+                        .map(|controller| controller.wire() as i32),
                     disk: self.boot.into(),
                     size: Some(size),
                     inside: Some(self.inside.wire()),

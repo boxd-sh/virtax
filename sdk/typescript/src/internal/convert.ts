@@ -1,5 +1,5 @@
 import type { Described, Matching } from "../common.js";
-import type { Architecture, Needs } from "../machine.js";
+import type { Architecture, InterruptController, Needs } from "../machine.js";
 
 type Wire = Record<string, any>;
 
@@ -60,8 +60,15 @@ export function architectureOut(value: unknown): Architecture | undefined {
 }
 
 /** What a machine or a point needs, as the wire carries it: x86-64 when it says nothing, as of everything made before the cluster knew architectures. */
+/** An interrupt controller as the wire carries it, in the spec's words; none for one this SDK does not know. */
+export function interruptControllerOut(value: unknown): InterruptController | undefined {
+  const said = word(value, "interrupt_controller");
+  return said === "gic-v3" || said === "gic-v2" ? said : undefined;
+}
+
 export function needsOut(wire: Wire | null | undefined): Needs {
-  return { architecture: (wire ? architectureOut(wire["architecture"]) : undefined) ?? "x86-64" };
+  const controller = wire && present(wire, "interrupt_controller") ? interruptControllerOut(wire["interrupt_controller"]) : undefined;
+  return { architecture: (wire ? architectureOut(wire["architecture"]) : undefined) ?? "x86-64", ...(controller ? { interruptController: controller } : {}) };
 }
 
 export function enumValue(value: string, prefix: string): string {

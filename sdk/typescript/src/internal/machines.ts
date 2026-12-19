@@ -377,7 +377,7 @@ export class Machines$ implements Machines {
       } else {
         const inside: W = { run: runIn(given), environment: environmentIn(given as Environment) };
         if (given["services"] !== undefined) inside["services"] = servicesIn(given["services"]);
-        request["start"] = { oci: { disk, size, inside } };
+        request["start"] = { oci: { disk, size, inside, ...(given["interruptController"] !== undefined ? { interrupt_controller: enumValue(given["interruptController"], "interrupt_controller") } : {}) } };
       }
     }
     return this.out(await this.wire.unary("Machine", "Create", request));

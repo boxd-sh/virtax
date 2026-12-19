@@ -208,6 +208,24 @@ async fn get_shows_a_disk() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_point_shows_its_interrupt_controller_beside_its_architecture() {
+    let fake = serve("127.41.0.33").await;
+    let output = fake.vx(&["point", "get", "p-gic"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("\n                Kind: oci\n        Architecture: arm64\nInterrupt controller: gic-v2\n          Processors: 2\n"),
+        "{}",
+        text(&output.stdout)
+    );
+    let output = fake.vx(&["point", "get", "p-gic", "--json"]).await;
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(
+        answer["needs"],
+        serde_json::json!({ "architecture": "arm64", "interruptController": "gic-v2" })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_disk_of_an_architecture_shows_it_after_its_image() {
     let fake = serve("127.41.0.31").await;
     let output = fake.vx(&["disk", "get", "d-arm"]).await;

@@ -254,6 +254,14 @@ pub fn point_item(point: &virtax::Point) -> View {
         ("Doubtful", point.doubtful.clone().into()),
         ("Kind", point.shape.kind.as_str().into()),
         ("Architecture", point.needs.architecture.to_string().into()),
+        (
+            "Interrupt controller",
+            point
+                .needs
+                .interrupt_controller
+                .map(|controller| controller.to_string())
+                .into(),
+        ),
         ("Processors", point.shape.cpus.to_string().into()),
         ("Memory", shown::bytes(point.shape.memory.get()).into()),
         (

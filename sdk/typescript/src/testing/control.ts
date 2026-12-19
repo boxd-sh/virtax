@@ -240,6 +240,25 @@ function needsOf(boot: W, efi: boolean, said: string | undefined, point: W | und
   return { architecture };
 }
 
+/**
+ * A new machine's needs with its interrupt controller, as control judges them (cluster/src/apply/architecture.rs with_controller): one
+ * said for a machine not of arm64 is refused; an arm64 machine has what was said, or a point's, or else gic-v3 (this control has no
+ * worker that gives a GICv2 alone); a gic-v2 with more than 8 processors, to start with or as its most, is refused. Control answers
+ * every arm64 machine with its controller said.
+ */
+function withController(needs: W, said: string | undefined, point: W | undefined, cpus: number, most: number | undefined): W {
+  if (said !== undefined && needs["architecture"] !== "ARCHITECTURE_ARM64") {
+    throw new Failed("invalid", "only an arm64 machine has an interrupt controller to choose", { architecture: needs["architecture"] }, "virtax.machine.NoInterruptControllerThere");
+  }
+  if (needs["architecture"] !== "ARCHITECTURE_ARM64") return needs;
+  const controller: string = point !== undefined ? (point["interrupt_controller"] ?? "INTERRUPT_CONTROLLER_GIC_V3") : (said ?? "INTERRUPT_CONTROLLER_GIC_V3");
+  const asked = Math.max(cpus, most ?? 0);
+  if (controller === "INTERRUPT_CONTROLLER_GIC_V2" && asked > 8) {
+    throw new Failed("invalid", "a machine with a gic-v2 has at most 8 processors", { cpus: asked }, "virtax.machine.GicV2Processors");
+  }
+  return { ...needs, interrupt_controller: controller };
+}
+
 function inherit(given: W, from: W): W {
   const described = describedOf(given);
   if (Object.keys(described["labels"]).length === 0) described["labels"] = { ...from["labels"] };
@@ -1218,7 +1237,14 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
           for (const name of inside["environment"]?.["env_from"] ?? []) store(name);
         }
       }
-      m["needs"] = needsOf(disk(bootDisk), start["from"] === "efi", start["efi"]?.["architecture"] ?? undefined, start["from"] === "point" ? get("point", state.points, start["point"]["point"])["needs"] : undefined);
+      const pointNeeds: W | undefined = start["from"] === "point" ? get("point", state.points, start["point"]["point"])["needs"] : undefined;
+      m["needs"] = withController(
+        needsOf(disk(bootDisk), start["from"] === "efi", start["efi"]?.["architecture"] ?? undefined, pointNeeds),
+        start["oci"]?.["interrupt_controller"] ?? undefined,
+        pointNeeds,
+        m["shape"]["cpus"],
+        m["shape"]["most"]?.["cpus"],
+      );
       plugDevice(m, { block: { name: "boot", disk: bootDisk } });
       for (const device of request["devices"] ?? []) {
         const name = (device["block"] ?? device["net"])["name"];
