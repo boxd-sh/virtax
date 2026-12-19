@@ -459,7 +459,15 @@ pub async fn run(
     } = preflight(&spec, &manifest, &state, base_url).await?;
     let one = crate::one_host::look(&spec, &hosts).await?;
     if one.is_none() {
-        preflight_refusal(single_node_stays(&spec, &single, state.was_single_node()))?;
+        let mut marked = state.was_single_node();
+        if stale_single_node_mark(marked, &ours, &single) {
+            state.unmark_single_node()?;
+            marked = false;
+            println!(
+                "virtax-install: the state says a single node, but no host of this file runs its keys or holds a single node's network: the mark is stale (an install that never finished, or a single node taken off by hand), and is taken off"
+            );
+        }
+        preflight_refusal(single_node_stays(&spec, &single, marked))?;
     }
     if let Some(one) = one {
         state.mark_single_node()?;
@@ -1557,6 +1565,12 @@ pub(crate) struct Preflown {
     pub(crate) single: Vec<String>,
 }
 
+/// Whether the state's single-node mark is stale, as the run finds the hosts: no host of the file runs this state's
+/// keys (`ours`) and none holds a single node's network (`single`), so nothing of a single node is left to keep.
+pub(crate) fn stale_single_node_mark(marked: bool, ours: &[String], single: &[String]) -> bool {
+    marked && ours.is_empty() && single.is_empty()
+}
+
 /// The refusal of a file that gives more hosts to a cluster installed as a single node, before any host is changed:
 /// a single node stays one, and a cluster of several hosts is installed fresh once it is taken off its host. `single`
 /// are this cluster's nodes whose host holds a single node's network, as the run found them; `marked` is whether the
@@ -1577,7 +1591,9 @@ pub(crate) fn single_node_stays(
         .chain(spec.ingress.iter().map(|node| node.ssh.as_str()))
         .collect();
     let found = match single.is_empty() {
-        true => "the state says it was installed as one".to_owned(),
+        true => {
+            "the state says it was installed as one; the run decides it from the hosts".to_owned()
+        }
         false => format!("its nodes {} run as one", single.join(", ")),
     };
     vec![format!(
