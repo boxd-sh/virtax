@@ -97,7 +97,7 @@ async fn shown(vmm: &mut VmmClient<Channel>, what: &str, script: &str) -> String
 
 async fn phase(vmm: &mut VmmClient<Channel>) -> machine::Phase {
     match vmm
-        .holding(HoldingRequest {})
+        .holding(HoldingRequest::default())
         .await
         .expect("the vmm says what it holds")
         .into_inner()

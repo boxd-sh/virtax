@@ -124,6 +124,7 @@ fn as_built(shape: &Shape) -> proto::AsBuilt {
             .collect(),
         assets: None,
         shown: String::new(),
+        msrs: Vec::new(),
     }
 }
 
@@ -981,10 +982,25 @@ fn until_stopped<T: Send + 'static>(
 impl vmm_server::Vmm for Orders {
     async fn holding(
         &self,
-        _request: Request<proto::HoldingRequest>,
+        request: Request<proto::HoldingRequest>,
     ) -> Result<Response<proto::HoldingAnswer>, Status> {
-        self.blocking(|shared| Ok(Response::new(answer(&lock(&shared.holding)))))
-            .await
+        let msrs = match request.into_inner().msrs {
+            true => tokio::task::spawn_blocking(crate::vm::arch::msrs_carried)
+                .await
+                .unwrap_or_default(),
+            false => Vec::new(),
+        };
+        self.blocking(move |shared| {
+            let mut answered = answer(&lock(&shared.holding));
+            if let Some(proto::holding_answer::Holding::Busy(busy)) = &mut answered.holding
+                && let Some(built) = busy.built.as_mut()
+                && !built.shown.is_empty()
+            {
+                built.msrs = msrs;
+            }
+            Ok(Response::new(answered))
+        })
+        .await
     }
 
     async fn hold(

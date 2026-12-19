@@ -1367,7 +1367,7 @@ struct Back {
 }
 
 enum Job {
-    Ask(crate::peers::Asking),
+    Ask(Box<crate::peers::Asking>),
     Leave,
     /// The still copy of a machine that moved to `to`, which lost what was
     /// sent of it: sent again, whole.
@@ -2477,7 +2477,7 @@ fn say_reset(id: &MachineId, reset: &[String]) {
 }
 
 async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
-    let answer = tokio::time::timeout(ASKING, orders.holding(vmm::HoldingRequest {}))
+    let answer = tokio::time::timeout(ASKING, orders.holding(vmm::HoldingRequest::default()))
         .await
         .context("the vmm does not answer")?
         .map_err(refused("say what it holds"))?
@@ -3970,7 +3970,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 continue;
             }
             let job = match self.asks.get_mut(&id).and_then(VecDeque::pop_front) {
-                Some(asking) => Job::Ask(asking),
+                Some(asking) => Job::Ask(Box::new(asking)),
                 None if self.send_again.contains_key(&id) => {
                     let Some((to, why)) = self.send_again.remove(&id) else {
                         continue;
@@ -9296,7 +9296,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.drop_move_peer(id);
         let seen_at = self.parts.cluster.position();
         self.progress(id, to, crate::progress::Step::Preparing);
-        let built = self.as_built().await;
+        let built = self.as_built_for_a_move().await;
         let _shows = self.shows(id, built.as_ref()).await;
         if let Some(mut peer) = self.parts.cluster.peer(to) {
             let since = Instant::now();
@@ -9490,7 +9490,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 HeldFor::Move(to.clone(), still + at_most),
             )
             .await?;
-        if self.as_built().await != *built {
+        if !built::built_the_same(&self.as_built().await, built) {
             bail!(
                 "its vmm here has it built otherwise than when {to} was asked to expect it; it runs on here, and the move can be tried again"
             );

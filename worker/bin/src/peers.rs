@@ -144,6 +144,10 @@ pub struct Peers {
     /// a coming machine is taken without asking, and only its restore says
     /// whether it can run here.
     processors: Option<Arc<Processors>>,
+    /// The MSRs this host's KVM takes; when they are not known, the MSRs a
+    /// coming machine's state carries are not compared, and its restore
+    /// decides.
+    msrs: Option<Arc<std::collections::BTreeSet<u32>>>,
 }
 
 pub fn peers() -> (Peers, mpsc::Receiver<Asking>) {
@@ -153,6 +157,7 @@ pub fn peers() -> (Peers, mpsc::Receiver<Asking>) {
             asking,
             showing: Showing::default(),
             processors: None,
+            msrs: None,
         },
         asked,
     )
@@ -306,12 +311,29 @@ impl Peers {
         }
     }
 
+    /// These peers, who refuse a coming machine whose state carries an MSR
+    /// this host's KVM does not take, one of `here`.
+    #[must_use]
+    pub fn msrs(self, here: impl IntoIterator<Item = u32>) -> Self {
+        Self {
+            msrs: Some(Arc::new(here.into_iter().collect())),
+            ..self
+        }
+    }
+
     /// Refuses `machine` when this host cannot show it what `built` says it
     /// is shown where it runs: no state of it could ever run here. What it
     /// is shown, when this build cannot read it, is not compared, and its
     /// restore decides.
     fn runs_here(&self, machine: &str, built: Option<&virtax_vmm::AsBuilt>) -> Result<(), Status> {
-        let (Some(here), Some(built)) = (&self.processors, built) else {
+        let Some(built) = built else {
+            return Ok(());
+        };
+        if let Some(why) = self.lacks_msrs(built) {
+            tracing::warn!(%machine, "a coming machine is refused: {why}");
+            return Err(cannot_run_here(machine, why));
+        }
+        let Some(here) = &self.processors else {
             return Ok(());
         };
         if built.shown.is_empty() {
@@ -333,6 +355,25 @@ impl Peers {
         };
         tracing::warn!(%machine, "a coming machine is refused: {why}");
         Err(cannot_run_here(machine, why))
+    }
+
+    /// Why a machine built as `built` cannot be restored here for the MSRs its
+    /// state carries: those this host's KVM does not take; none when it takes
+    /// them all, or when either side does not say.
+    fn lacks_msrs(&self, built: &virtax_vmm::AsBuilt) -> Option<String> {
+        let here = self.msrs.as_ref()?;
+        let lacking: Vec<String> = built
+            .msrs
+            .iter()
+            .filter(|msr| !here.contains(msr))
+            .map(|msr| format!("{msr:#x}"))
+            .collect();
+        (!lacking.is_empty()).then(|| {
+            format!(
+                "its KVM does not take every MSR the machine's state carries; it lacks {}",
+                lacking.join(", ")
+            )
+        })
     }
 
     async fn ask(&self, asked: Asked) -> Result<(), Status> {
