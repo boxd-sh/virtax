@@ -31,7 +31,7 @@ export interface Disk extends Described {
 export interface Pinned {
   /** The workers that have all of it on their own disks now. */
   readonly on: readonly NodeName[];
-  /** How many workers of its architecture the cluster has: it is on every one when `on` names that many. */
+  /** How many workers of its architecture the cluster has: it is on every one when `on` names that many, and on none yet while the cluster has no such worker. A disk that says no architecture, one made empty or from a URL, is kept on every worker of the cluster, and this counts them all. */
   readonly workers: number;
   /** Why a worker has not all of it yet, in plain words, when that is known: it is being fetched, or that worker's own disk has no room for it. */
   readonly waiting?: string;
