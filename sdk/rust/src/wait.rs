@@ -12,7 +12,7 @@ use tonic::Streaming;
 use virtax_client::api::cluster::{self as cluster_api, event::What};
 
 use crate::client::Client;
-use crate::ids::MachineId;
+use crate::ids::{MachineId, NodeName};
 use crate::machine::{Doing, Machine, Phase};
 use crate::{Error, Missing};
 
@@ -47,10 +47,11 @@ impl Arrival {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Until {
     Phase(Phase),
-    Moved,
+    /// A move to the worker its answer said it was going to: `None` only when the answer did not say.
+    Moved(Option<NodeName>),
 }
 
 /// A call that waits until the machine is where it was asked to be: `.await` it for the [`Arrival`].
@@ -104,6 +105,26 @@ impl Arriving {
     ) -> Self {
         Self(Box::pin(arrive(client, machine, until, asked, ask)))
     }
+
+    /// A move, waited for until the machine is on the worker the move's answer says it is going to.
+    pub(crate) fn moving(
+        client: Client,
+        machine: MachineId,
+        ask: impl Future<Output = Result<Option<NodeName>, Error>> + Send + 'static,
+    ) -> Self {
+        Self(Box::pin(async move {
+            let mut events = Following::start(&client, Some(machine.clone())).await?;
+            let to = ask.await?;
+            settle(
+                &client,
+                &mut events,
+                &machine,
+                &Until::Moved(to),
+                Some(Doing::Move),
+            )
+            .await
+        }))
+    }
 }
 
 async fn arrive(
@@ -116,16 +137,26 @@ async fn arrive(
     let mut events = Following::start(&client, machine).await?;
     let machine = ask.await?;
     events.of(machine.clone());
+    settle(&client, &mut events, &machine, &until, asked).await
+}
+
+async fn settle(
+    client: &Client,
+    events: &mut Following,
+    machine: &MachineId,
+    until: &Until,
+    asked: Option<Doing>,
+) -> Result<Arrival, Error> {
     loop {
-        let now = client.machines().get(&machine).await?;
+        let now = client.machines().get(machine).await?;
         if let Some(arrival) = judged(now, until, asked) {
             return Ok(arrival);
         }
-        events.next(&client).await?;
+        events.next(client).await?;
     }
 }
 
-fn judged(now: Machine, until: Until, asked: Option<Doing>) -> Option<Arrival> {
+fn judged(now: Machine, until: &Until, asked: Option<Doing>) -> Option<Arrival> {
     if let Some(off) = &now.called_off
         && Some(off.doing) == asked
     {
@@ -137,20 +168,21 @@ fn judged(now: Machine, until: Until, asked: Option<Doing>) -> Option<Arrival> {
         });
     }
     match until {
-        Until::Phase(phase) if now.wanted != phase => Some(Arrival::Overtaken(now)),
-        Until::Phase(phase) if now.phase == phase => Some(Arrival::Arrived(now)),
+        Until::Phase(phase) if now.wanted != *phase => Some(Arrival::Overtaken(now)),
+        Until::Phase(phase) if now.phase == *phase => Some(Arrival::Arrived(now)),
         Until::Phase(_) => None,
-        Until::Moved if !matches!(now.wanted, Phase::Running | Phase::Paused) => {
+        Until::Moved(_) if !matches!(now.wanted, Phase::Running | Phase::Paused) => {
             Some(Arrival::Overtaken(now))
         }
-        Until::Moved
+        Until::Moved(to)
             if now.moving.is_none()
                 && now.arriving.is_none()
+                && to.as_ref().is_none_or(|to| now.on.as_ref() == Some(to))
                 && matches!(now.phase, Phase::Running | Phase::Paused) =>
         {
             Some(Arrival::Arrived(now))
         }
-        Until::Moved => None,
+        Until::Moved(_) => None,
     }
 }
 

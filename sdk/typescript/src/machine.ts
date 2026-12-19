@@ -328,7 +328,7 @@ export interface Machines {
 
   /** Moves a running or a paused machine to another worker without stopping it. `heldStillAtMost`, in milliseconds, such as 50, is the longest the machine may be held still for the switch rather than what the cluster is set to: the rounds of the move aim at it, and a switch that cannot be done within it is called off, leaving the machine running where it was. */
   move(machine: Ref<Machine>, options?: { to?: NodeName; heldStillAtMost?: number } & Cancel): Promise<Machine>;
-  /** Moves the machine and waits until it runs, or is paused, where it went ({@link Waiting}), and that worker no longer holds it as arriving: until then the worker it came from can still bring it back, and a move brought back ends in its call-off. */
+  /** Moves the machine and waits until it runs, or is paused, on the worker the move's answer said it was going to ({@link Waiting}), and that worker no longer holds it as arriving: until then the worker it came from can still bring it back, and a move brought back ends in its call-off. */
   move(machine: Ref<Machine>, options: { to?: NodeName; heldStillAtMost?: number } & Waiting): Promise<Arrival>;
   /** Brings back a machine the cluster moved to a worker which has not run it: it is on the worker it came from again, which lets it run on. The worker it moved to is asked first whether it runs it; when that worker is silent, only `silent` (the caller has made sure it does not run the machine) brings it back. Under the cluster's second rules. */
   back(machine: Ref<Machine>, options?: { silent?: boolean } & Cancel): Promise<Machine>;

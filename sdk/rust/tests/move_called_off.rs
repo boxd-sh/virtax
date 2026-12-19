@@ -151,3 +151,61 @@ async fn a_move_arriving_after_the_switch_ends_in_its_call_off_when_brought_back
         }
     }
 }
+
+/// A machine back on the worker it left, with no move under way, no arrival and no call-off said, as an older
+/// worker it left or a `back` leaves it, has not got where it was moving to: the wait reads again, and ends in the
+/// call-off that follows.
+#[tokio::test]
+async fn a_move_back_on_its_source_without_a_call_off_is_not_taken_for_arrived() {
+    let (fake, client) = Fake::start().await;
+    let mut placed = fake::placed("mch_1", model::Phase::Running);
+    placed.on = Some("worker-0".into());
+    fake.state.put(placed);
+    fake.behave(Behaviour {
+        quiet: true,
+        ..Behaviour::default()
+    });
+    let waiting = tokio::spawn({
+        let client = client.clone();
+        async move { client.machine("mch_1").move_().to("worker-1").wait().await }
+    });
+    while !fake.methods().iter().any(|method| method == "Machine.Move") {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut back = fake.state.machine("mch_1").unwrap();
+    back.on = Some("worker-0".into());
+    back.moving = None;
+    back.arriving = None;
+    back.called_off = None;
+    fake.state.put(back.clone());
+    let changed = || {
+        c::event::What::Changed(c::Changed {
+            of: c::changed::Of::Machine.into(),
+            id: "mch_1".into(),
+            gone: false,
+        })
+    };
+    fake.state.emit(changed());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !waiting.is_finished(),
+        "back on its source is not where it was moving to"
+    );
+    back.called_off = Some(cluster::LastCalledOff {
+        doing: cluster::Doing::Move.into(),
+        why: WHY.into(),
+        at: None,
+    });
+    fake.state.put(back);
+    fake.state.emit(changed());
+    let arrival = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the wait ends")
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&arrival, Arrival::CalledOff { doing: Doing::Move, why, .. } if why == WHY),
+        "{arrival:?}"
+    );
+}

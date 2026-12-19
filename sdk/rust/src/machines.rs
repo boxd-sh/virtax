@@ -1318,7 +1318,7 @@ impl Move {
     }
 
     /// Asks, then waits until the machine runs, or is paused, where it went: see [`Arriving`]. It has got there only
-    /// once the worker it went to no longer holds it as arriving: until then the worker it came from can still bring
+    /// once it is on the worker the move's answer said it was going to, and that worker no longer holds it as arriving: until then the worker it came from can still bring
     /// it back, and a move brought back ends in its call-off.
     pub fn wait(self) -> Arriving {
         let request = match self.request() {
@@ -1326,17 +1326,10 @@ impl Move {
             Err(refused) => return Arriving::refused(refused),
         };
         let client = self.client.clone();
-        let id = self.id.clone();
-        Arriving::new(
-            self.client,
-            Some(self.id),
-            Until::Moved,
-            Some(crate::Doing::Move),
-            async move {
-                client.services.machine.clone().r#move(request).await?;
-                Ok(id)
-            },
-        )
+        Arriving::moving(self.client, self.id, async move {
+            let placed = client.services.machine.clone().r#move(request).await?;
+            Ok(placed.into_inner().moving.map(NodeName::from))
+        })
     }
 }
 
