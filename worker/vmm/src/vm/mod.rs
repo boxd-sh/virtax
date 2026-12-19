@@ -100,7 +100,10 @@ pub struct Vm {
     maker: Arc<Maker>,
     hotplug: Arc<Hotplug>,
     presence: Arc<Presence>,
-    memory: Option<(usize, Arc<Plugged>)>,
+    /// The memory device's plugged memory; the device itself is found by its
+    /// label, never by the slot it was made in (a restore may put it back in
+    /// another).
+    memory: Option<Arc<Plugged>>,
     told: tokio::sync::watch::Receiver<u64>,
     given: Arc<virtio::balloon::Given>,
     kernel: bool,
@@ -115,6 +118,8 @@ pub struct Vm {
 pub type Taken = Vec<(String, u128)>;
 
 const BAR: u64 = 0x8000;
+/// The name of the machine's memory device.
+const MEMORY: &str = "memory";
 pub const EJECT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub struct Maker {
@@ -651,7 +656,10 @@ struct Built {
     root: Arc<Mutex<pci::Root>>,
     maker: Arc<Maker>,
     connector: virtio::vsock::Connector,
-    memory: Option<(usize, Arc<Plugged>)>,
+    /// The memory device's plugged memory; the device itself is found by its
+    /// label, never by the slot it was made in (a restore may put it back in
+    /// another).
+    memory: Option<Arc<Plugged>>,
     told: tokio::sync::watch::Receiver<u64>,
     given: Arc<virtio::balloon::Given>,
     hotplug: Arc<Hotplug>,
@@ -787,14 +795,14 @@ impl Built {
         let memory = match growth {
             Some(region) => {
                 let plugged = Arc::new(Plugged::new(region, telling.clone()));
-                let slot = maker.add(
+                maker.add(
                     Label {
                         kind: saved::Kind::Memory,
-                        name: "memory".to_owned(),
+                        name: MEMORY.to_owned(),
                     },
                     Box::new(Mem::new(plugged.clone())),
                 )?;
-                Some((slot, plugged))
+                Some(plugged)
             }
             None => None,
         };
@@ -1206,11 +1214,7 @@ impl Vm {
     pub fn size(&self) -> Size {
         Size {
             cpus: u32::try_from(self.presence.count()).unwrap_or(u32::MAX),
-            memory: self.size
-                + self
-                    .memory
-                    .as_ref()
-                    .map_or(0, |(_, plugged)| plugged.plugged()),
+            memory: self.size + self.memory.as_ref().map_or(0, |plugged| plugged.plugged()),
         }
     }
 
@@ -1267,9 +1271,14 @@ impl Vm {
     }
 
     pub fn resize_memory(&self, memory: u64) -> Result<(), Unresizable> {
-        let (slot, plugged) = self.memory.as_ref().ok_or(Unresizable::NoRoom)?;
+        let plugged = self.memory.as_ref().ok_or(Unresizable::NoRoom)?;
         plugged.request((memory.saturating_sub(self.size) / BLOCK * BLOCK).min(plugged.size()));
-        lock(&self.root).config_changed(*slot);
+        {
+            let mut root = lock(&self.root);
+            if let Some(slot) = root.slot_of(saved::Kind::Memory, MEMORY) {
+                root.config_changed(slot);
+            }
+        }
         plugged.settle(EJECT_PATIENCE);
         Ok(())
     }

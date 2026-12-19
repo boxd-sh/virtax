@@ -371,3 +371,124 @@ async fn a_running_machine_grows_and_shrinks_and_carries_on_at_its_size() {
     show(&mut console, &vm, &held, "shrunk after carrying on", 1, GIB).await;
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
 }
+
+/// A machine carried on with a disk plugged into it while it ran (as a
+/// hibernated machine woken, or a move): its memory and processors still grow.
+/// The carrying vmm makes its devices in the machine's order, the plugged disk
+/// among its blocks, so the memory device is made in another slot than the one
+/// the machine knows it in: it must be told of its new size where it is.
+#[cfg(target_arch = "x86_64")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine: needs KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT"]
+async fn a_machine_carried_on_with_a_plugged_disk_still_grows() {
+    let directory = tempfile::tempdir().unwrap();
+    let disk = directory.path().join("boot.ext4");
+    std::fs::copy(wanted("VIRTAX_TRY_ROOT"), &disk).unwrap();
+    let late = directory.path().join("late.img");
+    std::fs::write(&late, vec![7u8; 1 << 20]).unwrap();
+    let boot = BlockName::from("boot");
+    let mut machine = Machine {
+        id: MachineId::from("virtax-inside-resize-plugged"),
+        cpus: 1,
+        memory: Bytes(GIB),
+        most: Most {
+            cpus: 2,
+            memory: Bytes(2 * GIB),
+        },
+        blocks: Blocks {
+            first: Block {
+                name: boot.clone(),
+                volume: VolumeName::from("virtax-inside-resize-plugged"),
+            },
+            rest: Vec::new(),
+        },
+        boot: Boot {
+            by: By::Kernel,
+            block: boot.clone(),
+        },
+        nets: Vec::new(),
+    };
+    let mut fittings = Fittings {
+        seen: None,
+        boot: fitting::Boot::Kernel {
+            kernel: wanted("VIRTAX_TRY_KERNEL").into(),
+            command_line: "console=ttyS0 root=/dev/vda rw init=/init panic=-1".into(),
+            initramfs: None,
+        },
+        taps: [].into(),
+        memory: None,
+        files: [(boot, disk.display().to_string().into())].into(),
+        state: None,
+        assets: None,
+    };
+    let storage = Storage::new(
+        &directory.path().join("no-storage.sock"),
+        tokio::runtime::Handle::current(),
+    );
+    let held = Arc::new(memory::plain(2 * GIB).unwrap());
+    let backing = Backing::File(held.clone());
+    let (mut console, out) = Console::open();
+    let vm = {
+        let (machine, fittings, backing, storage) = (
+            machine.clone(),
+            fittings.clone(),
+            backing.clone(),
+            storage.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            start(&machine, &fittings, &backing, &storage, out, None)
+        })
+        .await
+        .unwrap()
+    };
+    console.wait(UP).await;
+    let late_block = Block {
+        name: BlockName::from("late"),
+        volume: VolumeName::from("late"),
+    };
+    {
+        let (block, late, storage) = (late_block.clone(), late.clone(), storage.clone());
+        let vm = &vm;
+        tokio::task::block_in_place(|| vm.plug_block(&block, Some(&late.into()), &storage))
+            .expect("the disk is plugged");
+    }
+    vm.pause();
+    let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
+        &vm.save().expect("the machine is saved"),
+    ))
+    .unwrap();
+    drop(console);
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+
+    machine.blocks.rest.push(late_block);
+    fittings
+        .files
+        .insert(BlockName::from("late"), late.display().to_string().into());
+    let (mut console, out) = Console::open();
+    let vm = {
+        let (machine, fittings, backing, storage) = (
+            machine.clone(),
+            fittings.clone(),
+            backing.clone(),
+            storage.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            start(&machine, &fittings, &backing, &storage, out, Some(&state))
+        })
+        .await
+        .unwrap()
+    };
+    let vm = Arc::new(vm);
+    let took = resize(&vm, 2, 2 * GIB).await;
+    println!("virtax-try: carried on with a plugged disk, growing to 2 and 2 GiB took {took:?}");
+    show(
+        &mut console,
+        &vm,
+        &held,
+        "carried on with a plugged disk, grown",
+        2,
+        2 * GIB,
+    )
+    .await;
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+}
