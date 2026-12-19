@@ -17,13 +17,16 @@ case "$architecture" in
 # string, its kept configuration and its build IDs carry the compiler's version,
 # so the same compiler gives the same image on any builder.
 x86-64)
-    fragment=$here/config defconfig=x86_64_defconfig image=bzImage made=arch/x86/boot/bzImage words=() targets=(all) default=linux
+    fragment=$here/config defconfig=(x86_64_defconfig) image=bzImage made=arch/x86/boot/bzImage words=() targets=(all) default=linux
     compiler=gcc
     ;;
 arm64)
     # The compiler by its full name, an arm64 builder's too, and no Rust
     # compiler asked about (the guest kernel has no Rust).
-    fragment=$here/config-arm64 defconfig=defconfig default=linux-arm64 image=Image made=arch/arm64/boot/Image
+    # From arm64's defconfig narrowed to a virtual machine's (virt.config: no
+    # SoC platform, none of the subsystems a virt machine cannot use), then
+    # config-arm64, then no modules: the guest is given none but its own.
+    fragment=$here/config-arm64 defconfig=(defconfig virt.config) default=linux-arm64 image=Image made=arch/arm64/boot/Image
     words=(ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- RUSTC=no-rustc) targets=(Image modules)
     compiler=aarch64-linux-gnu-gcc
     ;;
@@ -117,9 +120,10 @@ inside() {
 }
 say "built by $(inside "$compiler" --version | head -n 1)"
 say "configuring"
-inside make -s "${words[@]}" "$defconfig"
+inside make -s "${words[@]}" "${defconfig[@]}"
 inside scripts/kconfig/merge_config.sh -m -Q .config "$fragment" >/dev/null
 inside make -s "${words[@]}" olddefconfig
+[ "$architecture" != arm64 ] || inside make -s "${words[@]}" mod2noconfig
 
 wrong=0
 while IFS= read -r line; do
