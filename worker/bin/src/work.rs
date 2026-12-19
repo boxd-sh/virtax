@@ -6821,9 +6821,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if sent_again {
             tracing::info!(%id, %from, "a machine that moved here and whose memory was lost with this worker's restart is sent again");
             // The switch let go of its regions in the cluster's state; the
-            // worker it moved from says them, and this worker, the one it is
-            // on, tells them to the cluster, which takes them from it alone.
-            if found.regions.is_empty() && !regions.is_empty() {
+            // worker it moved from says them, from the machine it holds, and
+            // this worker, the one it is on, tells them to the cluster, which
+            // takes them from it alone: whenever they are not the record's.
+            if !regions.is_empty() && found.regions != regions {
                 self.parts
                     .cluster
                     .decide(Change::Regions {

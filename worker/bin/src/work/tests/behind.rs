@@ -12,14 +12,14 @@ struct Destination {
 }
 
 async fn destination() -> Destination {
-    destination_as(false).await
+    destination_as(false, Vec::new()).await
 }
 
 /// As [`destination`]; with `restarted`, the machine moved here from
 /// worker-0 before this worker's program started again and lost what was
 /// sent of it: the cluster has it here, arriving, with no regions (the switch
 /// let them go), and this worker keeps it as arriving across its restart.
-async fn destination_as(restarted: bool) -> Destination {
+async fn destination_as(restarted: bool, recorded: Vec<crate::state::Region>) -> Destination {
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -71,6 +71,7 @@ async fn destination_as(restarted: bool) -> Destination {
                     m.arriving = Some("worker-0".into());
                     m.wanted = Phase::Running;
                     m.phase = Phase::Running;
+                    m.regions.clone_from(&recorded);
                 }
             }
         })
@@ -249,8 +250,25 @@ async fn a_worker_that_never_reaches_the_move_s_position_refuses_after_waiting_i
 /// cluster before it makes anything for the machine.
 #[tokio::test]
 async fn a_machine_sent_again_has_its_regions_told_by_the_worker_it_moved_to() {
+    sent_again_with_regions_recorded(Vec::new()).await;
+}
+
+/// A record that has other regions for the machine than those it was sent
+/// with, as one older than the machine the worker it moved from holds, takes
+/// the regions sent: they are told all the same.
+#[tokio::test]
+async fn a_machine_sent_again_whose_record_has_other_regions_has_the_ones_sent_told() {
+    sent_again_with_regions_recorded(vec![crate::state::Region {
+        at: 0,
+        size: 32 * MIB,
+        layers: vec![MemoryLayerName::from("m.0")],
+    }])
+    .await;
+}
+
+async fn sent_again_with_regions_recorded(recorded: Vec<crate::state::Region>) {
     use crate::proto::workers_server::Workers;
-    let here = destination_as(true).await;
+    let here = destination_as(true, recorded).await;
     let asked = || {
         tonic::Request::new(crate::proto::ExpectRequest {
             position: 0,
