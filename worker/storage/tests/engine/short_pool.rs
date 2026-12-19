@@ -1865,3 +1865,88 @@ fn idle_layers_neither_make_the_pool_short_nor_take_its_room() {
     assert!(free(&place) >= KEPT);
     model.check(&disk);
 }
+
+/// A quiet layer at the reserve: segment 0 dead, but pinned by the one
+/// checkpoint written (its other slot has no place); segment 1 with 2 MiB
+/// read from it; a tail of one segment with no place; and no write waiting.
+/// Its one return is kept for the checkpoint's place, so the tail is lent
+/// nothing. Copied into the tail, segment 1 begins nothing and is a second
+/// return: the tail is lent its place, the push passes the log's end, the
+/// checkpoint's place is lent and the checkpoint written, and both are given
+/// back. The layer does so by itself, with no write of the guest's waiting
+/// and no room from outside: everything it wrote reaches the pool.
+#[test]
+fn a_quiet_layer_whose_tail_is_lent_nothing_makes_its_own_room_and_pushes_all() {
+    let place = short_place(16);
+    let volume = VolumeName::from("v");
+    const SIZE: u64 = 8 * MIB;
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let _watch = watch(
+        "a quiet layer whose tail is lent nothing",
+        WATCHED,
+        &place,
+        &[(&source, "v-0")],
+    );
+    let mut model = Model::new(SIZE);
+    source.hold_cleaning(true);
+    // The look held from the start: the layer learns the pool is short only
+    // from a place refused it, and that is the tail's.
+    source.hold_looks(true);
+    // Room above the reserve for three places: segments 0 and 1, and the
+    // first checkpoint's slot. The other slot is never granted its place.
+    fill_to(&place, KEPT + 3);
+    // A MiB a write, three to a segment: segments 0 and 1, and a checkpoint
+    // whose map reaches segment 0.
+    model = mib_writes_within_a_minute(
+        "the first two segments",
+        &source,
+        &disk,
+        model,
+        (0..6u64).map(|at| (at, at + 1)).collect(),
+    );
+    settle(&source);
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let now = stats(&source, "v-0");
+        if now.checkpoint_segments == 1 && now.checkpoint > 0 {
+            break;
+        }
+        moving.goes_on("a checkpoint that reaches segment 0", &now);
+        thread::sleep(Duration::from_millis(5));
+    }
+    // With the cluster's answers held: a MiB that begins the tail, then zeros
+    // over segment 0's data and a MiB of segment 1's, which take no room in
+    // the log.
+    place.record.state.lock().expect("record").grants_held = true;
+    model =
+        mib_writes_within_a_minute("the tail's first MiB", &source, &disk, model, vec![(6, 60)]);
+    model.zero(&disk, 0, 4 * MIB);
+    disk.flush().expect("a flush");
+    assert_eq!(free(&place), KEPT, "the pool is at its reserve");
+    place.record.state.lock().expect("record").grants_held = false;
+    source.hold_looks(false);
+    source.hold_cleaning(false);
+    // Quiet from here: no write of the guest's waits.
+    let quiet = {
+        let mut moving = Moving::traced(&source, "v-0");
+        loop {
+            let now = stats(&source, "v-0");
+            if now.pushed == now.end {
+                break now;
+            }
+            assert_eq!(now.room_wanted, 0, "no write waits: {now:?}");
+            moving.goes_on("the quiet layer pushing all it wrote", &now);
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let now = repaid(&source, "v-0");
+    assert_eq!(now.pushed, now.end, "everything written is pushed: {now:?}");
+    assert_eq!(now.owed, 0, "and all it borrowed given back: {now:?}");
+    assert!(free(&place) >= KEPT, "the reserve is whole again: {now:?}");
+    model.check(&disk);
+    eprintln!("virtax-quiet-layer: {quiet:?}");
+}
