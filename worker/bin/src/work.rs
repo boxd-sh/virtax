@@ -1992,7 +1992,11 @@ struct CannotOpen(String);
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Unopened {
     GivingUp(String),
-    Given(String),
+    /// Given up, while the machine is on its way here from `from`.
+    Given {
+        why: String,
+        from: Option<NodeName>,
+    },
 }
 
 /// Drops by reason as the log says them: `reason=count` each, in order.
@@ -2065,14 +2069,21 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             tracing::info!(%id, "a machine kept as arriving here is no longer on its way here: it is let go");
             self.arriving(&id, false);
         }
+        // Kept for as long as the machine is still on its way here from the
+        // worker it came from: a stop and start of it, or a move here anew,
+        // is never refused for a take-over that failed before.
         lock(&self.unopened).retain(|id, unopened| {
-            let on_its_way = state.machines.get(id).is_some_and(|machine| {
-                machine.on.as_ref() == Some(&node) || machine.moving.as_ref() == Some(&node)
-            });
-            if !on_its_way && matches!(unopened, Unopened::Given(_)) {
-                tracing::info!(%id, "a machine whose disks could not be opened here is no longer on its way here: that is forgotten");
+            let Unopened::Given { from, .. } = unopened else {
+                return true;
+            };
+            let arriving = from.is_some()
+                && state.machines.get(id).is_some_and(|machine| {
+                    machine.on.as_ref() == Some(&node) && machine.arriving == *from
+                });
+            if !arriving {
+                tracing::info!(%id, "a machine whose disks could not be opened here is no longer on its way here from the worker it came from: that is forgotten");
             }
-            on_its_way || matches!(unopened, Unopened::GivingUp(_))
+            arriving
         });
     }
 
@@ -6383,7 +6394,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let ran = tokio::time::timeout(RUNNING_HERE, async {
             loop {
                 match lock(&self.unopened).get(id) {
-                    Some(Unopened::Given(why)) => {
+                    Some(Unopened::Given { why, .. }) => {
                         return Err(anyhow::Error::new(CannotOpen(format!(
                             "machine {id} cannot run here: its disks could not be opened ({why}), and all this worker had of them is let go"
                         ))));
@@ -8114,6 +8125,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         &mut self,
         id: &MachineId,
         volumes: &[VolumeName],
+        from: Option<NodeName>,
         error: &anyhow::Error,
     ) {
         let why = format!("{error:#}");
@@ -8138,7 +8150,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         self.keep_held(durable::Keeping::Synced);
         runs::opening(&self.shared.runs, id, false);
-        lock(&self.shared.unopened).insert(id.clone(), Unopened::Given(why.clone()));
+        lock(&self.shared.unopened).insert(
+            id.clone(),
+            Unopened::Given {
+                why: why.clone(),
+                from,
+            },
+        );
         crate::waiting::says(
             id,
             crate::waiting::Source::Moved,
@@ -8159,7 +8177,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     ) -> anyhow::Result<()> {
         if let Some(unopened) = lock(&self.shared.unopened).get(id) {
             let why = match unopened {
-                Unopened::GivingUp(why) | Unopened::Given(why) => why.clone(),
+                Unopened::GivingUp(why) | Unopened::Given { why, .. } => why.clone(),
             };
             bail!(
                 "its disks could not be opened here, and it is never started here from them: {why}"
@@ -8250,17 +8268,23 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
         };
         if let Err(error) = disks_ready {
+            // The disks first, whatever becomes of giving the machine up: a
+            // TakeOver ordered here may still land.
             if taken_over {
                 lock(&self.shared.unopened)
                     .insert(id.clone(), Unopened::GivingUp(format!("{error:#}")));
+                self.let_go_unopened(id, &volumes, wanted.arriving.clone(), &error)
+                    .await;
             }
             if adopted.is_some() {
                 durable::Window::ends(window);
                 self.shared.end_kept(id).await;
-                self.give_up_machine(id, Leaving::Stays).await?;
-            }
-            if taken_over {
-                self.let_go_unopened(id, &volumes, &error).await;
+                if let Err(not) = self.give_up_machine(id, Leaving::Stays).await {
+                    tracing::warn!(%id, "what this worker made of a machine whose disks it could not open is not given up yet: {not:#}");
+                    return Err(error.context(format!(
+                        "and what was made of it here is not given up yet: {not:#}"
+                    )));
+                }
             }
             return Err(error);
         }

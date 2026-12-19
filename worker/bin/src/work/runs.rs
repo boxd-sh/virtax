@@ -199,6 +199,12 @@ pub fn begin_opening(runs: &Runs, id: &MachineId) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether `id`'s disks are being opened here, asked without answering.
+#[cfg(test)]
+pub fn is_opening(runs: &Runs, id: &MachineId) -> bool {
+    lock(runs).opening.contains(id)
+}
+
 /// `id`'s disks are no longer being opened here.
 pub fn opening(runs: &Runs, id: &MachineId, opening: bool) {
     let mut here = lock(runs);

@@ -41,6 +41,28 @@ async fn handed_over(coming: &mut Coming) {
         .expect("the disk is read up to where it was let go");
 }
 
+/// The switch is agreed, as a switch leaves the machine: on this worker,
+/// arriving from worker-0, its volume open here.
+fn switched_from_worker_0(coming: &Coming) {
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.on = Some("worker-1".into());
+                m.moving = None;
+                m.from = None;
+                m.arriving = Some("worker-0".into());
+                m.phase = Phase::Running;
+                m.wanted = Phase::Running;
+            }
+            if let Some(volume) = state.volumes.get_mut(&VolumeName::from("m.root")) {
+                volume.open = Some("worker-1".into());
+                volume.held = Some("worker-1".into());
+            }
+        })
+        .unwrap();
+}
+
 /// The disk orders of m.root, in the order given.
 fn disk_orders(coming: &Coming) -> Vec<&'static str> {
     coming
@@ -110,7 +132,7 @@ async fn a_take_over_that_fails_is_given_up_and_unfollowed_before_this_worker_sa
         .take_over_fails
         .insert(String::from("m.root"));
     handed_over(&mut coming).await;
-    coming.switched(Phase::Running);
+    switched_from_worker_0(&coming);
     let refused = cannot_run(&mut coming, Duration::from_secs(15)).await;
     let why = crate::work::cannot_run_there(&refused).unwrap_or_default();
     assert!(why.contains("could not be opened"), "{why}");
@@ -153,9 +175,9 @@ async fn a_take_over_that_lands_after_the_wait_is_given_up_before_this_worker_sa
     let lands = Instant::now() + Duration::from_secs(14);
     coming.here.lock().unwrap().take_over_late = Some((String::from("m.root"), lands));
     handed_over(&mut coming).await;
-    coming.switched(Phase::Running);
+    switched_from_worker_0(&coming);
     tokio::time::timeout(Duration::from_secs(5), async {
-        while answer(&coming) != crate::work::runs::Answer::CannotTell {
+        while !crate::work::runs::is_opening(&coming.shared.runs, &MachineId::from("m")) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -206,7 +228,7 @@ async fn a_second_move_after_one_whose_disks_could_not_be_opened_arrives() {
         .take_over_fails
         .insert(String::from("m.root"));
     handed_over(&mut coming).await;
-    coming.switched(Phase::Running);
+    switched_from_worker_0(&coming);
     cannot_run(&mut coming, Duration::from_secs(15)).await;
     coming
         .local
@@ -266,7 +288,7 @@ async fn a_second_move_after_one_whose_disks_could_not_be_opened_arrives() {
     .expect("the second move is expected here");
     coming.sent().await;
     handed_over(&mut coming).await;
-    coming.switched(Phase::Running);
+    switched_from_worker_0(&coming);
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if told_to_run(&mut coming).await.is_ok() {
@@ -277,5 +299,69 @@ async fn a_second_move_after_one_whose_disks_could_not_be_opened_arrives() {
     })
     .await
     .expect("the second move arrives: the machine runs here");
+    coming.end().await;
+}
+
+/// Giving up what was made of the machine here fails (its memory is still in
+/// use): its disks are let go all the same, before, and this worker says it
+/// cannot run it.
+#[tokio::test]
+async fn disks_that_could_not_be_opened_are_let_go_even_when_the_machine_is_not_given_up() {
+    let mut coming = coming_built(Some(built())).await;
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    coming
+        .here
+        .lock()
+        .unwrap()
+        .take_over_fails
+        .insert(String::from("m.root"));
+    coming.memory.0.lock().unwrap().in_use = Some(Arc::new(|| true));
+    handed_over(&mut coming).await;
+    switched_from_worker_0(&coming);
+    cannot_run(&mut coming, Duration::from_secs(30)).await;
+    let orders = disk_orders(&coming);
+    assert!(
+        position(&orders, "give up") < position(&orders, "unfollow"),
+        "{orders:?}"
+    );
+    assert!(!orders.contains(&"resume"), "{orders:?}");
+    coming.memory.0.lock().unwrap().in_use = None;
+    coming.end().await;
+}
+
+/// A person stops and starts the machine (the way out when the worker it
+/// came from answers nobody): it is no longer on its way here from there, and
+/// its start here is no longer refused for the take-over that failed.
+#[tokio::test]
+async fn a_machine_no_longer_arriving_from_where_it_came_is_not_refused_for_a_failed_take_over() {
+    let mut coming = coming_built(Some(built())).await;
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    coming
+        .here
+        .lock()
+        .unwrap()
+        .take_over_fails
+        .insert(String::from("m.root"));
+    handed_over(&mut coming).await;
+    switched_from_worker_0(&coming);
+    cannot_run(&mut coming, Duration::from_secs(15)).await;
+    assert!(lock(&coming.shared.unopened).contains_key(&MachineId::from("m")));
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.arriving = None;
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while lock(&coming.shared.unopened).contains_key(&MachineId::from("m")) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the failed take-over is forgotten once the machine is not arriving from there");
     coming.end().await;
 }
