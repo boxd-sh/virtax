@@ -842,11 +842,10 @@ impl Built {
             )?;
         }
 
-        let hotplug = Arc::new(Hotplug::new(
-            root.clone(),
-            vm.clone(),
-            arch::EVENT_INTERRUPT,
-        ));
+        let hotplug = Arc::new(
+            Hotplug::new(root.clone(), vm.clone(), arch::EVENT_INTERRUPT)
+                .slots_on(arch::SLOTS_INTERRUPT, arch::TAKES_AWAY),
+        );
         let gate = Arc::new(Gate::new(Wanted::Pause, present.clone()));
         let presence = Arc::new(Presence::new(gate.clone(), hotplug.clone(), telling));
         let clock = Arc::new(Mutex::new(arch::Clock::default()));
@@ -1331,6 +1330,13 @@ impl Vm {
         let slot = self.maker.add(label, device)?;
         self.hotplug.plugged(slot)?;
         Ok(())
+    }
+
+    /// Whether a device may be plugged into or taken from this machine while
+    /// it runs: always on x86-64; on arm64 only while its guest module says,
+    /// now, that it takes the slots' changes.
+    pub fn plugs(&self) -> bool {
+        arch::PLUGS || comeback::knows(&self.maker.guest, comeback::KNOWS_SLOTS).unwrap_or(false)
     }
 
     pub fn unplug(&self, kind: saved::Kind, name: &str) -> Result<Ejected, Unplugging> {
