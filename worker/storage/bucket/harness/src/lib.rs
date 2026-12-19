@@ -4,6 +4,7 @@
 //! connection on purpose, behind plain TCP or TLS.
 
 mod metadata;
+pub mod nightly;
 mod proxy;
 pub mod real;
 mod shape;

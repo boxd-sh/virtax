@@ -985,6 +985,14 @@ async fn serve(kind: Option<&str>) -> Result<(), Failure> {
 
 fn main() -> Result<(), Failure> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some("nightly") = args.first().map(String::as_str) {
+        let (endpoint, bucket, prefix, region) = virtax_bucket_harness::nightly::flags(&args)?;
+        let config = virtax_bucket_harness::nightly::config(endpoint.as_deref(), &bucket, &region)?;
+        for (name, value) in virtax_bucket_harness::nightly::run(config, &prefix) {
+            println!("{name}={value}");
+        }
+        return Ok(());
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
