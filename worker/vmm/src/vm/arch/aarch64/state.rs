@@ -160,7 +160,7 @@ pub fn save_chips(_vm: &VmFd, irqchip: &Irqchip) -> anyhow::Result<saved::Chips>
         }
         Irqchip::V2(chip) => {
             let cpus = *chip.cpus.get().context("the GIC was never set up")?;
-            gic_v2::saved::save(chip, cpus)
+            gic_v2::saved::save(chip, cpus)?
         }
     };
     Ok(saved::Chips {

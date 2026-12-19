@@ -199,7 +199,10 @@ pub(super) mod saved {
         places
     }
 
-    fn read(irqchip: &V2, place: &Place) -> Option<u64> {
+    /// A register's value, or none for one this KVM does not read (-ENXIO,
+    /// a register "not yet supported", arm-vgic.rst); any other failure is
+    /// the save's.
+    fn read(irqchip: &V2, place: &Place) -> anyhow::Result<Option<u64>> {
         let mut value = 0u32;
         let mut attribute = kvm_device_attr {
             flags: 0,
@@ -209,25 +212,31 @@ pub(super) mod saved {
         };
         // SAFETY: addr points at a 32-bit value, the width of every vGICv2
         // register (arm-vgic.rst), which outlives the call.
-        unsafe { irqchip.gic.get_device_attr(&mut attribute) }.ok()?;
-        Some(u64::from(value))
+        match unsafe { irqchip.gic.get_device_attr(&mut attribute) } {
+            Ok(()) => Ok(Some(u64::from(value))),
+            Err(error) if error.errno() == libc::ENXIO => Ok(None),
+            Err(error) => Err(anyhow::Error::from(error).context(format!(
+                "cannot read the GICv2's register {:#x} of group {}",
+                place.attribute, place.group
+            ))),
+        }
     }
 
-    /// Every register this KVM reads, in order: one it does not (-ENXIO, a
-    /// register "not yet supported") is left out and so not set back.
-    pub fn save(irqchip: &V2, cpus: u8) -> Vec<GicRegister> {
-        places(cpus)
-            .into_iter()
-            .filter_map(|place| {
-                let value = read(irqchip, &place)?;
-                Some(GicRegister {
+    /// Every register this KVM reads, in order: one it does not (-ENXIO) is
+    /// left out and so not set back.
+    pub fn save(irqchip: &V2, cpus: u8) -> anyhow::Result<Vec<GicRegister>> {
+        let mut saved = Vec::new();
+        for place in places(cpus) {
+            if let Some(value) = read(irqchip, &place)? {
+                saved.push(GicRegister {
                     device: GicDevice::Distributor.into(),
                     group: place.group,
                     attribute: place.attribute,
                     value,
-                })
-            })
-            .collect()
+                });
+            }
+        }
+        Ok(saved)
     }
 
     pub fn restore(irqchip: &V2, saved: &[GicRegister]) -> anyhow::Result<()> {

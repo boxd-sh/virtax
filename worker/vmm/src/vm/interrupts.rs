@@ -27,6 +27,7 @@ pub struct Routes {
     vm: Arc<VmFd>,
     messages: arch::Messages,
     next: AtomicU32,
+    held: Held,
     msi: Mutex<BTreeMap<u32, Msi>>,
 }
 
@@ -38,6 +39,7 @@ impl Routes {
             vm,
             messages,
             next: AtomicU32::new(PINS),
+            held: Held::new(messages.most()),
             msi: Mutex::new(BTreeMap::new()),
         };
         routes.commit(&BTreeMap::new())?;
@@ -48,18 +50,16 @@ impl Routes {
         &self.vm
     }
 
-    /// A line for one more message interrupt: refused in words past the
-    /// most the machine's interrupt controller gives its devices.
-    fn allocate(&self) -> io::Result<u32> {
-        let gsi = self.next.fetch_add(1, Ordering::Relaxed);
-        if let Some(most) = self.messages.most()
-            && gsi - PINS >= most
-        {
-            return Err(io::Error::other(format!(
-                "the machine's devices ask for more than the {most} message interrupts its interrupt controller gives them"
-            )));
-        }
-        Ok(gsi)
+    fn allocate(&self) -> u32 {
+        self.next.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn hold(&self, count: u32) -> io::Result<()> {
+        self.held.hold(count)
+    }
+
+    fn give_back(&self, count: u32) {
+        self.held.give_back(count);
     }
 
     fn commit(&self, msi: &BTreeMap<u32, Msi>) -> io::Result<()> {
@@ -91,6 +91,47 @@ impl Routes {
         }
         if changed && let Err(error) = self.commit(&msi) {
             tracing::warn!(%error, "cannot route interrupts");
+        }
+    }
+}
+
+/// The message interrupts a machine's devices hold now, where its interrupt
+/// controller bounds them: a device takes room for its vectors when it is
+/// made and gives it back when it goes, so a machine that plugs and unplugs
+/// devices is bounded by those it has, never by those it had.
+struct Held {
+    most: Option<u32>,
+    live: AtomicU32,
+}
+
+impl Held {
+    fn new(most: Option<u32>) -> Self {
+        Self {
+            most,
+            live: AtomicU32::new(0),
+        }
+    }
+
+    /// Room for `count` more: refused in words past the most.
+    fn hold(&self, count: u32) -> io::Result<()> {
+        let Some(most) = self.most else {
+            return Ok(());
+        };
+        self.live
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
+                live.checked_add(count).filter(|held| *held <= most)
+            })
+            .map(|_| ())
+            .map_err(|_| {
+                io::Error::other(format!(
+                    "the machine's devices ask for more than the {most} message interrupts its interrupt controller gives them"
+                ))
+            })
+    }
+
+    fn give_back(&self, count: u32) {
+        if self.most.is_some() {
+            self.live.fetch_sub(count, Ordering::Relaxed);
         }
     }
 }
@@ -136,10 +177,11 @@ pub struct Msix {
 
 impl Msix {
     pub fn new(routes: Arc<Routes>, count: u16, device: u32) -> io::Result<Self> {
+        routes.hold(u32::from(count))?;
         let vectors = (0..count)
             .map(|_| {
                 let vector = Vector {
-                    gsi: routes.allocate()?,
+                    gsi: routes.allocate(),
                     event: EventFd::new(EFD_NONBLOCK)?,
                 };
                 routes
@@ -148,7 +190,8 @@ impl Msix {
                     .map_err(io::Error::from)?;
                 Ok(vector)
             })
-            .collect::<io::Result<Vec<_>>>()?;
+            .collect::<io::Result<Vec<_>>>()
+            .inspect_err(|_| routes.give_back(u32::from(count)))?;
         let count = usize::from(count);
         Ok(Self {
             routes,
@@ -373,5 +416,38 @@ impl Drop for Msix {
         }
         self.routes
             .update(self.vectors.iter().map(|vector| (vector.gsi, None)));
+        self.routes
+            .give_back(u32::try_from(self.vectors.len()).unwrap_or(u32::MAX));
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::Held;
+
+    #[test]
+    fn a_bound_counts_the_vectors_held_now_not_those_ever_held() {
+        let held = Held::new(Some(10));
+        for _ in 0..100 {
+            held.hold(6).unwrap();
+            held.give_back(6);
+        }
+        held.hold(6).unwrap();
+        held.hold(4).unwrap();
+        let refused = held.hold(1).unwrap_err().to_string();
+        assert!(
+            refused.contains("more than the 10 message interrupts"),
+            "{refused}"
+        );
+        held.give_back(4);
+        held.hold(4).unwrap();
+    }
+
+    #[test]
+    fn no_bound_refuses_nothing() {
+        let held = Held::new(None);
+        for _ in 0..10 {
+            held.hold(u32::MAX).unwrap();
+        }
     }
 }
