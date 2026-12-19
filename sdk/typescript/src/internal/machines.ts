@@ -303,14 +303,19 @@ function runIn(options: W): W {
   return out;
 }
 
-type Until = { phase: Phase } | "moved";
+/** A phase, or a move to the worker its answer said it was going to (undefined only when the answer did not say). */
+type Until = { phase: Phase } | { moved: NodeName | undefined };
 type Doing = "move" | "hibernation" | "start";
 
 function judged(now: Machine, until: Until, asked: Doing | undefined): Arrival | undefined {
   if (asked !== undefined && now.calledOff?.doing === asked) return { calledOff: now, doing: now.calledOff.doing, why: now.calledOff.why };
-  if (until === "moved") {
+  if ("moved" in until) {
     if (now.wanted !== "running" && now.wanted !== "paused") return { overtaken: now };
-    return now.moving === undefined && (now.phase === "running" || now.phase === "paused") ? { arrived: now } : undefined;
+    // Put on the worker it went to at the switch, it has not got there while that worker holds it as arriving: the worker it came from can still
+    // bring it back, and a move brought back ends in its call-off. Back on the worker it left with no call-off said, as an older worker it left
+    // or a `back` leaves it, it has not got there either, and is read again.
+    const there = until.moved === undefined || now.on === until.moved;
+    return there && now.moving === undefined && now.arriving === undefined && (now.phase === "running" || now.phase === "paused") ? { arrived: now } : undefined;
   }
   if (now.wanted !== until.phase) return { overtaken: now };
   return now.phase === until.phase ? { arrived: now } : undefined;
@@ -611,7 +616,15 @@ export class Machines$ implements Machines {
       ...(options.to !== undefined ? { to: options.to } : {}),
       ...(options.heldStillAtMost !== undefined ? { held_still_at_most: options.heldStillAtMost } : {}),
     };
-    if (options.wait) return this.#arrive(id, () => this.wire.unary("Machine", "Move", request), "moved", "move", options.signal);
+    if (options.wait) {
+      const until: { moved: NodeName | undefined } = { moved: undefined };
+      const ask = async () => {
+        const answer = await this.wire.unary("Machine", "Move", request);
+        until.moved = answer["moving"] || undefined;
+        return answer;
+      };
+      return this.#arrive(id, ask, until, "move", options.signal);
+    }
     return this.out(await this.wire.unary("Machine", "Move", request, options));
   }
 

@@ -140,9 +140,19 @@ fn arrived(machine: &Machine, until: &Until) -> bool {
     match until {
         Until::Phase(wanted) => machine.phase == *wanted,
         Until::Moved(_) => {
-            machine.moving.is_none() && matches!(machine.phase, Phase::Running | Phase::Paused)
+            machine.moving.is_none()
+                && machine.arriving.is_none()
+                && matches!(machine.phase, Phase::Running | Phase::Paused)
         }
     }
+}
+
+/// Whether a read shows the move to `to` landed: the machine on `to` and no longer arriving there, so that the move
+/// can no longer be undone, whether or not a later move takes it on from there; or already arriving elsewhere from
+/// `to`, which it can only be once it had landed there.
+fn landed(machine: &Machine, to: &NodeName) -> bool {
+    let there = machine.on.as_ref() == Some(to) && machine.arriving.is_none();
+    there || machine.arriving.as_ref() == Some(to)
 }
 
 /// A move over without the machine on the worker it was going to, and with
@@ -202,21 +212,21 @@ impl Following {
     /// for. The machine is read once at the start and again whenever an event about it arrives; a lost stream is
     /// followed again from the last event seen.
     ///
-    /// A move is over once the machine was seen on the worker it was going to with no move under way, by a read or by
-    /// the event that it moved there: a drain or another move that takes it on before the next read does not undo a
-    /// move that landed, and its own call-off is not this move's.
+    /// A move is over only by a read that shows it landed: the machine on the worker it was going to and no longer
+    /// arriving there, or arriving elsewhere from there. The event that it moved there is
+    /// said at the switch, while the worker it came from can still bring it back, so it only has the machine read
+    /// again: a move brought back ends in its call-off, never as landed. A drain or another move that takes it on
+    /// from there does not undo a move that landed, and its own call-off is not this move's.
     pub async fn until(mut self, out: Out, doing: &str, until: Until) -> Result<Arrived, Failure> {
         out.status(Status::Doing, doing);
         let mut said: Option<String> = None;
-        let mut landed = false;
         loop {
             let mut machine = self.client.machines().get(self.machine.as_str()).await?;
-            if let Until::Moved(Some(to)) = &until {
-                landed |= machine.moving.is_none() && machine.on.as_ref() == Some(to);
-                if landed {
-                    machine.on = Some(to.clone());
-                    return Ok(Arrived(machine));
-                }
+            if let Until::Moved(Some(to)) = &until
+                && landed(&machine, to)
+            {
+                machine.on = Some(to.clone());
+                return Ok(Arrived(machine));
             }
             if let Some(off) = &machine.called_off
                 && until.called_off_by() == Some(off.doing)
@@ -235,25 +245,21 @@ impl Following {
                     out.status(Status::Doing, &format!("Waiting for: {waiting}"));
                 }
             }
-            let moved = self.next().await?;
-            if let Until::Moved(Some(to)) = &until {
-                landed |= moved.as_ref() == Some(to);
-            }
+            self.next().await?;
         }
     }
 
-    /// The next event about the machine, and the worker it moved to when that is what it says; a call-off ends the
-    /// wait.
-    async fn next(&mut self) -> Result<Option<NodeName>, Failure> {
+    /// Waits for the next event about the machine; a call-off ends the wait.
+    async fn next(&mut self) -> Result<(), Failure> {
         if let Events::Opening(opening) = &mut self.events {
             let opened = opening
                 .await
                 .map_err(|_| Failure::unavailable("the cluster's events could not be followed"))?;
             self.events = Events::Open(Box::new(opened?));
-            return Ok(None);
+            return Ok(());
         }
         let Events::Open(events) = &mut self.events else {
-            return Ok(None);
+            return Ok(());
         };
         loop {
             let event = match events.message().await {
@@ -262,7 +268,7 @@ impl Following {
                     self.events = Events::Open(Box::new(
                         open(&mut self.cluster, Some(&self.machine), self.last).await?,
                     ));
-                    return Ok(None);
+                    return Ok(());
                 }
             };
             self.last = Some(event.at);
@@ -270,10 +276,7 @@ impl Following {
                 Some(What::MachineCalledOff(off)) if off.machine == self.machine => {
                     return Err(called_off(&self.machine, off));
                 }
-                Some(What::MachineMoved(moved)) if moved.machine == self.machine => {
-                    return Ok(Some(NodeName::from(moved.to.as_str())));
-                }
-                Some(what) if about(what, &self.machine) => return Ok(None),
+                Some(what) if about(what, &self.machine) => return Ok(()),
                 _ => {}
             }
         }
