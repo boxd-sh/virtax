@@ -3198,6 +3198,7 @@ struct Recorded {
     local: Local,
     registered: Mutex<Vec<Change>>,
     full: std::sync::atomic::AtomicBool,
+    no_piece: Mutex<Option<String>>,
 }
 
 impl Cluster for Recorded {
@@ -3220,6 +3221,10 @@ impl Cluster for Recorded {
     fn register(&self, change: Change) {
         self.registered.lock().unwrap().push(change.clone());
         self.local.register(change);
+    }
+
+    fn no_piece(&self) -> Option<String> {
+        self.no_piece.lock().unwrap().clone()
     }
 
     async fn decide(&self, change: Change) -> Result<(), String> {
@@ -3265,6 +3270,7 @@ fn recorded(directory: &Path) -> Arc<Recorded> {
         .unwrap(),
         registered: Mutex::new(Vec::new()),
         full: std::sync::atomic::AtomicBool::new(false),
+        no_piece: Mutex::new(None),
     })
 }
 

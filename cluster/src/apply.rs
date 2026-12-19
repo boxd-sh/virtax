@@ -5270,6 +5270,7 @@ mod registries;
 mod room;
 /// The size of the pieces the cluster hands a pool volume out in, one to a worker at a time.
 pub use room::PIECE as POOL_PIECE;
+pub use room::no_piece;
 #[cfg(test)]
 mod room_tests;
 mod switch;

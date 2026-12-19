@@ -1,5 +1,5 @@
 use super::{Answer, Applied, Refusal, given, malformed, proto, worker_at};
-use crate::state::{Pool, PoolSize, PoolSizes, Pools, State};
+use crate::state::{Members, Pool, PoolSize, PoolSizes, Pools, State, is_worker};
 
 pub const PIECE: u64 = 64 << 30;
 
@@ -62,6 +62,58 @@ fn free_pieces(state: &State, pool: &str, size: u64) -> Vec<proto::PoolStretch> 
         })
         .filter(|piece| !taken.iter().any(|stretch| overlaps(piece, stretch)))
         .collect()
+}
+
+/// Why the worker `node` is given no room of the pool, in words, when it is
+/// that it holds no piece of the pool and the cluster has none left to hand
+/// out: each worker writes only into pieces handed to it, so a worker with
+/// none waits until another gives one back. None for any other worker, and
+/// while some piece is left.
+pub fn no_piece(state: &State, node: &str) -> Option<String> {
+    let holds = state
+        .table::<Pools>()
+        .get(&String::from(node))
+        .is_some_and(|pool| !pool.pool().stretches.is_empty());
+    let volumes: Vec<(&str, u64)> = state
+        .table::<PoolSizes>()
+        .in_order()
+        .map(|size| (size.volume.as_str(), size.size))
+        .collect();
+    let left = volumes
+        .iter()
+        .any(|(pool, size)| !free_pieces(state, pool, *size).is_empty());
+    if holds || left || volumes.is_empty() {
+        return None;
+    }
+    let workers = state
+        .table::<Members>()
+        .in_order()
+        .filter(|member| is_worker(member))
+        .count();
+    let pool = match volumes.as_slice() {
+        [(name, size)] => format!("the pool volume {name} of {}", in_gib(*size)),
+        many => format!(
+            "the pool's {} volumes, {} in all,",
+            many.len(),
+            in_gib(many.iter().map(|(_, size)| size).sum())
+        ),
+    };
+    let verb = match volumes.len() {
+        1 => "is",
+        _ => "are",
+    };
+    Some(format!(
+        "{pool} {verb} shared by {workers} workers, and each needs a piece of {} of its own",
+        in_gib(PIECE)
+    ))
+}
+
+fn in_gib(bytes: u64) -> String {
+    const GIB: u64 = 1 << 30;
+    match bytes % GIB {
+        0 => format!("{} GiB", bytes / GIB),
+        rest => format!("{}.{} GiB", bytes / GIB, rest * 10 / GIB),
+    }
 }
 
 pub fn wanted(state: &mut State, report: proto::reported::RoomWanted) -> Applied {
