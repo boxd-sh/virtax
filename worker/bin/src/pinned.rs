@@ -1,7 +1,9 @@
 //! What of the pinned disks and points this worker keeps on its own disk.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use crate::cluster::Cluster;
+use crate::link::{Link, LocalLayer, Order, PinnedHere};
 use crate::names::{PointId, VolumeName};
 use crate::state::{AnyLayer, State};
 
@@ -64,6 +66,112 @@ fn disk(state: &State, volume: &VolumeName, kept: &mut BTreeSet<AnyLayer>) {
             .cloned()
             .map(AnyLayer::Disk),
     );
+}
+
+/// What the link to the storage server says about pins, as it stands.
+pub struct Said<'a> {
+    pub conversation: u64,
+    pub keeps_pins: bool,
+    pub pinned: &'a BTreeMap<AnyLayer, PinnedHere>,
+}
+
+/// What this worker has ordered its storage server to keep pinned, on the
+/// conversation it ordered it on.
+#[derive(Debug, Default)]
+pub struct Pinning {
+    conversation: Option<u64>,
+    sent: BTreeSet<AnyLayer>,
+    unpinned: BTreeSet<AnyLayer>,
+}
+
+impl Pinning {
+    /// The orders that bring the storage server to keep exactly `wanted`
+    /// pinned: nothing to a server that did not say it keeps pins; all of it
+    /// on each new conversation, since a server started again may have lost
+    /// what it was told; else what joined and what left. What the server says
+    /// it keeps pinned and is not wanted, as one left pinned while this
+    /// worker's program was not running, is unpinned once a conversation.
+    pub fn orders(&mut self, wanted: &BTreeSet<AnyLayer>, said: &Said<'_>) -> Vec<Order> {
+        if !said.keeps_pins {
+            self.conversation = None;
+            return Vec::new();
+        }
+        if self.conversation != Some(said.conversation) {
+            self.conversation = Some(said.conversation);
+            self.sent.clear();
+            self.unpinned.clear();
+        }
+        let pin: BTreeSet<AnyLayer> = wanted.difference(&self.sent).cloned().collect();
+        let unpin: BTreeSet<AnyLayer> = self
+            .sent
+            .iter()
+            .chain(said.pinned.keys())
+            .filter(|kept| !wanted.contains(*kept) && !self.unpinned.contains(*kept))
+            .cloned()
+            .collect();
+        self.unpinned.retain(|kept| !wanted.contains(kept));
+        self.unpinned.extend(unpin.iter().cloned());
+        self.sent.clone_from(wanted);
+        let mut orders = Vec::new();
+        if !pin.is_empty() {
+            let (layers, states) = split(pin);
+            orders.push(Order::Pin { layers, states });
+        }
+        if !unpin.is_empty() {
+            let (layers, states) = split(unpin);
+            orders.push(Order::Unpin { layers, states });
+        }
+        orders
+    }
+}
+
+/// Keeps the storage server pinning exactly what `wanted` says of the
+/// cluster's state, as the state changes and as the link to the storage server
+/// starts again, until `stop`.
+pub async fn keep<C: Cluster>(
+    cluster: &C,
+    link: &Link,
+    wanted: impl Fn(&State) -> BTreeSet<AnyLayer>,
+    stop: tokio_util::sync::CancellationToken,
+) {
+    let mut agreed = cluster.changes();
+    let mut heard = link.heard.changes();
+    let mut pinning = Pinning::default();
+    loop {
+        let kept = wanted(&cluster.state());
+        let conversation = link.heard.conversation();
+        let orders = link.heard.read(|heard| {
+            pinning.orders(
+                &kept,
+                &Said {
+                    conversation,
+                    keeps_pins: heard.keeps_pins,
+                    pinned: &heard.pinned,
+                },
+            )
+        });
+        for order in orders {
+            link.order(order);
+        }
+        tokio::select! {
+            () = stop.cancelled() => return,
+            _ = agreed.changed() => {}
+            _ = heard.changed() => {}
+        }
+    }
+}
+
+fn split(kept: BTreeSet<AnyLayer>) -> (Vec<LocalLayer>, Vec<PointId>) {
+    let mut layers = Vec::new();
+    let mut states = Vec::new();
+    for kept in kept {
+        match kept {
+            AnyLayer::Disk(layer) => layers.push(LocalLayer::Disk(layer)),
+            AnyLayer::Memory(layer) => layers.push(LocalLayer::Memory(layer)),
+            AnyLayer::State(point) => states.push(point),
+        }
+    }
+    (layers, states)
 }
 
 #[cfg(test)]
@@ -246,6 +354,126 @@ mod tests {
                 &[Pinned::Disk("gone".into()), Pinned::Point("gone".into()),],
             )
             .is_empty()
+        );
+    }
+
+    fn wanted(kept: &[AnyLayer]) -> BTreeSet<AnyLayer> {
+        kept.iter().cloned().collect()
+    }
+
+    fn said(conversation: u64, pinned: &BTreeMap<AnyLayer, PinnedHere>) -> Said<'_> {
+        Said {
+            conversation,
+            keeps_pins: true,
+            pinned,
+        }
+    }
+
+    fn pin(layers: &[&str], states: &[&str]) -> Order {
+        Order::Pin {
+            layers: layers
+                .iter()
+                .map(|layer| LocalLayer::Disk((*layer).into()))
+                .collect(),
+            states: states.iter().map(|point| (*point).into()).collect(),
+        }
+    }
+
+    fn unpin(layers: &[&str], states: &[&str]) -> Order {
+        Order::Unpin {
+            layers: layers
+                .iter()
+                .map(|layer| LocalLayer::Disk((*layer).into()))
+                .collect(),
+            states: states.iter().map(|point| (*point).into()).collect(),
+        }
+    }
+
+    fn disk(name: &str) -> AnyLayer {
+        AnyLayer::Disk(name.into())
+    }
+
+    #[test]
+    fn a_server_that_did_not_say_it_keeps_pins_is_sent_none_and_all_once_it_says_so() {
+        let mut pinning = Pinning::default();
+        let nothing = BTreeMap::new();
+        let wanted = wanted(&[disk("image"), AnyLayer::State("p".into())]);
+        let older = Said {
+            keeps_pins: false,
+            ..said(1, &nothing)
+        };
+        assert!(pinning.orders(&wanted, &older).is_empty());
+        assert_eq!(
+            pinning.orders(&wanted, &said(1, &nothing)),
+            vec![pin(&["image"], &["p"])]
+        );
+        assert!(
+            pinning.orders(&wanted, &said(1, &nothing)).is_empty(),
+            "said once"
+        );
+    }
+
+    #[test]
+    fn what_joins_is_pinned_and_what_leaves_is_unpinned() {
+        let mut pinning = Pinning::default();
+        let nothing = BTreeMap::new();
+        pinning.orders(&wanted(&[disk("image"), disk("base")]), &said(1, &nothing));
+        assert_eq!(
+            pinning.orders(&wanted(&[disk("image"), disk("app")]), &said(1, &nothing)),
+            vec![pin(&["app"], &[]), unpin(&["base"], &[])]
+        );
+        assert_eq!(
+            pinning.orders(&wanted(&[]), &said(1, &nothing)),
+            vec![unpin(&["app", "image"], &[])],
+            "a worker dropped from a pin, or a pin taken away, unpins all of it"
+        );
+    }
+
+    #[test]
+    fn a_new_conversation_is_told_everything_again() {
+        let mut pinning = Pinning::default();
+        let nothing = BTreeMap::new();
+        let wanted = wanted(&[disk("image")]);
+        pinning.orders(&wanted, &said(1, &nothing));
+        assert_eq!(
+            pinning.orders(&wanted, &said(2, &nothing)),
+            vec![pin(&["image"], &[])]
+        );
+    }
+
+    #[test]
+    fn what_the_server_keeps_pinned_and_is_not_wanted_is_unpinned_once() {
+        let mut pinning = Pinning::default();
+        let pinned = BTreeMap::from([
+            (disk("image"), PinnedHere::Whole),
+            (disk("gone"), PinnedHere::Lacking { room: 0 }),
+        ]);
+        let wanted = wanted(&[disk("image")]);
+        assert_eq!(
+            pinning.orders(&wanted, &said(1, &pinned)),
+            vec![pin(&["image"], &[]), unpin(&["gone"], &[])]
+        );
+        assert!(pinning.orders(&wanted, &said(1, &pinned)).is_empty());
+        assert_eq!(
+            pinning.orders(&wanted, &said(2, &pinned)),
+            vec![pin(&["image"], &[]), unpin(&["gone"], &[])],
+            "and again on the next conversation, where it says so again"
+        );
+    }
+
+    #[test]
+    fn what_was_unpinned_and_is_wanted_again_is_pinned_again() {
+        let mut pinning = Pinning::default();
+        let nothing = BTreeMap::new();
+        pinning.orders(&wanted(&[disk("image")]), &said(1, &nothing));
+        pinning.orders(&wanted(&[]), &said(1, &nothing));
+        assert_eq!(
+            pinning.orders(&wanted(&[disk("image")]), &said(1, &nothing)),
+            vec![pin(&["image"], &[])]
+        );
+        assert_eq!(
+            pinning.orders(&wanted(&[]), &said(1, &nothing)),
+            vec![unpin(&["image"], &[])]
         );
     }
 }

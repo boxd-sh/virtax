@@ -109,6 +109,17 @@ pub enum Order {
         size: u64,
     },
     Forget(Vec<LocalLayer>),
+    /// Keep these layers and points' states whole on this worker's own disk,
+    /// whatever its room; only to a server that said it keeps pins.
+    Pin {
+        layers: Vec<LocalLayer>,
+        states: Vec<PointId>,
+    },
+    /// Keep these as anything in the pool again: while there is room.
+    Unpin {
+        layers: Vec<LocalLayer>,
+        states: Vec<PointId>,
+    },
     Local,
     /// The storage server's store, new to it, is known, once each of
     /// `volumes` (those open here) is looked at against it.
@@ -224,9 +235,21 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 layers: layers.into_iter().map(Into::into).collect(),
             }),
             Order::Local => O::Local(wire::OrderLocal {}),
+            Order::Pin { layers, states } => O::Pin(wire::OrderPin {
+                layers: layers.into_iter().map(Into::into).collect(),
+                states: states.into_iter().map(|point| point.0).collect(),
+            }),
+            Order::Unpin { layers, states } => O::Unpin(wire::OrderUnpin {
+                layers: layers.into_iter().map(Into::into).collect(),
+                states: states.into_iter().map(|point| point.0).collect(),
+            }),
         }),
         trace,
     }
+}
+
+fn local_layers(layers: Vec<wire::AnyLayer>) -> Result<Vec<LocalLayer>, ()> {
+    layers.into_iter().map(LocalLayer::try_from).collect()
 }
 
 impl TryFrom<wire::Ordered> for Order {
@@ -302,7 +325,14 @@ impl TryFrom<wire::Ordered> for Order {
                 store: known.store,
                 volumes: known.volumes.into_iter().map(VolumeName::from).collect(),
             },
-            O::Pin(_) | O::Unpin(_) => return Err(()),
+            O::Pin(pin) => Order::Pin {
+                layers: local_layers(pin.layers)?,
+                states: pin.states.into_iter().map(PointId::from).collect(),
+            },
+            O::Unpin(unpin) => Order::Unpin {
+                layers: local_layers(unpin.layers)?,
+                states: unpin.states.into_iter().map(PointId::from).collect(),
+            },
         })
     }
 }
@@ -345,6 +375,12 @@ pub struct Heard {
     /// build before would refuse one as an order of no kind, taken for a
     /// release it does not know.
     pub keeps_logs: bool,
+    /// Whether the storage server said it takes Pin and Unpin: one of a build
+    /// before would refuse either as an order of no kind.
+    pub keeps_pins: bool,
+    /// How far each layer or point's state ordered pinned is on this worker's
+    /// own disk, as the storage server last told it on this link.
+    pub pinned: BTreeMap<crate::state::AnyLayer, PinnedHere>,
     /// The released volumes taken back since they were last ordered.
     pub resumed: BTreeSet<VolumeName>,
     /// The volumes taken over here that the storage server holds released
@@ -456,7 +492,19 @@ impl Heard {
         self.store = None;
         self.server_holds = None;
         self.keeps_logs = false;
+        self.keeps_pins = false;
+        self.pinned.clear();
     }
+}
+
+/// How far something ordered pinned is on this worker's own disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinnedHere {
+    Whole,
+    /// Not all of it yet: being fetched, or short of this much room.
+    Lacking {
+        room: u64,
+    },
 }
 
 pub struct Hearing {
@@ -536,6 +584,8 @@ impl Order {
             Order::Grow { .. }
             | Order::KnownStore { .. }
             | Order::Forget(_)
+            | Order::Pin { .. }
+            | Order::Unpin { .. }
             | Order::Local
             | Order::Unfollow(_)
             | Order::KeepLog { .. } => false,
@@ -559,6 +609,8 @@ impl Order {
             | Order::Follow { .. }
             | Order::TakeOver { .. }
             | Order::Unfollow(_)
+            | Order::Pin { .. }
+            | Order::Unpin { .. }
             | Order::KeepLog { .. } => true,
             Order::Freeze { .. }
             | Order::Save(_)
@@ -679,6 +731,13 @@ impl Hearing {
     fn change(&self, change: impl FnOnce(&mut Heard)) {
         change(&mut self.heard.lock().expect("what was heard is not poisoned"));
         self.changed.send_modify(|generation| *generation += 1);
+    }
+
+    /// Which conversation with the storage server this is: it grows each time
+    /// the two start to talk again.
+    pub fn conversation(&self) -> u64 {
+        self.conversations
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn read<T>(&self, look: impl FnOnce(&Heard) -> T) -> T {
@@ -909,6 +968,8 @@ impl Link {
             | Order::Grow { .. }
             | Order::KnownStore { .. }
             | Order::Forget(_)
+            | Order::Pin { .. }
+            | Order::Unpin { .. }
             | Order::Local
             | Order::KeepLog { .. } => {}
         }
@@ -1240,6 +1301,19 @@ async fn hear<C: Cluster>(
                         heard.warm.insert(volume);
                     });
                 }
+                T::Pinned(pinned) => match layer(pinned.of) {
+                    Some(of) => {
+                        let here = match pinned.whole {
+                            true => PinnedHere::Whole,
+                            false => PinnedHere::Lacking { room: pinned.lacks },
+                        };
+                        tracing::info!(%of, ?here, "told how far something pinned is here");
+                        heard.change(|heard| {
+                            heard.pinned.insert(of, here);
+                        });
+                    }
+                    None => tracing::warn!("told how far something pinned is, without saying what"),
+                },
                 T::Behind(behind) => {
                     tracing::error!(
                         volume = behind.volume,
@@ -1341,6 +1415,7 @@ async fn hear<C: Cluster>(
                     tracing::info!(?sizes, "told the pool volumes' sizes");
                     heard.change(|heard| {
                         heard.keeps_logs = sizes.keeps_logs;
+                        heard.keeps_pins = sizes.keeps_pins;
                         let ordered = heard
                             .store
                             .as_ref()
@@ -2008,6 +2083,8 @@ mod keeps_logs_tests;
 mod known_tests;
 #[cfg(test)]
 mod own_left_tests;
+#[cfg(test)]
+mod pins_tests;
 
 #[cfg(test)]
 mod tests {
