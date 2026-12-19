@@ -459,6 +459,8 @@ pub async fn run(
                 .map(|at| at.to_string())
                 .unwrap_or_default()
         );
+    } else {
+        crate::firewall::look(&spec, &hosts).await;
     }
     let changes_a_running_cluster =
         first_run_or_lost_key(&spec, &mut state, changes_a_running_cluster, &ours).await?;
@@ -2600,6 +2602,9 @@ fn print_dry_run(spec: &ClusterSpec, state: &ClusterState, rendered: &RenderedCl
     println!("  control: {} node(s)", rendered.controls.len());
     println!("  worker:  {} node(s)", rendered.workers.len());
     println!("  ingress: {} node(s)", rendered.ingress.len());
+    for line in crate::firewall::dry_run(spec) {
+        println!("{line}");
+    }
     if !(rendered.workers.is_empty() && rendered.ingress.is_empty()) {
         println!(
             "  forwarding: turned on where it is off on each worker's and ingress node's host (net.ipv4.ip_forward = 1, kept by /etc/sysctl.d/60-virtax-forward.conf); a host that forwards already is left as it is"
