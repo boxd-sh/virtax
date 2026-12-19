@@ -125,9 +125,8 @@ export function diskArea(ctx: Ctx): Api["disk"] {
         const disk = world.disks.find((each) => each.id === request.disk);
         if (!disk) return noSuchDisk(request.disk);
         if (!disk.ready) return { failure: "conflict" as const, reason: "it is still being made" as const, disk: disk.id };
-        if (disk.pinned) return disk;
         const architecture = disk.architecture;
-        const pinned = pinning(world, architecture, disk.size);
+        const pinned = pinning(world, architecture, disk.size, request.on, disk.pinned);
         if ("failure" in pinned) return pinned;
         disk.pinned = pinned;
         changed(world, "disk", disk.id);

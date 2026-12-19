@@ -42,6 +42,6 @@ export function counted(count: number, one: string, many: string): string {
 export function pinnedOn(pinned: Pinned | undefined): string {
   if (!pinned) return "No";
   if (pinned.workers === 0) return "No worker of its architecture yet";
-  const where = pinned.on.length === pinned.workers ? "On every worker" : `On ${pinned.on.length} of ${pinned.workers} workers`;
+  const where = pinned.on.length === pinned.workers && !pinned.to ? "On every worker" : `On ${pinned.on.length} of ${pinned.workers} workers`;
   return pinned.waiting ? `${where}: ${pinned.waiting}` : where;
 }

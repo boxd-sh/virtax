@@ -32,10 +32,9 @@ export function pointArea(ctx: Ctx): Api["point"] {
         const point = world.points.find((each) => each.id === request.point);
         if (!point) return noSuchPoint(request.point);
         if (!point.ready) return { failure: "conflict" as const, reason: "it is still being made" as const, point: point.id };
-        if (point.pinned) return point;
         const architecture = needed(point);
         const disks = point.disks.reduce((sum, held) => sum + (world.disks.find((disk) => disk.id === held.disk)?.size ?? 0), 0);
-        const pinned = pinning(world, architecture, point.shape.memory + disks);
+        const pinned = pinning(world, architecture, point.shape.memory + disks, request.on, point.pinned);
         if ("failure" in pinned) return pinned;
         point.pinned = pinned;
         changed(world, "point", point.id);
