@@ -473,7 +473,9 @@ impl Engine {
         tail: &Tail,
         until_resumed: bool,
     ) -> Result<Arc<Disk>, EngineError> {
-        self.asking_again(volume, || self.take_over_once(volume, tail, until_resumed))
+        self.asking_again(volume, super::TAKEN_OVER_ASKED_AGAIN_MOST, || {
+            self.take_over_once(volume, tail, until_resumed)
+        })
     }
 
     fn take_over_once(

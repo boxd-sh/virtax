@@ -602,22 +602,28 @@ impl Engine {
     }
 
     fn warm_as(&self, volume: &VolumeName, until_resumed: bool) -> Result<Arc<Disk>, EngineError> {
-        self.asking_again(volume, || self.warm_as_once(volume, until_resumed))
+        self.asking_again(volume, ASKED_AGAIN_MOST, || {
+            self.warm_as_once(volume, until_resumed)
+        })
     }
 
     /// Opens with `open`, tried again, the volume asked again each time, while
     /// it is refused for segments with no place (a view behind names them
-    /// once it catches up), for at most [`ASKED_AGAIN_MOST`]: said at info
-    /// when it opens after a wait, and refused for good after it, naming them.
+    /// once it catches up), for at most `most` (shortened for a test): said
+    /// at info when it opens after a wait, and refused for good after it,
+    /// naming them.
     pub(super) fn asking_again<T>(
         &self,
         volume: &VolumeName,
+        most: Duration,
         mut open: impl FnMut() -> Result<T, EngineError>,
     ) -> Result<T, EngineError> {
-        let most = *self
-            .asked_again_most
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let most = most.min(
+            *self
+                .asked_again_most
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
         let started = Instant::now();
         let mut lacked: Option<Vec<u32>> = None;
         loop {
@@ -2516,6 +2522,10 @@ pub(super) fn refuse_unplaced(name: &LayerName, layer: &Layer) -> Result<(), Eng
 /// volume asked again each time: a view behind names them once it catches
 /// up; a layer that lost them is refused after it.
 const ASKED_AGAIN_MOST: Duration = Duration::from_secs(30);
+/// As [`ASKED_AGAIN_MOST`], for a take-over: well under what the worker
+/// waits for a moved machine's disks (10 s), so that a take-over never opens
+/// after the worker stopped waiting for it.
+pub(super) const TAKEN_OVER_ASKED_AGAIN_MOST: Duration = Duration::from_secs(5);
 /// How long between two tries of such an open.
 const ASKED_AGAIN_EVERY: Duration = Duration::from_secs(1);
 

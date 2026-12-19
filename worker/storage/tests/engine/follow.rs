@@ -3752,3 +3752,134 @@ fn a_segment_given_back_after_the_followers_last_look_is_never_given_back_again_
     destination.stop();
     source.stop();
 }
+
+/// v-0 written on worker-0 in distinct MiBs (every segment stays reached)
+/// and checkpointed past its first segment, followed on worker-1, then let
+/// go of for a switch to it: the model, the source, the follower, the tail
+/// it was let go at, and segment 0's place with what the record has there.
+#[allow(clippy::type_complexity)]
+fn followed_then_let_go(
+    place: &Place,
+) -> (
+    Model,
+    Arc<Engine>,
+    Arc<Engine>,
+    virtax_storage::engine::Released,
+    (PoolName, u64),
+    Use,
+) {
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    for at in 0..12u64 {
+        model.write(&disk, at * MIB, &pattern(at + 1, MIB as usize));
+    }
+    disk.flush().expect("a flush");
+    settle(&source);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while source
+        .log_stats(&LayerName::from("v-0"))
+        .is_none_or(|stats| stats.checkpoint < place.segment)
+    {
+        assert!(Instant::now() < deadline, "a checkpoint past segment 0");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let (_, on, at) = source
+        .log_places(&LayerName::from("v-0"))
+        .into_iter()
+        .find(|(ordinal, _, _)| *ordinal == 0)
+        .expect("segment 0 of the log has a place");
+    let destination = place.worker("worker-1");
+    destination
+        .follow(&volume, Some(pushed(place, "v-0")))
+        .expect("a follow");
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(place, "v-0", "worker-0", "worker-1");
+    let usage = place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .segments
+        .iter()
+        .find(|segment| segment.on == on && segment.at == at)
+        .map(|segment| segment.usage.clone())
+        .expect("the place in the record");
+    (model, source, destination, released, (on, at), usage)
+}
+
+/// A take-over while segment 0 of the log, which the follower's map reaches
+/// below where it read from, has no place in the worker's first answers (a
+/// view behind): tried again, the volume asked again, it opens once a later
+/// answer names it, and reads as written.
+#[test]
+fn a_take_over_whose_segment_has_no_place_in_the_first_answers_opens_once_a_later_one_names_it() {
+    let place = Place::small();
+    let (model, source, destination, released, lost, usage) = followed_then_let_go(&place);
+    record_at(&place, &lost, Use::Free);
+    let asked = place.record.state.lock().expect("record").volume_asks;
+    let giving = {
+        let state = Arc::clone(&place.record.state);
+        let lost = lost.clone();
+        thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while state.lock().expect("record").volume_asks == asked {
+                assert!(Instant::now() < deadline, "the volume is asked");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let mut state = state.lock().expect("record");
+            for segment in &mut state.segments {
+                if segment.on == lost.0 && segment.at == lost.1 {
+                    segment.usage = usage.clone();
+                }
+            }
+        })
+    };
+    let taken = destination
+        .take_over(&VolumeName::from("v"), &released.tail, false)
+        .expect("taken over once the place is named");
+    giving.join().expect("the place given in a later answer");
+    model.check(&taken);
+    source
+        .give_up_volume(&VolumeName::from("v"))
+        .expect("given up");
+}
+
+/// The same take-over when the place is never named: refused at the bound,
+/// naming the segment, and the follower is left as it was: once the place is
+/// named, a second take-over opens and reads as written.
+#[test]
+fn a_take_over_whose_segment_never_has_a_place_is_refused_at_the_bound_and_can_be_taken_over_again()
+{
+    let place = Place::small();
+    let (model, source, destination, released, lost, usage) = followed_then_let_go(&place);
+    record_at(&place, &lost, Use::Free);
+    destination.asking_again_at_most(Duration::from_secs(1));
+    let asked = place.record.state.lock().expect("record").volume_asks;
+    match destination.take_over(&VolumeName::from("v"), &released.tail, false) {
+        Err(EngineError::Unplaced { layer, segments }) => {
+            assert_eq!(layer, LayerName::from("v-0"));
+            assert_eq!(segments, vec![0], "the segment is named");
+        }
+        Ok(_) => panic!("taken over with a segment no place holds"),
+        Err(other) => panic!("refused, but not for what it lacks: {other}"),
+    }
+    assert!(
+        place.record.state.lock().expect("record").volume_asks > asked + 1,
+        "the volume is asked again before the take-over is refused"
+    );
+    record_at(&place, &lost, usage);
+    let taken = destination
+        .take_over(&VolumeName::from("v"), &released.tail, false)
+        .expect("the follower, as it was, is taken over once the place is named");
+    model.check(&taken);
+    source
+        .give_up_volume(&VolumeName::from("v"))
+        .expect("given up");
+}
