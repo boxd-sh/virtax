@@ -99,8 +99,14 @@ impl Rig {
         by: Instant,
     ) -> Result<ETag, Failure> {
         wait(|done| {
-            self.objects
-                .write(key, Bytes::from_static(data), condition, by, done)
+            self.objects.write(
+                key,
+                Bytes::from_static(data),
+                condition,
+                virtax_bucket::Tried::First,
+                by,
+                done,
+            )
         })
     }
 }
@@ -185,6 +191,7 @@ fn a_create_that_went_through_before_its_answer_was_cut_is_ours() {
         "p/a",
         Bytes::from_static(b"ours"),
         Condition::IfAbsent,
+        virtax_bucket::Tried::First,
         by,
         Box::new(move |written| {
             let _ = send.send(written);
@@ -204,6 +211,7 @@ fn a_create_that_went_through_before_its_answer_was_cut_is_ours() {
         "p/b",
         Bytes::from_static(b"ours"),
         Condition::IfAbsent,
+        virtax_bucket::Tried::First,
         by,
         Box::new(move |written| {
             let _ = send.send(written);
@@ -266,11 +274,54 @@ fn a_store_out_of_reach_is_gone_by_the_deadline() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let by = Instant::now() + Duration::from_millis(400);
-    let written =
-        wait(|done| objects.write("p/a", Bytes::from_static(b"x"), Condition::Always, by, done));
+    let written = wait(|done| {
+        objects.write(
+            "p/a",
+            Bytes::from_static(b"x"),
+            Condition::Always,
+            virtax_bucket::Tried::First,
+            by,
+            done,
+        )
+    });
     assert!(matches!(written, Err(Failure::Gone(_))), "{written:?}");
     assert!(
         Instant::now() <= by + Duration::from_millis(100),
         "a retry that could not end in time is not waited for"
+    );
+}
+
+#[test]
+fn a_write_asked_again_is_settled_by_reading_back() {
+    let rig = rig(Faults::default());
+    let again = |data: &'static [u8]| {
+        wait(|done| {
+            rig.objects.write(
+                "p/a",
+                Bytes::from_static(data),
+                Condition::IfAbsent,
+                virtax_bucket::Tried::Again,
+                soon(),
+                done,
+            )
+        })
+    };
+    let first = rig
+        .write("p/a", b"ours", Condition::IfAbsent)
+        .expect("written");
+    assert_eq!(
+        rig.write("p/a", b"ours", Condition::IfAbsent),
+        Err(Failure::Refused),
+        "asked for the first time, the 412 refuses it"
+    );
+    assert_eq!(
+        again(b"ours"),
+        Ok(first),
+        "asked again, the object holds these bytes: taken"
+    );
+    assert_eq!(
+        again(b"other"),
+        Err(Failure::Refused),
+        "another writer's bytes: refused"
     );
 }

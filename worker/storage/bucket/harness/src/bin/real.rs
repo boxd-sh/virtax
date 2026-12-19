@@ -423,7 +423,17 @@ async fn tail(store: &Store, written: &mut Vec<Key>, out: &mut String) -> Result
         let body = whole.slice(..usize::try_from(step * TAIL_STEP).unwrap_or(0));
         let condition = tag.take().map_or(Condition::Always, Condition::IfMatch);
         let at = Instant::now();
-        tag = Some(fetcher.store(&key, body, &condition, at + DEADLINE).await?);
+        tag = Some(
+            fetcher
+                .store(
+                    &key,
+                    body,
+                    &condition,
+                    virtax_bucket::Tried::First,
+                    at + DEADLINE,
+                )
+                .await?,
+        );
         took.push(at.elapsed());
     }
     let all = started.elapsed().as_secs_f64();
@@ -450,12 +460,25 @@ async fn tail(store: &Store, written: &mut Vec<Key>, out: &mut String) -> Result
                 let tag = match step {
                     0 => {
                         fetcher
-                            .store(&key, body, &Condition::Always, at + DEADLINE)
+                            .store(
+                                &key,
+                                body,
+                                &Condition::Always,
+                                virtax_bucket::Tried::First,
+                                at + DEADLINE,
+                            )
                             .await?
                     }
                     _ => {
                         fetcher
-                            .append(&key, step * TAIL_STEP, body, last.as_ref(), at + DEADLINE)
+                            .append(
+                                &key,
+                                step * TAIL_STEP,
+                                body,
+                                last.as_ref(),
+                                virtax_bucket::Tried::First,
+                                at + DEADLINE,
+                            )
                             .await?
                     }
                 };
@@ -844,6 +867,7 @@ async fn one(store: &Store, out: &mut String) -> Result<(), Failure> {
             &segment,
             pattern(SEGMENT),
             &Condition::Always,
+            virtax_bucket::Tried::First,
             Instant::now() + DEADLINE,
         )
         .await?;

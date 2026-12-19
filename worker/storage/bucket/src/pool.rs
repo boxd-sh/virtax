@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use crate::memory::MemoryObjects;
-use crate::objects::{Condition, ETag, Failure, Objects, Read};
+use crate::objects::{Condition, ETag, Failure, Objects, Read, Tried};
 #[cfg(test)]
 use crate::probe::{Probed, probe};
 
@@ -202,8 +202,8 @@ struct Put {
     condition: Condition,
     append: Option<u64>,
     /// An answer to it was lost (late, or the store out of reach): the
-    /// store may have taken it, so a refusal of it asked again is settled
-    /// before it fences the pool.
+    /// store may have taken it, so it is asked again as such, and a refused
+    /// condition is settled by reading back before it fences the pool.
     maybe_taken: bool,
 }
 
@@ -688,11 +688,21 @@ impl Inner {
         let answered = put.clone();
         let done: crate::objects::WriteAnswer =
             Box::new(move |written| again.put(answered, first, written));
+        // Asked again after an answer was lost: a refused condition may be its
+        // own earlier try, which the store settles by reading back.
+        let tried = match put.maybe_taken {
+            true => Tried::Again,
+            false => Tried::First,
+        };
         match put.append {
-            Some(offset) => inner
+            Some(offset) => {
+                inner
+                    .objects
+                    .append(&key, offset, put.data, put.condition, tried, by, done)
+            }
+            None => inner
                 .objects
-                .append(&key, offset, put.data, put.condition, by, done),
-            None => inner.objects.write(&key, put.data, put.condition, by, done),
+                .write(&key, put.data, put.condition, tried, by, done),
         }
     }
 
@@ -709,24 +719,6 @@ impl Inner {
                 std::thread::sleep(AGAIN_AFTER);
                 Inner::issue(&inner, put, first);
             });
-            return;
-        }
-        // Refused, after an earlier try of it may have been taken: its own
-        // writing may be what the condition no longer matches. Ours, if the
-        // object holds now what it wrote.
-        if matches!(written, Err(Failure::Refused)) && put.maybe_taken {
-            put.maybe_taken = false;
-            let key = self.key(put.id);
-            let by = Instant::now() + self.settings.request;
-            let again = Arc::clone(&self);
-            let settled = put.clone();
-            self.objects.settle(
-                &key,
-                put.append,
-                put.data.clone(),
-                by,
-                Box::new(move |written| again.put(settled, first, written)),
-            );
             return;
         }
         let mut state = self.lock();

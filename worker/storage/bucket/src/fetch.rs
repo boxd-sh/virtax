@@ -9,7 +9,7 @@ use futures_util::future::try_join_all;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, sleep, timeout_at};
 
-use crate::{Client, Condition, ETag, Error, Key, Piece, Range};
+use crate::{Client, Condition, ETag, Error, Key, Piece, Range, Tried};
 
 /// Bytes `at ..` of `key`, as many as `into` holds.
 #[derive(Debug)]
@@ -239,12 +239,13 @@ impl Fetcher {
         key: &Key,
         body: Bytes,
         condition: &Condition,
+        tried: Tried,
         by: Instant,
     ) -> Result<ETag, Failed> {
         let inner = &self.inner;
         let mut tries = 0;
         let mut last = None;
-        let mut maybe_written = false;
+        let mut maybe_written = tried == Tried::Again;
         loop {
             let attempt = timeout_at(by, async {
                 let _permit = inner.limit.acquire().await;
@@ -292,12 +293,13 @@ impl Fetcher {
         offset: u64,
         body: Bytes,
         tag: Option<&ETag>,
+        tried: Tried,
         by: Instant,
     ) -> Result<ETag, Failed> {
         let inner = &self.inner;
         let mut tries = 0;
         let mut last = None;
-        let mut maybe_written = false;
+        let mut maybe_written = tried == Tried::Again;
         loop {
             let attempt = timeout_at(by, async {
                 let _permit = inner.limit.acquire().await;
@@ -333,7 +335,7 @@ impl Fetcher {
         }
     }
 
-    pub(crate) async fn appended(
+    async fn appended(
         &self,
         key: &Key,
         offset: u64,

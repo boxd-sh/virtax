@@ -208,10 +208,11 @@ impl Objects for Refusing {
         key: &str,
         data: bytes::Bytes,
         condition: Condition,
+        tried: crate::objects::Tried,
         by: Instant,
         done: crate::objects::WriteAnswer,
     ) {
-        self.0.write(key, data, condition, by, done);
+        self.0.write(key, data, condition, tried, by, done);
     }
 
     fn delete(&self, key: &str, by: Instant, done: crate::objects::DeleteAnswer) {
@@ -556,5 +557,88 @@ fn a_worker_started_again_is_refused_at_its_first_put_over_a_tail_changed_meanwh
         ),
         None,
         "the other worker's writing stands"
+    );
+}
+
+/// Writes `data` to `key` on `condition`, asked `tried`, and waits.
+fn write_on(
+    objects: &MemoryObjects,
+    key: &str,
+    data: &'static [u8],
+    condition: Condition,
+    tried: crate::objects::Tried,
+) -> Result<ETag, Failure> {
+    let (sent, came) = std::sync::mpsc::channel();
+    objects.write(
+        key,
+        bytes::Bytes::from_static(data),
+        condition,
+        tried,
+        Instant::now() + Duration::from_secs(5),
+        Box::new(move |written| {
+            let _ = sent.send(written);
+        }),
+    );
+    came.recv().expect("answered")
+}
+
+#[test]
+fn a_write_asked_again_after_an_answer_lost_is_taken_if_its_bytes_are_there() {
+    use crate::objects::Tried;
+    let objects = MemoryObjects::default();
+    let first =
+        write_on(&objects, "k", b"ours", Condition::IfAbsent, Tried::First).expect("written");
+    assert_eq!(
+        write_on(&objects, "k", b"ours", Condition::IfAbsent, Tried::First),
+        Err(Failure::Refused),
+        "asked for the first time, a writing there refuses it"
+    );
+    assert_eq!(
+        write_on(&objects, "k", b"ours", Condition::IfAbsent, Tried::Again),
+        Ok(first.clone()),
+        "asked again, its own earlier try is taken, with its tag"
+    );
+    assert_eq!(
+        write_on(&objects, "k", b"other", Condition::IfAbsent, Tried::Again),
+        Err(Failure::Refused),
+        "other bytes there are another writer's"
+    );
+}
+
+#[test]
+fn an_append_asked_again_after_an_answer_lost_is_taken_if_it_is_there() {
+    use crate::objects::Tried;
+    let objects = MemoryObjects::appending();
+    let append = |offset: u64, data: &'static [u8], tried: Tried| {
+        let (sent, came) = std::sync::mpsc::channel();
+        objects.append(
+            "k",
+            offset,
+            bytes::Bytes::from_static(data),
+            Condition::Always,
+            tried,
+            Instant::now() + Duration::from_secs(5),
+            Box::new(move |written| {
+                let _ = sent.send(written);
+            }),
+        );
+        came.recv().expect("answered")
+    };
+    append(0, b"abc", Tried::First).expect("created");
+    let taken = append(3, b"def", Tried::First).expect("appended");
+    assert_eq!(
+        append(3, b"def", Tried::First),
+        Err(Failure::Refused),
+        "a wrong offset"
+    );
+    assert_eq!(
+        append(3, b"def", Tried::Again),
+        Ok(taken),
+        "its own earlier try, taken"
+    );
+    assert_eq!(
+        append(3, b"xyz", Tried::Again),
+        Err(Failure::Refused),
+        "other bytes there"
     );
 }

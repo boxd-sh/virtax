@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::objects::{
-    Condition, DeleteAnswer, ETag, Failure, HeadAnswer, Objects, Read, ReadAnswer, WriteAnswer,
+    Condition, DeleteAnswer, ETag, Failure, HeadAnswer, Objects, Read, ReadAnswer, Tried,
+    WriteAnswer,
 };
 
 #[derive(Default)]
@@ -195,6 +196,7 @@ impl Objects for MemoryObjects {
         key: &str,
         data: bytes::Bytes,
         condition: Condition,
+        tried: Tried,
         by: Instant,
         done: WriteAnswer,
     ) {
@@ -212,14 +214,22 @@ impl Objects for MemoryObjects {
                         (Condition::IfMatch(wanted), Some(held)) => wanted == held,
                         (Condition::IfMatch(_), None) => false,
                     });
-            allowed.then(|| {
-                let etag = ETag(format!(
-                    "\"{}\"",
-                    self.writings.fetch_add(1, Ordering::Relaxed)
-                ));
-                kept.insert(key.to_owned(), (data, etag.clone()));
-                etag
-            })
+            match allowed {
+                true => {
+                    let etag = ETag(format!(
+                        "\"{}\"",
+                        self.writings.fetch_add(1, Ordering::Relaxed)
+                    ));
+                    kept.insert(key.to_owned(), (data, etag.clone()));
+                    Some(etag)
+                }
+                // Asked again, a writing already there of exactly these bytes
+                // is this one's earlier try, taken.
+                false => match (tried, kept.get(key)) {
+                    (Tried::Again, Some((there, etag))) if *there == data => Some(etag.clone()),
+                    _ => None,
+                },
+            }
         };
         let late = written.is_some() && self.answered_late();
         self.later(by, move |in_time| {
@@ -241,6 +251,7 @@ impl Objects for MemoryObjects {
         offset: u64,
         data: bytes::Bytes,
         condition: Condition,
+        tried: Tried,
         by: Instant,
         done: WriteAnswer,
     ) {
@@ -261,6 +272,27 @@ impl Objects for MemoryObjects {
                 (Condition::Always | Condition::IfAbsent, _) => true,
             };
             let size = held.as_ref().map_or(0, |(bytes, _)| bytes.len() as u64);
+            // Asked again, an object that already ends at offset + data with
+            // exactly these bytes holds this append's earlier try, taken.
+            let taken_before = match (tried, &held) {
+                (Tried::Again, Some((there, etag)))
+                    if there.len() as u64 == offset + data.len() as u64
+                        && there.ends_with(&data) =>
+                {
+                    Some(etag.clone())
+                }
+                _ => None,
+            };
+            if !(allowed && size == offset) {
+                let answer = taken_before.ok_or(Failure::Refused);
+                drop(kept);
+                return self.later(by, move |in_time| {
+                    done(match in_time {
+                        true => answer,
+                        false => Err(Failure::Late),
+                    });
+                });
+            }
             (allowed && size == offset).then(|| {
                 let mut joined = held.map(|(bytes, _)| bytes.to_vec()).unwrap_or_default();
                 joined.extend_from_slice(&data);
@@ -276,32 +308,6 @@ impl Objects for MemoryObjects {
         let late = written.is_some() && self.answered_late();
         self.later(by, move |in_time| {
             done(match (written, in_time && !late) {
-                (Some(etag), true) => Ok(etag),
-                (None, true) => Err(Failure::Refused),
-                (_, false) => Err(Failure::Late),
-            });
-        });
-    }
-
-    fn settle(
-        &self,
-        key: &str,
-        offset: Option<u64>,
-        data: bytes::Bytes,
-        by: Instant,
-        done: WriteAnswer,
-    ) {
-        let found = self.lock().get(key).cloned();
-        let ours = found.and_then(|(there, etag)| {
-            let from = usize::try_from(offset.unwrap_or(0)).ok()?;
-            let whole = match offset {
-                None => there.len() == data.len(),
-                Some(_) => there.len() == from + data.len(),
-            };
-            (whole && there.get(from..) == Some(&data[..])).then_some(etag)
-        });
-        self.later(by, move |in_time| {
-            done(match (ours, in_time) {
                 (Some(etag), true) => Ok(etag),
                 (None, true) => Err(Failure::Refused),
                 (_, false) => Err(Failure::Late),
@@ -348,10 +354,11 @@ impl Objects for Arc<MemoryObjects> {
         key: &str,
         data: bytes::Bytes,
         condition: Condition,
+        tried: Tried,
         by: Instant,
         done: WriteAnswer,
     ) {
-        (**self).write(key, data, condition, by, done);
+        (**self).write(key, data, condition, tried, by, done);
     }
 
     fn appends(&self) -> bool {
@@ -364,25 +371,15 @@ impl Objects for Arc<MemoryObjects> {
         offset: u64,
         data: bytes::Bytes,
         condition: Condition,
+        tried: Tried,
         by: Instant,
         done: WriteAnswer,
     ) {
-        (**self).append(key, offset, data, condition, by, done);
+        (**self).append(key, offset, data, condition, tried, by, done);
     }
 
     fn delete(&self, key: &str, by: Instant, done: DeleteAnswer) {
         (**self).delete(key, by, done);
-    }
-
-    fn settle(
-        &self,
-        key: &str,
-        offset: Option<u64>,
-        data: bytes::Bytes,
-        by: Instant,
-        done: WriteAnswer,
-    ) {
-        (**self).settle(key, offset, data, by, done);
     }
 
     fn head(&self, key: &str, by: Instant, done: HeadAnswer) {
