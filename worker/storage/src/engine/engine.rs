@@ -605,8 +605,8 @@ impl Engine {
     }
 
     fn warm_as(&self, volume: &VolumeName, until_resumed: bool) -> Result<Arc<Disk>, EngineError> {
-        self.asking_again(volume, ASKED_AGAIN_MOST, || {
-            self.warm_as_once(volume, until_resumed)
+        self.asking_again(volume, ASKED_AGAIN_MOST, |last| {
+            self.warm_as_once(volume, until_resumed, last)
         })
     }
 
@@ -619,7 +619,7 @@ impl Engine {
         &self,
         volume: &VolumeName,
         most: Duration,
-        mut open: impl FnMut() -> Result<T, EngineError>,
+        mut open: impl FnMut(bool) -> Result<T, EngineError>,
     ) -> Result<T, EngineError> {
         let most = most.min(
             *self
@@ -628,14 +628,17 @@ impl Engine {
                 .unwrap_or_else(PoisonError::into_inner),
         );
         let started = Instant::now();
-        let mut lacked: Option<Vec<u32>> = None;
+        let mut lacked: Option<(LayerName, Vec<u32>)> = None;
         loop {
-            match open() {
-                Err(EngineError::Unplaced { layer, segments }) if started.elapsed() < most => {
+            // On the last try a frozen layer that lacks a place opens warned,
+            // as it always did; a live one is refused.
+            let last = started.elapsed() >= most;
+            match open(last) {
+                Err(EngineError::Unplaced { layer, segments }) if !last => {
                     if lacked.is_none() {
                         tracing::warn!(%volume, %layer, ?segments, "a live layer's map reaches segments of its log that no place in the worker's answer holds: the volume is asked again");
                     }
-                    lacked = Some(segments);
+                    lacked = Some((layer, segments));
                     if self.shared.pause(ASKED_AGAIN_EVERY) {
                         return Err(EngineError::Stopped);
                     }
@@ -645,8 +648,8 @@ impl Engine {
                     return Err(EngineError::Unplaced { layer, segments });
                 }
                 Ok(opened) => {
-                    if let Some(segments) = lacked {
-                        tracing::info!(%volume, ?segments, waited = ?started.elapsed(), "a live layer's segments the worker's answer had no place for are named in a later one: it is opened");
+                    if let Some((layer, segments)) = lacked {
+                        tracing::info!(%volume, %layer, ?segments, waited = ?started.elapsed(), "a layer's segments the worker's answer had no place for are named in a later one: the volume is opened");
                     }
                     return Ok(opened);
                 }
@@ -665,10 +668,14 @@ impl Engine {
             .unwrap_or_else(PoisonError::into_inner) = most;
     }
 
+    /// `last`, the last try of [`Engine::asking_again`]: a frozen layer that
+    /// lacks a place its map reaches is opened warned; before it, the open
+    /// is refused for it and tried again.
     fn warm_as_once(
         &self,
         volume: &VolumeName,
         until_resumed: bool,
+        last: bool,
     ) -> Result<Arc<Disk>, EngineError> {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
@@ -720,6 +727,9 @@ impl Engine {
             for name in together {
                 frozen.push(self.frozen_layer(name, &segments, read.remove(name))?);
             }
+        }
+        if !last {
+            refuse_frozen_unplaced(&frozen)?;
         }
         let live = match &chain.live {
             Some(name) => Some(self.live_layer(
@@ -1230,6 +1240,58 @@ impl Engine {
             .store(held, std::sync::atomic::Ordering::Release);
     }
 
+    /// Learns, for a layer already open here whole that lacks places its
+    /// map reaches, those places from `segments`, the places the cluster
+    /// has: the headers of the layer's places its store does not have are
+    /// read, and each lacking segment set where its header says it is.
+    pub(super) fn learn_places(
+        &self,
+        layer: &Arc<Layer>,
+        segments: &[Segment],
+    ) -> Result<(), EngineError> {
+        let lacking = layer.reached_unplaced();
+        if lacking.is_empty() {
+            return Ok(());
+        }
+        let any = AnyLayer::Disk(layer.name.clone());
+        let held: BTreeSet<(PoolName, u64)> = layer
+            .store
+            .places()
+            .into_iter()
+            .map(|place| (place.name, place.at))
+            .collect();
+        let new: Vec<Segment> = segments
+            .iter()
+            .filter(|segment| segment.layer() == Some(&any))
+            .filter(|segment| !held.contains(&(segment.on.clone(), segment.at)))
+            .cloned()
+            .collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        // As the layer's first open: a place sealed for it that holds
+        // another layer is passed over, and refused only while a segment its
+        // map reaches has no place.
+        let found = self.shared.pools.find_all(&any, &new)?;
+        for (ordinal, place) in &found.log {
+            if lacking.contains(ordinal) {
+                layer.store.set_place(*ordinal, place.clone());
+            }
+        }
+        let still = layer.reached_unplaced();
+        if !found.overwritten.is_empty() {
+            if !still.is_empty() {
+                tracing::error!(layer = %layer.name, overwritten = ?found.overwritten, lacking = ?still, "a place sealed for the layer holds another layer, and the layer's map needs segments it does not find");
+                found.refuse_overwritten(&any)?;
+            }
+            tracing::error!(layer = %layer.name, overwritten = ?found.overwritten, "places sealed for the layer hold another layer; the layer's map reaches none of them, so they are passed over");
+        }
+        if still.is_empty() {
+            tracing::info!(layer = %layer.name, segments = ?lacking, "a frozen layer open here learns the places of segments it lacked");
+        }
+        Ok(())
+    }
+
     fn frozen_layer(
         &self,
         name: &LayerName,
@@ -1252,6 +1314,7 @@ impl Engine {
                 )));
             }
             if layer.phase() == Phase::Whole {
+                self.learn_places(&layer, segments)?;
                 self.tell_whole_unless_agreed(&layer, segments);
             }
             return Ok(layer);
@@ -2535,6 +2598,19 @@ pub struct Marks(Vec<(Arc<Layer>, u64)>);
 pub const STOP_WAITS_MOST: Duration = Duration::from_secs(10);
 
 const WRITING: &str = ".new";
+/// Refuses, before the last try, a chain whose first frozen layer that is
+/// whole in the pool lacks a place its map reaches: a view behind names it
+/// once it catches up, and a frozen layer's places were all agreed before
+/// its freeze.
+pub(super) fn refuse_frozen_unplaced(frozen: &[Arc<Layer>]) -> Result<(), EngineError> {
+    for layer in frozen {
+        if layer.phase() == Phase::Whole {
+            refuse_unplaced(&layer.name, layer)?;
+        }
+    }
+    Ok(())
+}
+
 /// Refuses a layer, opened from the pool, whose map reaches segments of its
 /// log that no place the cluster names for it holds, naming them: its open
 /// is tried again for a while ([`Engine::asking_again`]), and not left for a
