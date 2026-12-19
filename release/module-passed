@@ -1,8 +1,7 @@
 # The passes of the host module's gate (worker/kernel/try/gate): one line for each stock kernel the gate ran the
-# module's suite on, all of one package, written by the run that passed and committed with the change it gates:
-# package=<release/package-digest: the source with the dkms.conf and the scripts the package runs as root>
-#   source=<sha256 of the package's source> kernel=<release> compiler=<the kernel's compiler, spaces as _>
-#   commit=<gate's commit>[+changes] hooks=<ran> shipped=<ran> left-out=<n> hooks-log=<sha256> shipped-log=<sha256>
+# module's suite on, by processor (source= is x86-64's or arm64's, of the one package), all of one package, written by
+# the run that passed and committed with the change it gates: package=<release/package-digest: the source with the
+# dkms.conf and the scripts the package runs as root>
 # hooks= counts the tests that passed on a build of that source with the module's test hooks; shipped= those that
 # passed on the module the package's own build made from that very source, as DKMS builds it on a host, with the
 # left-out= tests that need the hooks skipped by name. release/build publishes the package only when its digest has a
