@@ -185,6 +185,11 @@ impl Objects for Remote {
         self.appends
     }
 
+    fn settled_by(&self, key: &str) -> Option<Instant> {
+        let key = key_of(key).ok()?;
+        self.fetcher.settled_by(&key)
+    }
+
     fn append(
         &self,
         key: &str,
@@ -246,13 +251,13 @@ impl Objects for Remote {
         });
     }
 
-    fn delete(&self, key: &str, by: Instant, done: DeleteAnswer) {
+    fn delete(&self, key: &str, tag: Option<ETag>, by: Instant, done: DeleteAnswer) {
         let (fetcher, key) = (self.fetcher.clone(), key_of(key));
         self.handle.spawn(async move {
             let deleted = match key {
                 Err(failure) => Err(failure),
                 Ok(key) => fetcher
-                    .delete(&key, tokio::time::Instant::from_std(by))
+                    .delete(&key, tag.as_ref(), tokio::time::Instant::from_std(by))
                     .await
                     .map_err(Failure::from),
             };

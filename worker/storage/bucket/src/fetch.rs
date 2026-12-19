@@ -63,6 +63,10 @@ pub struct FetchSettings {
     /// under `SMALL_READ` are not counted against it; the count of requests
     /// in flight grows, as it adapts, only as far as this lets it.
     pub bytes_in_flight: u64,
+    /// How long after a write or a delete is cut (its deadline passed, its
+    /// connection lost) it may still land: the store applies a request it
+    /// took within this, or never. Nothing is handed on before.
+    pub lands_within: Duration,
 }
 
 /// A read under this many bytes is not held to `bytes_in_flight`: a header,
@@ -105,6 +109,7 @@ impl Default for FetchSettings {
             first_back_off: Duration::from_millis(20),
             most_back_off: Duration::from_secs(1),
             bytes_in_flight: 256 << 20,
+            lands_within: Duration::from_secs(30),
         }
     }
 }
@@ -151,6 +156,9 @@ struct Inner {
     learned: Arc<Mutex<Learned>>,
     random: Mutex<u64>,
     counts: Counters,
+    /// For each key a write or a delete of it was cut: until when that try
+    /// may still land.
+    cut: Mutex<std::collections::HashMap<Key, std::time::Instant>>,
 }
 
 #[derive(Default)]
@@ -214,6 +222,7 @@ impl Fetcher {
                 learned: Arc::new(Mutex::new(Learned::default())),
                 random: Mutex::new(0x5eed),
                 counts: Counters::default(),
+                cut: Mutex::new(std::collections::HashMap::new()),
             }),
         }
     }
@@ -291,7 +300,11 @@ impl Fetcher {
             })
             .await;
             match attempt {
-                Err(_) => return Err(Failed::Deadline { tries, last }),
+                Err(_) => {
+                    // Cut while on its way: it may still land.
+                    inner.cut_try(key);
+                    return Err(Failed::Deadline { tries, last });
+                }
                 Ok(Ok(tag)) => {
                     inner.limit.answered();
                     return Ok(tag);
@@ -301,6 +314,9 @@ impl Fetcher {
                 }
                 Ok(Err(error)) if !error.retryable() => return Err(Failed::Refused(error)),
                 Ok(Err(error)) => {
+                    if !matches!(error, Error::SlowDown { .. }) {
+                        inner.cut_try(key);
+                    }
                     maybe_written |= !matches!(error, Error::SlowDown { .. });
                     tries += 1;
                     if let Waited::PastDeadline = inner.wait(&error, tries, by).await {
@@ -348,7 +364,11 @@ impl Fetcher {
             })
             .await;
             match attempt {
-                Err(_) => return Err(Failed::Deadline { tries, last }),
+                Err(_) => {
+                    // Cut while on its way: it may still land.
+                    inner.cut_try(key);
+                    return Err(Failed::Deadline { tries, last });
+                }
                 Ok(Ok(tag)) => {
                     inner.limit.answered();
                     return Ok(tag);
@@ -358,6 +378,9 @@ impl Fetcher {
                 }
                 Ok(Err(error)) if !error.retryable() => return Err(Failed::Refused(error)),
                 Ok(Err(error)) => {
+                    if !matches!(error, Error::SlowDown { .. }) {
+                        inner.cut_try(key);
+                    }
                     maybe_written |= !matches!(error, Error::SlowDown { .. });
                     tries += 1;
                     if let Waited::PastDeadline = inner.wait(&error, tries, by).await {
@@ -405,7 +428,7 @@ impl Fetcher {
     /// # Errors
     ///
     /// As [`Fetcher::fetch`].
-    pub async fn delete(&self, key: &Key, by: Instant) -> Result<(), Failed> {
+    pub async fn delete(&self, key: &Key, tag: Option<&ETag>, by: Instant) -> Result<(), Failed> {
         let inner = &self.inner;
         let mut tries = 0;
         let mut last = None;
@@ -413,17 +436,27 @@ impl Fetcher {
             let attempt = timeout_at(by, async {
                 let _permit = inner.limit.acquire().await;
                 bump(&inner.counts.requests);
-                inner.client.delete(key).await
+                match tag {
+                    Some(tag) => inner.client.delete_if(key, tag).await,
+                    None => inner.client.delete(key).await,
+                }
             })
             .await;
             match attempt {
-                Err(_) => return Err(Failed::Deadline { tries, last }),
+                Err(_) => {
+                    // Cut while on its way: it may still land.
+                    inner.cut_try(key);
+                    return Err(Failed::Deadline { tries, last });
+                }
                 Ok(Ok(())) => {
                     inner.limit.answered();
                     return Ok(());
                 }
                 Ok(Err(error)) if !error.retryable() => return Err(Failed::Refused(error)),
                 Ok(Err(error)) => {
+                    if !matches!(error, Error::SlowDown { .. }) {
+                        inner.cut_try(key);
+                    }
                     tries += 1;
                     if let Waited::PastDeadline = inner.wait(&error, tries, by).await {
                         return Err(Failed::Deadline {
@@ -435,6 +468,16 @@ impl Fetcher {
                 }
             }
         }
+    }
+
+    /// Until when a write or a delete of `key` asked of the store and cut may
+    /// still land; none when every one asked has landed or never will.
+    #[must_use]
+    pub fn settled_by(&self, key: &Key) -> Option<std::time::Instant> {
+        let mut cut = locked(&self.inner.cut);
+        let now = std::time::Instant::now();
+        cut.retain(|_, until| *until > now);
+        cut.get(key).copied()
     }
 
     #[must_use]
@@ -530,6 +573,15 @@ impl Inner {
             bytes,
             counts: &self.counts,
         })
+    }
+
+    /// A try of a write or a delete of `key` was cut: it may land until
+    /// `lands_within` from now.
+    fn cut_try(&self, key: &Key) {
+        let until = std::time::Instant::now() + self.settings.lands_within;
+        let mut cut = locked(&self.cut);
+        let at = cut.entry(key.clone()).or_insert(until);
+        *at = (*at).max(until);
     }
 
     async fn read(&self, read: &mut Read<'_, '_>, by: Instant) -> Result<u64, Failed> {

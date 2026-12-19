@@ -137,13 +137,33 @@ fn writes_keep_their_conditions_and_a_delete_of_nothing_is_done() {
         .write("p/a", b"two", Condition::IfMatch(first.clone()))
         .expect("written over its tag");
     assert_eq!(
-        rig.write("p/a", b"three", Condition::IfMatch(first)),
+        rig.write("p/a", b"three", Condition::IfMatch(first.clone())),
         Err(Failure::Refused)
     );
     assert_eq!(rig.store.object("p/a").as_deref(), Some(&b"two"[..]));
     assert_ne!(second.0, "");
-    assert_eq!(wait(|done| rig.objects.delete("p/a", soon(), done)), Ok(()));
-    assert_eq!(wait(|done| rig.objects.delete("p/a", soon(), done)), Ok(()));
+    // A delete on a tag no longer the object's is refused; one on its own
+    // tag is taken, and again, of no object, is done.
+    assert_eq!(
+        wait(|done| rig.objects.delete("p/a", Some(first), soon(), done)),
+        Err(Failure::Refused)
+    );
+    assert_eq!(rig.store.object("p/a").as_deref(), Some(&b"two"[..]));
+    for _ in 0..2 {
+        assert_eq!(
+            wait(|done| rig
+                .objects
+                .delete("p/a", Some(second.clone()), soon(), done)),
+            Ok(())
+        );
+    }
+    assert_eq!(rig.store.object("p/a"), None);
+    rig.write("p/a", b"four", Condition::IfAbsent)
+        .expect("created again");
+    assert_eq!(
+        wait(|done| rig.objects.delete("p/a", None, soon(), done)),
+        Ok(())
+    );
     assert_eq!(rig.store.object("p/a"), None);
 }
 
@@ -259,6 +279,15 @@ fn the_probe_finds_each_question_a_store_answers_wrongly() {
         probed(Some(Wrong::IfMatch)),
         Err(Refusal::NoConditions { .. })
     ));
+    // Nor one that deletes on a tag no longer the object's: a delete that
+    // lands late would take a writing made after it.
+    assert_eq!(
+        probed(Some(Wrong::DeleteIfMatch)),
+        Err(Refusal::NoConditionalDelete {
+            stale: true,
+            right: false
+        })
+    );
 }
 
 #[test]
