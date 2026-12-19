@@ -806,6 +806,23 @@ fn table() -> Vec<Sent> {
             },
         },
         Sent {
+            code: Code::FailedPrecondition,
+            sentence: "the worker is of another architecture than what is pinned",
+            name: "virtax.machine.WorkerOtherArchitecture",
+            detail: model::WorkerOtherArchitecture {
+                worker: "pi-one".into(),
+                architecture: model::Architecture::Arm64 as i32,
+                pinned: model::Architecture::X8664 as i32,
+            }
+            .encode_to_vec(),
+            shown: &["worker pi-one", "architecture arm64", "pinned x86-64"],
+            class: Class::Conflict,
+            is: |e| {
+                matches!(e, Error::Conflict(Conflict::WorkerOtherArchitecture { worker, architecture: virtax::Architecture::Arm64, pinned: virtax::Architecture::X86_64 })
+                    if worker.as_str() == "pi-one")
+            },
+        },
+        Sent {
             code: Code::Unavailable,
             sentence: "efi machines of arm64 are not there yet: the firmware for them is not part of virtax",
             name: "virtax.machine.NoFirmwareThere",

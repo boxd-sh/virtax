@@ -384,6 +384,7 @@ impl Serialize for Pinned {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut out = object(serializer)?;
         out.field("on", &self.on)?;
+        out.maybe("to", self.to.as_ref())?;
         out.field("workers", &self.workers)?;
         out.maybe("waiting", self.waiting.as_ref())?;
         out.end()
@@ -754,6 +755,15 @@ fn conflict<M: SerializeMap>(failure: &Conflict, out: &mut Object<M>) -> Result<
             out.field("disk", disk)?;
             out.field("diskArchitecture", disk_architecture)?;
             out.field("machine", machine)
+        }
+        Conflict::WorkerOtherArchitecture {
+            worker,
+            architecture,
+            pinned,
+        } => {
+            out.field("worker", worker)?;
+            out.field("architecture", architecture)?;
+            out.field("pinned", pinned)
         }
         Conflict::NoEndpointThere { node } => out.field("node", node),
         Conflict::NoInit { machine } => out.field("machine", machine),

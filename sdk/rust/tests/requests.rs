@@ -408,11 +408,23 @@ async fn disks_networks_and_points_send_what_they_were_given() {
 
     let pinned = disk.pin().await.unwrap().pinned.unwrap();
     assert_eq!(pinned.on, ["worker-1".into()]);
+    assert_eq!(pinned.to, None);
     assert_eq!(pinned.workers, 2);
     assert_eq!(pinned.waiting.as_deref(), Some("worker-2 is fetching it"));
+    let to = disk
+        .pin()
+        .on("worker-1")
+        .on("worker-3")
+        .await
+        .unwrap()
+        .pinned
+        .unwrap();
+    assert_eq!(to.to, Some(vec!["worker-1".into(), "worker-3".into()]));
+    assert_eq!(to.workers, 2);
     assert_eq!(disk.unpin().await.unwrap().pinned, None);
-    let [pin] = fake.asked::<d::PinRequest>("Disk.Pin").try_into().unwrap();
-    assert_eq!(pin.disk, "dsk_1");
+    let [all, some] = fake.asked::<d::PinRequest>("Disk.Pin").try_into().unwrap();
+    assert_eq!((all.disk.as_str(), all.on.len()), ("dsk_1", 0));
+    assert_eq!(some.on, ["worker-1", "worker-3"]);
     let [unpin] = fake
         .asked::<d::UnpinRequest>("Disk.Unpin")
         .try_into()
@@ -445,6 +457,7 @@ async fn disks_networks_and_points_send_what_they_were_given() {
             "Disk.Grow",
             "Disk.Ready",
             "Disk.Remove",
+            "Disk.Pin",
             "Disk.Pin",
             "Disk.Unpin",
             "Network.Create",
