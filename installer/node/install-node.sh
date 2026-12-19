@@ -99,6 +99,17 @@ fi
 base_url=${base_url%/}
 release_url="$base_url/releases/$version"
 
+# The release's files for this host's architecture, named by it as uname -m says it, and the guest's kernel as each
+# architecture boots it: a bzImage on x86_64, an Image on aarch64.
+case "$(uname -m)" in
+x86_64) arch=x86_64 guest_kernel=bzImage ;;
+aarch64) arch=aarch64 guest_kernel=Image ;;
+*)
+    echo "this host is $(uname -m): virtax's programs are built for x86_64 and aarch64" >&2
+    exit 1
+    ;;
+esac
+
 say() {
     printf 'virtax-node[%s]: %s\n' "$role" "$*"
 }
@@ -765,8 +776,18 @@ install_server_bundle() {
 
     local unpack=$scratch/server
     mkdir -p "$unpack"
-    fetch_verified "virtax-server-linux-x86_64.tar.gz" "$scratch/server.tar.gz"
+    fetch_verified "virtax-server-linux-$arch.tar.gz" "$scratch/server.tar.gz"
     tar -xzf "$scratch/server.tar.gz" -C "$unpack"
+    # The worker's unit names the guest's kernel and firmware as x86_64 has them; on aarch64 the kernel is an Image,
+    # and a machine boots it with no firmware.
+    if [ "$arch" = aarch64 ]; then
+        local x86_guest="--kernel /usr/share/virtax/guest/bzImage --firmware /usr/share/virtax/guest/firmware.fd"
+        grep -qF -- "$x86_guest" "$unpack/systemd/virtax-worker.service" || {
+            echo "release $version's worker unit does not name the guest's kernel as this installer knows it, so it cannot be given aarch64's" >&2
+            exit 1
+        }
+        sed -i "s#$x86_guest#--kernel /usr/share/virtax/guest/Image#" "$unpack/systemd/virtax-worker.service"
+    fi
 
     local lines=$scratch/installed-server
     : >"$lines"
@@ -1057,7 +1078,17 @@ module_buildable() {
     # The module write-protects a mapping and records its dirty pages with the kernel's helpers for dirty shared
     # mappings, which a kernel has only when something it carries selects them (vmwgfx does): a distribution's generic
     # kernel has them, a cloud or minimal flavour may not.
-    if [ "$(sed -n 's/^CONFIG_MAPPING_DIRTY_HELPERS=//p' "$config")" != y ]; then
+    if [ "$(sed -n 's/^CONFIG_ARM64=//p' "$config")" = y ]; then
+        # An arm64 kernel: the module works in pages of 4 KiB alone, and its own build refuses any other only once the
+        # host has changed. A Raspberry Pi 5 boots a kernel of 16 KiB pages under Raspberry Pi OS, whose kernels have
+        # neither those pages by default nor the helpers below; Ubuntu's linux-raspi kernel has both.
+        if [ "$(sed -n 's/^CONFIG_ARM64_4K_PAGES=//p' "$config")" != y ]; then
+            missing="$missing; a kernel of 4 KiB pages, which the module works in (this one's pages are larger, as Raspberry Pi OS's kernel for a Raspberry Pi 5 is: Ubuntu's linux-raspi kernel has pages of 4 KiB)"
+        fi
+        if [ "$(sed -n 's/^CONFIG_MAPPING_DIRTY_HELPERS=//p' "$config")" != y ]; then
+            missing="$missing; a kernel built with CONFIG_MAPPING_DIRTY_HELPERS, which the module calls into (this one is built without, as Raspberry Pi OS's kernels are: on a Raspberry Pi, Ubuntu's linux-raspi kernel has it, and elsewhere the distribution's generic kernel)"
+        fi
+    elif [ "$(sed -n 's/^CONFIG_MAPPING_DIRTY_HELPERS=//p' "$config")" != y ]; then
         missing="$missing; a kernel built with CONFIG_MAPPING_DIRTY_HELPERS, which the module calls into (this one is built without, as a cloud or minimal flavour may be, such as Debian's linux-image-cloud-amd64: the distribution's generic kernel has it)"
     fi
     if [ ! -f "$headers" ] && ! apt_has "linux-headers-$running"; then
@@ -1466,11 +1497,11 @@ install_guest_bundle() {
     local staging=/usr/share/virtax/guest.new
     rm -rf "$staging"
     mkdir -p "$staging"
-    fetch_verified "virtax-guest-x86_64.tar.gz" "$scratch/guest.tar.gz"
+    fetch_verified "virtax-guest-$arch.tar.gz" "$scratch/guest.tar.gz"
     tar -xzf "$scratch/guest.tar.gz" -C "$staging"
 
-    if [ ! -f "$staging/bzImage" ] || [ ! -f "$staging/manifest" ]; then
-        echo "guest bundle is missing bzImage or manifest" >&2
+    if [ ! -f "$staging/$guest_kernel" ] || [ ! -f "$staging/manifest" ]; then
+        echo "guest bundle is missing $guest_kernel or manifest" >&2
         exit 1
     fi
 
@@ -2173,8 +2204,11 @@ if [ "$role" = "worker" ]; then
     if ! grep -q '^virtax_host ' /proc/modules; then
         /sbin/modprobe virtax_host
     fi
-    ensure_amd_avic
-    ensure_intel_apicv
+    # AMD's AVIC and Intel's APICv are x86_64's: an aarch64 host's KVM has its GICv3 and nothing of theirs.
+    if [ "$arch" = x86_64 ]; then
+        ensure_amd_avic
+        ensure_intel_apicv
+    fi
     ensure_bpffs
     install_guest_bundle
     if [ -s /etc/virtax/endpoint.env ]; then
