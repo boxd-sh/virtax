@@ -82,6 +82,10 @@ pub fn watch(
 pub const PROCESSORS_FIRST: bool = false;
 /// A running machine is told of a device plugged in or taken away (ACPI).
 pub const PLUGS: bool = true;
+/// Changes of the slots are told on the events' line (ACPI), and a device not
+/// given up in time is taken away.
+pub const SLOTS_INTERRUPT: u32 = EVENT_INTERRUPT;
+pub const TAKES_AWAY: bool = true;
 pub const CHIPS_BEFORE_DEVICES: bool = false;
 
 pub struct Irqchip;

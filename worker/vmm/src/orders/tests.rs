@@ -705,7 +705,7 @@ fn what_a_machine_is_shown_that_cannot_be_read_is_not_compared() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn a_running_arm64_machine_takes_and_gives_up_no_device() {
-    let refused = plugs_while_running().expect_err("refused on arm64");
+    let refused = plugs_while_running(false).expect_err("refused without the module's word");
     assert_eq!(refused.code(), tonic::Code::Unavailable);
     assert_eq!(
         refused.message(),
@@ -721,5 +721,20 @@ fn a_running_arm64_machine_takes_and_gives_up_no_device() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn a_running_x86_64_machine_takes_and_gives_up_devices() {
-    assert!(plugs_while_running().is_ok());
+    assert!(plugs_while_running(true).is_ok());
+}
+
+/// A device the machine did not let go of in time is refused in the spec's
+/// words, naming it.
+#[test]
+fn a_device_not_given_up_in_time_is_refused_naming_it() {
+    let refused = not_given_up("data");
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    assert_eq!(
+        refused.message(),
+        "the machine did not give the device up in time: it keeps it, and it may be asked again"
+    );
+    let detail: proto::NotGivenUp =
+        virtax_program::failure_detail(&refused, "virtax.vmm.NotGivenUp").expect("it names it");
+    assert_eq!(detail.name, "data");
 }

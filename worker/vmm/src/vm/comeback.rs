@@ -34,6 +34,9 @@ pub struct Page {
 }
 
 pub const KNOWS_RESUMES: u32 = 1;
+/// The guest module takes the slots' changes (arm64): it set this once its
+/// handler was in place, and clears it before it lets the line go.
+pub const KNOWS_SLOTS: u32 = 2;
 
 /// Where in the page an arm64 machine finds the processors it is given (256
 /// bits, four little-endian u64): right after the page's fields.
@@ -117,7 +120,12 @@ pub fn carried(memory: &GuestMemoryMmap) -> anyhow::Result<()> {
 /// Whether a guest module is in the machine to be told: every one says so in
 /// the page as it loads (`knows`).
 pub fn known(memory: &GuestMemoryMmap) -> anyhow::Result<bool> {
-    Ok(read(memory)?.is_some_and(|page| page.knows & KNOWS_RESUMES != 0))
+    knows(memory, KNOWS_RESUMES)
+}
+
+/// Whether the guest module says, now, that it knows `what`.
+pub fn knows(memory: &GuestMemoryMmap, what: u32) -> anyhow::Result<bool> {
+    Ok(read(memory)?.is_some_and(|page| page.knows & what != 0))
 }
 
 /// Tells a guest module that knows of resumes that its machine was resumed,
