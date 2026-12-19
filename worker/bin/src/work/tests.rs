@@ -3660,6 +3660,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
             state.machines.insert(
                 "n".into(),
                 Machine {
+                    interrupt_controller: crate::state::InterruptController::GicV3,
                     most: None,
                     shape: Shape {
                         nets: eth0("10.64.0.4"),
@@ -3903,6 +3904,7 @@ fn a_warm_volume_no_machine_here_uses_is_idle() {
 fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
     let mut state = State::new(64 * MIB, Vec::new());
     let machine = |on: Option<&str>, wanted: Phase| Machine {
+        interrupt_controller: crate::state::InterruptController::GicV3,
         most: None,
         shape: Shape {
             cpus: 1,
@@ -7177,6 +7179,7 @@ fn a_move_carries_each_net_with_its_own_scope_and_never_guesses_one() {
         scope,
     };
     let machine = Machine {
+        interrupt_controller: crate::state::InterruptController::GicV3,
         most: None,
         shape: Shape {
             cpus: 1,

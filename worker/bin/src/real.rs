@@ -16,9 +16,9 @@ use crate::cluster::Cluster;
 use crate::names::*;
 use crate::reported::{self, Reporting};
 use crate::state::{
-    self, AnyLayer, Boot, Change, Disk, Kept, Layer, LayerIs, Machine, MemoryLayer, Most, Net,
-    Phase, Placed, Places, Point, Refused, Region, Shape, Source, State, Step, Stretch, Taken,
-    Volume,
+    self, AnyLayer, Boot, Change, Disk, InterruptController, Kept, Layer, LayerIs, Machine,
+    MemoryLayer, Most, Net, Phase, Placed, Places, Point, Refused, Region, Shape, Source, State,
+    Step, Stretch, Taken, Volume,
 };
 
 /// How many of this worker's reports may be on their way before the writes of
@@ -2983,6 +2983,19 @@ fn machine_of(
             .of_machine(&placed.id)
             .map(memory_region)
             .collect(),
+        interrupt_controller: interrupt_controller(placed),
+    }
+}
+
+/// The interrupt controller `placed` needs: gic-v3 unless the cluster's
+/// state says gic-v2 (absent needs, and an x86-64 machine, are gic-v3).
+fn interrupt_controller(placed: &cluster::Placed) -> InterruptController {
+    use virtax_cluster::apply::architecture::{needed, needs_of};
+    match needed(needs_of(placed)) {
+        Some(virtax_machine::proto::InterruptController::GicV2) => InterruptController::GicV2,
+        Some(virtax_machine::proto::InterruptController::GicV3) | None => {
+            InterruptController::GicV3
+        }
     }
 }
 
@@ -3354,6 +3367,45 @@ mod held_tests;
 #[cfg(test)]
 #[allow(deprecated, reason = "tests build and read agreed states whole")]
 mod tests {
+
+    #[test]
+    fn a_machine_is_given_the_interrupt_controller_its_needs_say() {
+        use virtax_machine::proto::{Architecture, InterruptController as Said, Needs};
+
+        use crate::state::InterruptController;
+        let of = |needs: Option<Needs>| {
+            super::interrupt_controller(&super::cluster::Placed {
+                needs,
+                ..Default::default()
+            })
+        };
+        let arm64 = |said: Option<Said>| {
+            Some(Needs {
+                architecture: Architecture::Arm64 as i32,
+                interrupt_controller: said.map(|said| said as i32),
+            })
+        };
+        assert_eq!(of(arm64(Some(Said::GicV2))), InterruptController::GicV2);
+        assert_eq!(of(arm64(Some(Said::GicV3))), InterruptController::GicV3);
+        assert_eq!(
+            of(arm64(None)),
+            InterruptController::GicV3,
+            "an arm64 machine of a build before the key"
+        );
+        assert_eq!(
+            of(None),
+            InterruptController::GicV3,
+            "a machine with no needs"
+        );
+        assert_eq!(
+            of(Some(Needs {
+                architecture: Architecture::X8664 as i32,
+                interrupt_controller: None,
+            })),
+            InterruptController::GicV3,
+            "an x86-64 machine"
+        );
+    }
 
     #[test]
     fn a_programs_incarnation_is_its_clock_unless_the_cluster_has_a_later_start_of_its_worker() {
