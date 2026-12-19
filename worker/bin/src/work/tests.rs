@@ -2887,6 +2887,7 @@ async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_mac
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -3067,6 +3068,7 @@ async fn a_restarted_worker_finds_its_machines_and_spare_vmms_again() {
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -3655,6 +3657,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -3880,6 +3883,7 @@ async fn an_oci_machine_is_running_only_once_its_init_has_answered_begin() {
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -4210,6 +4214,7 @@ async fn a_machine_moving_away_is_held_put_in_the_pool_handed_over_and_let_go_on
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -4366,6 +4371,7 @@ async fn an_oci_machine_is_shut_down_through_init_before_its_vmm_is_stopped() {
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -4522,6 +4528,7 @@ async fn an_efi_machine_stopped_gently_is_given_the_grace_to_power_itself_off() 
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -4672,6 +4679,7 @@ async fn a_machine_shutting_down_holds_up_no_other_machine() {
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -4759,6 +4767,7 @@ async fn a_machine_shutting_down_holds_up_no_other_machine() {
                 name: "root".into(),
                 volume: "n.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -4836,6 +4845,7 @@ async fn a_later_stop_without_a_grace_ends_a_machine_init_does_not_shut_down_at_
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -4982,6 +4992,7 @@ async fn a_later_stop_with_a_shorter_grace_shortens_the_wait_for_init() {
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -5330,6 +5341,7 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -5559,6 +5571,7 @@ async fn a_paused_machine_moves_and_is_let_go_once_it_is_paused_there() {
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -5724,6 +5737,7 @@ async fn a_machine_wanted_paused_is_started_paused_and_never_runs() {
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -5832,6 +5846,7 @@ async fn a_plain_start_opens_no_held_still_window_and_syncs_nothing_as_one_ends(
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -5964,6 +5979,7 @@ async fn a_machine_that_writes_much_is_moved_in_rounds_until_one_leaves_little()
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -6131,6 +6147,7 @@ async fn a_live_layer_the_state_froze_under_a_running_machine_is_frozen_and_made
                 name: "root".into(),
                 volume: "m.root".into(),
             }],
+            begin: None,
         },
     )
     .await;
@@ -6310,6 +6327,7 @@ impl Bench {
                     name: "root".into(),
                     volume: volume.as_str().into(),
                 }],
+                begin: None,
             },
         )
         .await;

@@ -249,6 +249,42 @@ enum Want {
         kernel: PathBuf,
         #[arg(long, default_value = "")]
         command_line: String,
+        /// The guest's assets: the machine boots through virtax's own init,
+        /// from them, as an oci machine of the cluster does.
+        #[arg(long, requires = "library")]
+        assets: Option<PathBuf>,
+        /// The guest library the assets hold.
+        #[arg(long, requires = "assets")]
+        library: Option<String>,
+        /// What init runs once it has begun: the machine's program.
+        #[arg(long, num_args = 1.., requires = "assets")]
+        run: Vec<String>,
+    },
+    /// Plugs a disk into a running machine; with --at, init mounts it there.
+    Plug {
+        machine: MachineId,
+        #[arg(long, value_parser = disk)]
+        disk: Disk,
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// Unplugs a disk from a machine, by its name.
+    Unplug {
+        machine: MachineId,
+        #[arg(long)]
+        disk: BlockName,
+    },
+    /// Plugs a net into a running machine.
+    PlugNet {
+        machine: MachineId,
+        #[arg(long, value_parser = net)]
+        net: Net,
+    },
+    /// Unplugs a net from a machine, by its name.
+    UnplugNet {
+        machine: MachineId,
+        #[arg(long)]
+        net: NetName,
     },
     Start {
         machine: MachineId,
@@ -312,6 +348,21 @@ fn disk(text: &str) -> Result<Disk, String> {
         name: name.into(),
         volume: volume.into(),
     })
+}
+
+/// What init begins a machine made through it with: `run`, its program, and
+/// no mount beyond its root disk.
+fn begin_of(machine: &MachineId, run: Vec<String>) -> Vec<u8> {
+    use prost::Message;
+    virtax_init_proto::init::BeginRequest {
+        run: (!run.is_empty()).then(|| virtax_init_proto::init::Run {
+            command: run,
+            ..Default::default()
+        }),
+        machine: machine.0.clone(),
+        ..Default::default()
+    }
+    .encode_to_vec()
 }
 
 fn stretch(text: &str) -> Result<Stretch, String> {
@@ -387,21 +438,42 @@ impl From<Want> for Request {
                 net,
                 kernel,
                 command_line,
-            } => Request::Create {
-                machine,
-                shape: Shape {
-                    cpus,
-                    memory: memory_mib * MIB,
-                    boot,
-                    nets: net,
-                },
-                boot: Boot::Kernel {
-                    kernel,
-                    command_line,
-                    assets: None,
-                },
-                disks: disk,
-            },
+                assets,
+                library,
+                run,
+            } => {
+                // Through virtax's own init: its command line, the assets, and
+                // what it is told to begin with, as an oci machine's.
+                let (command_line, begin) = match &library {
+                    Some(library) => (
+                        format!(
+                            "console=ttyS0 quiet panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root -- --library {library}"
+                        ),
+                        Some(begin_of(&machine, run)),
+                    ),
+                    None => (command_line, None),
+                };
+                Request::Create {
+                    machine,
+                    shape: Shape {
+                        cpus,
+                        memory: memory_mib * MIB,
+                        boot,
+                        nets: net,
+                    },
+                    boot: Boot::Kernel {
+                        kernel,
+                        command_line,
+                        assets,
+                    },
+                    disks: disk,
+                    begin,
+                }
+            }
+            Want::Plug { machine, disk, at } => Request::Plug { machine, disk, at },
+            Want::Unplug { machine, disk } => Request::Unplug { machine, disk },
+            Want::PlugNet { machine, net } => Request::PlugNet { machine, net },
+            Want::UnplugNet { machine, net } => Request::UnplugNet { machine, net },
             Want::Start { machine } | Want::Resume { machine } | Want::Wake { machine } => {
                 wanted(machine, Phase::Running)
             }
