@@ -259,29 +259,19 @@ impl BucketPool {
     /// waits for any put of them still on its way, so that none lands after
     /// another worker writes there, forgets what it holds of them, and
     /// deletes them all at once, each asked again within the patience.
-    pub fn give_back(&self, at: u64, len: u64) -> Result<(), BucketError> {
+    pub fn give_back(&self, at: u64, len: u64) -> Result<bool, BucketError> {
         let piece = self.inner.settings.piece;
         let ids: Vec<u64> = (at / piece..(at + len).div_ceil(piece)).collect();
-        let until = Instant::now() + self.inner.settings.patience * 2;
         let mut unanswered: Vec<Answered> = Vec::new();
         {
             let mut state = self.inner.lock();
-            while ids
+            // A put of it still on its way could land after another worker
+            // writes there: not yet; it is given back once the put is in.
+            if ids
                 .iter()
                 .any(|id| state.pieces.get(id).is_some_and(|piece| piece.putting))
             {
-                let now = Instant::now();
-                if now >= until {
-                    return Err(BucketError(String::from(
-                        "a put of a segment given back is still on its way",
-                    )));
-                }
-                state = self
-                    .inner
-                    .changed
-                    .wait_timeout(state, until - now)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
+                return Ok(false);
             }
             for id in &ids {
                 if let Some(piece) = state.pieces.remove(id) {
@@ -298,20 +288,7 @@ impl BucketPool {
                 "the segment was given back before its write reached the bucket",
             ))));
         }
-        let (sent, came) = mpsc::channel();
-        for id in &ids {
-            Inner::delete(&self.inner, *id, Instant::now(), sent.clone());
-        }
-        drop(sent);
-        let failed: Vec<String> = came.iter().filter_map(Result::err).collect();
-        match failed.first() {
-            None => Ok(()),
-            Some(first) => Err(BucketError(format!(
-                "{} of {} pieces not deleted, the first: {first}",
-                failed.len(),
-                ids.len()
-            ))),
-        }
+        Ok(true)
     }
 
     /// Takes `[at, at + len)`, a segment just granted to this worker, as
@@ -847,35 +824,6 @@ impl Inner {
                 answered(answer.clone());
             }
         }
-    }
-
-    /// Deletes piece `id`, asking again within the volume's patience, and
-    /// answers on `done`.
-    fn delete(inner: &Arc<Self>, id: u64, first: Instant, done: mpsc::Sender<Result<(), String>>) {
-        let key = inner.key(id);
-        let by = Instant::now() + inner.settings.request;
-        let again = Arc::clone(inner);
-        let asked = key.clone();
-        inner.objects.delete(
-            &asked,
-            by,
-            Box::new(move |deleted| match deleted {
-                Ok(()) => {
-                    let _ = done.send(Ok(()));
-                }
-                Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
-                    if first.elapsed() < again.settings.patience =>
-                {
-                    std::thread::spawn(move || {
-                        std::thread::sleep(AGAIN_AFTER);
-                        Inner::delete(&again, id, first, done);
-                    });
-                }
-                Err(failure) => {
-                    let _ = done.send(Err(format!("{key}: {failure}")));
-                }
-            }),
-        );
     }
 
     /// Reads part of piece `id` from the bucket into `into`, asking again

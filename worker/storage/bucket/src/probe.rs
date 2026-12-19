@@ -1,7 +1,7 @@
 //! What a storage server asks of a bucket before it serves anything of it: a
 //! ranged read, a read at once after an overwrite, and the two conditional
-//! writes. A bucket that fails either of the first two is refused; one that
-//! does not keep the conditions is served without the fence.
+//! writes. A bucket that fails any of them is refused: a bucket pool's only
+//! fence is the tail's condition.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -26,6 +26,14 @@ pub enum Refusal {
         "the bucket does not give an object as it was written last, read at once after it was written again: {0}"
     )]
     ReadAfterOverwrite(String),
+    #[error(
+        "the store takes no conditional writes: a bucket pool's fence needs them (a create on an object there taken: {if_absent}; a write on a tag no longer the object's taken: {stale}; a write on the object's own tag refused: {right})"
+    )]
+    NoConditions {
+        if_absent: bool,
+        stale: bool,
+        right: bool,
+    },
 }
 
 const PROBE: Duration = Duration::from_secs(30);
@@ -126,13 +134,19 @@ fn probe_at(objects: &dyn Objects, key: &str) -> Result<Probed, Refusal> {
             write(objects, key, &first, Condition::IfMatch(etag)),
             Err(Failure::Refused)
         );
-    let conditional = absent_kept && match_kept;
-    if !conditional {
-        tracing::warn!(
-            if_absent = absent_kept,
-            if_match = match_kept,
-            "the bucket does not keep conditional writes: it is served without the fence that stops a worker cut off from the cluster from writing over a tail"
-        );
+    // And a write on the object's own tag is taken: a store that refuses
+    // every If-Match would fence every tail at its second flush.
+    let right_kept = matches!(
+        write(objects, key, &second, Condition::IfMatch(etag_second)),
+        Ok(_)
+    );
+    if !(absent_kept && match_kept && right_kept) {
+        return Err(Refusal::NoConditions {
+            if_absent: !absent_kept,
+            stale: !match_kept,
+            right: !right_kept,
+        });
     }
+    let conditional = true;
     Ok(Probed { conditional })
 }

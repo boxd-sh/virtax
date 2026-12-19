@@ -165,6 +165,39 @@ struct WrittenKey {
     secret: String,
 }
 
+/// Refuses two bucket pool volumes whose objects would meet: on one bucket
+/// of one store, with the same prefix, or one prefix inside the other.
+fn refuse_shared_prefixes(pools: &BTreeMap<String, PoolSource>) -> Result<(), ConfigError> {
+    let buckets: Vec<(&String, &virtax_bucket::Source)> = pools
+        .iter()
+        .filter_map(|(name, pool)| match pool {
+            PoolSource::Bucket(source) => Some((name, source)),
+            _ => None,
+        })
+        .collect();
+    let inside = |outer: &str, inner: &str| {
+        let outer = outer.trim_end_matches('/');
+        let inner = inner.trim_end_matches('/');
+        inner == outer || inner.starts_with(&format!("{outer}/"))
+    };
+    for (at, (name, one)) in buckets.iter().enumerate() {
+        for (other, two) in &buckets[at + 1..] {
+            let same_bucket = one.endpoint == two.endpoint && one.bucket == two.bucket;
+            if same_bucket && (inside(&one.prefix, &two.prefix) || inside(&two.prefix, &one.prefix))
+            {
+                return Err(ConfigError::Bucket(
+                    (*name).clone(),
+                    format!(
+                        "its prefix {:?} meets pool volume {other}'s {:?} in the same bucket: each needs a prefix of its own",
+                        one.prefix, two.prefix
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
@@ -254,6 +287,7 @@ impl Config {
                 Ok((name, source))
             })
             .collect::<Result<_, ConfigError>>()?;
+        refuse_shared_prefixes(&pools)?;
         let chunk = written.chunk.unwrap_or(crate::engine::CHUNK);
         if chunk == 0 || !chunk.is_multiple_of(4096) {
             return Err(ConfigError::Chunk(chunk).into());
@@ -443,5 +477,34 @@ mod tests {
             Config::parse(&text("", "http://store.example")),
             Err(Parsed::Config(ConfigError::Bucket(..)))
         ));
+    }
+
+    /// Two bucket pool volumes on one bucket with the same prefix, or one
+    /// inside the other, are refused; prefixes apart are taken.
+    #[test]
+    fn bucket_pools_whose_prefixes_meet_are_refused() {
+        let two = |a: &str, b: &str| {
+            let pool = |name: &str, prefix: &str| {
+                format!(
+                    "[pools.{name}]\nendpoint = \"https://store.example\"\nbucket = \"bk\"\nprefix = \"{prefix}\"\nregion = \"r\"\nsize = 1099511627776\n"
+                )
+            };
+            Config::parse(&format!(
+                "node = \"w\"\nlocal = \"/l\"\n\n{}{}",
+                pool("a", a),
+                pool("b", b)
+            ))
+        };
+        for (a, b) in [("c/p", "c/p"), ("c/p", "c/p/q"), ("c/p/", "c/p")] {
+            assert!(
+                matches!(two(a, b), Err(Parsed::Config(ConfigError::Bucket(..)))),
+                "{a} and {b}"
+            );
+        }
+        assert!(two("c/p", "c/q").is_ok());
+        assert!(
+            two("c/p", "c/pq").is_ok(),
+            "a prefix is a path, not a string's start"
+        );
     }
 }

@@ -20,6 +20,8 @@ pub struct MemoryObjects {
     latency: AtomicU64,
     /// Whether it keeps If-None-Match and If-Match.
     ignores_conditions: bool,
+    /// Whether it refuses every If-Match, right or not.
+    refuses_if_match: bool,
     /// Whether it appends, as a directory bucket does.
     appending: bool,
     /// While set, every request fails as a store that cannot be reached.
@@ -34,6 +36,14 @@ pub struct MemoryObjects {
 }
 
 impl MemoryObjects {
+    /// A store that refuses every write on If-Match, as a broken one might.
+    pub fn refusing_every_if_match() -> Self {
+        Self {
+            refuses_if_match: true,
+            ..Self::default()
+        }
+    }
+
     /// A store that ignores If-None-Match and If-Match, as some do.
     pub fn without_conditions() -> Self {
         Self {
@@ -194,13 +204,14 @@ impl Objects for MemoryObjects {
         let written = {
             let mut kept = self.lock();
             let held = kept.get(key).map(|(_, etag)| etag.clone());
-            let allowed = self.ignores_conditions
-                || match (&condition, &held) {
-                    (Condition::Always, _) => true,
-                    (Condition::IfAbsent, held) => held.is_none(),
-                    (Condition::IfMatch(wanted), Some(held)) => wanted == held,
-                    (Condition::IfMatch(_), None) => false,
-                };
+            let allowed = !(self.refuses_if_match && matches!(condition, Condition::IfMatch(_)))
+                && (self.ignores_conditions
+                    || match (&condition, &held) {
+                        (Condition::Always, _) => true,
+                        (Condition::IfAbsent, held) => held.is_none(),
+                        (Condition::IfMatch(wanted), Some(held)) => wanted == held,
+                        (Condition::IfMatch(_), None) => false,
+                    });
             allowed.then(|| {
                 let etag = ETag(format!(
                     "\"{}\"",
