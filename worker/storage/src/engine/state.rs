@@ -84,7 +84,7 @@ impl Engine {
                         }
                     }
                     None => {
-                        let segment = self.shared.cluster.segment(any.clone())?;
+                        let segment = self.shared.segment_written_once(any.clone())?;
                         let granted = self.shared.pools.place(&segment)?;
                         match self
                             .shared
