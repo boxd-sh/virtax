@@ -363,6 +363,7 @@ async fn a_points_state_is_ordered_kept_only_once_the_cluster_has_agreed_on_the_
                 name: "root".into(),
                 volume: "m-agreed.root".into(),
             }],
+            begin: None,
         },
     )
     .await;

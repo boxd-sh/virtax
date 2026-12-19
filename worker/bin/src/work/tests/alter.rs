@@ -164,6 +164,7 @@ async fn running_named(name: &str, most: Option<crate::state::Most>) -> Trial {
                 name: "root".into(),
                 volume: format!("{name}.root").as_str().into(),
             }],
+            begin: None,
         },
     )
     .await;

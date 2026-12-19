@@ -562,6 +562,7 @@ impl Trial {
                     name: "root".into(),
                     volume: volume.into(),
                 }],
+                begin: None,
             },
         )
         .await;
