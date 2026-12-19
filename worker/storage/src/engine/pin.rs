@@ -71,23 +71,14 @@ impl Pins {
 }
 
 impl Engine {
-    /// Pins each of `layers`, a disk's or a point's state: it is fetched
-    /// whole to this worker's disk, and kept there whatever the room until
-    /// it is unpinned. How far each is is told as [`Told::Pinned`]: on each
-    /// change, and again when it is pinned again (the worker pins again on
-    /// each new link). Layers of memory are not kept here yet: each is told
-    /// not whole, lacking nothing.
+    /// Pins each of `layers`, a disk's, a layer of memory or a point's
+    /// state: it is fetched whole to this worker's disk, and kept there
+    /// whatever the room until it is unpinned. How far each is is told as
+    /// [`Told::Pinned`]: on each change, and again when it is pinned again
+    /// (the worker pins again on each new link).
     pub fn pin(&self, layers: &[AnyLayer]) {
         let mut pinned = self.pins.lock();
         for layer in layers {
-            if let AnyLayer::Memory(_) = layer {
-                self.shared.tell(Told::Pinned {
-                    of: layer.clone(),
-                    whole: false,
-                    lacks: 0,
-                });
-                continue;
-            }
             match pinned.get(layer) {
                 Some(Some(said)) => self.shared.tell(Told::Pinned {
                     of: layer.clone(),
@@ -109,10 +100,12 @@ impl Engine {
     pub fn unpin(&self, layers: &[AnyLayer]) {
         let mut pinned = self.pins.lock();
         for layer in layers {
-            if pinned.remove(layer).is_some()
-                && let AnyLayer::State(point) = layer
-            {
-                self.unpin_state(point);
+            if pinned.remove(layer).is_some() {
+                match layer {
+                    AnyLayer::State(point) => self.unpin_state(point),
+                    AnyLayer::Memory(memory) => self.unpin_memory(memory),
+                    AnyLayer::Disk(_) => {}
+                }
             }
         }
     }
@@ -144,7 +137,7 @@ impl Engine {
         match layer {
             AnyLayer::Disk(name) => self.bring_pinned_layer(name),
             AnyLayer::State(point) => self.bring_pinned_state(point),
-            AnyLayer::Memory(_) => Said::COMING,
+            AnyLayer::Memory(memory) => self.bring_pinned_memory(memory),
         }
     }
 
@@ -156,7 +149,7 @@ impl Engine {
                 .known(name)
                 .is_some_and(|layer| layer.store.chunks_lacking().is_empty()),
             AnyLayer::State(point) => self.pinned_state_here(point),
-            AnyLayer::Memory(_) => false,
+            AnyLayer::Memory(memory) => self.pinned_memory_here(memory),
         }
     }
 

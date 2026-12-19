@@ -15,6 +15,19 @@ pub struct PoolPlace {
     losses: Arc<AtomicU64>,
 }
 
+impl PoolPlace {
+    /// A place in `pool`, a copy on this worker of what the cluster's pool
+    /// holds, named `name`.
+    pub(super) fn local(pool: Arc<dyn PoolIo>, name: PoolName, at: u64) -> Self {
+        Self {
+            pool,
+            name,
+            at,
+            losses: Arc::default(),
+        }
+    }
+}
+
 impl std::fmt::Debug for PoolPlace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}@{}", self.name, self.at)

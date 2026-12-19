@@ -235,15 +235,6 @@ fn a_layer_pinned_again_is_told_again_as_it_is() {
     assert_eq!(pinned(&place, &v0()).last(), Some(&(true, 0)));
 }
 
-#[test]
-fn a_layer_of_memory_pinned_is_told_not_whole_lacking_nothing() {
-    let place = Place::small();
-    let engine = place.worker("worker-1");
-    let memory = AnyLayer::Memory(MemoryLayerName::try_from("m-0".to_owned()).expect("a name"));
-    engine.pin(std::slice::from_ref(&memory));
-    assert_eq!(pinned(&place, &memory), vec![(false, 0)]);
-}
-
 const ASSETS: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// Point `p-0`'s state kept on worker-0 with the assets it was taken on:
@@ -333,4 +324,182 @@ fn a_state_pinned_on_a_short_disk_says_what_it_lacks_and_comes_whole_once_there_
     until("with room, the pinned state is told whole", || {
         pinned(&place, &pinned_state()).last() == Some(&(true, 0))
     });
+}
+
+const MEMORY: u64 = 40 * MIB;
+
+fn memory_layer() -> MemoryLayerName {
+    MemoryLayerName::try_from("point-pinned".to_owned()).expect("a name")
+}
+
+/// A layer of memory of `size` bytes saved on worker-0: its bytes.
+fn memory_saved(place: &Place, size: u64) -> Vec<u8> {
+    let memory = pattern(81, size as usize);
+    let source = Source {
+        pages: vec![Pages {
+            from: Bytes(0),
+            size: Bytes(size),
+        }],
+        memory: memory.clone(),
+        fail_after: None,
+        reads: AtomicU64::new(0),
+    };
+    let saver = place.worker("worker-0");
+    saver.save_memory(&memory_layer(), &source).expect("save");
+    saver.stop();
+    memory
+}
+
+fn brought(engine: &Engine, size: u64) -> Result<Vec<u8>, EngineError> {
+    let sink = Sink {
+        memory: Mutex::new(vec![0; size as usize]),
+        written: Mutex::new(Vec::new()),
+        finished: AtomicBool::new(false),
+    };
+    engine.bring_memory(&memory_layer(), &sink)?;
+    assert!(sink.finished.load(Ordering::SeqCst));
+    Ok(sink.memory.into_inner().expect("sink"))
+}
+
+fn pinned_memory() -> AnyLayer {
+    AnyLayer::Memory(memory_layer())
+}
+
+fn pinned_memory_dir(place: &Place, node: &str) -> std::path::PathBuf {
+    place.dir.path().join(node).join("pinned-memory")
+}
+
+#[test]
+fn a_pinned_layer_of_memory_is_brought_from_this_worker_with_the_pool_gone_and_unpinned_from_the_pool()
+ {
+    let place = Place::small();
+    let memory = memory_saved(&place, MEMORY);
+    let pool = Going::new(Arc::clone(&place.pool));
+    let engine = place.worker_on("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>);
+
+    engine.pin(std::slice::from_ref(&pinned_memory()));
+    until("the pinned layer of memory is told whole", || {
+        pinned(&place, &pinned_memory()).last() == Some(&(true, 0))
+    });
+    assert!(on_disk(&pinned_memory_dir(&place, "worker-1")) >= MEMORY);
+    pool.gone.store(true, Ordering::SeqCst);
+    let reads = pool.reads.load(Ordering::SeqCst);
+    assert!(
+        brought(&engine, MEMORY).expect("brought from here") == memory,
+        "what is brought is what was saved"
+    );
+    assert_eq!(
+        pool.reads.load(Ordering::SeqCst),
+        reads,
+        "nothing is read from the pool"
+    );
+
+    engine.unpin(std::slice::from_ref(&pinned_memory()));
+    assert_eq!(
+        on_disk(&pinned_memory_dir(&place, "worker-1")),
+        0,
+        "unpinned, its copy is let go of"
+    );
+    assert!(
+        brought(&engine, MEMORY).is_err(),
+        "unpinned, it is brought from the pool"
+    );
+    pool.gone.store(false, Ordering::SeqCst);
+    assert!(brought(&engine, MEMORY).expect("from the pool") == memory);
+}
+
+#[test]
+fn a_layer_of_memory_pinned_on_a_short_disk_lacks_its_bytes_and_comes_whole_once_there_is_room() {
+    let place = Place::small();
+    memory_saved(&place, MEMORY);
+    let engine = place.worker("worker-1");
+    let total = 1 << 40;
+    engine.room_seen(0, 0, total);
+    engine.pin(std::slice::from_ref(&pinned_memory()));
+    until("the pin is told short", || {
+        !pinned(&place, &pinned_memory()).is_empty()
+    });
+    let (whole, lacks) = pinned(&place, &pinned_memory())[0];
+    assert!(!whole);
+    assert!(
+        lacks > MEMORY,
+        "it lacks the layer as the pool keeps it: {lacks}"
+    );
+    assert_eq!(on_disk(&pinned_memory_dir(&place, "worker-1")), 0);
+
+    engine.room_seen(total, 0, total);
+    until("with room, it is told whole", || {
+        pinned(&place, &pinned_memory()).last() == Some(&(true, 0))
+    });
+}
+
+/// Lets go of what the page cache holds of `file`, so that the next read of
+/// it comes from the disk.
+fn uncached(file: &std::path::Path) {
+    use std::os::fd::AsRawFd;
+    let opened = std::fs::File::open(file).expect("the file");
+    opened.sync_all().expect("synced");
+    // SAFETY: the descriptor is open for the call.
+    let advised =
+        unsafe { libc::posix_fadvise(opened.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    assert_eq!(advised, 0, "the page cache lets go of {}", file.display());
+}
+
+fn median(mut took: Vec<Duration>) -> Duration {
+    took.sort();
+    took[took.len() / 2]
+}
+
+/// How long a bring of a pinned layer of memory takes from this worker's
+/// copy, against one from the pool: seven of each, with both files in the
+/// page cache and with neither, at each delay of the pool's commands.
+#[test]
+#[ignore = "a measurement: run alone, with --nocapture"]
+fn how_long_a_pinned_layer_of_memory_takes_to_bring_from_here_and_from_the_pool() {
+    const RUNS: usize = 7;
+    let size = 512 * MIB;
+    let place = Place::new(4 << 30, 64 * MIB, 16 * MIB);
+    memory_saved(&place, size);
+    let engine = place.worker("worker-1");
+    let pool_file = place.dir.path().join("pool");
+    let copy = pinned_memory_dir(&place, "worker-1").join("point-pinned");
+    let bring = |cold: bool, files: &[&std::path::Path]| {
+        (0..RUNS)
+            .map(|_| {
+                if cold {
+                    files.iter().for_each(|file| uncached(file));
+                }
+                let started = Instant::now();
+                brought(&engine, size).expect("brought");
+                started.elapsed()
+            })
+            .collect::<Vec<_>>()
+    };
+    for delay in [0, 10] {
+        for cold in [false, true] {
+            place.pool.set_delay(Duration::from_millis(delay));
+            let pool = bring(cold, &[&pool_file]);
+            place.pool.set_delay(Duration::ZERO);
+            let told = pinned(&place, &pinned_memory()).len();
+            engine.pin(std::slice::from_ref(&pinned_memory()));
+            until("whole here", || {
+                let now = pinned(&place, &pinned_memory());
+                now.len() > told && now.last() == Some(&(true, 0)) && copy.exists()
+            });
+            place.pool.set_delay(Duration::from_millis(delay));
+            let here = bring(cold, &[&pool_file, &copy]);
+            engine.unpin(std::slice::from_ref(&pinned_memory()));
+            eprintln!(
+                "FIGURE bring {} MiB, pool commands delayed {delay} ms, {}: median from the pool {:?}, from here {:?}; all from the pool {pool:?}, from here {here:?}",
+                size / MIB,
+                if cold {
+                    "page cache dropped"
+                } else {
+                    "page cache warm"
+                },
+                median(pool.clone()),
+                median(here.clone()),
+            );
+        }
+    }
 }
