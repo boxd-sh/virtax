@@ -222,7 +222,7 @@ async fn a_disk_a_network_and_a_point_are_the_same_json_as_the_apis() {
                 on: vec!["worker-1".into()],
                 workers: 2,
                 waiting: Some("worker-2 is fetching it".into()),
-                to: Vec::new(),
+                to: vec!["worker-1".into(), "worker-2".into()],
             }),
             architecture: Some(model::Architecture::Arm64.into()),
             id: "dsk_1".into(),

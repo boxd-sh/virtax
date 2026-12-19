@@ -1027,9 +1027,18 @@ impl d::disk_server::Disk for Fake {
 
     async fn pin(&self, request: Request<d::PinRequest>) -> Result<Response<model::Disk>, Status> {
         self.state.asked("Disk.Pin", request.get_ref())?;
+        let request = request.into_inner();
         Ok(Response::new(model::Disk {
-            pinned: Some(pinned()),
-            ..disk(&request.into_inner().disk)
+            pinned: Some(model::Pinned {
+                workers: if request.on.is_empty() {
+                    2
+                } else {
+                    u32::try_from(request.on.len()).unwrap()
+                },
+                to: request.on,
+                ..pinned()
+            }),
+            ..disk(&request.disk)
         }))
     }
 
