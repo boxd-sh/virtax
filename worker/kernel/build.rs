@@ -121,16 +121,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The Makefile chooses the kernel's own compiler (compiler) and reads the
     // test hooks only from its command line, so the builder's environment
     // cannot set them: empty unless the rig asked for them.
-    let status = Command::new("make")
-        .arg("-C")
+    // A kernel's build takes its processor from ARCH, and without it from
+    // the builder's own: a tree of an arm64 kernel is built as arm64 on any
+    // builder. ARCH on make's command line reaches the kernel's own make.
+    let arm64 = std::fs::read_to_string(headers.join("include/config/auto.conf"))?
+        .lines()
+        .any(|line| line == "CONFIG_ARM64=y");
+    let mut make = Command::new("make");
+    make.arg("-C")
         .arg(&out)
         .arg(format!("KERNELDIR={}", headers.display()))
         .arg(format!(
             "VIRTAX_TEST_HOOKS={}",
             if hooks { "y" } else { "" }
-        ))
-        .arg("modules")
-        .status()?;
+        ));
+    if arm64 {
+        make.arg("ARCH=arm64");
+    }
+    let status = make.arg("modules").status()?;
     if !status.success() {
         return Err(format!(
             "building {MODULE} against {} failed: {status}",

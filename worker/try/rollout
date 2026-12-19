@@ -437,7 +437,10 @@ PYTHON
         # A pass is kept by the package's digest (release/package-digest: the source and what packages and builds it),
         # or, in a checkout from before that, by the source's alone.
         local passed kept_by
-        if [ -x "$src/release/package-digest" ]; then
+        if [ -x "$src/release/package-digest" ] && [ -n "${package_source_arm64:-}" ] &&
+            grep -q 'arm64 source sha256' "$src/release/package-digest"; then
+            kept_by="package=$("$src/release/package-digest" "$package_source" "$package_source_arm64")" || fail "release/package-digest did not give the package's digest (above)"
+        elif [ -x "$src/release/package-digest" ]; then
             kept_by="package=$("$src/release/package-digest" "$package_source")" || fail "release/package-digest did not give the package's digest (above)"
         else
             kept_by="source=$package_source"
