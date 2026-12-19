@@ -2784,6 +2784,11 @@ fn the_log_kept_for_a_follower_is_given_back_once_the_keep_lapses() {
         at.saturating_sub(from) / SEGMENT
             < u64::from(virtax_storage::engine::KEPT_FOR_FOLLOWER_MOST)
     };
+    // A write of 2 MiB may carry the log's end further than its own bytes:
+    // one that does not fit what is left of its segment begins the next,
+    // behind a header, and the cleaner may copy as much as was written. So
+    // the test writes on only while two segments more stay within.
+    const MARGIN: u64 = 2 * SEGMENT;
     let kept_at = Instant::now();
     assert!(source.keep_log_for(&volume, &LayerName::from("v-0"), from, KEPT));
     let kept_for_it = |stats: &virtax_storage::engine::LogStats| {
@@ -2801,7 +2806,7 @@ fn the_log_kept_for_a_follower_is_given_back_once_the_keep_lapses() {
         settle(&source);
         kept = stats(&source, "v-0");
         if kept.kept_for_follower > 0
-            || !within(pushed(&place, "v-0") + 2 * MIB)
+            || !within(pushed(&place, "v-0") + MARGIN)
             || kept_at.elapsed() > KEPT / 2
         {
             break;
@@ -2827,7 +2832,7 @@ fn the_log_kept_for_a_follower_is_given_back_once_the_keep_lapses() {
     );
     thread::sleep(KEPT.saturating_sub(kept_at.elapsed()) + Duration::from_millis(100));
     let lapsed = tokio_free_until(Duration::from_secs(20), || {
-        if within(pushed(&place, "v-0") + 2 * MIB) {
+        if within(pushed(&place, "v-0") + MARGIN) {
             overwrite(&mut model, &disk, 1, 2 * MIB);
             disk.flush().expect("a flush");
         }
@@ -2840,9 +2845,10 @@ fn the_log_kept_for_a_follower_is_given_back_once_the_keep_lapses() {
         "the lapsed keep's segments are given back and nothing is kept: {:?}",
         stats(&source, "v-0")
     );
+    let (pushed, now) = (pushed(&place, "v-0"), stats(&source, "v-0"));
     assert!(
-        within(pushed(&place, "v-0")),
-        "given back with the follower still within what is kept for one"
+        within(pushed),
+        "given back with the follower still within what is kept for one: read from {from}, pushed {pushed}, {now:?}"
     );
     model.check(&disk);
 }
