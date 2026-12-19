@@ -104,8 +104,12 @@ const REACHING: Duration = Duration::from_secs(5);
 /// The longest a worker a machine moves to waits to apply the agreed position
 /// at which the worker it moves from saw the move, before it answers from
 /// what it sees: one a position or two behind expects the machine once it
-/// has caught up, rather than refusing it.
+/// has caught up, rather than refusing it. Below [`EXPECTING`], so the worker
+/// moved from hears the answer.
+#[cfg(not(test))]
 const CATCHING_UP: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const CATCHING_UP: Duration = Duration::from_secs(1);
 /// The longest the worker a machine moves to may take to say it expects it,
 /// the layers it brings from the pool for it included.
 #[cfg(not(test))]

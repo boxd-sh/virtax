@@ -195,3 +195,32 @@ async fn a_worker_that_applied_the_move_s_position_and_does_not_expect_the_machi
     );
     here.stopped().await;
 }
+
+/// A worker that never applies the position at which the move was seen
+/// answers, after [`CATCHING_UP`], from what it sees: a machine not moving to
+/// it is refused in the refusal's own words, which the worker moved from hears.
+#[tokio::test]
+async fn a_worker_that_never_reaches_the_move_s_position_refuses_after_waiting_in_the_refusal_s_words()
+ {
+    use crate::proto::workers_server::Workers;
+    let here = destination().await;
+    let asked = here.asked(here.local.position() + 1);
+    let since = std::time::Instant::now();
+    let refused = tokio::time::timeout(EXPECTING, here.peers.expect(asked))
+        .await
+        .expect("it answers within what the worker moved from waits")
+        .expect_err("a machine not moving here is refused");
+    assert!(
+        refused
+            .message()
+            .contains("is not being moved to this worker"),
+        "{}",
+        refused.message()
+    );
+    assert!(
+        since.elapsed() >= CATCHING_UP,
+        "it waited to catch up first: {:?}",
+        since.elapsed()
+    );
+    here.stopped().await;
+}
