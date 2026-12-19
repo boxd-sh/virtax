@@ -350,6 +350,17 @@ impl ClusterState {
         )
     }
 
+    /// Takes the single node's mark off the state: a run found no host of it holding a single node.
+    pub fn unmark_single_node(&self) -> Result<()> {
+        let real = followed(&self.dir)?;
+        match fs::remove_file(real.join(SINGLE_NODE)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error)
+                .with_context(|| format!("failed to remove {}", real.join(SINGLE_NODE).display())),
+        }
+    }
+
     pub fn save_api_key(&mut self, key: &str) -> Result<()> {
         let trimmed = key.trim();
         let real = followed(&self.dir)?;
