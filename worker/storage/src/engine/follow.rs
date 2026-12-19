@@ -473,8 +473,8 @@ impl Engine {
         tail: &Tail,
         until_resumed: bool,
     ) -> Result<Arc<Disk>, EngineError> {
-        self.asking_again(volume, super::TAKEN_OVER_ASKED_AGAIN_MOST, || {
-            self.take_over_once(volume, tail, until_resumed)
+        self.asking_again(volume, super::TAKEN_OVER_ASKED_AGAIN_MOST, |last| {
+            self.take_over_once(volume, tail, until_resumed, last)
         })
     }
 
@@ -483,6 +483,7 @@ impl Engine {
         volume: &VolumeName,
         tail: &Tail,
         until_resumed: bool,
+        last: bool,
     ) -> Result<Arc<Disk>, EngineError> {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
@@ -525,9 +526,19 @@ impl Engine {
             _ => segments,
         };
         for (at, name) in follower.frozen.iter().enumerate() {
-            if following.frozen[at].is_none() {
-                following.frozen[at] = Some(self.frozen_layer(name, &segments, None)?);
+            match &following.frozen[at] {
+                None => following.frozen[at] = Some(self.frozen_layer(name, &segments, None)?),
+                // Opened while followed, maybe on a view behind: what it
+                // lacked may be named now.
+                Some(layer) if layer.phase() == Phase::Whole => {
+                    self.learn_places(layer, &segments)?;
+                }
+                Some(_) => {}
             }
+        }
+        if !last {
+            let frozen: Vec<Arc<Layer>> = following.frozen.iter().flatten().cloned().collect();
+            super::refuse_frozen_unplaced(&frozen)?;
         }
         // Every place of the layer is read again, one header each: what the
         // follower read while another worker wrote the layer (a place
