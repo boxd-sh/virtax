@@ -32,6 +32,18 @@ fn heads(mut took: Vec<Duration>) -> String {
     }
 }
 
+/// The hedges sent between two counts, and how many of them answered first.
+fn hedges(
+    before: &virtax_storage::bucket::Counts,
+    after: &virtax_storage::bucket::Counts,
+) -> String {
+    format!(
+        "{} ({})",
+        after.hedges - before.hedges,
+        after.hedges_won - before.hedges_won
+    )
+}
+
 fn remote(place: &Place) -> Arc<virtax_storage::bucket::Remote> {
     match &place.bucket {
         Some((TestBucket::Real(remote), _)) => Arc::clone(remote),
@@ -95,7 +107,7 @@ fn bucket_bench() {
     let remote = remote(&place);
     let client = remote.client();
     let mut out = String::from(
-        "\n| what | bytes | time | rate | requests a GiB | first byte p50 | p90 | p99 | worst ms | GETs |\n|---|---|---|---|---|---|---|---|---|---|\n",
+        "\n| what | bytes | time | rate | requests a GiB | first byte p50 | p90 | p99 | worst ms | GETs | hedges (won) | connections opened |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n",
     );
     let volume = VolumeName::from("v");
     let chunk = vec![0x5a_u8; MIB as usize];
@@ -123,12 +135,13 @@ fn bucket_bench() {
     let after = client.traffic();
     writeln!(
         out,
-        "| a disk's push, 1 MiB writes in order ({:.0} MiB sent a GiB written) | {} MiB | {:.2} s | {:.0} MiB/s | {:.0} | | | | | |",
+        "| a disk's push, 1 MiB writes in order ({:.0} MiB sent a GiB written) | {} MiB | {:.2} s | {:.0} MiB/s | {:.0} | | | | | | | {} |",
         (after.sent - before.sent) as f64 / MIB as f64 / (disk_size as f64 / GIB as f64),
         disk_size / MIB,
         took.as_secs_f64(),
         (disk_size / MIB) as f64 / took.as_secs_f64(),
-        (after.requests - before.requests) as f64 / (disk_size as f64 / GIB as f64)
+        (after.requests - before.requests) as f64 / (disk_size as f64 / GIB as f64),
+        after.opened - before.opened
     )
     .expect("a row");
     drop(disk);
@@ -143,6 +156,7 @@ fn bucket_bench() {
     let mut into = vec![0; MIB as usize];
     client.record_first_bytes();
     let before = client.traffic();
+    let hedged = remote.counts();
     let started = Instant::now();
     for at in (0..disk_size).step_by(MIB as usize) {
         disk.read(at, &mut into).expect("a read");
@@ -152,12 +166,14 @@ fn bucket_bench() {
     let after = client.traffic();
     writeln!(
         out,
-        "| a cold read in order, 1 MiB at a time | {} MiB | {:.2} s | {:.0} MiB/s | {:.0} | {} |",
+        "| a cold read in order, 1 MiB at a time | {} MiB | {:.2} s | {:.0} MiB/s | {:.0} | {} | {} | {} |",
         disk_size / MIB,
         took.as_secs_f64(),
         (disk_size / MIB) as f64 / took.as_secs_f64(),
         (after.requests - before.requests) as f64 / (disk_size as f64 / GIB as f64),
-        heads(client.first_bytes())
+        heads(client.first_bytes()),
+        hedges(&hedged, &remote.counts()),
+        after.opened - before.opened
     )
     .expect("a row");
     drop(disk);
@@ -173,6 +189,7 @@ fn bucket_bench() {
     let share = disk_size / readers;
     client.record_first_bytes();
     let before = client.traffic();
+    let hedged = remote.counts();
     let started = Instant::now();
     let threads: Vec<_> = (0..readers)
         .map(|n| {
@@ -192,12 +209,14 @@ fn bucket_bench() {
     let after = client.traffic();
     writeln!(
         out,
-        "| a burst: 64 readers at once, 1 MiB reads | {} MiB | {:.2} s | {:.0} MiB/s | {:.0} | {} |",
+        "| a burst: 64 readers at once, 1 MiB reads | {} MiB | {:.2} s | {:.0} MiB/s | {:.0} | {} | {} | {} |",
         disk_size / MIB,
         took.as_secs_f64(),
         (disk_size / MIB) as f64 / took.as_secs_f64(),
         (after.requests - before.requests) as f64 / (disk_size as f64 / GIB as f64),
-        heads(client.first_bytes())
+        heads(client.first_bytes()),
+        hedges(&hedged, &remote.counts()),
+        after.opened - before.opened
     )
     .expect("a row");
     drop(disk);
@@ -234,6 +253,7 @@ fn bucket_bench() {
         let landing = Landing::new(size);
         client.record_first_bytes();
         let before = client.traffic();
+        let hedged = remote.counts();
         let started = Instant::now();
         waker.bring_memory(&layer, &landing).expect("brought");
         let took = started.elapsed();
@@ -253,13 +273,15 @@ fn bucket_bench() {
         }
         writeln!(
             out,
-            "| a wake: a memory layer brought whole (saved in {:.2} s) | {} MiB | {:.2} s | {:.0} MiB/s | {:.0} | {} |",
+            "| a wake: a memory layer brought whole (saved in {:.2} s) | {} MiB | {:.2} s | {:.0} MiB/s | {:.0} | {} | {} | {} |",
             saved.as_secs_f64(),
             size / MIB,
             took.as_secs_f64(),
             (size / MIB) as f64 / took.as_secs_f64(),
             (after.requests - before.requests) as f64 / (size as f64 / GIB as f64),
-            heads(client.first_bytes())
+            heads(client.first_bytes()),
+        hedges(&hedged, &remote.counts()),
+        after.opened - before.opened
         )
         .expect("a row");
         waker.stop();

@@ -7,16 +7,15 @@
 //! tail, is put again each time it grows, on the condition that it is still
 //! the writing this worker made last.
 
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use crate::memory::MemoryObjects;
+use crate::objects::{Condition, ETag, Failure, Objects, Read};
 #[cfg(test)]
 use crate::probe::{Probed, probe};
-use crate::objects::{Condition, ETag, Failure, Objects, Read};
 
 /// What a bucket pool volume did not do.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

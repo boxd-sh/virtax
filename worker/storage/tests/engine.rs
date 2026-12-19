@@ -460,9 +460,13 @@ impl TestBucket {
     fn real() -> (Self, String) {
         let (config, prefix) =
             virtax_bucket_harness::real::store_from_env("pool").expect("the real store's settings");
+        let mut settings = virtax_storage::bucket::FetchSettings::default();
+        if std::env::var("VIRTAX_TEST_HEDGE").is_ok_and(|hedge| hedge == "off") {
+            settings.hedge = virtax_storage::bucket::Hedge::Off;
+        }
         let remote = virtax_storage::bucket::Remote::start(
             config,
-            virtax_storage::bucket::FetchSettings::default(),
+            settings,
             std::num::NonZeroUsize::new(8).expect("not 0"),
         )
         .expect("the client starts");

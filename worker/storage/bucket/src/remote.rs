@@ -4,8 +4,10 @@ use std::time::Instant;
 use bytes::Bytes;
 use tokio::runtime::{Handle, Runtime};
 
-use crate::objects::{Condition, DeleteAnswer, ETag, Failure, Objects, Read, ReadAnswer, WriteAnswer};
-use crate::{Client, Config, Error, Failed, Fetcher, FetchSettings, Key};
+use crate::objects::{
+    Condition, DeleteAnswer, ETag, Failure, Objects, Read, ReadAnswer, WriteAnswer,
+};
+use crate::{Client, Config, Error, Failed, FetchSettings, Fetcher, Key};
 
 impl From<Failed> for Failure {
     fn from(failed: Failed) -> Self {
@@ -51,7 +53,11 @@ impl Remote {
     /// # Errors
     ///
     /// When the runtime cannot be made or the client cannot connect.
-    pub fn start(config: Config, settings: FetchSettings, threads: NonZeroUsize) -> Result<Self, Error> {
+    pub fn start(
+        config: Config,
+        settings: FetchSettings,
+        threads: NonZeroUsize,
+    ) -> Result<Self, Error> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(threads.get())
             .thread_name("bucket")
@@ -70,6 +76,12 @@ impl Remote {
     #[must_use]
     pub fn client(&self) -> Client {
         self.fetcher.client().clone()
+    }
+
+    /// The fetcher's counts: requests, retries, hedges and the hedges won.
+    #[must_use]
+    pub fn counts(&self) -> crate::fetch::Counts {
+        self.fetcher.counts()
     }
 
     /// On a runtime the caller has, as the tests do.
