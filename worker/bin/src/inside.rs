@@ -216,6 +216,7 @@ where
             Ok(tried) => tried,
             Err(_) => Err(anyhow!("init did not answer within {TRY:?}")),
         };
+        let held = matches!(&tried, Err(error) if begun && refused(error).is_some());
         match tried {
             Ok(answer) => {
                 tracing::info!(%machine, began = answer.began, tries, took_ms = started.elapsed().as_millis(), "init began what the machine runs");
@@ -240,7 +241,7 @@ where
                 tracing::info!(%machine, "init did not answer the first begin; trying again: {error:#}");
             }
             Err(error) if tries == 1 => {
-                tracing::info!(%machine, "init did not take the change; trying again: {error:#}");
+                tracing::info!(%machine, "init did not answer the begin of a change, or the begin after a wake or a carry; trying again: {error:#}");
             }
             Err(error) if !warned && started.elapsed() < PATIENCE => {
                 tracing::info!(%machine, tries, "init does not answer yet: {error:#}");
@@ -262,13 +263,11 @@ where
                 );
             }
         }
-        tokio::time::sleep(pause).await;
+        // A change init refused for now is asked again soon: what held it
+        // (a writer on a disk going away) may end any moment. Any other
+        // failure waits the pause that grows.
+        tokio::time::sleep(if held { pause.min(REFUSED) } else { pause }).await;
         pause = longer(pause);
-        if begun {
-            // A change init refused for now is asked again soon: what held it
-            // (a writer on a disk going away) may end any moment.
-            pause = pause.min(REFUSED);
-        }
     }
 }
 
@@ -291,7 +290,7 @@ fn longer(pause: Duration) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
 
@@ -555,5 +554,27 @@ mod tests {
             "asked again within a second each time: {:?}",
             started.elapsed()
         );
+    }
+
+    /// A begun machine whose init does not answer at all (a dead guest, a
+    /// broken vsock) is not asked every second: it backs off to a minute.
+    #[tokio::test(start_paused = true)]
+    async fn a_begun_machine_whose_init_never_answers_still_backs_off() {
+        let asks = Arc::new(Mutex::new(Vec::new()));
+        let asked = Arc::clone(&asks);
+        let ask = move || {
+            asked
+                .lock()
+                .expect("the asks")
+                .push(tokio::time::Instant::now());
+            async { Err(anyhow!("the connection to init is broken")) }
+        };
+        let asking = tokio::spawn(keep_asking("mch_dead".into(), true, ask));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        asking.abort();
+        let asks = asks.lock().expect("the asks");
+        let last = asks[asks.len() - 1] - asks[asks.len() - 2];
+        assert_eq!(last, LONGEST, "it waits a minute between tries by then");
+        assert!(asks.len() < 30, "asked {} times in ten minutes", asks.len());
     }
 }
