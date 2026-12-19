@@ -38,7 +38,7 @@ use request::{LARGEST, SECTOR};
 use workers::Workers;
 
 pub use channel::Channel;
-pub use mapped::Mapped;
+pub use mapped::{Landing, Mapped};
 use room::Gate;
 pub use room::{BUDGET, FileSystem, Free, Room, Watcher};
 
@@ -176,6 +176,10 @@ pub struct Device<B> {
     protocol: VhostUserProtocolFeatures,
     memory: Option<Memory>,
     slots: Vec<Slot>,
+    /// Whether this session has waited for the writes of the volume's
+    /// sessions before it to reach the disk: once, before its first ring.
+    landed: bool,
+    volume: String,
     /// The vmm's region of what is in flight, for this session: none for a
     /// vmm that gives none, which is served as before.
     inflight: Option<Arc<inflight::Region>>,
@@ -192,8 +196,10 @@ impl<B: Block> Device<B> {
         queues: u16,
         gate: Arc<Gate>,
         mapped: Arc<Mapped>,
+        volume: String,
     ) -> std::io::Result<Self> {
         Ok(Self {
+            volume,
             disk,
             id,
             workers: Arc::new(Workers::new(IO_THREADS)?),
@@ -203,6 +209,7 @@ impl<B: Block> Device<B> {
             protocol: VhostUserProtocolFeatures::empty(),
             memory: None,
             slots: (0..queues).map(|_| Slot::default()).collect(),
+            landed: false,
             inflight: None,
         })
     }
@@ -337,6 +344,15 @@ impl<B: Block> Device<B> {
             None => None,
         };
         let kick = kick.try_clone().map_err(Error::ReqHandlerError)?;
+        if !self.landed {
+            if !self.mapped.wait_landed(&self.volume) {
+                tracing::warn!(volume = %self.volume, "the session ended while it waited for the writes of the one before to reach the disk: its rings are not started");
+                return Err(Error::InvalidOperation(
+                    "the session ended before the volume's earlier writes reached its disk",
+                ));
+            }
+            self.landed = true;
+        }
         slot.running = Some(
             Running::start(index, queue, kick, slot.call.clone(), serving, tracking)
                 .map_err(Error::ReqHandlerError)?,
@@ -704,6 +720,7 @@ pub fn serve<B: Block>(
         queues,
         gate,
         mapped.clone(),
+        volume.to_owned(),
     )?));
     let mut handler = BackendReqHandler::from_stream(stream, device.clone());
     let outcome = loop {
