@@ -177,6 +177,8 @@ pub struct Engine {
     reading_ahead: Arc<ReadingAhead>,
     /// The layers pinned here.
     pub(super) pins: Arc<super::pin::Pins>,
+    /// The pins' copies found at start that no pin has claimed yet.
+    pub(super) copies: super::copies::Copies,
 }
 
 impl From<StoreError> for EngineError {
@@ -255,6 +257,7 @@ impl Engine {
             kept_room: Arc::default(),
             reading_ahead: ReadingAhead::new(READ_AHEAD),
             pins: Arc::default(),
+            copies: super::copies::Copies::default(),
         });
         let shared = Arc::clone(&engine.shared);
         engine
@@ -276,6 +279,7 @@ impl Engine {
         engine.clear_dropped();
         engine.put_back_held()?;
         Engine::keep_room(&engine);
+        engine.find_copies();
         Engine::keep_pins(&engine);
         let weak = Arc::downgrade(&engine);
         engine

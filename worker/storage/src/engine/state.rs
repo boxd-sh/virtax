@@ -269,10 +269,7 @@ impl Engine {
     }
 
     fn pinned_state_file(&self, point: &PointId) -> PathBuf {
-        self.shared
-            .memory_root
-            .with_file_name("pinned-states")
-            .join(escaped(point.as_str()))
+        self.pinned_states_dir().join(escaped(point.as_str()))
     }
 
     /// `point`'s state as its pin keeps it on this worker, when it is
@@ -322,15 +319,16 @@ impl Engine {
         let any = AnyLayer::State(point.clone());
         let segments = self.shared.cluster.state(point)?;
         let places = self.shared.pools.find(&any, &segments)?.state;
-        if self.tight.load(std::sync::atomic::Ordering::Acquire) {
-            let header = self.read_state_header(point, &places)?;
-            let assets = match header.assets {
-                Some(part) if self.assets_here(point, &part)?.is_none() => part.len,
-                Some(_) | None => 0,
-            };
+        let header = self.read_state_header(point, &places)?;
+        let assets = match header.assets {
+            Some(part) if self.assets_here(point, &part)?.is_none() => part.len,
+            Some(_) | None => 0,
+        };
+        let need = BLOCK_U64 + header.len.next_multiple_of(BLOCK_U64) + assets;
+        if !self.room_for(need) {
             return Ok(Said {
                 whole: false,
-                lacks: BLOCK_U64 + header.len.next_multiple_of(BLOCK_U64) + assets,
+                lacks: need,
             });
         }
         let (state, header) = virtax_pool::in_background(|| self.read_state_with(point, &places))?;

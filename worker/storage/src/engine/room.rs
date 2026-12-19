@@ -258,7 +258,9 @@ impl Engine {
     /// nothing a read is in, and nothing of a pinned layer. Answers how much
     /// it freed.
     pub fn make_room(&self, want: u64) -> u64 {
-        let mut freed = 0;
+        // The pins' copies from before the start that no pin claimed yet go
+        // first: room that is no one's.
+        let mut freed = self.free_unclaimed();
         for (_, name, path) in self.closed_and_whole() {
             if freed >= want {
                 return freed;
@@ -438,6 +440,27 @@ impl Engine {
                 });
             }
         });
+    }
+
+    /// Whether a pin's fetch may take a step of `bytes`: the disk, as the
+    /// watcher saw it last, keeps above the line under which it is tight
+    /// after it, a margin above the mark at which room is made, so that a
+    /// pin's fetch never has the keeper let go of what machines read. A
+    /// step taken between two looks the watcher has not seen yet is within
+    /// that margin. Before the watcher's first look, the disk is taken to
+    /// have room.
+    pub(super) fn room_for(&self, bytes: u64) -> bool {
+        if self.tight.load(Ordering::Acquire) {
+            return false;
+        }
+        self.kept_room
+            .seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none_or(|disk| {
+                let line = disk.reserve.saturating_add(2 * (disk.total / 64));
+                disk.free >= line.saturating_add(bytes)
+            })
     }
 
     /// What the room keeper has done so far.

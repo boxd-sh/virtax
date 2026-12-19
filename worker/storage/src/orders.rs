@@ -334,7 +334,10 @@ impl Orders {
             Order::Drop { volume, removed } => vec![Job::Drop { volume, removed }],
             Order::Grow { volume, size } => vec![Job::Grow { volume, size }],
             Order::Forget(layers) => vec![Job::Forget(layers)],
-            Order::Local => vec![Job::Local],
+            Order::Local => {
+                self.engine.conversation_began();
+                vec![Job::Local]
+            }
             Order::KnownStore { store, volumes } => vec![Job::KnownStore { store, volumes }],
             Order::Release(volume) => vec![Job::Release(volume)],
             Order::Resume(volume) => vec![Job::Resume(volume)],
