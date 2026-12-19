@@ -413,3 +413,120 @@ async fn a_disk_let_go_late_after_its_unplug_was_kept_completes_that_unplug() {
         .await
         .expect("the machine ends");
 }
+
+/// A machine carried on with a disk plugged into it while it ran: its
+/// memory and processors still grow when asked. The carrying vmm makes its
+/// devices in the machine's order, the plugged disk among its blocks, so the
+/// memory device is made in another slot than the one the machine knows it
+/// in; the vmm finds it by its name, and the machine hears of its new size.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine with init and the guest module from its assets: needs KVM, VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT, VIRTAX_TRY_ASSETS and VIRTAX_TRY_LIBRARY"]
+async fn a_machine_carried_on_with_a_plugged_disk_still_grows_its_memory_and_processors() {
+    LOGS.call_once(virtax_program::logs);
+    let directory = tempfile::tempdir().expect("a directory");
+    let disk = directory.path().join("boot.ext4");
+    std::fs::copy(wanted("VIRTAX_TRY_ROOT"), &disk).expect("the root is copied");
+    let late = directory.path().join("late.img");
+    std::fs::write(&late, vec![7u8; 1 << 20]).expect("the late disk is made");
+    let mut fitted = fittings(&disk);
+    let shown = fitted
+        .assets
+        .as_ref()
+        .expect("the machine is given assets")
+        .shown(&directory.path().join("assets-cache"))
+        .expect("the assets are shown");
+    let backing = Backing::File(Arc::new(memory::plain(2 * GIB).expect("its memory")));
+    let mut roomy = machine();
+    roomy.cpus = 1;
+    roomy.most = Most {
+        cpus: 2,
+        memory: Bytes(2 * GIB),
+    };
+    let vm = Arc::new(start(roomy.clone(), fitted.clone(), &shown, backing.clone(), None).await);
+    let channel = reached(&vm).await;
+    InitClient::new(channel.clone())
+        .begin(BeginRequest {
+            run: Some(Run {
+                command: vec!["/bin/sleep".into(), "3600".into()],
+                ..Run::default()
+            }),
+            machine: "virtax-inside-plugged-net".into(),
+            ..BeginRequest::default()
+        })
+        .await
+        .expect("the machine begins");
+    until_it_plugs(&vm, true, "booted").await;
+    let block = Block {
+        name: BlockName::from("late"),
+        volume: VolumeName::from("late"),
+    };
+    {
+        let (vm, late, block) = (vm.clone(), late.clone(), block.clone());
+        tokio::task::spawn_blocking(move || {
+            let storage = Storage::new(
+                Path::new("/nowhere/no-storage.sock"),
+                tokio::runtime::Handle::current(),
+            );
+            vm.plug_block(&block, Some(&late.into()), &storage)
+        })
+        .await
+        .expect("the plug ends")
+        .expect("the disk is plugged");
+    }
+    vm.pause();
+    let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
+        &vm.save().expect("the machine is saved"),
+    ))
+    .expect("the state comes back as it was saved");
+    drop(channel);
+    tokio::task::spawn_blocking(move || drop(vm))
+        .await
+        .expect("the machine ends");
+
+    roomy.blocks.rest.push(block);
+    fitted.files.insert(BlockName::from("late"), late.into());
+    let vm = Arc::new(start(roomy, fitted, &shown, backing, Some(state)).await);
+    let channel = reached(&vm).await;
+    let total = || async {
+        run(
+            &channel,
+            &["sh", "-c", "awk '/MemTotal/ {print $2}' /proc/meminfo"],
+        )
+        .await
+        .parse::<u64>()
+        .expect("kB")
+    };
+    let before = total().await;
+    {
+        let vm = vm.clone();
+        tokio::task::spawn_blocking(move || {
+            vm.resize_memory(2 * GIB).expect("the memory changes");
+            vm.resize_processors(2).expect("the processors change");
+        })
+        .await
+        .expect("the resize ends");
+    }
+    let asked = Instant::now();
+    let (after, online) = loop {
+        let after = total().await;
+        let online = run(&channel, &["cat", "/sys/devices/system/cpu/online"]).await;
+        if (after > before + 512 * 1024 && online == "0-1")
+            || asked.elapsed() > Duration::from_secs(20)
+        {
+            break (after, online);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    println!(
+        "virtax-try: carried on with a plugged disk, grown to 2 and 2 GiB: MemTotal {before} -> {after} kB, online {online}, after {:?}",
+        asked.elapsed()
+    );
+    assert!(
+        after > before + 512 * 1024,
+        "the machine's memory grew: {before} -> {after} kB"
+    );
+    assert_eq!(online, "0-1", "the machine's processors came online");
+    tokio::task::spawn_blocking(move || drop(vm))
+        .await
+        .expect("the machine ends");
+}
