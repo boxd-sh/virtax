@@ -122,6 +122,9 @@ pub(super) mod saved {
         pub group: u32,
         pub attribute: u64,
         pub wide: bool,
+        /// An active-priority register past the first, which a host with
+        /// fewer priority bits lacks (KVM answers EINVAL for it).
+        pub optional: bool,
     }
 
     fn distributor(offset: u64) -> Place {
@@ -130,6 +133,7 @@ pub(super) mod saved {
             group: KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
             attribute: offset,
             wide: false,
+            optional: false,
         }
     }
 
@@ -143,6 +147,7 @@ pub(super) mod saved {
             group: KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
             attribute: mpidr(id) | offset,
             wide: false,
+            optional: false,
         }
     }
 
@@ -157,6 +162,12 @@ pub(super) mod saved {
     const ICC_PMR: u64 = register(0, 4, 6, 0);
     const ICC_BPR0: u64 = register(0, 12, 8, 3);
     const ICC_BPR1: u64 = register(0, 12, 12, 3);
+    const AP0R1: u64 = register(0, 12, 8, 5);
+    const AP0R2: u64 = register(0, 12, 8, 6);
+    const AP0R3: u64 = register(0, 12, 8, 7);
+    const AP1R1: u64 = register(0, 12, 9, 1);
+    const AP1R2: u64 = register(0, 12, 9, 2);
+    const AP1R3: u64 = register(0, 12, 9, 3);
 
     fn interface(id: u8, instruction: u64) -> Place {
         Place {
@@ -164,6 +175,7 @@ pub(super) mod saved {
             group: KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS,
             attribute: mpidr(id) | instruction,
             wide: true,
+            optional: [AP0R1, AP0R2, AP0R3, AP1R1, AP1R2, AP1R3].contains(&instruction),
         }
     }
 
@@ -173,6 +185,7 @@ pub(super) mod saved {
             group: KVM_DEV_ARM_VGIC_GRP_ITS_REGS,
             attribute: offset,
             wide: true,
+            optional: false,
         }
     }
 
@@ -250,7 +263,7 @@ pub(super) mod saved {
         }
     }
 
-    fn read(device: &DeviceFd, place: &Place) -> Option<u64> {
+    fn read(device: &DeviceFd, place: &Place) -> anyhow::Result<Option<u64>> {
         let mut wide = 0u64;
         let mut narrow = 0u32;
         let addr = match place.wide {
@@ -265,11 +278,18 @@ pub(super) mod saved {
         };
         // SAFETY: addr points at a value of the width the group reads, which
         // outlives the call.
-        unsafe { device.get_device_attr(&mut attribute) }.ok()?;
-        Some(match place.wide {
-            true => wide,
-            false => u64::from(narrow),
-        })
+        match unsafe { device.get_device_attr(&mut attribute) } {
+            Ok(()) => Ok(Some(match place.wide {
+                true => wide,
+                false => u64::from(narrow),
+            })),
+            Err(error) if error.errno() == libc::ENXIO => Ok(None),
+            Err(error) if place.optional && error.errno() == libc::EINVAL => Ok(None),
+            Err(error) => Err(anyhow::Error::from(error).context(format!(
+                "cannot read the GIC's register {:#x} of group {}",
+                place.attribute, place.group
+            ))),
+        }
     }
 
     fn control(device: &DeviceFd, what: u32) -> anyhow::Result<()> {
@@ -283,21 +303,28 @@ pub(super) mod saved {
         control(&irqchip.gic, KVM_DEV_ARM_VGIC_SAVE_PENDING_TABLES).map_err(|error| {
             error.context("cannot write the pending interrupts into the machine's memory")
         })?;
-        Ok(places(cpus)
-            .into_iter()
-            .filter_map(|place| {
-                let value = read(device(irqchip, place.device), &place)?;
-                Some(GicRegister {
+        let mut saved = Vec::new();
+        for place in places(cpus) {
+            if let Some(value) = read(device(irqchip, place.device), &place)? {
+                saved.push(GicRegister {
                     device: place.device.into(),
                     group: place.group,
                     attribute: place.attribute,
                     value,
-                })
-            })
-            .collect())
+                });
+            }
+        }
+        Ok(saved)
     }
 
     pub fn restore(irqchip: &V3, saved: &[GicRegister]) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            saved.iter().any(
+                |register| register.device == i32::from(GicDevice::Translation)
+                    && register.attribute == ITS_CONTROL
+            ),
+            "the state has no GITS_CTLR, so the ITS's tables cannot be read back"
+        );
         for register in saved {
             let which = GicDevice::try_from(register.device)
                 .map_err(|_| anyhow::anyhow!("the state names an unknown part of the GIC"))?;
