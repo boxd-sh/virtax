@@ -17,7 +17,7 @@ ip=/usr/bin/ip
 "$ip" link set virtax-tap0 up
 start=$(cut -d' ' -f1 /proc/uptime)
 env TMPDIR=/tmp RUST_BACKTRACE=1 VIRTAX_LOG=${VIRTAX_LOG:-info} VIRTAX_TRY_KERNEL=/guest-Image VIRTAX_TRY_ROOT=/root.ext4 \
-    VIRTAX_TRY_TAP=virtax-tap0 VIRTAX_TRY_ADDRESS=192.168.77.2 \
+    VIRTAX_TRY_TAP=virtax-tap0 VIRTAX_TRY_ADDRESS=192.168.77.2 VIRTAX_TRY_MOST=${VIRTAX_TRY_MOST:-4} \
     /gic_v2 --ignored --nocapture --test-threads 1
 echo "bed: the test ended with $?"
 end=$(cut -d' ' -f1 /proc/uptime)

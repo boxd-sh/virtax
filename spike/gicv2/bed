@@ -48,7 +48,7 @@ host() {
     start=$(date +%s.%N)
     qemu-system-aarch64 -machine virt,virtualization=on,gic-version=2 -cpu "$cpu" -smp "$cpus" -m "$memory" \
         -nographic -no-reboot -kernel "$dir/Image" -initrd "$initramfs" \
-        -append "console=ttyAMA0 rdinit=/init quiet" 2>&1 | tee "$dir/console-$mode.log"
+        -append "console=ttyAMA0 rdinit=/init quiet ${BED_APPEND:-}" 2>&1 | tee "$dir/console-$mode.log"
     echo "bed: the emulated host ran $(echo "$(date +%s.%N) - $start" | bc) s from QEMU's start to its end"
 }
 
