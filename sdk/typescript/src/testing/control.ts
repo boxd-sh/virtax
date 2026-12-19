@@ -593,6 +593,12 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     if (doubted !== undefined) throw new Failed("conflict", "what the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer holds", { disk: doubted }, "virtax.cluster.DiskInDoubt");
   };
   const disk = (id: string) => get("disk", state.disks, id);
+  // A pin as this control keeps it: every worker of the architecture has all of it at once, since it has no pool to fetch from; a disk that says no
+  // architecture is kept on every worker.
+  const pinnedOf = (architecture: string | undefined): W => {
+    const workers = state.members.filter((member: W) => member["node"]?.["worker"] && (architecture === undefined || (member["has"]?.["architecture"] ?? "ARCHITECTURE_X86_64") === architecture));
+    return { on: workers.map((member: W) => member["node"]["worker"]["name"]), workers: workers.length };
+  };
 
   const pointSettles = 20;
   const settling = new Set<ReturnType<typeof setTimeout>>();
@@ -1174,6 +1180,17 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       const never = neverMade(request["disk"]);
       return never === undefined ? disk(request["disk"]) : { ...disk(request["disk"]), failed: never };
     },
+    "Disk.Pin": ({ request }) => {
+      const d = disk(request["disk"]);
+      if (d["ready"] === false) throw new Failed("conflict", "it is still being made", { disk: request["disk"] });
+      d["pinned"] = pinnedOf(d["architecture"] ?? undefined);
+      return d;
+    },
+    "Disk.Unpin": ({ request }) => {
+      const d = disk(request["disk"]);
+      delete d["pinned"];
+      return d;
+    },
     "Disk.Remove": ({ request }) => {
       disk(request["disk"]);
       const user = usedBy(request["disk"]);
@@ -1411,6 +1428,19 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       });
       const { inside: _inside, ...point } = get("point", state.points, request["point"]);
       return point;
+    },
+    "Point.Pin": ({ request }) => {
+      const point = get("point", state.points, request["point"]);
+      if (point["ready"] === false) throw new Failed("conflict", "it is still being made", { point: request["point"] });
+      point["pinned"] = pinnedOf(point["needs"]?.["architecture"] ?? "ARCHITECTURE_X86_64");
+      const { inside: _inside, ...answered } = point;
+      return answered;
+    },
+    "Point.Unpin": ({ request }) => {
+      const point = get("point", state.points, request["point"]);
+      delete point["pinned"];
+      const { inside: _inside, ...answered } = point;
+      return answered;
     },
     "Point.Remove": ({ request }) => {
       const point = get("point", state.points, request["point"]);

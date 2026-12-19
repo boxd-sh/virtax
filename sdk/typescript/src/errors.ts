@@ -98,6 +98,7 @@ export type Failure = { readonly message: string } & (
   | { class: "invalid"; code: "not-of-the-network"; address: string; range: string }
   | { class: "conflict"; code: "range-taken"; range: string; network?: NetworkId; address?: string }
   | { class: "exhausted"; code: "no-room"; why?: string; lacks?: Lacking[] }
+  | { class: "exhausted"; code: "no-room-to-pin"; worker: NodeName; lacks: Bytes }
   | { class: "conflict"; code: "other-architecture"; disk: DiskId; diskArchitecture: Architecture; machine: Architecture }
   | { class: "unavailable"; code: "no-firmware-there"; architecture: Architecture }
   | { class: "invalid"; code: "gic-v2-processors"; cpus: number }

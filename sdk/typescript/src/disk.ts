@@ -1,4 +1,4 @@
-import type { Bytes, Described, DiskId, Matching, PointId, Ref, Update } from "./common.js";
+import type { Bytes, Described, DiskId, Matching, NodeName, PointId, Ref, Update } from "./common.js";
 import type { Architecture, Waiting } from "./machine.js";
 import type { RegistryCredential } from "./registry.js";
 import type { SecretRef } from "./secret.js";
@@ -23,6 +23,18 @@ export interface Disk extends Described {
   readonly doubtful?: string;
   /** For a disk made from an image, the architecture of the image's variant it was made of, kept with every copy; not there for a disk made empty or from a URL, which says nothing of what it holds, nor for one the cluster made before it knew architectures. */
   readonly architecture?: Architecture;
+  /** There when the disk is pinned: how far the cluster has got with keeping it on every worker of its architecture. */
+  readonly pinned?: Pinned;
+}
+
+/** How far the cluster has got with keeping a pinned disk or point on every worker that could run a machine made from it. Pinning is worked towards, never waited for: each worker fetches what it lacks by itself. */
+export interface Pinned {
+  /** The workers that have all of it on their own disks now. */
+  readonly on: readonly NodeName[];
+  /** How many workers of its architecture the cluster has: it is on every one when `on` names that many, and on none yet while the cluster has no such worker. A disk that says no architecture, one made empty or from a URL, is kept on every worker of the cluster, and this counts them all. */
+  readonly workers: number;
+  /** Why a worker has not all of it yet, in plain words, when that is known: it is being fetched, or that worker's own disk has no room for it. */
+  readonly waiting?: string;
 }
 
 export interface Disks {
@@ -43,5 +55,12 @@ export interface Disks {
   get(disk: Ref<Disk>): Promise<Disk>;
   list(options?: { frozen?: boolean; unused?: boolean } & Matching): Promise<Disk[]>;
   update: Update<Disk>;
+
+  /** Pins a disk: the cluster keeps all of it, every layer it reads from, on the own disk of every worker of its architecture, so that a machine made from it starts without reading the pool. Of a disk that is not frozen, only what no longer changes is kept. Answers at once, with the disk as it is then (`pinned` says how far it has got); a disk pinned already stays so. Refused whole with `no-room-to-pin` when a worker's own disk has no room for all of it, and with `not-ready` while the disk is being made. */
+  pin(disk: Ref<Disk>): Promise<Disk>;
+
+  /** Stops keeping a disk on every worker: each keeps what it has of it as any layer of the pool, while there is room. A disk that was not pinned stays as it is. */
+  unpin(disk: Ref<Disk>): Promise<Disk>;
+
   remove(disk: Ref<Disk>): Promise<void>;
 }

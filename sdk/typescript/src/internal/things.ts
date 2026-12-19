@@ -7,7 +7,7 @@ import type { EfiPoint, OciPoint } from "../point.js";
 import type { RegistryCredential } from "../registry.js";
 import type { Secret, SecretRef, SecretStore, Secrets } from "../secret.js";
 import { VirtaxError } from "../errors.js";
-import { architectureOut, bytes, describing, described, enumValue, matching, present, ref, time } from "./convert.js";
+import { architectureOut, bytes, describing, described, enumValue, matching, pinnedOut, present, ref, time } from "./convert.js";
 import { inward, outward } from "./ids.js";
 import type { Points$ } from "./points.js";
 import { mac, secretRefIn, type Machines$ } from "./machines.js";
@@ -118,6 +118,7 @@ export function diskOut(wire: W): Disk {
     ...(present(wire, "waiting") && wire["waiting"] !== "" ? { waiting: wire["waiting"] } : {}),
     ...(present(wire, "doubtful") && wire["doubtful"] !== "" ? { doubtful: wire["doubtful"] } : {}),
     ...(present(wire, "architecture") && architectureOut(wire["architecture"]) ? { architecture: architectureOut(wire["architecture"]) as Architecture } : {}),
+    ...pinnedOut(wire),
   };
 }
 
@@ -168,6 +169,14 @@ export class Disks$ implements Disks {
 
   update = async (disk: Ref<Disk>, as: Described): Promise<Disk> =>
     diskOut(await this.wire.unary("Disk", "Update", { disk: inward("disk", ref(disk)), ...describing(as) }));
+
+  async pin(disk: Ref<Disk>): Promise<Disk> {
+    return diskOut(await this.wire.unary("Disk", "Pin", { disk: inward("disk", ref(disk)) }));
+  }
+
+  async unpin(disk: Ref<Disk>): Promise<Disk> {
+    return diskOut(await this.wire.unary("Disk", "Unpin", { disk: inward("disk", ref(disk)) }));
+  }
 
   async remove(disk: Ref<Disk>): Promise<void> {
     await this.wire.unary("Disk", "Remove", { disk: inward("disk", ref(disk)) });
