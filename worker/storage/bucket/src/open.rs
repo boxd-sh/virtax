@@ -121,6 +121,13 @@ pub fn open(source: &Source, segment: u64) -> Result<BucketPool, String> {
     )
     .map_err(|error| format!("the bucket's client cannot start: {error}"))?;
     let probed = crate::probe(&remote, &source.prefix).map_err(|refused| refused.to_string())?;
+    tracing::info!(
+        endpoint = source.endpoint,
+        bucket = source.bucket,
+        tags = %probed.tags,
+        "the store gives {}",
+        probed.tags
+    );
     if let Some(said) = at_risk(source) {
         tracing::warn!(endpoint = source.endpoint, bucket = source.bucket, "{said}");
     }

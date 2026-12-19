@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use virtax_bucket::{
     Addressing, Condition, Config, Credentials, Deadlines, ETag, Endpoint, Failure, FetchSettings,
-    Objects, Probed, Provider, Read, Refusal, Remote, Secret, Service, Wire, probe,
+    Objects, Probed, Provider, Read, Refusal, Remote, Secret, Service, Tags, Wire, probe,
 };
 use virtax_bucket_harness::{Faults, Front, Latency, Proxy, Share};
 use virtax_bucket_store::{ACCESS_KEY, BUCKET, SECRET_KEY, Store, Wrong};
@@ -259,8 +259,29 @@ fn probed(wrong: Option<Wrong>) -> Result<Probed, Refusal> {
 }
 
 #[test]
+fn the_probe_says_whether_the_store_tags_each_writing_or_its_bytes() {
+    let rig = rig(Faults::default());
+    rig.store.tag_by_content(true);
+    assert_eq!(
+        probe(&rig.objects, "p").map(|probed| probed.tags),
+        Ok(Tags::ByContent)
+    );
+    rig.store.tag_by_content(false);
+    assert_eq!(
+        probe(&rig.objects, "p").map(|probed| probed.tags),
+        Ok(Tags::PerWriting)
+    );
+}
+
+#[test]
 fn the_probe_finds_each_question_a_store_answers_wrongly() {
-    assert_eq!(probed(None), Ok(Probed { conditional: true }));
+    assert_eq!(
+        probed(None),
+        Ok(Probed {
+            conditional: true,
+            tags: Tags::PerWriting
+        })
+    );
     assert!(matches!(
         probed(Some(Wrong::Ranges)),
         Err(Refusal::RangedRead(_))

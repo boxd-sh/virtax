@@ -271,7 +271,13 @@ fn a_worker_started_again_goes_on_from_the_tail_the_bucket_has() {
 #[test]
 fn a_store_that_keeps_the_conditions_is_served_and_one_that_does_not_is_refused() {
     let keeps = MemoryObjects::default();
-    assert_eq!(probe(&keeps, "p"), Ok(Probed { conditional: true }));
+    assert_eq!(
+        probe(&keeps, "p"),
+        Ok(Probed {
+            conditional: true,
+            tags: crate::Tags::PerWriting
+        })
+    );
     assert!(keeps.keys().is_empty(), "the probe leaves nothing");
     let ignores = MemoryObjects::without_conditions();
     let refused = probe(&ignores, "p").expect_err("no conditions: refused");

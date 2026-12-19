@@ -51,8 +51,13 @@
 //! ([`Objects::settled_by`]), and the segment is granted again only once its
 //! delete is told done, which covers its deleted segments. Each such request
 //! is bounded in time: it lands within a request's deadline after its last
-//! try, or not at all. S3 Express One Zone gives each writing a tag of its
-//! own, and has none of this.
+//! try, or not at all.
+//!
+//! It stands only where tags are by content, as the probe says at a pool's
+//! start: general purpose S3 with SSE-S3 or no encryption, and any other
+//! store the probe finds so. A bucket whose default encryption is SSE-KMS,
+//! and S3 Express One Zone, give each writing a tag of its own, and have
+//! none of it.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
