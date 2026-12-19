@@ -26,9 +26,6 @@ struct Pending {
     down: u32,
     events: u32,
     ejected: u32,
-    /// Slots whose unplug was answered Kept: a late eject of one completes
-    /// that unplug.
-    kept: u32,
 }
 
 pub struct Hotplug {
@@ -43,8 +40,10 @@ pub struct Hotplug {
     /// Whether a device the machine does not give up in time is taken away
     /// all the same (x86-64), or kept and the unplug refused (arm64).
     takes_away: bool,
-    /// Told of a device the machine let go of late, after its unplug was
-    /// answered Kept: its kind and name.
+    /// Told of every device the machine lets go of: its kind and name. It
+    /// may be one whose unplug this vmm answered Kept, or one asked for in the
+    /// vmm the machine was carried on from: either way the machine no longer
+    /// has it.
     late: std::sync::OnceLock<LetGoLate>,
 }
 
@@ -73,8 +72,7 @@ impl Hotplug {
         }
     }
 
-    /// Has `late` told of each device the machine lets go of after its unplug
-    /// was answered Kept.
+    /// Has `late` told of each device the machine lets go of.
     pub fn on_let_go_late(&self, late: LetGoLate) {
         let _ = self.late.set(late);
     }
@@ -110,11 +108,7 @@ impl Hotplug {
     }
 
     pub fn eject(&self, slot: usize, patience: Duration) -> std::io::Result<Ejected> {
-        {
-            let mut pending = lock(&self.pending);
-            pending.down |= bit(slot);
-            pending.kept &= !bit(slot);
-        }
+        lock(&self.pending).down |= bit(slot);
         self.raise(Event::Slots)?;
         let deadline = Instant::now() + patience;
         let mut pending = lock(&self.pending);
@@ -124,7 +118,6 @@ impl Hotplug {
                 pending.down &= !bit(slot);
                 drop(pending);
                 if !self.takes_away {
-                    lock(&self.pending).kept |= bit(slot);
                     return Ok(Ejected::Kept);
                 }
                 lock(&self.root).take_away(slot);
@@ -146,22 +139,14 @@ impl Hotplug {
 
     fn ejected(&self, slots: u32) {
         let removed: Vec<usize> = (0..32).filter(|slot| slots & bit(*slot) != 0).collect();
-        let kept = {
-            let mut pending = lock(&self.pending);
-            let kept = pending.kept & slots;
-            pending.kept &= !slots;
-            kept
-        };
         let mut late = Vec::new();
         {
             let mut root = lock(&self.root);
             for slot in &removed {
                 if let Some(function) = root.ejected(*slot) {
                     tracing::info!(slot, "the machine ejected a device");
-                    if kept & bit(*slot) != 0 {
-                        let label = function.label();
-                        late.push((label.kind, label.name.clone()));
-                    }
+                    let label = function.label();
+                    late.push((label.kind, label.name.clone()));
                 }
             }
         }
@@ -175,7 +160,7 @@ impl Hotplug {
             // may wait on the vmm's orders.
             std::thread::spawn(move || {
                 for (kind, name) in late {
-                    tracing::info!(device = %name, "the machine let go late of a device it was asked for: its unplug is done");
+                    tracing::info!(device = %name, "the machine let go of a device: it no longer has it");
                     told(kind, name);
                 }
             });
@@ -389,6 +374,37 @@ mod tests {
             u32::from_le_bytes(read) & bit(slot),
             0,
             "the slot is no longer asked to go"
+        );
+    }
+
+    /// A machine carried on lets go of a device whose unplug was asked in the
+    /// vmm before: in this vmm an eject never asked. What is told hears of it
+    /// all the same, so that the vmm's record lets the device go.
+    #[test]
+    #[ignore = "needs /dev/kvm"]
+    fn an_eject_this_vmm_never_asked_for_is_told() {
+        let vm = crate::vm::arch::machine_for_tests();
+        let root = Arc::new(Mutex::new(Root::new()));
+        let hotplug = Arc::new(Hotplug::new(
+            root.clone(),
+            Arc::new(vm),
+            crate::vm::arch::EVENT_INTERRUPT,
+        ));
+        let (telling, told) = std::sync::mpsc::channel();
+        hotplug.on_let_go_late(Arc::new(move |kind, name| {
+            let _ = telling.send((kind, name));
+        }));
+        let slot = lock(&root).free().expect("a free slot");
+        assert!(lock(&root).place(slot, disk("data")));
+        Registers(hotplug.clone()).write(EJECTED, &bit(slot).to_le_bytes());
+        assert_eq!(
+            told.recv_timeout(Duration::from_secs(5)).expect("told"),
+            (saved::Kind::Block, "data".to_owned())
+        );
+        assert_eq!(
+            lock(&root).slot_of(saved::Kind::Block, "data"),
+            None,
+            "off the bus"
         );
     }
 }
