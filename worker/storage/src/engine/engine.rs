@@ -382,6 +382,9 @@ impl Engine {
             let before = layer
                 .pool_short
                 .swap(short, std::sync::atomic::Ordering::AcqRel);
+            if short != before {
+                layer.trace(|| format!("the pool is short: {short}"));
+            }
             if short && !before {
                 layer
                     .short_spells
@@ -1092,6 +1095,14 @@ impl Engine {
     /// Holds every live layer's cleaning, or lets it go on, for a test that
     /// builds a log over its bound while the pool has room.
     #[cfg(feature = "testing")]
+    /// The last decisions about room of layer `name`, open here.
+    #[cfg(feature = "testing")]
+    pub fn traced(&self, name: &LayerName) -> Vec<String> {
+        self.known(name)
+            .map(|layer| layer.traced())
+            .unwrap_or_default()
+    }
+
     pub fn hold_cleaning(&self, held: bool) {
         self.shared
             .cleaning_held
