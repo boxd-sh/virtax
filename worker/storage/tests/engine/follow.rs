@@ -3564,3 +3564,191 @@ fn a_take_over_settles_a_checkpoint_slot_with_two_places_from_the_newer() {
     model.check(&third.warm(&volume).expect("opened elsewhere"));
     third.stop();
 }
+
+/// No two segments of `engine`'s log of v-0 name one place: a place is one
+/// segment's at a time.
+fn one_segment_a_place(engine: &Engine, when: &str) {
+    let places = engine.log_places(&LayerName::from("v-0"));
+    let mut seen: std::collections::BTreeMap<(PoolName, u64), u32> =
+        std::collections::BTreeMap::new();
+    for (ordinal, on, at) in &places {
+        if let Some(other) = seen.insert((on.clone(), *at), *ordinal) {
+            panic!(
+                "{when}: segments {other} and {ordinal} of the log both name {on}@{at}: {places:?}"
+            );
+        }
+    }
+}
+
+/// A pool that remembers the segments it was asked to read, in order.
+struct LastRead {
+    pool: Arc<FilePool>,
+    segment: u64,
+    read: Mutex<Vec<u64>>,
+}
+
+impl LastRead {
+    fn seen(&self, at: u64) {
+        self.read.lock().expect("read").push(at - at % self.segment);
+    }
+}
+
+impl PoolIo for LastRead {
+    fn size(&self) -> u64 {
+        self.pool.size()
+    }
+
+    fn refresh(&self) -> Result<u64, PoolFailure> {
+        self.pool.refresh()
+    }
+
+    fn block(&self) -> u32 {
+        self.pool.block()
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        self.seen(at);
+        self.pool.read(at, into)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        self.pool.write(at, data)
+    }
+
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        self.pool.write_zeroes(at, len)
+    }
+
+    fn flush(&self) -> Result<(), PoolFailure> {
+        self.pool.flush()
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        self.seen(at);
+        self.pool.read_then(at, len, done);
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        self.pool.write_then(at, data, done);
+    }
+}
+
+/// A segment the writer gives back after its follower's last look, the one
+/// the follower read last, is granted again to the layer once the follower
+/// has taken it over. The take-over keeps of what it read before only what
+/// it reads again, so the old ordinal goes with the old life of the place:
+/// when that ordinal is judged dead, nothing is given back for it, and the
+/// segment that holds the place now stays the layer's. A third worker that
+/// follows the layer and takes it over reads it as written.
+#[test]
+fn a_segment_given_back_after_the_followers_last_look_is_never_given_back_again_for_another() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    const DISK: u64 = 8 * MIB;
+    place
+        .record
+        .put("v", DISK, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(DISK);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let read = Arc::new(LastRead {
+        pool: Arc::clone(&place.pool),
+        segment: place.segment,
+        read: Mutex::new(Vec::new()),
+    });
+    let destination = place.worker_on("worker-1", Arc::clone(&read) as Arc<dyn PoolIo>);
+    let _watch = watch(
+        "a segment given back after the follower's last look",
+        Duration::from_secs(240),
+        &place,
+        &[],
+    );
+    // 1. The follower reads the log as it is.
+    model.write(&disk, 0, &pattern(1, DISK as usize));
+    disk.flush().expect("a flush");
+    assert!(source.settle(Duration::from_secs(60)));
+    destination
+        .follow(&volume, Some(pushed(&place, "v-0")))
+        .expect("a follow");
+    let followed = std::mem::take(&mut *read.read.lock().expect("read"));
+    assert!(!followed.is_empty(), "the follower read");
+    // 2. The writer writes everything over and gives back what no read
+    // reaches any more; the follower does not look again. The place given
+    // back that the follower read last, a segment of the log near where its
+    // replay ends (a checkpoint slot is never given back), is the stale one.
+    let told = place.record.told().len();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut round = 0;
+    let stale = loop {
+        let given: Vec<u64> = given_back_since(&place, told)
+            .into_iter()
+            .map(|(_, at)| at)
+            .collect();
+        if let Some(stale) = followed.iter().rev().find(|at| given.contains(at)) {
+            break *stale;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the writer gives back a segment the follower read"
+        );
+        model.write(&disk, 0, &pattern(2 + round, DISK as usize));
+        disk.flush().expect("a flush");
+        assert!(source.settle(Duration::from_secs(60)));
+        round += 1;
+    };
+    // 3. The follower takes the layer over.
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    let taken = destination
+        .take_over(&volume, &released.tail, false)
+        .expect("a take over");
+    one_segment_a_place(&destination, "after the take-over");
+    model.check(&taken);
+    source.give_up_volume(&volume).expect("given up");
+    // 4. The place given back is the lowest free one, which a grant takes
+    // first: the new writer's next segment takes it.
+    {
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            if segment.usage == Use::Free && segment.at < stale {
+                segment.usage = Use::Held {
+                    by: NodeName::from("worker-9"),
+                    layer: AnyLayer::Disk(LayerName::from("other-0")),
+                };
+            }
+        }
+    }
+    for round in 0..4u64 {
+        model.write(&taken, 0, &pattern(20 + round, DISK as usize));
+        taken.flush().expect("a flush");
+        assert!(destination.settle(Duration::from_secs(60)));
+    }
+    model.check(&taken);
+    one_segment_a_place(&destination, "after the new writer wrote on");
+    let held = held_by(&place, "worker-1", "v-0");
+    for (ordinal, on, at) in destination.log_places(&LayerName::from("v-0")) {
+        assert!(
+            held.contains(&(on.clone(), at)),
+            "segment {ordinal} of the log at {on}@{at} is held for the layer: {held:?}"
+        );
+    }
+    // 5. A third worker follows the layer from the pool and takes it over.
+    let third = place.worker("worker-2");
+    third
+        .follow(&volume, Some(pushed(&place, "v-0")))
+        .expect("the layer is followed from the pool");
+    let released = destination
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-0", "worker-1", "worker-2");
+    let again = third
+        .take_over(&volume, &released.tail, false)
+        .expect("the layer is taken over from the pool");
+    model.check(&again);
+    destination.give_up_volume(&volume).expect("given up");
+    third.stop();
+    destination.stop();
+    source.stop();
+}
