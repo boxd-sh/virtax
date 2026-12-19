@@ -33,7 +33,7 @@ fn wanted(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
 }
 
-fn machine(cpus: u32) -> Machine {
+fn machine(cpus: u32, plugged: bool) -> Machine {
     let boot = Block {
         name: BlockName::from("boot"),
         volume: VolumeName::from("virtax-inside-plugged"),
@@ -48,7 +48,14 @@ fn machine(cpus: u32) -> Machine {
         },
         blocks: Blocks {
             first: boot,
-            rest: Vec::new(),
+            rest: if plugged {
+                vec![Block {
+                    name: BlockName::from("late"),
+                    volume: VolumeName::from("late"),
+                }]
+            } else {
+                Vec::new()
+            },
         },
         boot: Boot {
             by: By::Kernel,
@@ -278,7 +285,16 @@ async fn a_disk_is_plugged_into_a_running_machine_and_taken_away() {
         .expect("the assets are shown");
     let backing = Backing::File(Arc::new(memory::plain(GIB).expect("its memory")));
 
-    let vm = Arc::new(start(machine(2), fittings.clone(), &shown, backing.clone(), None).await);
+    let vm = Arc::new(
+        start(
+            machine(2, false),
+            fittings.clone(),
+            &shown,
+            backing.clone(),
+            None,
+        )
+        .await,
+    );
     let channel = reached(&vm).await;
     InitClient::new(channel.clone())
         .begin(BeginRequest {
@@ -308,7 +324,7 @@ async fn a_disk_is_plugged_into_a_running_machine_and_taken_away() {
     tokio::task::spawn_blocking(move || drop(vm))
         .await
         .expect("the machine ends");
-    let vm = Arc::new(start(machine(2), fittings, &shown, backing, Some(state)).await);
+    let vm = Arc::new(start(machine(2, true), fittings, &shown, backing, Some(state)).await);
     let channel = reached(&vm).await;
     until_it_plugs(&vm, true, "carried on").await;
     let name = seen(&channel, "late", true, "carried on").await;

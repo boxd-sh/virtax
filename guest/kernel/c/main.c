@@ -392,10 +392,12 @@ static void plug(struct work_struct *work)
 	if (up) {
 		struct pci_bus *bus = pci_find_bus(0, 0);
 
-		if (bus)
-			pr_info("slots %#x came: %u devices found\n", up, pci_rescan_bus(bus));
-		else
+		if (bus) {
+			pci_rescan_bus(bus);
+			pr_info("slots %#x came: bus 0 is scanned again\n", up);
+		} else {
 			pr_warn("slots %#x came, and the machine has no PCI bus 0 to find them on\n", up);
+		}
 	}
 	pci_unlock_rescan_remove();
 }
