@@ -32,7 +32,7 @@ pub use objects::{
     Condition, DeleteAnswer, ETag, Failure, Objects, Read, ReadAnswer, Tried, WriteAnswer,
 };
 pub use open::{Source, open, service};
-pub use pool::{BucketError, BucketPool, PIECE, ReadDone, Settings};
+pub use pool::{BucketError, BucketPool, Holding, Holds, PIECE, ReadDone, Settings};
 pub use probe::{Probed, Refusal, probe};
 pub use remote::Remote;
 pub use sign::{Credentials, Provider, Secret, Service, Token};

@@ -13,6 +13,12 @@ fn pool(objects: &Arc<MemoryObjects>) -> BucketPool {
     )
 }
 
+/// A holder by whom this worker still holds every place: what the bucket
+/// has of a segment's life before is written over on its tag.
+fn holding() -> crate::Holds {
+    Arc::new(|_| crate::Holding::Holds)
+}
+
 /// Where two runs of bytes first differ, if they do.
 fn differs(left: &[u8], right: &[u8]) -> Option<(usize, u8, u8)> {
     if left.len() != right.len() {
@@ -611,6 +617,7 @@ fn a_bucket_says_it_wants_more_writes_in_flight_than_a_disk() {
 fn a_first_write_into_a_fresh_segment_reads_nothing_from_the_bucket() {
     let objects = Arc::new(MemoryObjects::default());
     let pool = pool(&objects);
+    pool.held_by(holding());
     // What a delete did not reach, left in a segment granted again.
     objects.put(
         "cluster/pool-a/00000001/00",
@@ -777,6 +784,7 @@ fn an_append_asked_again_after_an_answer_lost_is_taken_if_it_is_there() {
 fn a_piece_filled_again_while_its_put_is_on_its_way_is_put_again_without_a_flush() {
     let objects = Arc::new(MemoryObjects::default());
     let pool = pool(&objects);
+    pool.fresh(0, SEGMENT);
     let (sent, came) = std::sync::mpsc::channel();
     let answer = |seed: u8| {
         let sent = sent.clone();
@@ -817,6 +825,7 @@ fn a_piece_filled_again_while_its_put_is_on_its_way_is_put_again_without_a_flush
 fn a_give_back_with_a_put_still_on_its_way_is_not_yet_and_is_once_it_lands() {
     let objects = Arc::new(MemoryObjects::default());
     let pool = pool(&objects);
+    pool.fresh(0, SEGMENT);
     objects.hold_answers();
     let (sent, came) = std::sync::mpsc::channel();
     pool.write_then(
@@ -921,6 +930,7 @@ fn a_fresh_piece_let_go_before_its_write_is_held_empty_again() {
         bytes::Bytes::from(pattern(7, 4 * MIB as usize)),
     );
     let pool = pool(&objects);
+    pool.held_by(holding());
     pool.fresh(SEGMENT, SEGMENT);
     let letting_go = pool.clone();
     pool.between_ensure_and_write(move || letting_go.forget(SEGMENT, SEGMENT));
@@ -945,6 +955,7 @@ fn a_fresh_piece_let_go_before_its_write_is_held_empty_again() {
 fn a_segment_granted_again_before_its_delete_landed_reads_nothing_of_its_life_before() {
     let objects = Arc::new(MemoryObjects::default());
     let pool = pool(&objects);
+    pool.held_by(holding());
     let before = pattern(3, 282_624);
     pool.write(0, &before).unwrap();
     pool.flush().unwrap();
@@ -979,6 +990,7 @@ fn a_segment_granted_again_before_its_delete_landed_reads_nothing_of_its_life_be
 fn a_copy_held_of_a_segments_life_before_is_let_go_when_it_is_granted_again() {
     let objects = Arc::new(MemoryObjects::default());
     let pool = pool(&objects);
+    pool.held_by(holding());
     pool.write(0, &pattern(3, 8192)).unwrap();
     pool.flush().unwrap();
     pool.fresh(0, SEGMENT);
@@ -1165,6 +1177,7 @@ fn a_put_answered_late_holds_its_segment_while_it_is_on_its_way() {
     settings.request = Duration::from_millis(150);
     settings.patience = Duration::from_millis(300);
     let first = BucketPool::new(Arc::new(Arc::clone(&objects)), settings);
+    first.fresh(0, SEGMENT);
     // Slower than a request may take: every try is answered late.
     objects.set_latency(Duration::from_millis(400));
     let (sent, came) = std::sync::mpsc::channel();
@@ -1216,4 +1229,223 @@ fn a_piece_written_again_between_its_head_and_its_get_is_read_again() {
         None,
         "the write lands on the writing that was there when it was read"
     );
+}
+
+/// A fresh segment whose life before was never deleted: the first write of
+/// a piece is refused as there already, and this worker, which holds the
+/// place, writes it over on the tag there. Another fresh piece of that
+/// segment takes its tag first, and is refused no more.
+#[test]
+fn a_life_before_not_deleted_is_written_over_on_its_tag_by_the_holder() {
+    let objects = Arc::new(MemoryObjects::default());
+    let piece = usize::try_from(PIECE).expect("fits");
+    for at in ["00", "01"] {
+        objects.put(
+            &format!("cluster/pool-a/00000001/{at}"),
+            bytes::Bytes::from(pattern(9, piece)),
+        );
+    }
+    let pool = pool(&objects);
+    pool.held_by(holding());
+    pool.fresh(SEGMENT, SEGMENT);
+    pool.write(SEGMENT, &pattern(1, piece)).expect("written");
+    pool.write(SEGMENT + PIECE, &pattern(2, 4096))
+        .expect("written");
+    pool.flush().expect("flushed, not fenced");
+    assert_eq!(
+        differs(
+            &objects.get("cluster/pool-a/00000001/00").expect("there"),
+            &pattern(1, piece)
+        ),
+        None
+    );
+    let mut second = pattern(2, 4096);
+    second.resize(piece, 0);
+    assert_eq!(
+        differs(
+            &objects.get("cluster/pool-a/00000001/01").expect("there"),
+            &second[..4096]
+        ),
+        None
+    );
+    assert_eq!(
+        pool.counts().failed.refused,
+        1,
+        "the segment's second piece took its tag first"
+    );
+}
+
+/// The same, where the record says another worker holds the place now, or
+/// cannot say, or no one is asked: nothing is written over, and the write
+/// fails.
+#[test]
+fn a_put_refused_where_this_worker_is_not_known_to_hold_the_place_writes_nothing_over() {
+    for holder in [
+        Some(crate::Holding::Lost),
+        Some(crate::Holding::Unknown(String::from("unreachable"))),
+        None,
+    ] {
+        let objects = Arc::new(MemoryObjects::default());
+        let piece = usize::try_from(PIECE).expect("fits");
+        let key = "cluster/pool-a/00000001/00";
+        objects.put(key, bytes::Bytes::from(pattern(9, piece)));
+        let mut settings = Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT);
+        settings.patience = Duration::from_millis(300);
+        let pool = BucketPool::new(Arc::new(Arc::clone(&objects)), settings);
+        if let Some(holding) = holder.clone() {
+            pool.held_by(Arc::new(move |_| holding.clone()));
+        }
+        pool.fresh(SEGMENT, SEGMENT);
+        let written = pool.write(SEGMENT, &pattern(1, piece));
+        assert!(written.is_err(), "{holder:?}: {written:?}");
+        assert_eq!(
+            differs(&objects.get(key).expect("there"), &pattern(9, piece)),
+            None,
+            "{holder:?}: the other writing stands"
+        );
+    }
+}
+
+/// A first put of a worker answered late lands after the segment was given
+/// back and written by the next worker: it was on there being none, so the
+/// store refuses it, and the next worker's bytes are what the bucket keeps.
+/// No hold: the store arbitrates.
+#[test]
+fn a_first_put_landing_late_after_the_next_holder_wrote_is_refused() {
+    let objects = Arc::new(MemoryObjects::default());
+    let settings = Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT);
+    let first = BucketPool::new(Arc::new(Arc::clone(&objects)), settings.clone());
+    first.held_by(holding());
+    first.fresh(0, SEGMENT);
+    let piece = usize::try_from(PIECE).expect("fits");
+    objects.land_late(1, Duration::from_secs(2));
+    first
+        .write(0, &pattern(1, piece))
+        .expect("taken on asking again");
+    assert_eq!(first.give_back(0, SEGMENT), Ok(true), "nothing holds it");
+    let second = BucketPool::new(Arc::new(Arc::clone(&objects)), settings);
+    second.held_by(holding());
+    second.fresh(0, SEGMENT);
+    second
+        .write(0, &pattern(2, piece))
+        .expect("the second worker writes");
+    second.flush().expect("flushed");
+    std::thread::sleep(Duration::from_millis(2300));
+    assert_eq!(
+        differs(
+            &objects
+                .get("cluster/pool-a/00000000/00")
+                .expect("the piece"),
+            &pattern(2, piece)
+        ),
+        None,
+        "the second worker's bytes stand"
+    );
+}
+
+/// A full piece written whole, let go, and written whole again goes on the
+/// tag it kept: one request, no HEAD.
+#[test]
+fn a_piece_let_go_is_written_again_on_the_tag_it_kept() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    pool.fresh(0, SEGMENT);
+    let piece = usize::try_from(PIECE).expect("fits");
+    pool.write(0, &pattern(1, piece)).expect("written");
+    pool.flush().expect("flushed");
+    let asked = objects.requests();
+    pool.write(0, &pattern(2, piece)).expect("written again");
+    pool.flush().expect("flushed");
+    assert_eq!(objects.requests() - asked, 1, "the put alone");
+    assert_eq!(
+        differs(
+            &objects.get("cluster/pool-a/00000000/00").expect("there"),
+            &pattern(2, piece)
+        ),
+        None
+    );
+}
+
+/// A place the store keeps refusing, though this worker holds it (another
+/// writes it between each HEAD and put): written again a few rounds, then
+/// fenced.
+#[test]
+fn a_put_refused_round_after_round_is_fenced() {
+    let objects = Arc::new(MemoryObjects::default());
+    let piece = usize::try_from(PIECE).expect("fits");
+    let key = "cluster/pool-a/00000001/00";
+    objects.put(key, bytes::Bytes::from(pattern(9, piece)));
+    for round in 0..8 {
+        objects.write_after_next_head(key, bytes::Bytes::from(pattern(10 + round, piece)));
+    }
+    let pool = pool(&objects);
+    pool.held_by(holding());
+    pool.fresh(SEGMENT, SEGMENT);
+    let written = pool.write(SEGMENT, &pattern(1, piece));
+    assert!(written.is_err(), "{written:?}");
+    assert_eq!(
+        pool.counts().failed.refused,
+        5,
+        "the first put and four rounds"
+    );
+}
+
+/// A place given back and granted again, to another worker or to the same
+/// worker for another layer, while a first put of its life before is still
+/// on its way (answered late, asked again and taken, and landing later):
+/// landing before the new holder's first write, that write is refused, and
+/// the holder (the record says the place is its own) writes over on the tag
+/// there; landing after, the old put is refused by its own condition.
+/// Either way the new holder's bytes are what the bucket keeps.
+#[test]
+fn a_late_first_put_of_a_life_before_never_outlives_the_next_holders_write() {
+    let piece = usize::try_from(PIECE).expect("fits");
+    let key = "cluster/pool-a/00000000/00";
+    let lands = Duration::from_millis(2500);
+    for another_worker in [true, false] {
+        for lands_first in [true, false] {
+            let objects = Arc::new(MemoryObjects::default());
+            let settings = Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT);
+            let first = BucketPool::new(Arc::new(Arc::clone(&objects)), settings.clone());
+            first.held_by(holding());
+            first.fresh(0, SEGMENT);
+            objects.land_late(1, lands);
+            let began = Instant::now();
+            first
+                .write(0, &pattern(1, piece))
+                .expect("taken on asking again");
+            assert_eq!(first.give_back(0, SEGMENT), Ok(true));
+            // Its delete, done: the place is empty until the late try lands.
+            objects.delete_now(key);
+            let next = match another_worker {
+                true => {
+                    let next = BucketPool::new(Arc::new(Arc::clone(&objects)), settings);
+                    next.held_by(holding());
+                    next
+                }
+                false => first.clone(),
+            };
+            next.fresh(0, SEGMENT);
+            let landed = lands.saturating_sub(began.elapsed()) + Duration::from_millis(200);
+            if lands_first {
+                std::thread::sleep(landed);
+                assert_eq!(
+                    differs(&objects.get(key).expect("landed"), &pattern(1, piece)),
+                    None,
+                    "the late try landed on no object"
+                );
+            }
+            next.write(0, &pattern(2, piece))
+                .expect("the next holder writes");
+            next.flush().expect("flushed");
+            if !lands_first {
+                std::thread::sleep(landed);
+            }
+            assert_eq!(
+                differs(&objects.get(key).expect("the piece"), &pattern(2, piece)),
+                None,
+                "another worker {another_worker}, landing first {lands_first}"
+            );
+        }
+    }
 }
