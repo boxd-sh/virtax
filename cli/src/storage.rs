@@ -175,6 +175,9 @@ impl DiskState {
 
 fn pinned_on(pinned: Option<&virtax::Pinned>) -> Option<String> {
     let pinned = pinned?;
+    if pinned.workers == 0 {
+        return Some(String::from("no worker of its architecture yet"));
+    }
     let on = pinned.on.len();
     let workers = pinned.workers;
     let place = match u32::try_from(on) {

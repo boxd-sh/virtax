@@ -763,3 +763,15 @@ async fn a_point_pinned_on_every_worker_says_so() {
         text(&output.stdout)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pin_with_no_worker_of_its_architecture_says_so() {
+    let fake = serve("127.41.0.44").await;
+    let output = fake.vx(&["disk", "pin", "d-arm"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("Pinned: no worker of its architecture yet\n"),
+        "{}",
+        text(&output.stdout)
+    );
+}
