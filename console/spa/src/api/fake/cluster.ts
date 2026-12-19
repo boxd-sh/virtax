@@ -1,5 +1,5 @@
 import type { Api } from "../api";
-import type { ArchitectureTotals, Member, NodeName, PoolVolumeSeen, Totals } from "../types/cluster";
+import type { ArchitectureTotals, Member, NodeName, NodeNameTaken, PoolVolumeSeen, Totals } from "../types/cluster";
 import type { Architecture } from "../types/machine";
 import { needed } from "../types/model";
 import type { Event, NoSuchNode, NotDrained, NotWorker } from "../types/control";
@@ -62,6 +62,10 @@ export function clusterArea(ctx: Ctx): Api["cluster"] {
   return {
     join: (request) =>
       write(ctx, (world) => {
+        if (world.controls.some((control) => control.name === request.node.name)) {
+          const taken: NodeNameTaken = { failure: "conflict", reason: "a control node of the cluster has this name", node: request.node.name };
+          return taken;
+        }
         const member: Member<{ membership: "serving" }> =
           request.node.kind === "worker"
             ? { ...request.node, membership: "serving", placement: "included", health: "alive" }
