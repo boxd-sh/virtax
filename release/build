@@ -154,13 +154,14 @@ guest_linux_version=$(sed -n 's/^version=//p' "$repo/guest/linux/build")
 guest_stage="$scratch/guest"
 mkdir -p "$guest_stage"
 install -m 0644 "$guest_linux_dir/$kernel_image" "$guest_stage/$kernel_image"
-pinned_kernel=$(awk -v architecture="$architecture" -v file="$kernel_image" '$1 == architecture && $2 == file { print $3 }' "$here/guest-pinned")
+# The kernel's pin is guest/linux/sums, the one its build checks too: the release checks the bytes it packages.
+pinned_kernel=$(awk -v architecture="$architecture" '$1 == architecture { print $2 }' "$repo/guest/linux/sums")
 built_kernel=$(sha256sum <"$guest_stage/$kernel_image" | cut -d' ' -f1)
 if [ -z "$pinned_kernel" ]; then
-    echo "release: release/guest-pinned names no $kernel_image for $architecture (this build's is sha256 $built_kernel): pin it from a build of the guest's kernel its author proved" >&2
+    echo "release: guest/linux/sums names no $kernel_image for $architecture (this build's is sha256 $built_kernel): pin it from a build of the guest's kernel its author proved" >&2
     exit 1
 elif [ "$built_kernel" != "$pinned_kernel" ]; then
-    echo "release: the guest's $kernel_image for $architecture is sha256 $built_kernel, and release/guest-pinned pins $pinned_kernel: the kernel was built by another tool than the one it is pinned from" >&2
+    echo "release: the guest's $kernel_image for $architecture is sha256 $built_kernel, and guest/linux/sums pins $pinned_kernel: the kernel was built by another tool than the one it is pinned from" >&2
     exit 1
 fi
 say "the guest's $kernel_image is the one pinned (sha256 $pinned_kernel)"
