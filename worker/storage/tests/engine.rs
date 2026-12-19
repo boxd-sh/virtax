@@ -6626,3 +6626,74 @@ fn a_segment_ordered_deleted_leaves_a_bucket_and_one_written_since_stays() {
     );
     engine.stop();
 }
+
+/// Segments given back whose pieces are still in the bucket (no delete
+/// landed) are granted to a disk layer: nothing of their life before is
+/// left in any piece the layer writes, and another worker opens
+/// the volume and reads it as written. On the file, whose bytes stay until
+/// written over, there is nothing to look at.
+#[test]
+fn a_disk_layers_segments_granted_again_keep_nothing_of_their_life_before() {
+    let place = Place::small();
+    if place.on_the_file() {
+        return;
+    }
+    let segment = place.segment;
+    let before = |at: u64| pattern(900 + at / segment, segment as usize);
+    for index in 0..8 {
+        place.pool_write(index * segment, &before(index * segment));
+    }
+    open_on(&place, "worker-0");
+    let mut model = Model::new(8 * MIB);
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        scribble(&mut model, &disk, 91, 60);
+        disk.flush().expect("a flush");
+        settle(&engine);
+        engine.stop();
+    }
+    let held: Vec<u64> = place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .segments
+        .iter()
+        .filter(|placed| matches!(&placed.usage, Use::Held { layer, .. } if *layer == AnyLayer::Disk(LayerName::from("v-0"))))
+        .map(|placed| placed.at)
+        .filter(|at| *at < 8 * segment)
+        .collect();
+    assert!(
+        !held.is_empty(),
+        "the layer was granted segments of their life before"
+    );
+    for at in held {
+        let mut read = vec![0; segment as usize];
+        place.pool_read(at, &mut read);
+        let old = before(at);
+        // A piece the layer wrote is written from nothing: none of its blocks
+        // is its life before's. One it never wrote stays as it was, as a pool
+        // volume's bytes do until written over, and nothing reads it.
+        for (index, (now, then)) in read
+            .chunks(MIB as usize)
+            .zip(old.chunks(MIB as usize))
+            .enumerate()
+        {
+            let blocks = || now.chunks(4096).zip(then.chunks(4096));
+            let written = blocks().any(|(now, then)| now != then);
+            let left = blocks().filter(|(now, then)| now == then).count();
+            assert!(
+                !written || left == 0,
+                "{left} blocks of the life before left in piece {index} of the segment at {at}, which the layer wrote"
+            );
+        }
+    }
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other.warm(&VolumeName::from("v")).expect("warm elsewhere");
+    model.check(&disk);
+    other.stop();
+}

@@ -256,6 +256,9 @@ impl Pools {
             }
         }
         let place = self.place(&segment)?;
+        // Granted, it begins a new life for the layer: nothing the pool still
+        // holds of the place's life before is read or kept.
+        place.pool.fresh(place.at, self.segment);
         self.retake(place, kind, ordinal, layer)
     }
 
