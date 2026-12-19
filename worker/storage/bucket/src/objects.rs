@@ -61,6 +61,9 @@ pub enum Failure {
 pub type ReadAnswer = Box<dyn FnOnce(Result<(Vec<u8>, Read), Failure>) + Send>;
 pub type WriteAnswer = Box<dyn FnOnce(Result<ETag, Failure>) + Send>;
 pub type DeleteAnswer = Box<dyn FnOnce(Result<(), Failure>) + Send>;
+/// An object's length and the tag of its writing, if the store gives one;
+/// none when there is no such object.
+pub type HeadAnswer = Box<dyn FnOnce(Result<Option<(u64, Option<ETag>)>, Failure>) + Send>;
 
 /// Whether a write is asked for the first time, or again after an earlier
 /// try of the same bytes was answered `Late` or `Gone` and may have been
@@ -120,5 +123,11 @@ pub trait Objects: Send + Sync + 'static {
         done(Err(Failure::Denied(String::from(
             "the store does not append",
         ))));
+    }
+
+    /// `key`'s length and the tag of its writing, by `by`.
+    fn head(&self, key: &str, by: Instant, done: HeadAnswer) {
+        let _ = (key, by);
+        done(Ok(None));
     }
 }

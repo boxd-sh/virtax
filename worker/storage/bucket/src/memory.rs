@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::objects::{
-    Condition, DeleteAnswer, ETag, Failure, Objects, Read, ReadAnswer, Tried, WriteAnswer,
+    Condition, DeleteAnswer, ETag, Failure, HeadAnswer, Objects, Read, ReadAnswer, Tried,
+    WriteAnswer,
 };
 
 /// An answer held until the test releases it.
@@ -23,6 +24,8 @@ pub struct MemoryObjects {
     latency: AtomicU64,
     /// Whether it keeps If-None-Match and If-Match.
     ignores_conditions: bool,
+    /// Whether it refuses every If-Match, right or not.
+    refuses_if_match: bool,
     /// Whether it appends, as a directory bucket does.
     appending: bool,
     /// While set, every request fails as a store that cannot be reached.
@@ -33,9 +36,20 @@ pub struct MemoryObjects {
     gets: AtomicU64,
     read_bytes: AtomicU64,
     appended: AtomicU64,
+    /// How many writes to come it takes and then answers `Late`, as a store
+    /// whose answer is cut after it took the write.
+    taken_late: AtomicU64,
 }
 
 impl MemoryObjects {
+    /// A store that refuses every write on If-Match, as a broken one might.
+    pub fn refusing_every_if_match() -> Self {
+        Self {
+            refuses_if_match: true,
+            ..Self::default()
+        }
+    }
+
     /// A store that ignores If-None-Match and If-Match, as some do.
     pub fn without_conditions() -> Self {
         Self {
@@ -108,6 +122,19 @@ impl MemoryObjects {
     }
 
     /// How many appends it has taken.
+    /// Takes the next `count` writes (or appends) and answers each `Late`.
+    pub fn take_and_answer_late(&self, count: u64) {
+        self.taken_late.store(count, Ordering::SeqCst);
+    }
+
+    fn answered_late(&self) -> bool {
+        self.taken_late
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+    }
+
     pub fn appended(&self) -> u64 {
         self.appended.load(Ordering::Relaxed)
     }
@@ -206,13 +233,14 @@ impl Objects for MemoryObjects {
         let written = {
             let mut kept = self.lock();
             let held = kept.get(key).map(|(_, etag)| etag.clone());
-            let allowed = self.ignores_conditions
-                || match (&condition, &held) {
-                    (Condition::Always, _) => true,
-                    (Condition::IfAbsent, held) => held.is_none(),
-                    (Condition::IfMatch(wanted), Some(held)) => wanted == held,
-                    (Condition::IfMatch(_), None) => false,
-                };
+            let allowed = !(self.refuses_if_match && matches!(condition, Condition::IfMatch(_)))
+                && (self.ignores_conditions
+                    || match (&condition, &held) {
+                        (Condition::Always, _) => true,
+                        (Condition::IfAbsent, held) => held.is_none(),
+                        (Condition::IfMatch(wanted), Some(held)) => wanted == held,
+                        (Condition::IfMatch(_), None) => false,
+                    });
             match allowed {
                 true => {
                     let etag = ETag(format!(
@@ -230,8 +258,9 @@ impl Objects for MemoryObjects {
                 },
             }
         };
+        let late = written.is_some() && self.answered_late();
         self.later(by, move |in_time| {
-            done(match (written, in_time) {
+            done(match (written, in_time && !late) {
                 (Some(etag), true) => Ok(etag),
                 (None, true) => Err(Failure::Refused),
                 (_, false) => Err(Failure::Late),
@@ -303,11 +332,25 @@ impl Objects for MemoryObjects {
                 etag
             })
         };
+        let late = written.is_some() && self.answered_late();
         self.later(by, move |in_time| {
-            done(match (written, in_time) {
+            done(match (written, in_time && !late) {
                 (Some(etag), true) => Ok(etag),
                 (None, true) => Err(Failure::Refused),
                 (_, false) => Err(Failure::Late),
+            });
+        });
+    }
+
+    fn head(&self, key: &str, by: Instant, done: HeadAnswer) {
+        let found = self
+            .lock()
+            .get(key)
+            .map(|(there, etag)| (there.len() as u64, Some(etag.clone())));
+        self.later(by, move |in_time| {
+            done(match in_time {
+                true => Ok(found),
+                false => Err(Failure::Late),
             });
         });
     }
@@ -364,5 +407,9 @@ impl Objects for Arc<MemoryObjects> {
 
     fn delete(&self, key: &str, by: Instant, done: DeleteAnswer) {
         (**self).delete(key, by, done);
+    }
+
+    fn head(&self, key: &str, by: Instant, done: HeadAnswer) {
+        (**self).head(key, by, done);
     }
 }

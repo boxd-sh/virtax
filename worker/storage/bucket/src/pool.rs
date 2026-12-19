@@ -201,6 +201,10 @@ struct Put {
     data: bytes::Bytes,
     condition: Condition,
     append: Option<u64>,
+    /// An answer to it was lost (late, or the store out of reach): the
+    /// store may have taken it, so it is asked again as such, and a refused
+    /// condition is settled by reading back before it fences the pool.
+    maybe_taken: bool,
 }
 
 #[derive(Clone)]
@@ -252,35 +256,24 @@ impl BucketPool {
     }
 
     /// Lets go of the pieces of `[at, at + len)`, a segment given back:
-    /// waits for any put of them still on its way, so that none lands after
-    /// another worker writes there, and forgets what it holds of them. The
-    /// pieces stay in the bucket, as a pool volume's bytes stay until written
-    /// over: a follower that has not learned of the give-back still reads
-    /// them as they were. They are deleted only once no one can read them
-    /// (to come).
-    pub fn give_back(&self, at: u64, len: u64) -> Result<(), BucketError> {
+    /// forgets what it holds of them; not yet (false) while a put of one is
+    /// still on its way, which could land after another worker writes there. The pieces stay in
+    /// the bucket, as a pool volume's bytes stay until written over: a
+    /// follower that has not learned of the give-back still reads them as
+    /// they were. They are deleted only once no one can read them (to come).
+    pub fn give_back(&self, at: u64, len: u64) -> Result<bool, BucketError> {
         let piece = self.inner.settings.piece;
         let ids: Vec<u64> = (at / piece..(at + len).div_ceil(piece)).collect();
-        let until = Instant::now() + self.inner.settings.patience * 2;
         let mut unanswered: Vec<Answered> = Vec::new();
         {
             let mut state = self.inner.lock();
-            while ids
+            // A put of it still on its way could land after another worker
+            // writes there: not yet; it is given back once the put is in.
+            if ids
                 .iter()
                 .any(|id| state.pieces.get(id).is_some_and(|piece| piece.putting))
             {
-                let now = Instant::now();
-                if now >= until {
-                    return Err(BucketError(String::from(
-                        "a put of a segment given back is still on its way",
-                    )));
-                }
-                state = self
-                    .inner
-                    .changed
-                    .wait_timeout(state, until - now)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
+                return Ok(false);
             }
             for id in &ids {
                 if let Some(piece) = state.pieces.remove(id) {
@@ -297,7 +290,7 @@ impl BucketPool {
                 "the segment was given back before its write reached the bucket",
             ))));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Lets go of what it keeps of `[at, at + len)`: the copies of pieces
@@ -577,6 +570,36 @@ impl Inner {
 
     /// Has piece `id` held here, read from the bucket first unless it is
     /// to be written whole.
+    /// Piece `id`'s length and tag in the bucket, asked again within the
+    /// volume's patience: none when there is no such object.
+    fn head(&self, id: u64) -> Result<Option<(u64, Option<ETag>)>, BucketError> {
+        let key = self.key(id);
+        let first = Instant::now();
+        loop {
+            let (sent, came) = mpsc::channel();
+            self.objects.head(
+                &key,
+                Instant::now() + self.settings.request,
+                Box::new(move |head| {
+                    let _ = sent.send(head);
+                }),
+            );
+            match came.recv().unwrap_or(Err(Failure::Late)) {
+                Ok(head) => return Ok(head),
+                Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
+                    if first.elapsed() < self.settings.patience =>
+                {
+                    std::thread::sleep(AGAIN_AFTER);
+                }
+                Err(failure) => {
+                    return Err(BucketError(format!(
+                        "the bucket did not say what {key} is: {failure}"
+                    )));
+                }
+            }
+        }
+    }
+
     fn ensure(self: &Arc<Self>, id: u64, whole: bool) -> Result<(), BucketError> {
         let fresh = {
             let mut state = self.lock();
@@ -585,9 +608,13 @@ impl Inner {
             }
             state.fresh.remove(&id)
         };
-        let (data, len) = match whole || fresh {
-            true => (vec![0; self.piece()], 0),
+        let (data, len, etag) = match whole || fresh {
+            true => (vec![0; self.piece()], 0, None),
             false => {
+                // The tag first, then the bytes: if the object changes between
+                // the two, the tag is the older one, and the first put on it
+                // is refused rather than written over the newer writing.
+                let etag = self.head(id)?.and_then(|(_, etag)| etag);
                 let (sent, came) = mpsc::channel();
                 Inner::fetch_counted(
                     self,
@@ -599,15 +626,20 @@ impl Inner {
                         let _ = sent.send(read);
                     }),
                 );
-                came.recv()
-                    .map_err(|_| BucketError(String::from("the read was never answered")))??
+                let (data, len) = came
+                    .recv()
+                    .map_err(|_| BucketError(String::from("the read was never answered")))??;
+                (data, len, etag)
             }
         };
+        // What the bucket has of it, and as which writing: its first put is
+        // on that writing, and goes on from its end where the store appends.
+        let put_len = if etag.is_some() { len } else { 0 };
         self.lock().pieces.entry(id).or_insert(Piece {
             data,
             len,
-            etag: None,
-            put_len: 0,
+            etag,
+            put_len,
             changed_from: usize::MAX,
             whole_next: false,
             dirty: false,
@@ -668,6 +700,7 @@ impl Inner {
             data,
             condition,
             append,
+            maybe_taken: false,
         })
     }
 
@@ -678,29 +711,32 @@ impl Inner {
         let answered = put.clone();
         let done: crate::objects::WriteAnswer =
             Box::new(move |written| again.put(answered, first, written));
+        // Asked again after an answer was lost: a refused condition may be its
+        // own earlier try, which the store settles by reading back.
+        let tried = match put.maybe_taken {
+            true => Tried::Again,
+            false => Tried::First,
+        };
         match put.append {
-            Some(offset) => inner.objects.append(
-                &key,
-                offset,
-                put.data,
-                put.condition,
-                Tried::First,
-                by,
-                done,
-            ),
+            Some(offset) => {
+                inner
+                    .objects
+                    .append(&key, offset, put.data, put.condition, tried, by, done)
+            }
             None => inner
                 .objects
-                .write(&key, put.data, put.condition, Tried::First, by, done),
+                .write(&key, put.data, put.condition, tried, by, done),
         }
     }
 
-    fn put(self: Arc<Self>, put: Put, first: Instant, written: Result<ETag, Failure>) {
+    fn put(self: Arc<Self>, mut put: Put, first: Instant, written: Result<ETag, Failure>) {
         let retry = matches!(
             written,
             Err(Failure::Late | Failure::Throttled | Failure::Gone(_))
                 if first.elapsed() < self.settings.patience
         );
         if retry {
+            put.maybe_taken |= matches!(written, Err(Failure::Late | Failure::Gone(_)));
             let inner = Arc::clone(&self);
             std::thread::spawn(move || {
                 std::thread::sleep(AGAIN_AFTER);

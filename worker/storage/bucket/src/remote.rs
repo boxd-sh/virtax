@@ -222,6 +222,26 @@ impl Objects for Remote {
         });
     }
 
+    fn head(&self, key: &str, by: Instant, done: crate::objects::HeadAnswer) {
+        let (client, key) = (self.fetcher.client().clone(), key_of(key));
+        self.handle.spawn(async move {
+            let head = match key {
+                Err(failure) => Err(failure),
+                Ok(key) => match tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(by),
+                    client.head(&key),
+                )
+                .await
+                {
+                    Err(_) => Err(Failure::Late),
+                    Ok(Err(error)) => Err(Failure::Gone(error.to_string())),
+                    Ok(Ok(head)) => Ok(head.map(|head| (head.size, head.etag))),
+                },
+            };
+            done(head);
+        });
+    }
+
     fn delete(&self, key: &str, by: Instant, done: DeleteAnswer) {
         let (fetcher, key) = (self.fetcher.clone(), key_of(key));
         self.handle.spawn(async move {

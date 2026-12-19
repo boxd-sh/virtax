@@ -257,12 +257,26 @@ fn a_worker_started_again_goes_on_from_the_tail_the_bucket_has() {
 }
 
 #[test]
-fn a_store_that_keeps_the_conditions_is_probed_so_and_one_that_does_not_is_served_without_them() {
+fn a_store_that_keeps_the_conditions_is_served_and_one_that_does_not_is_refused() {
     let keeps = MemoryObjects::default();
     assert_eq!(probe(&keeps, "p"), Ok(Probed { conditional: true }));
     assert!(keeps.keys().is_empty(), "the probe leaves nothing");
     let ignores = MemoryObjects::without_conditions();
-    assert_eq!(probe(&ignores, "p"), Ok(Probed { conditional: false }));
+    let refused = probe(&ignores, "p").expect_err("no conditions: refused");
+    assert!(
+        refused
+            .to_string()
+            .contains("the store takes no conditional writes"),
+        "{refused}"
+    );
+    let refusing = MemoryObjects::refusing_every_if_match();
+    assert!(
+        matches!(
+            probe(&refusing, "p"),
+            Err(crate::Refusal::NoConditions { right: true, .. })
+        ),
+        "a store that refuses even a right If-Match is refused"
+    );
 }
 
 #[test]
@@ -499,6 +513,53 @@ fn a_first_write_into_a_fresh_segment_reads_nothing_from_the_bucket() {
     assert!(kept[8192..].iter().all(|byte| *byte == 5));
 }
 
+#[test]
+fn a_put_the_store_took_but_answered_late_does_not_fence_the_pool() {
+    let objects = Arc::new(MemoryObjects::default());
+    let mut settings = Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT);
+    settings.patience = Duration::from_secs(10);
+    let pool = BucketPool::new(Arc::new(Arc::clone(&objects)), settings);
+    pool.write(0, &pattern(1, 4096)).unwrap();
+    pool.flush().unwrap();
+    pool.write(4096, &pattern(2, 4096)).unwrap();
+    // Taken, its answer lost: asked again on the first tag, it is refused
+    // against its own writing.
+    objects.take_and_answer_late(1);
+    pool.flush().expect("its own writing does not fence it");
+    pool.write(8192, &pattern(3, 4096)).unwrap();
+    pool.flush().expect("it goes on from the tag it settled");
+    let tail = objects.get("cluster/pool-a/00000000/00").unwrap();
+    assert_eq!(tail.len(), 12288);
+    assert_eq!(differs(&tail[4096..8192], &pattern(2, 4096)), None);
+    assert_eq!(differs(&tail[8192..], &pattern(3, 4096)), None);
+}
+
+#[test]
+fn a_worker_started_again_is_refused_at_its_first_put_over_a_tail_changed_meanwhile() {
+    let objects = Arc::new(MemoryObjects::default());
+    let first = pool(&objects);
+    first.write(0, &pattern(1, 4096)).unwrap();
+    first.flush().unwrap();
+    drop(first);
+    let again = pool(&objects);
+    again.write(4096, &pattern(2, 4096)).unwrap();
+    let other = pool(&objects);
+    other.write(4096, &pattern(9, 4096)).unwrap();
+    other.flush().unwrap();
+    let fenced = again
+        .flush()
+        .expect_err("the tail is no longer what it read");
+    assert!(fenced.0.contains("another worker wrote it"), "{fenced}");
+    assert_eq!(
+        differs(
+            &objects.get("cluster/pool-a/00000000/00").unwrap()[4096..],
+            &pattern(9, 4096)
+        ),
+        None,
+        "the other worker's writing stands"
+    );
+}
+
 /// Writes `data` to `key` on `condition`, asked `tried`, and waits.
 fn write_on(
     objects: &MemoryObjects,
@@ -622,6 +683,32 @@ fn a_piece_filled_again_while_its_put_is_on_its_way_is_put_again_without_a_flush
     );
 }
 
+#[test]
+fn a_give_back_with_a_put_still_on_its_way_is_not_yet_and_is_once_it_lands() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    objects.hold_answers();
+    let (sent, came) = std::sync::mpsc::channel();
+    pool.write_then(
+        0,
+        &pattern(1, (4 * MIB) as usize),
+        Box::new(move |written| {
+            let _ = sent.send(written);
+        }),
+    );
+    assert_eq!(
+        pool.give_back(0, SEGMENT),
+        Ok(false),
+        "its put is on its way"
+    );
+    objects.release_answers();
+    came.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    assert_eq!(
+        pool.give_back(0, SEGMENT),
+        Ok(true),
+        "now it can be let go of"
+    );
+}
 /// A worker that wrote a tail and keeps it, as it does to write it again
 /// without reading it back, while another worker writes that tail (the
 /// layer moved away): reading it, the first worker gets what the bucket

@@ -784,8 +784,16 @@ impl PoolIo for Gated {
         self.pool.fresh(at, len);
     }
 
-    fn give_back(&self, at: u64, len: u64) -> Result<(), virtax_storage::engine::PoolFailure> {
+    fn give_back(
+        &self,
+        at: u64,
+        len: u64,
+    ) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
         self.pool.give_back(at, len)
+    }
+
+    fn forget(&self, at: u64, len: u64) {
+        self.pool.forget(at, len);
     }
 }
 
@@ -905,8 +913,16 @@ impl PoolIo for WritesHeld {
         self.pool.fresh(at, len);
     }
 
-    fn give_back(&self, at: u64, len: u64) -> Result<(), virtax_storage::engine::PoolFailure> {
+    fn give_back(
+        &self,
+        at: u64,
+        len: u64,
+    ) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
         self.pool.give_back(at, len)
+    }
+
+    fn forget(&self, at: u64, len: u64) {
+        self.pool.forget(at, len);
     }
 }
 
@@ -3668,8 +3684,16 @@ impl PoolIo for Counted {
         self.pool.fresh(at, len);
     }
 
-    fn give_back(&self, at: u64, len: u64) -> Result<(), virtax_storage::engine::PoolFailure> {
+    fn give_back(
+        &self,
+        at: u64,
+        len: u64,
+    ) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
         self.pool.give_back(at, len)
+    }
+
+    fn forget(&self, at: u64, len: u64) {
+        self.pool.forget(at, len);
     }
 }
 
@@ -4427,8 +4451,16 @@ impl PoolIo for HeaderCrash {
         self.pool.fresh(at, len);
     }
 
-    fn give_back(&self, at: u64, len: u64) -> Result<(), virtax_storage::engine::PoolFailure> {
+    fn give_back(
+        &self,
+        at: u64,
+        len: u64,
+    ) -> Result<virtax_storage::engine::LetGo, virtax_storage::engine::PoolFailure> {
         self.pool.give_back(at, len)
+    }
+
+    fn forget(&self, at: u64, len: u64) {
+        self.pool.forget(at, len);
     }
 }
 

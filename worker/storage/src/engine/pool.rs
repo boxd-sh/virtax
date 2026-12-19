@@ -13,6 +13,16 @@ use virtax_pool::Queues;
 #[error("the pool failed: {0}")]
 pub struct PoolFailure(pub String);
 
+/// What a pool did with a segment given back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LetGo {
+    /// Let go of: the cluster may be told.
+    Done,
+    /// Not yet: a write of it is still on its way, and could land after
+    /// another worker writes there. It is kept, and given back later.
+    NotYet,
+}
+
 pub type ReadDone = Box<dyn FnOnce(Result<Vec<u8>, PoolFailure>) + Send>;
 pub type WriteDone = Box<dyn FnOnce(Result<(), PoolFailure>) + Send>;
 
@@ -58,8 +68,8 @@ pub trait PoolIo: Send + Sync {
     /// done before the cluster is told, so that nothing of it is let go of
     /// once another worker may write there. Nothing, for a pool that keeps
     /// nothing apart from the bytes in place.
-    fn give_back(&self, _at: u64, _len: u64) -> Result<(), PoolFailure> {
-        Ok(())
+    fn give_back(&self, _at: u64, _len: u64) -> Result<LetGo, PoolFailure> {
+        Ok(LetGo::Done)
     }
     fn read_then(&self, at: u64, len: usize, done: ReadDone);
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone);
@@ -441,8 +451,11 @@ impl PoolIo for virtax_bucket::BucketPool {
         virtax_bucket::BucketPool::flush(self).map_err(bucket_failure)
     }
 
-    fn give_back(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
-        virtax_bucket::BucketPool::give_back(self, at, len).map_err(bucket_failure)
+    fn give_back(&self, at: u64, len: u64) -> Result<LetGo, PoolFailure> {
+        match virtax_bucket::BucketPool::give_back(self, at, len).map_err(bucket_failure)? {
+            true => Ok(LetGo::Done),
+            false => Ok(LetGo::NotYet),
+        }
     }
 
     fn forget(&self, at: u64, len: u64) {
