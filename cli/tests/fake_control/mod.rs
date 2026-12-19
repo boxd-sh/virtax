@@ -465,6 +465,38 @@ impl Disk for Answers {
             ..disk(&id)
         }))
     }
+
+    async fn pin(
+        &self,
+        request: Request<virtax_control_api::disk::PinRequest>,
+    ) -> Result<Response<model::Disk>, Status> {
+        match request.into_inner().disk.as_str() {
+            "d-full" => Err(virtax_program::failure(
+                Code::ResourceExhausted,
+                "a worker's own disk has no room to keep all of it",
+                "virtax.machine.NoRoomToPin",
+                &model::NoRoomToPin {
+                    worker: "worker-2".to_owned(),
+                    lacks: 3 << 30,
+                },
+            )),
+            id => Ok(Response::new(model::Disk {
+                pinned: Some(model::Pinned {
+                    on: vec!["worker-1".to_owned()],
+                    workers: 2,
+                    waiting: Some("worker-2 is fetching it".to_owned()),
+                }),
+                ..disk(id)
+            })),
+        }
+    }
+
+    async fn unpin(
+        &self,
+        request: Request<virtax_control_api::disk::UnpinRequest>,
+    ) -> Result<Response<model::Disk>, Status> {
+        Ok(Response::new(disk(&request.into_inner().disk)))
+    }
 }
 
 #[tonic::async_trait]
@@ -479,6 +511,27 @@ impl Point for Answers {
     async fn ready(
         &self,
         request: Request<virtax_control_api::point::ReadyRequest>,
+    ) -> Result<Response<model::Point>, Status> {
+        Ok(Response::new(a_point(request.into_inner().point)))
+    }
+
+    async fn pin(
+        &self,
+        request: Request<virtax_control_api::point::PinRequest>,
+    ) -> Result<Response<model::Point>, Status> {
+        Ok(Response::new(model::Point {
+            pinned: Some(model::Pinned {
+                on: vec!["worker-1".to_owned(), "worker-2".to_owned()],
+                workers: 2,
+                waiting: None,
+            }),
+            ..a_point(request.into_inner().point)
+        }))
+    }
+
+    async fn unpin(
+        &self,
+        request: Request<virtax_control_api::point::UnpinRequest>,
     ) -> Result<Response<model::Point>, Status> {
         Ok(Response::new(a_point(request.into_inner().point)))
     }
