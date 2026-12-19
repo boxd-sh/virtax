@@ -17,6 +17,8 @@ mod gic;
 mod gic_v2;
 #[cfg(target_arch = "aarch64")]
 mod psci;
+#[cfg(all(target_arch = "aarch64", feature = "testing"))]
+pub use psci::testing;
 #[cfg(target_arch = "aarch64")]
 mod state;
 #[cfg(target_arch = "aarch64")]

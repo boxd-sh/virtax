@@ -328,3 +328,92 @@ async fn a_machine_saved_in_the_middle_of_a_shrink_ends_at_the_processors_its_vm
         .await
         .expect("the machine ends");
 }
+
+/// A machine saved while a processor it asked to start (PSCI CPU_ON, answered
+/// SUCCESS) has not run yet, then carried on: the processor starts in the
+/// carrying vmm and the machine has it online. The start is held, by a hook
+/// for tests, until the pause wakes the processor, so the save is taken
+/// exactly in that window.
+#[cfg(target_arch = "aarch64")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine with init and the guest module from its assets: needs KVM, VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT, VIRTAX_TRY_ASSETS and VIRTAX_TRY_LIBRARY"]
+async fn a_machine_saved_while_a_processor_it_started_has_not_run_has_it_online_where_carried_on() {
+    use virtax_vmm::vm::arch::testing;
+    LOGS.call_once(virtax_program::logs);
+    let directory = tempfile::tempdir().expect("a directory");
+    let disk = directory.path().join("boot.ext4");
+    std::fs::copy(wanted("VIRTAX_TRY_ROOT"), &disk).expect("the root is copied");
+    let fittings = fittings(&disk);
+    let shown = fittings
+        .assets
+        .as_ref()
+        .expect("the machine is given assets")
+        .shown(&directory.path().join("assets-cache"))
+        .expect("the assets are shown");
+    let backing = Backing::File(Arc::new(memory::plain(GIB).expect("its memory")));
+
+    let vm = Arc::new(start(machine(1), fittings.clone(), &shown, backing.clone(), None).await);
+    let channel = reached(&vm).await;
+    InitClient::new(channel.clone())
+        .begin(BeginRequest {
+            run: Some(Run {
+                command: vec!["/bin/sleep".into(), "3600".into()],
+                ..Run::default()
+            }),
+            machine: "virtax-inside-resized".into(),
+            ..BeginRequest::default()
+        })
+        .await
+        .expect("the machine begins");
+    until(&channel, &vm, "booted at 1", "0").await;
+
+    testing::hold_starts(true);
+    let held = testing::held_starts();
+    resize(&vm, 2).await;
+    let asked = Instant::now();
+    while testing::held_starts() == held {
+        assert!(
+            asked.elapsed() < Duration::from_secs(5),
+            "the machine never asked to start processor 1"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    vm.pause();
+    let state = virtax_vmm::saved::decode(&virtax_vmm::saved::encode(
+        &vm.save()
+            .expect("the machine is saved with a start in flight"),
+    ))
+    .expect("the state comes back as it was saved");
+    testing::hold_starts(false);
+    println!("virtax-try: saved with processor 1's start answered and not yet run");
+    drop(channel);
+    tokio::task::spawn_blocking(move || drop(vm))
+        .await
+        .expect("the machine ends");
+
+    let vm = Arc::new(start(machine(2), fittings, &shown, backing, Some(state)).await);
+    let channel = reached(&vm).await;
+    let carried = Instant::now();
+    until(&channel, &vm, "carried on with the start in flight", "0-1").await;
+    let took = carried.elapsed();
+    let failed = run(
+        &channel,
+        &[
+            "sh",
+            "-c",
+            "dmesg | grep -c 'failed to come online' || true",
+        ],
+    )
+    .await;
+    assert_eq!(
+        failed, "0",
+        "the machine's own start of processor 1 failed and was asked again"
+    );
+    assert!(
+        took < Duration::from_secs(2),
+        "processor 1 came online only after {took:?}: its first start was lost"
+    );
+    tokio::task::spawn_blocking(move || drop(vm))
+        .await
+        .expect("the machine ends");
+}
