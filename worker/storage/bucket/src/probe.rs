@@ -13,6 +13,20 @@ use crate::objects::{Condition, ETag, Failure, Objects, Read, Tried};
 pub struct Probed {
     /// The store keeps If-None-Match and If-Match.
     pub conditional: bool,
+    /// The kind of tag it gives an object.
+    pub tags: Tags,
+}
+
+/// The kind of tag a store gives an object, as the same bytes written twice
+/// show it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tags {
+    /// Each writing its own: a request on a tag is never taken by a later
+    /// writing.
+    PerWriting,
+    /// The same for the same bytes: a request on a tag is taken by a later
+    /// writing of the same bytes.
+    ByContent,
 }
 
 /// Why a bucket is refused.
@@ -38,6 +52,15 @@ pub enum Refusal {
         "the store takes no conditional deletes: a delete that lands late would take a writing made after it was asked (a delete on a tag no longer the object's taken: {stale}; a delete on the object's own tag refused: {right})"
     )]
     NoConditionalDelete { stale: bool, right: bool },
+}
+
+impl std::fmt::Display for Tags {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::PerWriting => "tags per writing",
+            Self::ByContent => "tags by content",
+        })
+    }
 }
 
 const PROBE: Duration = Duration::from_secs(30);
@@ -142,7 +165,19 @@ fn probe_at(objects: &dyn Objects, key: &str) -> Result<Probed, Refusal> {
         );
     // And a write on the object's own tag is taken: a store that refuses
     // every If-Match would fence every tail at its second flush.
-    let right = write(objects, key, &second, Condition::IfMatch(etag_second)).ok();
+    let right = write(
+        objects,
+        key,
+        &second,
+        Condition::IfMatch(etag_second.clone()),
+    )
+    .ok();
+    // That write puts the second writing's bytes again: its tag says what
+    // kind the store gives.
+    let tags = match &right {
+        Some(again) if *again == etag_second => Tags::ByContent,
+        _ => Tags::PerWriting,
+    };
     let right_kept = right.is_some();
     if !(absent_kept && match_kept && right_kept) {
         return Err(Refusal::NoConditions {
@@ -166,5 +201,5 @@ fn probe_at(objects: &dyn Objects, key: &str) -> Result<Probed, Refusal> {
         });
     }
     let conditional = true;
-    Ok(Probed { conditional })
+    Ok(Probed { conditional, tags })
 }
