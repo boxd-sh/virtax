@@ -104,6 +104,9 @@ struct State {
     versions: AtomicU64,
     refuse_batch: AtomicBool,
     refuse_append: AtomicBool,
+    /// Whether a whole object's tag is drawn from its bytes, as a general
+    /// purpose bucket's is with SSE-S3 or no encryption.
+    tags_by_content: AtomicBool,
     wrong: AtomicU8,
     requests: AtomicU64,
     landings: Mutex<Vec<Landing>>,
@@ -258,6 +261,14 @@ impl Store {
     /// A write offset answered 501, as a store that does not append.
     pub fn refuse_appends(&self, refuse: bool) {
         self.state.refuse_append.store(refuse, Ordering::Relaxed);
+    }
+
+    /// Tags a whole object by its bytes, as a general purpose bucket with
+    /// SSE-S3 or no encryption does, or each writing by its own again.
+    pub fn tag_by_content(&self, by_content: bool) {
+        self.state
+            .tags_by_content
+            .store(by_content, Ordering::Relaxed);
     }
 
     /// Answers one of the probe's questions wrongly, as some stores do, or
@@ -515,7 +526,17 @@ impl S3 for Store {
                 "Request body cannot be empty when 'write offset' is specified"
             ));
         }
-        let tag = self.tag();
+        let tag = match write_offset_bytes.is_none()
+            && self.state.tags_by_content.load(Ordering::Relaxed)
+        {
+            true => {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                data.hash(&mut hasher);
+                format!("\"c{:016x}\"", hasher.finish())
+            }
+            false => self.tag(),
+        };
         let condition = format!(
             "{}{}{}",
             if_none_match

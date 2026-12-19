@@ -33,7 +33,7 @@ pub use objects::{
 };
 pub use open::{Source, open, service};
 pub use pool::{BucketError, BucketPool, Holding, Holds, PIECE, ReadDone, Settings};
-pub use probe::{Probed, Refusal, probe};
+pub use probe::{Probed, Refusal, Tags, probe};
 pub use remote::Remote;
 pub use sign::{Credentials, Provider, Secret, Service, Token};
 pub use transport::Wire;
