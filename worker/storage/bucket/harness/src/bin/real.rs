@@ -438,6 +438,7 @@ async fn tail(store: &Store, written: &mut Vec<Key>, out: &mut String) -> Result
             let key = store.key("tail/appended")?;
             written.push(key.clone());
             let mut took = Vec::new();
+            let mut last: Option<ETag> = None;
             let started = Instant::now();
             for step in 0..steps {
                 let body = whole.slice(
@@ -445,7 +446,7 @@ async fn tail(store: &Store, written: &mut Vec<Key>, out: &mut String) -> Result
                         ..usize::try_from((step + 1) * TAIL_STEP).unwrap_or(0),
                 );
                 let at = Instant::now();
-                match step {
+                let tag = match step {
                     0 => {
                         fetcher
                             .store(&key, body, &Condition::Always, at + DEADLINE)
@@ -453,17 +454,18 @@ async fn tail(store: &Store, written: &mut Vec<Key>, out: &mut String) -> Result
                     }
                     _ => {
                         fetcher
-                            .append(&key, step * TAIL_STEP, body, at + DEADLINE)
+                            .append(&key, step * TAIL_STEP, body, last.as_ref(), at + DEADLINE)
                             .await?
                     }
                 };
+                last = Some(tag);
                 took.push(at.elapsed());
             }
             let all = started.elapsed().as_secs_f64();
             let (p50, p99, worst) = quantiles(took);
             writeln!(
                 out,
-                "| appended | {p50:.1} | {p99:.1} | {worst:.1} | {all:.2} | {} |",
+                "| appended, If-Match | {p50:.1} | {p99:.1} | {worst:.1} | {all:.2} | {} |",
                 PIECE / MIB
             )?;
             let mut back = vec![0; usize::try_from(PIECE).unwrap_or(0)];

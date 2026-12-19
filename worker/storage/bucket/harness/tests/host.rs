@@ -185,7 +185,7 @@ async fn an_append_cut_after_the_store_took_it_is_ours() {
         let fetcher = fetcher.clone();
         tokio::spawn(async move {
             fetcher
-                .append(&key("tail"), 3, Bytes::from_static(b"def"), by)
+                .append(&key("tail"), 3, Bytes::from_static(b"def"), None, by)
                 .await
         })
     };
@@ -195,7 +195,7 @@ async fn an_append_cut_after_the_store_took_it_is_ours() {
     assert!(appended.is_ok(), "{appended:?}");
     assert_eq!(store.object("tail").as_deref(), Some(&b"abcdef"[..]));
     let again = fetcher
-        .append(&key("tail"), 3, Bytes::from_static(b"zzz"), by)
+        .append(&key("tail"), 3, Bytes::from_static(b"zzz"), None, by)
         .await;
     assert!(
         matches!(

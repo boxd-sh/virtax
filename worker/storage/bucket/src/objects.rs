@@ -78,4 +78,30 @@ pub trait Objects: Send + Sync + 'static {
 
     /// Deletes `key`, by `by`; an absent key counts as deleted.
     fn delete(&self, key: &str, by: Instant, done: DeleteAnswer);
+
+    /// Whether the store appends to an object (S3 Express One Zone's write
+    /// offset): where it does, a tail grown is written by its new bytes alone.
+    fn appends(&self) -> bool {
+        false
+    }
+
+    /// Appends `data` to `key`, which is `offset` bytes long, on
+    /// `condition`, by `by`. `Refused` when the object is not `offset` long or
+    /// not the writing the condition names; `Denied` where the store does not
+    /// append or the object has as many parts as it may, and the whole object
+    /// is to be written instead.
+    fn append(
+        &self,
+        key: &str,
+        offset: u64,
+        data: bytes::Bytes,
+        condition: Condition,
+        by: Instant,
+        done: WriteAnswer,
+    ) {
+        let _ = (key, offset, data, condition, by);
+        done(Err(Failure::Denied(String::from(
+            "the store does not append",
+        ))));
+    }
 }

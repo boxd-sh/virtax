@@ -283,6 +283,7 @@ impl Fetcher {
         key: &Key,
         offset: u64,
         body: Bytes,
+        tag: Option<&ETag>,
         by: Instant,
     ) -> Result<ETag, Failed> {
         let inner = &self.inner;
@@ -293,7 +294,10 @@ impl Fetcher {
             let attempt = timeout_at(by, async {
                 let _permit = inner.limit.acquire().await;
                 bump(&inner.counts.requests);
-                inner.client.append(key, offset, body.clone()).await
+                match tag {
+                    Some(tag) => inner.client.append_if(key, offset, body.clone(), tag).await,
+                    None => inner.client.append(key, offset, body.clone()).await,
+                }
             })
             .await;
             match attempt {
@@ -302,7 +306,7 @@ impl Fetcher {
                     inner.limit.answered();
                     return Ok(tag);
                 }
-                Ok(Err(Error::WrongOffset)) if maybe_written => {
+                Ok(Err(Error::WrongOffset | Error::PreconditionFailed)) if maybe_written => {
                     return self.appended(key, offset, &body, by).await;
                 }
                 Ok(Err(error)) if !error.retryable() => return Err(Failed::Refused(error)),

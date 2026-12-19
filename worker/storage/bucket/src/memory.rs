@@ -20,10 +20,13 @@ pub struct MemoryObjects {
     latency: AtomicU64,
     /// Whether it keeps If-None-Match and If-Match.
     ignores_conditions: bool,
+    /// Whether it appends, as a directory bucket does.
+    appending: bool,
     /// While set, every request fails as a store that cannot be reached.
     broken: AtomicBool,
     requests: AtomicU64,
     read_bytes: AtomicU64,
+    appended: AtomicU64,
 }
 
 impl MemoryObjects {
@@ -31,6 +34,14 @@ impl MemoryObjects {
     pub fn without_conditions() -> Self {
         Self {
             ignores_conditions: true,
+            ..Self::default()
+        }
+    }
+
+    /// A store that appends at an object's size, as a directory bucket does.
+    pub fn appending() -> Self {
+        Self {
+            appending: true,
             ..Self::default()
         }
     }
@@ -88,6 +99,11 @@ impl MemoryObjects {
         let mut keys: Vec<String> = self.lock().keys().cloned().collect();
         keys.sort();
         keys
+    }
+
+    /// How many appends it has taken.
+    pub fn appended(&self) -> u64 {
+        self.appended.load(Ordering::Relaxed)
     }
 
     /// How many requests it has been asked.
@@ -180,6 +196,57 @@ impl Objects for MemoryObjects {
         });
     }
 
+    fn appends(&self) -> bool {
+        self.appending
+    }
+
+    fn append(
+        &self,
+        key: &str,
+        offset: u64,
+        data: bytes::Bytes,
+        condition: Condition,
+        by: Instant,
+        done: WriteAnswer,
+    ) {
+        if !self.appending {
+            return done(Err(Failure::Denied(String::from(
+                "the store does not append",
+            ))));
+        }
+        if self.broken.load(Ordering::Relaxed) {
+            return done(Err(Failure::Gone(String::from("broken on purpose"))));
+        }
+        let written = {
+            let mut kept = self.lock();
+            let held = kept.get(key).cloned();
+            let allowed = match (&condition, &held) {
+                (Condition::IfMatch(wanted), Some((_, held))) => wanted == held,
+                (Condition::IfMatch(_), None) => false,
+                (Condition::Always | Condition::IfAbsent, _) => true,
+            };
+            let size = held.as_ref().map_or(0, |(bytes, _)| bytes.len() as u64);
+            (allowed && size == offset).then(|| {
+                let mut joined = held.map(|(bytes, _)| bytes.to_vec()).unwrap_or_default();
+                joined.extend_from_slice(&data);
+                let etag = ETag(format!(
+                    "\"{}\"",
+                    self.writings.fetch_add(1, Ordering::Relaxed)
+                ));
+                kept.insert(key.to_owned(), (bytes::Bytes::from(joined), etag.clone()));
+                self.appended.fetch_add(1, Ordering::Relaxed);
+                etag
+            })
+        };
+        self.later(by, move |in_time| {
+            done(match (written, in_time) {
+                (Some(etag), true) => Ok(etag),
+                (None, true) => Err(Failure::Refused),
+                (_, false) => Err(Failure::Late),
+            });
+        });
+    }
+
     fn delete(&self, key: &str, by: Instant, done: DeleteAnswer) {
         if self.broken.load(Ordering::Relaxed) {
             return done(Err(Failure::Gone(String::from("broken on purpose"))));
@@ -210,6 +277,22 @@ impl Objects for Arc<MemoryObjects> {
         done: WriteAnswer,
     ) {
         (**self).write(key, data, condition, by, done);
+    }
+
+    fn appends(&self) -> bool {
+        (**self).appends()
+    }
+
+    fn append(
+        &self,
+        key: &str,
+        offset: u64,
+        data: bytes::Bytes,
+        condition: Condition,
+        by: Instant,
+        done: WriteAnswer,
+    ) {
+        (**self).append(key, offset, data, condition, by, done);
     }
 
     fn delete(&self, key: &str, by: Instant, done: DeleteAnswer) {

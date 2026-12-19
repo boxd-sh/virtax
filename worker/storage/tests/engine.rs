@@ -348,9 +348,14 @@ fn bucket_for(size: u64, segment: u64) -> Option<(TestBucket, virtax_storage::bu
     settings.request = Duration::from_secs(5);
     settings.patience = Duration::from_secs(2);
     let bucket = match pool.as_deref() {
-        Ok("bucket") => TestBucket::Memory(Arc::new(
-            virtax_storage::bucket::MemoryObjects::with_latency(latency),
-        )),
+        Ok("bucket") => {
+            let objects = match std::env::var_os("VIRTAX_TEST_BUCKET_APPENDS") {
+                Some(_) => virtax_storage::bucket::MemoryObjects::appending(),
+                None => virtax_storage::bucket::MemoryObjects::default(),
+            };
+            objects.set_latency(latency);
+            TestBucket::Memory(Arc::new(objects))
+        }
         Ok("remote") => TestBucket::remote(latency),
         Ok("real") => {
             let (bucket, prefix) = TestBucket::real();
@@ -6347,7 +6352,7 @@ fn a_push_settles_at_what_was_written_when_it_was_told_whatever_comes_after() {
     disk.write(0, &pattern(1, (2 * MIB) as usize))
         .expect("a write");
     disk.flush().expect("a flush");
-    place.pool.set_delay(Duration::from_millis(50));
+    place.set_delay(Duration::from_millis(50));
     let marks = engine.mark();
     let writing = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let writer = std::thread::spawn({
@@ -6375,7 +6380,7 @@ fn a_push_settles_at_what_was_written_when_it_was_told_whatever_comes_after() {
     writer.join().expect("the writer ran");
     eprintln!("settled at the mark in {took:?}");
     assert!(took < Duration::from_secs(10), "{took:?}");
-    place.pool.set_delay(Duration::ZERO);
+    place.set_delay(Duration::ZERO);
 }
 
 /// A layer dropped after a stop's mark, given up for a switch, has its log

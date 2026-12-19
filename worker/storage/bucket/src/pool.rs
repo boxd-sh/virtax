@@ -7,16 +7,15 @@
 //! tail, is put again each time it grows, on the condition that it is still
 //! the writing this worker made last.
 
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use crate::memory::MemoryObjects;
+use crate::objects::{Condition, ETag, Failure, Objects, Read};
 #[cfg(test)]
 use crate::probe::{Probed, probe};
-use crate::objects::{Condition, ETag, Failure, Objects, Read};
 
 /// What a bucket pool volume did not do.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -74,6 +73,12 @@ struct Piece {
     data: Vec<u8>,
     len: usize,
     etag: Option<ETag>,
+    /// How many of its bytes the bucket has, as of `etag`.
+    put_len: usize,
+    /// The lowest byte written since its last put began.
+    changed_from: usize,
+    /// Its next put is of the whole piece, not an append.
+    whole_next: bool,
     /// Written since its last put began.
     dirty: bool,
     putting: bool,
@@ -99,11 +104,14 @@ struct Inner {
     changed: Condvar,
 }
 
-/// A put to begin once the state's lock is let go.
+/// A put to begin once the state's lock is let go: the whole piece, or the
+/// bytes past what the bucket has, appended at `offset`.
+#[derive(Clone)]
 struct Put {
     id: u64,
     data: bytes::Bytes,
     condition: Condition,
+    append: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -154,6 +162,7 @@ impl BucketPool {
             let piece = state.pieces.get_mut(&id).expect("ensured");
             piece.data[within..within + len].copy_from_slice(&data[from..from + len]);
             piece.len = piece.len.max(within + len);
+            piece.changed_from = piece.changed_from.min(within);
             piece.dirty = true;
             let full = piece.len == piece.data.len();
             state.kept.retain(|kept| *kept != id);
@@ -376,6 +385,9 @@ impl Inner {
             data,
             len,
             etag: None,
+            put_len: 0,
+            changed_from: usize::MAX,
+            whole_next: false,
             dirty: false,
             putting: false,
         });
@@ -394,12 +406,28 @@ impl Inner {
             (Some(etag), true) => Condition::IfMatch(etag.clone()),
             _ => Condition::Always,
         };
-        let data = bytes::Bytes::copy_from_slice(&piece.data[..piece.len]);
+        // Appended where the store appends and keeps the tail's condition, the
+        // bucket's copy is known by its tag, and nothing below its end was
+        // written since: a tail grown is written by its new bytes alone.
+        let appended = self.objects.appends()
+            && matches!(condition, Condition::IfMatch(_))
+            && !piece.whole_next
+            && piece.put_len > 0
+            && piece.changed_from >= piece.put_len
+            && piece.len > piece.put_len;
+        let (from, append) = match appended {
+            true => (piece.put_len, Some(piece.put_len as u64)),
+            false => (0, None),
+        };
+        piece.changed_from = usize::MAX;
+        piece.whole_next = false;
+        let data = bytes::Bytes::copy_from_slice(&piece.data[from..piece.len]);
         state.putting += 1;
         Some(Put {
             id,
             data,
             condition,
+            append,
         })
     }
 
@@ -407,24 +435,15 @@ impl Inner {
         let key = inner.key(put.id);
         let by = Instant::now() + inner.settings.request;
         let again = Arc::clone(inner);
-        let (data, condition, id) = (put.data.clone(), put.condition.clone(), put.id);
-        inner.objects.write(
-            &key,
-            put.data,
-            put.condition,
-            by,
-            Box::new(move |written| {
-                again.put(
-                    Put {
-                        id,
-                        data,
-                        condition,
-                    },
-                    first,
-                    written,
-                )
-            }),
-        );
+        let answered = put.clone();
+        let done: crate::objects::WriteAnswer =
+            Box::new(move |written| again.put(answered, first, written));
+        match put.append {
+            Some(offset) => inner
+                .objects
+                .append(&key, offset, put.data, put.condition, by, done),
+            None => inner.objects.write(&key, put.data, put.condition, by, done),
+        }
     }
 
     fn put(self: Arc<Self>, put: Put, first: Instant, written: Result<ETag, Failure>) {
@@ -453,7 +472,16 @@ impl Inner {
         let (clean, refusal) = match written {
             Ok(etag) => {
                 piece.etag = Some(etag);
+                piece.put_len = put.append.map_or(0, |offset| offset as usize) + put.data.len();
                 (!piece.dirty, None)
+            }
+            // An append the store would not take (too many parts, or no
+            // appends after all): the whole piece is put next, at once.
+            Err(Failure::Denied(_)) if put.append.is_some() => {
+                piece.dirty = true;
+                piece.whole_next = true;
+                piece.changed_from = 0;
+                (false, None)
             }
             Err(Failure::Refused) => {
                 piece.dirty = true;
@@ -469,6 +497,7 @@ impl Inner {
             }
             Err(failure) => {
                 piece.dirty = true;
+                piece.whole_next = true;
                 (
                     false,
                     Some((false, format!("the bucket did not take {key}: {failure}"))),

@@ -122,6 +122,120 @@ fn a_tail_written_again_grows_and_is_fenced_once_another_worker_writes_it() {
     );
 }
 
+fn appending_pool(objects: Arc<dyn Objects>) -> BucketPool {
+    BucketPool::new(
+        objects,
+        Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT),
+    )
+}
+
+const TAIL: &str = "cluster/pool-a/00000000/00";
+
+#[test]
+fn a_tail_grown_is_appended_to_where_the_store_appends() {
+    let objects = Arc::new(MemoryObjects::appending());
+    let pool = appending_pool(Arc::new(Arc::clone(&objects)));
+    let mut expected = Vec::new();
+    for seed in 1..=3 {
+        let bytes = pattern(seed, 4096);
+        pool.write(expected.len() as u64, &bytes).unwrap();
+        pool.flush().unwrap();
+        expected.extend_from_slice(&bytes);
+    }
+    assert_eq!(
+        objects.appended(),
+        2,
+        "the first writing whole, the two after appended"
+    );
+    assert_eq!(differs(&objects.get(TAIL).unwrap(), &expected), None);
+}
+
+#[test]
+fn a_tail_appended_to_is_fenced_once_another_worker_writes_it() {
+    let objects = Arc::new(MemoryObjects::appending());
+    let pool = appending_pool(Arc::new(Arc::clone(&objects)));
+    pool.write(0, &pattern(1, 4096)).unwrap();
+    pool.flush().unwrap();
+    pool.write(4096, &pattern(2, 4096)).unwrap();
+    pool.flush().unwrap();
+    let other = appending_pool(Arc::new(Arc::clone(&objects)));
+    other.write(8192, &pattern(9, 4096)).unwrap();
+    other.flush().unwrap();
+    pool.write(8192, &pattern(3, 4096)).unwrap();
+    let fenced = pool
+        .flush()
+        .expect_err("the tail is not this worker's writing any more");
+    assert!(fenced.0.contains("another worker wrote it"), "{fenced}");
+    assert_eq!(&objects.get(TAIL).unwrap()[8192..], &pattern(9, 4096)[..]);
+}
+
+#[test]
+fn a_tail_written_below_what_the_bucket_has_is_put_whole() {
+    let objects = Arc::new(MemoryObjects::appending());
+    let pool = appending_pool(Arc::new(Arc::clone(&objects)));
+    pool.write(0, &pattern(1, 8192)).unwrap();
+    pool.flush().unwrap();
+    pool.write(4096, &pattern(2, 8192)).unwrap();
+    pool.flush().unwrap();
+    assert_eq!(
+        objects.appended(),
+        0,
+        "bytes the bucket has were written again"
+    );
+    let mut expected = pattern(1, 4096);
+    expected.extend_from_slice(&pattern(2, 8192));
+    assert_eq!(differs(&objects.get(TAIL).unwrap(), &expected), None);
+}
+
+/// A store that says it appends and then will not, as one whose object has
+/// as many parts as it may.
+struct Refusing(Arc<MemoryObjects>);
+
+impl Objects for Refusing {
+    fn read(
+        &self,
+        key: &str,
+        from: u64,
+        into: Vec<u8>,
+        by: Instant,
+        done: crate::objects::ReadAnswer,
+    ) {
+        self.0.read(key, from, into, by, done);
+    }
+
+    fn write(
+        &self,
+        key: &str,
+        data: bytes::Bytes,
+        condition: Condition,
+        by: Instant,
+        done: crate::objects::WriteAnswer,
+    ) {
+        self.0.write(key, data, condition, by, done);
+    }
+
+    fn delete(&self, key: &str, by: Instant, done: crate::objects::DeleteAnswer) {
+        self.0.delete(key, by, done);
+    }
+
+    fn appends(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn an_append_the_store_will_not_take_is_put_whole_and_fails_nothing() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = appending_pool(Arc::new(Refusing(Arc::clone(&objects))));
+    pool.write(0, &pattern(1, 4096)).unwrap();
+    pool.flush().unwrap();
+    pool.write(4096, &pattern(2, 4096)).unwrap();
+    pool.flush().expect("the whole piece is put in its place");
+    let mut expected = pattern(1, 4096);
+    expected.extend_from_slice(&pattern(2, 4096));
+    assert_eq!(differs(&objects.get(TAIL).unwrap(), &expected), None);
+}
+
 #[test]
 fn a_worker_started_again_goes_on_from_the_tail_the_bucket_has() {
     let objects = Arc::new(MemoryObjects::default());

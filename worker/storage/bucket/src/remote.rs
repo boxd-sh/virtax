@@ -4,8 +4,10 @@ use std::time::Instant;
 use bytes::Bytes;
 use tokio::runtime::{Handle, Runtime};
 
-use crate::objects::{Condition, DeleteAnswer, ETag, Failure, Objects, Read, ReadAnswer, WriteAnswer};
-use crate::{Client, Config, Error, Failed, Fetcher, FetchSettings, Key};
+use crate::objects::{
+    Condition, DeleteAnswer, ETag, Failure, Objects, Read, ReadAnswer, WriteAnswer,
+};
+use crate::{Client, Config, Error, Failed, FetchSettings, Fetcher, Key};
 
 impl From<Failed> for Failure {
     fn from(failed: Failed) -> Self {
@@ -33,6 +35,8 @@ impl From<Failed> for Failure {
 /// where a directory bucket takes it.
 pub struct Remote {
     fetcher: Fetcher,
+    /// A directory bucket, which appends.
+    appends: bool,
     handle: Handle,
     runtime: Option<Runtime>,
 }
@@ -51,15 +55,21 @@ impl Remote {
     /// # Errors
     ///
     /// When the runtime cannot be made or the client cannot connect.
-    pub fn start(config: Config, settings: FetchSettings, threads: NonZeroUsize) -> Result<Self, Error> {
+    pub fn start(
+        config: Config,
+        settings: FetchSettings,
+        threads: NonZeroUsize,
+    ) -> Result<Self, Error> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(threads.get())
             .thread_name("bucket")
             .enable_all()
             .build()
             .map_err(Error::Connect)?;
+        let appends = config.service == crate::Service::S3Express;
         let client = runtime.block_on(Client::connect(config))?;
         Ok(Self {
+            appends,
             fetcher: Fetcher::new(client, settings),
             handle: runtime.handle().clone(),
             runtime: Some(runtime),
@@ -74,8 +84,9 @@ impl Remote {
 
     /// On a runtime the caller has, as the tests do.
     #[must_use]
-    pub const fn on(fetcher: Fetcher, handle: Handle) -> Self {
+    pub const fn on(fetcher: Fetcher, handle: Handle, appends: bool) -> Self {
         Self {
+            appends,
             fetcher,
             handle,
             runtime: None,
@@ -83,27 +94,7 @@ impl Remote {
     }
 }
 
-impl Remote {
-    /// `data` at the end of `key`, which is `offset` long (a directory
-    /// bucket's write offset): a wrong offset is `Refused`, a store that does
-    /// not append `Denied`.
-    pub fn append(&self, key: &str, offset: u64, data: Bytes, by: Instant, done: WriteAnswer) {
-        let (fetcher, key) = (self.fetcher.clone(), key_of(key));
-        self.handle.spawn(async move {
-            let appended = match key {
-                Err(failure) => Err(failure),
-                Ok(key) => fetcher
-                    .append(&key, offset, data, tokio::time::Instant::from_std(by))
-                    .await
-                    .map_err(|failed| match failed {
-                        Failed::Refused(Error::WrongOffset) => Failure::Refused,
-                        other => other.into(),
-                    }),
-            };
-            done(appended);
-        });
-    }
-}
+impl Remote {}
 
 fn key_of(key: &str) -> Result<Key, Failure> {
     Key::new(key).map_err(|error| Failure::Denied(error.to_string()))
@@ -143,6 +134,43 @@ impl Objects for Remote {
                 }
             };
             done(written);
+        });
+    }
+
+    fn appends(&self) -> bool {
+        self.appends
+    }
+
+    fn append(
+        &self,
+        key: &str,
+        offset: u64,
+        data: Bytes,
+        condition: Condition,
+        by: Instant,
+        done: WriteAnswer,
+    ) {
+        let (fetcher, key) = (self.fetcher.clone(), key_of(key));
+        self.handle.spawn(async move {
+            let appended = match key {
+                Err(failure) => Err(failure),
+                Ok(key) => {
+                    let tag = match &condition {
+                        Condition::IfMatch(tag) => Some(tag),
+                        Condition::Always | Condition::IfAbsent => None,
+                    };
+                    fetcher
+                        .append(&key, offset, data, tag, tokio::time::Instant::from_std(by))
+                        .await
+                        .map_err(|failed| match failed {
+                            Failed::Refused(
+                                Error::WrongOffset | Error::PreconditionFailed | Error::NotFound,
+                            ) => Failure::Refused,
+                            other => other.into(),
+                        })
+                }
+            };
+            done(appended);
         });
     }
 
