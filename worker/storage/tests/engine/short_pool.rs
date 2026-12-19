@@ -352,11 +352,12 @@ fn the_guest_and_the_cleaner_at_the_reserve_of_a_slow_pool_end_with_no_room_from
 /// it reads 8 MiB at most, far within its room: nothing is lent
 /// and no checkpoint frees a segment. Its way out is the cleaner, which
 /// begins a segment to empty the one read least into: once cleaning goes
-/// on, every write ends. The guest stops after its fourth round and the
-/// push settles before the pool is filled: filled while the push lags the
-/// log, as on a host whose timing differs, the layer holds fewer places
-/// than its data and a checkpoint need, and waiting for room from outside
-/// is then right, which is not this test's state.
+/// on, every write ends. The guest stops after its fourth round, once both
+/// of the layer's checkpoint slots hold a place, and the push settles before
+/// the pool is filled: filled while the push lags the log, or before a
+/// checkpoint took its place, as on a host whose timing differs, the layer
+/// holds fewer places than its data and its checkpoints need, and waiting
+/// for room from outside is then right, which is not this test's state.
 #[test]
 fn a_write_waiting_where_every_segment_is_partly_read_ends_at_the_reserve_of_a_slow_pool() {
     let place = short_place(16);
@@ -377,16 +378,19 @@ fn a_write_waiting_where_every_segment_is_partly_read_ends_at_the_reserve_of_a_s
     let mut model = Model::new(SIZE);
     source.hold_cleaning(true);
     let rounds = Arc::new(AtomicU64::new(0));
-    // The guest stops after its fourth round until the pool is filled: the
-    // push has reached the log's end by then, so the layer holds a place for
-    // all it wrote, whatever the host's timing.
+    // The guest stops, from its fourth round on, at the first round at which
+    // both checkpoint slots hold a place, until the pool is filled; the push
+    // settles meanwhile. The layer then holds a place for all it wrote and for
+    // its checkpoints, whatever the host's timing.
     let (arrived, arriving) = std::sync::mpsc::channel::<()>();
     let (filled, filling) = std::sync::mpsc::channel::<()>();
     let writing = {
-        let (disk, rounds) = (Arc::clone(&disk), Arc::clone(&rounds));
+        let (disk, rounds, engine) = (Arc::clone(&disk), Arc::clone(&rounds), Arc::clone(&source));
         thread::spawn(move || {
+            let mut stopped = false;
             for round in 0..40u64 {
-                if round == 4 {
+                if round >= 4 && !stopped && stats(&engine, "v-0").checkpoint_segments >= 2 {
+                    stopped = true;
                     let _ = arrived.send(());
                     filling
                         .recv_timeout(Duration::from_secs(60))
@@ -406,7 +410,7 @@ fn a_write_waiting_where_every_segment_is_partly_read_ends_at_the_reserve_of_a_s
     };
     if arriving.recv_timeout(Duration::from_secs(60)).is_err() {
         panic!(
-            "the guest did not write its first four rounds within a minute: {:?}\nits last decisions about room:\n{}",
+            "the guest did not come, within a minute and its forty rounds, to a round from the fourth on at which both checkpoint slots hold a place: {:?}\nits last decisions about room:\n{}",
             stats(&source, "v-0"),
             source.traced(&LayerName::from("v-0")).join("\n")
         );
