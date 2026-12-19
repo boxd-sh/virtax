@@ -60,7 +60,8 @@ say "building release binaries"
 # vx says the release and the commit it was built from (vx version), and the leading control node says them in its
 # usage reports; only the cli and the control crates read these, so no other program's bytes, and nothing a
 # machine carries, change with them.
-VIRTAX_RELEASE=$version VIRTAX_COMMIT=$commit cargo build --release \
+# Built from exactly the lock committed (--locked): a lock short of an entry fails the build, not quietly completed.
+VIRTAX_RELEASE=$version VIRTAX_COMMIT=$commit cargo build --release --locked \
     --package virtax-control \
     --package virtax-console \
     --package virtax-worker \
@@ -72,7 +73,7 @@ VIRTAX_RELEASE=$version VIRTAX_COMMIT=$commit cargo build --release \
 # The cluster build the programs apply the cluster's changes with, as the
 # cluster crate's build script gives it to the compiler (cluster/build_id.rs):
 # the one the release's nodes report, which manifest.json names.
-cluster=$(cargo build --release --package virtax-cluster --message-format=json | python3 -c '
+cluster=$(cargo build --release --locked --package virtax-cluster --message-format=json | python3 -c '
 import json, sys
 for line in sys.stdin:
     message = json.loads(line)
@@ -177,13 +178,8 @@ elif [ "$built_kernel" != "$pinned_kernel" ]; then
 fi
 say "the guest's $kernel_image is the one pinned (sha256 $pinned_kernel)"
 guest_library=$("$repo/guest/init/try/assets" "${assets_architecture[@]}" "$guest_stage/assets" "$guest_linux_dir/linux-$guest_linux_version" | tail -n 1)
-# The proof is x86-64's alone until guest/init/try/steady builds arm64's twice too.
-if [ "$arch" = x86_64 ]; then
-    say "proving the guest's files change only with the guest's crates"
-    "$repo/guest/init/try/steady" "$guest_stage/assets" "$guest_linux_dir/linux-$guest_linux_version"
-else
-    say "the guest's files are not yet proven to change only with the guest's crates on $architecture (guest/init/try/steady is x86-64's)"
-fi
+say "proving the guest's files change only with the guest's crates on $architecture"
+"$repo/guest/init/try/steady" "${assets_architecture[@]}" "$guest_stage/assets" "$guest_linux_dir/linux-$guest_linux_version"
 
 # The UEFI firmware is x86_64's: a machine on arm64 boots its kernel directly, and has no efi boot yet.
 firmware="none"
