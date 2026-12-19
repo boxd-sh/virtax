@@ -2410,6 +2410,15 @@ impl Cluster for Real {
         Some((left, free.view.kept(&self.node)))
     }
 
+    fn draining(&self) -> bool {
+        self.cluster
+            .repository()
+            .merged()
+            .table::<virtax_cluster::state::Members>()
+            .get(&self.node.0)
+            .is_some_and(|member| member.membership() != cluster::Membership::Serving)
+    }
+
     fn worker_at(&self, worker: &NodeName) -> Option<std::net::Ipv4Addr> {
         self.cluster
             .repository()

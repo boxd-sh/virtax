@@ -283,9 +283,12 @@ message Told {
 }
 
 // The segments of an OrderDelete whose deletes have ended: every request of
-// them has been answered, or has failed for good, and none can land after
-// this. Told once each order's thread is done, whatever it deleted; a
-// worker holds the segments as in use until it hears this.
+// them has been answered or given up, and what may still land is refused by
+// its condition (each piece is deleted only on the tag it had when the order
+// began, so the store refuses it once another worker wrote there; the probe
+// at start demands that the store keeps that condition). Told once each
+// order's thread is done, whatever it deleted; a worker holds the segments as
+// in use until it hears this.
 message TellDeleted {
   repeated Segment segments = 1;
 }

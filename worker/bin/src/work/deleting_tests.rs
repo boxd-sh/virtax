@@ -232,3 +232,36 @@ fn an_order_never_told_ended_is_let_go_of_after_a_while_and_said() {
     assert!(!holds(&deleting, 64));
     assert!(deleting.idle());
 }
+
+#[test]
+fn a_draining_worker_orders_no_delete_and_holds_only_what_it_ordered_before() {
+    let record = Record::new();
+    let mut deleting = Deleting::default();
+    let now = Instant::now();
+    deleting.ordered_at(&[(pool(), 32)], now);
+    let telling = deleting.begin_telling([VolumeName::from("v-0")]);
+    record.agree(64, 20);
+    assert_eq!(record.look(&mut deleting, &[64, 96]), Vec::<u64>::new());
+    let mut let_go = deleting.drained(vec![(pool(), 96), (pool(), 128)]);
+    let_go.sort();
+    assert_eq!(
+        let_go,
+        vec![(pool(), 64), (pool(), 96), (pool(), 128)],
+        "waiting, told and newly told: each let go of once"
+    );
+    for at in [64, 96, 128] {
+        assert!(!holds(&deleting, at), "{at} is let go of, never deleted");
+    }
+    assert!(
+        holds(&deleting, 32),
+        "the delete ordered before the drain may still land"
+    );
+    deleting.end_telling(telling);
+    assert_eq!(
+        record.look(&mut deleting, &[]),
+        Vec::<u64>::new(),
+        "nothing is left to order"
+    );
+    assert_eq!(deleting.deleted(&[(pool(), 32)], now), Vec::new());
+    assert!(deleting.idle());
+}

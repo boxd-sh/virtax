@@ -12,6 +12,12 @@
 //! gives back no piece of the pool it lies in (`room::tend`), so no other
 //! worker is handed it, and writes it, while a delete of it may still land.
 //! An order never told ended is let go of after [`ORDERED_MOST`], said.
+//! What this cannot see (a request cut by its deadline that lands later, a
+//! worker that leaves) is made harmless by the store: each piece is deleted
+//! only on the tag it had when the delete was ordered, so a delete that lands
+//! after another worker wrote there is refused. A worker being drained
+//! orders no delete and lets what waits go (its bytes stay, said once), so
+//! every delete alive when it leaves took its tags before the drain began.
 //!
 //! Where a given-back segment's bytes are let go of never, and stay in the
 //! bucket until the segment is written again (nothing lists the bucket to
@@ -184,6 +190,29 @@ impl Deleting {
         self.told.is_empty() && self.waiting.is_empty() && self.ordered.is_empty()
     }
 
+    /// The worker is draining: what was `told` given back, and everything
+    /// told or waiting, is let go of, never deleted, and answered once each;
+    /// only what was ordered already stays held until told deleted. So every
+    /// delete alive when the worker leaves took its pieces' tags before the
+    /// drain began.
+    fn drained(&mut self, told: Vec<(PoolVolumeName, u64)>) -> Vec<(PoolVolumeName, u64)> {
+        let mut let_go: Vec<(PoolVolumeName, u64)> = std::mem::take(&mut self.told)
+            .into_iter()
+            .map(|(on, at, _)| (on, at))
+            .chain(
+                std::mem::take(&mut self.waiting)
+                    .into_iter()
+                    .map(|waiting| (waiting.on, waiting.at)),
+            )
+            .collect();
+        for (on, at) in told {
+            if !let_go.iter().any(|(was, place)| *was == on && *place == at) {
+                let_go.push((on, at));
+            }
+        }
+        let_go
+    }
+
     /// `segments` are ordered deleted at `now`: held until told deleted.
     fn ordered_at(&mut self, segments: &[(PoolVolumeName, u64)], now: Instant) {
         self.ordered
@@ -262,6 +291,22 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             return;
         }
         let cluster = &self.parts.cluster;
+        if cluster.draining() {
+            let let_go = {
+                let mut deleting = lock(&self.deleting);
+                let let_go = deleting.drained(told);
+                *lock(&self.held_by_deletes) = deleting.held();
+                let_go
+            };
+            if !let_go.is_empty() {
+                tracing::info!(
+                    segments = ?let_go,
+                    bytes = let_go.len() as u64 * cluster.state().segment,
+                    "this worker is draining: segments it gave back are not deleted, and their bytes stay in the pool until written again"
+                );
+            }
+            return;
+        }
         // The agreed state first, then its position: each give-back it
         // shows was agreed at or before that position.
         let agreed = cluster.agreed();
