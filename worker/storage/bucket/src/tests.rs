@@ -349,6 +349,126 @@ fn a_segment_given_back_keeps_its_pieces_for_whoever_reads_it_still() {
 }
 
 #[test]
+fn a_segment_given_back_is_deleted_when_ordered_and_reads_as_nothing_after() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    pool.write(SEGMENT, &pattern(4, (5 * MIB) as usize))
+        .unwrap();
+    pool.write(0, &pattern(5, 4096)).unwrap();
+    pool.flush().unwrap();
+    assert!(pool.give_back(SEGMENT, SEGMENT).unwrap());
+    assert_eq!(pool.delete(SEGMENT, SEGMENT), Ok(true));
+    assert_eq!(
+        objects.keys(),
+        vec!["cluster/pool-a/00000000/00"],
+        "only the segment ordered deleted is let go of"
+    );
+    let mut read = vec![1; 8192];
+    self::pool(&objects)
+        .read(SEGMENT + 4 * MIB, &mut read)
+        .unwrap();
+    assert!(read.iter().all(|byte| *byte == 0), "it reads as nothing");
+}
+
+#[test]
+fn a_segment_written_since_it_was_given_back_is_never_deleted() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    pool.write(SEGMENT, &pattern(4, (4 * MIB) as usize))
+        .unwrap();
+    pool.flush().unwrap();
+    assert!(pool.give_back(SEGMENT, SEGMENT).unwrap());
+    let written = pattern(6, (4 * MIB) as usize);
+    pool.write(SEGMENT, &written).unwrap();
+    pool.flush().unwrap();
+    let requests = objects.requests();
+    assert_eq!(pool.delete(SEGMENT, SEGMENT), Ok(false));
+    assert_eq!(objects.requests(), requests, "nothing asked");
+    assert_eq!(
+        differs(
+            &objects.get("cluster/pool-a/00000001/00").unwrap(),
+            &written
+        ),
+        None,
+        "what was written since stays"
+    );
+}
+
+#[test]
+fn a_write_into_a_segment_being_deleted_reads_nothing_of_it_and_is_put_after_the_delete() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    pool.write(SEGMENT, &pattern(4, (4 * MIB + 8192) as usize))
+        .unwrap();
+    pool.flush().unwrap();
+    assert!(pool.give_back(SEGMENT, SEGMENT).unwrap());
+    let asked = objects.requests();
+    objects.hold_answers();
+    let deleting = {
+        let pool = pool.clone();
+        std::thread::spawn(move || pool.delete(SEGMENT, SEGMENT))
+    };
+    let waited = Instant::now();
+    while objects.requests() < asked + 16 {
+        assert!(
+            waited.elapsed() < Duration::from_secs(5),
+            "every piece is asked deleted"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let gets = objects.gets();
+    let tail = pattern(7, 4096);
+    pool.write(SEGMENT + 4 * MIB, &tail).unwrap();
+    assert_eq!(objects.gets(), gets, "the piece being deleted is not read");
+    let full = pattern(8, (4 * MIB) as usize);
+    let (sent, came) = std::sync::mpsc::channel();
+    pool.write_then(
+        SEGMENT,
+        &full,
+        Box::new(move |written| {
+            let _ = sent.send(written);
+        }),
+    );
+    assert!(
+        came.recv_timeout(Duration::from_millis(200)).is_err(),
+        "a full piece is not put while the delete is on its way"
+    );
+    assert_eq!(objects.keys(), Vec::<String>::new(), "nothing put yet");
+    objects.release_answers();
+    assert_eq!(deleting.join().unwrap(), Ok(true));
+    assert_eq!(
+        came.recv_timeout(Duration::from_secs(5)),
+        Ok(Ok(())),
+        "put once deleted"
+    );
+    pool.flush().unwrap();
+    assert_eq!(
+        differs(&objects.get("cluster/pool-a/00000001/00").unwrap(), &full),
+        None
+    );
+    assert_eq!(
+        objects
+            .get("cluster/pool-a/00000001/01")
+            .map(|piece| piece.to_vec()),
+        Some(tail),
+        "the tail holds only what was written after"
+    );
+}
+
+#[test]
+fn a_delete_the_store_does_not_take_is_said_once_its_patience_is_spent() {
+    let objects = Arc::new(MemoryObjects::default());
+    let mut settings = Settings::new("p", SEGMENT, SEGMENT);
+    settings.patience = Duration::from_millis(300);
+    let pool = BucketPool::new(Arc::new(Arc::clone(&objects)), settings);
+    objects.set_broken(true);
+    let failed = pool.delete(0, SEGMENT).expect_err("the store is broken");
+    assert!(failed.0.contains("did not delete 16 of 16"), "{failed}");
+    objects.set_broken(false);
+    assert_eq!(pool.delete(0, SEGMENT), Ok(true), "asked again later, done");
+}
+
+#[test]
 fn a_give_back_forgets_the_tail_it_held_and_answers_its_waiting_writes() {
     let objects = Arc::new(MemoryObjects::default());
     let pool = pool(&objects);

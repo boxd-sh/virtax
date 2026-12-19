@@ -124,11 +124,16 @@ impl Behind {
 pub struct DisksTold {
     told: Arc<Mutex<BTreeMap<VolumeName, Told>>>,
     stop: CancellationToken,
+    /// Its worker follows its disks until it is dropped: nothing given back
+    /// here is deleted before that worker has learned of it.
+    deleting: Arc<Mutex<super::deleting::Deleting>>,
+    telling: u64,
 }
 
 impl Drop for DisksTold {
     fn drop(&mut self) {
         self.stop.cancel();
+        lock(&self.deleting).end_telling(self.telling);
     }
 }
 
@@ -192,6 +197,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 .collect(),
         ));
         let stop = CancellationToken::new();
+        let deleting = Arc::clone(&self.deleting);
+        let told_as = lock(&deleting).begin_telling(lock(&told).keys().cloned());
         let shared = Arc::clone(self);
         let (id, to, telling, stopped) = (id.clone(), to.clone(), Arc::clone(&told), stop.clone());
         tokio::spawn(async move {
@@ -226,6 +233,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     {
                         continue;
                     }
+                    // The round first, then what it is told: a give-back
+                    // seen agreed after this is not among the places told.
+                    let round = lock(&shared.deleting).round();
                     let held = shared.places_held(&shared.parts.cluster.state(), &live);
                     let asked = tokio::time::timeout(
                         TELLING,
@@ -251,6 +261,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                         match asked {
                             Ok(answer) => {
                                 let answer = answer.into_inner();
+                                if let Some(learned) = answer.learned {
+                                    lock(&shared.deleting)
+                                        .learned(told_as, &volume, round, learned);
+                                }
                                 disk.followed = Some((answer.followed, answer.ready));
                                 disk.failed = None;
                                 Some(answer.followed)
@@ -297,7 +311,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 }
             }
         });
-        DisksTold { told, stop }
+        DisksTold {
+            told,
+            stop,
+            deleting,
+            telling: told_as,
+        }
     }
 
     /// The places of the pool the live layer `live` of a volume this worker
@@ -562,6 +581,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let view_waited = since.elapsed();
         let machine = MachineId::from(request.machine.as_str());
         let mut tries = 0;
+        let mut learned;
         let followed = loop {
             tries += 1;
             {
@@ -574,6 +594,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                         "disk {volume} is not followed here: machine {machine} is not coming here"
                     );
                 }
+                learned = self.parts.cluster.position();
                 self.parts.link.order(Order::Follow {
                     volume: volume.clone(),
                     through: (request.through > 0).then_some(request.through),
@@ -658,6 +679,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             followed: followed.at,
             ready: followed.ready,
             sequence: followed.sequence,
+            learned: Some(learned),
         })
     }
 
@@ -791,6 +813,8 @@ mod ready_tests {
                 .into(),
             )),
             stop: CancellationToken::new(),
+            deleting: Arc::default(),
+            telling: 0,
         }
     }
 

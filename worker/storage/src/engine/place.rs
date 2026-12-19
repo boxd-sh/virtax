@@ -131,6 +131,35 @@ impl Pools {
         kept
     }
 
+    /// Lets go of the bytes of `segments`, given back by this worker and
+    /// read by no worker any more, in each pool that does
+    /// ([`PoolIo::deletes_given_back`]); a segment written to here since is
+    /// left as it is. Says what it did, and what a pool could not do.
+    pub fn delete(&self, segments: &[(PoolName, u64)]) {
+        let (mut deleted, mut kept) = (0usize, 0usize);
+        for (name, at) in segments {
+            let Some(pool) = self
+                .pools
+                .get(name)
+                .filter(|pool| pool.deletes_given_back())
+            else {
+                continue;
+            };
+            match pool.delete(*at, self.segment) {
+                Ok(true) => deleted += 1,
+                Ok(false) => kept += 1,
+                Err(failure) => {
+                    tracing::warn!(pool = %name, at, %failure, "a segment given back is not deleted from its pool: it stays until written over");
+                }
+            }
+        }
+        tracing::info!(
+            deleted,
+            written_since = kept,
+            "segments given back that no worker reads are deleted from their pools"
+        );
+    }
+
     pub fn mark(&self) -> Mark {
         Mark(self.losses.load(Ordering::Acquire))
     }

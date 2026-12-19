@@ -6561,3 +6561,63 @@ fn a_save_into_segments_just_granted_reads_nothing_from_the_bucket() {
     );
     assert!(place.record.whole(&AnyLayer::Memory(layer)));
 }
+
+/// A segment given back that no worker reads any more is deleted from a
+/// bucket pool when the worker orders it, and reads as nothing after; on
+/// the file, which keeps its bytes in place, nothing is told or changed. A
+/// segment this worker has written to since it was given back is never
+/// deleted: it is someone's again.
+#[test]
+fn a_segment_ordered_deleted_leaves_a_bucket_and_one_written_since_stays() {
+    let place = Place::small();
+    let segment = place.segment;
+    let engine = place.worker("worker-0");
+    let (gone, again) = (8 * segment, 9 * segment);
+    place.pool_write(gone, &pattern(71, segment as usize));
+    let pool = place.base();
+    pool.write(again, &pattern(72, segment as usize))
+        .expect("written");
+    pool.flush().expect("flushed");
+    let before = place.pool_snapshot();
+    assert_eq!(
+        pool.delete(again, segment),
+        Ok(false),
+        "written to since: never deleted"
+    );
+    engine.delete_given_back(&[(PoolName::from("pool-a"), gone)]);
+    let mut read = vec![1; 4096];
+    match &place.bucket {
+        None => {
+            assert!(!pool.deletes_given_back(), "the file is never told");
+            assert!(
+                place.pool_snapshot() == before,
+                "the file keeps its bytes in place"
+            );
+        }
+        Some((objects, _)) => {
+            assert!(pool.deletes_given_back(), "a bucket says it deletes");
+            let keys: Vec<String> = objects.snapshot().into_iter().map(|(key, _)| key).collect();
+            let of = |at: u64| format!("test/pool-a/{:08x}/", at / segment);
+            assert!(
+                !keys.iter().any(|key| key.starts_with(&of(gone))),
+                "the segment ordered deleted has no piece left: {keys:?}"
+            );
+            assert_eq!(
+                keys.iter()
+                    .filter(|key| key.starts_with(&of(again)))
+                    .count(),
+                4,
+                "the one written since keeps its four pieces: {keys:?}"
+            );
+            place.pool_read(gone, &mut read);
+            assert!(read.iter().all(|byte| *byte == 0), "reads as nothing");
+        }
+    }
+    let mut kept = vec![0; segment as usize];
+    place.pool_read(again, &mut kept);
+    assert!(
+        kept == pattern(72, segment as usize),
+        "the one written since reads as written"
+    );
+    engine.stop();
+}

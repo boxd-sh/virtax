@@ -1,0 +1,175 @@
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+
+use super::*;
+
+fn pool() -> PoolVolumeName {
+    PoolVolumeName::from("bucket-a")
+}
+
+/// What the cluster has agreed, and what is free, as a test sets them.
+struct Record {
+    agreed: RefCell<BTreeSet<u64>>,
+    held: RefCell<BTreeSet<u64>>,
+    position: RefCell<u64>,
+}
+
+impl Record {
+    fn new() -> Self {
+        Self {
+            agreed: RefCell::new(BTreeSet::new()),
+            held: RefCell::new(BTreeSet::new()),
+            position: RefCell::new(10),
+        }
+    }
+
+    fn agree(&self, at: u64, position: u64) {
+        self.agreed.borrow_mut().insert(at);
+        *self.position.borrow_mut() = position;
+    }
+
+    fn look(&self, deleting: &mut Deleting, told: &[u64]) -> Vec<u64> {
+        deleting
+            .look(
+                told.iter().map(|at| (pool(), *at)).collect(),
+                Instant::now(),
+                &|_, at| self.agreed.borrow().contains(&at),
+                *self.position.borrow(),
+                &|_, at| !self.held.borrow().contains(&at),
+            )
+            .into_iter()
+            .map(|waiting| waiting.at)
+            .collect()
+    }
+}
+
+#[test]
+fn with_no_worker_following_a_segment_is_deleted_once_its_give_back_is_agreed() {
+    let record = Record::new();
+    let mut deleting = Deleting::default();
+    assert_eq!(
+        record.look(&mut deleting, &[64]),
+        Vec::<u64>::new(),
+        "not agreed yet"
+    );
+    record.agree(64, 12);
+    assert_eq!(record.look(&mut deleting, &[]), vec![64]);
+    assert!(deleting.idle(), "nothing left waiting");
+}
+
+#[test]
+fn a_worker_following_that_has_not_learned_keeps_the_segment_and_once_it_has_it_goes() {
+    let record = Record::new();
+    let mut deleting = Deleting::default();
+    let volume = VolumeName::from("v-0");
+    let telling = deleting.begin_telling([volume.clone()]);
+    let before = deleting.round();
+    record.agree(64, 20);
+    assert_eq!(
+        record.look(&mut deleting, &[64]),
+        Vec::<u64>::new(),
+        "never asked"
+    );
+    deleting.learned(telling, &volume, before, 25);
+    assert_eq!(
+        record.look(&mut deleting, &[]),
+        Vec::<u64>::new(),
+        "asked before the give-back was seen agreed: it may have been told the segment"
+    );
+    let after = deleting.round();
+    deleting.learned(telling, &volume, after, 19);
+    assert_eq!(
+        record.look(&mut deleting, &[]),
+        Vec::<u64>::new(),
+        "its view had not reached the give-back"
+    );
+    let last = deleting.round();
+    deleting.learned(telling, &volume, last, 20);
+    assert_eq!(record.look(&mut deleting, &[]), vec![64], "it has learned");
+}
+
+#[test]
+fn a_worker_of_a_build_before_keeps_the_segment_until_its_telling_ends() {
+    let record = Record::new();
+    let mut deleting = Deleting::default();
+    let telling = deleting.begin_telling([VolumeName::from("v-0")]);
+    record.agree(64, 20);
+    assert_eq!(record.look(&mut deleting, &[64]), Vec::<u64>::new());
+    deleting.round();
+    assert_eq!(
+        record.look(&mut deleting, &[]),
+        Vec::<u64>::new(),
+        "it answered nothing it learned"
+    );
+    deleting.end_telling(telling);
+    assert_eq!(
+        record.look(&mut deleting, &[]),
+        vec![64],
+        "the move is over, or called off"
+    );
+}
+
+#[test]
+fn every_worker_following_must_have_learned() {
+    let record = Record::new();
+    let mut deleting = Deleting::default();
+    let (one, two) = (VolumeName::from("v-0"), VolumeName::from("v-1"));
+    let first = deleting.begin_telling([one.clone()]);
+    let second = deleting.begin_telling([two.clone()]);
+    record.agree(64, 20);
+    assert_eq!(record.look(&mut deleting, &[64]), Vec::<u64>::new());
+    let round = deleting.round();
+    deleting.learned(first, &one, round, 30);
+    assert_eq!(
+        record.look(&mut deleting, &[]),
+        Vec::<u64>::new(),
+        "one of two"
+    );
+    let round = deleting.round();
+    deleting.learned(second, &two, round, 30);
+    assert_eq!(record.look(&mut deleting, &[]), vec![64]);
+}
+
+#[test]
+fn a_segment_held_again_before_it_is_deleted_is_never_deleted() {
+    let record = Record::new();
+    let mut deleting = Deleting::default();
+    let volume = VolumeName::from("v-0");
+    let telling = deleting.begin_telling([volume.clone()]);
+    record.agree(64, 20);
+    assert_eq!(record.look(&mut deleting, &[64]), Vec::<u64>::new());
+    record.held.borrow_mut().insert(64);
+    let round = deleting.round();
+    deleting.learned(telling, &volume, round, 30);
+    assert_eq!(record.look(&mut deleting, &[]), Vec::<u64>::new());
+    assert!(deleting.idle(), "let go of: written over when used");
+    record.held.borrow_mut().remove(&64);
+    assert_eq!(
+        record.look(&mut deleting, &[]),
+        Vec::<u64>::new(),
+        "and never after"
+    );
+}
+
+#[test]
+fn a_give_back_never_agreed_is_no_longer_looked_for_after_a_while() {
+    let record = Record::new();
+    let mut deleting = Deleting::default();
+    let long_ago = Instant::now() - AGREEING - Duration::from_secs(1);
+    let ready = deleting.look(vec![(pool(), 64)], long_ago, &|_, _| false, 10, &|_, _| {
+        true
+    });
+    assert!(ready.is_empty());
+    assert_eq!(record.look(&mut deleting, &[]), Vec::<u64>::new());
+    assert!(deleting.idle());
+}
+
+#[test]
+fn a_give_back_told_again_on_a_new_link_waits_once() {
+    let record = Record::new();
+    let mut deleting = Deleting::default();
+    assert_eq!(record.look(&mut deleting, &[64, 64]), Vec::<u64>::new());
+    record.agree(64, 12);
+    assert_eq!(record.look(&mut deleting, &[64]), vec![64], "once");
+    assert!(deleting.idle());
+}

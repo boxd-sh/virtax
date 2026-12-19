@@ -331,4 +331,9 @@ message PushedAnswer {
   bool ready = 3;
   // The sequence of the next batch after `followed`.
   uint64 sequence = 4;
+  // The position in the cluster's log this worker's view had reached when
+  // it followed the disk on with the places it was told: every give-back
+  // agreed up to there is known to the follow. Unset from a worker of a
+  // build before, taken as having learned nothing.
+  optional uint64 learned = 5;
 }

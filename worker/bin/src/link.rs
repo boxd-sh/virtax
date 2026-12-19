@@ -116,6 +116,9 @@ pub enum Order {
         store: String,
         volumes: Vec<VolumeName>,
     },
+    /// Lets go of the bytes of segments this worker gave back that no
+    /// worker reads any more, in pool volumes that said they do.
+    Delete(Vec<(PoolVolumeName, u64)>),
 }
 
 impl From<Order> for wire::Ordered {
@@ -212,6 +215,16 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 live: live.0,
                 from,
             }),
+            Order::Delete(segments) => O::Delete(wire::OrderDelete {
+                segments: segments
+                    .into_iter()
+                    .map(|(on, at)| wire::Segment {
+                        on: on.0,
+                        at,
+                        r#use: None,
+                    })
+                    .collect(),
+            }),
             Order::Grow { volume, size } => O::Grow(wire::OrderGrow {
                 volume: volume.0,
                 size,
@@ -302,6 +315,13 @@ impl TryFrom<wire::Ordered> for Order {
                 store: known.store,
                 volumes: known.volumes.into_iter().map(VolumeName::from).collect(),
             },
+            O::Delete(delete) => Order::Delete(
+                delete
+                    .segments
+                    .into_iter()
+                    .map(|segment| (PoolVolumeName::from(segment.on), segment.at))
+                    .collect(),
+            ),
         })
     }
 }
@@ -344,6 +364,9 @@ pub struct Heard {
     /// build before would refuse one as an order of no kind, taken for a
     /// release it does not know.
     pub keeps_logs: bool,
+    /// The pool volumes the storage server said let go of a given-back
+    /// segment's bytes when ordered: none from a server of a build before.
+    pub deletes_given_back: BTreeSet<PoolVolumeName>,
     /// The released volumes taken back since they were last ordered.
     pub resumed: BTreeSet<VolumeName>,
     /// The volumes taken over here that the storage server holds released
@@ -455,6 +478,7 @@ impl Heard {
         self.store = None;
         self.server_holds = None;
         self.keeps_logs = false;
+        self.deletes_given_back.clear();
     }
 }
 
@@ -477,6 +501,10 @@ pub struct Hearing {
     cannot_forget_said: std::sync::atomic::AtomicBool,
     /// How many conversations with the storage server have begun.
     conversations: std::sync::atomic::AtomicU64,
+    /// The segments the storage server told given back in pool volumes that
+    /// let go of their bytes, for this worker to delete once no worker reads
+    /// them.
+    given_back: Mutex<Vec<(PoolVolumeName, u64)>>,
 }
 
 /// The worker's own disk for local data, as the storage server last told it.
@@ -501,6 +529,7 @@ impl Default for Hearing {
             forgets: Mutex::default(),
             cannot_forget_said: std::sync::atomic::AtomicBool::new(false),
             conversations: std::sync::atomic::AtomicU64::new(0),
+            given_back: Mutex::default(),
         }
     }
 }
@@ -537,7 +566,8 @@ impl Order {
             | Order::Forget(_)
             | Order::Local
             | Order::Unfollow(_)
-            | Order::KeepLog { .. } => false,
+            | Order::KeepLog { .. }
+            | Order::Delete(_) => false,
         }
     }
 
@@ -558,7 +588,8 @@ impl Order {
             | Order::Follow { .. }
             | Order::TakeOver { .. }
             | Order::Unfollow(_)
-            | Order::KeepLog { .. } => true,
+            | Order::KeepLog { .. }
+            | Order::Delete(_) => true,
             Order::Freeze { .. }
             | Order::Save(_)
             | Order::Bring(_)
@@ -602,6 +633,36 @@ impl Hearing {
         !self
             .cannot_forget_said
             .swap(true, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The segments told given back in pool volumes that let go of their
+    /// bytes, since this was last asked.
+    pub fn take_given_back(&self) -> Vec<(PoolVolumeName, u64)> {
+        std::mem::take(
+            &mut *self
+                .given_back
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Keeps the segments of `segments` in pool volumes that let go of
+    /// their bytes, to be deleted once no worker reads them.
+    fn given_back_told(&self, segments: &[(PoolVolumeName, u64)]) {
+        let deleting = self.read(|heard| {
+            segments
+                .iter()
+                .filter(|(on, _)| heard.deletes_given_back.contains(on))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        if deleting.is_empty() {
+            return;
+        }
+        self.given_back
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(deleting);
     }
 
     /// What the storage server is to forget, taken: each is ordered once.
@@ -909,7 +970,8 @@ impl Link {
             | Order::KnownStore { .. }
             | Order::Forget(_)
             | Order::Local
-            | Order::KeepLog { .. } => {}
+            | Order::KeepLog { .. }
+            | Order::Delete(_) => {}
         }
         match &order {
             Order::Keep { point, state, seen } => {
@@ -1340,6 +1402,12 @@ async fn hear<C: Cluster>(
                     tracing::info!(?sizes, "told the pool volumes' sizes");
                     heard.change(|heard| {
                         heard.keeps_logs = sizes.keeps_logs;
+                        heard.deletes_given_back = sizes
+                            .pools
+                            .iter()
+                            .filter(|pool| pool.deletes_given_back)
+                            .map(|pool| PoolVolumeName::from(pool.pool.as_str()))
+                            .collect();
                         let ordered = heard
                             .store
                             .as_ref()
@@ -1528,6 +1596,7 @@ async fn hear<C: Cluster>(
                                     _ => false,
                                 })
                             }
+                            Change::GivenBack { segments, .. } => heard.given_back_told(segments),
                             _ => {}
                         }
                         register_unless_known(cluster, heard, change);

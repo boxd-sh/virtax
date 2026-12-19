@@ -370,6 +370,7 @@ impl crate::proto::workers_server::Workers for TakesPages {
             volume: request.volume,
             followed,
             ready: true,
+            learned: Some(request.at),
         }))
     }
 }
@@ -1936,6 +1937,8 @@ struct Here {
     /// The logs kept for a worker following them, as ordered: volume, live
     /// layer, from where.
     kept_logs: Vec<(String, String, u64)>,
+    /// The segments ordered deleted, as ordered: pool volume, place.
+    deleted: Vec<(String, u64)>,
     /// Is of a build before KeepLog: it does not say it keeps logs.
     old_build: bool,
     /// Volumes warmed or taken over held, not resumed nor let go since: told
@@ -2259,6 +2262,16 @@ impl FakeStorage {
                     }))],
                     false => Vec::new(),
                 }
+            }
+            O::Delete(delete) => {
+                let mut here = self.here.lock().unwrap();
+                here.deleted.extend(
+                    delete
+                        .segments
+                        .into_iter()
+                        .map(|segment| (segment.on, segment.at)),
+                );
+                Vec::new()
             }
             O::Drop(drop) => {
                 self.here.lock().unwrap().held.remove(&drop.volume);

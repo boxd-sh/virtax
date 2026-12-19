@@ -355,6 +355,18 @@ impl Orders {
             }],
             Order::Unfollow(volume) => vec![Job::Unfollow(volume)],
             Order::KeepLog { volume, live, from } => vec![Job::KeepLog { volume, live, from }],
+            // Waits on the pool, and on nothing of a volume's: on a thread
+            // of its own, never one of the jobs'.
+            Order::Delete(segments) => {
+                let engine = Arc::clone(&self.engine);
+                if let Err(error) = std::thread::Builder::new()
+                    .name(String::from("delete"))
+                    .spawn(move || engine.delete_given_back(&segments))
+                {
+                    tracing::warn!(%error, "segments given back are not deleted: no thread for it");
+                }
+                Vec::new()
+            }
         };
         for job in jobs {
             self.queue(QueuedJob {

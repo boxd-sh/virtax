@@ -1094,6 +1094,9 @@ struct Shared<C, P> {
     /// machine stopped coming is never followed again, and the pass that
     /// ends stray follows never stops one ahead of its take-over or warm.
     coming_disks: Mutex<BTreeMap<VolumeName, disks::Coming>>,
+    /// The segments given back waiting to be deleted from their pools, and
+    /// how far each worker following a disk from here has learned.
+    deleting: Arc<Mutex<deleting::Deleting>>,
     /// What each worker said, expecting a machine, it takes of a move.
     takes: Mutex<BTreeMap<NodeName, straight::Takes>>,
     /// The client each machine's rounds reach the worker it moves to with,
@@ -2519,6 +2522,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 move_connections: virtax_cluster::configuration::MoveConnections::default(),
                 cannot_release: AtomicBool::new(false),
                 coming_disks: Mutex::new(BTreeMap::new()),
+                deleting: Arc::default(),
                 takes: Mutex::new(BTreeMap::new()),
                 move_peers: Mutex::new(BTreeMap::new()),
                 last_parts: Mutex::new(BTreeMap::new()),
@@ -3805,6 +3809,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .in_the_background(Background::SweepLeftOver, Shared::sweep_left_over);
         self.shared.forget_attempts();
         self.shared.forget_receive_locks();
+        self.shared.delete_given_back();
         for socket in std::mem::take(&mut self.unanswered) {
             self.take_in(socket).await;
         }
@@ -10829,6 +10834,7 @@ mod tests;
 
 mod alter;
 mod built;
+mod deleting;
 mod disks;
 pub(crate) mod durable;
 mod forgotten;
