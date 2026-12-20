@@ -7506,10 +7506,12 @@ fn a_worker_whose_state_moved_a_thousand_positions_with_no_net_changed_applies_n
     );
 }
 
-/// A make that has its place and then writes until it is no longer wanted.
+/// A make that has its place and then writes until it is no longer wanted,
+/// or a second has passed.
 #[derive(Default)]
 struct UntilUnwanted {
     granted: std::sync::atomic::AtomicBool,
+    unwanted: std::sync::atomic::AtomicBool,
     returned: std::sync::atomic::AtomicBool,
 }
 
@@ -7529,12 +7531,19 @@ impl Maker for UntilUnwanted {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let since = std::time::Instant::now();
         while hooks.wanted() {
-            assert!(
-                since.elapsed() < Duration::from_secs(5),
-                "the make is told it is unwanted"
-            );
+            if since.elapsed() >= Duration::from_secs(1) {
+                self.returned
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return Ok(MadeDisk {
+                    size: 64 * MIB,
+                    says: None,
+                    settled: true,
+                });
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
+        self.unwanted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(300));
         self.returned
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -7611,6 +7620,7 @@ async fn a_disk_removed_while_it_is_made_gives_its_places_back_only_once_its_mak
     })
     .await
     .expect("the make ends");
+    assert!(maker.unwanted.load(std::sync::atomic::Ordering::SeqCst));
     until_state(&cluster, |state| state.layers[&layer].segments.is_empty()).await;
 
     let registered = cluster.registered.lock().unwrap().clone();
@@ -7625,7 +7635,7 @@ async fn a_disk_removed_while_it_is_made_gives_its_places_back_only_once_its_mak
 }
 
 #[tokio::test]
-async fn below_the_ninth_rules_a_disk_removed_while_it_is_made_gives_nothing_back() {
+async fn below_the_ninth_rules_a_disk_removed_while_it_is_made_is_made_to_its_end_as_before() {
     let directory = tempfile::tempdir().unwrap();
     let cluster = recorded(directory.path());
     let maker = Arc::new(UntilUnwanted::default());
@@ -7662,5 +7672,10 @@ async fn below_the_ninth_rules_a_disk_removed_while_it_is_made_gives_nothing_bac
     })
     .await
     .expect("the make ends");
-    assert!(cluster.registered.lock().unwrap().is_empty());
+    assert!(!maker.unwanted.load(std::sync::atomic::Ordering::SeqCst));
+    let registered = cluster.registered.lock().unwrap().clone();
+    assert!(
+        matches!(registered.as_slice(), [Change::DiskReady { disk: ready, .. }] if *ready == disk),
+        "{registered:?}"
+    );
 }

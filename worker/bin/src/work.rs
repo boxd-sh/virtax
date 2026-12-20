@@ -2006,9 +2006,6 @@ async fn give_back_unmade<C: Cluster>(
     layer: &LayerName,
     settled: bool,
 ) {
-    if cluster.rules() < 9 {
-        return;
-    }
     if !settled {
         tracing::warn!(%disk, %layer, "a make of a disk that is gone ended with a write that may still reach the pool: its places stay held until this worker starts again");
         return;
@@ -4456,7 +4453,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 
     fn make_disks(&mut self, state: &State) {
         self.unmade.keep_only(state.making.keys());
-        for (disk, wanted) in lock(&self.making).iter() {
+        let ninth = self.shared.parts.cluster.rules() >= 9;
+        for (disk, wanted) in lock(&self.making).iter().filter(|_| ninth) {
             if !state.making.contains_key(disk)
                 && !state.volumes.contains_key(disk)
                 && wanted.swap(false, Ordering::AcqRel)
@@ -4641,7 +4639,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     let now = cluster.state();
                     !now.making.contains_key(&disk) && !now.volumes.contains_key(&disk)
                 };
-                if gone || !wanted.load(Ordering::Acquire) {
+                if cluster.rules() >= 9 && (gone || !wanted.load(Ordering::Acquire)) {
                     let settled = match &made {
                         Ok(made) => made.settled,
                         Err(error) => error
