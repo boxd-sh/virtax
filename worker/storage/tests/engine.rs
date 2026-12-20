@@ -311,6 +311,17 @@ impl Cluster for View {
             .collect())
     }
 
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        let state = self.record.state.lock().expect("record");
+        Ok(state
+            .segments
+            .iter()
+            .filter(|segment| segment.on == *on && segment.at == at)
+            .filter(|segment| segment.usage != Use::Free)
+            .cloned()
+            .collect())
+    }
+
     fn tell(&self, told: Told) {
         let mut state = self.record.state.lock().expect("record");
         let sealing = match &told {
@@ -4504,6 +4515,10 @@ impl Cluster for LosingGivenBack {
         self.inner.state(point)
     }
 
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        self.inner.place(on, at)
+    }
+
     fn tell(&self, told: Told) {
         if matches!(told, Told::GivenBack { .. }) && self.losing.load(Ordering::Acquire) {
             self.lost.fetch_add(1, Ordering::AcqRel);
@@ -4592,6 +4607,9 @@ fn a_segment_given_back_whose_tell_was_lost_is_given_back_again_after_a_restart(
 
 #[path = "engine/bound.rs"]
 mod bound;
+
+#[path = "engine/reused.rs"]
+mod reused;
 struct CrashingAtFrozen {
     inner: Arc<View>,
     armed: Arc<AtomicBool>,
@@ -4615,6 +4633,10 @@ impl Cluster for CrashingAtFrozen {
 
     fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
         self.inner.state(point)
+    }
+
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        self.inner.place(on, at)
     }
 
     fn tell(&self, told: Told) {
@@ -4924,6 +4946,10 @@ impl Cluster for SilentAfterCrash {
 
     fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
         self.inner.state(point)
+    }
+
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        self.inner.place(on, at)
     }
 
     fn tell(&self, told: Told) {
@@ -5436,6 +5462,10 @@ impl Cluster for Watching {
         self.inner.state(point)
     }
 
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        self.inner.place(on, at)
+    }
+
     fn tell(&self, told: Told) {
         self.inner.tell(told);
     }
@@ -5512,6 +5542,10 @@ impl Cluster for Noting {
 
     fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
         self.inner.state(point)
+    }
+
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        self.inner.place(on, at)
     }
 
     fn tell(&self, told: Told) {
@@ -6355,6 +6389,10 @@ impl Cluster for SlowWhole {
 
     fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
         self.inner.state(point)
+    }
+
+    fn place(&self, on: &PoolName, at: u64) -> Result<Vec<Segment>, String> {
+        self.inner.place(on, at)
     }
 
     fn tell(&self, told: Told) {

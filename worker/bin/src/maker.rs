@@ -14,6 +14,19 @@ pub trait Hooks: Send + Sync {
     fn grant(&self, layer: &LayerName) -> Result<Placed, Refused>;
 
     fn whole(&self, layer: &LayerName);
+
+    /// Who holds `on:at` by the record, with this worker's grants still on
+    /// their way, as the storage server reads a segment: asked where a put
+    /// of the layer being made there was refused.
+    ///
+    /// # Errors
+    ///
+    /// Why it could not be known.
+    fn place(
+        &self,
+        on: &crate::names::PoolVolumeName,
+        at: u64,
+    ) -> Result<Vec<virtax_storage::Segment>, String>;
 }
 
 pub struct Made {
@@ -116,6 +129,25 @@ impl<C: Cluster> Hooks for ClusterHooks<C> {
             of: None,
         });
     }
+
+    /// Answered as the storage server's question of a place is: from a
+    /// view that has applied a report of this program, waited for at most
+    /// as long as that question waits, so a grant an earlier run of this
+    /// worker made is known.
+    fn place(
+        &self,
+        on: &crate::names::PoolVolumeName,
+        at: u64,
+    ) -> Result<Vec<virtax_storage::Segment>, String> {
+        let caught_up = self.runtime.block_on(tokio::time::timeout(
+            crate::link::KNOWING,
+            self.cluster.caught_up(),
+        ));
+        if caught_up.is_err() {
+            tracing::warn!(%on, at, "this worker's view has not applied a report of its own: who holds a place is answered as the view has it");
+        }
+        Ok(crate::link::at_place(self.cluster.as_ref(), on, at))
+    }
 }
 
 const ROOM: u64 = 1 << 30;
@@ -181,6 +213,18 @@ impl virtax_images::ClusterHooks for Bridge {
                 Refused::PoolFull => NotGranted::PoolFull,
                 other => NotGranted::Unanswered(other.to_string()),
             })
+    }
+
+    fn place(&self, on: &engine::PoolName, at: u64) -> Result<Vec<engine::Segment>, String> {
+        let segments = self
+            .0
+            .place(&crate::names::PoolVolumeName::from(on.as_str()), at)?;
+        let to = virtax_storage::answered::To::Place(virtax_storage::PlaceAnswer { segments });
+        match virtax_storage::place_answer(to) {
+            Ok(Some(segments)) => Ok(segments),
+            Ok(None) => Err(String::from("no answer of who holds the place")),
+            Err(unreadable) => Err(unreadable.to_string()),
+        }
     }
 
     fn whole(&self, layer: &engine::LayerName) {

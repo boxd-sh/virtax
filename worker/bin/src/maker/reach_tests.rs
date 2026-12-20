@@ -98,6 +98,14 @@ impl Hooks for Refusing {
     }
 
     fn whole(&self, _layer: &LayerName) {}
+
+    fn place(
+        &self,
+        _on: &crate::names::PoolVolumeName,
+        _at: u64,
+    ) -> Result<Vec<virtax_storage::Segment>, String> {
+        Ok(Vec::new())
+    }
 }
 
 #[test]
