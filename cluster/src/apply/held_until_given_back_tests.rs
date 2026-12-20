@@ -14,6 +14,12 @@
 //! - the holder's Stayed of a move called off, for the point the move took
 //!   (`move_called_off_tests::a_move_called_off_at_the_switch_gives_back_what_was_taken_for_it`);
 //! - the holder leaving the cluster, without a word (here).
+//!
+//! From the ninth rules a report frees or seals only the places its own
+//! worker holds, whatever it says of the layer: a Kept or Whole of a point
+//! no longer known, a Stayed, and a Whole or Kept that names no places
+//! leave another worker's held places of the layer held (here, "another
+//! worker's").
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
 use crate::state::runs::PLACE;
@@ -36,12 +42,17 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
 
 /// w1's next report: each one later than the last, as a worker's are.
 fn report(state: &mut State, reported: Reported) -> Outcome {
+    report_by(state, "w1", reported)
+}
+
+/// `by`'s next report.
+fn report_by(state: &mut State, by: &str, reported: Reported) -> Outcome {
     static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     apply_to(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
-            by: String::from("w1"),
+            by: String::from(by),
             incarnation: 1,
             sequence: SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             ..Default::default()
@@ -125,31 +136,48 @@ fn at(place: u64) -> proto::SegmentAt {
 
 /// w1 grants itself places `first..first + count` for `layer`.
 fn grant(state: &mut State, layer: proto::StoredLayerName, first: u64, count: u64) {
+    grant_by(state, "w1", layer, first, count);
+}
+
+/// `by` grants itself places `first..first + count` for `layer`.
+fn grant_by(state: &mut State, by: &str, layer: proto::StoredLayerName, first: u64, count: u64) {
     let mut places = (first..first + count).map(|place| proto::Segment {
         on: String::from("pool-a"),
         at: place * PLACE,
         r#use: None,
     });
     let granted = places.next();
-    done::<proto::Noted>(report(
+    done::<proto::Noted>(report_by(
         state,
+        by,
         Reported::Granted(proto::reported::Granted {
             runs: Vec::new(),
             granted,
             to: Some(layer),
-            by: String::from("w1"),
+            by: String::from(by),
             also: places.collect(),
         }),
     ));
 }
 
 fn give_back(state: &mut State, layer: proto::StoredLayerName, first: u64, count: u64) {
-    done::<proto::Noted>(report(
+    give_back_by(state, "w1", layer, first, count);
+}
+
+fn give_back_by(
+    state: &mut State,
+    by: &str,
+    layer: proto::StoredLayerName,
+    first: u64,
+    count: u64,
+) {
+    done::<proto::Noted>(report_by(
         state,
+        by,
         Reported::GivenBack(proto::reported::GivenBack {
             layer: Some(layer),
             segments: (first..first + count).map(at).collect(),
-            node: String::from("w1"),
+            node: String::from(by),
             runs: Vec::new(),
         }),
     ));
@@ -451,5 +479,157 @@ fn a_point_removed_while_it_is_written_leaves_its_state_held_until_its_writer_sa
         assert_eq!(holders(&state, 0, 3), [w1(), w1(), w1()], "at {rules}");
         done::<proto::Noted>(report(&mut state, said));
         assert_eq!(holders(&state, 0, 3), [None, None, None], "at {rules}");
+    }
+}
+
+/// What the place `place` is used for: `free` (or no longer listed),
+/// `sealed`, or the worker that holds it.
+fn used(state: &State, first: u64, count: u64) -> Vec<String> {
+    (first..first + count)
+        .map(|place| {
+            match state
+                .segments()
+                .iter()
+                .find(|segment| segment.at == place * PLACE)
+                .and_then(|segment| segment.r#use.as_ref())
+            {
+                Some(Use::Held(held)) => held.by.clone(),
+                Some(Use::Sealed(_)) => String::from("sealed"),
+                Some(Use::Free(_)) | None => String::from("free"),
+            }
+        })
+        .collect()
+}
+
+fn join(state: &mut State, name: &str) {
+    done::<proto::Member>(apply_to(
+        state,
+        change(Change::Join(proto::JoinNode {
+            name: String::from(name),
+            at: String::from("10.0.0.2"),
+            kind: proto::NodeKind::Worker as i32,
+            applies: Some(crate::APPLIES),
+            has: Some(virtax_machine::proto::Has {
+                architecture: virtax_machine::proto::Architecture::X8664 as i32,
+                interrupt_controllers: Vec::new(),
+            }),
+        })),
+    ));
+}
+
+fn words(words: &[&str]) -> Vec<String> {
+    words.iter().map(|word| String::from(*word)).collect()
+}
+
+#[test]
+fn another_worker_s_places_of_a_point_no_longer_known_stay_held_at_its_kept_or_whole_from_the_ninth_rules()
+ {
+    let kept = || Reported::Kept(String::from("p1"));
+    let whole = || Reported::Whole(state_layer("p1"));
+    for (rules, said) in [(8, kept()), (9, kept()), (8, whole()), (9, whole())] {
+        let mut state = captured(rules);
+        join(&mut state, "w2");
+        grant_by(&mut state, "w2", state_layer("p1"), 3, 2);
+        done::<proto::Removed>(apply_to(
+            &mut state,
+            change(Change::RemovePoint(proto::RemovePoint {
+                point: String::from("p1"),
+            })),
+        ));
+        done::<proto::Noted>(report(&mut state, said));
+        let others = match rules {
+            9 => words(&["w2", "w2"]),
+            _ => words(&["free", "free"]),
+        };
+        assert_eq!(used(&state, 0, 3), words(&["free"; 3]), "at {rules}");
+        assert_eq!(used(&state, 3, 2), others, "at {rules}");
+        give_back_by(&mut state, "w2", state_layer("p1"), 3, 2);
+        assert_eq!(used(&state, 3, 2), words(&["free"; 2]), "at {rules}");
+    }
+}
+
+#[test]
+fn another_worker_s_places_of_a_layer_told_whole_naming_no_places_stay_held_from_the_ninth_rules() {
+    for rules in [8, 9] {
+        let mut state = cluster(rules);
+        join(&mut state, "w2");
+        create_disk(&mut state, "d1");
+        grant(&mut state, disk_layer("d1-base"), 0, 3);
+        grant_by(&mut state, "w2", disk_layer("d1-base"), 3, 2);
+        done::<proto::Noted>(report(&mut state, Reported::Whole(disk_layer("d1-base"))));
+        let others = match rules {
+            9 => words(&["w2", "w2"]),
+            _ => words(&["sealed", "sealed"]),
+        };
+        assert_eq!(used(&state, 0, 3), words(&["sealed"; 3]), "at {rules}");
+        assert_eq!(used(&state, 3, 2), others, "at {rules}");
+        if rules == 9 {
+            give_back_by(&mut state, "w2", disk_layer("d1-base"), 3, 2);
+            assert_eq!(used(&state, 3, 2), words(&["free"; 2]));
+        }
+    }
+}
+
+#[test]
+fn another_worker_s_places_of_a_point_told_kept_naming_no_places_stay_held_from_the_ninth_rules() {
+    for rules in [8, 9] {
+        let mut state = captured(rules);
+        join(&mut state, "w2");
+        grant_by(&mut state, "w2", state_layer("p1"), 3, 2);
+        done::<proto::Noted>(report(&mut state, Reported::Kept(String::from("p1"))));
+        let others = match rules {
+            9 => words(&["w2", "w2"]),
+            _ => words(&["sealed", "sealed"]),
+        };
+        assert_eq!(used(&state, 0, 3), words(&["sealed"; 3]), "at {rules}");
+        assert_eq!(used(&state, 3, 2), others, "at {rules}");
+    }
+}
+
+#[test]
+fn another_worker_s_places_of_a_move_s_point_stay_held_at_its_stayed_from_the_ninth_rules() {
+    for rules in [8, 9] {
+        let mut state = cluster(rules);
+        join(&mut state, "w2");
+        ready_disk(&mut state, "d1");
+        done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1")));
+        transition(&mut state, "m1", Phase::Running);
+        done::<proto::Placed>(apply_to(
+            &mut state,
+            change(Change::MoveMachine(proto::MoveMachine {
+                machine: String::from("m1"),
+                to: String::from("w2"),
+                held_still_at_most: None,
+                draining: String::new(),
+            })),
+        ));
+        done::<proto::Noted>(report(
+            &mut state,
+            Reported::Taken(proto::TakenHere {
+                point: String::from("m1.move.1"),
+                of: Some(proto::Taken::default()),
+                machine: String::from("m1"),
+            }),
+        ));
+        grant(&mut state, state_layer("m1.move.1"), 0, 3);
+        grant_by(&mut state, "w2", state_layer("m1.move.1"), 3, 2);
+        done::<proto::Placed>(report(
+            &mut state,
+            Reported::Stayed(proto::reported::Stayed {
+                machine: String::from("m1"),
+                why: String::from("the pool is slow"),
+                doing: proto::Doing::Move.into(),
+                at: None,
+                point: String::from("m1.move.1"),
+            }),
+        ));
+        let others = match rules {
+            9 => words(&["w2", "w2"]),
+            _ => words(&["free", "free"]),
+        };
+        assert_eq!(used(&state, 0, 3), words(&["free"; 3]), "at {rules}");
+        assert_eq!(used(&state, 3, 2), others, "at {rules}");
+        give_back_by(&mut state, "w2", state_layer("m1.move.1"), 3, 2);
+        assert_eq!(used(&state, 3, 2), words(&["free"; 2]), "at {rules}");
     }
 }
