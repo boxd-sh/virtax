@@ -2573,39 +2573,198 @@ fn a_victims_copy_that_would_leave_a_waiting_write_short_of_its_room_stops_and_n
     );
 }
 
-/// Small states at the reserve, each run to its end: victims light or
-/// heavy, the end segment's room more or less, with a place or none, and a
-/// write that fits it or spills. In every one the write lands or the layer
-/// waits and says so; the log's end never passes its start plus the write
-/// and two segments; nothing is copied twice; and room from outside lets a
-/// write that waited land.
+/// Two writes wait, a large one and then a small one: the room the rule
+/// guards for them is the large one's, not the last one's.
 #[test]
-fn every_small_state_at_the_reserve_ends_or_says_it_waits_and_nothing_cycles() {
-    let mut ended = Vec::new();
+fn of_two_writes_that_wait_the_room_guarded_is_the_larger_ones() {
+    let Quiet { source, disk, .. } = quiet_layer("two writes that wait", true);
+    const LARGE: u64 = 2 * MIB + 128 * 1024;
+    const SMALL: u64 = 512 * 1024;
+    let write = |at: u64, len: u64, seed: u64| {
+        let disk = Arc::clone(&disk);
+        let mut model = Model::new(8 * MIB);
+        thread::spawn(move || {
+            model.write(&disk, at, &pattern(seed, len as usize));
+            disk.flush().expect("a flush");
+        })
+    };
+    let _large = write(0, LARGE, 91);
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let now = stats(&source, "v-0");
+        if now.room_wanted != 0 {
+            break;
+        }
+        moving.goes_on("the large write coming to wait", &now);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let needed = stats(&source, "v-0").room_needed;
+    assert!(needed > LARGE, "the large write's need: {needed}");
+    let _small = write(6 * MIB, SMALL, 92);
+    let mut moving = Moving::traced(&source, "v-0");
+    loop {
+        let traced = source.traced(&LayerName::from("v-0"));
+        if traced
+            .iter()
+            .filter(|line| line.contains("guest waits through"))
+            .count()
+            >= 2
+        {
+            break;
+        }
+        moving.goes_on("the small write coming to wait", &stats(&source, "v-0"));
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        stats(&source, "v-0").room_needed,
+        needed,
+        "the room guarded is the larger write's"
+    );
+}
+
+/// A walled state: its victims, its end segment's pieces, whether that has a
+/// place, its write, and whether it ends written, where that can be told.
+type Row = ([u64; 2], u64, bool, u64, Option<bool>);
+
+/// How a walled state ends, where it can be told from the state alone.
+/// A write that fits the end segment's room: written at once when the end
+/// segment has a place. When it has none, the tail lacks that one place and
+/// has no return, and the rule's count, made at the start (it holds as the
+/// batch runs), tells it: the victims read least first that fit in the end
+/// segment's room and one segment more beside the write are the batch, and
+/// the write is written, by the layer alone, exactly when some first of
+/// them pays for itself:
+///   0 returns + emptied ≥ 1 place + begun (the batch and the write
+///   overrun the end segment) + no checkpoint place lacking,
+/// each victim of it one the cleaner chooses (read less than a segment less
+/// the write's need); else it waits. A write that spills from
+/// a placed end segment: told by the run.
+fn expected(victims: [u64; 2], end: u64, placed: bool, write: u64) -> Option<bool> {
+    const STEP: u64 = PIECE + 2 * 4096;
+    // Each write of zeros that lightens a victim (and, placed, the one over
+    // segment 1) takes a batch's headers in the end segment.
+    let zeros = victims.iter().filter(|pieces| **pieces < 15).count() as u64 + u64::from(placed);
+    let left = SEGMENT - 4096 - end * STEP - zeros * 2 * 4096;
+    let need = write + 2 * 4096;
+    if need > left {
+        return None;
+    }
+    if placed {
+        return Some(true);
+    }
+    let most = SEGMENT - need;
+    let room = left + SEGMENT - need - 4096;
+    let mut sorted = victims;
+    sorted.sort_unstable();
+    // The least victims first: the first batch that pays for itself is the
+    // one the layer ends with. One that takes the write's room is allowed by
+    // the rule's count too, which counts at least as many victims.
+    let (mut batch, mut emptied) = (0u64, 0u64);
+    for pieces in sorted {
+        if batch + pieces * STEP > room || pieces * PIECE >= most {
+            break;
+        }
+        batch += pieces * STEP;
+        emptied += 1;
+        if emptied > u64::from(batch + need > left) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Small states at the reserve, each run to its end: victims light or
+/// heavy, the end segment's room more or less, with a place or none, a
+/// write that fits it or spills, and the boundaries of the rule's count.
+/// In every one the write lands or the layer waits and says so; the log's
+/// end never passes its start plus the write and two segments; nothing is
+/// copied twice; room from outside lets a write that waited land. Where the
+/// end can be told from the state, it is that end: written without room
+/// from outside where the loan can be made whole, and then with no copy
+/// refused on the way; waiting only where it cannot.
+#[test]
+fn every_small_state_at_the_reserve_ends_as_its_count_says_and_nothing_cycles() {
+    const SMALL: u64 = 512 * 1024;
+    const LARGE: u64 = 2 * MIB + 128 * 1024;
+    let mut rows: Vec<Row> = Vec::new();
     for victims in [[15, 15], [4, 15], [2, 4]] {
         for end in [4, 8, 12] {
             for placed in [true, false] {
-                for write in [512 * 1024, 2 * MIB + 128 * 1024] {
-                    let what =
-                        format!("victims {victims:?}, end {end}, placed {placed}, write {write}");
-                    let state = walled(&what, victims, end, placed, write);
-                    ended.push((what.clone(), run_to_its_end(state, write, &what)));
+                for write in [SMALL, LARGE] {
+                    rows.push((
+                        victims,
+                        end,
+                        placed,
+                        write,
+                        expected(victims, end, placed, write),
+                    ));
                 }
             }
         }
     }
+    // The reader's rows: a victim of seven that fits; and one that cannot pay
+    // for the end segment's place.
+    rows.push(([7, 7], 8, true, LARGE, Some(true)));
+    rows.push(([7, 15], 12, false, SMALL, Some(false)));
+    // The count's boundary, the end segment with 12 pieces: two victims of
+    // 17 pieces in all fit in its room and a segment beside the write, and
+    // pay for its place and the segment they begin; 18 do not.
+    for victims in [[8, 8], [8, 9], [9, 9], [1, 15], [2, 2]] {
+        rows.push((
+            victims,
+            12,
+            false,
+            SMALL,
+            expected(victims, 12, false, SMALL),
+        ));
+    }
+    let mut ended = Vec::new();
+    // The first victim, of eight pieces, crosses into a segment of its own,
+    // and the write lands there without room from outside; whether the
+    // second's copy into its room is refused first is the guest's race with
+    // the cleaner: the reader's row.
+    let what = "victims [8, 7], end 8, placed true, crossing";
+    let state = walled(what, [8, 7], 8, true, LARGE);
+    let got = run_to_its_end(state, LARGE, what);
+    assert!(
+        matches!(got, Ended::Written { .. }),
+        "{what}: written without room from outside: {got:?}"
+    );
+    ended.push((what.to_owned(), None, got));
+    for (victims, end, placed, write, expect) in rows {
+        let what = format!("victims {victims:?}, end {end}, placed {placed}, write {write}");
+        let state = walled(&what, victims, end, placed, write);
+        let got = run_to_its_end(state, write, &what);
+        match expect {
+            Some(true) => assert_eq!(
+                got,
+                Ended::Written { refused: false },
+                "{what}: written without room from outside, and no copy refused"
+            ),
+            Some(false) => assert!(
+                matches!(got, Ended::Waits { .. }),
+                "{what}: waits, the loan not to be made whole: {got:?}"
+            ),
+            None => {}
+        }
+        ended.push((what, expect, got));
+    }
+    let told = ended
+        .iter()
+        .filter(|(_, expect, _)| expect.is_some())
+        .count();
     let refused = ended
         .iter()
-        .filter(|(_, ended)| {
+        .filter(|(_, _, got)| {
             matches!(
-                ended,
+                got,
                 Ended::Written { refused: true } | Ended::Waits { refused: true }
             )
         })
         .count();
     assert!(refused > 0, "some states reach the rule: {ended:#?}");
     eprintln!(
-        "virtax-small-states: {} states, {refused} refused a copy: {ended:?}",
+        "virtax-small-states: {} states, {told} told from the state, {refused} refused a copy: {ended:?}",
         ended.len()
     );
 }

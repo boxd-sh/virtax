@@ -121,7 +121,8 @@ pub struct Layer {
     /// The log's end when cleaning was last refused for room on its way to
     /// a guest's write ([`Layer::relocate_step`]), else `u64::MAX`.
     cleaning_refused_at: std::sync::atomic::AtomicU64,
-    /// The bytes the log takes for the write that waits for room last.
+    /// The bytes the log takes for the largest write that waits for room,
+    /// cleared with `room_wanted`.
     room_needed: std::sync::atomic::AtomicU64,
     /// When room for a waiting write may be asked again, and the wait after
     /// that while it is refused: doubled up to a second, reset by a grant.
@@ -300,10 +301,28 @@ const CLEAN_LOOKUP_PIECE: usize = 256;
 /// The most the cleaner writes again of a layer under the log's lock at once.
 const RELOCATE_STEP: u64 = 256 << 10;
 
-/// What copying `live` bytes takes in the log: the bytes, and two header
-/// blocks for each step of at most [`RELOCATE_STEP`] that carries them.
-fn copied_bytes(live: u64) -> u64 {
-    live + live.div_ceil(RELOCATE_STEP) * 2 * BLOCK_U64
+/// What copying segment `ordinal` of the log takes in it, at most: each run
+/// read from it, in pieces of at most [`RELOCATE_STEP`] as cleaning reads
+/// them, each with the two header blocks of a batch of its own. A step
+/// carries a piece or more in one batch, so a copy never takes more.
+fn copied_bytes(map: &ExtentMap, ordinal: u32, segment: u64) -> u64 {
+    let (from, to) = (
+        u64::from(ordinal) * segment,
+        (u64::from(ordinal) + 1) * segment,
+    );
+    let mut bytes = 0u64;
+    let mut cursor = (from, 0);
+    loop {
+        let (runs, next) = map.extents_placed_from(cursor, to, CLEAN_LOOKUP_PIECE);
+        for run in runs.iter().filter(|run| run.place.is_some()) {
+            let len = run.sectors * 512;
+            bytes += len + len.div_ceil(RELOCATE_STEP) * 2 * BLOCK_U64;
+        }
+        match next {
+            Some(next) => cursor = next,
+            None => return bytes,
+        }
+    }
 }
 
 fn copied(layer: &Layer) -> Vec<Extent> {
@@ -367,6 +386,8 @@ pub struct LogStats {
     pub unreached: u64,
     /// One past the last segment a guest's write waits for room in, or 0.
     pub room_wanted: u64,
+    /// The bytes the log takes for the largest write that waits for room.
+    pub room_needed: u64,
     /// Whether the worker's room is within the band over what it keeps.
     pub pool_short: bool,
     /// How many times a look has found the pool short: a spell of being
@@ -696,10 +717,14 @@ impl Layer {
     ///
     ///   returns + emptied ≥ unplaced + begun + checkpoint's place
     ///
-    /// A copy is charged its data and each step's batch headers, so the count
-    /// holds as the batch runs: each step leaves the room and the batch by
-    /// the same bytes, a segment the batch begins moves from `begun` to
-    /// `unplaced`, and a victim emptied from `emptied` to `returns`. Derived
+    /// A copy is charged at most what it takes (`copied_bytes`: each run in
+    /// pieces of a step, each with a batch's headers) and a segment begun its
+    /// header, so the count holds as the batch runs: each step leaves the
+    /// room and the batch by what it takes, never more than charged; a
+    /// segment the batch begins moves from `begun` to `unplaced`; and a
+    /// victim emptied from `emptied` to `returns`. A batch allowed at its
+    /// first step that takes the write's room is allowed at every step after
+    /// it, and ends with the loan whole for every segment up to the write's. Derived
     /// from four states, and not to be widened without one like them:
     /// - the spin: whole-segment victims (3.9 MB), the loan whole. Each
     ///   segment begun empties one, and the batch of one never pays for the
@@ -716,12 +741,14 @@ impl Layer {
     /// - the quiet layer: no write waits, so nothing is taken; a copy into
     ///   the tail's room is the return its loan lacks (see `victim`).
     ///
-    /// The room is the write's only while it waits: once it lands, or the end
-    /// segment no longer holds what it needs, copies go on, so the rule never
-    /// holds the cleaner off past the write it waits for. A batch refused
-    /// half way, which only a step the count did not foresee can do, leaves
-    /// the write waiting and the layer saying so: refused again at each pass,
-    /// before anything is read, it never cycles.
+    /// The room is the write's only while it waits and the end segment holds
+    /// what it needs: once the write lands, the rule is off. So is it once
+    /// the end segment lacks the write's room (this answers false at once),
+    /// until a segment is begun, where the room is the write's again and the
+    /// count is made afresh; the begin rule (`refuses_to_begin`) bounds that
+    /// to one segment more for each write that waits. A refused crossing
+    /// moves nothing, and a pass's start makes the count on its victim's
+    /// first step and ends before reading, so a refused state reads nothing.
     fn copy_refused_for_the_write(&self, log: &Log, step: u64) -> bool {
         if !self.wants_room() || !self.room_for_the_write(log) {
             return false;
@@ -736,16 +763,24 @@ impl Layer {
             .unreached_below(log.pushed)
             .saturating_sub(self.owed.load(std::sync::atomic::Ordering::Acquire));
         let before = self.store.ordinal(log.pushed.min(log.end));
-        let mut read: Vec<u64> = self
-            .map
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .live()
-            .range(..before)
-            .map(|(_, bytes)| copied_bytes(*bytes))
-            .collect();
+        let mut read: Vec<u64> = {
+            let map = self
+                .map
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let ordinals: Vec<u32> = map
+                .live()
+                .range(..before)
+                .map(|(ordinal, _)| *ordinal)
+                .collect();
+            ordinals
+                .into_iter()
+                .map(|ordinal| copied_bytes(&map, ordinal, segment))
+                .collect()
+        };
         read.sort_unstable();
-        let room = (left + segment).saturating_sub(needed);
+        // A segment the batch begins takes its header first.
+        let room = (left + segment).saturating_sub(needed + BLOCK_U64);
         let mut batch = 0u64;
         let mut emptied = 0u64;
         for bytes in read {
@@ -1193,6 +1228,7 @@ impl Layer {
                 .load(std::sync::atomic::Ordering::Acquire),
             unreached,
             room_wanted: self.room_wanted.load(std::sync::atomic::Ordering::Acquire),
+            room_needed: self.room_needed.load(std::sync::atomic::Ordering::Acquire),
             pool_short: self.pool_short.load(std::sync::atomic::Ordering::Acquire),
             short_spells: self.short_spells.load(std::sync::atomic::Ordering::Acquire),
             guest_begun_while_short: self
@@ -1668,8 +1704,17 @@ impl Layer {
                         self.unlent_now()
                     )
                 });
-                self.room_needed
-                    .store(self.needs(writes), std::sync::atomic::Ordering::Release);
+                // The largest of the writes that wait: the room guarded for
+                // them is the room each needs.
+                match self.room_wanted.load(std::sync::atomic::Ordering::Acquire) {
+                    0 => self
+                        .room_needed
+                        .store(self.needs(writes), std::sync::atomic::Ordering::Release),
+                    _ => {
+                        self.room_needed
+                            .fetch_max(self.needs(writes), std::sync::atomic::Ordering::AcqRel);
+                    }
+                }
                 self.waiting_since
                     .store(now_ms().max(1), std::sync::atomic::Ordering::Relaxed);
                 let now = Instant::now();
@@ -3043,9 +3088,10 @@ fn clean(shared: &Arc<Shared>, layer: &Arc<Layer>, written: u64) -> bool {
         });
         // A pass whose first step the rule for a waiting write's room would
         // refuse reads nothing (see `Layer::copy_refused_for_the_write`).
-        if layer
-            .copy_refused_for_the_write(&layer.log(), copied_bytes(chosen.live.min(RELOCATE_STEP)))
-        {
+        if layer.copy_refused_for_the_write(
+            &layer.log(),
+            chosen.live.min(RELOCATE_STEP) + 2 * BLOCK_U64,
+        ) {
             return cleaned;
         }
         let left = budget.get_or_insert_with(|| allowance(written, shared.segment, &chosen));
@@ -3678,6 +3724,9 @@ fn room_for_waiting(shared: &Shared, layer: &Layer) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = (Instant::now(), ROOM_ASKED_FIRST);
     layer
         .room_wanted
+        .store(0, std::sync::atomic::Ordering::Release);
+    layer
+        .room_needed
         .store(0, std::sync::atomic::Ordering::Release);
     layer.changed.notify_all();
 }
