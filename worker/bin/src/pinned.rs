@@ -24,6 +24,11 @@ pub struct Said<'a> {
 #[derive(Debug, Default)]
 pub struct Pinning {
     conversation: Option<u64>,
+    /// Whether this conversation's first orders went: until they have, they
+    /// wait for a current view, so that the first pin order of a
+    /// conversation names every pin the record has here, and the storage
+    /// server's claim of what it kept is whole from it on.
+    opened: bool,
     sent: BTreeSet<AnyLayer>,
     unpinned: BTreeSet<AnyLayer>,
 }
@@ -44,8 +49,15 @@ impl Pinning {
         }
         if self.conversation != Some(said.conversation) {
             self.conversation = Some(said.conversation);
+            self.opened = false;
             self.sent.clear();
             self.unpinned.clear();
+        }
+        if !self.opened {
+            if !said.current {
+                return Vec::new();
+            }
+            self.opened = true;
         }
         let pin: BTreeSet<AnyLayer> = wanted.difference(&self.sent).cloned().collect();
         self.unpinned.retain(|kept| !wanted.contains(kept));
@@ -263,18 +275,71 @@ mod tests {
             current: false,
             ..said(1, pinned)
         };
+        assert_eq!(
+            pinning.orders(&wanted(&[disk("image"), disk("gone")]), &said(1, &pinned)),
+            vec![pin(&["gone", "image"], &[])]
+        );
         assert!(
             pinning.orders(&wanted(&[]), &behind(&pinned)).is_empty(),
-            "a view naming no pins yet unpins nothing"
+            "a view naming no pins, not current, unpins nothing"
         );
         assert_eq!(
             pinning.orders(&wanted(&[disk("app")]), &behind(&pinned)),
-            vec![pin(&["app"], &[])]
+            vec![pin(&["app"], &[])],
+            "once the conversation's first orders went, what is wanted is pinned at once"
         );
         assert_eq!(
             pinning.orders(&wanted(&[disk("image")]), &said(1, &pinned)),
-            vec![pin(&["image"], &[]), unpin(&["app", "gone"], &[])],
-            "once current: what it wants pinned, and what really went unpinned"
+            vec![unpin(&["app", "gone"], &[])],
+            "once current: what really went unpinned"
+        );
+    }
+
+    /// A conversation's first pin order waits for a current view and names
+    /// all that is pinned here: the storage server sweeps what it kept and
+    /// nobody claims from its first pin order on, so a pin a later order
+    /// named would be swept and fetched again.
+    #[test]
+    fn a_conversation_s_first_pin_order_waits_for_a_current_view_and_names_all() {
+        let mut pinning = Pinning::default();
+        let nothing = BTreeMap::new();
+        let behind = |pinned| Said {
+            current: false,
+            ..said(1, pinned)
+        };
+        assert!(
+            pinning
+                .orders(&wanted(&[disk("image")]), &behind(&nothing))
+                .is_empty(),
+            "nothing from a view not current, on a conversation that has had no order"
+        );
+        assert_eq!(
+            pinning.orders(
+                &wanted(&[disk("image"), disk("app"), AnyLayer::State("p".into())]),
+                &said(1, &nothing)
+            ),
+            vec![pin(&["app", "image"], &["p"])],
+            "then all of it, in one order"
+        );
+        assert!(
+            pinning
+                .orders(&wanted(&[disk("image")]), &behind(&nothing))
+                .is_empty(),
+            "a view behind afterwards unpins nothing"
+        );
+        let behind_again = Said {
+            current: false,
+            ..said(2, &nothing)
+        };
+        assert!(
+            pinning
+                .orders(&wanted(&[disk("image")]), &behind_again)
+                .is_empty(),
+            "a new conversation waits again for a current view"
+        );
+        assert_eq!(
+            pinning.orders(&wanted(&[disk("image")]), &said(2, &nothing)),
+            vec![pin(&["image"], &[])]
         );
     }
 }
