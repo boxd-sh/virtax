@@ -226,14 +226,21 @@ fn a_state_kept_where_a_removed_one_was_writes_over_it_and_is_fetched_back() {
     other.stop();
 }
 
-/// Who holds a place is asked of the record by the place, for every kind:
-/// held by this worker for a layer in no volume (an image's being made):
-/// its own; held by another, or sealed: not; no one's: not known.
+/// Who holds a place is asked of the record by the place, and answered by
+/// the layer it names: held by this worker for a layer this engine writes
+/// now (here a volume's live layer open on it), its own; held by this worker
+/// for a layer it does not write, of any kind, not known (nothing written
+/// over, nothing fenced); held by another worker, or sealed, not; no one's,
+/// not known.
 #[test]
-fn a_place_is_answered_by_the_record_for_every_kind_of_layer() {
+fn a_place_is_answered_by_the_layer_the_record_names_for_every_kind() {
     use virtax_storage::bucket::Holding;
     let place = Place::small();
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-0"));
     let engine = place.worker("worker-0");
+    let v = engine.warm(&VolumeName::from("v")).expect("warm v");
     let (on, at) = (PoolName::from("pool-a"), 0);
     let set = |usage: Use| {
         let mut state = place.record.state.lock().expect("record");
@@ -245,8 +252,17 @@ fn a_place_is_answered_by_the_record_for_every_kind_of_layer() {
         segment.usage = usage;
     };
     let worker = |name: &str| NodeName::from(name);
+    set(Use::Held {
+        by: worker("worker-0"),
+        layer: AnyLayer::Disk(LayerName::from("v-0")),
+    });
+    assert_eq!(
+        engine.holds_place(&on, at),
+        Holding::Holds,
+        "v's live layer"
+    );
     for layer in [
-        AnyLayer::Disk(LayerName::from("an-image-being-made")),
+        AnyLayer::Disk(LayerName::from("an-image-made-elsewhere")),
         AnyLayer::Memory(MemoryLayerName::try_from("point-a").expect("a name")),
         AnyLayer::State(PointId::from("p-a")),
     ] {
@@ -254,7 +270,10 @@ fn a_place_is_answered_by_the_record_for_every_kind_of_layer() {
             by: worker("worker-0"),
             layer: layer.clone(),
         });
-        assert_eq!(engine.holds_place(&on, at), Holding::Holds, "{layer}");
+        assert!(
+            matches!(engine.holds_place(&on, at), Holding::Unknown(why) if why.contains("does not write now")),
+            "{layer}: this worker's, not this writer's"
+        );
         set(Use::Held {
             by: worker("worker-1"),
             layer: layer.clone(),
@@ -270,5 +289,90 @@ fn a_place_is_answered_by_the_record_for_every_kind_of_layer() {
         matches!(engine.holds_place(&on, at), Holding::Unknown(why) if why.contains("no layer at")),
         "a place no one's is not known"
     );
+    drop(v);
     engine.stop();
+}
+
+/// The seam: an image's layer being made at place X on worker-0, its places
+/// freed under the make (the disk removed, the image's layer renamed), and X
+/// granted on the same worker to volume v's live layer, which another engine
+/// writes there over what the make left. A put of the make's at X still to
+/// come is refused on its old tag; the record holds X by this worker, but
+/// for v's layer, which the maker does not write: not known, nothing is
+/// written over, and v's bytes stand.
+#[test]
+fn a_late_put_of_a_layer_freed_under_its_writer_never_lands_over_the_layer_granted_the_place_next()
+{
+    use virtax_storage::bucket::Holding;
+    let place = Place::small();
+    if place.on_the_file() {
+        return;
+    }
+    let (on, at) = {
+        let state = place.record.state.lock().expect("record");
+        let free = state
+            .segments
+            .iter()
+            .find(|segment| segment.usage == Use::Free)
+            .expect("a free place");
+        (free.on.clone(), free.at)
+    };
+    let set = |usage: Use| {
+        let mut state = place.record.state.lock().expect("record");
+        let segment = state
+            .segments
+            .iter_mut()
+            .find(|segment| segment.on == on && segment.at == at)
+            .expect("the place");
+        segment.usage = usage;
+    };
+    set(Use::Held {
+        by: NodeName::from("worker-0"),
+        layer: AnyLayer::Disk(LayerName::from("image-l1")),
+    });
+    let maker_pool = place.base();
+    let maker = place.worker_on("worker-0", Arc::clone(&maker_pool));
+    maker_pool
+        .write(at + MIB, &pattern(121, 64 * 1024))
+        .expect("the make's write");
+    maker_pool.flush().expect("the make's put");
+    // The disk removed: the image's layer is freed under the make, and X is
+    // the next place granted, to v's live layer on the same worker.
+    set(Use::Free);
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let server = place.worker_on("worker-0", place.base());
+    let v = server.warm(&VolumeName::from("v")).expect("warm v");
+    v.write(0, &pattern(122, 6 * MIB as usize))
+        .expect("v's write");
+    v.flush().expect("v's flush");
+    assert!(server.settle(Duration::from_secs(60)));
+    assert!(
+        place
+            .record
+            .places_of(&AnyLayer::Disk(LayerName::from("v-0")))
+            .contains(&(on.clone(), at)),
+        "X is v's now"
+    );
+    let mut before = vec![0; place.segment as usize];
+    place.pool_read(at, &mut before);
+    assert_eq!(server.holds_place(&on, at), Holding::Holds, "v's writer");
+    assert!(
+        matches!(maker.holds_place(&on, at), Holding::Unknown(why) if why.contains("does not write now")),
+        "the maker's"
+    );
+    maker_pool
+        .write(at + MIB, &pattern(123, 64 * 1024))
+        .expect("the make's late write, held in its pool");
+    assert!(
+        maker_pool.flush().is_err(),
+        "the make's late put is not taken: refused, and nothing written over"
+    );
+    let mut after = vec![0; place.segment as usize];
+    place.pool_read(at, &mut after);
+    assert!(after == before, "v's bytes stand at X");
+    drop(v);
+    server.stop();
+    maker.stop();
 }

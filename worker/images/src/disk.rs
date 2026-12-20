@@ -125,19 +125,37 @@ pub fn make(
         .map_err(MakeError::Scratch)?;
     let path = scratch.path().join("disk");
     let (says, size) = write(source, making.public, &path)?;
+    let cluster = Arc::new(Hooked {
+        layer: layer.clone(),
+        node: making.node.clone(),
+        hooks: Arc::clone(&hooks),
+    });
+    let _made_here = MadeHere::begin(layer);
     let engine = Engine::new(EngineConfig {
         node: making.node.clone(),
         local: scratch.path().join("engine"),
         pools: making.pools.clone(),
         chunk: engine::CHUNK,
         segment: engine::SEGMENT,
-        cluster: Arc::new(Hooked {
-            layer: layer.clone(),
-            node: making.node.clone(),
-            hooks: Arc::clone(&hooks),
-        }),
+        cluster: Arc::clone(&cluster) as Arc<dyn engine::Cluster>,
         pieces: engine::PIECES,
     })?;
+    // The pools are this program's, shared by every make at once, and each
+    // engine made puts its own holder on them: the one put here answers for
+    // every layer being made on this node, so that a make's put refused
+    // after another make began is answered as its own.
+    for (name, pool) in making.pools {
+        let (cluster, node, name) = (Arc::clone(&cluster), making.node.clone(), name.clone());
+        pool.held_by(Arc::new(move |at| {
+            engine::holding(
+                cluster.as_ref(),
+                &node,
+                &name,
+                at,
+                &|layer| matches!(layer, AnyLayer::Disk(made) if MadeHere::is(made)),
+            )
+        }));
+    }
     let imported = engine.import(layer, &path);
     engine.stop();
     drop(engine);
@@ -217,6 +235,39 @@ impl Sink for Timed<'_> {
 
 fn length(path: &Path) -> Result<u64, MakeError> {
     Ok(std::fs::metadata(path).map_err(MakeError::Scratch)?.len())
+}
+
+/// The layers being made on this node now, by every make at once.
+static MADE_HERE: std::sync::Mutex<std::collections::BTreeSet<LayerName>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// A layer marked as being made here while its make goes on.
+struct MadeHere(LayerName);
+
+impl MadeHere {
+    fn begin(layer: &LayerName) -> Self {
+        MADE_HERE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(layer.clone());
+        Self(layer.clone())
+    }
+
+    fn is(layer: &LayerName) -> bool {
+        MADE_HERE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(layer)
+    }
+}
+
+impl Drop for MadeHere {
+    fn drop(&mut self) {
+        MADE_HERE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
 }
 
 struct Hooked {

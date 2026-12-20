@@ -166,6 +166,8 @@ pub struct Engine {
     forgot: std::sync::atomic::AtomicU64,
     pub(super) memory_work: Mutex<HashMap<MemoryLayerName, InUse>>,
     pub(super) keeping: Mutex<BTreeSet<PointId>>,
+    /// The layers this engine imports now, before they are its layers.
+    pub(super) importing: Mutex<BTreeSet<LayerName>>,
     pub(super) saves: Mutex<HashMap<MemoryLayerName, Arc<super::memory::OneSave>>>,
     pub(super) tight: Arc<std::sync::atomic::AtomicBool>,
     pub(super) wanted: Arc<(Mutex<u64>, std::sync::Condvar)>,
@@ -247,6 +249,7 @@ impl Engine {
             forgot: std::sync::atomic::AtomicU64::new(0),
             memory_work: Mutex::new(HashMap::new()),
             keeping: Mutex::new(BTreeSet::new()),
+            importing: Mutex::new(BTreeSet::new()),
             saves: Mutex::new(HashMap::new()),
             tight,
             wanted: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
@@ -255,13 +258,16 @@ impl Engine {
             asked_again_most: Mutex::new(ASKED_AGAIN_MOST),
         });
         for (name, pool) in engine.shared.pools.each() {
-            let (cluster, node, name) = (
-                Arc::clone(&engine.shared.cluster),
-                engine.shared.pools.node.clone(),
-                name.clone(),
-            );
-            pool.held_by(Arc::new(move |at| {
-                holding(cluster.as_ref(), &node, &name, at)
+            let (engine, name) = (Arc::downgrade(&engine), name.clone());
+            pool.held_by(Arc::new(move |at| match engine.upgrade() {
+                Some(engine) => holding(
+                    engine.shared.cluster.as_ref(),
+                    &engine.shared.pools.node,
+                    &name,
+                    at,
+                    &|layer| engine.writes(layer),
+                ),
+                None => virtax_bucket::Holding::Unknown(String::from("the engine has stopped")),
             }));
         }
         let shared = Arc::clone(&engine.shared);
@@ -677,7 +683,36 @@ impl Engine {
             &self.shared.pools.node,
             pool,
             at,
+            &|layer| self.writes(layer),
         )
+    }
+
+    /// Whether this engine writes `layer` now: a disk layer it imports, or
+    /// one of its layers not whole yet (a live layer, the next live layer of
+    /// a freeze before the chain names it, a layer carried on at a
+    /// take-over, a frozen layer still pushing); a layer of memory it saves;
+    /// a point's state it keeps.
+    pub fn writes(&self, layer: &AnyLayer) -> bool {
+        match layer {
+            AnyLayer::Disk(name) => {
+                self.importing
+                    .lock()
+                    .is_ok_and(|importing| importing.contains(name))
+                    || self.layers.lock().is_ok_and(|layers| {
+                        layers
+                            .get(name)
+                            .is_some_and(|layer| layer.phase() != super::layer::Phase::Whole)
+                    })
+            }
+            AnyLayer::Memory(name) => self
+                .memory_work
+                .lock()
+                .is_ok_and(|work| work.contains_key(name)),
+            AnyLayer::State(point) => self
+                .keeping
+                .lock()
+                .is_ok_and(|keeping| keeping.contains(point)),
+        }
     }
 
     /// How long an open refused for segments with no place is tried again,
@@ -2810,18 +2845,22 @@ pub(super) fn say_settled(name: &LayerName, settled: &[super::layer::Settled]) {
     }
 }
 
-/// Whether `node` holds `pool:at`, as the record says by the place itself,
-/// whatever writes there: a volume's live layer or a frozen one still being
-/// finished, a checkpoint, a layer of memory, a point's state, or an
-/// image's layer being made. Held by `node` for any layer: it does. Held by
-/// another, or sealed: it does not, and is fenced. In the record as no one's,
-/// or not asked: not known, so nothing is written over, and the put fails as
-/// one the store did not answer.
-fn holding(
+/// Whether the writer asking holds `pool:at`, as the record says by the
+/// place itself: held by `node` for a layer the writer writes now (`writes`:
+/// a volume's live layer or a frozen one still being finished, a
+/// checkpoint, a layer of memory, a point's state, an image's layer being
+/// made), it does, and what is there is written over. Held by `node` for a
+/// layer the writer does not write now (one the cluster freed under it and
+/// granted again here, to another writer): not known, so nothing is
+/// written over and the put fails as one the store did not answer, nothing
+/// fenced. Held by another node, or sealed: it does not, and is fenced. No
+/// one's in the record, or not asked: not known.
+pub fn holding(
     cluster: &dyn super::Cluster,
     node: &super::NodeName,
     pool: &PoolName,
     at: u64,
+    writes: &dyn Fn(&AnyLayer) -> bool,
 ) -> virtax_bucket::Holding {
     use virtax_bucket::Holding;
     let segments = match cluster.place(pool, at) {
@@ -2833,11 +2872,19 @@ fn holding(
         .filter(|segment| segment.on == *pool && segment.at == at)
         .filter(|segment| segment.usage != Use::Free)
         .collect();
+    let here = |segment: &&&Segment| matches!(&segment.usage, Use::Held { by, .. } if by == node);
     if found
         .iter()
-        .any(|segment| matches!(&segment.usage, Use::Held { by, .. } if by == node))
+        .filter(here)
+        .any(|segment| segment.layer().is_some_and(writes))
     {
         return Holding::Holds;
+    }
+    if let Some(segment) = found.iter().find(here) {
+        let layer = segment.layer().map(ToString::to_string).unwrap_or_default();
+        return Holding::Unknown(format!(
+            "{pool}:{at} is held by this worker for {layer}, which this writer does not write now: nothing is written over"
+        ));
     }
     match found.first() {
         Some(segment) => {

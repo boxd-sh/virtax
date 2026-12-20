@@ -1989,7 +1989,11 @@ pub(crate) fn at_place<C: Cluster>(
     at: u64,
 ) -> Vec<wire::Segment> {
     let mut segments = cluster.state().at_place(on, at);
-    if let Some(layer) = cluster.granted_at(on, at) {
+    // Its own grant on its way, only where the view has no other holder:
+    // a view that has one is not overruled by what this worker granted.
+    if segments.is_empty()
+        && let Some(layer) = cluster.granted_at(on, at)
+    {
         let placed = crate::state::Placed {
             on: on.clone(),
             at,
