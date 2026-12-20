@@ -2343,6 +2343,20 @@ struct Walled {
 }
 
 fn walled(what: &str, victims: [u64; 2], end: u64, placed: bool, write: u64) -> Walled {
+    walled_slots(what, victims, end, placed, write, 2)
+}
+
+/// As [`walled`], with `slots` of the checkpoints' two slots given a place:
+/// with one, the next checkpoint's place is one more the tail's loan must
+/// leave a return for (no place for the end segment only).
+fn walled_slots(
+    what: &str,
+    victims: [u64; 2],
+    end: u64,
+    placed: bool,
+    write: u64,
+    slots: usize,
+) -> Walled {
     let Unwritten {
         place,
         source,
@@ -2350,7 +2364,7 @@ fn walled(what: &str, victims: [u64; 2], end: u64, placed: bool, write: u64) -> 
         mut model,
         at,
         watch,
-    } = unwritten(what, victims, end, placed);
+    } = unwritten_slots(what, victims, end, placed, slots);
     let writing = {
         let disk = Arc::clone(&disk);
         thread::spawn(move || {
@@ -2389,6 +2403,20 @@ struct Unwritten {
 }
 
 fn unwritten(what: &str, victims: [u64; 2], end: u64, placed: bool) -> Unwritten {
+    unwritten_slots(what, victims, end, placed, 2)
+}
+
+fn unwritten_slots(
+    what: &str,
+    victims: [u64; 2],
+    end: u64,
+    placed: bool,
+    slots: usize,
+) -> Unwritten {
+    assert!(
+        slots == 2 || !placed,
+        "one slot only with no place for the end segment"
+    );
     let place = short_place(16);
     let volume = VolumeName::from("v");
     const SIZE: u64 = 32 * MIB;
@@ -2402,7 +2430,7 @@ fn unwritten(what: &str, victims: [u64; 2], end: u64, placed: bool) -> Unwritten
     source.hold_cleaning(true);
     source.hold_looks(true);
     // The segments the layer holds, and the checkpoints' slots.
-    fill_to(&place, KEPT + 2 + if placed { 4 } else { 2 });
+    fill_to(&place, KEPT + slots + if placed { 4 } else { 2 });
     // Each piece at an offset of its own: what is read is what was written.
     let mut at = 0u64;
     let piece = |model: &mut Model, at: &mut u64, count: u64, seed: u64| {
@@ -2438,10 +2466,10 @@ fn unwritten(what: &str, victims: [u64; 2], end: u64, placed: bool) -> Unwritten
     let mut moving = Moving::traced(&source, "v-0");
     loop {
         let now = stats(&source, "v-0");
-        if now.checkpoint_segments == 2 && now.pushed == now.end {
+        if now.checkpoint_segments == slots as u64 && now.pushed == now.end {
             break;
         }
-        moving.goes_on("both checkpoint slots placed, everything pushed", &now);
+        moving.goes_on("the checkpoint slots placed, everything pushed", &now);
         thread::sleep(Duration::from_millis(5));
     }
     if placed {
@@ -2979,6 +3007,18 @@ type Row = ([u64; 2], u64, bool, u64, Option<bool>);
 /// the write's need); else it waits. A write that spills from
 /// a placed end segment: told by the run.
 fn expected(victims: [u64; 2], end: u64, placed: bool, write: u64) -> Option<bool> {
+    expected_lacking(victims, end, placed, write, 0)
+}
+
+/// As [`expected`], with `lacking` checkpoint places the loan must leave a
+/// return for.
+fn expected_lacking(
+    victims: [u64; 2],
+    end: u64,
+    placed: bool,
+    write: u64,
+    lacking: u64,
+) -> Option<bool> {
     const STEP: u64 = PIECE + 2 * 4096;
     // Each write of zeros that lightens a victim (and, placed, the one over
     // segment 1) takes a batch's headers in the end segment.
@@ -3005,7 +3045,7 @@ fn expected(victims: [u64; 2], end: u64, placed: bool, write: u64) -> Option<boo
         }
         batch += pieces * STEP;
         emptied += 1;
-        if emptied > u64::from(batch + need > left) {
+        if emptied > u64::from(batch + need > left) + lacking {
             return Some(true);
         }
     }
@@ -3826,4 +3866,45 @@ fn a_pass_for_a_waiting_write_stops_at_its_next_step_once_no_write_waits() {
         traced.join("\n")
     );
     let _ = writing.join().expect("the write");
+}
+
+/// States whose next checkpoint has no place for its slot, the end segment
+/// none either: the tail's loan must leave a return for it, so a batch pays
+/// for one place more. Two victims that fit beside the write pay for both
+/// (written); one that fits, the other too heavy to fit with it, pays for
+/// the end segment's place only (waits), where with the slot placed it is
+/// written.
+#[test]
+fn a_waiting_writes_batch_pays_for_the_next_checkpoints_place_too() {
+    const SMALL: u64 = 512 * 1024;
+    let mut ended = Vec::new();
+    for (victims, slots, written) in [
+        ([1, 1], 1, true),
+        ([2, 2], 1, true),
+        ([1, 15], 1, false),
+        ([1, 15], 2, true),
+    ] {
+        let lacking = 2 - slots as u64;
+        assert_eq!(
+            expected_lacking(victims, 4, false, SMALL, lacking),
+            Some(written),
+            "the count says so"
+        );
+        let what = format!("victims {victims:?}, end 4, no place, {slots} slot(s), write {SMALL}");
+        let state = walled_slots(&what, victims, 4, false, SMALL, slots);
+        let got = run_to_its_end(state, SMALL, &what);
+        match written {
+            true => assert_eq!(
+                got,
+                Ended::Written { refused: false },
+                "{what}: written without room from outside, and no copy refused"
+            ),
+            false => assert!(
+                matches!(got, Ended::Waits { .. }),
+                "{what}: waits, the checkpoint's place not paid for: {got:?}"
+            ),
+        }
+        ended.push((what, got));
+    }
+    eprintln!("virtax-checkpoint-place-states: {ended:?}");
 }
