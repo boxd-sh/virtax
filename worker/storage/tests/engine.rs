@@ -31,6 +31,10 @@ struct State {
     /// Set by a test: a segment asked for is answered only once it is let
     /// go, as a worker slow to answer would.
     grants_held: bool,
+    /// Set by a test: how many loans are lent before one waits, as a worker
+    /// slow to answer would leave a push to place what a copy began; none,
+    /// every loan is answered at once.
+    lends_before_held: Option<usize>,
 }
 
 impl State {
@@ -96,6 +100,7 @@ impl Record {
                 agreed_at_freeze: std::collections::VecDeque::new(),
                 kept: 0,
                 grants_held: false,
+                lends_before_held: None,
             })),
         }
     }
@@ -254,6 +259,20 @@ impl Cluster for View {
     }
 
     fn lend(&self, layer: AnyLayer, count: u32, returns: u32) -> Vec<Segment> {
+        loop {
+            let mut state = self.record.state.lock().expect("record");
+            match state.lends_before_held {
+                Some(0) => {
+                    drop(state);
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Some(left) => {
+                    state.lends_before_held = Some(left - 1);
+                    break;
+                }
+                None => break,
+            }
+        }
         let mut state = self.record.state.lock().expect("record");
         let lendable = state.writes_of_an_existing_disk(&layer) && count > 0 && count <= returns;
         if !lendable || state.free() < count as usize {
