@@ -4,9 +4,16 @@
 # and writes the storage server's lines a real one would (chunks of a volume, a layer of memory brought from this
 # worker's disk or the pool, a pinned layer whole) into each worker's log; a stand-in ssh (PIN_SSH_PROGRAM) runs
 # the stage's commands on "a worker's host" here, with sudo, journalctl, systemctl, date and find standing in.
-# Checked: a run passes with every figure; every pin is undone and everything made removed; the restart is skipped
-# when every worker holds a machine not the run's; copies written again across the restart, and a refusal not
-# given, fail it; --cleanup unpins and removes what the run's label names.
+# The storage server's counts are written as a real one says them (a volume's chunks, a layer of memory brought
+# from this worker's disk or the pool). iptables, ip6tables and systemd-run stand in on the hosts too: a block's rules are kept in a file of the host's,
+# and while one rejects, a machine whose disk no pin keeps on that worker does not answer.
+# Checked: a run passes with every figure; the pinned start and wake fetch nothing by the counts; with the pool out
+# of reach the pinned disk starts (also after its storage server's restart) and the pinned point wakes, the control does not until the block is lifted, a write lands
+# after and no fence is said; each block's timer is armed first and no rule is left; every pin is undone and
+# everything made removed; the restart is skipped when every worker holds a machine not the run's; copies written
+# again across the restart, a refusal not given, a pinned start that does not stand under the block (its storage
+# server's words in the notes) and a fence each fail it; with no PIN_SSH there is no block and no restart;
+# --cleanup unpins and removes what the run's label names.
 #
 #   worker/try/nightly/pin-test
 set -uo pipefail
@@ -69,9 +76,26 @@ def new(prefix):
     return f"{prefix}{s['n']}"
 
 
-def log(worker, line):
-    with open(fake / "logs" / f"{worker}.log", "a") as out:
-        out.write(line + "\n")
+def log(worker, line, which="storage"):
+    clock = fake / "clock"
+    now = int(clock.read_text()) + 1 if clock.exists() else 1
+    clock.write_text(str(now))
+    name = f"{worker}.log" if which == "storage" else f"{worker}-worker.log"
+    with open(fake / "logs" / name, "a") as out:
+        out.write(f"{now}\t{line}\n")
+
+
+def blocked(worker):
+    rules = fake / f"rules-{worker}"
+    return rules.exists() and "REJECT" in rules.read_text()
+
+
+def answers(machine):
+    """Whether MACHINE's guest answers: with the pool out of reach only where a pin keeps what it reads."""
+    on = machine["on"]
+    if not blocked(on):
+        return True
+    return covered(machine["disk"], on) and not os.environ.get("FAKE_PIN_WAITS")
 
 
 def labels():
@@ -139,12 +163,12 @@ def members():
     for worker, arch in WORKERS.items():
         disks = len(s.setdefault("cached", {}).get(worker, []))
         points = sum(1 for p in s["point"].values() if worker in ((p.get("pinned") or {}).get("on") or []))
-        found.append({"kind": "worker", "name": worker, "at": "192.0.2.1", "health": "alive", "membership": "serving",
+        found.append({"kind": "worker", "name": worker, "at": f"192.0.2.{len(found) + 1}:7000", "health": "alive", "membership": "serving",
                       "placement": "included", "has": {"architecture": arch},
                       "memoryGiven": {"w-a": 1 * GIB, "w-b": 8 * GIB}.get(worker, 0),
                       "diskUsed": GIB + 50 * MIB * disks + 300000000 * points, "diskCached": 0})
-    found.append({"kind": "ingress", "name": "ingress-0", "health": "alive"})
-    return {"controls": [{"name": "ctl-0"}], "members": found}
+    found.append({"kind": "ingress", "name": "ingress-0", "health": "alive", "at": "192.0.2.9:7000"})
+    return {"controls": [{"name": "ctl-0", "at": "192.0.2.10:7000"}], "members": found}
 
 
 if kind == "node" and verb == "list":
@@ -199,6 +223,10 @@ if kind == "machine" and verb == "create":
         from_where = "this worker's disk" if on in ((s["point"][point].get("pinned") or {}).get("on") or []) \
             else "the pool"
         log(on, f"INFO a layer of memory was brought layer=memory-{point} bytes=300000000 took=1s from=\"{from_where}\"")
+    if blocked(on) and not answers(s["machine"][ident]):
+        log(on, f"WARN the volume {disk} waits for its map from the pool: connection refused")
+    if blocked(on) and os.environ.get("FAKE_FENCE"):
+        log(on, f"WARN the volume {disk} is fenced", "worker")
     answer(s["machine"][ident])
 if kind == "machine" and verb == "capture":
     machine = thing("machine", positional[0])
@@ -210,10 +238,15 @@ if kind == "machine" and verb == "stop":
     thing("machine", positional[0])
     sys.exit(0)
 if kind == "machine" and verb == "exec":
-    thing("machine", positional[0])
+    if not answers(thing("machine", positional[0])):
+        fail("the machine is not running yet")
     script = command[-1] if command else ""
     if "echo filled" in script:
         print("filled")
+    elif "xargs cat" in script:
+        print("f" * 64)
+    elif "echo landed" in script:
+        print("landed")
     elif "sha256sum" in script:
         for n in range(256):
             line = f"virtax pin pattern {n}\n".encode()
@@ -236,18 +269,42 @@ exec "$@"
 TOOL
 cat >"$here/stand-ins/date" <<'TOOL'
 #!/bin/bash
-# A worker's clock is how many lines its storage server has said.
-if [ "${1:-}" = +%s ]; then wc -l <"$FAKE/logs/$W.log"; else exec /bin/date "$@"; fi
+# The stand-in cluster's clock: how many lines its logs have said.
+if [ "${1:-}" = +%s ]; then cat "$FAKE/clock" 2>/dev/null || echo 0; else exec /bin/date "$@"; fi
 TOOL
 cat >"$here/stand-ins/journalctl" <<'TOOL'
 #!/bin/bash
-since=0
-while [ $# -gt 0 ]; do [ "$1" = --since ] && since=${2#@}; shift; done
-tail -n +$((since + 1)) "$FAKE/logs/$W.log"
+since=0 log=$FAKE/logs/$W.log
+while [ $# -gt 0 ]; do
+    case "$1" in --since) since=${2#@} ;; -u) [ "$2" = virtax-worker ] && log=$FAKE/logs/$W-worker.log ;; esac
+    shift
+done
+[ -e "$log" ] || exit 0
+awk -F '\t' -v n="$since" '$1 > n' "$log" | cut -f2-
+TOOL
+for tool in iptables ip6tables; do
+    cat >"$here/stand-ins/$tool" <<'TOOL'
+#!/bin/bash
+# Rules kept one a line in a file of the host's: -I puts one first, -D takes one by number, -L and -S say them.
+rules=$FAKE/rules-$W
+[ "$(basename "$0")" = ip6tables ] && rules=$FAKE/rules6-$W
+touch "$rules"
+case "$1" in
+-I) shift 3; echo "$W $(basename "$0") $*" >>"$FAKE/inserted"; { echo "$*"; cat "$rules"; } >"$rules.new" && mv "$rules.new" "$rules" ;;
+-D) sed -i "${3}d" "$rules" ;;
+-L) awk '{ print NR " " $0 }' "$rules" ;;
+-S) cat "$rules" ;;
+esac
+TOOL
+done
+cat >"$here/stand-ins/systemd-run" <<'TOOL'
+#!/bin/bash
+echo "$W $*" >>"$FAKE/timers"
 TOOL
 cat >"$here/stand-ins/systemctl" <<'TOOL'
 #!/bin/bash
 case "$*" in
+*LoadState*virtax-storage*) echo loaded ;;
 *LoadState*) echo not-found ;;
 *ExecStart*) echo ;;
 restart*)
@@ -276,8 +333,8 @@ run() {
     touch "$here/$name/logs/w-a.log" "$here/$name/logs/w-b.log" "$here/$name/logs/w-arm.log"
     cp -r "$here/stand-ins" "$here/$name/"
     env FAKE="$here/$name" VIRTAX_API=https://api.example.org VIRTAX_API_KEY=none VX="$here/vx" \
-        PIN_SSH="w-a=w-a w-b=w-b w-arm=w-arm" PIN_SSH_PROGRAM="$here/ssh" PIN_POLL=0.05 PIN_CHUNKS_EVERY=0.1 \
-        PIN_WHOLE_WAIT=5 "$@" "$stage" --out "$here/$name/out" --budget 900 --run "$name" >"$here/$name.log" 2>&1
+        PIN_SSH="w-a=w-a w-b=w-b w-arm=w-arm" PIN_SSH_PROGRAM="$here/ssh" PIN_POLL=0.05 \
+        PIN_WHOLE_WAIT=5 PIN_SAID_EVERY=0.1 PIN_BLOCK_MOST=30 PIN_CONTROL_SECONDS=2 "$@" "$stage" --out "$here/$name/out" --budget 900 --run "$name" >"$here/$name.log" 2>&1
 }
 result() { echo "$here/$1/out/result.json"; }
 passed() { jq -e --arg n "$2" '.checks[] | select(.name == $n and .ok)' "$(result "$1")" >/dev/null; }
@@ -287,18 +344,25 @@ pinned() { jq -r '[.disk, .point] | map(values[] | select(.pinned)) | length' "$
 
 run one
 check "a run passes" "[ \"\$(jq -r .status '$(result one)')\" = pass ] || { jq -c '.checks[] | select(.ok | not)' '$(result one)'; tail -5 '$here/one.log'; false; }"
-check "every figure is said" "[ \"\$(jq -r '.figures | keys | join(\" \")' '$(result one)')\" = 'pattern_mib_wrong pin_whole_mib pin_whole_seconds placed_seconds point_pin_whole_seconds repin_fetched_mib repin_seconds start_pinned_fetched_mib start_pinned_seconds start_unpinned_fetched_mib start_unpinned_seconds unpin_freed_mib wake_pinned_fetched_mib wake_pinned_seconds wake_unpinned_fetched_mib wake_unpinned_seconds' ]"
-check "it works on x86-64, the most workers" "grep -q \"x86-64 workers \['w-a', 'w-b'\]\" '$here/one.log'"
+check "every figure is said" "[ \"\$(jq -r '.figures | keys | join(\" \")' '$(result one)')\" = 'block_seconds_most control_after_block_seconds pattern_mib_wrong pin_whole_mib pin_whole_seconds placed_seconds point_pin_whole_seconds repin_fetched_mib repin_seconds start_after_storage_restart_seconds start_pinned_fetched_mib start_pinned_seconds start_pool_out_of_reach_seconds start_unpinned_fetched_mib start_unpinned_seconds storage_repin_fetched_mib storage_repin_seconds unpin_freed_mib wake_pinned_fetched_mib wake_pinned_seconds wake_pool_out_of_reach_seconds wake_unpinned_fetched_mib wake_unpinned_seconds' ]"
 check "the pinned start fetched nothing, the other one did" "jq -e '.figures.start_pinned_fetched_mib.value == 0 and .figures.start_unpinned_fetched_mib.value == 28' '$(result one)' >/dev/null"
-check "the pinned wake came from the worker's disk" "passed one \"the pinned point's wake fetched nothing from the pool\" && [ \"\$(jq -r .figures.wake_unpinned_fetched_mib.value '$(result one)')\" != 0 ]"
+check "the pinned wake came from the worker's disk" "passed one \"the pinned point's wake fetched nothing from the pool\" && jq -e '.figures.wake_unpinned_fetched_mib.value > 0' '$(result one)' >/dev/null"
+check "it works on x86-64, the most workers" "grep -q \"x86-64 workers \['w-a', 'w-b'\]\" '$here/one.log'"
+check "the pinned disk starts with the pool out of reach, on a worker that had not run it" "jq -e '.checks[] | select(.name == \"a machine from the pinned disk starts and reads its image'\"'\"'s files with the pool out of reach\" and .ok and (.detail | startswith(\"on w-a:\")))' '$(result one)' >/dev/null"
+check "the control does not start under the block, and starts after it" "{ passed one 'the control: a disk not pinned does not start within 20 s with the pool out of reach' || passed one 'the control: a disk not pinned does not start within 2 s with the pool out of reach'; } && passed one 'the control starts once the pool is back'"
+check "the pinned point wakes with the pool out of reach" "passed one 'a machine from the pinned point wakes with the pool out of reach, its pattern right'"
+check "after each block a write lands and no fence is said" "[ \"\$(jq '[.checks[] | select(.name | startswith(\"after the block\") or startswith(\"the worker'\"'\"'s log says no fence\")) | select(.ok)] | length' '$(result one)')\" = 8 ]"
+check "each block: its timer armed first at its most, the pool's port rejected with the cluster's nodes let through, lifted after" "[ \"\$(grep -c -- '--on-active=30 /bin/sh -c' '$here/one/timers')\" = 4 ] && [ \"\$(grep -c 'iptables -p tcp --dport 443 .*virtax-pin-block -j REJECT --reject-with tcp-reset' '$here/one/inserted')\" = 4 ] && [ \"\$(grep -c 'ip6tables -p tcp --dport 443 .*-j REJECT' '$here/one/inserted')\" = 4 ] && grep -q 'iptables -d 192.0.2.10 -p tcp --dport 443 .*-j ACCEPT' '$here/one/inserted' && [ \"\$(jq '[.checks[] | select(.name | startswith(\"the block on \")) | select(.ok)] | length' '$(result one)')\" = 4 ]"
+check "no rule is left on any host" "! cat '$here'/one/rules* 2>/dev/null | grep -q ."
 check "placement lands on the one worker pinned to, the one with most given" "passed one 'a machine with no worker named lands where the pin is whole' && jq -e '.checks[] | select(.detail == \"on w-b, the pin whole on w-b\")' '$(result one)' >/dev/null"
-check "the worker's program is restarted, by its installed unit" "[ \"\$(cat '$here/one/restarts')\" = 'w-a virtax-worker' ]"
+check "the worker's program, then its storage server, are restarted by their installed units" "[ \"\$(cat '$here/one/restarts' | tr '\n' ' ')\" = 'w-a virtax-worker w-a virtax-storage ' ]"
+check "after the storage server's restart the pinned disk starts with the pool out of reach" "passed one \"after the storage server's restart the pinned disk starts with the pool out of reach\" && passed one \"the copies were kept across the storage server's restart\""
 check "the refusals are each in the spec's words" "[ \"\$(jq '[.checks[] | select(.name | startswith(\"a pin to \")) | select(.ok)] | length' '$(result one)')\" = 3 ]"
 check "unpin gives the point's room back, a disk layer staying as cache" "jq -e '.figures.unpin_freed_mib.value == 286.1' '$(result one)' >/dev/null"
 check "nothing is left pinned or made" "[ \"\$(pinned one)\" = 0 ] && [ \"\$(left one)\" = 0 ]"
 
 run two FAKE_REWRITE=1
-check "copies written again across the restart fail it" "failed two 'the copies were kept across the restart, almost nothing fetched again'"
+check "copies written again across the restart fail it" "failed two 'the copies were kept across the restart, almost nothing written again'"
 
 mkdir -p "$here/three"
 echo '{"n": 0, "disk": {"d0": {"id": "d0", "name": "theirs", "labels": {"virtax.beside": "yes"}}}, "point": {}, "machine": {"m01": {"id": "m01", "on": "w-a", "labels": {"virtax.beside": "yes"}}, "m02": {"id": "m02", "on": "w-b", "labels": {}}}}' >"$here/three/state.json"
@@ -312,6 +376,17 @@ check "and still nothing is left pinned or made" "[ \"\$(pinned four)\" = 0 ] &&
 
 run five FAKE_ONE_ARCH=1
 check "with one architecture the other-architecture refusal is said and not asked" "grep -q 'WorkerOtherArchitecture is not asked' '$(result five)'"
+
+run seven FAKE_PIN_WAITS=1
+check "a pinned start that does not stand under the block fails it" "failed seven 'a machine from the pinned disk starts and reads its image'\"'\"'s files with the pool out of reach'"
+check "and the notes say what the storage server waited for" "grep -q 'its storage server said: .*waits for its map from the pool' '$(result seven)'"
+check "and the block is lifted all the same" "! cat '$here'/seven/rules* 2>/dev/null | grep -q . && [ \"\$(pinned seven)\" = 0 ] && [ \"\$(left seven)\" = 0 ]"
+
+run eight FAKE_FENCE=1
+check "a fence said in the worker's log under the block fails it" "failed eight 'the worker'\"'\"'s log says no fence since the block began (w-a)'"
+
+run nine PIN_SSH=
+check "by hand with no PIN_SSH: no block, no restart, the counts said unread, and it says so" "[ ! -e '$here/nine/timers' ] && [ ! -e '$here/nine/restarts' ] && grep -q 'the pool not put out of reach (only by hand, with PIN_SSH' '$(result nine)' && grep -q 'no worker.s host is reached' '$(result nine)' && [ \"\$(jq -c '[.checks[] | select(.ok | not) | .detail]' '$(result nine)')\" = '[\"the storage server'\"'\"'s log on w-b is not read\",\"the storage server'\"'\"'s log on w-b is not read\"]' ]"
 
 mkdir -p "$here/six/logs"
 echo '{"n": 0, "disk": {"d1": {"id": "d1", "labels": {"virtax.test": "nightly-six"}, "pinned": {"on": ["w-a"], "workers": 1}}, "d2": {"id": "d2", "labels": {"virtax.beside": "yes"}, "pinned": {"on": ["w-a"], "workers": 1}}}, "point": {}, "machine": {}}' >"$here/six/state.json"
