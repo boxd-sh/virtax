@@ -143,6 +143,8 @@ pub struct Real {
     views: Views,
     agreed_views: Views,
     free: Mutex<Option<Arc<Free>>>,
+    /// The places held for deletes, as the worker's deletes keep them.
+    deletes: std::sync::OnceLock<Arc<std::sync::Mutex<Places>>>,
     #[cfg_attr(not(test), allow(dead_code))]
     held_back: Arc<std::sync::atomic::AtomicBool>,
     /// For tests: the next grant's first proposal is made and its answer lost.
@@ -223,6 +225,9 @@ struct Free {
     view: Arc<State>,
     taken: Places,
     free: u64,
+    /// The places held for deletes it was made with: made again when they
+    /// change, as when the agreed state does.
+    deleting: Places,
 }
 
 /// The places this worker granted that the agreed state does not hold yet,
@@ -520,6 +525,7 @@ impl Real {
             views: Mutex::new(None),
             agreed_views: Mutex::new(None),
             free: Mutex::new(None),
+            deletes: std::sync::OnceLock::new(),
             held_back,
             #[cfg(test)]
             unknown_once: std::sync::atomic::AtomicBool::new(false),
@@ -665,25 +671,35 @@ impl Real {
             .free
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A place queued or ordered deleted is no one's to grant until its
+        // delete is told ended: granted, its new writing could be deleted.
+        let deleting = self
+            .deletes
+            .get()
+            .map(|held| {
+                held.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            })
+            .unwrap_or_default();
         if let Some(made) = free.as_ref()
             && Arc::ptr_eq(&made.agreed, &agreed)
+            && made.deleting == deleting
         {
             return (Arc::clone(made), false);
         }
         let view = self.view_of(&self.agreed_views, Arc::clone(&agreed), &lineage);
         let held = held_places(&agreed, view.pieces_of(&self.node));
         let mut taken = view.places_used();
-        for (on, ats) in &held.0 {
-            for at in ats {
-                taken.insert(on.clone(), *at);
-            }
-        }
+        taken.extend(&held);
+        taken.extend(&deleting);
         let free_count = view.free_places(&self.node, &|on, at| taken.holds(on, at));
         let made = Arc::new(Free {
             agreed,
             view,
             taken,
             free: free_count,
+            deleting,
         });
         *free = Some(Arc::clone(&made));
         (made, true)
@@ -2228,6 +2244,10 @@ impl Cluster for Real {
                     phase(placed.phase),
                 )
             })
+    }
+
+    fn held_for_deletes(&self, held: Arc<std::sync::Mutex<Places>>) {
+        let _ = self.deletes.set(held);
     }
 
     fn granted_at(&self, on: &PoolVolumeName, at: u64) -> Option<AnyLayer> {

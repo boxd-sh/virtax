@@ -87,6 +87,10 @@ pub trait Cluster: Send + Sync + 'static {
         None
     }
 
+    /// The places held for deletes (told given back, waiting, or ordered
+    /// deleted and not told deleted): this worker grants none of them.
+    fn held_for_deletes(&self, _held: std::sync::Arc<std::sync::Mutex<crate::state::Places>>) {}
+
     fn granted_to(&self, _layer: &AnyLayer) -> Vec<crate::state::Placed> {
         Vec::new()
     }

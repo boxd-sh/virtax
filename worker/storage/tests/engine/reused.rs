@@ -438,3 +438,43 @@ fn a_layer_freed_and_its_places_granted_again_is_not_deleted_over_the_new_writin
     reads_as(&place, "v", "image-b", &content);
     maker.stop();
 }
+
+/// A place freed of a layer this engine wrote, its delete ordered, and
+/// granted on the same worker to an image being made by another engine
+/// (another instance of the pool over the same bucket) that writes it before
+/// the delete runs: the delete asks the record, finds the image there, and
+/// deletes nothing; the image reads back as made.
+#[test]
+fn a_delete_of_a_freed_place_granted_again_to_another_writer_here_deletes_nothing() {
+    let place = Place::small();
+    if place.on_the_file() {
+        return;
+    }
+    let server = place.worker("worker-0");
+    let (first, _) = image(&place, "first", 151, 8 * MIB);
+    server
+        .import(&LayerName::from("image-a"), &first)
+        .expect("the layer this engine writes");
+    let layer = AnyLayer::Disk(LayerName::from("image-a"));
+    let places = freed(&place, &layer);
+    let maker = place.worker("worker-0");
+    let (second, content) = image(&place, "second", 152, 8 * MIB);
+    maker
+        .import(&LayerName::from("image-m"), &second)
+        .expect("the image's layer, at the freed places, by another engine");
+    assert_eq!(
+        place
+            .record
+            .places_of(&AnyLayer::Disk(LayerName::from("image-m"))),
+        places,
+        "the same places"
+    );
+    let ordered: Vec<(PoolName, u64, Option<AnyLayer>)> = places
+        .iter()
+        .map(|(on, at)| (on.clone(), *at, Some(layer.clone())))
+        .collect();
+    server.delete_given_back(&ordered);
+    reads_as(&place, "v", "image-m", &content);
+    server.stop();
+    maker.stop();
+}

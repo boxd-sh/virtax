@@ -275,7 +275,7 @@ impl Machine {
 pub type ShareInUse = BTreeMap<(PoolVolumeName, u64), AnyLayer>;
 
 /// Places of the pool, by pool.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Places(pub BTreeMap<PoolVolumeName, BTreeSet<u64>>);
 
 impl Places {

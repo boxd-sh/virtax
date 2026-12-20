@@ -1085,6 +1085,7 @@ async fn serve<C: cluster::Cluster>(
         ))
     };
     let held_by_deletes = Arc::<std::sync::Mutex<state::Places>>::default();
+    cluster.held_for_deletes(Arc::clone(&held_by_deletes));
     tokio::spawn(room::tend(
         cluster.clone(),
         Arc::clone(&held_by_deletes),

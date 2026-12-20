@@ -1751,3 +1751,23 @@ fn a_segment_freed_and_granted_again_is_not_deleted_for_the_layer_it_was_freed_o
         "the new writing stands"
     );
 }
+
+/// A freed layer's piece written and never put (its flush never came) is
+/// let go of with the layer: the segment is deleted, not kept for ever.
+#[test]
+fn a_freed_layers_piece_written_and_never_put_is_let_go_of_with_it() {
+    let objects = Arc::new(MemoryObjects::default());
+    let pool = pool(&objects);
+    pool.fresh(SEGMENT, SEGMENT);
+    pool.owned_by(SEGMENT, SEGMENT, "disk dsk_a-0");
+    pool.write(SEGMENT, &pattern(10, (5 * MIB) as usize))
+        .unwrap();
+    pool.flush().unwrap();
+    pool.write(SEGMENT + 5 * MIB, &pattern(11, 4096)).unwrap();
+    assert_eq!(
+        pool.delete(SEGMENT, SEGMENT, Some("disk dsk_a-0")),
+        Ok(true)
+    );
+    assert!(objects.keys().is_empty(), "every piece of it deleted");
+    pool.flush().expect("nothing of it is left to put");
+}

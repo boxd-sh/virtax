@@ -479,6 +479,7 @@ impl BucketPool {
     pub fn delete(&self, at: u64, len: u64, freed: Option<&str>) -> Result<bool, BucketError> {
         let (piece, segment) = (self.inner.settings.piece, self.inner.settings.segment);
         let ids: Vec<u64> = (at / piece..(at + len).div_ceil(piece)).collect();
+        let mut unanswered: Vec<Answered> = Vec::new();
         {
             let mut state = self.inner.lock();
             let indexes = at / segment..(at + len).div_ceil(segment);
@@ -493,19 +494,20 @@ impl BucketPool {
             if written {
                 return Ok(false);
             }
-            // The freed layer's own pieces this worker still keeps, landed:
-            // let go of with it. One still being written is not deleted.
+            // The freed layer's own pieces this worker still keeps are let go
+            // of with it, written and never put too: no one writes that layer
+            // any more. Not while a put of one is on its way, or a delete.
             if freed.is_some() {
-                let settled = ids.iter().all(|id| {
-                    state.pieces.get(id).is_none_or(|piece| {
-                        !piece.dirty && !piece.putting && piece.waiting.is_empty()
-                    })
-                });
-                if !settled {
+                if ids.iter().any(|id| {
+                    state.deleting.contains(id)
+                        || state.pieces.get(id).is_some_and(|piece| piece.putting)
+                }) {
                     return Ok(false);
                 }
                 for id in &ids {
-                    state.pieces.remove(id);
+                    if let Some(piece) = state.pieces.remove(id) {
+                        unanswered.extend(piece.waiting.into_iter().chain(piece.answering));
+                    }
                 }
                 state.kept.retain(|kept| !ids.contains(kept));
                 for index in indexes {
@@ -521,6 +523,11 @@ impl BucketPool {
             }
             self.inner.unknown(&mut state, &ids);
             state.deleting.extend(ids.iter().copied());
+        }
+        for answered in unanswered {
+            answered(Err(BucketError(String::from(
+                "the layer was freed before this write reached the bucket",
+            ))));
         }
         let failed = Inner::delete_pieces(&self.inner, &ids);
         // A delete cut and asked again may land after its last answer: the
