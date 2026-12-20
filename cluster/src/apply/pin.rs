@@ -518,7 +518,13 @@ pub fn pinned_read_by(state: &State, point: Option<&str>, disks: &[String]) -> B
     reads.intersection(&pinned).cloned().collect()
 }
 
-/// Whether the worker `member` said it has every one of `layers` whole.
+/// Whether the worker `member` said it has every one of `layers` whole,
+/// counting only what a pin keeps on it: a worker a pin named before and
+/// names no longer does not hold it from the moment the pin is changed,
+/// though its copy may be there until it unpins. A copy of a disk a machine
+/// wrote freezes that disk's live layer into both chains: the new layer is
+/// pinned and whole on no worker yet, so no worker holds what the copy reads
+/// until the workers have fetched it.
 pub fn holds(state: &State, member: &proto::Member, layers: &BTreeSet<LayerKey>) -> bool {
     let Some(name) = member_name(member) else {
         return false;
@@ -526,7 +532,13 @@ pub fn holds(state: &State, member: &proto::Member, layers: &BTreeSet<LayerKey>)
     let Some(held) = state.table::<PinsHeld>().get(&String::from(name)) else {
         return layers.is_empty();
     };
-    let whole: BTreeSet<LayerKey> = held.whole.iter().map(LayerKey::of).collect();
+    let kept = pinned_layers(state, member);
+    let whole: BTreeSet<LayerKey> = held
+        .whole
+        .iter()
+        .map(LayerKey::of)
+        .filter(|layer| kept.contains(layer))
+        .collect();
     layers.is_subset(&whole)
 }
 

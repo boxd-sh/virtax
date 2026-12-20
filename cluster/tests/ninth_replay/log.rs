@@ -48,6 +48,13 @@ pub enum Gate {
     SaidNothing,
     /// A machine of a pinned disk, asked for on no worker.
     PlacedByPin,
+    /// The first worker says it has the pinned layer whole too.
+    SaidWholeBoth,
+    /// The pin narrowed to the second worker alone, both having it whole.
+    Narrowed,
+    /// A machine of a copy of the pinned disk, asked for on no worker in
+    /// the same breath: on the worker the pin still names.
+    PlacedAfterNarrowing,
     /// The last worker a pin names leaves.
     LastNamedLeft,
 }
@@ -442,8 +449,9 @@ impl Ninth {
 
     /// After the raise: a disk of eight segments pinned to every worker
     /// while one has room for less, and again once it has; what the workers
-    /// say they have of it; a machine of it placed; unpinned; pinned to one
-    /// worker that then leaves.
+    /// say they have of it; a machine of it placed; the pin narrowed to one
+    /// worker while both have it whole, and a machine of a copy of it placed
+    /// at once; unpinned; pinned to one worker that then leaves.
     fn pins(&mut self, side: &str) {
         let (one, two) = (format!("{side}-w1"), format!("{side}-w2"));
         let disk = format!("{side}-pinned");
@@ -459,6 +467,20 @@ impl Ninth {
         self.gates
             .push((self.changes.len(), Gate::PlacedByPin, true));
         self.machine(&format!("{side}-m2"), &disk, "");
+        self.said(Gate::SaidWholeBoth, &one, &[&base], &[]);
+        self.pin(Gate::Narrowed, &disk, true, &[&two]);
+        let copy = format!("{side}-copy");
+        self.push(C::CopyDisk(proto::CopyDisk {
+            id: copy.clone(),
+            made: None,
+            disk: disk.clone(),
+            described: None,
+            live: format!("{copy}-live"),
+            source_live: format!("{disk}-live-after-copy"),
+        }));
+        self.gates
+            .push((self.changes.len(), Gate::PlacedAfterNarrowing, true));
+        self.machine(&format!("{side}-m3"), &copy, "");
         self.pin(Gate::Unpinned, &disk, false, &[]);
         let three = format!("{side}-w4");
         self.worker(&three, 24, 1 << 40);
