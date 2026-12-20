@@ -1049,6 +1049,11 @@ impl Model {
         self.bytes[at as usize..at as usize + data.len()].copy_from_slice(data);
     }
 
+    /// Records `data` written at `at` by another, straight to the disk.
+    fn wrote(&mut self, at: u64, data: &[u8]) {
+        self.bytes[at as usize..at as usize + data.len()].copy_from_slice(data);
+    }
+
     fn zero(&mut self, disk: &Disk, at: u64, len: u64) {
         disk.write_zeroes(at, len).expect("write zeroes");
         self.bytes[at as usize..(at + len) as usize].fill(0);

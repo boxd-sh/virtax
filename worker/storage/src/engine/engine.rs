@@ -1393,6 +1393,29 @@ impl Engine {
         }
     }
 
+    /// Lets the cleaner of layer `name` take `steps` more copy steps and then
+    /// hold between two, until this is called again; with none, it never
+    /// holds.
+    #[cfg(feature = "testing")]
+    pub fn hold_copy_steps_after(&self, name: &LayerName, steps: Option<usize>) {
+        if let Some(layer) = self.known(name) {
+            *layer
+                .steps_before_held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = steps;
+        }
+    }
+
+    /// Holds every live layer's giving back of the segments of its log, or
+    /// lets it go on, for a test that has a give-back come at a moment of
+    /// its choosing.
+    #[cfg(feature = "testing")]
+    pub fn hold_give_back(&self, held: bool) {
+        self.shared
+            .give_back_held
+            .store(held, std::sync::atomic::Ordering::Release);
+    }
+
     /// Holds every live layer's cleaning, or lets it go on, for a test that
     /// builds a log over its bound while the pool has room.
     #[cfg(feature = "testing")]

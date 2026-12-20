@@ -33,6 +33,8 @@ pub struct Shared {
     /// Set by a test: the worker's room is not looked at, so no live layer
     /// learns from a look that the pool is short.
     pub looks_held: AtomicBool,
+    /// Set by a test: no live layer gives back segments of its log.
+    pub give_back_held: AtomicBool,
     /// The identity of the local store, once the server has it: an engine
     /// made without one refuses nothing for its store.
     pub identity: std::sync::OnceLock<Arc<crate::identity::Identity>>,
@@ -83,6 +85,7 @@ impl Shared {
             whole: Mutex::new(std::collections::BTreeSet::new()),
             cleaning_held: AtomicBool::new(false),
             looks_held: AtomicBool::new(false),
+            give_back_held: AtomicBool::new(false),
             droppable: writer.droppable,
             identity: std::sync::OnceLock::new(),
             given_back_later: Mutex::new(Vec::new()),
