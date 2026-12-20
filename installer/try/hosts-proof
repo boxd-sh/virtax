@@ -288,6 +288,7 @@ if [ -f ~/virtax-proof/registry-made ]; then
     sudo rm -rf /etc/docker/registry /var/lib/docker-registry; sudo rmdir /etc/docker 2>/dev/null
 fi
 sudo modprobe -r nvmet_tcp nvmet 2>/dev/null
+sudo systemctl stop virtax-proof-pool-back.timer >/dev/null 2>&1; sudo nft delete table inet virtax_proof_pool_out 2>/dev/null
 for g in $(getent passwd | cut -d: -f1 | grep '^virtax-'); do sudo userdel -r "$g" 2>/dev/null; done
 [ -n "$second" ] && [ -f ~/virtax-proof/second-added ] && sudo ip addr del "$second/24" dev "$card" 2>/dev/null
 rm -rf ~/virtax-proof
@@ -593,6 +594,215 @@ prove_hibernate() {
     figure "hibernate_ms_${what// /_}" $((asleep - began))
     figure "wake_ms_${what// /_}" $(($(date +%s%3N) - asleep))
     counter_goes_on "$m" "$what, after hibernate and wake"
+}
+
+# The seconds from BEGAN (milliseconds since the epoch) to now, to the millisecond.
+seconds_since() { awk -v a="$1" -v b="$(date +%s%3N)" 'BEGIN { printf "%.3f", (b - a) / 1000 }'; }
+
+# What the pin's measures found: a line of the log ("pin: (BUCKET) ..."), which the nightly's bucket stage takes into
+# its notes; it is no check, and fails nothing: on one host the pin's gating proofs are elsewhere (the staging pin
+# stage, on two workers).
+pin_said() { say "pin: (${pool_name:-the pool}) $*"; }
+
+# Pins a disk or a point (KIND ID) to every worker and waits until every worker has all of it on its own disk (the
+# pin's "on" names as many workers as it is to be on), at most 300 s; prints the seconds that took.
+pin_and_wait() {
+    local kind=$1 id=$2 began=$SECONDS said on workers
+    vxq "$kind" pin "$id" >/dev/null || { pin_said "the $kind $id is not pinned"; return 1; }
+    while [ $((SECONDS - began)) -le 300 ]; do
+        said=$(vxq --json "$kind" get "$id" | jq -r '"\(.pinned.on // [] | length) \(.pinned.workers // 0)"')
+        read -r on workers <<<"$said"
+        if [ "${workers:-0}" -gt 0 ] && [ "$on" = "$workers" ]; then
+            echo $((SECONDS - began))
+            return 0
+        fi
+        sleep 2
+    done
+    pin_said "the $kind $id is not on every worker 300 s after its pin: $(vxq --json "$kind" get "$id" | jq -c .pinned)"
+    return 1
+}
+
+# The bucket out of reach of SINGLE, the pool's one worker: its outgoing TCP to port 443 is answered with a reset (an
+# nftables table of its own, so nothing waits on a timeout). The pool's store is reached on 443 alone; the instance's
+# role comes from the metadata address on 80, and the cluster's own traffic (the API on 7400, the nodes among
+# themselves, ssh) is on other ports. Machines' traffic is forwarded, which an output hook does not see; what the
+# ingress node answers on 443 leaves from 443, not to it. What else of the host may call out on 443 in that window
+# (the snap and SSM agents of the image) is refused, and harmless. A timer that removes the table after 60 s is
+# armed before the rule is put in, and pool_back removes both; take_down removes the table too.
+pool_out_table=virtax_proof_pool_out
+pool_out() {
+    on SINGLE "sudo systemctl stop virtax-proof-pool-back.timer >/dev/null 2>&1; sudo systemctl reset-failed virtax-proof-pool-back.timer virtax-proof-pool-back.service >/dev/null 2>&1;
+        sudo systemd-run --quiet --unit=virtax-proof-pool-back --on-active=60 /usr/sbin/nft delete table inet $pool_out_table &&
+        sudo nft add table inet $pool_out_table && sudo nft add chain inet $pool_out_table output '{ type filter hook output priority 0; }' &&
+        sudo nft add rule inet $pool_out_table output tcp dport 443 reject with tcp reset && date -u '+%Y-%m-%d %H:%M:%S'"
+}
+pool_back() {
+    on SINGLE "sudo systemctl stop virtax-proof-pool-back.timer >/dev/null 2>&1; sudo nft delete table inet $pool_out_table 2>/dev/null; ! sudo nft list table inet $pool_out_table >/dev/null 2>&1"
+}
+# Whether the pool's store refuses the host now, as seen from the host itself.
+pool_refused_here() { ! on SINGLE "curl -s -m 5 -o /dev/null ${pool_endpoint:-https://s3.amazonaws.com}"; }
+# What the worker and the storage server warned of since SINCE (the block's start): said, and judged for a fence.
+block_said() {
+    local since=$1 what=$2 lines
+    lines=$(on SINGLE "sudo journalctl -u virtax-storage -u virtax-worker --since '$since' --no-pager -o cat -p warning" | tail -20)
+    if [ -n "$lines" ]; then pin_said "$what: the worker and the storage server warned, from the block on: $(tr '\n' '|' <<<"$lines" | cut -c1-300)"; else pin_said "$what: no warning from the worker or the storage server, from the block on"; fi
+    grep -qi 'fenc' <<<"$lines" && pin_said "$what: a fence was said: $(grep -i 'fenc' <<<"$lines" | head -1)" || true
+}
+# The host's clock now, for journalctl --since.
+host_now() { on SINGLE "date -u '+%Y-%m-%d %H:%M:%S'"; }
+# The MiB VOLUME's layers fetched from the pool since SINCE, by the storage server's own lines "chunks volume=V
+# layer=L fetched=N found=M pool_bytes=B" (said every 10 s and when the volume is let go; the last of each layer is
+# its count), as worker/try/nightly/pin reads them; waited for up to 30 s; "-" when it said none of VOLUME.
+fetched_mib() {
+    local volume=$1 since=$2 began=$SECONDS said
+    while :; do
+        said=$(on SINGLE "sudo journalctl -u virtax-storage --since '$since' --no-pager -o cat | grep -F 'chunks volume=$volume '" |
+            awk '{ for (i = 1; i <= NF; i++) { if ($i ~ /^layer=/) l = $i; if ($i ~ /^pool_bytes=/) { v = $i; sub("pool_bytes=", "", v); b[l] = v } } }
+                 END { n = 0; t = 0; for (l in b) { n++; t += b[l] } if (n) printf "%.1f\n", t / 1048576; else print "-" }')
+        if [ "$said" != - ] || [ $((SECONDS - began)) -ge 30 ]; then echo "$said"; return; fi
+        sleep 3
+    done
+}
+# The storage server's "a layer of memory was brought" lines since SINCE: "HERE POOL MIB", how many came from this
+# worker's disk, how many from the pool, and the MiB of those from the pool.
+memory_brought() {
+    on SINGLE "sudo journalctl -u virtax-storage --since '$1' --no-pager -o cat | grep -F 'a layer of memory was brought'" |
+        awk '/this worker.s disk/ { here++ } /the pool/ { pool++; for (i = 1; i <= NF; i++) if ($i ~ /^bytes=/) { v = $i; sub("bytes=", "", v); bytes += v } }
+             END { printf "%d %d %.1f\n", here, pool, bytes / 1048576 }'
+}
+# counter_goes_on's look, said as the pin's (no check).
+counter_said() {
+    local m=$1 what=$2 a b
+    a=$(in_m "$m" 'cat /tmp/count')
+    sleep 2
+    b=$(in_m "$m" 'cat /tmp/count')
+    [ "$(in_m "$m" 'cat /tmp/note')" = kept ] && [[ "$a" =~ ^[0-9]+$ ]] && [[ "$b" =~ ^[0-9]+$ ]] && [ "$b" -gt "$a" ] &&
+        pin_said "$what: the note is kept and the counter goes on ($a -> $b)" || pin_said "$what: the note or the counter is not as it was (counter $a -> $b)"
+}
+# A sum over the files of the image in machine M: the same in every machine of one image.
+image_sum() { in_m "$1" 'find /bin /etc /lib -type f 2>/dev/null | sort | xargs cat | sha256sum | cut -c1-64'; }
+# A machine of DISK (create's options after it) that must be running within LIMIT seconds, with the bucket out of
+# reach for exactly that: prints "ID SECONDS", or "ID -" when it was not running in time (the bucket is back then).
+start_out_of_reach() {
+    local disk=$1 limit=$2 id began
+    shift 2
+    id=$(vxq --json machine create "$disk" "$@" | jq -r '.id // empty')
+    [ -n "$id" ] || return 1
+    echo "machine $id" >>"$run/made"
+    began=$(date +%s%3N)
+    if timeout "$limit" "$vx" machine wait "$id" running >/dev/null 2>&1; then echo "$id $(seconds_since "$began")"; else echo "$id -"; fi
+}
+
+# What a pin saves when the pool's store is out of reach, on a single node:
+#   start_unpinned_seconds, a machine's create to running from a fresh disk of the image, the bucket in reach;
+#   the bucket put out of reach once, and the host seen refused by its endpoint (the block is real); the control
+#   (a start from a disk NOT pinned under the block, which must not run) is for a cluster with a second worker, the
+#   disk made on the other one: on one host, whose worker made the disk and may hold it, it is left out and said;
+#   start_pinned_pool_out_of_reach_seconds, from a disk pinned to the worker (pin_disk_seconds to be whole), with
+#   the bucket out of reach, the image's files read back the same;
+#   wake_unpinned_seconds, a machine from a point of it with the bucket in reach, its counter going on; and
+#   wake_pinned_pool_out_of_reach_seconds, from the same point pinned (pin_point_seconds), the bucket out of reach;
+#   then, the bucket back, a write and a flush from the pinned machine land, and are read back after a stop and a
+#   start. Beside the block, the reads are counted as worker/try/nightly/pin counts them, from the storage server's
+#   own lines: start_unpinned_fetched_mib and start_pinned_fetched_mib (the disk's layers fetched from the pool),
+#   wake_unpinned_fetched_mib and wake_pinned_fetched_mib (memory brought from the pool and the copy's chunks
+#   fetched); a pinned one is to fetch nothing. What the worker and the storage server warned of from each block on
+#   is said, a fence among it too.
+# Everything here is said as the pin's ("pin: ..."), and figures: none of it is a check, nor fails the run.
+measure_pin() {
+    local arch=$1 net=$2 d m p copy began took want since said kind s here pool memory
+    d=$(new_disk start-unpinned "$arch") || { pin_said "no disk for the unpinned start"; return; }
+    since=$(host_now)
+    began=$(date +%s%3N)
+    m=$(vxq --json machine create "$d" --name start-unpinned --net "eth0=$net" --wait -- httpd -f -p 8080 | jq -r '.id // empty')
+    [ -n "$m" ] || { pin_said "no unpinned start"; return; }
+    figure start_unpinned_seconds "$(seconds_since "$began")"
+    echo "machine $m" >>"$run/made"
+    want=$(image_sum "$m")
+    said=$(fetched_mib "$d" "$since")
+    [ "$said" = - ] || figure start_unpinned_fetched_mib "$said"
+
+    pin_said "the control (a start from a disk not pinned, under the block, that must not run) is left out: this cluster has one worker, which made the disk and may hold it"
+    since=$(pool_out) || { pin_said "the bucket was not put out of reach"; pool_back; return; }
+    pool_refused_here && pin_said "with the block, the host is refused by the bucket's endpoint" || pin_said "with the block, the host still reaches the bucket's endpoint: the block shows nothing"
+    pool_back || pin_said "the block was not removed"
+
+    d=$(new_disk start-pinned "$arch") || { pin_said "no disk for the pinned start"; return; }
+    took=$(pin_and_wait disk "$d") || return
+    figure pin_disk_seconds "$took"
+    since=$(pool_out) || { pin_said "the bucket was not put out of reach"; pool_back; return; }
+    said=$(start_out_of_reach "$d" 45 --name start-pinned --net "eth0=$net" -- httpd -f -p 8080)
+    m=${said% *}
+    if [ "${said#* }" != - ]; then
+        figure start_pinned_pool_out_of_reach_seconds "${said#* }"
+        [ "$(image_sum "$m")" = "$want" ] && pin_said "a machine starts from a disk pinned to the worker with the bucket out of reach, and reads the image's files ($want)" ||
+            pin_said "the machine from the pinned disk reads the image's files otherwise with the bucket out of reach"
+    else
+        pin_said "a start from a disk pinned to the worker did not run within 45 s with the bucket out of reach: $(on SINGLE "sudo journalctl -u virtax-storage --since '$since' --no-pager -o cat" | tail -3 | tr '\n' '|')"
+    fi
+    pool_back || pin_said "the block was not removed"
+    block_said "$since" "the pinned start"
+    said=$(fetched_mib "$d" "$since")
+    if [ "$said" = - ]; then
+        pin_said "the storage server said no chunk line of the pinned disk $d"
+    else
+        figure start_pinned_fetched_mib "$said"
+        [ "$said" = 0.0 ] && pin_said "the pinned start fetched nothing of the disk's layers from the pool (its chunk lines)" ||
+            pin_said "the pinned start fetched $said MiB of the disk's layers from the pool"
+    fi
+    timeout 120 "$vx" machine wait "$m" running >/dev/null 2>&1 || { pin_said "the pinned machine does not run"; return; }
+
+    start_counter "$m"
+    p=$(vxq --json machine capture "$m" --name pin-point | jq -r '.id // empty')
+    [ -n "$p" ] && vxq point wait "$p" >/dev/null || { pin_said "no point to pin"; return; }
+    echo "point $p" >>"$run/made"
+    for kind in unpinned pinned; do
+        if [ "$kind" = pinned ]; then
+            took=$(pin_and_wait point "$p") || return
+            figure pin_point_seconds "$took"
+        fi
+        copy=$(vxq --json disk copy "$(vxq --json point get "$p" | jq -r '.disks[] | select(.name=="boot") | .disk')" --name "wake-$kind-boot" | jq -r '.id // empty')
+        [ -n "$copy" ] && vxq disk wait "$copy" >/dev/null && echo "disk $copy" >>"$run/made" || { pin_said "no copy of the point's boot disk"; return; }
+        if [ "$kind" = unpinned ]; then
+            since=$(host_now)
+            began=$(date +%s%3N)
+            said=$(vxq --json machine create "$copy" --point "$p" --name wake-unpinned --net "eth0=$net" --wait | jq -r '.id // empty')
+            [ -n "$said" ] || { pin_said "no machine from the point"; return; }
+            figure wake_unpinned_seconds "$(seconds_since "$began")"
+            echo "machine $said" >>"$run/made"
+            counter_said "$said" "the machine from the point"
+            read -r here pool memory <<<"$(memory_brought "$since")"
+            took=$(fetched_mib "$copy" "$since")
+            [ "$took" = - ] || figure wake_unpinned_fetched_mib "$(awk -v a="$memory" -v b="$took" 'BEGIN { printf "%.1f", a + b }')"
+            continue
+        fi
+        since=$(pool_out) || { pin_said "the bucket was not put out of reach"; pool_back; return; }
+        said=$(start_out_of_reach "$copy" 45 --point "$p" --name wake-pinned --net "eth0=$net")
+        if [ "${said#* }" != - ]; then
+            figure wake_pinned_pool_out_of_reach_seconds "${said#* }"
+            counter_said "${said% *}" "the machine from the pinned point, the bucket out of reach"
+        else
+            pin_said "a machine from a point pinned to the worker did not run within 45 s with the bucket out of reach: $(on SINGLE "sudo journalctl -u virtax-storage --since '$since' --no-pager -o cat" | tail -3 | tr '\n' '|')"
+        fi
+        pool_back || pin_said "the block was not removed"
+        block_said "$since" "the pinned point"
+        read -r here pool memory <<<"$(memory_brought "$since")"
+        took=$(fetched_mib "$copy" "$since")
+        if [ "$took" = - ]; then
+            pin_said "the storage server said no chunk line of the copy $copy"
+        else
+            figure wake_pinned_fetched_mib "$(awk -v a="$memory" -v b="$took" 'BEGIN { printf "%.1f", a + b }')"
+            [ "${here:-0}" -ge 1 ] && [ "${pool:-0}" = 0 ] && [ "$took" = 0.0 ] &&
+                pin_said "the pinned point's machine fetched nothing from the pool: memory brought $here time(s) from this worker's disk, none from the pool, no chunk" ||
+                pin_said "the pinned point's machine: memory brought ${here:-0} time(s) from this worker's disk and ${pool:-0} from the pool ($memory MiB), $took MiB of its disk's chunks fetched"
+        fi
+    done
+
+    in_m "$m" 'head -c 4194304 /dev/urandom > /landed.bin; sync' || { pin_said "the pinned machine does not write once the bucket is back"; return; }
+    s=$(sum_of "$m" /landed.bin)
+    vxq machine stop "$m" --wait >/dev/null && vxq machine start "$m" --wait >/dev/null || { pin_said "the pinned machine does not stop and start once the bucket is back"; return; }
+    [ "$(sum_of "$m" /landed.bin)" = "$s" ] && pin_said "once the bucket is back, a write and a flush from the pinned machine land: read back after a stop and a start (${s:0:12})" ||
+        pin_said "once the bucket is back, the pinned machine's write is not read back after a stop and a start"
 }
 
 # A point of M and a machine from copies of its disks (BLOCKS: "name:path ..." beyond boot), on NETS ("eth0=N ...").
@@ -1084,6 +1294,7 @@ bucket_up() {
             "$endpoint" "$name" "$prefix" "$region" "${PROOF_BUCKET_SIZE:-1TiB}"
         printf '\n[[ingress]]\nname = "ingress-0"\naddresses = ["%s"]\n' "$priv"
     } >"$run/cluster.toml"
+    pool_endpoint=$endpoint pool_name=$name
     say "the pool: bucket $name, prefix $prefix, at $endpoint ($region)"
     up SINGLE
 }
@@ -1129,6 +1340,7 @@ stage_bucket() {
     [ "$(sum_of "$m1" /data/f.bin)" = "$s" ] && ok "the disk's file is the same after the wake" || failed "the disk's file differs after the wake"
     b=$(from_point "$m1" m2 "data:/data" "eth0=$net") && [ "$(sum_of "$b" /data/f.bin)" = "$s" ] &&
         ok "the machine from the point reads the same file" || failed "the machine from the point does not read the file"
+    measure_pin "$arch" "$net"
     start_writer "$m1"
     sleep 5
     for n in 1 2 3; do
@@ -1184,6 +1396,7 @@ stage_bucket_short() {
     figure stop_start_ms $(($(date +%s%3N) - began))
     start_counter "$m1"
     prove_hibernate "$m1" "a running machine"
+    measure_pin "$arch" "$net"
 }
 
 # The bench on SINGLE against each bucket, at most PROOF_BENCH_SECONDS a bucket; its name=value lines are figures.
