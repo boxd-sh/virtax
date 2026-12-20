@@ -8210,7 +8210,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// their follow too. Only then does this worker say that it cannot run
     /// the machine, and promise nothing before. Nothing here orders them
     /// resumed: a Resume follows only a start that ran, and every start of
-    /// `id` stops at its first step from now on.
+    /// `id` stops at its first step from now on. So when what was made here
+    /// of the machine could not be given up, it is the left-over pass that
+    /// ends it, as it ends any vmm no machine here has: that is meant.
     async fn let_go_unopened(
         &mut self,
         id: &MachineId,
@@ -8218,6 +8220,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         from: Option<NodeName>,
         error: &anyhow::Error,
     ) {
+        if from.is_none() {
+            tracing::warn!(%id, "a machine whose disks could not be opened here does not say where it came from: that it cannot run here is forgotten at the next pass");
+        }
         let why = format!("{error:#}");
         tracing::warn!(%id, "the disks of a machine that moved here could not be opened: it cannot run here, and they are given up again before it says so: {why}");
         crate::waiting::says(
