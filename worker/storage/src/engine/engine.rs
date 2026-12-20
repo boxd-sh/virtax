@@ -1263,14 +1263,9 @@ impl Engine {
             Err(_) => return Holding::Unknown(String::from("the engine's volumes are poisoned")),
         };
         let placed: Option<LayerName> = self.layers.lock().ok().and_then(|layers| {
-            layers.values().find_map(|layer| {
-                layer
-                    .store
-                    .placed_at()
-                    .iter()
-                    .any(|(_, place)| place.name == *pool && place.at == at)
-                    .then(|| layer.name.clone())
-            })
+            layers
+                .values()
+                .find_map(|layer| layer.store.has_place(pool, at).then(|| layer.name.clone()))
         });
         let owner = placed.and_then(|layer| {
             self.owners
