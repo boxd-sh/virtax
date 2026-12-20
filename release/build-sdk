@@ -103,10 +103,11 @@ PY
 # The SDK says its own version (sdkVersion, src/version.ts and its build in
 # dist/): the one its package.json is published with.
 stamped=0
+# Its declaration says a string and no version, so the type cannot disagree with the value stamped here.
 for file in "$stage/src/version.ts" "$stage/dist/version.js"; do
     [ -f "$file" ] || continue
-    grep -q '^export const sdkVersion = "[^"]*";$' "$file" || { echo "release: $file does not say sdkVersion as expected" >&2; exit 1; }
-    sed -i.orig "s/^export const sdkVersion = \"[^\"]*\";\$/export const sdkVersion = \"$sdk_version\";/" "$file" && rm -f "$file.orig"
+    grep -qE '^export const sdkVersion(: string)? = "[^"]*";$' "$file" || { echo "release: $file does not say sdkVersion as expected" >&2; exit 1; }
+    sed -i.orig -E "s/^export const sdkVersion(: string)? = \"[^\"]*\";\$/export const sdkVersion\1 = \"$sdk_version\";/" "$file" && rm -f "$file.orig"
     stamped=$((stamped + 1))
 done
 [ "$stamped" -gt 0 ] || { echo "release: the SDK has no version.ts or version.js to say its version" >&2; exit 1; }
@@ -114,6 +115,18 @@ done
 tarball_name="virtax-${sdk_version}.tgz"
 tarball_path="$out/$tarball_name"
 COPYFILE_DISABLE=1 tar -C "$scratch" -czf "$tarball_path" package
+
+# The package as published says one version: its package.json's, in its built value and its source, and its
+# declaration says the type alone, never a version of its own.
+unpacked="$scratch/unpacked"
+mkdir -p "$unpacked"
+tar -C "$unpacked" -xzf "$tarball_path"
+grep -qxF "export declare const sdkVersion: string;" "$unpacked/package/dist/version.d.ts" ||
+    { echo "release: the package's dist/version.d.ts does not declare sdkVersion a string alone:" >&2; grep sdkVersion "$unpacked/package/dist/version.d.ts" >&2; exit 1; }
+grep -qxF "export const sdkVersion = \"$sdk_version\";" "$unpacked/package/dist/version.js" ||
+    { echo "release: the package's dist/version.js does not say $sdk_version:" >&2; grep sdkVersion "$unpacked/package/dist/version.js" >&2; exit 1; }
+grep -qxF "export const sdkVersion: string = \"$sdk_version\";" "$unpacked/package/src/version.ts" ||
+    { echo "release: the package's src/version.ts does not say $sdk_version:" >&2; grep sdkVersion "$unpacked/package/src/version.ts" >&2; exit 1; }
 
 python3 - "$stage/package.json" "$tarball_path" "$tarball_name" "$out/virtax-typescript-sdk.meta.json" <<'PY'
 import base64
