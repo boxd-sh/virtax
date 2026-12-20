@@ -121,21 +121,28 @@ pub fn open(source: &Source, segment: u64) -> Result<BucketPool, String> {
     )
     .map_err(|error| format!("the bucket's client cannot start: {error}"))?;
     let probed = crate::probe(&remote, &source.prefix).map_err(|refused| refused.to_string())?;
-    match probed.tags {
-        crate::Tags::PerWriting => tracing::info!(
-            endpoint = source.endpoint,
-            bucket = source.bucket,
-            tags = %probed.tags,
-            "the store gives {}",
-            probed.tags
-        ),
-        crate::Tags::ByContent => tracing::warn!(
-            endpoint = source.endpoint,
-            bucket = source.bucket,
-            tags = %probed.tags,
-            "the store gives tags by content: a request on a tag is taken by a later writing of the same bytes, so a delete of a place's life before that lands late can delete the next holder's same bytes (common in layers of memory). Set the bucket's default encryption to SSE-KMS with an S3 Bucket Key, and each writing gets a tag of its own"
-        ),
-    }
+    // A fact about the store: each writing's own header keeps a request on a
+    // tag to that writing whichever kind it gives.
+    tracing::info!(
+        endpoint = source.endpoint,
+        bucket = source.bucket,
+        tags = %probed.tags,
+        "the store gives {}",
+        probed.tags
+    );
+    // Before any piece of it is read or written: the marker comes first.
+    let found = crate::layout(&remote, &source.prefix).map_err(|refused| refused.to_string())?;
+    tracing::info!(
+        endpoint = source.endpoint,
+        bucket = source.bucket,
+        prefix = source.prefix,
+        marker = match found {
+            crate::Found::Marked => "found",
+            crate::Found::Written => "written now, the pool being new",
+        },
+        "the pool volume's layout: {}",
+        crate::LAYOUT_LINE.trim_end()
+    );
     if let Some(said) = at_risk(source) {
         tracing::warn!(endpoint = source.endpoint, bucket = source.bucket, "{said}");
     }

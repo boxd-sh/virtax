@@ -128,7 +128,7 @@ fn a_refused_first_put_is_written_over_by_its_holder_only() {
     for directory in [false, true] {
         for holding in [Holding::Holds, Holding::Lost] {
             let rig = rig(directory);
-            let before = Bytes::from(pattern(9, piece));
+            let before = virtax_bucket::object_of(&pattern(9, piece));
             rig.store.insert(key, before.clone());
             let pool = pool(&rig, holding.clone());
             pool.fresh(0, SEGMENT);
@@ -139,7 +139,11 @@ fn a_refused_first_put_is_written_over_by_its_holder_only() {
             match holding {
                 Holding::Holds => {
                     assert_eq!(written, Ok(()), "directory {directory}");
-                    assert!(kept[..] == pattern(1, piece)[..], "the holder's bytes");
+                    assert!(virtax_bucket::of_layout(&kept), "a piece header");
+                    assert!(
+                        kept[virtax_bucket::HEADER..] == pattern(1, piece)[..],
+                        "the holder's bytes"
+                    );
                 }
                 _ => {
                     assert!(
@@ -207,4 +211,32 @@ fn the_probe_serves_both_kinds_of_store_and_says_their_tags() {
         probe(rig.objects.as_ref(), "p").map(|probed| probed.tags),
         Ok(Tags::ByContent)
     );
+}
+
+/// The layout through the store, on both kinds: a new pool marked at its
+/// first open and found at the next, and a pool of pieces with no marker (an
+/// earlier build's) refused in words, found by the store's own listing.
+#[test]
+fn the_layout_is_marked_found_and_an_earlier_builds_pool_refused_through_the_store() {
+    for directory in [false, true] {
+        let rig = rig(directory);
+        assert_eq!(
+            virtax_bucket::layout(rig.objects.as_ref(), "p"),
+            Ok(virtax_bucket::Found::Written),
+            "directory {directory}"
+        );
+        assert_eq!(
+            virtax_bucket::layout(rig.objects.as_ref(), "p"),
+            Ok(virtax_bucket::Found::Marked),
+            "directory {directory}"
+        );
+        rig.store
+            .insert("q/00000003/02", Bytes::from(pattern(1, 4096)));
+        let refused =
+            virtax_bucket::layout(rig.objects.as_ref(), "q").expect_err("an earlier build's pool");
+        assert!(
+            refused.to_string().contains("made by an earlier build"),
+            "directory {directory}: {refused}"
+        );
+    }
 }

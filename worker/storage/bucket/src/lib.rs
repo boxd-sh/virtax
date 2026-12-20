@@ -9,6 +9,7 @@ mod counted;
 mod credentials;
 mod fetch;
 mod host;
+mod layout;
 mod memory;
 mod objects;
 mod open;
@@ -27,12 +28,16 @@ pub use counted::{Counts as BucketCounts, Failures};
 pub use credentials::{BucketKey, provider};
 pub use fetch::{Counts, Failed, FetchSettings, Fetcher, Hedge, InFlight, Retried, Want};
 pub use host::{HostCredentials, METADATA, NoHostKey};
+pub use layout::{Found, LINE as LAYOUT_LINE, LayoutRefusal, MARKER as LAYOUT_MARKER, layout};
 pub use memory::MemoryObjects;
 pub use objects::{
     Condition, DeleteAnswer, ETag, Failure, Objects, Read, ReadAnswer, Tried, WriteAnswer,
 };
 pub use open::{Source, open, service};
-pub use pool::{BucketError, BucketPool, Holding, Holds, PIECE, ReadDone, Settings};
+pub use pool::{
+    BucketError, BucketPool, HEADER, Holding, Holds, LAYOUT, PIECE, ReadDone, Settings, object_of,
+    of_layout,
+};
 pub use probe::{Probed, Refusal, Tags, probe};
 pub use remote::Remote;
 pub use sign::{Credentials, Provider, Secret, Service, Token};

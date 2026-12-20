@@ -63,6 +63,9 @@ pub type WriteAnswer = Box<dyn FnOnce(Result<ETag, Failure>) + Send>;
 pub type DeleteAnswer = Box<dyn FnOnce(Result<(), Failure>) + Send>;
 /// An object's length and the tag of its writing, if the store gives one;
 /// none when there is no such object.
+/// The first page of keys under a prefix, in their order.
+pub type ListAnswer = Box<dyn FnOnce(Result<Vec<String>, Failure>) + Send>;
+
 pub type HeadAnswer = Box<dyn FnOnce(Result<Option<(u64, Option<ETag>)>, Failure>) + Send>;
 
 /// Whether a write is asked for the first time, or again after an earlier
@@ -158,6 +161,15 @@ pub trait Objects: Send + Sync + 'static {
     fn head(&self, key: &str, by: Instant, done: HeadAnswer) {
         let _ = (key, by);
         done(Ok(None));
+    }
+
+    /// The first page of the keys under `prefix`, by `by`: asked once, at a
+    /// pool's open, for its layout; never on the way of a read or a write.
+    fn list(&self, prefix: &str, by: Instant, done: ListAnswer) {
+        let _ = (prefix, by);
+        done(Err(Failure::Denied(String::from(
+            "the store does not list",
+        ))));
     }
 
     /// What the store's client has sent and received so far, where it has a

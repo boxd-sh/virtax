@@ -181,6 +181,10 @@ impl Objects for Counted {
         );
     }
 
+    fn list(&self, prefix: &str, by: Instant, done: crate::objects::ListAnswer) {
+        self.objects.list(prefix, by, done);
+    }
+
     fn head(&self, key: &str, by: Instant, done: HeadAnswer) {
         let failed = Arc::clone(&self.failed);
         self.objects.head(

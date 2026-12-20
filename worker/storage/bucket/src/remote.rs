@@ -284,6 +284,28 @@ impl Objects for Remote {
         });
     }
 
+    fn list(&self, prefix: &str, by: Instant, done: crate::objects::ListAnswer) {
+        let (client, prefix) = (self.fetcher.client().clone(), prefix.to_owned());
+        self.handle.spawn(async move {
+            let listed = match tokio::time::timeout_at(
+                tokio::time::Instant::from_std(by),
+                client.list(&prefix, None),
+            )
+            .await
+            {
+                Err(_) => Err(Failure::Late),
+                Ok(Err(error)) if error.retryable() => Err(Failure::Gone(error.to_string())),
+                Ok(Err(error)) => Err(Failure::Denied(error.to_string())),
+                Ok(Ok(page)) => Ok(page
+                    .objects
+                    .into_iter()
+                    .map(|listed| listed.key.as_str().to_owned())
+                    .collect()),
+            };
+            done(listed);
+        });
+    }
+
     fn delete(&self, key: &str, tag: Option<ETag>, by: Instant, done: DeleteAnswer) {
         let (fetcher, key) = (self.fetcher.clone(), key_of(key));
         self.handle.spawn(async move {
