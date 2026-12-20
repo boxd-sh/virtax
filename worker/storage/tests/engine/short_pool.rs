@@ -520,11 +520,17 @@ fn a_write_waiting_where_the_layer_holds_more_than_its_room_waits_and_nothing_sp
     let mut still: Option<(virtax_storage::engine::LogStats, Instant)> = None;
     let held = loop {
         let now = stats(&source, "v-0");
+        let traced = || source.traced(&LayerName::from("v-0")).join("\n");
         assert!(
             !writing.is_finished(),
-            "the writes outgrow the room: {now:?}"
+            "the writes outgrow the room: {now:?}\nits last decisions about room:\n{}",
+            traced()
         );
-        assert!(now.end < 1 << 30, "the log does not grow on end: {now:?}");
+        assert!(
+            now.end < 1 << 30,
+            "the log does not grow on end: {now:?}\nits last decisions about room:\n{}",
+            traced()
+        );
         let same = still.as_ref().is_some_and(|(was, _)| {
             (was.end, was.pushed, was.room_wanted) == (now.end, now.pushed, now.room_wanted)
         });
