@@ -67,6 +67,10 @@ pub mod storage {
     /// `virtax.pool.volume` and `virtax.failure.class` (late, throttled,
     /// gone, refused, denied).
     pub const BUCKET_FAILED: &str = "virtax.storage.bucket.failed";
+    /// A bucket pool volume's tries asked again by its client, which failed
+    /// nothing, by `virtax.pool.volume` and `virtax.retry.cause`
+    /// (connection, timeout, slowed, conflict, server, other).
+    pub const BUCKET_RETRIED: &str = "virtax.storage.bucket.retried";
 }
 
 pub mod raft {

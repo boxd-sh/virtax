@@ -1372,28 +1372,111 @@ fn a_piece_let_go_is_written_again_on_the_tag_it_kept() {
     );
 }
 
-/// A place the store keeps refusing, though this worker holds it (another
-/// writes it between each HEAD and put): written again a few rounds, then
-/// fenced.
+/// A place the store keeps refusing, though this worker holds it: a deposed
+/// writer, cut off from the cluster, writes it between each HEAD and put.
+/// The holder's flush fails, the pool is not fenced, and a later flush with
+/// that writer gone quiet writes over it; the deposed writer's next put is
+/// refused, the record says it lost the place, and it is fenced.
 #[test]
-fn a_put_refused_round_after_round_is_fenced() {
+fn a_put_refused_round_after_round_fails_the_flush_and_fences_only_who_lost() {
     let objects = Arc::new(MemoryObjects::default());
     let piece = usize::try_from(PIECE).expect("fits");
     let key = "cluster/pool-a/00000001/00";
-    objects.put(key, bytes::Bytes::from(pattern(9, piece)));
-    for round in 0..8 {
+    let mut settings = Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT);
+    settings.patience = Duration::from_millis(1500);
+    let deposed = BucketPool::new(Arc::new(Arc::clone(&objects)), settings.clone());
+    deposed.held_by(Arc::new(|_| crate::Holding::Lost));
+    deposed.fresh(SEGMENT, SEGMENT);
+    deposed
+        .write(SEGMENT, &pattern(9, piece))
+        .expect("the deposed writer's piece");
+    deposed.flush().expect("flushed");
+    let holder = BucketPool::new(Arc::new(Arc::clone(&objects)), settings);
+    holder.held_by(holding());
+    holder.fresh(SEGMENT, SEGMENT);
+    // The deposed writer writes between each of the holder's HEADs and puts,
+    // for as long as the holder's patience lasts.
+    for round in 0..64 {
         objects.write_after_next_head(key, bytes::Bytes::from(pattern(10 + round, piece)));
     }
-    let pool = pool(&objects);
-    pool.held_by(holding());
-    pool.fresh(SEGMENT, SEGMENT);
-    let written = pool.write(SEGMENT, &pattern(1, piece));
-    assert!(written.is_err(), "{written:?}");
-    assert_eq!(
-        pool.counts().failed.refused,
-        5,
-        "the first put and four rounds"
+    let lost = holder.write(SEGMENT, &pattern(1, piece));
+    assert!(lost.is_err(), "the write fails: {lost:?}");
+    // And one flush with it.
+    assert!(holder.flush().is_err(), "the flush after it fails");
+    assert!(
+        !lost
+            .unwrap_err()
+            .to_string()
+            .contains("writes no more of it"),
+        "as a put not answered, not a fence"
     );
+    objects.clear_after_head();
+    holder
+        .write(SEGMENT, &pattern(2, piece))
+        .and_then(|()| holder.flush())
+        .expect("not fenced: a later flush writes over");
+    assert_eq!(
+        differs(&objects.get(key).expect("there"), &pattern(2, piece)),
+        None
+    );
+    let fenced = deposed
+        .write(SEGMENT, &pattern(3, piece))
+        .and_then(|()| deposed.flush());
+    assert!(
+        fenced
+            .as_ref()
+            .is_err_and(|why| why.to_string().contains("writes no more of it")),
+        "the deposed writer is fenced: {fenced:?}"
+    );
+    assert_eq!(
+        differs(&objects.get(key).expect("there"), &pattern(2, piece)),
+        None,
+        "the holder's bytes stay"
+    );
+}
+
+/// A put refused where this worker holds the place, while the HEAD that
+/// would give the tag there fails: nothing is written over and the pool is
+/// not fenced. Once a HEAD answers within the patience, the piece is written
+/// over; if none does, the write fails, and a later one writes over.
+#[test]
+fn a_put_refused_while_its_head_fails_is_not_fenced() {
+    let piece = usize::try_from(PIECE).expect("fits");
+    let key = "cluster/pool-a/00000000/00";
+    for heads in [1, 1000] {
+        let objects = Arc::new(MemoryObjects::default());
+        objects.put(key, bytes::Bytes::from(pattern(9, piece)));
+        let mut settings = Settings::new("cluster/pool-a", 4 * SEGMENT, SEGMENT);
+        settings.patience = Duration::from_millis(1500);
+        let pool = BucketPool::new(Arc::new(Arc::clone(&objects)), settings);
+        pool.held_by(holding());
+        pool.fresh(0, SEGMENT);
+        objects.fail_heads(heads);
+        let written = pool.write(0, &pattern(1, piece));
+        match heads {
+            1 => assert_eq!(written, Ok(()), "written over once a HEAD answers"),
+            _ => {
+                assert!(written.is_err(), "no HEAD answers within the patience");
+                assert!(
+                    !written
+                        .unwrap_err()
+                        .to_string()
+                        .contains("writes no more of it"),
+                    "not fenced"
+                );
+                assert!(pool.flush().is_err(), "the flush after it fails");
+                objects.fail_heads(0);
+                pool.write(0, &pattern(1, piece))
+                    .and_then(|()| pool.flush())
+                    .expect("a later write writes over");
+            }
+        }
+        assert_eq!(
+            differs(&objects.get(key).expect("there"), &pattern(1, piece)),
+            None,
+            "{heads} HEADs failed"
+        );
+    }
 }
 
 /// A place given back and granted again, to another worker or to the same

@@ -154,6 +154,34 @@ fn bucket_counters(
             })
             .build()
     };
+    let retried = {
+        let buckets = Arc::clone(&buckets);
+        meter
+            .u64_observable_counter(storage::BUCKET_RETRIED)
+            .with_unit("{request}")
+            .with_callback(move |observer| {
+                for (volume, pool) in buckets.iter() {
+                    let Some(retried) = pool.bucket_counts().and_then(|counts| counts.retried)
+                    else {
+                        continue;
+                    };
+                    for (cause, count) in [
+                        ("connection", retried.connection),
+                        ("timeout", retried.timeout),
+                        ("slowed", retried.slowed),
+                        ("conflict", retried.conflict),
+                        ("server", retried.server),
+                        ("other", retried.other),
+                    ] {
+                        observer.observe(
+                            count,
+                            &[volume.clone(), KeyValue::new("virtax.retry.cause", cause)],
+                        );
+                    }
+                }
+            })
+            .build()
+    };
     vec![
         traffic(storage::BUCKET_REQUESTS, "{request}", |traffic| {
             traffic.requests
@@ -168,6 +196,7 @@ fn bucket_counters(
             |traffic| traffic.opened,
         ),
         failed,
+        retried,
     ]
 }
 

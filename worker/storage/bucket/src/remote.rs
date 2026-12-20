@@ -134,6 +134,10 @@ impl Objects for Remote {
         Some(self.fetcher.client().traffic())
     }
 
+    fn retried(&self) -> Option<crate::fetch::Retried> {
+        Some(self.fetcher.counts().retried)
+    }
+
     fn read(&self, key: &str, from: u64, mut into: Vec<u8>, by: Instant, done: ReadAnswer) {
         let (fetcher, key) = (self.fetcher.clone(), key_of(key));
         self.handle.spawn(async move {

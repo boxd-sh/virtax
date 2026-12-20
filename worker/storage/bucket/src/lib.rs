@@ -25,7 +25,7 @@ use std::time::Duration;
 pub use client::{Addressing, Client, Config, Endpoint, ReadTimes, Traffic};
 pub use counted::{Counts as BucketCounts, Failures};
 pub use credentials::{BucketKey, provider};
-pub use fetch::{Counts, Failed, FetchSettings, Fetcher, Hedge, InFlight, Want};
+pub use fetch::{Counts, Failed, FetchSettings, Fetcher, Hedge, InFlight, Retried, Want};
 pub use host::{HostCredentials, METADATA, NoHostKey};
 pub use memory::MemoryObjects;
 pub use objects::{

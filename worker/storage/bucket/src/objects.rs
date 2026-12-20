@@ -165,4 +165,10 @@ pub trait Objects: Send + Sync + 'static {
     fn traffic(&self) -> Option<crate::client::Traffic> {
         None
     }
+
+    /// The tries its client asked again, by why, where it has a client of
+    /// its own.
+    fn retried(&self) -> Option<crate::fetch::Retried> {
+        None
+    }
 }

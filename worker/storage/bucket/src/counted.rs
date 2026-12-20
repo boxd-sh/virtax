@@ -27,6 +27,9 @@ pub struct Failures {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
     pub traffic: Option<Traffic>,
+    /// The tries its client asked again, by why: none counted here fails
+    /// anything; one that keeps failing comes to `failed` at its deadline.
+    pub retried: Option<crate::fetch::Retried>,
     pub failed: Failures,
 }
 
@@ -192,5 +195,9 @@ impl Objects for Counted {
 
     fn traffic(&self) -> Option<Traffic> {
         self.objects.traffic()
+    }
+
+    fn retried(&self) -> Option<crate::fetch::Retried> {
+        self.objects.retried()
     }
 }

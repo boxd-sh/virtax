@@ -52,6 +52,8 @@ pub struct MemoryObjects {
     /// Writings that land on their key right after its next HEAD is
     /// answered, as another writer's might between a HEAD and a GET.
     after_head: Mutex<Vec<(String, bytes::Bytes)>>,
+    /// How many HEADs to come fail, as a store out of reach for them.
+    heads_failing: AtomicU64,
 }
 
 /// A write as the store applies it, when it does: on its condition then.
@@ -197,6 +199,20 @@ impl MemoryObjects {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((key.to_owned(), data));
+    }
+
+    /// Fails the next `count` HEADs, as a store out of reach for them.
+    pub fn fail_heads(&self, count: u64) {
+        self.heads_failing.store(count, Ordering::Relaxed);
+    }
+
+    /// Drops the writings still waiting for a HEAD: that writer has gone
+    /// quiet.
+    pub fn clear_after_head(&self) {
+        self.after_head
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Deletes the object `key` at once, as a delete already done.
@@ -488,6 +504,15 @@ impl Objects for MemoryObjects {
     fn head(&self, key: &str, by: Instant, done: HeadAnswer) {
         if self.broken.load(Ordering::Relaxed) {
             return done(Err(Failure::Gone(String::from("broken on purpose"))));
+        }
+        if self
+            .heads_failing
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return done(Err(Failure::Gone(String::from("a HEAD failed on purpose"))));
         }
         let found = self
             .lock()
