@@ -7842,23 +7842,81 @@ fn a_frozen_layer_opened_warned_learns_its_place_when_a_second_chain_names_it() 
 /// What a busy disk asks of a bucket that appends, object by object: its
 /// puts whole on there being none, its puts whole over a writing there, its
 /// appends and deletes, and the most of them one name takes in ten seconds.
-/// A disk written as a guest writes, in rounds each flushed, is frozen once
-/// and moved once to another worker. It prints; it holds the counts to
-/// nothing.
+/// A disk written as a guest writes, in rounds each flushed, at
+/// `VIRTAX_TEST_BUSY_MIBS` a second (5 by default), is frozen once and moved
+/// once to another worker. With `VIRTAX_TEST_BUSY_SHORT` set, the pool is
+/// short: the record keeps 8 segments and another layer holds all but that
+/// many and `VIRTAX_TEST_BUSY_LEAVE` more (24 by default), and gives one
+/// back every `VIRTAX_TEST_BUSY_ROOM_EVERY_MS` if set; `VIRTAX_TEST_BUSY_POOL_MIB` is the pool's size (4096 by
+/// default). With `VIRTAX_TEST_BUSY_BUDGET` set, the store takes at
+/// most 10 whole writes and deletes of one name in 10 s, as a zonal bucket
+/// of Google Cloud Storage takes mutations, and answers the rest Throttled.
+/// It prints what the store was asked, what the guest's rounds took, and the
+/// layer's checkpoints and loans; it holds the counts to nothing.
 #[test]
 #[ignore = "a measure: run by hand, VIRTAX_TEST_BUSY_SECONDS long (20 by default)"]
 fn what_a_busy_disk_asks_of_each_object() {
-    let seconds: u64 = std::env::var("VIRTAX_TEST_BUSY_SECONDS")
-        .ok()
-        .and_then(|seconds| seconds.parse().ok())
-        .unwrap_or(20);
-    let (size, segment, chunk) = (1024 * MIB, 64 * MIB, 16 * MIB);
-    let place = Place::new(4096 * MIB, segment, chunk);
+    let number = |name: &str, default: u64| -> u64 {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    };
+    let seconds = number("VIRTAX_TEST_BUSY_SECONDS", 20);
+    let rate = number("VIRTAX_TEST_BUSY_MIBS", 5).max(1) * MIB;
+    let short = std::env::var_os("VIRTAX_TEST_BUSY_SHORT").is_some();
+    let budget = std::env::var_os("VIRTAX_TEST_BUSY_BUDGET").is_some();
+    let frozen = !short || std::env::var_os("VIRTAX_TEST_BUSY_FREEZE").is_some();
+    let pool_size = number("VIRTAX_TEST_BUSY_POOL_MIB", 4096) * MIB;
+    let (segment, chunk) = (64 * MIB, 16 * MIB);
+    let size = if short { 512 * MIB } else { 1024 * MIB };
+    let place = Place::new(pool_size, segment, chunk);
+    if short {
+        let mut state = place.record.state.lock().expect("record");
+        state.kept = 8;
+        let leave = state.kept + number("VIRTAX_TEST_BUSY_LEAVE", 24) as usize;
+        let mut free = state.free();
+        for held in &mut state.segments {
+            if free <= leave {
+                break;
+            }
+            if held.usage == Use::Free {
+                held.usage = Use::Held {
+                    by: NodeName::from("worker-9"),
+                    layer: AnyLayer::Disk(LayerName::from("other-0")),
+                };
+                free -= 1;
+            }
+        }
+    }
+    // With VIRTAX_TEST_BUSY_ROOM_EVERY_MS, the other layer gives back one
+    // of its segments that often: room that comes from outside, slowly.
+    let room_every = number("VIRTAX_TEST_BUSY_ROOM_EVERY_MS", 0);
+    if short && room_every > 0 {
+        let record = place.record.clone();
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_millis(room_every));
+                let other = AnyLayer::Disk(LayerName::from("other-0"));
+                let mut state = record.state.lock().expect("record");
+                match state
+                    .segments
+                    .iter_mut()
+                    .find(|segment| segment.layer() == Some(&other))
+                {
+                    Some(segment) => segment.usage = Use::Free,
+                    None => return,
+                }
+            }
+        });
+    }
     let objects = Arc::new(virtax_storage::bucket::MemoryObjects::appending());
     let tally = Arc::new(tally::Tally::new(Arc::new(objects)));
+    if budget {
+        tally.hold_to(10, Duration::from_secs(10));
+    }
     let pool = || -> Arc<dyn PoolIo> {
-        let mut settings =
-            virtax_storage::bucket::Settings::new("test/pool-a", 4096 * MIB, segment);
+        let mut settings = virtax_storage::bucket::Settings::new("test/pool-a", pool_size, segment);
         settings.piece = virtax_storage::bucket::PIECE;
         Arc::new(virtax_storage::bucket::BucketPool::new(
             Arc::clone(&tally) as Arc<dyn virtax_storage::bucket::Objects>,
@@ -7870,9 +7928,14 @@ fn what_a_busy_disk_asks_of_each_object() {
         .put("v", size, &[], Some("v-0"), Some("worker-0"));
     let mut written: HashMap<u64, u64> = HashMap::new();
     let mut seed = 7u64;
+    let mut rounds: Vec<Duration> = Vec::new();
+    let sequential = if rate > 16 * MIB { MIB } else { 64 << 10 };
+    let started = Instant::now();
+    let mut bytes = 0u64;
     let mut busy = |disk: &Disk, until: Instant, written: &mut HashMap<u64, u64>| {
         let mut along = 0u64;
         while Instant::now() < until {
+            let round = Instant::now();
             for _ in 0..8 {
                 seed = next(seed);
                 let at = (seed >> 16) % (size / 4096) * 4096;
@@ -7881,41 +7944,130 @@ fn what_a_busy_disk_asks_of_each_object() {
             }
             let at = along % size;
             seed = next(seed);
-            for block in 0..16 {
+            for block in 0..sequential / 4096 {
                 written.remove(&(at + block * 4096));
             }
-            disk.write(at, &counted(seed, 64 << 10)).expect("a write");
-            along += 64 << 10;
+            disk.write(at, &counted(seed, sequential as usize))
+                .expect("a write");
+            along += sequential;
             disk.flush().expect("a flush");
-            thread::sleep(Duration::from_millis(10));
+            rounds.push(round.elapsed());
+            bytes += 8 * 4096 + sequential;
+            let due = Duration::from_secs_f64(bytes as f64 / rate as f64);
+            if let Some(ahead) = due.checked_sub(started.elapsed()) {
+                thread::sleep(ahead);
+            }
         }
-        seed
     };
-    let started = Instant::now();
+    // The layer as it goes, a second apart: where its checkpoint is, what
+    // it owes and borrowed, whether a guest's write waits for room.
+    let watched = Arc::new(Mutex::new(Vec::<(
+        Duration,
+        String,
+        virtax_storage::engine::LogStats,
+    )>::new()));
+    let watching = Arc::new(AtomicBool::new(true));
+    let watch = |engine: &Arc<Engine>, layer: &'static str| {
+        let (engine, watched, watching) = (
+            Arc::clone(engine),
+            Arc::clone(&watched),
+            Arc::clone(&watching),
+        );
+        thread::spawn(move || {
+            while watching.load(Ordering::SeqCst) {
+                if let Some(now) = engine.log_stats(&LayerName::from(layer)) {
+                    watched.lock().expect("the watch").push((
+                        started.elapsed(),
+                        layer.to_owned(),
+                        now,
+                    ));
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        })
+    };
     let half = Duration::from_secs(seconds) / 2;
+    // A run that stops (a guest's write waiting for room that never comes)
+    // says what it saw and ends, rather than hang.
+    let finished = Arc::new(AtomicBool::new(false));
+    {
+        let (finished, watched, tally) = (
+            Arc::clone(&finished),
+            Arc::clone(&watched),
+            Arc::clone(&tally),
+        );
+        thread::spawn(move || {
+            let until = started + 2 * half + Duration::from_secs(180);
+            while Instant::now() < until {
+                if finished.load(Ordering::SeqCst) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+            println!("STALLED: the run did not end within 180 s of its time");
+            if let Some((at, layer, now)) = watched.lock().expect("the watch").last() {
+                println!(
+                    "at {at:?}, {layer}: pool short {}, owed {}, borrowed {}, waiting since {}, starved {}, room wanted {}",
+                    now.pool_short,
+                    now.owed,
+                    now.borrowed,
+                    now.waiting_since,
+                    now.starved,
+                    now.room_wanted
+                );
+            }
+            tally.print();
+            std::process::exit(3);
+        });
+    }
     {
         let first = place.worker_on("worker-0", pool());
         let disk = first.warm(&VolumeName::from("v")).expect("warm");
+        watching.store(true, Ordering::SeqCst);
+        let watcher = watch(&first, "v-0");
         busy(&disk, started + half / 2, &mut written);
-        first
-            .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
-            .expect("freeze");
-        busy(&disk, started + half, &mut written);
-        disk.flush().expect("a flush");
-        settle(&first);
+        // At a short pool a frozen layer would hold places the guest then
+        // lacks: there it is frozen only when asked.
+        if frozen {
+            first
+                .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+                .expect("freeze");
+            watching.store(false, Ordering::SeqCst);
+            watcher.join().expect("the watch");
+            watching.store(true, Ordering::SeqCst);
+            let watcher = watch(&first, "v-1");
+            busy(&disk, started + half, &mut written);
+            disk.flush().expect("a flush");
+            settle(&first);
+            watching.store(false, Ordering::SeqCst);
+            watcher.join().expect("the watch");
+        } else {
+            busy(&disk, started + half, &mut written);
+            disk.flush().expect("a flush");
+            settle(&first);
+            watching.store(false, Ordering::SeqCst);
+            watcher.join().expect("the watch");
+        }
         first.stop();
     }
     let moved = started.elapsed();
+    let live = if frozen { "v-1" } else { "v-0" };
+    let below: &[&str] = if frozen { &["v-0"] } else { &[] };
     place
         .record
-        .put("v", size, &["v-0"], Some("v-1"), Some("worker-1"));
+        .put("v", size, below, Some(live), Some("worker-1"));
     let second = place.worker_on("worker-1", pool());
     let disk = second
         .warm(&VolumeName::from("v"))
         .expect("warm on another worker");
+    watching.store(true, Ordering::SeqCst);
+    let watcher = watch(&second, live);
     busy(&disk, started + 2 * half, &mut written);
     disk.flush().expect("a flush");
     settle(&second);
+    watching.store(false, Ordering::SeqCst);
+    watcher.join().expect("the watch");
+    finished.store(true, Ordering::SeqCst);
     let mut checked = 0;
     for (at, seed) in written.iter().take(500) {
         let mut read = vec![0; 4096];
@@ -7924,9 +8076,60 @@ fn what_a_busy_disk_asks_of_each_object() {
         checked += 1;
     }
     println!(
-        "a busy disk for {seconds} s, frozen once at {:?}, moved to another worker at {moved:?}; {checked} blocks read back",
-        half / 2
+        "a busy disk of {} MiB for {seconds} s at {} MiB/s asked, {} pool, store {}: frozen {frozen} at {:?}, moved at {moved:?}; {} MiB written in {:?} ({:.1} MiB/s); {checked} blocks read back",
+        size / MIB,
+        rate / MIB,
+        if short { "a short" } else { "a roomy" },
+        if budget {
+            "holding one name to 10 whole writes or deletes in 10 s"
+        } else {
+            "unlimited"
+        },
+        half / 2,
+        bytes / MIB,
+        started.elapsed(),
+        bytes as f64 / MIB as f64 / started.elapsed().as_secs_f64(),
     );
+    rounds.sort();
+    let at = |share: f64| rounds[((rounds.len() as f64 * share) as usize).min(rounds.len() - 1)];
+    println!(
+        "the guest's rounds (writes and a flush): {}; median {:?}, p99 {:?}, slowest {:?}",
+        rounds.len(),
+        at(0.5),
+        at(0.99),
+        rounds.last().copied().unwrap_or_default()
+    );
+    let watched = watched.lock().expect("the watch");
+    for layer in ["v-0", "v-1"] {
+        let seen: Vec<&(Duration, String, virtax_storage::engine::LogStats)> = watched
+            .iter()
+            .filter(|(_, name, _)| name == layer)
+            .collect();
+        let moves = seen
+            .windows(2)
+            .filter(|pair| pair[0].2.checkpoint != pair[1].2.checkpoint)
+            .count();
+        let waiting = seen
+            .iter()
+            .filter(|(_, _, now)| now.waiting_since != 0)
+            .count();
+        let short_seen = seen.iter().filter(|(_, _, now)| now.pool_short).count();
+        let owed_most = seen.iter().map(|(_, _, now)| now.owed).max().unwrap_or(0);
+        if let Some((_, _, last)) = seen.last() {
+            println!(
+                "{layer}: {} looks 100 ms apart; its checkpoint moved at {moves} of them; the pool short at {short_seen}, a guest's write waiting for room at {waiting}; owed at most {owed_most}, borrowed {} ({} for checkpoints), short spells {}, escapes {}; the push spent {:?} pushing, {:?} on checkpoints, {:?} giving back, {:?} cleaning",
+                seen.len(),
+                last.borrowed,
+                last.borrowed_for_checkpoints,
+                last.short_spells,
+                last.escapes,
+                last.spent[0],
+                last.spent[1],
+                last.spent[2],
+                last.spent[3],
+            );
+        }
+    }
     tally.print();
 }
 
@@ -8023,8 +8226,9 @@ mod tally {
         inner: Arc<dyn Objects>,
         taken: Arc<Mutex<Taken>>,
         refused: Arc<Mutex<u64>>,
-        /// The piece's bytes of each object's last writing taken.
-        held: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        /// The length and crc32c of the piece's bytes of each object's last
+        /// writing taken: enough to tell a writing that only grew.
+        held: Arc<Mutex<BTreeMap<String, (usize, u32)>>>,
         /// The tag a HEAD last gave each key.
         headed: Arc<Mutex<BTreeMap<String, ETag>>>,
         /// The shape each key's last whole writing was put in.
@@ -8034,6 +8238,14 @@ mod tally {
         /// Keys of pieces that grow, written whole over a writing there on
         /// the tag the pool kept.
         grown_rewritten: Mutex<Vec<String>>,
+        /// The most whole writes and deletes of one name a window, as a
+        /// zonal bucket holds a name's mutations; none, no limit.
+        budget: Mutex<Option<(u32, Duration)>>,
+        /// Each name's window and its mutations in it.
+        windows: Mutex<BTreeMap<String, (u128, u32)>>,
+        /// The whole writes and deletes answered Throttled, by key.
+        throttled: Mutex<BTreeMap<String, u64>>,
+        epoch: Instant,
     }
 
     impl Tally {
@@ -8047,7 +8259,42 @@ mod tally {
                 shapes: Arc::default(),
                 appended_whole: Mutex::new(Vec::new()),
                 grown_rewritten: Mutex::new(Vec::new()),
+                budget: Mutex::new(None),
+                windows: Mutex::new(BTreeMap::new()),
+                throttled: Mutex::new(BTreeMap::new()),
+                epoch: Instant::now(),
             }
+        }
+
+        /// From now on, at most `most` whole writes and deletes of one name
+        /// a `window`; the rest are answered Throttled.
+        pub fn hold_to(&self, most: u32, window: Duration) {
+            *self.budget.lock().expect("the tally") = Some((most, window));
+        }
+
+        /// Whether one more whole write or delete of `key` is within its
+        /// window's budget: counted if it is.
+        fn within(&self, key: &str) -> bool {
+            let Some((most, window)) = *self.budget.lock().expect("the tally") else {
+                return true;
+            };
+            let at = self.epoch.elapsed().as_nanos() / window.as_nanos().max(1);
+            let mut windows = self.windows.lock().expect("the tally");
+            let entry = windows.entry(key.to_owned()).or_insert((at, 0));
+            if entry.0 != at {
+                *entry = (at, 0);
+            }
+            if entry.1 >= most {
+                *self
+                    .throttled
+                    .lock()
+                    .expect("the tally")
+                    .entry(key.to_owned())
+                    .or_default() += 1;
+                return false;
+            }
+            entry.1 += 1;
+            true
         }
 
         fn note<T: Send + 'static>(
@@ -8122,6 +8369,15 @@ mod tally {
                 taken.len(),
                 *self.refused.lock().expect("the tally")
             );
+            let throttled = self.throttled.lock().expect("the tally");
+            if !throttled.is_empty() {
+                println!(
+                    "answered Throttled for the budget: {} times, on {} names: {:?}",
+                    throttled.values().sum::<u64>(),
+                    throttled.len(),
+                    throttled.iter().take(8).collect::<Vec<_>>()
+                );
+            }
             let whole = |asked: Asked| !matches!(asked, Asked::Append);
             let over = |asked: Asked| {
                 matches!(
@@ -8206,6 +8462,9 @@ mod tally {
             by: Instant,
             done: WriteAnswer,
         ) {
+            if !self.within(key) {
+                return done(Err(Failure::Throttled));
+            }
             let piece = data.get(HEADER..).unwrap_or_default();
             let asked = match &condition {
                 Condition::IfAbsent => Asked::First,
@@ -8216,8 +8475,8 @@ mod tally {
                     Asked::OverHeaded
                 }
                 Condition::IfMatch(_) => match self.held.lock().expect("the tally").get(key) {
-                    Some(there)
-                        if piece.len() >= there.len() && piece[..there.len()] == there[..] =>
+                    Some(&(len, crc))
+                        if piece.len() >= len && crc32c::crc32c(&piece[..len]) == crc =>
                     {
                         Asked::OverGrown
                     }
@@ -8225,7 +8484,7 @@ mod tally {
                 },
             };
             let held = Arc::clone(&self.held);
-            let (kept, owned) = (piece.to_vec(), key.to_owned());
+            let (kept, owned) = ((piece.len(), crc32c::crc32c(piece)), key.to_owned());
             let done: WriteAnswer = Box::new(move |answer| {
                 if answer.is_ok() {
                     held.lock().expect("the tally").insert(owned, kept);
@@ -8254,6 +8513,9 @@ mod tally {
         }
 
         fn delete(&self, key: &str, tag: Option<ETag>, by: Instant, done: DeleteAnswer) {
+            if !self.within(key) {
+                return done(Err(Failure::Throttled));
+            }
             self.held.lock().expect("the tally").remove(key);
             let done = self.note(key, Asked::Delete, done);
             self.inner.delete(key, tag, by, done);
@@ -8278,13 +8540,25 @@ mod tally {
             done: WriteAnswer,
         ) {
             let held = Arc::clone(&self.held);
-            let (added, owned, at) = (data.to_vec(), key.to_owned(), offset as usize - HEADER);
+            let (added, owned, at) = (
+                (data.len(), crc32c::crc32c(&data)),
+                key.to_owned(),
+                offset as usize - HEADER,
+            );
             let done: WriteAnswer = Box::new(move |answer| {
                 if answer.is_ok() {
                     let mut held = held.lock().expect("the tally");
-                    let there = held.entry(owned).or_default();
-                    there.truncate(at);
-                    there.extend_from_slice(&added);
+                    // An append at the end grows what is known; anywhere else
+                    // what is there is no longer known.
+                    match held.get(&owned).copied() {
+                        Some((len, crc)) if len == at => {
+                            let grown = crc32c::crc32c_combine(crc, added.1, added.0);
+                            held.insert(owned, (len + added.0, grown));
+                        }
+                        _ => {
+                            held.remove(&owned);
+                        }
+                    }
                 }
                 done(answer);
             });
